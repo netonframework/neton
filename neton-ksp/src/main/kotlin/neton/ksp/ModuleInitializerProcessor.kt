@@ -266,7 +266,9 @@ class ModuleInitializerProcessor(
                 w.write("    ${route.toAnnotation()},\n")
             }
             w.write("])\n")
-            w.write("object $className : ModuleInitializer {\n\n")
+            val contractMetadata = options["neton.contractMetadata"] == "true"
+            val contributor = if (contractMetadata) ", neton.core.module.ContractRouteContributor" else ""
+            w.write("object $className : ModuleInitializer$contributor {\n\n")
             w.write("    override val moduleId: String = \"$moduleId\"\n\n")
 
             if (anchor.dependsOn.isNotEmpty()) {
@@ -284,6 +286,15 @@ class ModuleInitializerProcessor(
                 w.write("    override fun migrations(): List<MigrationSource> = $migrationsFqn.sources\n\n")
             }
 
+            if (contractMetadata) {
+                w.write("    override fun registerContractRoutes(engine: neton.core.interfaces.RequestEngine) {\n")
+                if (hasBootstrap) {
+                    w.write("        error(${kotlinString("NETON_OPENAPI_DYNAMIC_MODULE: $moduleId has a runtime bootstrap")})\n")
+                } else if (fragments.any { it.domain == "routes" }) {
+                    w.write("        ${moduleId.toPascalCase()}RouteInitializer.registerRoutes(engine, null)\n")
+                }
+                w.write("    }\n\n")
+            }
             w.write("    override fun initialize(ctx: NetonContext) {\n")
 
             var bootstrapWritten = !hasBootstrap

@@ -1,9 +1,14 @@
+@file:OptIn(neton.core.annotations.InternalNetonApi::class)
+
 package neton.routing
 
 import neton.core.Neton
+import neton.core.annotations.InternalNetonApi
 import neton.core.component.NetonComponent
 import neton.core.component.NetonContext
 import neton.core.interfaces.RateLimitGate
+import neton.core.interfaces.ConfiguredRouteGroups
+import neton.core.interfaces.RouteGroupMounts
 import neton.core.interfaces.RequestEngine
 import neton.core.interfaces.RouteGroupSecurityConfig
 import neton.core.interfaces.RouteGroupSecurityConfigs
@@ -60,30 +65,31 @@ object RoutingComponent : NetonComponent<RequestEngine> {
             "store" to if (store is RedisRateLimitStore) "redis" else "local",
             "trustedProxies" to trustedProxies.size,
         ))
-        val routingConfig = parseRoutingConfig(rawConfig)
-        if (routingConfig != null) {
-            val configuredGroups =
-                neton.core.interfaces.ConfiguredRouteGroups(routingConfig.groups.map { it.group }.toSet())
-            ctx.bind(configuredGroups)
-            val groupToMount = routingConfig.groups
-                .filter { it.mount.type == RouteMountType.PATH }
-                .associate { it.group to it.mount.value }
-            ctx.bind(neton.core.interfaces.RouteGroupMounts(groupToMount))
-            val securityConfigs = RouteGroupSecurityConfigs(
-                routingConfig.groups.associate { g ->
-                    g.group to RouteGroupSecurityConfig(
-                        requireAuth = g.requireAuth,
-                        allowAnonymous = g.allowAnonymous.toSet()
-                    )
-                }
-            )
-            ctx.bind(securityConfigs)
-        } else {
-            ctx.bind(neton.core.interfaces.ConfiguredRouteGroups(emptySet()))
-            ctx.bind(neton.core.interfaces.RouteGroupMounts(emptyMap()))
-        }
+        val configProfile = parseRoutingConfig(rawConfig)
+        val profile = profileBindings(configProfile)
+        ctx.bind(profile.groups)
+        ctx.bind(profile.mounts)
+        if (configProfile != null) ctx.bind(profile.security)
         ctx.bind(RequestEngine::class, config)
         (config as? RoutingRequestEngineAdapter)?.setLogger(log)
+    }
+
+    @InternalNetonApi
+    fun contractProfile(args: Array<String>): RoutingContractProfile =
+        profileBindings(parseRoutingConfig(ConfigLoader.loadModuleConfig(
+            "routing", configPath = "config", environment = ConfigLoader.resolveEnvironment(args), args = args,
+        )))
+
+    @OptIn(InternalNetonApi::class)
+    private fun profileBindings(config: RoutingConfig?): RoutingContractProfile {
+        val groups = config?.groups.orEmpty()
+        return RoutingContractProfile(
+            ConfiguredRouteGroups(groups.map { it.group }.toSet()),
+            RouteGroupMounts(groups.filter { it.mount.type == RouteMountType.PATH }.associate { it.group to it.mount.value }),
+            RouteGroupSecurityConfigs(groups.associate {
+                it.group to RouteGroupSecurityConfig(it.requireAuth, it.allowAnonymous.toSet())
+            }),
+        )
     }
 
     /**
@@ -130,5 +136,12 @@ object RoutingComponent : NetonComponent<RequestEngine> {
         }
     }
 }
+
+@InternalNetonApi
+data class RoutingContractProfile(
+    val groups: ConfiguredRouteGroups,
+    val mounts: RouteGroupMounts,
+    val security: RouteGroupSecurityConfigs,
+)
 
 fun Neton.LaunchBuilder.routing(block: RequestEngine.() -> Unit) = install(RoutingComponent, block)

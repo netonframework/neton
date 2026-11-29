@@ -10,11 +10,31 @@ import neton.core.interfaces.Identity
 import neton.core.interfaces.PostAuthenticationHandler
 import neton.core.interfaces.RequestContext
 import neton.core.interfaces.RouteDefinition
+import neton.core.interfaces.RouteGroupSecurityConfig
 import neton.core.interfaces.RouteGroupSecurityConfigs
 import neton.core.interfaces.SecurityAttributes
 import neton.core.interfaces.SecurityConfiguration
 import neton.core.security.AllowAllGuard
 import neton.core.security.RequireIdentityGuard
+
+internal enum class RouteAuthentication {
+    ANONYMOUS_ALLOWED,
+    AUTHENTICATE_IF_CONFIGURED,
+    REQUIRED,
+}
+
+internal fun routeAuthentication(route: RouteDefinition, group: RouteGroupSecurityConfig?): RouteAuthentication {
+    val hasPermission = route.permission != null
+    if (route.allowAnonymous ||
+        (group != null && route.pattern in group.allowAnonymous) ||
+        (group != null && !group.requireAuth && !route.requireAuth && !hasPermission)
+    ) return RouteAuthentication.ANONYMOUS_ALLOWED
+    return if (route.requireAuth || group?.requireAuth == true || hasPermission) {
+        RouteAuthentication.REQUIRED
+    } else {
+        RouteAuthentication.AUTHENTICATE_IF_CONFIGURED
+    }
+}
 
 /**
  * 安全预处理逻辑（可测入口）
@@ -32,12 +52,8 @@ suspend fun runSecurityPreHandle(
 ) {
     // 1. 计算 isAnonymousAllowed
     val groupConfig = requestContext.routeGroup?.let { routeGroupSecurityConfigs?.configs?.get(it) }
-    val hasPermission = route.permission != null
-    val isAnonymousAllowed = route.allowAnonymous
-            || (groupConfig != null && route.pattern in groupConfig.allowAnonymous)
-            || (groupConfig != null && !groupConfig.requireAuth && !route.requireAuth && !hasPermission)
-
-    if (isAnonymousAllowed) {
+    val authentication = routeAuthentication(route, groupConfig)
+    if (authentication == RouteAuthentication.ANONYMOUS_ALLOWED) {
         // 匿名放行：不要求 token，但若携带有效 token 则尽力填充 identity（可选认证），
         // 供"公开但个性化"的端点使用（如 VIP 看片鉴权、关注标记）。认证失败静默忽略。
         val optionalAuthr = securityConfig
@@ -60,7 +76,7 @@ suspend fun runSecurityPreHandle(
     }
 
     // 2. 安全未配置时的 fail-fast
-    val requireAuth = route.requireAuth || (groupConfig?.requireAuth == true) || hasPermission
+    val requireAuth = authentication == RouteAuthentication.REQUIRED
 
     if (securityConfig == null || !securityConfig.isEnabled) {
         if (requireAuth) {

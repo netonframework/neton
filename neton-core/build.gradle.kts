@@ -156,7 +156,7 @@ kotlin {
     fun org.jetbrains.kotlin.gradle.plugin.mpp.KotlinNativeTarget.configurePosixEnv() {
         val targetName = this.name
         val targetCapital = targetName.replaceFirstChar { it.uppercase() }
-        val interopDir = project.file("build/nativeInterop/$targetName").invariantSeparatorsPath
+        val interopDir = "build/nativeInterop/$targetName"
 
         val defFile = layout.buildDirectory.file("posixenv-$targetName.def").get().asFile
         tasks.register("writePosixenvDef$targetCapital") {
@@ -171,7 +171,6 @@ kotlin {
                     language = C
                     package = neton.env
                     headers = env.h
-                    includeDirs = $includePath
                     staticLibraries = libenv.a
                     libraryPaths = $interopDir
                 """.trimIndent())
@@ -182,6 +181,7 @@ kotlin {
             create("posixenv") {
                 defFile(defFile)
                 compilerOpts.add("-I$includePath")
+                extraOpts("-Xproject-dir", project.projectDir.invariantSeparatorsPath)
             }
         }
     }
@@ -293,7 +293,10 @@ for (target in nativeTargets) {
 
     tasks.register<Exec>("archivePosixEnv${target.name}") {
         dependsOn("compilePosixEnv${target.name}")
+        inputs.file("$outDir/env.o")
+        inputs.property("archiveFormat", "deterministic-v1")
         outputs.file("$outDir/libenv.a")
+        environment("ZERO_AR_DATE", "1")
         onlyIf { canBuildTarget(target.name) }
         doFirst {
             val tools = targetTools(target.name)

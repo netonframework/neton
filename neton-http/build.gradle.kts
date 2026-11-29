@@ -41,6 +41,11 @@ kotlin {
         val nativeTest = create("nativeTest") { dependsOn(commonTest.get()) }
         val posixTest = create("posixTest") { dependsOn(nativeTest) }
         macosArm64Test.get().dependsOn(posixTest)
+        if (providers.gradleProperty("gate.target").getOrElse("macosArm64") == "macosArm64") {
+            macosArm64Test.get().dependencies {
+                implementation(project(":examples:ksp-incremental:billing"))
+            }
+        }
         macosX64Test.get().dependsOn(posixTest)
         linuxX64Test.get().dependsOn(posixTest)
         linuxArm64Test.get().dependsOn(posixTest)
@@ -204,3 +209,14 @@ val checkNetonHttpPackageClash = tasks.register("checkNetonHttpPackageClash") {
 }
 
 tasks.named("check") { dependsOn(checkNetonHttpPackageClash) }
+
+extra["contractLinkTask"] = "linkDebugTestMacosArm64"
+extra["contractLinkConfiguration"] = "macosArm64TestCompileKlibraries"
+extra["contractLinkTarget"] = "macosArm64"
+apply(from = rootProject.file("gradle/contract-link-inventory.gradle"))
+
+tasks.named("macosArm64Test") {
+    val externalDirectory = providers.environmentVariable("NETON_OPENAPI_EXTERNAL_DIR")
+    inputs.property("openApiExternalDirectory", externalDirectory.orElse(""))
+    outputs.upToDateWhen { !externalDirectory.isPresent }
+}

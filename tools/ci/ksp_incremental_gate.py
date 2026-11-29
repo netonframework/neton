@@ -142,15 +142,21 @@ object Billing
             if stage in ("add", "modify"):
                 suffix = "before" if stage == "add" else "after"
                 controller.write_text('''package fixture.billing
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
 import neton.core.annotations.Controller
 import neton.core.annotations.Get
 import neton.core.annotations.Permission
+
+@Serializable
+data class ReceiptView(@SerialName("receipt_id") val id: String, val count: Int = 0)
+
 @Controller("/billing")
 @Permission("invoice:class")
 class InvoiceController {
     @Get("/%s")
     @Permission("invoice:%s")
-    fun read(): Unit = Unit
+    fun read(): ReceiptView = ReceiptView("gate")
 }
 ''' % (suffix, suffix))
                 column = "gate_before" if stage == "add" else "gate_after"

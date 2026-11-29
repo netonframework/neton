@@ -1,0 +1,60 @@
+import groovy.json.JsonOutput
+import java.security.MessageDigest
+
+def candidateLink = tasks.named(contractLinkTask)
+def contractLibraries = configurations.named(contractLinkConfiguration)
+def bindingTarget = contractLinkTarget
+def outputFile = layout.buildDirectory.file("openapi/link-inventory.json")
+
+String sha256(File file) {
+    def digest = MessageDigest.getInstance("SHA-256")
+    file.withInputStream { input ->
+        byte[] buffer = new byte[65536]
+        int count
+        while ((count = input.read(buffer)) != -1) digest.update(buffer, 0, count)
+    }
+    digest.digest().encodeHex().toString()
+}
+
+Map inventory(File file) {
+    if (file.isDirectory()) {
+        def entries = new TreeMap()
+        file.eachFileRecurse(groovy.io.FileType.FILES) { entry ->
+            entries[file.toPath().relativize(entry.toPath()).toString().replace(File.separator, "/")] = sha256(entry)
+        }
+        return [name: file.name, kind: "directory", entries: entries]
+    }
+    if (!file.isFile()) throw new GradleException("Missing native link input: " + file)
+    [name: file.name, kind: "file", sha256: sha256(file)]
+}
+
+tasks.register("writeContractLinkInventory") {
+    dependsOn(candidateLink)
+    inputs.files(candidateLink.map { it.libraries })
+    inputs.file(candidateLink.flatMap { it.outputFile })
+    inputs.files(contractLibraries)
+    outputs.file(outputFile)
+    outputs.upToDateWhen { false }
+    doLast {
+        def link = candidateLink.get()
+        def linkedFiles = link.libraries.files
+        def linkedIdentities = linkedFiles.collect { it.canonicalFile }.toSet()
+        def configuration = contractLibraries.get()
+        def components = configuration.incoming.artifacts.artifacts.collect { artifact ->
+            def variant = artifact.variant
+            if (!linkedIdentities.contains(artifact.file.canonicalFile)) {
+                throw new GradleException("Contract variant is not a native link input: " + artifact.id.displayName)
+            }
+            [component: artifact.id.componentIdentifier.displayName, artifact: artifact.id.displayName,
+             variant: variant.displayName, attributes: variant.attributes.keySet().sort { it.name }
+                .collectEntries { [(it.name): variant.attributes.getAttribute(it).toString()] },
+             bytes: inventory(artifact.file)]
+        }.sort { JsonOutput.toJson(it) }
+        def manifest = [version: 2, target: bindingTarget, configuration: configuration.name, components: components,
+                        executable: inventory(link.outputFile.get()),
+                        libraries: linkedFiles.collect { inventory(it) }]
+        def destination = outputFile.get().asFile
+        destination.parentFile.mkdirs()
+        destination.setText(JsonOutput.toJson(manifest) + "\n", "UTF-8")
+    }
+}

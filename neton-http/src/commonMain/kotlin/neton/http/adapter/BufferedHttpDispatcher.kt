@@ -312,18 +312,14 @@ public class BufferedHttpDispatcher(
         val configuredGroups = ctx.getOrNull(ConfiguredRouteGroups::class)?.names.orEmpty()
         val mounts = ctx.getOrNull(RouteGroupMounts::class)?.groupToMount.orEmpty()
         val lifecycle = ctx.getOrNull(RouteLifecycle::class)
-        return engine.getRoutes().map { route ->
-            val group = route.routeGroup ?: inferRouteGroup(route.controllerClass, configuredGroups)
-            val mount = group?.let { mounts[it] ?: "/$it" }.orEmpty()
-            val fullPattern = joinPath(mount, route.pattern)
-            val segments = fullPattern.split('/').filter(String::isNotEmpty)
-            val last = segments.lastOrNull()
-            val isTail = last != null && last.startsWith("{") && last.endsWith("...}")
-            val endpoint = RouteEndpoint(route.method, fullPattern, group, route.pattern)
+        return mountRoutes(engine.getRoutes(), configuredGroups, mounts).map { mounted ->
+            val endpoint = mounted.endpoint
+            val segments = mounted.segments
+            val isTail = mounted.tailParameter != null
             CompiledRoute(
-                route = route,
-                routeGroup = group,
-                fullPattern = fullPattern,
+                route = mounted.route,
+                routeGroup = endpoint.group,
+                fullPattern = endpoint.pattern,
                 patternSegments = segments,
                 // 尾段不算普通参数段（它走单独的匹配分支）。
                 parameterSegments = if (isTail) {
@@ -331,7 +327,7 @@ public class BufferedHttpDispatcher(
                 } else {
                     segments.filter { it.startsWith("{") && it.endsWith("}") }
                 },
-                tailParameter = if (isTail) last!!.substring(1, last.length - 4) else null,
+                tailParameter = mounted.tailParameter,
                 prefixSegmentCount = if (isTail) segments.size - 1 else 0,
                 endpoint = endpoint,
                 interceptors = lifecycle?.interceptors(endpoint).orEmpty(),

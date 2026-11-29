@@ -538,6 +538,18 @@ abstract interface neton.core.http.upgrade/UpgradedConnection { // neton.core.ht
     abstract fun close() // neton.core.http.upgrade/UpgradedConnection.close|close(){}[0]
 }
 
+abstract interface neton.core.http/ControllerWireBounds { // neton.core.http/ControllerWireBounds|null[0]
+    abstract fun wireBounds(): kotlin.collections/List<neton.core.http/ControllerWireBound>? // neton.core.http/ControllerWireBounds.wireBounds|wireBounds(){}[0]
+
+    final object Companion { // neton.core.http/ControllerWireBounds.Companion|null[0]
+        final fun from(kotlin/Any): kotlin.collections/List<neton.core.http/ControllerWireBound>? // neton.core.http/ControllerWireBounds.Companion.from|from(kotlin.Any){}[0]
+    }
+}
+
+abstract interface neton.core.http/ControllerWireMetadata { // neton.core.http/ControllerWireMetadata|null[0]
+    abstract fun wireMetadata(): neton.core.http/ControllerWire // neton.core.http/ControllerWireMetadata.wireMetadata|wireMetadata(){}[0]
+}
+
 abstract interface neton.core.http/Cookie { // neton.core.http/Cookie|null[0]
     abstract val domain // neton.core.http/Cookie.domain|{}domain[0]
         abstract fun <get-domain>(): kotlin/String? // neton.core.http/Cookie.domain.<get-domain>|<get-domain>(){}[0]
@@ -897,6 +909,10 @@ abstract interface neton.core.interfaces/SecurityBuilder { // neton.core.interfa
     abstract fun setGroupAuthenticator(kotlin/String, neton.core.interfaces/Authenticator?) // neton.core.interfaces/SecurityBuilder.setGroupAuthenticator|setGroupAuthenticator(kotlin.String;neton.core.interfaces.Authenticator?){}[0]
     abstract fun setGroupGuard(kotlin/String, neton.core.interfaces/Guard) // neton.core.interfaces/SecurityBuilder.setGroupGuard|setGroupGuard(kotlin.String;neton.core.interfaces.Guard){}[0]
     abstract fun setPermissionEvaluator(neton.core.interfaces/PermissionEvaluator) // neton.core.interfaces/SecurityBuilder.setPermissionEvaluator|setPermissionEvaluator(neton.core.interfaces.PermissionEvaluator){}[0]
+}
+
+abstract interface neton.core.module/ContractRouteContributor { // neton.core.module/ContractRouteContributor|null[0]
+    abstract fun registerContractRoutes(neton.core.interfaces/RequestEngine) // neton.core.module/ContractRouteContributor.registerContractRoutes|registerContractRoutes(neton.core.interfaces.RequestEngine){}[0]
 }
 
 abstract interface neton.core.module/ModuleInitializer { // neton.core.module/ModuleInitializer|null[0]
@@ -1313,6 +1329,78 @@ final class neton.core.http/BodyResolver : neton.core.http/ParameterResolver { /
 
     final fun canResolve(kotlin/String, kotlin.collections/List<kotlin/String>): kotlin/Boolean // neton.core.http/BodyResolver.canResolve|canResolve(kotlin.String;kotlin.collections.List<kotlin.String>){}[0]
     final suspend fun resolve(kotlin/String?, neton.core.http/HttpContext): kotlin/Any? // neton.core.http/BodyResolver.resolve|resolve(kotlin.String?;neton.core.http.HttpContext){}[0]
+}
+
+final class neton.core.http/ControllerWire { // neton.core.http/ControllerWire|null[0]
+    constructor <init>(kotlin.collections/List<neton.core.http/ControllerWireParameter>, kotlinx.serialization.descriptors/SerialDescriptor?, kotlin/String?, kotlin.collections/List<neton.core.http/ControllerWireBound>?, kotlinx.serialization.descriptors/SerialDescriptor?, kotlin/String?) // neton.core.http/ControllerWire.<init>|<init>(kotlin.collections.List<neton.core.http.ControllerWireParameter>;kotlinx.serialization.descriptors.SerialDescriptor?;kotlin.String?;kotlin.collections.List<neton.core.http.ControllerWireBound>?;kotlinx.serialization.descriptors.SerialDescriptor?;kotlin.String?){}[0]
+
+    final val parameters // neton.core.http/ControllerWire.parameters|{}parameters[0]
+        final fun <get-parameters>(): kotlin.collections/List<neton.core.http/ControllerWireParameter> // neton.core.http/ControllerWire.parameters.<get-parameters>|<get-parameters>(){}[0]
+    final val request // neton.core.http/ControllerWire.request|{}request[0]
+        final fun <get-request>(): kotlinx.serialization.descriptors/SerialDescriptor? // neton.core.http/ControllerWire.request.<get-request>|<get-request>(){}[0]
+    final val requestBounds // neton.core.http/ControllerWire.requestBounds|{}requestBounds[0]
+        final fun <get-requestBounds>(): kotlin.collections/List<neton.core.http/ControllerWireBound>? // neton.core.http/ControllerWire.requestBounds.<get-requestBounds>|<get-requestBounds>(){}[0]
+    final val requestValidator // neton.core.http/ControllerWire.requestValidator|{}requestValidator[0]
+        final fun <get-requestValidator>(): kotlin/String? // neton.core.http/ControllerWire.requestValidator.<get-requestValidator>|<get-requestValidator>(){}[0]
+    final val response // neton.core.http/ControllerWire.response|{}response[0]
+        final fun <get-response>(): kotlinx.serialization.descriptors/SerialDescriptor? // neton.core.http/ControllerWire.response.<get-response>|<get-response>(){}[0]
+    final val unsupported // neton.core.http/ControllerWire.unsupported|{}unsupported[0]
+        final fun <get-unsupported>(): kotlin/String? // neton.core.http/ControllerWire.unsupported.<get-unsupported>|<get-unsupported>(){}[0]
+
+    final fun component1(): kotlin.collections/List<neton.core.http/ControllerWireParameter> // neton.core.http/ControllerWire.component1|component1(){}[0]
+    final fun component2(): kotlinx.serialization.descriptors/SerialDescriptor? // neton.core.http/ControllerWire.component2|component2(){}[0]
+    final fun component3(): kotlin/String? // neton.core.http/ControllerWire.component3|component3(){}[0]
+    final fun component4(): kotlin.collections/List<neton.core.http/ControllerWireBound>? // neton.core.http/ControllerWire.component4|component4(){}[0]
+    final fun component5(): kotlinx.serialization.descriptors/SerialDescriptor? // neton.core.http/ControllerWire.component5|component5(){}[0]
+    final fun component6(): kotlin/String? // neton.core.http/ControllerWire.component6|component6(){}[0]
+    final fun copy(kotlin.collections/List<neton.core.http/ControllerWireParameter> = ..., kotlinx.serialization.descriptors/SerialDescriptor? = ..., kotlin/String? = ..., kotlin.collections/List<neton.core.http/ControllerWireBound>? = ..., kotlinx.serialization.descriptors/SerialDescriptor? = ..., kotlin/String? = ...): neton.core.http/ControllerWire // neton.core.http/ControllerWire.copy|copy(kotlin.collections.List<neton.core.http.ControllerWireParameter>;kotlinx.serialization.descriptors.SerialDescriptor?;kotlin.String?;kotlin.collections.List<neton.core.http.ControllerWireBound>?;kotlinx.serialization.descriptors.SerialDescriptor?;kotlin.String?){}[0]
+    final fun equals(kotlin/Any?): kotlin/Boolean // neton.core.http/ControllerWire.equals|equals(kotlin.Any?){}[0]
+    final fun hashCode(): kotlin/Int // neton.core.http/ControllerWire.hashCode|hashCode(){}[0]
+    final fun toString(): kotlin/String // neton.core.http/ControllerWire.toString|toString(){}[0]
+}
+
+final class neton.core.http/ControllerWireBound { // neton.core.http/ControllerWireBound|null[0]
+    constructor <init>(kotlin/String, kotlin/Boolean, kotlin/Long) // neton.core.http/ControllerWireBound.<init>|<init>(kotlin.String;kotlin.Boolean;kotlin.Long){}[0]
+
+    final val field // neton.core.http/ControllerWireBound.field|{}field[0]
+        final fun <get-field>(): kotlin/String // neton.core.http/ControllerWireBound.field.<get-field>|<get-field>(){}[0]
+    final val minimum // neton.core.http/ControllerWireBound.minimum|{}minimum[0]
+        final fun <get-minimum>(): kotlin/Boolean // neton.core.http/ControllerWireBound.minimum.<get-minimum>|<get-minimum>(){}[0]
+    final val value // neton.core.http/ControllerWireBound.value|{}value[0]
+        final fun <get-value>(): kotlin/Long // neton.core.http/ControllerWireBound.value.<get-value>|<get-value>(){}[0]
+
+    final fun component1(): kotlin/String // neton.core.http/ControllerWireBound.component1|component1(){}[0]
+    final fun component2(): kotlin/Boolean // neton.core.http/ControllerWireBound.component2|component2(){}[0]
+    final fun component3(): kotlin/Long // neton.core.http/ControllerWireBound.component3|component3(){}[0]
+    final fun copy(kotlin/String = ..., kotlin/Boolean = ..., kotlin/Long = ...): neton.core.http/ControllerWireBound // neton.core.http/ControllerWireBound.copy|copy(kotlin.String;kotlin.Boolean;kotlin.Long){}[0]
+    final fun equals(kotlin/Any?): kotlin/Boolean // neton.core.http/ControllerWireBound.equals|equals(kotlin.Any?){}[0]
+    final fun hashCode(): kotlin/Int // neton.core.http/ControllerWireBound.hashCode|hashCode(){}[0]
+    final fun toString(): kotlin/String // neton.core.http/ControllerWireBound.toString|toString(){}[0]
+}
+
+final class neton.core.http/ControllerWireParameter { // neton.core.http/ControllerWireParameter|null[0]
+    constructor <init>(kotlin/String, kotlin/String, kotlin/String, kotlin/Boolean, kotlin/Boolean) // neton.core.http/ControllerWireParameter.<init>|<init>(kotlin.String;kotlin.String;kotlin.String;kotlin.Boolean;kotlin.Boolean){}[0]
+
+    final val hasDefault // neton.core.http/ControllerWireParameter.hasDefault|{}hasDefault[0]
+        final fun <get-hasDefault>(): kotlin/Boolean // neton.core.http/ControllerWireParameter.hasDefault.<get-hasDefault>|<get-hasDefault>(){}[0]
+    final val name // neton.core.http/ControllerWireParameter.name|{}name[0]
+        final fun <get-name>(): kotlin/String // neton.core.http/ControllerWireParameter.name.<get-name>|<get-name>(){}[0]
+    final val nullable // neton.core.http/ControllerWireParameter.nullable|{}nullable[0]
+        final fun <get-nullable>(): kotlin/Boolean // neton.core.http/ControllerWireParameter.nullable.<get-nullable>|<get-nullable>(){}[0]
+    final val source // neton.core.http/ControllerWireParameter.source|{}source[0]
+        final fun <get-source>(): kotlin/String // neton.core.http/ControllerWireParameter.source.<get-source>|<get-source>(){}[0]
+    final val type // neton.core.http/ControllerWireParameter.type|{}type[0]
+        final fun <get-type>(): kotlin/String // neton.core.http/ControllerWireParameter.type.<get-type>|<get-type>(){}[0]
+
+    final fun component1(): kotlin/String // neton.core.http/ControllerWireParameter.component1|component1(){}[0]
+    final fun component2(): kotlin/String // neton.core.http/ControllerWireParameter.component2|component2(){}[0]
+    final fun component3(): kotlin/String // neton.core.http/ControllerWireParameter.component3|component3(){}[0]
+    final fun component4(): kotlin/Boolean // neton.core.http/ControllerWireParameter.component4|component4(){}[0]
+    final fun component5(): kotlin/Boolean // neton.core.http/ControllerWireParameter.component5|component5(){}[0]
+    final fun copy(kotlin/String = ..., kotlin/String = ..., kotlin/String = ..., kotlin/Boolean = ..., kotlin/Boolean = ...): neton.core.http/ControllerWireParameter // neton.core.http/ControllerWireParameter.copy|copy(kotlin.String;kotlin.String;kotlin.String;kotlin.Boolean;kotlin.Boolean){}[0]
+    final fun equals(kotlin/Any?): kotlin/Boolean // neton.core.http/ControllerWireParameter.equals|equals(kotlin.Any?){}[0]
+    final fun hashCode(): kotlin/Int // neton.core.http/ControllerWireParameter.hashCode|hashCode(){}[0]
+    final fun toString(): kotlin/String // neton.core.http/ControllerWireParameter.toString|toString(){}[0]
 }
 
 final class neton.core.http/CookieResolver : neton.core.http/ParameterResolver { // neton.core.http/CookieResolver|null[0]

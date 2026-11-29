@@ -23,6 +23,28 @@ import kotlin.test.assertTrue
  */
 @OptIn(ExperimentalCompilerApi::class)
 class ControllerProcessorDiagnosticsTest {
+    @Test fun foreignAnnotationsDoNotChangeRoutesBindingsOrAuthorization() {
+        val compiled = compile("""
+            @foreign.Get("/not-a-route") fun hidden() = Unit
+            @Get("/real") @foreign.Permission("not-a-permission")
+            fun real(@foreign.QueryParam("wrong") id: Long) = id
+        """)
+        assertFalse(compiled.result.messages.lineSequence().any { it.startsWith("e: [ksp]") }, compiled.result.messages)
+        assertContains(compiled.generatedSource, "pattern = \"/fixture/real\"")
+        assertContains(compiled.generatedSource, "args.first(\"id\")")
+        assertContains(compiled.generatedSource, "permission = null")
+        assertFalse("not-a-route" in compiled.generatedSource)
+        assertFalse("wrong" in compiled.generatedSource)
+    }
+
+    @Test fun ambiguousAnnotationsDoNotSilentlyChooseARouteOrBinder() {
+        assertRejected("""@Get("/read") @Post("/write") fun both() = Unit""", "NETON_HTTP_AMBIGUOUS_ROUTE")
+        assertRejected("""@Get("/{id}") fun both(@PathVariable @QueryParam("key") id: Long) = id""",
+            "NETON_HTTP_AMBIGUOUS_PARAMETER")
+        assertRejected("""@Post("/write") fun both(@neton.core.annotations.Body first: Payload, second: Payload) = Unit""",
+            "multiple body candidates: first, second")
+    }
+
     @Test fun websocketSignatureIsChecked() {
         assertRejected("@neton.websocket.annotations.WebSocket(\"/ws\") fun socket(session: neton.websocket.WebSocketSession) {}", "requires suspend")
         assertRejected("@neton.websocket.annotations.WebSocket(\"/ws\") suspend fun socket() {}", "exactly one")
@@ -56,6 +78,7 @@ class ControllerProcessorDiagnosticsTest {
         annotation class Controller(val value: String = "")
         annotation class Get(val value: String = "")
         annotation class Post(val value: String = "")
+        annotation class Body
         annotation class PathVariable(val value: String = "")
         annotation class QueryParam(val value: String = "")
         """.trimIndent(),
@@ -110,6 +133,12 @@ class ControllerProcessorDiagnosticsTest {
         )
         val compilation = KotlinCompilation().apply {
             sources = listOf(httpAnnotations, cacheAnnotations, lockAnnotation, websocketApi,
+                SourceFile.kotlin("ForeignAnnotations.kt", """
+                    package foreign
+                    annotation class Get(val value: String)
+                    annotation class QueryParam(val value: String)
+                    annotation class Permission(val value: String)
+                """.trimIndent()),
                 SourceFile.kotlin("WebSocketAnnotation.kt", """
                     package neton.websocket.annotations
                     import neton.websocket.InboundPolicy

@@ -28,9 +28,15 @@ kotlin {
         dependencies {
             implementation(project(":neton-core"))
             implementation(project(":neton-database"))
+            implementation(libs.kotlinx.serialization.json)
             implementation(project(":examples:ksp-incremental:billing"))
         }
     }
 }
 dependencies { add("ksp$capital", project(":neton-ksp")) }
 ksp { arg("neton.modules", "billing,catalog") }
+
+extra["contractLinkTask"] = "linkReleaseExecutable$capital"
+extra["contractLinkConfiguration"] = "${gateTarget}CompileKlibraries"
+extra["contractLinkTarget"] = gateTarget
+apply(from = rootProject.file("gradle/contract-link-inventory.gradle"))

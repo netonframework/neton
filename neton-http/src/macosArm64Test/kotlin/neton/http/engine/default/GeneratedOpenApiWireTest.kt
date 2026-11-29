@@ -1,0 +1,93 @@
+@file:OptIn(kotlinx.cinterop.ExperimentalForeignApi::class, neton.core.annotations.InternalNetonApi::class)
+
+package neton.http.engine.default
+
+import kotlinx.coroutines.runBlocking
+import kotlinx.cinterop.toKString
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonObject
+import neton.core.component.NetonContext
+import neton.core.interfaces.ConfiguredRouteGroups
+import neton.core.interfaces.RequestEngine
+import neton.core.interfaces.RouteDefinition
+import neton.core.interfaces.RouteGroupMounts
+import neton.core.interfaces.RouteGroupSecurityConfigs
+import neton.core.module.ContractRouteContributor
+import neton.core.module.ModuleInitializer
+import neton.http.adapter.OpenApiProfile
+import neton.http.adapter.assembleOpenApi
+import neton.module.billing.generated.BillingModuleManifest
+import platform.posix.fclose
+import platform.posix.fopen
+import platform.posix.fputs
+import platform.posix.getenv
+import platform.posix.system
+import kotlin.test.Test
+import kotlin.test.assertEquals
+
+class GeneratedOpenApiWireTest {
+    @Test
+    fun generatedCrossModuleContractAgreesWithTheLiveRequestValidatorAndCodec() = runBlocking {
+        val registered = mutableListOf<RouteDefinition>()
+        BillingModuleManifest.initialize(NetonContext(emptyArray()).apply {
+            bind(RequestEngine::class, object : RequestEngine {
+                override fun registerRoute(route: RouteDefinition) { registered += route }
+                override fun getRoutes() = registered.toList()
+            })
+        })
+        val buildOnly = object : ModuleInitializer, ContractRouteContributor by BillingModuleManifest {
+            override val moduleId = BillingModuleManifest.moduleId
+            override fun initialize(ctx: NetonContext) = error("must not start a runtime module for export")
+        }
+        val document = assembleOpenApi("Billing", "1", listOf(buildOnly), OpenApiProfile(
+            ConfiguredRouteGroups(emptySet()), RouteGroupMounts(emptyMap()), RouteGroupSecurityConfigs(emptyMap()),
+            securityEnabled = false,
+        ))
+        val post = document.field("paths").field("/billing").field("post")
+        val request = post.field("requestBody").field("content").field("application/json").field("schema")
+        assertEquals(JsonPrimitive(1), request.field("properties").field("count")["minimum"])
+        val response = post.field("responses").field("200").field("content").field("application/json").field("schema")
+        assertEquals(JsonPrimitive("string"), response.field("properties").field("data")
+            .field("properties").field("receipt_id")["type"])
+
+        val server = startServer(registered)
+        try {
+            getenv("NETON_OPENAPI_EXTERNAL_DIR")?.toKString()?.let { directory ->
+                write("$directory/openapi.json", document.toString())
+                write("$directory/port", server.port.toString())
+                assertEquals(0, system("python3 \"\$NETON_OPENAPI_EXTERNAL_HARNESS\""))
+            }
+            val client = RawClient(server.port)
+            try {
+                for ((count, expectedStatus) in listOf(0 to 400, 1 to 200)) {
+                    val body = """{"count":$count}"""
+                    client.send("POST /billing HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n" +
+                        "Content-Length: ${body.length}\r\n\r\n$body")
+                    val received = client.readResponse()
+                    assertEquals(expectedStatus, received.status)
+                    if (expectedStatus == 200) {
+                        val data = Json.parseToJsonElement(received.text).jsonObject.field("data")
+                        assertEquals(JsonPrimitive("new"), data["receipt_id"])
+                        assertEquals(JsonPrimitive(count), data["count"])
+                    }
+                }
+            } finally {
+                client.close()
+            }
+        } finally {
+            server.stop()
+        }
+    }
+
+    private fun kotlinx.serialization.json.JsonObject.field(name: String) = getValue(name).jsonObject
+
+    private fun write(path: String, value: String) {
+        val file = checkNotNull(fopen(path, "w")) { "Cannot write external contract fixture" }
+        try {
+            check(fputs(value, file) >= 0)
+        } finally {
+            check(fclose(file) == 0)
+        }
+    }
+}

@@ -53,6 +53,13 @@ val unreleasedProjects = setOf("neton-durable", "neton-saga")
 extra["neton.unreleasedProjects"] = unreleasedProjects
 
 subprojects {
+    plugins.withId("org.jetbrains.kotlin.multiplatform") {
+        extensions.configure<org.jetbrains.kotlin.gradle.dsl.KotlinMultiplatformExtension> {
+            targets.withType(org.jetbrains.kotlin.gradle.plugin.mpp.KotlinNativeTarget::class.java).configureEach {
+                compilerOptions.freeCompilerArgs.add("-Xklib-relative-path-base=${rootProject.projectDir.invariantSeparatorsPath}")
+            }
+        }
+    }
     configurations.configureEach {
         resolutionStrategy.eachDependency {
             require(!requested.name.contains("openssl3", ignoreCase = true) &&

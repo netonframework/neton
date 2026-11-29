@@ -12,6 +12,7 @@ class ControllerProcessor(
 ) : SymbolProcessor {
 
     private val moduleId: String? = options["neton.moduleId"]?.takeIf { it.isNotBlank() }
+    private val contractMetadata = options["neton.contractMetadata"] == "true"
 
     // 注解的完全限定名称 - 不再直接依赖类
     private val controllerAnnotationName = "neton.core.annotations.Controller"
@@ -65,7 +66,7 @@ class ControllerProcessor(
                     val ownerName = owner?.qualifiedName?.asString()
                     val inController = ownerName != null && ownerName in controllerNames
                     // Controller 里的普通辅助方法同样不会被织入：代码生成只走带 HTTP 注解的方法
-                    val isRoute = function.annotations.any { httpAnnotations.containsKey(it.shortName.asString()) }
+                    val isRoute = function.annotations.any { it.routeMethod() != null }
                     if (inController && isRoute) return@forEach
 
                     val reason = if (inController) {
@@ -110,8 +111,8 @@ class ControllerProcessor(
         )
 
         OutputStreamWriter(file).use { writer ->
-            writer.write(
-                """
+                writer.write(
+                    """
                 package $generatedPkg
 
                 import neton.core.interfaces.RequestEngine
@@ -132,25 +133,20 @@ class ControllerProcessor(
 
             // 控制器使用全限定名实例化，不生成 import（避免不同包同名类冲突）
             // 收集 Body 参数类型（@Body 或约定推断的 POST/PUT/PATCH 复杂类型）
-            val bodyMethods = setOf("Post", "Put", "Patch")
-            val simpleTypes =
-                setOf("kotlin.String", "kotlin.Int", "kotlin.Long", "kotlin.Boolean", "kotlin.Double", "kotlin.Float")
-            val contextTypes = setOf(
-                "neton.core.http.HttpContext",
-                "neton.core.http.Ctx",
-                "neton.core.http.HttpRequest",
-                "neton.core.http.HttpResponse",
-                "neton.core.http.HttpSession",
-                "neton.core.interfaces.Identity"
-            )
             val bodyParamTypes = controllers.flatMap { c ->
-                c.getAllFunctions().flatMap { f ->
-                    val isBodyMethod = f.annotations.any { bodyMethods.contains(it.shortName.asString()) }
-                    f.parameters.filter { p ->
-                        val typeName = p.type.resolve().declaration.qualifiedName?.asString() ?: return@filter false
-                        p.annotations.any { it.shortName.asString() == "Body" } ||
-                                (isBodyMethod && !simpleTypes.contains(typeName) && !contextTypes.contains(typeName))
-                    }.mapNotNull { it.type.resolve().declaration.qualifiedName?.asString() }
+                val base = controllerPath(c)
+                c.getAllFunctions().flatMap routes@{ f ->
+                    val route = f.annotations.singleOrNull { it.routeMethod() != null } ?: return@routes emptyList()
+                    val method = checkNotNull(route.routeMethod())
+                    val placeholders = KeySourceResolver.placeholdersOf(routePath(base, route)).toSet()
+                    f.parameters.mapNotNull { p ->
+                        val type = p.type.resolve()
+                        val name = type.declaration.qualifiedName?.asString() ?: return@mapNotNull null
+                        name.takeIf {
+                            it !in unboundTypes && !isUploadFileList(type) &&
+                                parameterBinding(p, it, placeholders, method).source == BindingSource.BODY
+                        }
+                    }
                 }
             }.toSet()
             // 收集所有 import 到 Set 中去重
@@ -206,7 +202,7 @@ class ControllerProcessor(
             var hasNullableSerializableReturn = false
             controllers.forEach { c ->
                 c.getAllFunctions()
-                    .filter { f -> f.annotations.any { httpAnnotations.containsKey(it.shortName.asString()) } }
+                    .filter { f -> f.annotations.any { it.routeMethod() != null } }
                     .forEach { f ->
                         val rt = f.returnType?.resolve() ?: return@forEach
                         val expr = buildSerializerExpression(rt)
@@ -245,7 +241,9 @@ class ControllerProcessor(
  * 此文件由 Neton KSP 处理器自动生成，请勿手动编辑。
  * 包含 ${controllers.size} 个控制器的路由注册。
  */
-${if (moduleId != null) "internal object $generatedClassName {" else "object $generatedClassName : neton.core.module.ModuleInitializer {"}
+                ${if (moduleId != null) "internal object $generatedClassName {" else
+                    "object $generatedClassName : neton.core.module.ModuleInitializer" +
+                        (if (contractMetadata) ", neton.core.module.ContractRouteContributor" else "") + " {"}
 ${
                     if (hasSerializableReturn) """
     /**
@@ -276,6 +274,10 @@ ${
 
     override val stats: Map<String, Int> = mapOf("routes" to ${getTotalRouteCount(controllers)})
 
+    ${if (contractMetadata) """
+    override fun registerContractRoutes(engine: RequestEngine) = registerRoutes(engine, null)
+""" else ""}
+
     /**
      * 由应用入口显式传入：`Neton.run(args) { modules(GeneratedInitializer) }`。
      *
@@ -295,13 +297,15 @@ ${
     /**
      * 注册所有路由到请求引擎
      */
-    private fun registerRoutes(engine: RequestEngine, ctx: neton.core.component.NetonContext) {
+    ${if (contractMetadata && moduleId != null) "internal" else "private"} fun registerRoutes(
+        engine: RequestEngine, ctx: neton.core.component.NetonContext${if (contractMetadata) "?" else ""},
+    ) {
 """
             )
 
             // 为每个控制器生成路由注册代码
             controllers.forEach { controller ->
-                generateControllerRoutes(writer, controller, "ctx")
+                generateControllerRoutes(writer, controller, if (contractMetadata) "checkNotNull(ctx)" else "ctx")
             }
 
             writer.write(
@@ -365,9 +369,7 @@ ${
         val controllerInstantiation = buildControllerInstantiation(controller, ctxParam)
 
         // 获取控制器基础路径
-        val controllerBasePath = controller.annotations
-            .firstOrNull { it.shortName.asString() == "Controller" }
-            ?.arguments?.firstOrNull()?.value as? String ?: ""
+        val controllerBasePath = controllerPath(controller)
 
         writer.write(
             """
@@ -375,44 +377,36 @@ ${
 """
         )
 
-        controller.getAllFunctions()
-            .filter { f -> f.annotations.any { httpAnnotations.containsKey(it.shortName.asString()) } }
-            .forEach { function ->
-                val httpMethod = function.annotations
-                    .firstOrNull { httpAnnotations.containsKey(it.shortName.asString()) }
-                    ?.let { httpAnnotations[it.shortName.asString()] } ?: "GET"
-                checkBodyAmbiguity(controller, function, httpMethod)
-                generateRouteRegistration(writer, controller, function, controllerBasePath, controllerInstantiation)
+        for (function in controller.getAllFunctions()) {
+            val routes = function.annotations.filter { it.routeMethod() != null }.toList()
+            if (routes.isEmpty()) continue
+            if (routes.size > 1) {
+                val message = if (routes.any { it.qualifiedName() == WEBSOCKET_ANNOTATION }) {
+                    "Neton @WebSocket cannot be combined with an HTTP method annotation"
+                } else {
+                    "NETON_HTTP_AMBIGUOUS_ROUTE: declare exactly one HTTP method annotation per handler"
+                }
+                logger.error(message, function)
+                continue
             }
+            val route = routes.single()
+            generateRouteRegistration(writer, controller, function, route, controllerBasePath, controllerInstantiation)
+        }
     }
 
     private fun generateRouteRegistration(
         writer: OutputStreamWriter,
         controller: KSClassDeclaration,
         function: KSFunctionDeclaration,
+        httpAnnotation: KSAnnotation,
         controllerBasePath: String,
         controllerInstantiation: String = "${controller.qualifiedName!!.asString()}()"
     ) {
         val controllerName = controller.qualifiedName!!.asString()
         val methodName = function.simpleName.asString()
-        if (function.annotations.any { it.annotationType.resolve().declaration.qualifiedName?.asString() == "neton.websocket.annotations.WebSocket" } &&
-            function.annotations.count { httpAnnotations.containsKey(it.shortName.asString()) } != 1) {
-            logger.error("Neton @WebSocket cannot be combined with an HTTP method annotation", function)
-            return
-        }
-
-        // 获取 HTTP 注解信息
-        val httpAnnotation = function.annotations.first { annotation ->
-            httpAnnotations.containsKey(annotation.shortName.asString())
-        }
-
-        val httpMethod = httpAnnotations[httpAnnotation.shortName.asString()]!!
-        val websocket = httpAnnotation.annotationType.resolve().declaration.qualifiedName?.asString() == "neton.websocket.annotations.WebSocket"
+        val httpMethod = checkNotNull(httpAnnotation.routeMethod())
+        val websocket = httpAnnotation.qualifiedName() == WEBSOCKET_ANNOTATION
         if (websocket) {
-            if (function.annotations.count { httpAnnotations.containsKey(it.shortName.asString()) } != 1) {
-                logger.error("Neton @WebSocket cannot be combined with an HTTP method annotation", function)
-                return
-            }
             val sessions = function.parameters.filter { it.type.resolve().declaration.qualifiedName?.asString() == "neton.websocket.WebSocketSession" }
             if (Modifier.SUSPEND !in function.modifiers || sessions.size != 1 || sessions.single().type.resolve().isMarkedNullable ||
                 function.returnType?.resolve()?.declaration?.qualifiedName?.asString() != "kotlin.Unit") {
@@ -420,21 +414,14 @@ ${
                 return
             }
             if (function.annotations.any { it.shortName.asString() in setOf("Lock", "Cacheable", "CachePut", "CacheEvict") } ||
-                function.parameters.any { it.annotations.any { a -> a.shortName.asString() in setOf("Body", "FormParam") } ||
+                function.parameters.any { it.annotations.any { a -> a.isCoreAnnotation("Body") || a.isCoreAnnotation("FormParam") } ||
                     it.type.resolve().declaration.qualifiedName?.asString() in setOf("neton.core.http.HttpResponse", "neton.core.http.UploadFile", "neton.core.http.UploadFiles") }) {
                 logger.error("Neton @WebSocket does not support HTTP response/body bindings, caching or locks around the session", function)
                 return
             }
         }
-        val functionPath = httpAnnotation.arguments.firstOrNull()?.value as? String ?: ""
-        // 规范化路径：去掉多余尾斜杠，使 GET /api/products 可匹配（列表接口无尾斜杠）
-        val base = controllerBasePath.trimEnd('/').ifEmpty { "" }
-        val path = functionPath.trimEnd('/')
-        val fullPath = when {
-            base.isEmpty() -> path.ifEmpty { "/" }
-            path.isEmpty() -> base.let { if (it.startsWith("/")) it else "/$it" }
-            else -> listOf(base.trimStart('/'), path).joinToString("/").let { if (it.startsWith("/")) it else "/$it" }
-        }.replace("//", "/").ifEmpty { "/" }
+        val fullPath = routePath(controllerBasePath, httpAnnotation)
+        if (!validateParameterBindings(function, fullPath, httpMethod)) return
 
         val lockAnn = function.annotations.firstOrNull { it.shortName.asString() == "Lock" }
         val lockKeyExpr: String?
@@ -455,22 +442,22 @@ ${
             retryMs = 50L
         }
 
-        val allowAnonymous = function.annotations.any { it.shortName.asString() == "AllowAnonymous" } ||
-                controller.annotations.any { it.shortName.asString() == "AllowAnonymous" }
-        val requireAuth = function.annotations.any { it.shortName.asString() == "RequireAuth" } ||
-                controller.annotations.any { it.shortName.asString() == "RequireAuth" }
+        val allowAnonymous = function.annotations.any { it.isCoreAnnotation("AllowAnonymous") } ||
+                controller.annotations.any { it.isCoreAnnotation("AllowAnonymous") }
+        val requireAuth = function.annotations.any { it.isCoreAnnotation("RequireAuth") } ||
+                controller.annotations.any { it.isCoreAnnotation("RequireAuth") }
         // @FreshAuth: 类级或方法级（任一即生效）。Phase A dormant：只生成元数据，不影响运行时。
-        val freshAuth = function.annotations.any { it.shortName.asString() == "FreshAuth" } ||
-                controller.annotations.any { it.shortName.asString() == "FreshAuth" }
+        val freshAuth = function.annotations.any { it.isCoreAnnotation("FreshAuth") } ||
+                controller.annotations.any { it.isCoreAnnotation("FreshAuth") }
         // @Permission: 方法级覆盖类级，不允许多个（fail-fast）
-        val methodPermissions = function.annotations.filter { it.shortName.asString() == "Permission" }.toList()
+        val methodPermissions = function.annotations.filter { it.isCoreAnnotation("Permission") }.toList()
         if (methodPermissions.size > 1) {
             logger.error(
                 "Neton: Multiple @Permission annotations on ${controller.simpleName.asString()}#${function.simpleName.asString()} is not allowed. Use a single @Permission with a composite key like \"module:action\".",
                 function
             )
         }
-        val classPermissions = controller.annotations.filter { it.shortName.asString() == "Permission" }.toList()
+        val classPermissions = controller.annotations.filter { it.isCoreAnnotation("Permission") }.toList()
         if (classPermissions.size > 1) {
             logger.error(
                 "Neton: Multiple @Permission annotations on ${controller.simpleName.asString()} is not allowed.",
@@ -584,6 +571,11 @@ ${
         val returnType = function.returnType?.resolve()
         val serializerExpr = returnType?.let { buildSerializerExpression(it) }
         val isReturnNullable = returnType?.isMarkedNullable == true
+        val responseCodec = serializerExpr?.let { if (isReturnNullable) "$it.nullable" else it }
+        val wire = if (contractMetadata) controllerWireCode(function, fullPath, httpMethod,
+            returnType, responseCodec, lockAnn != null || cacheableAnn != null || cachePutAnn != null || cacheEvictAnn != null)
+            else null
+        val responseBinding = if (wire != null && responseCodec != null) "netonResponseSerializer" else responseCodec
 
         /**
          * 将控制器方法调用包装为 JsonContent（如果返回 @Serializable 类型）。
@@ -593,8 +585,7 @@ ${
          */
         fun wrapWithJsonContent(invokeExpr: String): String {
             return if (serializerExpr != null) {
-                val actualSerializer = if (isReturnNullable) "$serializerExpr.nullable" else serializerExpr
-                "val _r = $invokeExpr\n                        return JsonContent(responseJson.encodeToString($actualSerializer, _r))"
+                "val _r = $invokeExpr\n                        return JsonContent(responseJson.encodeToString($responseBinding, _r))"
             } else {
                 "return $invokeExpr"
             }
@@ -608,8 +599,7 @@ ${
             val innerBlock = when {
                 cacheBody != null -> cacheBody.replaceFirst("return ", "")
                 else -> if (serializerExpr != null) {
-                    val actualSerializer = if (isReturnNullable) "$serializerExpr.nullable" else serializerExpr
-                    "val _r = $innerInvoke\n                            JsonContent(responseJson.encodeToString($actualSerializer, _r))"
+                    "val _r = $innerInvoke\n                            JsonContent(responseJson.encodeToString($responseBinding, _r))"
                 } else {
                     innerInvoke
                 }
@@ -640,7 +630,9 @@ ${
             RouteDefinition(
                 pattern = ${kotlinString(fullPath)},
                 method = HttpMethod.$httpMethod,
-                handler = object : RouteHandler {
+                handler = object : RouteHandler${if (wire != null) ", neton.core.http.ControllerWireMetadata" else ""} {
+                    ${if (wire != null && responseCodec != null) "private val netonResponseSerializer get() = $responseCodec" else ""}
+                    ${wire.orEmpty()}
                     override suspend fun invoke(context: HttpContext, args: HandlerArgs): Any? {
                         val ctrl = $controllerInstantiation
                         $body
@@ -666,9 +658,7 @@ ${
         httpMethod: String,
         only: KSValueParameter? = null,
     ): String {
-        val pathParamNames = Regex("\\{([^}]+)\\}").findAll(fullPath).map { it.groupValues[1] }.toSet()
-        val bodyMethods = setOf("POST", "PUT", "PATCH")
-        val queryMethods = setOf("GET", "HEAD", "DELETE") + bodyMethods // POST 简单类型也走 query
+        val pathParamNames = KeySourceResolver.placeholdersOf(fullPath).toSet()
 
         return function.parameters.filter { only == null || it == only }.joinToString(", ") { param ->
             val paramName = param.name!!.asString()
@@ -703,46 +693,15 @@ ${
                 }
 
                 else -> {
-                    val pathVar = param.annotations.firstOrNull { it.shortName.asString() == "PathVariable" }
-                    val queryParam = param.annotations.firstOrNull { it.shortName.asString() == "QueryParam" }
-                    val query = param.annotations.firstOrNull { it.shortName.asString() == "Query" }
-                    val bodyAnn = param.annotations.firstOrNull { it.shortName.asString() == "Body" }
-                    val header = param.annotations.firstOrNull { it.shortName.asString() == "Header" }
-                    val cookie = param.annotations.firstOrNull { it.shortName.asString() == "Cookie" }
-                    val formParam = param.annotations.firstOrNull { it.shortName.asString() == "FormParam" }
-                    val authPrincipal =
-                        param.annotations.firstOrNull { it.shortName.asString() == "CurrentUser" || it.shortName.asString() == "AuthenticationPrincipal" }
+                    val binding = parameterBinding(param, paramType, pathParamNames, httpMethod)
+                    val actualParamName = binding.name
 
-                    val (actualParamName, isBody) = when {
-                        pathVar != null -> ((pathVar.arguments.firstOrNull()?.value as? String)
-                            ?.takeIf { it.isNotEmpty() } ?: paramName) to false
-                        queryParam != null -> (queryParam.arguments.firstOrNull()?.value as? String
-                            ?: paramName) to false
-
-                        query != null -> ((query.arguments.firstOrNull()?.value as? String)?.takeIf { it.isNotEmpty() }
-                            ?: paramName) to false
-
-                        bodyAnn != null -> "body" to true
-                        header != null -> (header.arguments.firstOrNull()?.value as? String ?: paramName) to false
-                        cookie != null -> (cookie.arguments.firstOrNull()?.value as? String ?: paramName) to false
-                        formParam != null -> (formParam.arguments.firstOrNull()?.value as? String ?: paramName) to false
-                        authPrincipal != null -> "identity" to false
-                        else -> {
-                            // 约定推断（规范 v1.0.1）
-                            val isSimple = paramType in SIMPLE_TYPES
-                            when {
-                                paramName in pathParamNames -> paramName to false
-                                bodyMethods.contains(httpMethod) && !isSimple -> "body" to true
-                                else -> paramName to false // query
-                            }
-                        }
-                    }
-
-                    when {
-                        isBody -> {
-                            val typeName = paramType.substringAfterLast('.')
+                    when (binding.source) {
+                        BindingSource.BODY -> {
                             val resolvedType = param.type.resolve()
-                            val bodySerializerExpr = buildSerializerExpression(resolvedType) ?: "$typeName.serializer()"
+                            val bodySerializerExpr = if (contractMetadata && only == null) {
+                                "netonRequestSerializer"
+                            } else requestCodec(resolvedType)
                             // path="\$" in generated source → literal "$" in JSON (Kotlin string escape)
                             """run {
                                 val ct = context.request.contentType?.lowercase() ?: ""
@@ -758,13 +717,13 @@ ${
                             }"""
                         }
 
-                        header != null -> {
-                            val h = header.arguments.firstOrNull()?.value as? String ?: paramName
+                        BindingSource.HEADER -> {
+                            val h = actualParamName
                             if (isNullable) "context.request.header(\"$h\")" else "context.request.header(\"$h\") ?: \"\""
                         }
 
-                        cookie != null -> {
-                            val c = cookie.arguments.firstOrNull()?.value as? String ?: paramName
+                        BindingSource.COOKIE -> {
+                            val c = actualParamName
                             if (isNullable) "context.request.cookie(\"$c\")?.value" else "(context.request.cookie(\"$c\")?.value ?: throw ValidationException(listOf(ValidationError.of(\"$c\", \"REQUIRED\"))))"
                         }
 
@@ -775,70 +734,132 @@ ${
         }
     }
 
-    /** 歧义检测：多 Body 候选 → 编译失败 */
-    private fun checkBodyAmbiguity(
-        controller: KSClassDeclaration,
-        function: KSFunctionDeclaration,
-        httpMethod: String
-    ) {
-        val bodyMethods = setOf("POST", "PUT", "PATCH")
-        val noBodyMethods = setOf("GET", "HEAD", "DELETE")
-        val explicitBody = mutableListOf<KSValueParameter>()
-        val implicitBodyCandidates = mutableListOf<KSValueParameter>()
+    private enum class BindingSource { PATH, QUERY, BODY, HEADER, COOKIE, FORM, PRINCIPAL }
 
+    private fun requestCodec(type: KSType): String =
+        buildSerializerExpression(type) ?: "${type.declaration.simpleName.asString()}.serializer()"
+
+    private fun controllerWireCode(
+        function: KSFunctionDeclaration, path: String, method: String, result: KSType?, responseCodec: String?,
+        dynamic: Boolean,
+    ): String {
+        val placeholders = KeySourceResolver.placeholdersOf(path).toSet()
+        val parameters = mutableListOf<String>()
+        var input: KSType? = null
+        var unsupported: String? = if (dynamic) "cache or lock middleware" else null
         for (param in function.parameters) {
-            val typeName = param.type.resolve().declaration.qualifiedName?.asString() ?: "kotlin.Any"
-            val hasBody = param.annotations.any { it.shortName.asString() == "Body" }
-            val hasExplicit = param.annotations.any {
-                it.shortName.asString() in listOf(
-                    "QueryParam",
-                    "Query",
-                    "FormParam",
-                    "Header",
-                    "Cookie",
-                    "PathVariable"
-                )
+            val type = param.type.resolve()
+            val name = type.declaration.qualifiedName?.asString() ?: "kotlin.Any"
+            if (name in unboundTypes || isUploadFileList(type)) {
+                unsupported = "injected request, identity or upload"
+                continue
             }
-            val isCtx = typeName in setOf(
-                "neton.core.http.HttpContext", "neton.core.http.Ctx", "neton.core.http.HttpRequest",
-                "neton.core.http.HttpResponse", "neton.core.http.HttpSession", "neton.core.interfaces.Identity",
-                "neton.core.http.UploadFile", "neton.core.http.UploadFiles"
-            )
-            val isComplex = typeName !in SIMPLE_TYPES && typeName != "kotlin.collections.List" && !isCtx
-
-            when {
-                hasBody -> {
-                    if (noBodyMethods.contains(httpMethod)) {
-                        logger.error(
-                            "Neton: GET/DELETE/HEAD with @Body is not allowed. Use POST/PUT or query params.",
-                            param
-                        )
-                    }
-                    explicitBody.add(param)
-                }
-
-                bodyMethods.contains(httpMethod) && isComplex && !hasExplicit -> implicitBodyCandidates.add(param)
+            val binding = parameterBinding(param, name, placeholders, method)
+            if (binding.source == BindingSource.BODY) input = type else {
+                parameters += "neton.core.http.ControllerWireParameter(${kotlinString(binding.source.name)}, " +
+                    "${kotlinString(binding.name)}, ${kotlinString(name)}, ${type.isMarkedNullable}, ${param.hasDefault})"
             }
         }
+        val requestSerializer = input?.let { "private val netonRequestSerializer get() = ${requestCodec(it)}" }.orEmpty()
+        if (input != null && !canDescribeJsonCodec(input)) unsupported = "unverified request serializer"
+        if (result == null || (result.declaration.qualifiedName?.asString() != "kotlin.Unit" &&
+                (responseCodec == null || !canDescribeJsonCodec(result)))) unsupported = "unverified response serializer"
+        val validator = input?.let(::bodyValidator)
+        val bounds = if (unsupported == null && validator?.perElement == false)
+            "neton.core.http.ControllerWireBounds.from(${validator.reference})" else "null"
+        val inputDescriptor = if (input != null && unsupported == null) "netonRequestSerializer.descriptor" else "null"
+        val outputDescriptor = if (responseCodec != null && unsupported == null) "netonResponseSerializer.descriptor" else "null"
+        return """$requestSerializer
+                    override fun wireMetadata() = neton.core.http.ControllerWire(
+                        listOf(${parameters.joinToString()}), $inputDescriptor, ${validator?.reference?.let(::kotlinString) ?: "null"},
+                        $bounds, $outputDescriptor, ${unsupported?.let(::kotlinString) ?: "null"},
+                    )"""
+    }
 
-        when {
-            explicitBody.size > 1 -> logger.error(
-                "Neton binding ambiguity: multiple @Body parameters in ${controller.simpleName.asString()}#${function.simpleName.asString()}. " +
-                        "Fix: use a single request DTO.", function
-            )
+    private fun controllerPath(controller: KSClassDeclaration): String =
+        controller.annotations.firstOrNull { it.isCoreAnnotation("Controller") }
+            ?.arguments?.firstOrNull()?.value as? String ?: ""
 
-            explicitBody.isEmpty() && implicitBodyCandidates.size > 1 -> logger.error(
-                "Neton binding ambiguity: multiple body candidates in ${controller.simpleName.asString()}#${function.simpleName.asString()}. " +
-                        "Candidates: ${
-                            implicitBodyCandidates.joinToString {
-                                "${
-                                    it.type.resolve().toString().substringAfterLast('.')
-                                } ${it.name!!.asString()}"
-                            }
-                        }. " +
-                        "Fix: annotate body with @Body, or others with @Query/@Form/@Header/@Cookie.", function
-            )
+    private fun routePath(controllerPath: String, route: KSAnnotation): String {
+        val base = controllerPath.trimEnd('/')
+        val path = (route.arguments.firstOrNull()?.value as? String).orEmpty().trimEnd('/')
+        return when {
+            base.isEmpty() -> path.ifEmpty { "/" }
+            path.isEmpty() -> if (base.startsWith("/")) base else "/$base"
+            else -> "/${base.trimStart('/')}/$path"
+        }.replace("//", "/").ifEmpty { "/" }
+    }
+
+    private data class ParameterBinding(val source: BindingSource, val name: String)
+
+    private val bindingNames = setOf(
+        "PathVariable", "QueryParam", "Query", "Body", "Header", "Cookie", "FormParam",
+        "CurrentUser", "AuthenticationPrincipal",
+    ).mapTo(hashSetOf()) { CORE_ANNOTATIONS + it }
+    private val bodyMethods = setOf("POST", "PUT", "PATCH")
+    private val unboundTypes = setOf(
+        "neton.core.http.HttpContext", "neton.core.http.Ctx", "neton.core.http.HttpRequest",
+        "neton.core.http.HttpResponse", "neton.core.http.HttpSession", "neton.core.interfaces.Identity",
+        "neton.core.http.UploadFile", "neton.core.http.UploadFiles", "neton.websocket.WebSocketSession",
+    )
+
+    private fun KSValueParameter.bindingAnnotations() =
+        annotations.filter { it.qualifiedName() in bindingNames }.toList()
+
+    private fun parameterBinding(
+        param: KSValueParameter, type: String, placeholders: Set<String>, method: String,
+    ): ParameterBinding {
+        val name = param.name!!.asString()
+        val annotation = param.bindingAnnotations().singleOrNull()
+        val alias = annotation?.arguments?.firstOrNull()?.value as? String
+        return when (annotation?.qualifiedName()?.removePrefix(CORE_ANNOTATIONS)) {
+            "PathVariable" -> ParameterBinding(BindingSource.PATH, alias?.ifEmpty { name } ?: name)
+            "Query" -> ParameterBinding(BindingSource.QUERY, alias?.ifEmpty { name } ?: name)
+            "QueryParam" -> ParameterBinding(BindingSource.QUERY, alias ?: name)
+            "Body" -> ParameterBinding(BindingSource.BODY, "body")
+            "Header" -> ParameterBinding(BindingSource.HEADER, alias ?: name)
+            "Cookie" -> ParameterBinding(BindingSource.COOKIE, alias ?: name)
+            "FormParam" -> ParameterBinding(BindingSource.FORM, alias ?: name)
+            "CurrentUser", "AuthenticationPrincipal" -> ParameterBinding(BindingSource.PRINCIPAL, "identity")
+            else -> when {
+                name in placeholders -> ParameterBinding(BindingSource.PATH, name)
+                method in bodyMethods && type !in SIMPLE_TYPES -> ParameterBinding(BindingSource.BODY, "body")
+                else -> ParameterBinding(BindingSource.QUERY, name)
+            }
         }
+    }
+
+    private fun isUploadFileList(type: KSType): Boolean =
+        type.declaration.qualifiedName?.asString() == "kotlin.collections.List" &&
+            type.arguments.firstOrNull()?.type?.resolve()?.declaration?.qualifiedName?.asString() == "neton.core.http.UploadFile"
+
+    private fun validateParameterBindings(
+        function: KSFunctionDeclaration, fullPath: String, httpMethod: String,
+    ): Boolean {
+        val placeholders = KeySourceResolver.placeholdersOf(fullPath).toSet()
+        val bodies = mutableListOf<String>()
+        var valid = true
+        for (param in function.parameters) {
+            if (param.bindingAnnotations().size > 1) {
+                logger.error("NETON_HTTP_AMBIGUOUS_PARAMETER: '${param.name?.asString()}' has conflicting binding annotations", param)
+                valid = false
+                continue
+            }
+            val type = param.type.resolve()
+            val name = type.declaration.qualifiedName?.asString() ?: "kotlin.Any"
+            if (name in unboundTypes || isUploadFileList(type)) continue
+            if (parameterBinding(param, name, placeholders, httpMethod).source != BindingSource.BODY) continue
+            bodies += param.name!!.asString()
+            if (httpMethod in setOf("GET", "HEAD", "DELETE")) {
+                logger.error("Neton: GET/DELETE/HEAD with @Body is not allowed. Use POST/PUT or query params.", param)
+                valid = false
+            }
+        }
+        if (bodies.size > 1) {
+            logger.error("Neton binding ambiguity: multiple body candidates: ${bodies.joinToString()}", function)
+            valid = false
+        }
+        return valid
     }
 
     private val SIMPLE_TYPES = setOf(
@@ -862,23 +883,66 @@ ${
      * 不查运行期注册表——注册表曾是「先装的模块赢」的 bindIfAbsent，后装模块的 DTO 查不到校验器就被静默跳过。
      * 引用不到（校验器没生成）就编译失败，所以不存在「有约束却没校验」的运行时路径。
      */
+    private data class BodyValidator(val reference: String, val perElement: Boolean)
+
+    private fun bodyValidator(type: KSType): BodyValidator? {
+        val decl = type.declaration as? KSClassDeclaration ?: return null
+        val perElement = decl.qualifiedName?.asString() in neton.ksp.validation.VALIDATABLE_COLLECTIONS
+        val validated = if (perElement) type.arguments.firstOrNull()?.type?.resolve() ?: return null
+            else type.makeNotNullable()
+        val ref = neton.ksp.validation.validatorRefFor(resolver, validated) ?: return null
+        return BodyValidator(ref, perElement)
+    }
+
     private fun bodyValidation(type: KSType): String {
-        val decl = type.declaration as? KSClassDeclaration ?: return ""
-        val qualified = decl.qualifiedName?.asString()
-        if (qualified in neton.ksp.validation.VALIDATABLE_COLLECTIONS) {
-            val element = type.arguments.firstOrNull()?.type?.resolve() ?: return ""
-            val ref = neton.ksp.validation.validatorRefFor(resolver, element) ?: return ""
+        val validator = bodyValidator(type) ?: return ""
+        val ref = validator.reference
+        if (validator.perElement) {
             return """run {
                                     val errors = mutableListOf<ValidationError>()
                                     body.forEachIndexed { _i, _item -> _item?.let { _x -> $ref.validate(_x).forEach { e -> errors += e.copy(path = "[" + _i + "]." + e.path) } } }
                                     if (errors.isNotEmpty()) throw ValidationException(errors)
                                 }"""
         }
-        val ref = neton.ksp.validation.validatorRefFor(resolver, type.makeNotNullable()) ?: return ""
         return if (type.isMarkedNullable) {
             "body?.let { _b -> $ref.validate(_b).takeIf { it.isNotEmpty() }?.let { throw ValidationException(it) } }"
         } else {
             "$ref.validate(body).takeIf { it.isNotEmpty() }?.let { throw ValidationException(it) }"
+        }
+    }
+
+    private fun canDescribeJsonCodec(type: KSType, path: Set<String> = emptySet()): Boolean {
+        val declaration = type.declaration as? KSClassDeclaration ?: return false
+        val name = declaration.qualifiedName?.asString() ?: return false
+        if (name in setOf("kotlin.String", "kotlin.Boolean", "kotlin.Int", "kotlin.Long")) return true
+        if (name in path || path.size >= 24 || type.arguments.isNotEmpty()) return false
+        val source = declaration.containingFile ?: return false
+        if (Modifier.DATA !in declaration.modifiers || source.annotations.any {
+                it.qualifiedName() in setOf("kotlinx.serialization.UseSerializers", "kotlinx.serialization.UseContextualSerialization")
+            }) return false
+        val serializable = declaration.annotations.singleOrNull {
+            it.qualifiedName() == "kotlinx.serialization.Serializable"
+        } ?: return false
+        if (serializable.arguments.any {
+                it.name?.asString() == "with" &&
+                    (it.value as? KSType)?.declaration?.qualifiedName?.asString() != "kotlinx.serialization.KSerializer"
+            }) return false
+        val constructor = declaration.primaryConstructor ?: return false
+        val properties = declaration.getAllProperties().toList()
+        if (properties.map { it.simpleName.asString() }.toSet() !=
+            constructor.parameters.mapNotNull { it.name?.asString() }.toSet()) return false
+        val allowed = setOf("kotlinx.serialization.SerialName", "kotlinx.serialization.Transient") +
+            neton.ksp.validation.VALIDATION_ANNOTATIONS
+        // A constrained property with an alias needs an explicit property-to-wire mapping.
+        val aliased = (constructor.parameters + properties).any { node ->
+            node.annotations.any { it.qualifiedName() == "kotlinx.serialization.SerialName" }
+        }
+        if (aliased && neton.ksp.validation.hasConstraints(declaration)) return false
+        return constructor.parameters.all { parameter ->
+            parameter.isVal && parameter.annotations.all { it.qualifiedName() in allowed }
+        } && properties.all { property ->
+            property.annotations.all { it.qualifiedName() in allowed } &&
+                canDescribeJsonCodec(property.type.resolve(), path + name)
         }
     }
 
@@ -1123,13 +1187,13 @@ ${
             val kotlinName = param.name?.asString() ?: return@mapNotNull null
             val resolved = param.type.resolve()
             fun aliasOf(annotationName: String): String? = param.annotations
-                .firstOrNull { it.shortName.asString() == annotationName }
+            .firstOrNull { it.isCoreAnnotation(annotationName) }
                 ?.arguments?.firstOrNull()?.value as? String
 
             KeySourceResolver.KeyParam(
                 kotlinName = kotlinName,
                 typeQualified = resolved.declaration.qualifiedName?.asString() ?: "kotlin.Any",
-                annotations = param.annotations.map { it.shortName.asString() }.toSet(),
+                annotations = param.bindingAnnotations().mapNotNull { it.qualifiedName()?.removePrefix(CORE_ANNOTATIONS) }.toSet(),
                 pathVariableAlias = aliasOf("PathVariable"),
                 queryParamAlias = aliasOf("QueryParam"),
                 queryAlias = aliasOf("Query"),
@@ -1178,7 +1242,7 @@ ${
             controller.getAllFunctions()
                 .count { function ->
                     function.annotations.any { annotation ->
-                        httpAnnotations.containsKey(annotation.shortName.asString())
+                        annotation.routeMethod() != null
                     }
                 }
         }
@@ -1265,18 +1329,26 @@ ${
         }
     }
 
-    // HTTP 注解映射表
+    private fun KSAnnotation.routeMethod(): String? = httpAnnotations[qualifiedName()]
+
     private val httpAnnotations = mapOf(
-        "Get" to "GET",
-        "Post" to "POST",
-        "Put" to "PUT",
-        "Delete" to "DELETE",
-        "Patch" to "PATCH",
-        "Head" to "HEAD",
-        "Options" to "OPTIONS",
-        "WebSocket" to "GET",
+        "${CORE_ANNOTATIONS}Get" to "GET",
+        "${CORE_ANNOTATIONS}Post" to "POST",
+        "${CORE_ANNOTATIONS}Put" to "PUT",
+        "${CORE_ANNOTATIONS}Delete" to "DELETE",
+        "${CORE_ANNOTATIONS}Patch" to "PATCH",
+        "${CORE_ANNOTATIONS}Head" to "HEAD",
+        "${CORE_ANNOTATIONS}Options" to "OPTIONS",
+        WEBSOCKET_ANNOTATION to "GET",
     )
 }
+
+private const val CORE_ANNOTATIONS = "neton.core.annotations."
+private const val WEBSOCKET_ANNOTATION = "neton.websocket.annotations.WebSocket"
+
+private fun KSAnnotation.qualifiedName(): String? = annotationType.resolve().declaration.qualifiedName?.asString()
+
+private fun KSAnnotation.isCoreAnnotation(name: String): Boolean = qualifiedName() == CORE_ANNOTATIONS + name
 
 class ControllerProcessorProvider : SymbolProcessorProvider {
     override fun create(environment: SymbolProcessorEnvironment): SymbolProcessor {

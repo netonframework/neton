@@ -90,7 +90,9 @@ class ValidationProcessor(
                 packageName = model.packageName,
                 fileName = model.validatorSimpleName,
             )
-            OutputStreamWriter(file).use { ValidatorGenerator.generateFile(it, model) }
+            OutputStreamWriter(file).use {
+                ValidatorGenerator.generateFile(it, model, options["neton.contractMetadata"] == "true")
+            }
             generated += name
         }
         generatedCount += fresh.size

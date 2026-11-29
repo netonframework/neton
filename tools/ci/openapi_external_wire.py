@@ -1,0 +1,34 @@
+"""Validate and generate a client from the unmodified live Native test contract."""
+
+import json
+import os
+from pathlib import Path
+import subprocess
+
+
+root = Path(os.environ["NETON_OPENAPI_EXTERNAL_DIR"]).resolve()
+specification = root / "openapi.json"
+assert json.loads(specification.read_text())["openapi"] == "3.2.1"
+redocly = ["npm", "exec", "--yes", "--package=@redocly/cli@2.84.0", "--", "redocly"]
+
+
+def run(*args):
+    subprocess.run(args, cwd=root, check=True, timeout=90)
+
+
+run(*redocly, "lint", str(specification), "--extends=spec")
+run(*redocly, "generate-client", str(specification), "--output=client.ts",
+    f"--server-url=http://127.0.0.1:{int((root / 'port').read_text())}")
+run("npm", "exec", "--yes", "--package=typescript@5.9.3", "--", "tsc", "--strict",
+    "--noEmitOnError", "--target", "es2022", "--module", "es2022", "--outDir", "compiled", "client.ts")
+run("node", "--input-type=module", "-e", """
+  import assert from 'node:assert/strict';
+  import * as client from './compiled/client.js';
+  const operations = Object.keys(client).filter(key => /post.*billing/i.test(key));
+  assert.equal(operations.length, 1);
+  const response = await client[operations[0]]({body: {count: 1}});
+  assert.deepEqual(response.data, {receipt_id: 'new', count: 1});
+  await assert.rejects(() => client[operations[0]]({body: {count: 0}}),
+    error => error instanceof client.ApiError && error.status === 400);
+  console.log('NETON_OPENAPI_EXTERNAL_CLIENT_OK');
+""")

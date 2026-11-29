@@ -426,6 +426,37 @@ final class neton.http.adapter/BufferedHttpResponse { // neton.http.adapter/Buff
         final fun <get-upgrade>(): neton.core.http.upgrade/UpgradeDecision.Accept? // neton.http.adapter/BufferedHttpResponse.upgrade.<get-upgrade>|<get-upgrade>(){}[0]
 }
 
+final class neton.http.adapter/OpenApiProfile { // neton.http.adapter/OpenApiProfile|null[0]
+    constructor <init>(neton.core.interfaces/ConfiguredRouteGroups, neton.core.interfaces/RouteGroupMounts, neton.core.interfaces/RouteGroupSecurityConfigs, kotlin/Boolean, kotlin.collections/Map<kotlin/String, kotlinx.serialization.json/JsonObject> = ..., kotlin.collections/Map<neton.core.http/RouteEndpoint, kotlin.collections/List<kotlin.collections/Map<kotlin/String, kotlin.collections/List<kotlin/String>>>> = ..., kotlin.collections/Map<neton.core.http/RouteEndpoint, kotlin/String> = ...) // neton.http.adapter/OpenApiProfile.<init>|<init>(neton.core.interfaces.ConfiguredRouteGroups;neton.core.interfaces.RouteGroupMounts;neton.core.interfaces.RouteGroupSecurityConfigs;kotlin.Boolean;kotlin.collections.Map<kotlin.String,kotlinx.serialization.json.JsonObject>;kotlin.collections.Map<neton.core.http.RouteEndpoint,kotlin.collections.List<kotlin.collections.Map<kotlin.String,kotlin.collections.List<kotlin.String>>>>;kotlin.collections.Map<neton.core.http.RouteEndpoint,kotlin.String>){}[0]
+
+    final val exclusions // neton.http.adapter/OpenApiProfile.exclusions|{}exclusions[0]
+        final fun <get-exclusions>(): kotlin.collections/Map<neton.core.http/RouteEndpoint, kotlin/String> // neton.http.adapter/OpenApiProfile.exclusions.<get-exclusions>|<get-exclusions>(){}[0]
+    final val groupSecurity // neton.http.adapter/OpenApiProfile.groupSecurity|{}groupSecurity[0]
+        final fun <get-groupSecurity>(): neton.core.interfaces/RouteGroupSecurityConfigs // neton.http.adapter/OpenApiProfile.groupSecurity.<get-groupSecurity>|<get-groupSecurity>(){}[0]
+    final val groups // neton.http.adapter/OpenApiProfile.groups|{}groups[0]
+        final fun <get-groups>(): neton.core.interfaces/ConfiguredRouteGroups // neton.http.adapter/OpenApiProfile.groups.<get-groups>|<get-groups>(){}[0]
+    final val mounts // neton.http.adapter/OpenApiProfile.mounts|{}mounts[0]
+        final fun <get-mounts>(): neton.core.interfaces/RouteGroupMounts // neton.http.adapter/OpenApiProfile.mounts.<get-mounts>|<get-mounts>(){}[0]
+    final val securityBindings // neton.http.adapter/OpenApiProfile.securityBindings|{}securityBindings[0]
+        final fun <get-securityBindings>(): kotlin.collections/Map<neton.core.http/RouteEndpoint, kotlin.collections/List<kotlin.collections/Map<kotlin/String, kotlin.collections/List<kotlin/String>>>> // neton.http.adapter/OpenApiProfile.securityBindings.<get-securityBindings>|<get-securityBindings>(){}[0]
+    final val securityEnabled // neton.http.adapter/OpenApiProfile.securityEnabled|{}securityEnabled[0]
+        final fun <get-securityEnabled>(): kotlin/Boolean // neton.http.adapter/OpenApiProfile.securityEnabled.<get-securityEnabled>|<get-securityEnabled>(){}[0]
+    final val securitySchemes // neton.http.adapter/OpenApiProfile.securitySchemes|{}securitySchemes[0]
+        final fun <get-securitySchemes>(): kotlin.collections/Map<kotlin/String, kotlinx.serialization.json/JsonObject> // neton.http.adapter/OpenApiProfile.securitySchemes.<get-securitySchemes>|<get-securitySchemes>(){}[0]
+
+    final fun component1(): neton.core.interfaces/ConfiguredRouteGroups // neton.http.adapter/OpenApiProfile.component1|component1(){}[0]
+    final fun component2(): neton.core.interfaces/RouteGroupMounts // neton.http.adapter/OpenApiProfile.component2|component2(){}[0]
+    final fun component3(): neton.core.interfaces/RouteGroupSecurityConfigs // neton.http.adapter/OpenApiProfile.component3|component3(){}[0]
+    final fun component4(): kotlin/Boolean // neton.http.adapter/OpenApiProfile.component4|component4(){}[0]
+    final fun component5(): kotlin.collections/Map<kotlin/String, kotlinx.serialization.json/JsonObject> // neton.http.adapter/OpenApiProfile.component5|component5(){}[0]
+    final fun component6(): kotlin.collections/Map<neton.core.http/RouteEndpoint, kotlin.collections/List<kotlin.collections/Map<kotlin/String, kotlin.collections/List<kotlin/String>>>> // neton.http.adapter/OpenApiProfile.component6|component6(){}[0]
+    final fun component7(): kotlin.collections/Map<neton.core.http/RouteEndpoint, kotlin/String> // neton.http.adapter/OpenApiProfile.component7|component7(){}[0]
+    final fun copy(neton.core.interfaces/ConfiguredRouteGroups = ..., neton.core.interfaces/RouteGroupMounts = ..., neton.core.interfaces/RouteGroupSecurityConfigs = ..., kotlin/Boolean = ..., kotlin.collections/Map<kotlin/String, kotlinx.serialization.json/JsonObject> = ..., kotlin.collections/Map<neton.core.http/RouteEndpoint, kotlin.collections/List<kotlin.collections/Map<kotlin/String, kotlin.collections/List<kotlin/String>>>> = ..., kotlin.collections/Map<neton.core.http/RouteEndpoint, kotlin/String> = ...): neton.http.adapter/OpenApiProfile // neton.http.adapter/OpenApiProfile.copy|copy(neton.core.interfaces.ConfiguredRouteGroups;neton.core.interfaces.RouteGroupMounts;neton.core.interfaces.RouteGroupSecurityConfigs;kotlin.Boolean;kotlin.collections.Map<kotlin.String,kotlinx.serialization.json.JsonObject>;kotlin.collections.Map<neton.core.http.RouteEndpoint,kotlin.collections.List<kotlin.collections.Map<kotlin.String,kotlin.collections.List<kotlin.String>>>>;kotlin.collections.Map<neton.core.http.RouteEndpoint,kotlin.String>){}[0]
+    final fun equals(kotlin/Any?): kotlin/Boolean // neton.http.adapter/OpenApiProfile.equals|equals(kotlin.Any?){}[0]
+    final fun hashCode(): kotlin/Int // neton.http.adapter/OpenApiProfile.hashCode|hashCode(){}[0]
+    final fun toString(): kotlin/String // neton.http.adapter/OpenApiProfile.toString|toString(){}[0]
+}
+
 final class neton.http.client.sse/SseEvent { // neton.http.client.sse/SseEvent|null[0]
     constructor <init>(kotlin/String? = ..., kotlin/String? = ..., kotlin/String) // neton.http.client.sse/SseEvent.<init>|<init>(kotlin.String?;kotlin.String?;kotlin.String){}[0]
 
@@ -938,6 +969,7 @@ final fun (neton.core/Neton.LaunchBuilder).neton.http/http(kotlin/Function1<neto
 final fun (neton.http.adapter/BufferedHttpResponse).neton.http.conformance/toConformance(): neton.http.conformance/ConformanceResponse // neton.http.conformance/toConformance|toConformance@neton.http.adapter.BufferedHttpResponse(){}[0]
 final fun (neton.http.client/HttpClient.Companion).neton.http.client/create(kotlin/Function1<neton.http.client/HttpClientConfig, kotlin/Unit> = ...): neton.http.client/HttpClient // neton.http.client/create|create@neton.http.client.HttpClient.Companion(kotlin.Function1<neton.http.client.HttpClientConfig,kotlin.Unit>){}[0]
 final fun (neton.http.conformance/ConformanceRequest).neton.http.conformance/toBuffered(): neton.http.adapter/BufferedHttpRequest // neton.http.conformance/toBuffered|toBuffered@neton.http.conformance.ConformanceRequest(){}[0]
+final fun neton.http.adapter/assembleOpenApi(kotlin/String, kotlin/String, kotlin.collections/List<neton.core.module/ModuleInitializer>, neton.http.adapter/OpenApiProfile): kotlinx.serialization.json/JsonObject // neton.http.adapter/assembleOpenApi|assembleOpenApi(kotlin.String;kotlin.String;kotlin.collections.List<neton.core.module.ModuleInitializer>;neton.http.adapter.OpenApiProfile){}[0]
 final fun neton.http.client/systemHostResolver(): neton.http.client/HostResolver // neton.http.client/systemHostResolver|systemHostResolver(){}[0]
 final fun neton.http.mail/defaultSmtpTransport(): neton.http.mail/SmtpTransport // neton.http.mail/defaultSmtpTransport|defaultSmtpTransport(){}[0]
 final suspend fun (neton.core.http/HttpContext).neton.http.static/sendFile(kotlin/String, kotlin/String? = ...) // neton.http.static/sendFile|sendFile@neton.core.http.HttpContext(kotlin.String;kotlin.String?){}[0]

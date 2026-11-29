@@ -177,6 +177,25 @@ final class neton.routing/RoutingConfig { // neton.routing/RoutingConfig|null[0]
     final fun toString(): kotlin/String // neton.routing/RoutingConfig.toString|toString(){}[0]
 }
 
+final class neton.routing/RoutingContractProfile { // neton.routing/RoutingContractProfile|null[0]
+    constructor <init>(neton.core.interfaces/ConfiguredRouteGroups, neton.core.interfaces/RouteGroupMounts, neton.core.interfaces/RouteGroupSecurityConfigs) // neton.routing/RoutingContractProfile.<init>|<init>(neton.core.interfaces.ConfiguredRouteGroups;neton.core.interfaces.RouteGroupMounts;neton.core.interfaces.RouteGroupSecurityConfigs){}[0]
+
+    final val groups // neton.routing/RoutingContractProfile.groups|{}groups[0]
+        final fun <get-groups>(): neton.core.interfaces/ConfiguredRouteGroups // neton.routing/RoutingContractProfile.groups.<get-groups>|<get-groups>(){}[0]
+    final val mounts // neton.routing/RoutingContractProfile.mounts|{}mounts[0]
+        final fun <get-mounts>(): neton.core.interfaces/RouteGroupMounts // neton.routing/RoutingContractProfile.mounts.<get-mounts>|<get-mounts>(){}[0]
+    final val security // neton.routing/RoutingContractProfile.security|{}security[0]
+        final fun <get-security>(): neton.core.interfaces/RouteGroupSecurityConfigs // neton.routing/RoutingContractProfile.security.<get-security>|<get-security>(){}[0]
+
+    final fun component1(): neton.core.interfaces/ConfiguredRouteGroups // neton.routing/RoutingContractProfile.component1|component1(){}[0]
+    final fun component2(): neton.core.interfaces/RouteGroupMounts // neton.routing/RoutingContractProfile.component2|component2(){}[0]
+    final fun component3(): neton.core.interfaces/RouteGroupSecurityConfigs // neton.routing/RoutingContractProfile.component3|component3(){}[0]
+    final fun copy(neton.core.interfaces/ConfiguredRouteGroups = ..., neton.core.interfaces/RouteGroupMounts = ..., neton.core.interfaces/RouteGroupSecurityConfigs = ...): neton.routing/RoutingContractProfile // neton.routing/RoutingContractProfile.copy|copy(neton.core.interfaces.ConfiguredRouteGroups;neton.core.interfaces.RouteGroupMounts;neton.core.interfaces.RouteGroupSecurityConfigs){}[0]
+    final fun equals(kotlin/Any?): kotlin/Boolean // neton.routing/RoutingContractProfile.equals|equals(kotlin.Any?){}[0]
+    final fun hashCode(): kotlin/Int // neton.routing/RoutingContractProfile.hashCode|hashCode(){}[0]
+    final fun toString(): kotlin/String // neton.routing/RoutingContractProfile.toString|toString(){}[0]
+}
+
 final class neton.routing/RoutingRequestEngineAdapter : neton.core.interfaces/RequestEngine { // neton.routing/RoutingRequestEngineAdapter|null[0]
     constructor <init>(neton.routing.engine/RequestEngine) // neton.routing/RoutingRequestEngineAdapter.<init>|<init>(neton.routing.engine.RequestEngine){}[0]
 
@@ -199,6 +218,7 @@ final object neton.routing/ControllerRegistry { // neton.routing/ControllerRegis
 }
 
 final object neton.routing/RoutingComponent : neton.core.component/NetonComponent<neton.core.interfaces/RequestEngine> { // neton.routing/RoutingComponent|null[0]
+    final fun contractProfile(kotlin/Array<kotlin/String>): neton.routing/RoutingContractProfile // neton.routing/RoutingComponent.contractProfile|contractProfile(kotlin.Array<kotlin.String>){}[0]
     final fun defaultConfig(): neton.core.interfaces/RequestEngine // neton.routing/RoutingComponent.defaultConfig|defaultConfig(){}[0]
     final suspend fun init(neton.core.component/NetonContext, neton.core.interfaces/RequestEngine) // neton.routing/RoutingComponent.init|init(neton.core.component.NetonContext;neton.core.interfaces.RequestEngine){}[0]
 }

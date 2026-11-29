@@ -1,6 +1,7 @@
 plugins {
     alias(libs.plugins.kotlin.multiplatform)
     alias(libs.plugins.ksp)
+    alias(libs.plugins.kotlin.serialization)
 }
 
 repositories { mavenCentral() }
@@ -17,8 +18,15 @@ kotlin {
     }
     sourceSets.commonMain {
         kotlin.setSrcDirs(listOf(providers.gradleProperty("gate.billingSources").getOrElse("src/commonMain/kotlin")))
-        dependencies { implementation(project(":neton-core")) }
+        dependencies {
+            implementation(project(":neton-core"))
+            implementation(project(":neton-validation"))
+            implementation(libs.kotlinx.serialization.json)
+        }
     }
 }
 dependencies { add("ksp$capital", project(":neton-ksp")) }
-ksp { arg("neton.moduleId", "billing") }
+ksp {
+    arg("neton.moduleId", "billing")
+    arg("neton.contractMetadata", "true")
+}

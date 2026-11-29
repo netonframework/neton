@@ -24,3 +24,20 @@ build-cache restoration is disabled, and no clean occurs between stages.
 Generated files are outputs, never edited. Deletion must remove generated entity
 files and any aggregate references. Each stage executes the linked Native binary.
 An initial ABI dump is a review candidate, not an automatic stable API approval.
+
+### OpenAPI wire fixture
+
+On macOS arm64, run the cross-module Billing fixture with a fresh evidence directory:
+
+```sh
+python3 -B tools/ci/openapi_acceptance.py --output /new/absolute/evidence-directory
+```
+
+The gate runs a real loopback server, validates its unchanged OpenAPI 3.2.1
+description with Redocly CLI 2.84.0, and compiles the generated client using
+TypeScript 5.9.3. The client must observe both a valid response and a rejected
+request. The bundle binds the document to the selected Gradle artifacts and
+the actual test link inputs and executable. Verification requires an independent
+current link inventory and the expected outer bundle digest; the embedded
+inventory is not a trust anchor. This fixture does not replace the Native
+incremental gate above or certify arbitrary production profiles.
