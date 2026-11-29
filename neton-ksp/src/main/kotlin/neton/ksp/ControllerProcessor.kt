@@ -538,6 +538,8 @@ ${
             val protocols = (httpAnnotation.arguments.firstOrNull { it.name?.asString() == "subprotocols" }?.value as? List<*>)
                 .orEmpty().filterIsInstance<String>()
             val policy = httpAnnotation.arguments.firstOrNull { it.name?.asString() == "inboundPolicy" }?.enumName() ?: "BACKPRESSURE"
+            val auth = if (httpAnnotation.arguments.any { it.name?.asString() == "continuousAuthentication" && it.value == true })
+                ", continuousAuthentication = true" else ""
             fun quote(s: String) = "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"").replace("$", "\\$") + "\""
             val bindings = function.parameters.mapIndexedNotNull { i, p ->
                 if (p.type.resolve().declaration.qualifiedName?.asString() == "neton.websocket.WebSocketSession") null
@@ -552,7 +554,7 @@ ${
             handler = object : RouteHandler {
                 override suspend fun invoke(context: HttpContext, args: HandlerArgs): Any? = error("Upgrade required")
             },
-            upgrade = neton.websocket.preparedWebSocketEndpoint(listOf(${protocols.joinToString(", ") { quote(it) }}), inboundPolicy = neton.websocket.InboundPolicy.$policy) { context, args ->
+            upgrade = neton.websocket.preparedWebSocketEndpoint(listOf(${protocols.joinToString(", ") { quote(it) }}), inboundPolicy = neton.websocket.InboundPolicy.$policy$auth) { context, args ->
                 val ctrl = $controllerInstantiation
                 $bindings
                 val runSession: suspend (neton.websocket.WebSocketSession) -> Unit = { session -> ctrl.$methodName($arguments) }

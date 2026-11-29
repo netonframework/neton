@@ -9,9 +9,15 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.selects.onTimeout
+import kotlinx.coroutines.sync.withPermit
 import neton.websocket.spi.*
 import kotlin.concurrent.atomics.AtomicBoolean
+import kotlin.concurrent.atomics.AtomicReference
 import kotlin.random.Random
+import kotlin.time.Clock
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
 
 internal class ManagedWebSocketSession(
@@ -19,12 +25,20 @@ internal class ManagedWebSocketSession(
     private val engine: WebSocketEngineConnection,
     override val handshake: HandshakeInfo,
     private val warning: (String) -> Unit = {},
+    private val login: WebSocketLogin? = null,
 ) : WebSocketSession {
     @OptIn(kotlin.uuid.ExperimentalUuidApi::class)
     override val connectionId: String = kotlin.uuid.Uuid.random().toString()
     private val config = runtime.config
     private val start = TimeSource.Monotonic.markNow()
     private fun now() = start.elapsedNow().inWholeMilliseconds
+    private class AuthorizedUntil(val deadline: Duration)
+    private val authorization = login?.let { AtomicReference<AuthorizedUntil?>(null) }
+    private val authorizationReady = login?.let { CompletableDeferred<Boolean>() }
+    private val authorizationRevoked = login?.let { CompletableDeferred<Unit>() }
+    private val activity = if (login?.sliding == true) Channel<Unit>(Channel.CONFLATED) else null
+    private val wallOrigin = login?.let { Clock.System.now() }
+    private val hardDeadline = login?.let { minOf(it.credentialExpiresAt, it.absoluteExpiresAt) - wallOrigin!! }
     private fun warn(event: String) {
         runCatching { warning(event) }
     }
@@ -47,6 +61,7 @@ internal class ManagedWebSocketSession(
     private val inbound = Channel<Entry>(config.queueCapacity, onUndeliveredElement = { it.lease.release() })
     private val outbound = Channel<Entry>(config.queueCapacity, onUndeliveredElement = { it.lease.release() })
     private val closing = CompletableDeferred<CloseFrameInfo>()
+    private val businessParent = SupervisorJob()
     private val finished = CompletableDeferred<CloseTermination>()
     private val closedResult = CompletableDeferred<CloseResult>()
     override suspend fun awaitClosed(): CloseResult = closedResult.await()
@@ -66,12 +81,133 @@ internal class ManagedWebSocketSession(
     private val pingReady = Channel<ByteArray>(1)
     private val heartbeatWake = Channel<Unit>(Channel.CONFLATED)
 
+    private fun authorized(): Boolean = authorization?.let {
+        val now = start.elapsedNow()
+        it.load()?.let { window -> now < window.deadline } == true
+    } ?: true
+
+    override fun reportAuthorizedActivity() {
+        if (activity != null && !closing.isCompleted && authorized()) activity.trySend(Unit)
+    }
+
+    private fun closeAuthorization(invalid: Boolean) {
+        val prior = authorization?.exchange(stoppedAuthorization)
+        val rejected = invalid || prior === revokedAuthorization || authorizationRevoked?.isCompleted == true
+        val cause = if (rejected) CloseTrigger.AUTHORIZATION_INVALID else CloseTrigger.AUTHORIZATION_UNAVAILABLE
+        requestClose(CloseFrameInfo(if (rejected) 1008 else 1013, "Authorization ended"), cause = cause)
+        businessParent.cancel()
+    }
+
+    private suspend fun revalidateLogin(binding: WebSocketLogin) {
+        val hard = checkNotNull(hardDeadline)
+        val origin = checkNotNull(wallOrigin)
+        val gate = checkNotNull(authorization)
+        val ready = checkNotNull(authorizationReady)
+        var initial = true
+        var touch = false
+        var nextTouch = Duration.ZERO
+        try {
+            while (!closing.isCompleted) {
+                val before = start.elapsedNow()
+                val previous = gate.load()
+                if (previous === revokedAuthorization || previous === stoppedAuthorization) return
+                val current = previous?.deadline ?: hard
+                if (before >= minOf(current, hard)) break
+                val evidence = try {
+                    withTimeout(minOf(5.seconds, current - before, hard - before)) {
+                        runtime.authorityReads.withPermit {
+                            if (touch) binding.touch() else binding.check(initial)
+                        }
+                    }
+                } catch (_: TimeoutCancellationException) {
+                    break
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    break
+                }
+                val after = start.elapsedNow()
+                if (closing.isCompleted) return
+                if (after >= hard || evidence == null) {
+                    closeAuthorization(invalid = true)
+                    return
+                }
+                if (after >= current || (initial && evidence.ageUpperBound != Duration.ZERO)) break
+                val idle = evidence.idleExpiresAt - origin
+                if (after >= idle) {
+                    closeAuthorization(invalid = true)
+                    return
+                }
+                val deadline = AuthorizationFreshness(before, evidence.remaining, evidence.ageUpperBound)
+                    .deadline(after, 60.seconds, hard, hard, idle) ?: break
+                if (!gate.compareAndSet(previous, AuthorizedUntil(deadline))) return
+                initial = false
+                ready.complete(true)
+                if (touch) nextTouch = after + 1.seconds
+                val nextCheck = after + minOf((deadline - after) / 2, 30.seconds).coerceAtLeast(1.milliseconds)
+                touch = if (activity == null) {
+                    delay(nextCheck - after)
+                    false
+                } else {
+                    val wake = minOf(nextCheck, maxOf(after, nextTouch))
+                    if (wake > after) delay(wake - after)
+                    if (start.elapsedNow() >= nextCheck) false else select {
+                        activity.onReceive { true }
+                        onTimeout((nextCheck - start.elapsedNow()).coerceAtLeast(Duration.ZERO)) { false }
+                    }
+                }
+            }
+            if (!closing.isCompleted) closeAuthorization(invalid = start.elapsedNow() >= hard)
+        } finally {
+            ready.complete(false)
+        }
+    }
+
+    private suspend fun runAuthorization(binding: WebSocketLogin) = coroutineScope {
+        val gate = checkNotNull(authorization)
+        val revoked = checkNotNull(authorizationRevoked)
+        val unregister = try {
+            binding.watchInvalidation {
+                gate.store(revokedAuthorization)
+                revoked.complete(Unit)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            closeAuthorization(invalid = false)
+            authorizationReady?.complete(false)
+            return@coroutineScope
+        }
+        val watcher = launch {
+            revoked.await()
+            closeAuthorization(invalid = true)
+        }
+        try {
+            revalidateLogin(binding)
+        } finally {
+            // Keep the watcher installed through a normal close drain.
+            try { finished.await() } finally {
+                watcher.cancel()
+                withContext(NonCancellable) { unregister?.invoke() }
+            }
+        }
+    }
+
+    private companion object {
+        val stoppedAuthorization = AuthorizedUntil(Duration.ZERO)
+        val revokedAuthorization = AuthorizedUntil(Duration.ZERO)
+    }
+
     override val incoming: Flow<WebSocketMessage> = flow {
         check(collecting.compareAndSet(false, true)) { "Only one incoming collector is allowed" }
         try {
             for (entry in inbound) {
                 // Ownership passes to business code, whose retained messages are outside queue accounting.
                 entry.lease.release()
+                if (!authorized()) {
+                    withContext(engine.executor) { closeAuthorization(invalid = start.elapsedNow() >= checkNotNull(hardDeadline)) }
+                    break
+                }
                 emit(entry.message)
             }
         } finally { collecting.store(false) }
@@ -92,6 +228,10 @@ internal class ManagedWebSocketSession(
                 while (true) {
                     currentCoroutineContext().ensureActive()
                     if (closing.isCompleted || finished.isCompleted) throw WebSocketClosedException()
+                    if (!authorized()) {
+                        closeAuthorization(invalid = start.elapsedNow() >= checkNotNull(hardDeadline))
+                        throw WebSocketClosedException()
+                    }
                     val generation = runtime.buffered.changed.value
                     if (outboundBudget.tryReserve(bytes)) {
                         val lease = BudgetLease(outboundBudget, bytes)
@@ -161,12 +301,12 @@ internal class ManagedWebSocketSession(
 
     suspend fun run(serverShutdown: Deferred<Unit>, handler: suspend (WebSocketSession) -> Unit) {
         var business: Job? = null
-        val businessParent = SupervisorJob()
         var termination = CloseTermination.FORCED_ABORT
         try {
             coroutineScope {
                 val reader = launch {
                     try {
+                        authorizationReady?.await()
                         while (true) {
                             when (val event = engine.receive(inboundBudget)) {
                                 WebSocketEngineEvent.DataRejected -> requestClose(CloseFrameInfo(1008, "Inbound data forbidden"))
@@ -243,11 +383,13 @@ internal class ManagedWebSocketSession(
                     requestClose(CloseFrameInfo(1001, "Server stopping"), cause = CloseTrigger.SERVER_SHUTDOWN)
                 }
                 val heartbeat = launch { heartbeat() }
+                val revalidation = login?.let { binding -> launch { runAuthorization(binding) } }
                 if (serverShutdown.isCompleted || runtime.shutdown.isCompleted) {
                     requestClose(CloseFrameInfo(1001, "Server stopping"), cause = CloseTrigger.SERVER_SHUTDOWN)
                 }
                 business = if (closing.isCompleted) null else CoroutineScope(businessParent + Dispatchers.Default).launch {
                     try {
+                        if (authorizationReady?.await() == false || !authorized()) return@launch
                         // A handler's structured children finish before normal close is requested.
                         coroutineScope { handler(this@ManagedWebSocketSession) }
                         withContext(engine.executor) {
@@ -272,7 +414,7 @@ internal class ManagedWebSocketSession(
                 finally {
                     closing.complete(CloseFrameInfo(null))
                     runCatching { engine.abort() }.onFailure { warn("websocket.engine.abort.failed") }
-                    reader.cancel(); writer.cancel(); heartbeat.cancel(); stop.cancel(); closingDeadline.cancel()
+                    reader.cancel(); writer.cancel(); heartbeat.cancel(); stop.cancel(); closingDeadline.cancel(); revalidation?.cancel()
                     business?.cancel()
                 }
             }
@@ -314,6 +456,10 @@ internal class ManagedWebSocketSession(
     private suspend fun writeEntry(entry: Entry) {
         try {
             withTimeout(config.writeTimeoutMillis) {
+                if (!authorized()) {
+                    closeAuthorization(invalid = start.elapsedNow() >= checkNotNull(hardDeadline))
+                    return@withTimeout
+                }
                 when (val message = entry.message) {
                     is WebSocketMessage.Text -> engine.writeText(message.value)
                     is WebSocketMessage.Binary -> engine.writeBinary(message.bytes)

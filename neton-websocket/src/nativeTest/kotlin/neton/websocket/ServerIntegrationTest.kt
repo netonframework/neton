@@ -8,6 +8,7 @@ import kotlinx.coroutines.flow.collect
 import neton.core.component.NetonContext
 import neton.core.http.adapter.*
 import neton.core.interfaces.*
+import neton.core.security.DisabledAuthenticationContext
 import neton.http.HttpComponent
 import neton.http.engine.default.*
 import neton.io.bytes.Buffer
@@ -19,6 +20,9 @@ import neton.openssl.TlsContext
 import neton.openssl.PeerIdentity
 import neton.tls.tlsConnect
 import kotlin.test.*
+import kotlin.time.Clock
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.seconds
 
 class ServerIntegrationTest {
     private class Routes : RequestEngine {
@@ -26,17 +30,32 @@ class ServerIntegrationTest {
         override fun registerRoute(route: RouteDefinition) { routes += route }
         override fun getRoutes() = routes.toList()
     }
-    private suspend fun start(scope: CoroutineScope, config: WebSocketConfig, tls: TlsSettings? = null, inboundPolicy: InboundPolicy = InboundPolicy.BACKPRESSURE, handler: suspend (WebSocketSession) -> Unit): Server {
+    private suspend fun start(scope: CoroutineScope, config: WebSocketConfig, tls: TlsSettings? = null, inboundPolicy: InboundPolicy = InboundPolicy.BACKPRESSURE, authorization: WebSocketAuthorization? = null, handler: suspend (WebSocketSession) -> Unit): Server {
         val temporary = listen("127.0.0.1", 0)
         val port = temporary.localAddress.port
         temporary.close()
         val adapter = DefaultHttpAdapter(HttpServerConfig(port, host = "127.0.0.1", timeout = 1000, maxConnections = 1, tls = tls),
             DefaultHttpOptions(reactors = 1))
         val ctx = NetonContext(emptyArray())
-        val routes = Routes().apply { webSocket("/echo/{room}", inboundPolicy = inboundPolicy, handler = handler) }
+        val routes = Routes().apply {
+            webSocket("/echo/{room}", inboundPolicy = inboundPolicy, continuousAuthentication = authorization != null, handler = handler)
+            if (authorization != null) routes[0] = routes[0].copy(requireAuth = true)
+        }
         ctx.bind(HttpAdapter::class, adapter)
         ctx.bind(RequestEngine::class, routes)
         ctx.bind(ConfiguredRouteGroups(emptySet()))
+        if (authorization != null) {
+            val authenticator = object : Authenticator {
+                override val name = "socket-test"
+                override suspend fun authenticate(context: RequestContext): Identity = object : Identity {
+                    override val id = "authenticated-user"
+                    override val roles = emptySet<String>()
+                    override val permissions = emptySet<String>()
+                }
+            }
+            ctx.bind(WebSocketAuthorization::class, authorization)
+            ctx.bind(SecurityConfiguration::class, SecurityConfiguration(true, 1, 0, DisabledAuthenticationContext(), authenticator))
+        }
         val component = WebSocketComponent()
         component.init(ctx, config)
         component.prepare(ctx)
@@ -60,6 +79,106 @@ class ServerIntegrationTest {
         routes.webSocket("/object", WebSocketHandler { it.close() })
         routes.webSocket("/protocol", listOf("chat")) { it.close() }
         assertEquals(3, routes.getRoutes().size)
+    }
+
+    @Test fun initialAuthorityMustConfirmBeforeBusinessReceivesPrefetchedData() = runReactor {
+        withTimeout(10000) {
+            val started = CompletableDeferred<Unit>()
+            val authority = CompletableDeferred<Boolean>()
+            val handled = CompletableDeferred<Unit>()
+            val login = testLogin {
+                started.complete(Unit)
+                authority.await()
+            }
+            val server = start(this, config(), authorization = WebSocketAuthorization {
+                assertEquals("authenticated-user", it.id)
+                login
+            }) { session ->
+                handled.complete(Unit)
+                session.incoming.collect { session.send(it) }
+            }
+            try {
+                val (socket, response) = client("ws://127.0.0.1:${server.port}/echo/auth", connect("127.0.0.1", server.port))
+                try {
+                    assertEquals(101, response.status.asU16())
+                    started.await()
+                    socket.send(Message.Text("protected"))
+                    assertFalse(handled.isCompleted)
+                    authority.complete(true)
+                    assertEquals("protected", assertIs<Message.Text>(socket.receive()).text.asString())
+                } finally { socket.abort() }
+            } finally { server.stop() }
+        }
+    }
+
+    @Test fun revocationBeforeInitialAuthorityResultNeverOpensDataGate() = runReactor {
+        withTimeout(10000) {
+            val started = CompletableDeferred<Unit>()
+            val revoked = CompletableDeferred<Unit>()
+            val handled = CompletableDeferred<Unit>()
+            val login = testLogin {
+                started.complete(Unit)
+                revoked.await()
+                false
+            }
+            val server = start(this, config(), authorization = WebSocketAuthorization { login }) {
+                handled.complete(Unit)
+            }
+            try {
+                val (socket, response) = client("ws://127.0.0.1:${server.port}/echo/revoked", connect("127.0.0.1", server.port))
+                try {
+                    assertEquals(101, response.status.asU16())
+                    started.await()
+                    socket.send(Message.Text("must not deliver"))
+                    revoked.complete(Unit)
+                    assertEquals(1008, assertIs<Message.Close>(socket.receive()).frame?.code?.code)
+                    assertFalse(handled.isCompleted)
+                } finally { socket.abort() }
+            } finally { server.stop() }
+        }
+    }
+
+    @Test fun lateSuccessfulAuthorityCannotOverwriteLocalRevocation() = runReactor {
+        withTimeout(10000) {
+            val registered = CompletableDeferred<() -> Unit>()
+            val checked = CompletableDeferred<Unit>()
+            val returnOldResult = CompletableDeferred<Unit>()
+            val unregistered = CompletableDeferred<Unit>()
+            val handled = CompletableDeferred<Unit>()
+            val delegate = testLogin {
+                checked.complete(Unit)
+                returnOldResult.await()
+                true
+            }
+            val login = object : WebSocketLogin by delegate {
+                override suspend fun watchInvalidation(invalidate: () -> Unit): suspend () -> Unit {
+                    registered.complete(invalidate)
+                    return { unregistered.complete(Unit) }
+                }
+            }
+            val server = start(this, config(), authorization = WebSocketAuthorization { login }) {
+                handled.complete(Unit)
+            }
+            try {
+                val (socket, _) = client("ws://127.0.0.1:${server.port}/echo/late", connect("127.0.0.1", server.port))
+                try {
+                    checked.await()
+                    registered.await().invoke()
+                    returnOldResult.complete(Unit)
+                    socket.send(Message.Text("must not deliver"))
+                    assertEquals(1008, assertIs<Message.Close>(socket.receive()).frame?.code?.code)
+                    assertFalse(handled.isCompleted)
+                } finally { socket.abort() }
+                unregistered.await()
+            } finally { server.stop() }
+        }
+    }
+
+    private fun testLogin(valid: suspend () -> Boolean): WebSocketLogin = object : WebSocketLogin {
+        override val credentialExpiresAt = Clock.System.now() + 60.seconds
+        override val absoluteExpiresAt = credentialExpiresAt
+        override suspend fun check(initial: Boolean): WebSocketLoginStatus? =
+            if (valid()) WebSocketLoginStatus(60.seconds, Duration.ZERO, absoluteExpiresAt) else null
     }
 
     @Test fun verifiedTlsUpgradeEcho() = runReactor {

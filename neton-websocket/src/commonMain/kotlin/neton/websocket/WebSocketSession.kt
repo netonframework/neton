@@ -13,6 +13,7 @@ data class CloseFrameInfo(val code: Int?, val reason: String = "")
 enum class CloseTrigger {
     LOCAL_NORMAL, APPLICATION, PEER, SERVER_SHUTDOWN, HANDLER_FAILURE,
     PONG_TIMEOUT, IDLE_TIMEOUT, CONSUMER_STALL, RESOURCE_PRESSURE, PROTOCOL_ERROR, TRANSPORT_FAILURE,
+    AUTHORIZATION_INVALID, AUTHORIZATION_UNAVAILABLE,
 }
 enum class CloseTermination { HANDSHAKE_COMPLETE, PEER_EOF, TRANSPORT_FAILURE, WRITE_TIMEOUT, CLOSE_TIMEOUT, FORCED_ABORT }
 data class CloseResult(
@@ -54,6 +55,8 @@ interface WebSocketSession {
     val incoming: Flow<WebSocketMessage>
     /** Cancelling an observer does not cancel the connection or another observer. */
     suspend fun awaitClosed(): CloseResult
+    /** Call only after a client business message passed validation and authorization. Not a delivery receipt. */
+    fun reportAuthorizedActivity() {}
     /**
      * Waits for payload capacity; returns after FIFO acceptance, not network delivery.
      * Cancellation after acceptance does not retract a message. Do not blindly retry
