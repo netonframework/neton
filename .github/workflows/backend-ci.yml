@@ -353,11 +353,14 @@ jobs:
       - uses: actions/setup-python@v7.1.0
         with:
           python-version: '3.12'
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
       - uses: actions/download-artifact@v8.0.2
         with:
           name: candidate-artifacts-${{ github.sha }}
           path: ${{ runner.temp }}/candidate
-      - name: Build twice and run pinned application twice
+      - name: Build and run pinned application, then verify and stage OpenAPI
         shell: bash
         run: python tools/ci/neton_app_gate.py --target '${{ matrix.target }}' --candidate "$RUNNER_TEMP/candidate" --output "$RUNNER_TEMP/public-app"
       - uses: actions/upload-artifact@v7.0.2
@@ -368,6 +371,7 @@ jobs:
             ${{ runner.temp }}/public-app/*.log
             ${{ runner.temp }}/public-app/evidence.json
             ${{ runner.temp }}/public-app/runtime/
+            ${{ runner.temp }}/public-app/openapi/
 
   release-gates:
     name: Neton release gates
@@ -405,10 +409,13 @@ jobs:
           java-version: "17"
           cache: gradle
       - name: Real PostgreSQL migration and transaction contracts (required)
+        shell: bash
         env:
           NETON_DB_TEST_REQUIRED: "true"
           NETON_DB_TEST_URI: postgresql://neton_gate:disposable_gate_only@127.0.0.1:16439/neton_gate_ci
-        run: ./gradlew --no-daemon --warning-mode=fail -I tools/ci/require-published-dependencies.init.gradle -Pnetonstream.local=false -Pneton.database.driver=postgres :neton-database:linuxX64Test
+        run: |
+          bash tools/ci/retry-gradle-central.sh "$RUNNER_TEMP/postgres-gradle" \
+            ./gradlew --no-daemon --console=plain --warning-mode=fail -I tools/ci/require-published-dependencies.init.gradle -Pnetonstream.local=false -Pneton.database.driver=postgres :neton-database:linuxX64Test
       - name: Reject absent, skipped or failed database contracts
         run: |
           python3 -m unittest discover -s tools/ci -p 'test_integration_report.py'
@@ -418,7 +425,9 @@ jobs:
         uses: actions/upload-artifact@v7.0.2
         with:
           name: postgres-contracts-${{ github.sha }}
-          path: neton-database/build/test-results/linuxX64Test/
+          path: |
+            neton-database/build/test-results/linuxX64Test/
+            ${{ runner.temp }}/postgres-gradle-*.log
           if-no-files-found: error
 
   durable-http-contracts:

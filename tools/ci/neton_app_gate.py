@@ -5,8 +5,11 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
+from zipfile import ZipFile
 
+from openapi_bundle import digest, verify
 from reference_gate import require, run_logged
 
 def main():
@@ -47,6 +50,32 @@ def main():
                output / "runtime.log", cwd=app, env=env, timeout=300)
     evidence = json.loads((output / "runtime/evidence.json").read_text())
     require(evidence["passed"], "Application runtime failed")
+    env["NETON_OPENAPI_PYTHON"] = os.sys.executable
+    contract_log = output / "openapi-release.log"
+    contract_command = [
+        *command[:-1], "-Pneton.openApi=true", "-Pneton.openapiEnvironment=production",
+        f"-Pneton.contractTools={root}", "--warning-mode=fail", "stageOpenApiRelease",
+    ]
+    run_logged(contract_command, contract_log, cwd=app, env=env, timeout=2400)
+    release = output / "openapi"
+    release.mkdir()
+    archive_name = f"neton-app-openapi-{args.target}.zip"
+    distribution = app / "build/distributions" / archive_name
+    shutil.copyfile(distribution, release / archive_name)
+    with ZipFile(distribution) as archive:
+        expected = {binary.name, "contract.zip", "contract.sha256", "link-inventory.json"}
+        require(set(archive.namelist()) == expected and len(archive.namelist()) == len(expected),
+                "Incomplete OpenAPI release archive")
+        inventory = archive.read("link-inventory.json")
+        checksum = archive.read("contract.sha256").decode().strip()
+        bundle = release / "contract.zip"
+        bundle.write_bytes(archive.read("contract.zip"))
+        require(digest(archive.read(binary.name)) == json.loads(inventory)["executable"]["sha256"]
+                == digest(binary.read_bytes()), "Staged executable differs from the verified application")
+        verify(bundle, inventory, checksum)
+        require(f"NETON_PRODUCTION_OPENAPI_OK {checksum}" in contract_log.read_text(encoding="utf-8", errors="replace"),
+                "External validator and generated client did not verify this bundle")
+    evidence["openapi"] = {"version": "3.2.1", "bundleSha256": checksum, "archiveSha256": digest(distribution.read_bytes())}
     evidence.update(frameworkRevision=revision, applicationRevision=pin, target=args.target)
     (output / "evidence.json").write_text(json.dumps(evidence, indent=2))
 
