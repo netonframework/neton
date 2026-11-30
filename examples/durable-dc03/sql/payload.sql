@@ -1,0 +1,10 @@
+CREATE TABLE fixture_payload_owner (id text PRIMARY KEY);
+INSERT INTO fixture_payload_owner VALUES ('owner');
+CREATE TABLE payload_attach_gate (id int PRIMARY KEY);
+INSERT INTO payload_attach_gate VALUES (1);
+CREATE TABLE payload_read_gate (id int PRIMARY KEY);
+INSERT INTO payload_read_gate VALUES (1);
+CREATE TABLE payload_delete_gate (id int PRIMARY KEY);
+INSERT INTO payload_delete_gate VALUES (1);
+CREATE TABLE payload_put_gate (id int PRIMARY KEY);
+INSERT INTO payload_put_gate VALUES (1);

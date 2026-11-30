@@ -1,0 +1,151 @@
+"""DC-33/DC-38 subset: real Neton, PostgreSQL and disposable MinIO."""
+import argparse
+import http.client
+import os
+import secrets
+import socket
+import subprocess
+import tempfile
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+from pathlib import Path
+
+from durable_dc03 import database, expect, hold_table, request, start, stop
+
+
+def minio(stack):
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    endpoint = f"http://127.0.0.1:{port}"
+    access, secret = secrets.token_hex(12), secrets.token_hex(24)
+    root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+    log = stack.enter_context((root / "minio.log").open("wb"))
+    proc = subprocess.Popen(["minio", "server", "--address", f"127.0.0.1:{port}", "--console-address", "127.0.0.1:0",
+                             str(root / "objects")],
+                            env=dict(os.environ, MINIO_ROOT_USER=access, MINIO_ROOT_PASSWORD=secret), stdout=log, stderr=log)
+    stack.callback(stop, proc)
+    deadline = time.monotonic() + 15
+    while proc.poll() is None and time.monotonic() < deadline:
+        try:
+            if request(port, "/minio/health/ready")[0] == 200:
+                break
+        except OSError:
+            pass
+        time.sleep(.05)
+    else:
+        raise RuntimeError("MinIO did not become ready")
+    bucket = "neton-payload"
+
+    def aws(*args):
+        return subprocess.run(["aws", "--endpoint-url", endpoint, "s3api", *args], capture_output=True, text=True,
+                              env=dict(os.environ, AWS_ACCESS_KEY_ID=access, AWS_SECRET_ACCESS_KEY=secret,
+                                       AWS_DEFAULT_REGION="us-east-1", AWS_PAGER=""), timeout=10)
+
+    created = aws("create-bucket", "--bucket", bucket)
+    if created.returncode:
+        raise RuntimeError(created.stderr)
+
+    def exists(key):
+        result = aws("head-object", "--bucket", bucket, "--key", key)
+        if result.returncode and "(404)" not in result.stderr:
+            raise RuntimeError(result.stderr)
+        return result.returncode == 0
+
+    return dict(ENDPOINT=endpoint, BUCKET=bucket, ACCESS=access, SECRET=secret), exists
+
+
+def run(binary):
+    with ExitStack() as stack:
+        config, exists = minio(stack)
+        uri, sql = stack.enter_context(database("payload"))
+        auth = secrets.token_hex(32)
+        proc, port = start(stack, binary, "payload", uri, auth, payload=config)
+
+        def call(op, body="", at=None):
+            return request(at or port, f"/payload/{op}", body, auth)
+
+        def begin():
+            status, body = call("begin")
+            expect(status, 200)
+            return body.decode().split("|")
+
+        def expire(key):
+            sql("UPDATE nd_payload SET retain_until=clock_timestamp(),upload_until=clock_timestamp() WHERE object_key=:'key';", key=key)
+
+        def state(key):
+            return sql("SELECT state FROM nd_payload WHERE object_key=:'key';", key=key)
+
+        key, upload_token = begin()
+        expect(call("put", f"{key}|hello"), (200, b"STORED"))
+        expect(call("stage", f"{key}|{upload_token}"), (200, b"STAGED"))
+        expire(key)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            with hold_table(sql, "payload_attach_gate") as blocked:
+                attaching = pool.submit(call, "attach", f"{key}|owner", port)
+                blocked(1)
+                collecting = pool.submit(call, "collect", key, port)
+                blocked(2)
+            expect(attaching.result(), (200, b"ATTACHED"))
+            expect(collecting.result(), (409, b"REFUSED"))
+            expect(exists(key), True)
+            with hold_table(sql, "payload_read_gate") as blocked:
+                reader = pool.submit(call, "read", f"{key}|owner|{uuid.uuid4()}", port)
+                try:
+                    blocked(1)
+                except AssertionError:
+                    if reader.done():
+                        raise AssertionError(f"reader returned before the barrier: {reader.result()!r}") from None
+                    raise
+                expect(sql("SELECT count(*) FROM nd_payload_reader;"), "1")
+                expect(call("detach", f"{key}|owner"), (200, b"DETACHED"))
+                expect(call("collect", key), (409, b"REFUSED"))
+                expect(exists(key), True)
+            expect(reader.result(), (200, b"hello"))
+            expect(sql("SELECT count(*) FROM nd_payload_reader;"), "0")
+            with hold_table(sql, "payload_delete_gate") as blocked:
+                cleaning = pool.submit(call, "collect", key, port)
+                blocked(1)
+                expect(state(key), "RETIRING")
+                expect(exists(key), False)
+                expect(call("attach", f"{key}|owner"), (409, b"REFUSED"))
+                proc.kill()
+                proc.wait(timeout=5)
+                try:
+                    cleaning.result(timeout=10)
+                except (OSError, http.client.HTTPException):
+                    pass
+                else:
+                    raise AssertionError("collector acknowledged before recording DELETED")
+
+        expect(state(key), "RETIRING")
+        _, port = start(stack, binary, "payload", uri, auth, payload=config)
+        expect(call("collect", key), (200, b"DELETED"))
+        expect(state(key), "DELETED")
+        expect(exists(key), False)
+
+        late_key, late_token = begin()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with hold_table(sql, "payload_put_gate") as blocked:
+                pending = pool.submit(call, "put", f"{late_key}|late", port)
+                blocked(1)
+                expire(late_key)
+                expect(call("collect", late_key), (200, b"DELETED"))
+                expect(exists(late_key), False)
+            expect(pending.result(), (200, b"STORED"))
+        expect(exists(late_key), True)
+        expect(call("stage", f"{late_key}|{late_token}"), (409, b"REFUSED"))
+        expect(call("attach", f"{late_key}|owner"), (409, b"REFUSED"))
+        expect(call("collect", late_key), (200, b"DELETED"))
+        expect(exists(late_key), False)
+        expect(state(late_key), "DELETED")
+        print("Payload subset PASS: active references and read lease protect bytes; attach loses to RETIRING; deletion crash and late PUT recovered")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    run(parser.parse_args().binary.resolve(strict=True))
