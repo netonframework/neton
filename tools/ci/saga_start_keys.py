@@ -1,0 +1,117 @@
+"""DC-25 / DC-29 Saga side: real Neton HTTP with a scoped PostgreSQL start key."""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+import json
+from pathlib import Path
+import secrets
+import socket
+import time
+
+from durable_dc03 import database, expect, hold_table, request, start
+
+
+def run(binary):
+    with ExitStack() as stack:
+        uri, sql = stack.enter_context(database("coordinator"))
+        auth = secrets.token_hex(32)
+        expiry = int(sql("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint+3600;"))
+
+        def boot(caller="orders", credential=auth):
+            return start(stack, binary, "coordinator", uri, credential, control={"START_CALLER": caller})
+
+        worker, port = boot()
+        _, second = boot()
+
+        def call(where, path, body, token=auth):
+            return request(where, f"/saga/{path}", body, token)
+
+        def counts():
+            return sql("SELECT (SELECT count(*) FROM ns_saga_start),(SELECT count(*) FROM saga_state),(SELECT count(*) FROM saga_queue);")
+
+        wire = f"first|1|{expiry}"
+        expect(call(port, "start-status", "first"), (404, b"NOT_FOUND"))
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with hold_table(sql, "saga_queue") as blocked:
+                pending = pool.submit(call, port, "start", f"aborted|1|{expiry}")
+                blocked(1)
+                worker.kill()
+                worker.wait(timeout=5)
+                try:
+                    pending.result(timeout=10)
+                except OSError:
+                    pass
+                else:
+                    raise AssertionError("an uncommitted start returned a receipt")
+        expect(counts(), "0|0|0")
+        expect(call(second, "start-status", "aborted"), (404, b"NOT_FOUND"))
+        worker, port = boot()
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            with hold_table(sql, "saga_queue") as blocked:
+                pending = pool.submit(call, port, "start", wire)
+                blocked(1)
+                same = pool.submit(call, second, "start", wire)
+                conflict = pool.submit(call, second, "start", f"first|1|{expiry + 1}")
+                blocked(3)
+                expect(counts(), "0|0|0")
+                expect(call(port, "start-status", "first"), (404, b"NOT_FOUND"))
+            status, receipt = pending.result()
+            if status != 200:
+                raise AssertionError(f"winning start returned {status}: {receipt!r}")
+            expect(same.result(), (200, receipt))
+            expect(conflict.result(), (409, b"ID_CONFLICT"))
+        expect(call(second, "start", f"first|2|{expiry}"), (409, b"ID_CONFLICT"))
+        expect(call(second, "start-status", "first"), (200, receipt))
+        expect(counts(), "1|1|1")
+
+        for bad, status in (("expired|1|0", 410), (f"unavailable|2|{expiry}", 400)):
+            expect(call(second, "start", bad)[0], status)
+            expect(call(second, "start-status", bad.split("|")[0]), (404, b"NOT_FOUND"))
+        expect(counts(), "1|1|1")
+
+        lost = f"lost|1|{expiry}".encode()
+        with socket.create_connection(("127.0.0.1", port), timeout=10) as conn:
+            headers = (f"POST /saga/start HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {auth}\r\n"
+                       f"Content-Length: {len(lost)}\r\nConnection: close\r\n\r\n").encode()
+            conn.sendall(headers + lost)
+            deadline = time.monotonic() + 7
+            while counts() != "2|2|2":
+                if time.monotonic() >= deadline:
+                    raise AssertionError("start key, state and outbox did not all commit")
+                time.sleep(.03)
+            worker.kill()
+            worker.wait(timeout=5)
+        _, port = boot()
+        status, recovered = call(port, "start-status", "lost")
+        expect(status, 200)
+        saga_id = sql("SELECT replace(saga_id::text,'-','') FROM ns_saga_start WHERE start_key='lost';")
+        expect(json.loads(recovered), {"sagaId": saga_id, "flowVersion": 1})
+        expect(call(port, "start", lost), (200, recovered))
+        expect(sql("SELECT wire::jsonb->>'saga' FROM saga_queue WHERE message_id=:'id';", id=f"{saga_id}:reserve:command"), saga_id)
+        expect(counts(), "2|2|2")
+
+        other_token = secrets.token_hex(32)
+        _, isolated = boot("other-orders", other_token)
+        expect(call(port, "start-status", "lost", other_token)[0], 401)
+        expect(call(isolated, "start-status", "lost", other_token), (404, b"NOT_FOUND"))
+        status, alternative = call(isolated, "start", lost, other_token)
+        expect(status, 200)
+        if json.loads(alternative)["sagaId"] == saga_id:
+            raise AssertionError("different scope reused the first caller's Saga")
+        expect(counts(), "3|3|3")
+
+        # Disposable store only: an unavailable writer must never be presented as an authoritative miss.
+        sql("ALTER TABLE ns_saga_start RENAME TO ns_saga_start_unavailable;")
+        try:
+            expect(call(port, "start-status", "lost")[0], 500)
+        finally:
+            sql("ALTER TABLE ns_saga_start_unavailable RENAME TO ns_saga_start;")
+        expect(call(port, "start-status", "lost"), (200, recovered))
+        expect(counts(), "3|3|3")
+        print("Saga start keys PASS: atomic start, concurrent replay, scope isolation, lost receipt and read failure")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    run(parser.parse_args().binary.resolve(strict=True))

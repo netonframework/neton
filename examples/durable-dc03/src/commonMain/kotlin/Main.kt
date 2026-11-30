@@ -20,9 +20,13 @@ import neton.database.config.DatabaseDriver
 import neton.http.client.*
 import neton.http.http
 import neton.routing.*
+import neton.saga.SagaStartConflict
 
 @Serializable
 private data class Credit(val identity: DeliveryIdentity, val amount: Int, val expiresAt: Long)
+
+@Serializable
+private data class StartWireReceipt(val sagaId: String, val flowVersion: Int)
 
 private const val CREDIT_PREFIX = "credit:v1:"
 
@@ -111,7 +115,7 @@ fun main(args: Array<String>) {
     var worker: Job? = null
     val saga = if (role in setOf("coordinator", "stock", "payment")) {
         HttpSaga(db, role, checkNotNull(client), auth, getEnv("DC03_SAGA_ATTEMPTS")?.toInt() ?: 8, auto,
-            getEnv("DC03_SAGA_SCHEDULED") == "1") {
+            getEnv("DC03_SAGA_SCHEDULED") == "1", getEnv("DC03_SAGA_START_CALLER") ?: "orders") {
             target -> env("SAGA_" + target.uppercase())
         }
     } else null
@@ -170,6 +174,30 @@ fun main(args: Array<String>) {
                     }
                 }
                 if (saga != null) {
+                    if (role == "coordinator") for (operation in listOf("start", "start-status")) post("/saga/$operation") { ctx ->
+                        if (ctx.request.headers["Authorization"] != auth) {
+                            ctx.response.status = HttpStatus.UNAUTHORIZED
+                            ctx.response.text("unauthorized")
+                        } else try {
+                            val wire = ctx.request.text()
+                            val receipt = if (operation == "start-status") saga.findStart(wire) else {
+                                val fields = wire.split('|')
+                                require(fields.size == 3)
+                                saga.start(fields[0], fields[1].toInt(), fields[2].toLong())
+                            }
+                            if (receipt == null) ctx.response.status = HttpStatus.NOT_FOUND
+                            ctx.response.text(receipt?.let { Json.encodeToString(StartWireReceipt(it.sagaId, it.flowVersion)) } ?: "NOT_FOUND")
+                        } catch (_: SagaStartConflict) {
+                            ctx.response.status = HttpStatus.CONFLICT
+                            ctx.response.text("ID_CONFLICT")
+                        } catch (_: DeliveryExpired) {
+                            ctx.response.status = HttpStatus.GONE
+                            ctx.response.text("EXPIRED")
+                        } catch (_: IllegalArgumentException) {
+                            ctx.response.status = HttpStatus.BAD_REQUEST
+                            ctx.response.text("INVALID")
+                        }
+                    }
                     if (role == "coordinator") for (operation in listOf("cancel", "cancel-status", "reconcile")) post("/saga/$operation") { ctx ->
                         if (operator == null || ctx.request.headers["Authorization"] != operator) {
                             ctx.response.status = HttpStatus.FORBIDDEN

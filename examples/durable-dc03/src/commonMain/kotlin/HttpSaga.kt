@@ -29,6 +29,9 @@ import neton.saga.CompensationTransfer
 import neton.saga.CompensationResultAdmission
 import neton.saga.ExternalOutcomeQuery
 import neton.saga.ExternalReconciler
+import neton.saga.SagaStartReceipt
+import neton.saga.SagaStartScope
+import neton.saga.SagaStarts
 
 @Serializable
 private data class SagaWire(val saga: String, val action: String, val result: String,
@@ -54,12 +57,13 @@ private data class CheckoutSnapshot(val saga: String, val version: Int, val wire
 /** Fixed checkout example. Receipt acknowledgement is independent of Saga advancement. */
 internal class HttpSaga(private val db: DbContext, private val role: String, private val client: HttpClient,
     private val auth: String, private val compensationAttempts: Int, private val auto: Boolean,
-    private val scheduled: Boolean,
+    private val scheduled: Boolean, startCaller: String,
     private val endpoint: (String) -> String) {
     private val inbox = CommittedDelivery(db)
     private val compensation = CompensationStore(db)
     private val commands = DurableCommands(db, "checkout")
     private val timers = DurableTimers(db, "checkout-reconcile")
+    private val starts = SagaStarts(db, SagaStartScope("checkout", "local", startCaller))
     private val leases = mutableMapOf<String, CompensationClaim.Acquired>()
     private val leaseLock = Mutex()
     private val backoff = CompensationBackoff(2_000, 30_000)
@@ -178,6 +182,21 @@ internal class HttpSaga(private val db: DbContext, private val role: String, pri
                     mapOf("id" to saga)) == 1L) enqueue(command)
         }
     }
+
+    suspend fun start(key: String, version: Int, expiry: Long): SagaStartReceipt {
+        require(role == "coordinator")
+        val digest = db.fetchAll("SELECT encode(sha256(convert_to(:input,'UTF8')),'hex') AS digest",
+            mapOf("input" to "checkout-start:v1:$expiry")).single().string("digest")
+        return starts.start("checkout", key, version, digest) { receipt ->
+            require(version == 1)
+            if (!fetchAll("SELECT :expiry > extract(epoch FROM clock_timestamp()) AS live",
+                    mapOf("expiry" to expiry)).single().boolean("live")) throw DeliveryExpired()
+            check(execute("INSERT INTO saga_state(id,state) VALUES (:saga,'RESERVING')", mapOf("saga" to receipt.sagaId)) == 1L)
+            enqueue(wire(receipt.sagaId, "reserve", "", expiry))
+        }
+    }
+
+    suspend fun findStart(key: String): SagaStartReceipt? = starts.findStart("checkout", key)
 
     private suspend fun validated(raw: String): SagaWire {
         val msg = Json.decodeFromString<SagaWire>(raw)

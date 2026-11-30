@@ -72,6 +72,7 @@ def database(role):
             sql((ROOT / "neton-saga/sql/postgresql/V004__handoff.sql").read_text())
             sql((ROOT / "neton-saga/sql/postgresql/V005__drained_migration.sql").read_text())
             sql((ROOT / "neton-saga/sql/postgresql/V006__drain_deadline.sql").read_text())
+            sql((ROOT / "neton-saga/sql/postgresql/V007__saga_start_keys.sql").read_text())
             sql((ROOT / "neton-durable/sql/postgresql/V006__timers_and_commands.sql").read_text())
         sql((ROOT / f"examples/durable-dc03/sql/{'saga' if saga else role}.sql").read_text())
         password = quote(env.get("PGPASSWORD") or "local-fixture", safe="")
@@ -82,7 +83,7 @@ def database(role):
 
 @contextmanager
 def hold_table(sql, table):
-    if table not in {"outbox", "nd_dc03_inbox", "ns_compensation", "receipt_gate", "result_gate",
+    if table not in {"outbox", "saga_queue", "nd_dc03_inbox", "ns_compensation", "receipt_gate", "result_gate",
                      "payload_attach_gate", "payload_read_gate", "payload_delete_gate", "payload_put_gate", "payload_renew_gate",
                      "migration_commit_gate", "timer_fire_gate", "command_commit_gate"}:
         raise ValueError("not a fixture lock target")
