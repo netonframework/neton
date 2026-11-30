@@ -59,6 +59,10 @@ abstract fun interface neton.http.client/HttpClientProvider { // neton.http.clie
     abstract fun create(kotlin/Function1<neton.http.client/HttpClientConfig, kotlin/Unit>): neton.http.client/HttpClient // neton.http.client/HttpClientProvider.create|create(kotlin.Function1<neton.http.client.HttpClientConfig,kotlin.Unit>){}[0]
 }
 
+abstract fun interface neton.http.diagnostics/HttpRouteDiagnosticExporter { // neton.http.diagnostics/HttpRouteDiagnosticExporter|null[0]
+    abstract suspend fun export(neton.http.diagnostics/HttpRouteDiagnostic) // neton.http.diagnostics/HttpRouteDiagnosticExporter.export|export(neton.http.diagnostics.HttpRouteDiagnostic){}[0]
+}
+
 abstract interface neton.http.client/HttpClient { // neton.http.client/HttpClient|null[0]
     abstract val capabilities // neton.http.client/HttpClient.capabilities|{}capabilities[0]
         abstract fun <get-capabilities>(): kotlin.collections/Set<neton.http.client/HttpClientCapability> // neton.http.client/HttpClient.capabilities.<get-capabilities>|<get-capabilities>(){}[0]
@@ -88,6 +92,10 @@ abstract interface neton.http.conformance/OriginConnection { // neton.http.confo
     abstract suspend fun writeChunk(kotlin/ByteArray) // neton.http.conformance/OriginConnection.writeChunk|writeChunk(kotlin.ByteArray){}[0]
     abstract suspend fun writeFixed(kotlin/Int, neton.core.http/HttpHeaders = ..., kotlin/ByteArray = ...) // neton.http.conformance/OriginConnection.writeFixed|writeFixed(kotlin.Int;neton.core.http.HttpHeaders;kotlin.ByteArray){}[0]
     abstract suspend fun writeHead(kotlin/Int, neton.core.http/HttpHeaders = ...) // neton.http.conformance/OriginConnection.writeHead|writeHead(kotlin.Int;neton.core.http.HttpHeaders){}[0]
+}
+
+abstract interface neton.http.diagnostics/HttpRouteDiagnostics { // neton.http.diagnostics/HttpRouteDiagnostics|null[0]
+    abstract fun counts(): neton.http.diagnostics/HttpRouteDiagnosticCounts // neton.http.diagnostics/HttpRouteDiagnostics.counts|counts(){}[0]
 }
 
 abstract interface neton.http.mail/SmtpTransport { // neton.http.mail/SmtpTransport|null[0]
@@ -782,6 +790,59 @@ final class neton.http.conformance/ScriptedOrigin { // neton.http.conformance/Sc
     }
 }
 
+final class neton.http.diagnostics/HttpRouteDiagnostic { // neton.http.diagnostics/HttpRouteDiagnostic|null[0]
+    constructor <init>(kotlin/String, neton.core.http/HttpMethod, kotlin/String, neton.core.http/RoutePhase, neton.core.http/RouteResult, kotlin/Int?, kotlin/Long, kotlin/Boolean) // neton.http.diagnostics/HttpRouteDiagnostic.<init>|<init>(kotlin.String;neton.core.http.HttpMethod;kotlin.String;neton.core.http.RoutePhase;neton.core.http.RouteResult;kotlin.Int?;kotlin.Long;kotlin.Boolean){}[0]
+
+    final val durationMillis // neton.http.diagnostics/HttpRouteDiagnostic.durationMillis|{}durationMillis[0]
+        final fun <get-durationMillis>(): kotlin/Long // neton.http.diagnostics/HttpRouteDiagnostic.durationMillis.<get-durationMillis>|<get-durationMillis>(){}[0]
+    final val handlerEntered // neton.http.diagnostics/HttpRouteDiagnostic.handlerEntered|{}handlerEntered[0]
+        final fun <get-handlerEntered>(): kotlin/Boolean // neton.http.diagnostics/HttpRouteDiagnostic.handlerEntered.<get-handlerEntered>|<get-handlerEntered>(){}[0]
+    final val httpStatus // neton.http.diagnostics/HttpRouteDiagnostic.httpStatus|{}httpStatus[0]
+        final fun <get-httpStatus>(): kotlin/Int? // neton.http.diagnostics/HttpRouteDiagnostic.httpStatus.<get-httpStatus>|<get-httpStatus>(){}[0]
+    final val method // neton.http.diagnostics/HttpRouteDiagnostic.method|{}method[0]
+        final fun <get-method>(): neton.core.http/HttpMethod // neton.http.diagnostics/HttpRouteDiagnostic.method.<get-method>|<get-method>(){}[0]
+    final val phase // neton.http.diagnostics/HttpRouteDiagnostic.phase|{}phase[0]
+        final fun <get-phase>(): neton.core.http/RoutePhase // neton.http.diagnostics/HttpRouteDiagnostic.phase.<get-phase>|<get-phase>(){}[0]
+    final val result // neton.http.diagnostics/HttpRouteDiagnostic.result|{}result[0]
+        final fun <get-result>(): neton.core.http/RouteResult // neton.http.diagnostics/HttpRouteDiagnostic.result.<get-result>|<get-result>(){}[0]
+    final val routePattern // neton.http.diagnostics/HttpRouteDiagnostic.routePattern|{}routePattern[0]
+        final fun <get-routePattern>(): kotlin/String // neton.http.diagnostics/HttpRouteDiagnostic.routePattern.<get-routePattern>|<get-routePattern>(){}[0]
+    final val traceId // neton.http.diagnostics/HttpRouteDiagnostic.traceId|{}traceId[0]
+        final fun <get-traceId>(): kotlin/String // neton.http.diagnostics/HttpRouteDiagnostic.traceId.<get-traceId>|<get-traceId>(){}[0]
+
+    final fun component1(): kotlin/String // neton.http.diagnostics/HttpRouteDiagnostic.component1|component1(){}[0]
+    final fun component2(): neton.core.http/HttpMethod // neton.http.diagnostics/HttpRouteDiagnostic.component2|component2(){}[0]
+    final fun component3(): kotlin/String // neton.http.diagnostics/HttpRouteDiagnostic.component3|component3(){}[0]
+    final fun component4(): neton.core.http/RoutePhase // neton.http.diagnostics/HttpRouteDiagnostic.component4|component4(){}[0]
+    final fun component5(): neton.core.http/RouteResult // neton.http.diagnostics/HttpRouteDiagnostic.component5|component5(){}[0]
+    final fun component6(): kotlin/Int? // neton.http.diagnostics/HttpRouteDiagnostic.component6|component6(){}[0]
+    final fun component7(): kotlin/Long // neton.http.diagnostics/HttpRouteDiagnostic.component7|component7(){}[0]
+    final fun component8(): kotlin/Boolean // neton.http.diagnostics/HttpRouteDiagnostic.component8|component8(){}[0]
+    final fun copy(kotlin/String = ..., neton.core.http/HttpMethod = ..., kotlin/String = ..., neton.core.http/RoutePhase = ..., neton.core.http/RouteResult = ..., kotlin/Int? = ..., kotlin/Long = ..., kotlin/Boolean = ...): neton.http.diagnostics/HttpRouteDiagnostic // neton.http.diagnostics/HttpRouteDiagnostic.copy|copy(kotlin.String;neton.core.http.HttpMethod;kotlin.String;neton.core.http.RoutePhase;neton.core.http.RouteResult;kotlin.Int?;kotlin.Long;kotlin.Boolean){}[0]
+    final fun equals(kotlin/Any?): kotlin/Boolean // neton.http.diagnostics/HttpRouteDiagnostic.equals|equals(kotlin.Any?){}[0]
+    final fun hashCode(): kotlin/Int // neton.http.diagnostics/HttpRouteDiagnostic.hashCode|hashCode(){}[0]
+    final fun toString(): kotlin/String // neton.http.diagnostics/HttpRouteDiagnostic.toString|toString(){}[0]
+}
+
+final class neton.http.diagnostics/HttpRouteDiagnosticCounts { // neton.http.diagnostics/HttpRouteDiagnosticCounts|null[0]
+    constructor <init>(kotlin/Long, kotlin/Long, kotlin/Long) // neton.http.diagnostics/HttpRouteDiagnosticCounts.<init>|<init>(kotlin.Long;kotlin.Long;kotlin.Long){}[0]
+
+    final val dropped // neton.http.diagnostics/HttpRouteDiagnosticCounts.dropped|{}dropped[0]
+        final fun <get-dropped>(): kotlin/Long // neton.http.diagnostics/HttpRouteDiagnosticCounts.dropped.<get-dropped>|<get-dropped>(){}[0]
+    final val exported // neton.http.diagnostics/HttpRouteDiagnosticCounts.exported|{}exported[0]
+        final fun <get-exported>(): kotlin/Long // neton.http.diagnostics/HttpRouteDiagnosticCounts.exported.<get-exported>|<get-exported>(){}[0]
+    final val failed // neton.http.diagnostics/HttpRouteDiagnosticCounts.failed|{}failed[0]
+        final fun <get-failed>(): kotlin/Long // neton.http.diagnostics/HttpRouteDiagnosticCounts.failed.<get-failed>|<get-failed>(){}[0]
+
+    final fun component1(): kotlin/Long // neton.http.diagnostics/HttpRouteDiagnosticCounts.component1|component1(){}[0]
+    final fun component2(): kotlin/Long // neton.http.diagnostics/HttpRouteDiagnosticCounts.component2|component2(){}[0]
+    final fun component3(): kotlin/Long // neton.http.diagnostics/HttpRouteDiagnosticCounts.component3|component3(){}[0]
+    final fun copy(kotlin/Long = ..., kotlin/Long = ..., kotlin/Long = ...): neton.http.diagnostics/HttpRouteDiagnosticCounts // neton.http.diagnostics/HttpRouteDiagnosticCounts.copy|copy(kotlin.Long;kotlin.Long;kotlin.Long){}[0]
+    final fun equals(kotlin/Any?): kotlin/Boolean // neton.http.diagnostics/HttpRouteDiagnosticCounts.equals|equals(kotlin.Any?){}[0]
+    final fun hashCode(): kotlin/Int // neton.http.diagnostics/HttpRouteDiagnosticCounts.hashCode|hashCode(){}[0]
+    final fun toString(): kotlin/String // neton.http.diagnostics/HttpRouteDiagnosticCounts.toString|toString(){}[0]
+}
+
 final class neton.http.engine.default/DefaultHttpAdapter : neton.core.http.adapter/HttpAdapter { // neton.http.engine.default/DefaultHttpAdapter|null[0]
     constructor <init>(neton.core.http.adapter/HttpServerConfig, neton.http.engine.default/DefaultHttpOptions = ...) // neton.http.engine.default/DefaultHttpAdapter.<init>|<init>(neton.core.http.adapter.HttpServerConfig;neton.http.engine.default.DefaultHttpOptions){}[0]
 
@@ -965,6 +1026,7 @@ final val neton.http.client/DEFAULT_REDACTED_HEADERS // neton.http.client/DEFAUL
 final fun (kotlinx.coroutines.flow/Flow<kotlin/String>).neton.http.client.sse/parseSseEvents(): kotlinx.coroutines.flow/Flow<neton.http.client.sse/SseEvent> // neton.http.client.sse/parseSseEvents|parseSseEvents@kotlinx.coroutines.flow.Flow<kotlin.String>(){}[0]
 final fun (kotlinx.coroutines.flow/Flow<neton.http.client/HttpClientStreamChunk>).neton.http.client.sse/parseSseEvents(): kotlinx.coroutines.flow/Flow<neton.http.client.sse/SseEvent> // neton.http.client.sse/parseSseEvents|parseSseEvents@kotlinx.coroutines.flow.Flow<neton.http.client.HttpClientStreamChunk>(){}[0]
 final fun (neton.core.interfaces/RequestEngine).neton.http.static/staticFiles(kotlin/String, kotlin/String, kotlin/Function1<neton.http.static/StaticFilesConfig, kotlin/Unit>? = ...) // neton.http.static/staticFiles|staticFiles@neton.core.interfaces.RequestEngine(kotlin.String;kotlin.String;kotlin.Function1<neton.http.static.StaticFilesConfig,kotlin.Unit>?){}[0]
+final fun (neton.core/Neton.LaunchBuilder).neton.http.diagnostics/httpRouteDiagnostics(neton.http.diagnostics/HttpRouteDiagnosticExporter, kotlin/Int = ..., kotlin/Long = ..., kotlin/Int = ...) // neton.http.diagnostics/httpRouteDiagnostics|httpRouteDiagnostics@neton.core.Neton.LaunchBuilder(neton.http.diagnostics.HttpRouteDiagnosticExporter;kotlin.Int;kotlin.Long;kotlin.Int){}[0]
 final fun (neton.core/Neton.LaunchBuilder).neton.http/http(kotlin/Function1<neton.core.http.adapter/HttpServerConfig, neton.core.http.adapter/HttpAdapter> = ..., kotlin/Function1<neton.core.component/HttpConfig, kotlin/Unit> = ...) // neton.http/http|http@neton.core.Neton.LaunchBuilder(kotlin.Function1<neton.core.http.adapter.HttpServerConfig,neton.core.http.adapter.HttpAdapter>;kotlin.Function1<neton.core.component.HttpConfig,kotlin.Unit>){}[0]
 final fun (neton.http.adapter/BufferedHttpResponse).neton.http.conformance/toConformance(): neton.http.conformance/ConformanceResponse // neton.http.conformance/toConformance|toConformance@neton.http.adapter.BufferedHttpResponse(){}[0]
 final fun (neton.http.client/HttpClient.Companion).neton.http.client/create(kotlin/Function1<neton.http.client/HttpClientConfig, kotlin/Unit> = ...): neton.http.client/HttpClient // neton.http.client/create|create@neton.http.client.HttpClient.Companion(kotlin.Function1<neton.http.client.HttpClientConfig,kotlin.Unit>){}[0]

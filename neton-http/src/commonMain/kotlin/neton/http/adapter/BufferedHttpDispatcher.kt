@@ -1,6 +1,7 @@
 package neton.http.adapter
 
 import neton.core.http.adapter.HttpServerConfig
+import neton.http.diagnostics.HttpRouteDiagnostics
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -263,6 +264,7 @@ public class BufferedHttpDispatcher(
     private var cachedLogger: Logger? = null
     private var cachedCors: CorsConfig? = null
     private var accessLogEnabled: Boolean = false
+    private var routeDiagnosticsOn: Boolean = false
 
     /**
      * Whether anything actually consumes the per-request timestamps and the
@@ -278,6 +280,7 @@ public class BufferedHttpDispatcher(
         requestEngine = ctx.get<RequestEngine>()
         rateLimitGate = ctx.getOrNull(RateLimitGate::class)
         admissionGate = ctx.getOrNull(neton.core.interfaces.RequestAdmissionGate::class)
+        routeDiagnosticsOn = ctx.getOrNull(HttpRouteDiagnostics::class) != null
         // An *empty* group-security map is not security being installed. `routing { }`
         // binds one whenever an application.conf exists, even with no `[[groups]]`
         // in it, so treating the binding itself as the signal put every request
@@ -347,9 +350,11 @@ public class BufferedHttpDispatcher(
      * 如 Ktor）；handler 提交后返回的 [BufferedHttpResponse.streamed] 为 true，适配器不再写出。
      * null 时 handler 写入内存缓冲，返回完整 [BufferedHttpResponse] 由 transport 写出。
      */
+    @OptIn(ExperimentalUuidApi::class)
     public suspend fun dispatch(request: BufferedHttpRequest, liveResponse: HttpResponse?): BufferedHttpResponse {
         val startMs = if (accessObservabilityOn) kotlin.time.Clock.System.now().toEpochMilliseconds() else 0L
-        val traceId = request.header("X-Request-Id")?.takeIf { it.isNotBlank() } ?: requestTraceId(startMs)
+        val traceId = if (routeDiagnosticsOn) Uuid.random().toString()
+        else request.header("X-Request-Id")?.takeIf { it.isNotBlank() } ?: requestTraceId(startMs)
         return kotlinx.coroutines.withContext(LogContext(traceId = traceId, requestId = traceId)) {
             dispatchWithLogContext(request, liveResponse, startMs, traceId)
         }
@@ -423,7 +428,7 @@ public class BufferedHttpDispatcher(
         )
 
         val context = BufferedHttpContext(request, method, matched.pathParameters, appContext, traceId, liveResponse)
-        val call = if (matched.compiled.observers.isEmpty()) null else ObservedCall().also {
+        val call = if (matched.compiled.observers.isEmpty()) null else ObservedCall(traceId.takeIf { routeDiagnosticsOn }).also {
             context.setAttribute(RouteLifecycleAttributes.INVOCATION_ID, it.id)
             context.setAttribute(RouteLifecycleAttributes.ENDPOINT, matched.compiled.endpoint)
         }
@@ -636,8 +641,8 @@ public class BufferedHttpDispatcher(
     }
 
     @OptIn(ExperimentalUuidApi::class)
-    private class ObservedCall {
-        val id = Uuid.random().toString()
+    private class ObservedCall(traceId: String?) {
+        val id = traceId ?: Uuid.random().toString()
         val started = TimeSource.Monotonic.markNow()
         var phase = RoutePhase.ADMISSION
         var result = RouteResult.RESPONDED

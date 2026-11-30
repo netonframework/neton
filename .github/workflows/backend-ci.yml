@@ -599,6 +599,10 @@ jobs:
         if: matrix.target != 'mingwX64'
         run: ${{ matrix.gradle }} --no-daemon --warning-mode=fail -I tools/ci/require-published-dependencies.init.gradle -Pnetonstream.local=false :neton-core:${{ matrix.target }}Test :neton-cache:${{ matrix.target }}Test :neton-jobs:${{ matrix.target }}Test :neton-security:${{ matrix.target }}Test
 
+      - name: Verify HTTP diagnostics against a real listener
+        shell: bash
+        run: ${{ matrix.gradle }} --no-daemon --warning-mode=fail -I tools/ci/require-published-dependencies.init.gradle -Pnetonstream.local=false :neton-http:${{ matrix.target }}Test --tests 'neton.http.diagnostics.*'
+
       - name: Run native Core tests
         if: matrix.target == 'mingwX64'
         shell: pwsh
