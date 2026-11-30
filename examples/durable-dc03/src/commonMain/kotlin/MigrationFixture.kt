@@ -17,7 +17,7 @@ internal fun migrationFixture(args: Array<String>, port: Int, auth: String, db: 
         http { this.port = port }
         routing {
             get("/ready") { it.response.text("migration") }
-            for (operation in listOf("batch", "verify", "activate")) post("/migration/$operation") { ctx ->
+            for (operation in listOf("batch", "verify", "activate", "takeover", "renew", "misuse")) post("/migration/$operation") { ctx ->
                 if (ctx.request.headers["Authorization"] != auth) {
                     ctx.response.status = HttpStatus.UNAUTHORIZED
                     ctx.response.text("unauthorized")
@@ -25,6 +25,19 @@ internal fun migrationFixture(args: Array<String>, port: Int, auth: String, db: 
                     val fields = ctx.request.text().split('|')
                     val authority = MigrationAuthority("plan", "a".repeat(64), fields[0])
                     val result = when (operation) {
+                        "takeover" -> batches.takeover(authority, 60_000).controllerToken
+                        "renew" -> { batches.renewController(authority, 60_000); "RENEWED" }
+                        "misuse" -> db.transaction {
+                            check(fetchAll("SELECT pg_try_advisory_xact_lock_shared(hashtextextended('neton-durable:target',0)) AS held")
+                                .single().boolean("held"))
+                            try {
+                                batches.renewController(authority, 60_000)
+                                error("Unexpectedly allowed a nested management operation")
+                            } catch (error: IllegalStateException) {
+                                if (error.message == "Migration writes own their transaction boundary") throw MigrationBatchConflict()
+                                throw error
+                            }
+                        }
                         "batch" -> {
                             require(fields.size == 6 && fields[5].matches(Regex("[a-z]{1,32}")))
                             val cursor = fields[3].toLong()

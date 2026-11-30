@@ -100,7 +100,67 @@ def run(binary):
         print("DC-50 PASS: no partial checkpoint, concurrent replay, commit recovery, stale manifest cannot activate")
 
 
+def controller_recovery(binary):
+    with ExitStack() as stack:
+        uri, sql = stack.enter_context(database("migration"))
+        auth = secrets.token_hex(32)
+        old_worker, port_a = start(stack, binary, "migration", uri, auth)
+        _, port_b = start(stack, binary, "migration", uri, auth)
+
+        def call(op, body, port=port_b):
+            return request(port, f"/migration/{op}", body, auth)
+
+        def phase():
+            return sql("SELECT phase,cursor_pos,manifest_version,coalesce(verified_version::text,'-') FROM nd_migration_control;")
+
+        initial = hashlib.sha256(b"").hexdigest()
+        expect(call("verify", f"controller|0|{initial}"), (200, b"VERIFIED"))
+        expect(call("takeover", "controller"), (409, b"CONFLICT"))
+        expect(call("misuse", "controller"), (409, b"CONFLICT"))
+        expect(phase(), "FROZEN|0|0|0")
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with hold_table(sql, "migration_commit_gate") as blocked:
+                sql("UPDATE nd_migration_control SET controller_until=clock_timestamp()+interval '2 seconds';")
+                pending = pool.submit(call, "batch", "controller|locked|0|0|1|locked", port_a)
+                blocked(1)
+                # Shared gate has been acquired. Both maintenance paths must return rather than wait on the row.
+                expect(call("renew", "controller"), (409, b"CONFLICT"))
+                expect(call("activate", f"controller|0|{initial}"), (409, b"CONFLICT"))
+                deadline = time.monotonic() + 4
+                while sql("SELECT controller_until<=clock_timestamp() FROM nd_migration_control;") != "t":
+                    if time.monotonic() >= deadline:
+                        raise AssertionError("controller did not expire while holding the gate")
+                    time.sleep(.03)
+                expect(call("takeover", "controller"), (409, b"CONFLICT"))
+                expect(phase(), "FROZEN|0|0|0")
+            status, receipt = pending.result()
+            expect(status, 200)
+        expect(phase(), "FROZEN|1|1|-")
+        status, body = call("takeover", "controller")
+        expect(status, 200)
+        token = body.decode()
+        if token == "controller":
+            raise AssertionError("takeover reused the old controller token")
+        expect(call("takeover", "controller"), (409, b"CONFLICT"))
+        expect(call("batch", "controller|old|1|1|2|stale", port_a), (409, b"CONFLICT"))
+        expect(call("verify", f"controller|1|{initial}", port_a), (409, b"CONFLICT"))
+        expect(call("batch", f"{token}|locked|0|0|1|locked"), (200, receipt))
+        expect(call("verify", f"{token}|0|{initial}"), (409, b"CONFLICT"))
+        expect(call("activate", f"{token}|0|{initial}"), (409, b"CONFLICT"))
+        expect(call("renew", token), (200, b"RENEWED"))
+        old_worker.kill()
+        old_worker.wait(timeout=5)
+        _, port_a = start(stack, binary, "migration", uri, auth)
+        expect(call("batch", "controller|old|1|1|2|stale", port_a), (409, b"CONFLICT"))
+        expect(phase(), "FROZEN|1|1|-")
+        expect(sql("SELECT source_id,value FROM fixture_import;"), "1|locked")
+        print("DC-46/DC-47/DC-49 target PASS: bounded gate, valid locked batch survives expiry, old token fenced, no automatic activation")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
-    run(parser.parse_args().binary.resolve(strict=True))
+    binary = parser.parse_args().binary.resolve(strict=True)
+    run(binary)
+    controller_recovery(binary)

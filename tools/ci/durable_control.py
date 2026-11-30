@@ -87,13 +87,14 @@ def run(binary):
         queued = value("claim")
         cancel = dict(id="cancel-1", owner=scheduled, reason="operator requested cancellation")
         _, other = start(stack, binary, "control", uri, auth)
-        with ThreadPoolExecutor(max_workers=3) as pool:
+        with ThreadPoolExecutor(max_workers=4) as pool:
             with hold_table(sql, "command_commit_gate") as blocked:
                 first = pool.submit(call, "command", cancel, port)
                 blocked(1)
                 replay = pool.submit(call, "command", cancel, other)
                 changed = pool.submit(call, "command", dict(cancel, reason="changed"), other)
-                blocked(3)
+                racing_fire = pool.submit(call, "fire", queued, other)
+                blocked(4)
                 expect(call("lookup", cancel), (404, b"UNKNOWN"))
                 expect(sql("SELECT count(*) FROM nd_management_command;"), "0")
                 expect(timer_state(scheduled), f"LEASED|{queued['version']}")
@@ -101,6 +102,7 @@ def run(binary):
             expect(code, 200)
             expect(replay.result(), (200, body))
             expect(changed.result(), (409, b"ID_CONFLICT"))
+            expect(racing_fire.result(), (409, b"FENCED"))
         expect(json.loads(body)["decision"], "APPLIED")
         expect(call("fire", queued), (409, b"FENCED"))
         expect(timer_state(scheduled).split("|")[0], "CANCELLED")

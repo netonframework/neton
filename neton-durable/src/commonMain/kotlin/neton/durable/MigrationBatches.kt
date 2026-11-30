@@ -71,7 +71,32 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
         true
     }
 
-    private suspend fun <T> controlled(authority: MigrationAuthority, exclusive: Boolean = false,
+    /** Take over only the still-current expired controller, under the same exclusive resource gate. */
+    suspend fun takeover(previous: MigrationAuthority, leaseMillis: Long): MigrationAuthority {
+        require(leaseMillis in 1..120_000)
+        return controlled(previous, exclusive = true, requireLive = false) {
+            val token = fetchAll("""
+                UPDATE nd_migration_control SET controller_token=gen_random_uuid()::text,
+                    controller_until=clock_timestamp()+CAST(:lease AS bigint)*interval '1 millisecond'
+                WHERE resource_id=:resource AND migration_id=:migration RETURNING controller_token
+            """.trimIndent(), scope(previous) + ("lease" to leaseMillis)).single().string("controller_token")
+            previous.copy(controllerToken = token)
+        }
+    }
+
+    /** Renewal also fences writers; it must not silently bypass an already-held shared gate. */
+    suspend fun renewController(authority: MigrationAuthority, leaseMillis: Long) {
+        require(leaseMillis in 1..120_000)
+        controlled(authority, exclusive = true) {
+            check(execute("""
+                UPDATE nd_migration_control SET controller_until=GREATEST(controller_until,
+                    clock_timestamp()+CAST(:lease AS bigint)*interval '1 millisecond')
+                WHERE resource_id=:resource AND migration_id=:migration
+            """.trimIndent(), scope(authority) + ("lease" to leaseMillis)) == 1L)
+        }
+    }
+
+    private suspend fun <T> controlled(authority: MigrationAuthority, exclusive: Boolean = false, requireLive: Boolean = true,
         work: suspend DbContext.(Row) -> T): T {
         check(!db.inTransaction()) { "Migration writes own their transaction boundary" }
         require(hash(authority.planDigest) && authority.migration.length in 1..128 && authority.controllerToken.length in 1..128)
@@ -87,10 +112,10 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
                 FROM nd_migration_control WHERE resource_id=:resource AND migration_id=:migration FOR UPDATE
             """.trimIndent(), scope(authority)).singleOrNull() ?: throw MigrationBatchConflict()
             if (row.string("plan_digest") != authority.planDigest || row.string("controller_token") != authority.controllerToken ||
-                row.string("phase") != "FROZEN" || !fetchAll("""
+                row.string("phase") != "FROZEN" || fetchAll("""
                     SELECT controller_until>clock_timestamp() AS live FROM nd_migration_control
                     WHERE resource_id=:resource AND migration_id=:migration
-                """.trimIndent(), scope(authority)).single().boolean("live")) throw MigrationBatchConflict()
+                """.trimIndent(), scope(authority)).single().boolean("live") != requireLive) throw MigrationBatchConflict()
             work(row)
         }
     }
