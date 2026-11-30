@@ -2,6 +2,8 @@ package neton.http.adapter
 
 import neton.core.http.adapter.HttpServerConfig
 import neton.http.diagnostics.HttpRouteDiagnostics
+import neton.http.diagnostics.HttpTraceIngress
+import neton.http.diagnostics.inboundTrace
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -265,6 +267,7 @@ public class BufferedHttpDispatcher(
     private var cachedCors: CorsConfig? = null
     private var accessLogEnabled: Boolean = false
     private var routeDiagnosticsOn: Boolean = false
+    private var traceIngress: HttpTraceIngress? = null
 
     /**
      * Whether anything actually consumes the per-request timestamps and the
@@ -281,6 +284,7 @@ public class BufferedHttpDispatcher(
         rateLimitGate = ctx.getOrNull(RateLimitGate::class)
         admissionGate = ctx.getOrNull(neton.core.interfaces.RequestAdmissionGate::class)
         routeDiagnosticsOn = ctx.getOrNull(HttpRouteDiagnostics::class) != null
+        traceIngress = ctx.getOrNull(HttpTraceIngress::class)
         // An *empty* group-security map is not security being installed. `routing { }`
         // binds one whenever an application.conf exists, even with no `[[groups]]`
         // in it, so treating the binding itself as the signal put every request
@@ -353,6 +357,14 @@ public class BufferedHttpDispatcher(
     @OptIn(ExperimentalUuidApi::class)
     public suspend fun dispatch(request: BufferedHttpRequest, liveResponse: HttpResponse?): BufferedHttpResponse {
         val startMs = if (accessObservabilityOn) kotlin.time.Clock.System.now().toEpochMilliseconds() else 0L
+        val ingress = traceIngress
+        if (ingress != null) {
+            val trusted = ingress.accepts(request.remoteAddress)
+            val trace = inboundTrace(if (trusted) request.headers else null)
+            return kotlinx.coroutines.withContext(trace + LogContext(traceId = trace.traceId, requestId = trace.spanId)) {
+                dispatchWithLogContext(request, liveResponse, startMs, trace.spanId)
+            }
+        }
         val traceId = if (routeDiagnosticsOn) Uuid.random().toString()
         else request.header("X-Request-Id")?.takeIf { it.isNotBlank() } ?: requestTraceId(startMs)
         return kotlinx.coroutines.withContext(LogContext(traceId = traceId, requestId = traceId)) {

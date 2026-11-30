@@ -1,0 +1,137 @@
+package neton.http.diagnostics
+
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import neton.core.component.NetonContext
+import neton.core.http.HandlerArgs
+import neton.core.http.HttpContext
+import neton.core.http.HttpHeaders
+import neton.core.http.HttpMethod
+import neton.core.http.adapter.HttpServerConfig
+import neton.core.interfaces.RequestEngine
+import neton.core.interfaces.RouteDefinition
+import neton.core.interfaces.RouteHandler
+import neton.http.client.HttpClient
+import neton.http.client.HttpClientMethod
+import neton.http.client.HttpClientRequest
+import neton.http.client.HttpClientResponse
+import neton.http.client.create
+import neton.http.engine.default.DefaultHttpAdapter
+import neton.http.engine.default.DefaultHttpOptions
+import neton.io.net.listen
+import neton.io.net.runReactor
+import neton.logging.LogContext
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertNotEquals
+import kotlin.test.assertNull
+
+class HttpTraceContextTest {
+    private val foreign = "4bf92f3577b34da6a3ce929d0e0e4736"
+    private val wire = "00-$foreign-00f067aa0ba902b7-01"
+
+    @Test fun strictParsingRejectsDuplicateAndInvalidIdentifiers() {
+        assertEquals(foreign, inboundTrace(mapOf("Traceparent" to listOf(wire))).traceId)
+        assertEquals("00f067aa0ba902b7", inboundTrace(mapOf("traceparent" to listOf(wire))).parentSpanId)
+        for (value in listOf(wire + "-extra", wire.uppercase(), wire.replace(foreign, "0".repeat(32)),
+            wire.replace("00f067aa0ba902b7", "0".repeat(16)), wire.replaceRange(0, 2, "ff"), "x".repeat(4096))) {
+            assertNull(inboundTrace(mapOf("traceparent" to listOf(value))).parentSpanId)
+        }
+        assertNull(inboundTrace(mapOf("Traceparent" to listOf(wire), "traceparent" to listOf(wire))).parentSpanId)
+        assertNull(inboundTrace(mapOf("traceparent" to listOf(wire, wire))).parentSpanId)
+    }
+
+    @Test fun trustedHopCorrelatesTwoRealHttpListenersWithoutForwardingUntrustedHeaders() = runBlocking {
+        withTimeout(15_000) {
+            val front = adapter()
+            val back = adapter()
+            val client = HttpClient.create { }
+            val frontReady = CompletableDeferred<Unit>()
+            val backReady = CompletableDeferred<Unit>()
+            val backContext = context(true) { http ->
+                val trace = checkNotNull(currentHttpTrace())
+                assertEquals(trace.traceId, currentCoroutineContext()[LogContext]?.traceId)
+                assertNull(http.request.headers["tracestate"])
+                assertNull(http.request.headers["baggage"])
+                check(http.request.headers["traceparent"]?.endsWith("-00") == true)
+                "${trace.traceId}|${trace.spanId}|${trace.parentSpanId}"
+            }
+            val frontContext = context(false) {
+                val own = checkNotNull(currentHttpTrace())
+                assertNull(own.parentSpanId)
+                var outboundSpan: String? = null
+                val instrumented = object : HttpClient by client {
+                    override suspend fun request(request: HttpClientRequest): HttpClientResponse {
+                        val attempt = checkNotNull(currentHttpTrace())
+                        assertEquals(own.spanId, attempt.parentSpanId)
+                        assertNotEquals(own.spanId, attempt.spanId)
+                        outboundSpan = attempt.spanId
+                        return client.request(request)
+                    }
+                }
+                val response = withContext(Dispatchers.Default) {
+                    assertEquals(own.spanId, currentHttpTrace()?.spanId)
+                    instrumented.requestWithTraceToTrustedPeer(HttpClientRequest(HttpClientMethod.Get, url(back.first),
+                        HttpHeaders.of("traceparent" to wire, "tracestate" to "private", "baggage" to "private")))
+                }
+                assertEquals(200, response.statusCode)
+                val fields = response.body.trim('"').split('|')
+                assertEquals(own.traceId, fields[0])
+                assertNotEquals(own.spanId, fields[1])
+                assertEquals(outboundSpan, fields[2])
+                assertEquals(own.spanId, currentHttpTrace()?.spanId)
+                own.traceId
+            }
+            val upstream = launch(Dispatchers.Default) { back.second.start(backContext) { backReady.complete(Unit) } }
+            val proxy = launch(Dispatchers.Default) { front.second.start(frontContext) { frontReady.complete(Unit) } }
+            try {
+                frontReady.await()
+                backReady.await()
+                suspend fun hit() = client.request(HttpClientRequest(HttpClientMethod.Get, url(front.first),
+                    HttpHeaders.of("traceparent" to wire, "X-Forwarded-For" to "127.0.0.1"))).let {
+                    assertEquals(200, it.statusCode)
+                    it.body.trim('"')
+                }
+                val left = async { hit() }
+                val right = async { hit() }
+                assertNotEquals(foreign, left.await())
+                assertNotEquals(left.await(), right.await())
+                assertNull(currentHttpTrace())
+            } finally {
+                client.close()
+                front.second.stop()
+                back.second.stop()
+                proxy.join()
+                upstream.join()
+            }
+        }
+    }
+
+    private fun context(trustLoopback: Boolean, handle: suspend (HttpContext) -> String) = NetonContext(emptyArray()).apply {
+        bind(HttpTraceIngress::class, HttpTraceIngress { trustLoopback && it == "127.0.0.1" })
+        bind(RequestEngine::class, object : RequestEngine {
+            override fun registerRoute(route: RouteDefinition) = error("Frozen fixture")
+            override fun getRoutes() = listOf(RouteDefinition("/trace", HttpMethod.GET, handler = object : RouteHandler {
+                override suspend fun invoke(context: HttpContext, args: HandlerArgs) { context.response.text(handle(context)) }
+            }))
+        })
+        freeze()
+    }
+
+    private suspend fun adapter(): Pair<Int, DefaultHttpAdapter> {
+        var port = 0
+        runReactor {
+            val listener = listen("127.0.0.1", 0)
+            try { port = listener.localAddress.port } finally { listener.close() }
+        }
+        return port to DefaultHttpAdapter(HttpServerConfig(port = port, host = "127.0.0.1"), DefaultHttpOptions(reactors = 1))
+    }
+
+    private fun url(port: Int) = "http://127.0.0.1:$port/trace"
+}

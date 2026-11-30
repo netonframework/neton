@@ -603,9 +603,15 @@ jobs:
         if: matrix.target != 'mingwX64'
         run: ${{ matrix.gradle }} --no-daemon --warning-mode=fail -I tools/ci/require-published-dependencies.init.gradle -Pnetonstream.local=false :neton-core:${{ matrix.target }}Test :neton-cache:${{ matrix.target }}Test :neton-jobs:${{ matrix.target }}Test :neton-security:${{ matrix.target }}Test
 
-      - name: Verify HTTP diagnostics against a real listener
+      - name: Verify HTTP diagnostics and service admission
         shell: bash
-        run: ${{ matrix.gradle }} --no-daemon --warning-mode=fail -I tools/ci/require-published-dependencies.init.gradle -Pnetonstream.local=false :neton-http:${{ matrix.target }}Test --tests 'neton.http.diagnostics.*'
+        run: |
+          tests=(--tests 'neton.http.diagnostics.*' --tests '*ServiceCallsTest' --tests '*ConsulServiceCatalogTest')
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            tests+=(--tests '*liveAddressWithdrawalPreservesOnlyTheAlreadyAdmittedRequest')
+          fi
+          ${{ matrix.gradle }} --no-daemon --warning-mode=fail -I tools/ci/require-published-dependencies.init.gradle \
+            -Pnetonstream.local=false :neton-http:${{ matrix.target }}Test "${tests[@]}"
 
       - name: Run native Core tests
         if: matrix.target == 'mingwX64'

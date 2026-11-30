@@ -13,6 +13,7 @@ import neton.routing.get
 import neton.routing.routing
 
 fun main(args: Array<String>) {
+    if (getEnv("FIXTURE_REGISTRY") == "1") return registryFixture(args)
     val endpoint = getEnv("FIXTURE_CONSUL").takeUnless { getEnv("FIXTURE_DISABLE") == "1" }
     val client = endpoint?.let { HttpClient.create {} }
     val gate = CompletableDeferred<Unit>()

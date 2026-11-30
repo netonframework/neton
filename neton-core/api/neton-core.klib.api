@@ -490,6 +490,11 @@ abstract interface neton.core.component/NetonLifecycle { // neton.core.component
     abstract suspend fun stop() // neton.core.component/NetonLifecycle.stop|stop(){}[0]
 }
 
+abstract interface neton.core.component/NetonServingLifecycle : neton.core.component/NetonLifecycle { // neton.core.component/NetonServingLifecycle|null[0]
+    abstract suspend fun beforeDrain() // neton.core.component/NetonServingLifecycle.beforeDrain|beforeDrain(){}[0]
+    abstract suspend fun onServing() // neton.core.component/NetonServingLifecycle.onServing|onServing(){}[0]
+}
+
 abstract interface neton.core.config/ExternalConfigSource { // neton.core.config/ExternalConfigSource|null[0]
     abstract suspend fun currentRelease(): kotlin/String // neton.core.config/ExternalConfigSource.currentRelease|currentRelease(){}[0]
     abstract suspend fun readRelease(kotlin/String): kotlin.collections/Map<kotlin/String, kotlin/String> // neton.core.config/ExternalConfigSource.readRelease|readRelease(kotlin.String){}[0]

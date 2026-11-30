@@ -381,6 +381,10 @@ class Neton private constructor() {
                     while (kotlinx.coroutines.currentCoroutineContext().isActive) {
                         if (ProcessShutdownSignals.isRequested()) {
                             log?.info("neton.shutdown.signal")
+                            ctx.markStopping()
+                            ctx.lifecycle.beforeDrain { name, error ->
+                                logLifecycleStopFailure(log, "withdraw:$name", error)
+                            }
                             adapter.stop()
                             break
                         }
@@ -389,9 +393,9 @@ class Neton private constructor() {
                 }
 
                 var ready = false
-                adapter.start(ctx) { coldStartMs ->
+                adapter.start(ctx) readyCallback@ { coldStartMs ->
+                    if (!ctx.lifecycle.serving(ctx::markReady)) return@readyCallback
                     ready = true
-                    ctx.markReady()
                     printStartupBanner(adapter, coldStartMs, ConfigLoader.resolveEnvironment(ctx.args))
                     readyBlock?.invoke(application)
                 }
@@ -409,6 +413,9 @@ class Neton private constructor() {
                         logLifecycleStopFailure(log, "shutdown-monitor", error)
                     }
                     ProcessShutdownSignals.reset()
+                    ctx.lifecycle.beforeDrain { name, error ->
+                        logLifecycleStopFailure(log, "withdraw:$name", error)
+                    }
                     httpAdapter?.let { adapter ->
                         try {
                             kotlinx.coroutines.withTimeout(30_000) { adapter.stop() }

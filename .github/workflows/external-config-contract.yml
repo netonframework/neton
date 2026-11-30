@@ -9,6 +9,7 @@ on:
       - 'neton-core/**'
       - 'neton-http/**'
       - 'tools/ci/consul_contract.py'
+      - 'tools/ci/consul_neton_contract.py'
       - 'tools/ci/external_config_contract.py'
       - 'tools/ci/require-published-dependencies.init.gradle'
       - 'gradle/**'
@@ -22,6 +23,7 @@ on:
       - 'neton-core/**'
       - 'neton-http/**'
       - 'tools/ci/consul_contract.py'
+      - 'tools/ci/consul_neton_contract.py'
       - 'tools/ci/external_config_contract.py'
       - 'tools/ci/require-published-dependencies.init.gradle'
       - 'gradle/**'
@@ -60,4 +62,8 @@ jobs:
       - name: Run CFG-01 through CFG-05
         run: |
           python3 -B -u tools/ci/external_config_contract.py \
+            examples/external-config-contract/build/bin/linuxX64/debugExecutable/external-config-contract.kexe
+      - name: Verify real Neton registration, TTL and rolling withdrawal
+        run: |
+          python3 -B -u tools/ci/consul_neton_contract.py \
             examples/external-config-contract/build/bin/linuxX64/debugExecutable/external-config-contract.kexe

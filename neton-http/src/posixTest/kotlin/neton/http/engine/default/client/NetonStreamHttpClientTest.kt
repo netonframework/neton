@@ -10,16 +10,20 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import neton.core.http.HttpHeaders
 import neton.http.client.HttpClient
+import neton.http.client.DiscoveredHttpClient
 import neton.http.client.HttpClientConfig
 import neton.http.client.HttpClientError
 import neton.http.client.HttpClientException
 import neton.http.client.HttpClientMethod
 import neton.http.client.HttpClientRequest
+import neton.http.client.HttpClientProvider
+import neton.http.client.IpAddress
 import neton.http.client.HttpClientStreamChunk
 import neton.http.client.OutboundAddressPolicy
 import neton.http.client.ReliableHttpCalls
 import neton.http.client.ServiceAddressDirectory
 import neton.http.client.dnsServiceAddresses
+import neton.http.client.staticServiceAddresses
 import neton.http.engine.default.TestIdentity
 import neton.http.engine.default.clientTls
 import neton.http.engine.default.testIdentity
@@ -30,6 +34,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 import kotlin.test.fail
 import kotlin.time.Duration.Companion.seconds
+import kotlin.time.TestTimeSource
 
 /** The built-in client beyond the shared suite: TLS + ALPN, the CONNECT proxy, Host rules, the per-host limit. */
 class NetonStreamHttpClientTest {
@@ -61,6 +66,68 @@ class NetonStreamHttpClientTest {
             client.close()
             origin.stop()
         }
+    }
+
+    @Test
+    fun nodePoolDialsOnlyTheAssignedAddressAndKeepsTheTlsIdentity() = runBlocking {
+        val origin = TestOrigin.start(identity, alpn = listOf("http/1.1"))
+        val directory = ServiceAddressDirectory(staticServiceAddresses(IpAddress.parse("127.0.0.1")!!), 30.seconds)
+        val base = "https://localhost:${origin.port}"
+        val client = DiscoveredHttpClient(base, directory, HttpClientProvider { client(block = it) },
+            OutboundAddressPolicy(allowedHosts = setOf("localhost")))
+        try {
+            withTimeout(20_000) {
+                repeat(2) {
+                    assertEquals(200, client.request(get("$base/service")).statusCode)
+                    assertEquals(listOf("localhost:${origin.port}"), origin.seen.receive().all("host"))
+                }
+            }
+        } finally {
+            client.close()
+            origin.stop()
+        }
+    }
+
+    @Test
+    fun liveAddressWithdrawalPreservesOnlyTheAlreadyAdmittedRequest() = runBlocking {
+        val release = CompletableDeferred<Unit>()
+        val old = TestOrigin.startBound("127.0.0.1", 0, identity, listOf("http/1.1")) {
+            release.await()
+            200 to "old".encodeToByteArray()
+        }
+        try {
+            val replacement = TestOrigin.startBound("::1", old.port, identity, listOf("http/1.1")) {
+                200 to "new".encodeToByteArray()
+            }
+            val clock = TestTimeSource()
+            var published = listOf(IpAddress.parse("127.0.0.1")!!)
+            val directory = ServiceAddressDirectory({ published }, 1.seconds, 0.seconds, 1.seconds, 1.seconds, clock)
+            val base = "https://localhost:${old.port}"
+            val service = DiscoveredHttpClient(base, directory, HttpClientProvider { client(block = it) },
+                OutboundAddressPolicy(allowedHosts = setOf("localhost")))
+            try {
+                withTimeout(20_000) {
+                    val pending = async { service.request(get("$base/held")) }
+                    try {
+                        assertEquals("/held", old.seen.receive().path)
+                        published = listOf(IpAddress.parse("::1")!!)
+                        clock += 1.seconds
+                        service.refresh()
+                        assertEquals("new", service.request(get("$base/next")).body)
+                        assertEquals("/next", replacement.seen.receive().path)
+                        assertTrue(!pending.isCompleted)
+                    } finally {
+                        release.complete(Unit)
+                    }
+                    assertEquals("old", pending.await().body)
+                    assertTrue(old.seen.tryReceive().isFailure)
+                }
+            } finally {
+                release.complete(Unit)
+                service.close()
+                replacement.stop()
+            }
+        } finally { old.stop() }
     }
 
     @Test

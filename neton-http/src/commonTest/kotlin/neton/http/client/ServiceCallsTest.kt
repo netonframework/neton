@@ -5,7 +5,9 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
 import neton.core.http.HttpHeaders
 import neton.http.testkit.ScriptedHttpClient
 import kotlin.test.Test
@@ -18,6 +20,87 @@ import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TestTimeSource
 
 class ServiceCallsTest {
+    @Test fun removalStopsNewAdmissionBeforeTheOldPoolDrains() = runBlocking<Unit> {
+        val a = IpAddress.parse("192.0.2.1")!!
+        val b = IpAddress.parse("192.0.2.2")!!
+        val clock = TestTimeSource()
+        var published = listOf(a)
+        val directory = ServiceAddressDirectory({ published }, 1.seconds, 0.seconds, 1.seconds, 5.seconds, clock)
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val closed = CompletableDeferred<Unit>()
+        val client = DiscoveredHttpClient(URL, directory, HttpClientProvider { configure ->
+            val resolver = HttpClientConfig().apply(configure).hostResolver!!
+            val base = ScriptedHttpClient().on(HttpClientMethod.Get, URL) {
+                val address = resolver.resolve("service.test").single()
+                if (address == a) {
+                    entered.complete(Unit)
+                    release.await()
+                }
+                response(if (address == a) 201 else 202)
+            }
+            object : HttpClient by base {
+                override suspend fun close() {
+                    base.close()
+                    if (resolver.resolve("service.test").single() == a) closed.complete(Unit)
+                }
+            }
+        }, OutboundAddressPolicy(), drainMillis = 10_000)
+        try {
+            val request = HttpClientRequest(HttpClientMethod.Get, "$URL/orders")
+            val old = async { client.request(request) }
+            entered.await()
+            published = listOf(b)
+            clock += 1.seconds
+            assertEquals(202, client.request(request).statusCode)
+            assertFalse(closed.isCompleted)
+            release.complete(Unit)
+            assertEquals(201, old.await().statusCode)
+            withTimeout(5_000) { closed.await() }
+            published = emptyList()
+            clock += 1.seconds
+            client.refresh()
+            assertFailsWith<ServiceAddressesUnavailable> { client.request(request) }
+        } finally {
+            release.complete(Unit)
+            client.close()
+        }
+    }
+
+    @Test fun anOverdueRetiredPoolIsClosedEvenWithAnOutstandingLease() = runBlocking<Unit> {
+        val ip = IpAddress.parse("192.0.2.1")!!
+        val clock = TestTimeSource()
+        var published = listOf(ip)
+        val directory = ServiceAddressDirectory({ published }, 1.seconds, 0.seconds, 1.seconds, 5.seconds, clock)
+        val entered = CompletableDeferred<Unit>()
+        val disconnected = CompletableDeferred<Unit>()
+        val client = DiscoveredHttpClient(URL, directory, HttpClientProvider {
+            val base = ScriptedHttpClient().on(HttpClientMethod.Get, URL) {
+                entered.complete(Unit)
+                disconnected.await()
+                response(502)
+            }
+            object : HttpClient by base {
+                override suspend fun close() {
+                    base.close()
+                    disconnected.complete(Unit)
+                }
+            }
+        }, OutboundAddressPolicy(), drainMillis = 50)
+        try {
+            val request = HttpClientRequest(HttpClientMethod.Get, "$URL/orders")
+            val old = async { client.request(request) }
+            entered.await()
+            published = emptyList()
+            clock += 1.seconds
+            assertFailsWith<ServiceAddressesUnavailable> { client.request(request) }
+            assertEquals(502, withTimeout(3_000) { old.await() }.statusCode)
+        } finally {
+            disconnected.complete(Unit)
+            client.close()
+        }
+    }
+
     @Test fun refreshesOnceAndAnEmptyAnswerSupersedesTheOldAddresses() = runTest {
         val ip = IpAddress.parse("192.0.2.1")!!
         val clock = TestTimeSource()

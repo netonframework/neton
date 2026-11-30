@@ -46,6 +46,8 @@ internal class SeenRequest(
 @OptIn(ObsoleteWorkersApi::class)
 internal class TestOrigin private constructor(
     private val tls: TlsContext?,
+    private val listenHost: String,
+    private val listenPort: Int,
     private val respond: suspend (SeenRequest) -> Pair<Int, ByteArray>,
 ) {
     val seen = Channel<SeenRequest>(Channel.UNLIMITED)
@@ -59,7 +61,7 @@ internal class TestOrigin private constructor(
     private fun runOnThisThread() {
         try {
             runReactor {
-                val listener = listen("127.0.0.1", 0)
+                val listener = listen(listenHost, listenPort)
                 bound.complete(listener.localAddress.port)
                 val accepting = launch { acceptLoop(listener) }
                 stopRequested.await()
@@ -131,12 +133,20 @@ internal class TestOrigin private constructor(
             identity: TestIdentity?,
             alpn: List<String> = listOf("h2", "http/1.1"),
             respond: suspend (SeenRequest) -> Pair<Int, ByteArray> = { 200 to "ok".encodeToByteArray() },
+        ): TestOrigin = startBound("127.0.0.1", 0, identity, alpn, respond)
+
+        suspend fun startBound(
+            host: String,
+            port: Int,
+            identity: TestIdentity?,
+            alpn: List<String>,
+            respond: suspend (SeenRequest) -> Pair<Int, ByteArray>,
         ): TestOrigin {
             ignoreSigpipe()
             val tls = identity?.let {
                 TlsContext(server = true, certificateChainPem = it.certificate, privateKeyPem = it.key, alpnProtocols = alpn)
             }
-            val origin = TestOrigin(tls, respond)
+            val origin = TestOrigin(tls, host, port, respond)
             origin.worker.execute(TransferMode.SAFE, { origin }) { it.runOnThisThread() }
             origin.port = withTimeout(10_000) { origin.bound.await() }
             return origin
