@@ -1,0 +1,163 @@
+"""DC-31/DC-32/DC-36/DC-37: real Neton HTTP and PostgreSQL."""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+import http.client
+import json
+from pathlib import Path
+import secrets
+import socket
+import time
+
+from durable_dc03 import database, expect, hold_table, request, start
+
+
+def run(binary):
+    with ExitStack() as stack:
+        uri, sql = stack.enter_context(database("control"))
+        auth = secrets.token_hex(32)
+        worker, port = start(stack, binary, "control", uri, auth)
+
+        def call(op, body="", at=None):
+            return request(at or port, f"/control/{op}", json.dumps(body) if isinstance(body, dict) else body, auth)
+
+        def value(op, body="", at=None):
+            status, response = call(op, body, at)
+            expect(status, 200)
+            return json.loads(response)
+
+        def expire(claim):
+            sql("UPDATE nd_timer SET lease_until=clock_timestamp()-interval '1 second' WHERE token=:'token';", token=claim["token"])
+
+        def timer_state(owner):
+            return sql("SELECT state,version FROM nd_timer WHERE slot=:'slot' AND incarnation=:'inc' AND generation=:'gen';",
+                       slot=owner["slot"], inc=owner["incarnation"], gen=owner["generation"])
+
+        def disconnected(pending):
+            try:
+                pending.result(timeout=10)
+            except (OSError, http.client.HTTPException):
+                return
+            raise AssertionError("uncommitted request returned a response")
+
+        owner = value("schedule", value("recreate", "timer"))
+        old = value("claim")
+        renewed = value("renew", old)
+        expect(renewed, dict(old, version=old["version"] + 1))
+        expect(call("fire", old), (409, b"FENCED"))
+        expect(call("abandon", old), (409, b"FENCED"))
+        expire(renewed)
+        reclaimed = value("claim")
+        if reclaimed["token"] == renewed["token"]:
+            raise AssertionError("reclaim reused the superseded token")
+        expect(call("abandon", renewed), (409, b"FENCED"))
+        expect(timer_state(owner), f"LEASED|{reclaimed['version']}")
+
+        replacement = value("schedule", value("recreate", "timer"))
+        expect(replacement["generation"], owner["generation"])
+        if replacement["incarnation"] == owner["incarnation"]:
+            raise AssertionError("recreated owner reused old incarnation")
+        expect(call("fire", reclaimed), (409, b"FENCED"))
+        expect(call("abandon", reclaimed), (409, b"FENCED"))
+        expect(timer_state(owner).split("|")[0], "CANCELLED")
+        claimed = value("claim")
+        expect(claimed["owner"], replacement)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with hold_table(sql, "timer_fire_gate") as blocked:
+                pending = pool.submit(call, "fire", claimed, port)
+                blocked(1)
+                expect(timer_state(replacement), f"LEASED|{claimed['version']}")
+                expect(sql("SELECT count(*) FROM fixture_timer_effect;"), "0")
+                worker.kill()
+                worker.wait(timeout=5)
+                disconnected(pending)
+        expect(sql("SELECT count(*) FROM fixture_timer_effect;"), "0")
+        expect(timer_state(replacement), f"LEASED|{claimed['version']}")
+        worker, port = start(stack, binary, "control", uri, auth)
+        expire(claimed)
+        current = value("claim")
+        expect(call("fire", claimed), (409, b"FENCED"))
+        expect(call("fire", current), (200, b"FIRED"))
+        expect(call("fire", current), (409, b"FENCED"))
+        expect(timer_state(replacement), f"FIRED|{current['version'] + 1}")
+        expect(sql("SELECT slot,token,outcome FROM fixture_timer_effect;"), f"timer|{current['token']}|QUERY_UNKNOWN")
+
+        # A management command and another first attempt wait on the same durable key.
+        scheduled = value("schedule", replacement)
+        queued = value("claim")
+        cancel = dict(id="cancel-1", owner=scheduled, reason="operator requested cancellation")
+        _, other = start(stack, binary, "control", uri, auth)
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            with hold_table(sql, "command_commit_gate") as blocked:
+                first = pool.submit(call, "command", cancel, port)
+                blocked(1)
+                replay = pool.submit(call, "command", cancel, other)
+                changed = pool.submit(call, "command", dict(cancel, reason="changed"), other)
+                blocked(3)
+                expect(call("lookup", cancel), (404, b"UNKNOWN"))
+                expect(sql("SELECT count(*) FROM nd_management_command;"), "0")
+                expect(timer_state(scheduled), f"LEASED|{queued['version']}")
+            code, body = first.result()
+            expect(code, 200)
+            expect(replay.result(), (200, body))
+            expect(changed.result(), (409, b"ID_CONFLICT"))
+        expect(json.loads(body)["decision"], "APPLIED")
+        expect(call("fire", queued), (409, b"FENCED"))
+        expect(timer_state(scheduled).split("|")[0], "CANCELLED")
+        expect(sql("SELECT count(*) FROM nd_management_audit;"), "1")
+
+        # Persist a semantic conflict, lose its response, then recover the exact original outcome.
+        conflict = dict(cancel, id="conflict-1")
+        wire = json.dumps(conflict).encode()
+        with socket.create_connection(("127.0.0.1", port), timeout=10) as conn:
+            headers = (f"POST /control/command HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {auth}\r\n"
+                       f"Content-Length: {len(wire)}\r\nConnection: close\r\n\r\n").encode()
+            conn.sendall(headers + wire)
+            deadline = time.monotonic() + 7
+            while sql("SELECT count(*) FROM nd_management_audit WHERE outcome='CONFLICT';") != "1":
+                if time.monotonic() >= deadline:
+                    raise AssertionError("conflict was not committed")
+                time.sleep(.03)
+            worker.kill()
+            worker.wait(timeout=5)
+        _, port = start(stack, binary, "control", uri, auth)
+        expected = sql("SELECT receipt_id::text FROM nd_management_command WHERE command_id='conflict-1';")
+        status, conflict_body = call("lookup", conflict)
+        expect(status, 409)
+        expect(json.loads(conflict_body), {"receiptId": expected, "decision": "CONFLICT"})
+        expect(call("command", conflict), (409, conflict_body))
+        expect(sql("SELECT count(*) FROM nd_management_audit;"), "2")
+        expect(sql("SELECT count(*) FROM nd_management_command WHERE outcome IS NULL;"), "0")
+
+        # Recovery advances only the expected owner, and an unread success must remain recoverable.
+        owner_after_cancel = dict(scheduled, generation=scheduled["generation"] + 1)
+        restore = dict(id="recover-1", owner=owner_after_cancel, reason="approved reschedule", action="recover")
+        wire = json.dumps(restore).encode()
+        with socket.create_connection(("127.0.0.1", port), timeout=10) as conn:
+            headers = (f"POST /control/command HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {auth}\r\n"
+                       f"Content-Length: {len(wire)}\r\nConnection: close\r\n\r\n").encode()
+            conn.sendall(headers + wire)
+            deadline = time.monotonic() + 7
+            while sql("SELECT outcome FROM nd_management_command WHERE command_id='recover-1';") != "APPLIED":
+                if time.monotonic() >= deadline:
+                    raise AssertionError("recovery was not committed")
+                time.sleep(.03)
+        _, port = start(stack, binary, "control", uri, auth)
+        status, restored = call("lookup", restore)
+        expect(status, 200)
+        expect(json.loads(restored)["decision"], "APPLIED")
+        expect(call("command", restore), (200, restored))
+        expect(call("command", dict(restore, action="cancel")), (409, b"ID_CONFLICT"))
+        expect(sql("SELECT count(*) FROM nd_timer WHERE state='SCHEDULED';"), "1")
+        sql("UPDATE fixture_operator SET allowed=false;")
+        expect(call("lookup", cancel), (403, b"FORBIDDEN"))
+        expect(call("command", conflict), (403, b"FORBIDDEN"))
+        expect(sql("SELECT count(*) FROM nd_management_audit;"), "3")
+        print("DC-31/DC-36 PASS: first-command concurrency, one audit, durable conflict replay and reauthorization")
+        print("DC-32/DC-37 PASS: owner fence, renewal, reclaim and generation reuse; rollback before fire commit and restart")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    run(parser.parse_args().binary.resolve(strict=True))

@@ -469,6 +469,7 @@ jobs:
           python3 tools/ci/durable_receipt_boundary.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
           python3 -B tools/ci/durable_async_inbox.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
           python3 -B tools/ci/durable_migration_batch.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
+          python3 -B tools/ci/durable_control.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
           python3 tools/ci/durable_saga.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
           python3 -B tools/ci/cqrs_projection_contract.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
       - name: Retain Durable build logs

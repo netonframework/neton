@@ -1,0 +1,59 @@
+package neton.durable
+
+import kotlinx.serialization.Serializable
+import neton.database.api.DbContext
+import neton.database.sql.PostgresDialect
+
+@Serializable
+enum class CommandDecision { APPLIED, CONFLICT }
+
+@Serializable
+data class CommandReceipt(val receiptId: String, val decision: CommandDecision)
+
+class CommandDenied : Exception()
+class CommandIdentityConflict : Exception()
+
+/** Fixed command outcomes plus one audit record, scoped to an authenticated actor. */
+class DurableCommands(private val db: DbContext, private val scope: String) {
+    init { require(db.dialect is PostgresDialect && scope.length in 1..128) }
+
+    /** Only return CONFLICT for a definitive business decision. Throw storage/transport failures instead. */
+    suspend fun execute(actor: String, commandId: String, digest: String, authorize: suspend () -> Boolean,
+        decide: suspend DbContext.() -> CommandDecision): CommandReceipt {
+        val key = preflight(actor, commandId, digest, authorize)
+        return db.transaction {
+            execute("SET LOCAL lock_timeout='5s'")
+            val inserted = fetchAll("""
+                INSERT INTO nd_management_command(scope,actor,command_id,digest) VALUES (:scope,:actor,:id,:digest)
+                ON CONFLICT DO NOTHING RETURNING receipt_id::text AS receipt
+            """.trimIndent(), key + ("digest" to digest)).singleOrNull()
+            if (inserted == null) return@transaction checkNotNull(find(key, digest))
+            val receipt = inserted.string("receipt")
+            val decision = decide()
+            check(execute("UPDATE nd_management_command SET outcome=:outcome WHERE $where AND outcome IS NULL",
+                key + ("outcome" to decision.name)) == 1L)
+            check(execute("INSERT INTO nd_management_audit(receipt_id,outcome) VALUES (CAST(:receipt AS uuid),:outcome)",
+                mapOf("receipt" to receipt, "outcome" to decision.name)) == 1L)
+            CommandReceipt(receipt, decision)
+        }
+    }
+
+    suspend fun lookup(actor: String, commandId: String, digest: String, authorize: suspend () -> Boolean): CommandReceipt? =
+        find(preflight(actor, commandId, digest, authorize), digest)
+
+    private suspend fun preflight(actor: String, id: String, digest: String, authorize: suspend () -> Boolean): Map<String, String> {
+        check(!db.inTransaction()) { "An authoritative command receipt requires its own transaction boundary" }
+        require(actor.length in 1..128 && id.length in 1..128 && digest.length == 64 && digest.all { it in '0'..'9' || it in 'a'..'f' })
+        if (!authorize()) throw CommandDenied()
+        return mapOf("scope" to scope, "actor" to actor, "id" to id)
+    }
+
+    private suspend fun find(key: Map<String, String>, digest: String): CommandReceipt? {
+        val row = db.fetchAll("SELECT digest,receipt_id::text AS receipt,outcome FROM nd_management_command WHERE $where",
+            key).singleOrNull() ?: return null
+        if (row.string("digest") != digest) throw CommandIdentityConflict()
+        return CommandReceipt(row.string("receipt"), CommandDecision.valueOf(row.string("outcome")))
+    }
+
+    private val where = "scope=:scope AND actor=:actor AND command_id=:id"
+}

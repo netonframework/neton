@@ -1,0 +1,137 @@
+package neton.durable
+
+import kotlinx.serialization.Serializable
+import neton.database.api.DbContext
+import neton.database.api.Row
+import neton.database.sql.PostgresDialect
+
+@Serializable
+data class TimerOwner(val slot: String, val incarnation: String, val generation: Long)
+
+@Serializable
+data class TimerClaim(val owner: TimerOwner, val token: String, val version: Long)
+
+/** A slot identifies one application owner and timer kind within a trusted scope. */
+class DurableTimers(private val db: DbContext, private val scope: String) {
+    init { require(db.dialect is PostgresDialect && scope.length in 1..128) }
+
+    /** Install or replace an owner while enlisting its application lifecycle change in the same transaction. */
+    suspend fun recreate(slot: String, updateOwner: suspend DbContext.() -> Unit = {}): TimerOwner {
+        validate(slot)
+        return db.transaction {
+            val args = args(slot)
+            execute("INSERT INTO nd_timer_owner(scope,slot) VALUES (:scope,:slot) ON CONFLICT DO NOTHING", args)
+            val old = owner(slot) ?: error("Missing timer owner")
+            cancelTimer(old)
+            updateOwner()
+            readOwner(fetchAll("""
+                UPDATE nd_timer_owner SET incarnation=gen_random_uuid(),generation=0 WHERE scope=:scope AND slot=:slot
+                RETURNING slot,incarnation::text AS incarnation,generation
+            """.trimIndent(), args).single())
+        }
+    }
+
+    suspend fun schedule(expected: TimerOwner, dueMs: Long): TimerOwner? {
+        require(dueMs >= 0)
+        return change(expected) { next ->
+            execute("""
+                INSERT INTO nd_timer(scope,slot,incarnation,generation,due_ms,state)
+                VALUES (:scope,:slot,CAST(:incarnation AS uuid),:generation,:due,'SCHEDULED')
+            """.trimIndent(), identity(next) + ("due" to dueMs))
+        }
+    }
+
+    suspend fun cancel(expected: TimerOwner): TimerOwner? = change(expected) { }
+
+    private suspend fun change(expected: TimerOwner, nextWork: suspend DbContext.(TimerOwner) -> Unit): TimerOwner? {
+        validate(expected.slot)
+        require(expected.generation in 0..<Long.MAX_VALUE)
+        return db.transaction {
+            if (owner(expected.slot) != expected) return@transaction null
+            cancelTimer(expected)
+            val next = expected.copy(generation = expected.generation + 1)
+            check(execute("UPDATE nd_timer_owner SET generation=:next WHERE scope=:scope AND slot=:slot",
+                args(expected.slot) + ("next" to next.generation)) == 1L)
+            nextWork(next)
+            next
+        }
+    }
+
+    /** Claim only timer rows; never attempt to acquire an owner lock from this transaction. */
+    suspend fun claim(leaseMillis: Long): TimerClaim? {
+        check(!db.inTransaction())
+        require(leaseMillis in 1..60_000)
+        return db.fetchAll("""
+            WITH candidate AS (
+                SELECT scope,slot,incarnation,generation FROM nd_timer WHERE scope=:scope
+                  AND due_ms<=floor(extract(epoch FROM clock_timestamp())*1000)
+                  AND (state='SCHEDULED' OR (state='LEASED' AND lease_until<=clock_timestamp()))
+                ORDER BY due_ms,slot,incarnation,generation LIMIT 1 FOR UPDATE SKIP LOCKED
+            ) UPDATE nd_timer t SET state='LEASED',token=gen_random_uuid(),version=t.version+1,
+                lease_until=clock_timestamp()+CAST(:lease AS bigint)*interval '1 millisecond'
+              FROM candidate c WHERE (t.scope,t.slot,t.incarnation,t.generation)=(c.scope,c.slot,c.incarnation,c.generation)
+              RETURNING t.slot,t.incarnation::text AS incarnation,t.generation,t.token::text AS token,t.version
+        """.trimIndent(), mapOf("scope" to scope, "lease" to leaseMillis)).singleOrNull()?.let(::readClaim)
+    }
+
+    suspend fun renew(claim: TimerClaim, leaseMillis: Long): TimerClaim? {
+        require(leaseMillis in 1..60_000)
+        return owned(claim) {
+            fetchAll("""
+                UPDATE nd_timer SET version=version+1,
+                  lease_until=GREATEST(lease_until,clock_timestamp()+CAST(:lease AS bigint)*interval '1 millisecond')
+                WHERE $where RETURNING slot,incarnation::text AS incarnation,generation,token::text AS token,version
+            """.trimIndent(), identity(claim.owner) + ("lease" to leaseMillis)).single().let(::readClaim)
+        }
+    }
+
+    /** A worker may release only its own live claim; only the owner may cancel a generation. */
+    suspend fun abandon(claim: TimerClaim): Boolean = owned(claim) { finish(claim, "SCHEDULED"); true } == true
+
+    /** Commit the timer and the bounded local effect together. External I/O must be recorded as intent only. */
+    suspend fun fire(claim: TimerClaim, effect: suspend DbContext.() -> Unit): Boolean = owned(claim) {
+        effect()
+        finish(claim, "FIRED")
+        true
+    } == true
+
+    private suspend fun <T> owned(claim: TimerClaim, work: suspend DbContext.() -> T): T? {
+        check(!db.inTransaction())
+        validate(claim.owner.slot)
+        return db.transaction {
+            execute("SET LOCAL lock_timeout='5s'")
+            if (owner(claim.owner.slot) != claim.owner) return@transaction null
+            val id = identity(claim.owner)
+            if (fetchAll("SELECT 1 FROM nd_timer WHERE $where FOR UPDATE", id).isEmpty()) return@transaction null
+            val valid = fetchAll("""
+                SELECT 1 FROM nd_timer WHERE $where AND state='LEASED' AND token=CAST(:token AS uuid) AND version=:version
+                  AND lease_until>clock_timestamp() AND due_ms<=floor(extract(epoch FROM clock_timestamp())*1000)
+            """.trimIndent(), id + mapOf("token" to claim.token, "version" to claim.version))
+            if (valid.isEmpty()) return@transaction null
+            work()
+        }
+    }
+
+    private suspend fun DbContext.finish(claim: TimerClaim, state: String) {
+        check(execute("UPDATE nd_timer SET state=:state,token=NULL,lease_until=NULL,version=version+1 WHERE $where",
+            identity(claim.owner) + ("state" to state)) == 1L)
+    }
+
+    private suspend fun DbContext.cancelTimer(old: TimerOwner) {
+        execute("""
+            UPDATE nd_timer SET state='CANCELLED',token=NULL,lease_until=NULL,version=version+1
+            WHERE $where AND state IN ('SCHEDULED','LEASED')
+        """.trimIndent(), identity(old))
+    }
+
+    private suspend fun DbContext.owner(slot: String): TimerOwner? = fetchAll("""
+        SELECT slot,incarnation::text AS incarnation,generation FROM nd_timer_owner WHERE scope=:scope AND slot=:slot FOR UPDATE
+    """.trimIndent(), args(slot)).singleOrNull()?.let(::readOwner)
+
+    private fun readOwner(row: Row) = TimerOwner(row.string("slot"), row.string("incarnation"), row.long("generation"))
+    private fun readClaim(row: Row) = TimerClaim(readOwner(row), row.string("token"), row.long("version"))
+    private fun args(slot: String) = mapOf("scope" to scope, "slot" to slot)
+    private fun identity(owner: TimerOwner) = args(owner.slot) + mapOf("incarnation" to owner.incarnation, "generation" to owner.generation)
+    private fun validate(slot: String) { require(slot.length in 1..128) }
+    private val where = "scope=:scope AND slot=:slot AND incarnation=CAST(:incarnation AS uuid) AND generation=:generation"
+}
