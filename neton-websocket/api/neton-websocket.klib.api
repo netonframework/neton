@@ -6,6 +6,10 @@
 // - Show declarations: true
 
 // Library unique name: <com.netonstream:neton-websocket>
+open annotation class neton.websocket.annotations/ContinuousWebSocketAuthentication : kotlin/Annotation { // neton.websocket.annotations/ContinuousWebSocketAuthentication|null[0]
+    constructor <init>() // neton.websocket.annotations/ContinuousWebSocketAuthentication.<init>|<init>(){}[0]
+}
+
 open annotation class neton.websocket.annotations/WebSocket : kotlin/Annotation { // neton.websocket.annotations/WebSocket|null[0]
     constructor <init>(kotlin/String = ..., kotlin/Array<kotlin/String> = ..., neton.websocket/InboundPolicy = ...) // neton.websocket.annotations/WebSocket.<init>|<init>(kotlin.String;kotlin.Array<kotlin.String>;neton.websocket.InboundPolicy){}[0]
 
@@ -51,6 +55,8 @@ final enum class neton.websocket/CloseTermination : kotlin/Enum<neton.websocket/
 
 final enum class neton.websocket/CloseTrigger : kotlin/Enum<neton.websocket/CloseTrigger> { // neton.websocket/CloseTrigger|null[0]
     enum entry APPLICATION // neton.websocket/CloseTrigger.APPLICATION|null[0]
+    enum entry AUTHORIZATION_INVALID // neton.websocket/CloseTrigger.AUTHORIZATION_INVALID|null[0]
+    enum entry AUTHORIZATION_UNAVAILABLE // neton.websocket/CloseTrigger.AUTHORIZATION_UNAVAILABLE|null[0]
     enum entry CONSUMER_STALL // neton.websocket/CloseTrigger.CONSUMER_STALL|null[0]
     enum entry HANDLER_FAILURE // neton.websocket/CloseTrigger.HANDLER_FAILURE|null[0]
     enum entry IDLE_TIMEOUT // neton.websocket/CloseTrigger.IDLE_TIMEOUT|null[0]
@@ -79,6 +85,10 @@ final enum class neton.websocket/InboundPolicy : kotlin/Enum<neton.websocket/Inb
 
     final fun valueOf(kotlin/String): neton.websocket/InboundPolicy // neton.websocket/InboundPolicy.valueOf|valueOf#static(kotlin.String){}[0]
     final fun values(): kotlin/Array<neton.websocket/InboundPolicy> // neton.websocket/InboundPolicy.values|values#static(){}[0]
+}
+
+abstract fun interface neton.websocket/WebSocketAuthorization { // neton.websocket/WebSocketAuthorization|null[0]
+    abstract fun bind(neton.core.interfaces/Identity): neton.websocket/WebSocketLogin? // neton.websocket/WebSocketAuthorization.bind|bind(neton.core.interfaces.Identity){}[0]
 }
 
 abstract fun interface neton.websocket/WebSocketHandler { // neton.websocket/WebSocketHandler|null[0]
@@ -147,6 +157,19 @@ abstract interface neton.websocket/HandshakeInfo { // neton.websocket/HandshakeI
     abstract fun queryParams(kotlin/String): kotlin.collections/List<kotlin/String> // neton.websocket/HandshakeInfo.queryParams|queryParams(kotlin.String){}[0]
 }
 
+abstract interface neton.websocket/WebSocketLogin { // neton.websocket/WebSocketLogin|null[0]
+    abstract val absoluteExpiresAt // neton.websocket/WebSocketLogin.absoluteExpiresAt|{}absoluteExpiresAt[0]
+        abstract fun <get-absoluteExpiresAt>(): kotlin.time/Instant // neton.websocket/WebSocketLogin.absoluteExpiresAt.<get-absoluteExpiresAt>|<get-absoluteExpiresAt>(){}[0]
+    abstract val credentialExpiresAt // neton.websocket/WebSocketLogin.credentialExpiresAt|{}credentialExpiresAt[0]
+        abstract fun <get-credentialExpiresAt>(): kotlin.time/Instant // neton.websocket/WebSocketLogin.credentialExpiresAt.<get-credentialExpiresAt>|<get-credentialExpiresAt>(){}[0]
+    open val sliding // neton.websocket/WebSocketLogin.sliding|{}sliding[0]
+        open fun <get-sliding>(): kotlin/Boolean // neton.websocket/WebSocketLogin.sliding.<get-sliding>|<get-sliding>(){}[0]
+
+    abstract suspend fun check(kotlin/Boolean): neton.websocket/WebSocketLoginStatus? // neton.websocket/WebSocketLogin.check|check(kotlin.Boolean){}[0]
+    open suspend fun touch(): neton.websocket/WebSocketLoginStatus? // neton.websocket/WebSocketLogin.touch|touch(){}[0]
+    open suspend fun watchInvalidation(kotlin/Function0<kotlin/Unit>): kotlin.coroutines/SuspendFunction0<kotlin/Unit>? // neton.websocket/WebSocketLogin.watchInvalidation|watchInvalidation(kotlin.Function0<kotlin.Unit>){}[0]
+}
+
 abstract interface neton.websocket/WebSocketSession { // neton.websocket/WebSocketSession|null[0]
     abstract val connectionId // neton.websocket/WebSocketSession.connectionId|{}connectionId[0]
         abstract fun <get-connectionId>(): kotlin/String // neton.websocket/WebSocketSession.connectionId.<get-connectionId>|<get-connectionId>(){}[0]
@@ -160,6 +183,7 @@ abstract interface neton.websocket/WebSocketSession { // neton.websocket/WebSock
     abstract suspend fun awaitClosed(): neton.websocket/CloseResult // neton.websocket/WebSocketSession.awaitClosed|awaitClosed(){}[0]
     abstract suspend fun close(kotlin/Int = ..., kotlin/String = ...) // neton.websocket/WebSocketSession.close|close(kotlin.Int;kotlin.String){}[0]
     abstract suspend fun send(neton.websocket/WebSocketMessage) // neton.websocket/WebSocketSession.send|send(neton.websocket.WebSocketMessage){}[0]
+    open fun reportAuthorizedActivity() // neton.websocket/WebSocketSession.reportAuthorizedActivity|reportAuthorizedActivity(){}[0]
     open suspend fun send(kotlin/String) // neton.websocket/WebSocketSession.send|send(kotlin.String){}[0]
 }
 
@@ -459,15 +483,32 @@ final class neton.websocket/WebSocketComponent : neton.core.component/NetonCompo
     final suspend fun stop(neton.core.component/NetonContext) // neton.websocket/WebSocketComponent.stop|stop(neton.core.component.NetonContext){}[0]
 }
 
+final class neton.websocket/WebSocketLoginStatus { // neton.websocket/WebSocketLoginStatus|null[0]
+    constructor <init>(kotlin.time/Duration, kotlin.time/Duration, kotlin.time/Instant) // neton.websocket/WebSocketLoginStatus.<init>|<init>(kotlin.time.Duration;kotlin.time.Duration;kotlin.time.Instant){}[0]
+
+    final val ageUpperBound // neton.websocket/WebSocketLoginStatus.ageUpperBound|{}ageUpperBound[0]
+        final fun <get-ageUpperBound>(): kotlin.time/Duration // neton.websocket/WebSocketLoginStatus.ageUpperBound.<get-ageUpperBound>|<get-ageUpperBound>(){}[0]
+    final val idleExpiresAt // neton.websocket/WebSocketLoginStatus.idleExpiresAt|{}idleExpiresAt[0]
+        final fun <get-idleExpiresAt>(): kotlin.time/Instant // neton.websocket/WebSocketLoginStatus.idleExpiresAt.<get-idleExpiresAt>|<get-idleExpiresAt>(){}[0]
+    final val remaining // neton.websocket/WebSocketLoginStatus.remaining|{}remaining[0]
+        final fun <get-remaining>(): kotlin.time/Duration // neton.websocket/WebSocketLoginStatus.remaining.<get-remaining>|<get-remaining>(){}[0]
+}
+
 final object neton.websocket.spi/UnlimitedByteBudget : neton.websocket.spi/ByteBudget { // neton.websocket.spi/UnlimitedByteBudget|null[0]
     final fun release(kotlin/Long) // neton.websocket.spi/UnlimitedByteBudget.release|release(kotlin.Long){}[0]
     final fun tryReserve(kotlin/Long): kotlin/Boolean // neton.websocket.spi/UnlimitedByteBudget.tryReserve|tryReserve(kotlin.Long){}[0]
 }
 
 final fun (neton.core.interfaces/RequestEngine).neton.websocket/webSocket(kotlin/String, kotlin.collections/List<kotlin/String> = ..., neton.websocket/InboundPolicy = ..., kotlin.coroutines/SuspendFunction1<neton.websocket/WebSocketSession, kotlin/Unit>) // neton.websocket/webSocket|webSocket@neton.core.interfaces.RequestEngine(kotlin.String;kotlin.collections.List<kotlin.String>;neton.websocket.InboundPolicy;kotlin.coroutines.SuspendFunction1<neton.websocket.WebSocketSession,kotlin.Unit>){}[0]
+final fun (neton.core.interfaces/RequestEngine).neton.websocket/webSocket(kotlin/String, kotlin.collections/List<kotlin/String> = ..., neton.websocket/InboundPolicy = ..., kotlin/Boolean, kotlin.coroutines/SuspendFunction1<neton.websocket/WebSocketSession, kotlin/Unit>) // neton.websocket/webSocket|webSocket@neton.core.interfaces.RequestEngine(kotlin.String;kotlin.collections.List<kotlin.String>;neton.websocket.InboundPolicy;kotlin.Boolean;kotlin.coroutines.SuspendFunction1<neton.websocket.WebSocketSession,kotlin.Unit>){}[0]
 final fun (neton.core.interfaces/RequestEngine).neton.websocket/webSocket(kotlin/String, neton.websocket/WebSocketHandler, kotlin.collections/List<kotlin/String> = ..., neton.websocket/InboundPolicy = ...) // neton.websocket/webSocket|webSocket@neton.core.interfaces.RequestEngine(kotlin.String;neton.websocket.WebSocketHandler;kotlin.collections.List<kotlin.String>;neton.websocket.InboundPolicy){}[0]
+final fun (neton.core.interfaces/RequestEngine).neton.websocket/webSocket(kotlin/String, neton.websocket/WebSocketHandler, kotlin.collections/List<kotlin/String> = ..., neton.websocket/InboundPolicy = ..., kotlin/Boolean) // neton.websocket/webSocket|webSocket@neton.core.interfaces.RequestEngine(kotlin.String;neton.websocket.WebSocketHandler;kotlin.collections.List<kotlin.String>;neton.websocket.InboundPolicy;kotlin.Boolean){}[0]
 final fun (neton.core/Neton.LaunchBuilder).neton.websocket/websocket(kotlin/Function0<neton.websocket.spi/WebSocketEngineProvider> = ..., kotlin/Function1<neton.websocket.config/WebSocketConfig, kotlin/Unit> = ...) // neton.websocket/websocket|websocket@neton.core.Neton.LaunchBuilder(kotlin.Function0<neton.websocket.spi.WebSocketEngineProvider>;kotlin.Function1<neton.websocket.config.WebSocketConfig,kotlin.Unit>){}[0]
 final fun (neton.routing/RouteGroupScope).neton.websocket/webSocket(kotlin/String, kotlin.collections/List<kotlin/String> = ..., neton.websocket/InboundPolicy = ..., kotlin.coroutines/SuspendFunction1<neton.websocket/WebSocketSession, kotlin/Unit>) // neton.websocket/webSocket|webSocket@neton.routing.RouteGroupScope(kotlin.String;kotlin.collections.List<kotlin.String>;neton.websocket.InboundPolicy;kotlin.coroutines.SuspendFunction1<neton.websocket.WebSocketSession,kotlin.Unit>){}[0]
+final fun (neton.routing/RouteGroupScope).neton.websocket/webSocket(kotlin/String, kotlin.collections/List<kotlin/String> = ..., neton.websocket/InboundPolicy = ..., kotlin/Boolean, kotlin.coroutines/SuspendFunction1<neton.websocket/WebSocketSession, kotlin/Unit>) // neton.websocket/webSocket|webSocket@neton.routing.RouteGroupScope(kotlin.String;kotlin.collections.List<kotlin.String>;neton.websocket.InboundPolicy;kotlin.Boolean;kotlin.coroutines.SuspendFunction1<neton.websocket.WebSocketSession,kotlin.Unit>){}[0]
 final fun (neton.routing/RouteGroupScope).neton.websocket/webSocket(kotlin/String, neton.websocket/WebSocketHandler, kotlin.collections/List<kotlin/String> = ..., neton.websocket/InboundPolicy = ...) // neton.websocket/webSocket|webSocket@neton.routing.RouteGroupScope(kotlin.String;neton.websocket.WebSocketHandler;kotlin.collections.List<kotlin.String>;neton.websocket.InboundPolicy){}[0]
+final fun (neton.routing/RouteGroupScope).neton.websocket/webSocket(kotlin/String, neton.websocket/WebSocketHandler, kotlin.collections/List<kotlin/String> = ..., neton.websocket/InboundPolicy = ..., kotlin/Boolean) // neton.websocket/webSocket|webSocket@neton.routing.RouteGroupScope(kotlin.String;neton.websocket.WebSocketHandler;kotlin.collections.List<kotlin.String>;neton.websocket.InboundPolicy;kotlin.Boolean){}[0]
 final fun neton.websocket/preparedWebSocketEndpoint(kotlin.collections/List<kotlin/String> = ..., neton.websocket/InboundPolicy = ..., kotlin.coroutines/SuspendFunction2<neton.core.http/HttpContext, neton.core.http/HandlerArgs, kotlin.coroutines/SuspendFunction1<neton.websocket/WebSocketSession, kotlin/Unit>>): neton.core.http.upgrade/UpgradeEndpoint // neton.websocket/preparedWebSocketEndpoint|preparedWebSocketEndpoint(kotlin.collections.List<kotlin.String>;neton.websocket.InboundPolicy;kotlin.coroutines.SuspendFunction2<neton.core.http.HttpContext,neton.core.http.HandlerArgs,kotlin.coroutines.SuspendFunction1<neton.websocket.WebSocketSession,kotlin.Unit>>){}[0]
+final fun neton.websocket/preparedWebSocketEndpoint(kotlin.collections/List<kotlin/String> = ..., neton.websocket/InboundPolicy = ..., kotlin/Boolean, kotlin.coroutines/SuspendFunction2<neton.core.http/HttpContext, neton.core.http/HandlerArgs, kotlin.coroutines/SuspendFunction1<neton.websocket/WebSocketSession, kotlin/Unit>>): neton.core.http.upgrade/UpgradeEndpoint // neton.websocket/preparedWebSocketEndpoint|preparedWebSocketEndpoint(kotlin.collections.List<kotlin.String>;neton.websocket.InboundPolicy;kotlin.Boolean;kotlin.coroutines.SuspendFunction2<neton.core.http.HttpContext,neton.core.http.HandlerArgs,kotlin.coroutines.SuspendFunction1<neton.websocket.WebSocketSession,kotlin.Unit>>){}[0]
 final fun neton.websocket/webSocketEndpoint(kotlin.collections/List<kotlin/String> = ..., neton.websocket/InboundPolicy = ..., kotlin.coroutines/SuspendFunction1<neton.websocket/WebSocketSession, kotlin/Unit>): neton.core.http.upgrade/UpgradeEndpoint // neton.websocket/webSocketEndpoint|webSocketEndpoint(kotlin.collections.List<kotlin.String>;neton.websocket.InboundPolicy;kotlin.coroutines.SuspendFunction1<neton.websocket.WebSocketSession,kotlin.Unit>){}[0]
+final fun neton.websocket/webSocketEndpoint(kotlin.collections/List<kotlin/String> = ..., neton.websocket/InboundPolicy = ..., kotlin/Boolean, kotlin.coroutines/SuspendFunction1<neton.websocket/WebSocketSession, kotlin/Unit>): neton.core.http.upgrade/UpgradeEndpoint // neton.websocket/webSocketEndpoint|webSocketEndpoint(kotlin.collections.List<kotlin.String>;neton.websocket.InboundPolicy;kotlin.Boolean;kotlin.coroutines.SuspendFunction1<neton.websocket.WebSocketSession,kotlin.Unit>){}[0]

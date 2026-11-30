@@ -18,27 +18,45 @@ import neton.websocket.spi.*
 import kotlin.concurrent.atomics.AtomicBoolean
 import kotlin.concurrent.atomics.AtomicInt
 
-fun RequestEngine.webSocket(path: String, subprotocols: List<String> = emptyList(), inboundPolicy: InboundPolicy = InboundPolicy.BACKPRESSURE, continuousAuthentication: Boolean = false, handler: suspend (WebSocketSession) -> Unit) {
+fun RequestEngine.webSocket(path: String, subprotocols: List<String> = emptyList(), inboundPolicy: InboundPolicy = InboundPolicy.BACKPRESSURE, handler: suspend (WebSocketSession) -> Unit) =
+    webSocket(path, subprotocols, inboundPolicy, false, handler)
+
+fun RequestEngine.webSocket(path: String, subprotocols: List<String> = emptyList(), inboundPolicy: InboundPolicy = InboundPolicy.BACKPRESSURE, continuousAuthentication: Boolean, handler: suspend (WebSocketSession) -> Unit) {
     registerRoute(RouteDefinition(path, HttpMethod.GET, object : RouteHandler {
         override suspend fun invoke(context: HttpContext, args: HandlerArgs): Any? = error("Upgrade endpoint required")
     }, requireAuth = continuousAuthentication, upgrade = webSocketEndpoint(subprotocols, inboundPolicy, continuousAuthentication, handler)))
 }
 
-fun neton.routing.RouteGroupScope.webSocket(path: String, subprotocols: List<String> = emptyList(), inboundPolicy: InboundPolicy = InboundPolicy.BACKPRESSURE, continuousAuthentication: Boolean = false, handler: suspend (WebSocketSession) -> Unit) {
+fun neton.routing.RouteGroupScope.webSocket(path: String, subprotocols: List<String> = emptyList(), inboundPolicy: InboundPolicy = InboundPolicy.BACKPRESSURE, handler: suspend (WebSocketSession) -> Unit) =
+    webSocket(path, subprotocols, inboundPolicy, false, handler)
+
+fun neton.routing.RouteGroupScope.webSocket(path: String, subprotocols: List<String> = emptyList(), inboundPolicy: InboundPolicy = InboundPolicy.BACKPRESSURE, continuousAuthentication: Boolean, handler: suspend (WebSocketSession) -> Unit) {
     upgrade(path, webSocketEndpoint(subprotocols, inboundPolicy, continuousAuthentication, handler))
 }
 
-fun RequestEngine.webSocket(path: String, handler: WebSocketHandler, subprotocols: List<String> = emptyList(), inboundPolicy: InboundPolicy = InboundPolicy.BACKPRESSURE, continuousAuthentication: Boolean = false) =
+fun RequestEngine.webSocket(path: String, handler: WebSocketHandler, subprotocols: List<String> = emptyList(), inboundPolicy: InboundPolicy = InboundPolicy.BACKPRESSURE) =
+    webSocket(path, handler, subprotocols, inboundPolicy, false)
+
+fun RequestEngine.webSocket(path: String, handler: WebSocketHandler, subprotocols: List<String> = emptyList(), inboundPolicy: InboundPolicy = InboundPolicy.BACKPRESSURE, continuousAuthentication: Boolean) =
     webSocket(path, subprotocols, inboundPolicy, continuousAuthentication, handler::handle)
 
-fun neton.routing.RouteGroupScope.webSocket(path: String, handler: WebSocketHandler, subprotocols: List<String> = emptyList(), inboundPolicy: InboundPolicy = InboundPolicy.BACKPRESSURE, continuousAuthentication: Boolean = false) =
+fun neton.routing.RouteGroupScope.webSocket(path: String, handler: WebSocketHandler, subprotocols: List<String> = emptyList(), inboundPolicy: InboundPolicy = InboundPolicy.BACKPRESSURE) =
+    webSocket(path, handler, subprotocols, inboundPolicy, false)
+
+fun neton.routing.RouteGroupScope.webSocket(path: String, handler: WebSocketHandler, subprotocols: List<String> = emptyList(), inboundPolicy: InboundPolicy = InboundPolicy.BACKPRESSURE, continuousAuthentication: Boolean) =
     webSocket(path, subprotocols, inboundPolicy, continuousAuthentication, handler::handle)
 
 /** Shared by DSL and generated controller routes; authentication is performed by HTTP first. */
 fun webSocketEndpoint(
     subprotocols: List<String> = emptyList(),
     inboundPolicy: InboundPolicy = InboundPolicy.BACKPRESSURE,
-    continuousAuthentication: Boolean = false,
+    handler: suspend (WebSocketSession) -> Unit,
+): UpgradeEndpoint = webSocketEndpoint(subprotocols, inboundPolicy, false, handler)
+
+fun webSocketEndpoint(
+    subprotocols: List<String> = emptyList(),
+    inboundPolicy: InboundPolicy = InboundPolicy.BACKPRESSURE,
+    continuousAuthentication: Boolean,
     handler: suspend (WebSocketSession) -> Unit,
 ): UpgradeEndpoint = preparedWebSocketEndpoint(subprotocols, inboundPolicy, continuousAuthentication) { _, _ -> handler }
 
@@ -46,7 +64,13 @@ fun webSocketEndpoint(
 fun preparedWebSocketEndpoint(
     subprotocols: List<String> = emptyList(),
     inboundPolicy: InboundPolicy = InboundPolicy.BACKPRESSURE,
-    continuousAuthentication: Boolean = false,
+    prepare: suspend (HttpContext, HandlerArgs) -> suspend (WebSocketSession) -> Unit,
+): UpgradeEndpoint = preparedWebSocketEndpoint(subprotocols, inboundPolicy, false, prepare)
+
+fun preparedWebSocketEndpoint(
+    subprotocols: List<String> = emptyList(),
+    inboundPolicy: InboundPolicy = InboundPolicy.BACKPRESSURE,
+    continuousAuthentication: Boolean,
     prepare: suspend (HttpContext, HandlerArgs) -> suspend (WebSocketSession) -> Unit,
 ): UpgradeEndpoint = object : UpgradeEndpoint {
     private val protocols = subprotocols.toList().also { values ->

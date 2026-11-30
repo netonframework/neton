@@ -538,7 +538,10 @@ ${
             val protocols = (httpAnnotation.arguments.firstOrNull { it.name?.asString() == "subprotocols" }?.value as? List<*>)
                 .orEmpty().filterIsInstance<String>()
             val policy = httpAnnotation.arguments.firstOrNull { it.name?.asString() == "inboundPolicy" }?.enumName() ?: "BACKPRESSURE"
-            val auth = if (httpAnnotation.arguments.any { it.name?.asString() == "continuousAuthentication" && it.value == true })
+            val auth = if (function.annotations.any {
+                    it.annotationType.resolve().declaration.qualifiedName?.asString() ==
+                        "neton.websocket.annotations.ContinuousWebSocketAuthentication"
+                })
                 ", continuousAuthentication = true" else ""
             fun quote(s: String) = "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"").replace("$", "\\$") + "\""
             val bindings = function.parameters.mapIndexedNotNull { i, p ->

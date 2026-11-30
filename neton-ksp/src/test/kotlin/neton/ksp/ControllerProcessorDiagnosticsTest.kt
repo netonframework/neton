@@ -67,7 +67,8 @@ class ControllerProcessorDiagnosticsTest {
 
     @Test fun websocketPreservesContinuousAuthenticationOptIn() {
         val compiled = compile("""
-            @neton.websocket.annotations.WebSocket("/ws", continuousAuthentication = true)
+            @neton.websocket.annotations.WebSocket("/ws")
+            @neton.websocket.annotations.ContinuousWebSocketAuthentication
             suspend fun socket(session: neton.websocket.WebSocketSession) {}
         """)
         assertContains(compiled.generatedSource, "continuousAuthentication = true")
@@ -150,7 +151,8 @@ class ControllerProcessorDiagnosticsTest {
                 SourceFile.kotlin("WebSocketAnnotation.kt", """
                     package neton.websocket.annotations
                     import neton.websocket.InboundPolicy
-                    annotation class WebSocket(val value: String = "", val subprotocols: Array<String> = [], val inboundPolicy: InboundPolicy = InboundPolicy.BACKPRESSURE, val continuousAuthentication: Boolean = false)
+                    annotation class WebSocket(val value: String = "", val subprotocols: Array<String> = [], val inboundPolicy: InboundPolicy = InboundPolicy.BACKPRESSURE)
+                    annotation class ContinuousWebSocketAuthentication
                 """.trimIndent()), fixture)
             inheritClassPath = true
             messageOutputStream = java.io.OutputStream.nullOutputStream()

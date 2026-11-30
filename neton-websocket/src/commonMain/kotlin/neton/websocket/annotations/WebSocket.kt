@@ -8,5 +8,9 @@ annotation class WebSocket(
     val value: String = "",
     val subprotocols: Array<String> = [],
     val inboundPolicy: InboundPolicy = InboundPolicy.BACKPRESSURE,
-    val continuousAuthentication: Boolean = false,
 )
+
+/** An opt-in for a controller function already annotated with [WebSocket]. */
+@Target(AnnotationTarget.FUNCTION)
+@Retention(AnnotationRetention.SOURCE)
+annotation class ContinuousWebSocketAuthentication
