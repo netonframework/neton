@@ -4,9 +4,25 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
 import kotlin.time.Duration
+import kotlin.time.Duration.Companion.microseconds
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
 class AuthorizationFreshnessTest {
+    @Test fun fixedDeadlineDoesNotScheduleAnAuthorityReadAtTheBoundary() {
+        assertEquals(12.seconds, authorizationRecheckAt(10.seconds, 12.seconds, 12.seconds))
+        assertEquals(40.seconds, authorizationRecheckAt(10.seconds, 70.seconds, 70.seconds))
+        assertEquals(11.seconds, authorizationRecheckAt(10.seconds, 12.seconds, 60.seconds))
+        assertEquals(500.microseconds, authorizationRecheckAt(Duration.ZERO, 500.microseconds, 60.seconds))
+    }
+
+    @Test fun finiteAuthorizationTimersNeverRoundDown() {
+        assertEquals(0L, Duration.ZERO.authorizationTimerMillis())
+        assertEquals(1L, 500.microseconds.authorizationTimerMillis())
+        assertEquals(2L, (1.milliseconds + 500.microseconds).authorizationTimerMillis())
+        assertEquals(2L, 2.milliseconds.authorizationTimerMillis())
+    }
+
     @Test fun cacheHitsKeepOriginalDeadlineAndUseEachConnectionsStalenessWindow() {
         val observation = AuthorizationFreshness(10.seconds, 40.seconds, 25.seconds)
         assertEquals(45.seconds, observation.deadline(20.seconds, 60.seconds, 80.seconds, 90.seconds, 85.seconds))

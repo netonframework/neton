@@ -16,7 +16,6 @@ import kotlin.concurrent.atomics.AtomicReference
 import kotlin.random.Random
 import kotlin.time.Clock
 import kotlin.time.Duration
-import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
 
@@ -114,7 +113,7 @@ internal class ManagedWebSocketSession(
                 val current = previous?.deadline ?: hard
                 if (before >= minOf(current, hard)) break
                 val evidence = try {
-                    withTimeout(minOf(5.seconds, current - before, hard - before)) {
+                    withTimeout(minOf(5.seconds, current - before, hard - before).authorizationTimerMillis()) {
                         runtime.authorityReads.withPermit {
                             if (touch) binding.touch() else binding.check(initial)
                         }
@@ -144,16 +143,16 @@ internal class ManagedWebSocketSession(
                 initial = false
                 ready.complete(true)
                 if (touch) nextTouch = after + 1.seconds
-                val nextCheck = after + minOf((deadline - after) / 2, 30.seconds).coerceAtLeast(1.milliseconds)
+                val nextCheck = authorizationRecheckAt(after, deadline, hard)
                 touch = if (activity == null) {
-                    delay(nextCheck - after)
+                    delay((nextCheck - after).authorizationTimerMillis())
                     false
                 } else {
                     val wake = minOf(nextCheck, maxOf(after, nextTouch))
-                    if (wake > after) delay(wake - after)
+                    if (wake > after) delay((wake - after).authorizationTimerMillis())
                     if (start.elapsedNow() >= nextCheck) false else select {
                         activity.onReceive { true }
-                        onTimeout((nextCheck - start.elapsedNow()).coerceAtLeast(Duration.ZERO)) { false }
+                        onTimeout((nextCheck - start.elapsedNow()).authorizationTimerMillis()) { false }
                     }
                 }
             }

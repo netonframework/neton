@@ -1,6 +1,8 @@
 package neton.websocket
 
 import kotlin.time.Duration
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
 
 /** All deadlines and timestamps use the same local monotonic origin, including across cache users. */
 internal data class AuthorizationFreshness(
@@ -29,4 +31,14 @@ internal data class AuthorizationFreshness(
         val deadline = minOf(freshnessDeadline, credentialDeadline, absoluteDeadline, confirmedIdleDeadline)
         return deadline.takeIf { it > now }
     }
+}
+
+internal fun authorizationRecheckAt(now: Duration, deadline: Duration, hard: Duration): Duration =
+    if (deadline == hard) minOf(deadline, now + 30.seconds)
+    else minOf(deadline, now + minOf((deadline - now) / 2, 30.seconds).coerceAtLeast(1.milliseconds))
+
+internal fun Duration.authorizationTimerMillis(): Long {
+    if (this <= Duration.ZERO) return 0
+    val floor = inWholeMilliseconds
+    return if (this > floor.milliseconds) floor + 1 else floor
 }

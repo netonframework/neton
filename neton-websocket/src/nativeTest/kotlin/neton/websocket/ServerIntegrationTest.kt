@@ -174,6 +174,48 @@ class ServerIntegrationTest {
         }
     }
 
+    @Test fun fixedCredentialEndsWithPolicyCloseWithoutAShortBudgetAuthorityRead() = runReactor {
+        withTimeout(10000) {
+            val login = object : WebSocketLogin {
+                override val credentialExpiresAt = Clock.System.now() + 2.seconds
+                override val absoluteExpiresAt = credentialExpiresAt + 60.seconds
+                override suspend fun check(initial: Boolean): WebSocketLoginStatus {
+                    check(initial) { "A fresh session already covers the fixed credential deadline" }
+                    return WebSocketLoginStatus(60.seconds, Duration.ZERO, absoluteExpiresAt)
+                }
+            }
+            val handling = CompletableDeferred<Unit>()
+            val server = start(this, config(), authorization = WebSocketAuthorization { login }) {
+                handling.complete(Unit)
+                awaitCancellation()
+            }
+            try {
+                val (socket, _) = client("ws://127.0.0.1:${server.port}/echo/fixed", connect("127.0.0.1", server.port))
+                try {
+                    handling.await()
+                    assertEquals(1008, assertIs<Message.Close>(socket.receive()).frame?.code?.code)
+                } finally { socket.abort() }
+            } finally { server.stop() }
+        }
+    }
+
+    @Test fun authorityFailureBeforeTheFixedDeadlineDoesNotAuthorizeTheHandler() = runReactor {
+        withTimeout(10000) {
+            val login = testLogin { error("authority unavailable") }
+            val handled = CompletableDeferred<Unit>()
+            val server = start(this, config(), authorization = WebSocketAuthorization { login }) {
+                handled.complete(Unit)
+            }
+            try {
+                val (socket, _) = client("ws://127.0.0.1:${server.port}/echo/unavailable", connect("127.0.0.1", server.port))
+                try {
+                    assertEquals(1013, assertIs<Message.Close>(socket.receive()).frame?.code?.code)
+                    assertFalse(handled.isCompleted)
+                } finally { socket.abort() }
+            } finally { server.stop() }
+        }
+    }
+
     private fun testLogin(valid: suspend () -> Boolean): WebSocketLogin = object : WebSocketLogin {
         override val credentialExpiresAt = Clock.System.now() + 60.seconds
         override val absoluteExpiresAt = credentialExpiresAt

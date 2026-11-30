@@ -24,7 +24,11 @@ interface WebSocketLogin {
     suspend fun touch(): WebSocketLoginStatus? = error("This login does not support sliding expiry")
 }
 
-/** Null from the bridge means confirmed invalid; exceptions mean authority unavailable. */
+/**
+ * Null from the bridge means confirmed invalid; exceptions mean authority unavailable.
+ * [remaining] bounds the authority's session observation; the runtime independently caps
+ * it by the fixed credential and absolute login deadlines.
+ */
 class WebSocketLoginStatus(
     val remaining: Duration,
     val ageUpperBound: Duration,
