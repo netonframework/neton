@@ -1,0 +1,103 @@
+"""Real Neton HTTP and PostgreSQL acceptance for authoritative receipts and nested rollback."""
+import argparse
+import hashlib
+import json
+import secrets
+import socket
+import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+from pathlib import Path
+
+from durable_dc03 import database, expect, hold_table, request, start, stop
+
+
+def run(binary):
+    with ExitStack() as stack:
+        token = secrets.token_hex(32)
+        uri, sql = stack.enter_context(database("receiver"))
+        sql("""
+            CREATE TABLE receipt_gate(id integer PRIMARY KEY);
+            INSERT INTO receipt_gate VALUES (1);
+            CREATE TABLE receipt_outbox(message_id text PRIMARY KEY);
+        """)
+        receiver, port = start(stack, binary, "receiver", uri, token)
+        expiry = int(sql("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint + 3600;"))
+
+        def credit(message_id, amount=7, expires_at=expiry, **identity_changes):
+            return json.dumps({"identity": {
+                "protocolVersion": 1, "namespace": "dc03", "tenant": "local", "source": "orders",
+                "target": "ledger", "messageId": message_id, "invocationId": message_id,
+                "requestDigest": hashlib.sha256(f"credit:v1:{amount}".encode()).hexdigest(),
+                **identity_changes,
+            }, "amount": amount, "expiresAt": expires_at}).encode()
+
+        def call(path, body, credential=token):
+            return request(port, path, body, credential)
+
+        def untouched():
+            expect(sql("SELECT count(*) FROM nd_dc03_inbox;"), "0")
+            expect(sql("SELECT balance,applies FROM ledger;"), "0|0")
+            expect(sql("SELECT count(*) FROM receipt_outbox;"), "0")
+
+        wire = credit("nested")
+        expect(call("/nested-ack", wire), (409, b"WRONG_TRANSACTION"))
+        expect(call("/no-transaction", wire), (409, b"WRONG_TRANSACTION"))
+        untouched()
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            with hold_table(sql, "receipt_gate") as blocked:
+                pending = executor.submit(call, "/nested", wire)
+                blocked(1)
+                expect(pending.done(), False)
+                expect(call("/lookup", wire), (404, b"UNKNOWN"))
+                untouched()
+            expect(pending.result(), (409, b"ROLLED_BACK"))
+        expect(call("/lookup", wire), (404, b"UNKNOWN"))
+        untouched()
+
+        # Do not read the response. Kill the receiver only after an independent SQL connection proves commit.
+        with socket.create_connection(("127.0.0.1", port), timeout=10) as connection:
+            connection.sendall((f"POST /receive HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n"
+                                f"Content-Type: application/json\r\nContent-Length: {len(wire)}\r\n\r\n").encode() + wire)
+            deadline = time.monotonic() + 7
+            while time.monotonic() < deadline:
+                receipt_id = sql("SELECT receipt_id::text FROM nd_dc03_inbox WHERE message_id='nested';")
+                if receipt_id:
+                    break
+            else:
+                raise AssertionError("receiver did not commit")
+            expect(sql("SELECT balance,applies FROM ledger;"), "7|1")
+            stop(receiver)
+
+        _, port = start(stack, binary, "receiver", uri, token)
+        status, receipt = call("/lookup", wire)
+        expect(status, 200)
+        expect(json.loads(receipt), {"identity": json.loads(wire)["identity"], "receiptId": receipt_id,
+                                    "state": "SUCCEEDED", "resultVersion": 1})
+        expect(call("/lookup", wire, "invalid"), (401, b"unauthorized"))
+        expect(call("/lookup", credit("nested", tenant="other")), (400, b"INVALID"))
+        expect(call("/lookup", credit("nested", amount=8)), (409, b"ID_CONFLICT"))
+        expect(call("/lookup", credit("not-seen")), (404, b"UNKNOWN"))
+        expect(sql("SELECT balance,applies FROM ledger;"), "7|1")
+
+        short_expiry = int(sql("SELECT ceil(extract(epoch FROM clock_timestamp()))::bigint + 2;"))
+        short_wire = credit("short-lived", expires_at=short_expiry)
+        status, original = call("/receive", short_wire)
+        expect(status, 200)
+        deadline = time.monotonic() + 6
+        while sql("SELECT :'expiry'::bigint <= extract(epoch FROM clock_timestamp());", expiry=short_expiry) != "t":
+            if time.monotonic() >= deadline:
+                raise AssertionError("database clock did not reach the envelope deadline")
+            time.sleep(.02)
+        expect(call("/receive", short_wire), (200, original))
+        expect(call("/receive", credit("never-seen", expires_at=short_expiry)), (410, b"EXPIRED"))
+        expect(sql("SELECT balance,applies FROM ledger;"), "14|2")
+        print("DC-20: nested JOIN is invisible and outer rollback leaves no durable ACK or event")
+        print("DC-15 partial: durable lookup survives loss and restart; out-of-transaction calls are rejected")
+        print("DC-04 partial: expired replay returns its original receipt, never-seen expired envelope is rejected")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    run(parser.parse_args().binary.resolve())

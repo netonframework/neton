@@ -53,8 +53,10 @@ def database(role):
                 args.extend(["-v", f"{key}={value}"])
             return subprocess.check_output(args, env=env, input=statement, text=True).strip()
         saga = role in {"coordinator", "stock", "payment"}
-        if role == "receiver" or saga:
+        if role in {"receiver", "projection"} or saga:
             sql((ROOT / "neton-durable/sql/postgresql/V001__dc03_inbox.sql").read_text())
+        if role == "receiver":
+            sql((ROOT / "neton-durable/sql/postgresql/V002__async_inbox.sql").read_text())
         if saga:
             sql((ROOT / "neton-saga/sql/postgresql/V001__compensation.sql").read_text())
             sql((ROOT / "neton-saga/sql/postgresql/V002__recovery.sql").read_text())
@@ -70,7 +72,7 @@ def database(role):
 
 @contextmanager
 def hold_table(sql, table):
-    if table not in {"outbox", "nd_dc03_inbox", "ns_compensation"}:
+    if table not in {"outbox", "nd_dc03_inbox", "ns_compensation", "receipt_gate", "result_gate"}:
         raise ValueError("not a fixture lock target")
     locker = subprocess.Popen(["psql", "-XqAtw", "-h", "127.0.0.1", "-d", sql("SELECT current_database();")],
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
@@ -106,7 +108,7 @@ def stop(proc):
 
 
 def start(stack, binary, role, uri, token, relay_port=None, target="ledger", saga_urls=None, attempts=8,
-          operator=None, auto=False, renew=False, scheduled=False, control=None):
+          operator=None, auto=False, renew=False, scheduled=False, control=None, async_inbox=False):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -121,6 +123,7 @@ def start(stack, binary, role, uri, token, relay_port=None, target="ledger", sag
     env["DC03_SAGA_AUTO"] = str(int(auto))
     env["DC03_SAGA_RENEW"] = str(int(renew))
     env["DC03_SAGA_SCHEDULED"] = str(int(scheduled))
+    env["DC03_ASYNC_INBOX"] = str(int(async_inbox))
     env.pop("DC03_SAGA_OPERATOR", None)
     if operator is not None:
         env["DC03_SAGA_OPERATOR"] = operator

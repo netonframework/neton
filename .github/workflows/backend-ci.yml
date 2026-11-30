@@ -466,7 +466,10 @@ jobs:
             ./gradlew --no-daemon --console=plain -I tools/ci/require-published-dependencies.init.gradle \
             -Pnetonstream.local=false -Pneton.database.driver=postgres :examples:durable-dc03:linkDebugExecutableLinuxX64
           python3 tools/ci/durable_dc03.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
+          python3 tools/ci/durable_receipt_boundary.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
+          python3 -B tools/ci/durable_async_inbox.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
           python3 tools/ci/durable_saga.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
+          python3 -B tools/ci/cqrs_projection_contract.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
       - name: Retain Durable build logs
         if: always()
         uses: actions/upload-artifact@v7.0.2

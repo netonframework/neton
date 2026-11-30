@@ -5,6 +5,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -23,17 +24,28 @@ import neton.routing.*
 @Serializable
 private data class Credit(val identity: DeliveryIdentity, val amount: Int, val expiresAt: Long)
 
-private suspend fun receive(db: DbContext, msg: Credit, target: String): DeliveryReceipt {
+private const val CREDIT_PREFIX = "credit:v1:"
+
+private fun Credit.canonicalPayload() = "$CREDIT_PREFIX$amount"
+
+private class OuterRollback : Exception()
+
+private class WrongTransaction : Exception()
+
+private suspend fun validateCredit(db: DbContext, msg: Credit, target: String) {
     val id = msg.identity
     require(id.namespace == "dc03" && id.tenant == "local" && id.source == "orders" && id.target == target)
     require(msg.amount in 1..1000)
     val digest = db.fetchAll("SELECT encode(sha256(convert_to(:canonical, 'UTF8')), 'hex') AS digest",
-        mapOf("canonical" to "credit:v1:${msg.amount}")).single().string("digest")
+        mapOf("canonical" to msg.canonicalPayload())).single().string("digest")
     require(id.requestDigest == digest)
-    return CommittedDelivery(db).receive(id, msg.expiresAt) {
-        check(execute("UPDATE ledger SET balance=balance+:amount, applies=applies+1 WHERE id=1",
-            mapOf("amount" to msg.amount)) == 1L)
-    }
+}
+
+private suspend fun DbContext.applyCredit(msg: Credit) = applyCredit(msg.amount)
+
+private suspend fun DbContext.applyCredit(amount: Int) {
+    check(execute("UPDATE ledger SET balance=balance+:amount, applies=applies+1 WHERE id=1",
+        mapOf("amount" to amount)) == 1L)
 }
 
 private suspend fun deliver(db: DbContext, client: HttpClient, url: String, auth: String, key: String): String {
@@ -64,11 +76,18 @@ private suspend fun deliver(db: DbContext, client: HttpClient, url: String, auth
 fun main(args: Array<String>) {
     fun env(key: String) = requireNotNull(getEnv("DC03_" + key))
     val role = env("ROLE")
-    require(role in setOf("sender", "receiver", "coordinator", "stock", "payment"))
+    require(role in setOf("sender", "receiver", "coordinator", "stock", "payment", "projection"))
     val auth = "Bearer " + env("TOKEN").also { require(it.length >= 32) }
     val db = SqlxDatabase.initialize(DatabaseConfig(DatabaseDriver.POSTGRESQL, env("DB")))
+    if (role == "projection") {
+        try { projectionFixture(args, env("PORT").toInt(), auth, db) }
+        finally { runBlocking { SqlxDatabase.close() } }
+        return
+    }
     val client = if (role != "receiver") HttpClient.create { } else null
     val auto = getEnv("DC03_SAGA_AUTO") == "1"
+    val async = if (role == "receiver" && getEnv("DC03_ASYNC_INBOX") == "1")
+        AsyncInbox(db, InboxScope("dc03", "local", "orders", env("TARGET"))) else null
     val fixtureRenew = getEnv("DC03_SAGA_RENEW") == "1"
     val operator = getEnv("DC03_SAGA_OPERATOR")?.let { "Bearer " + it }
     val resource = getEnv("DC03_SAGA_RESOURCE")
@@ -86,8 +105,51 @@ fun main(args: Array<String>) {
             if (saga != null && auto) onStart {
                 worker = CoroutineScope(Dispatchers.Default).launch { saga.runDispatcher() }
             }
+            if (async != null) onStart {
+                worker = CoroutineScope(Dispatchers.Default).launch {
+                    // Fixture barrier; never used by the Inbox implementation.
+                    db.fetchAll("SELECT id FROM receipt_gate WHERE id=1 FOR UPDATE")
+                    while (true) {
+                        if (!async.processNext { _, payload ->
+                                check(payload.startsWith(CREDIT_PREFIX))
+                                val amount = payload.removePrefix(CREDIT_PREFIX).toInt()
+                                check(amount in 1..1000)
+                                applyCredit(amount)
+                                "credited:$amount"
+                            }) delay(50)
+                    }
+                }
+            }
             routing {
                 get("/ready") { ctx -> ctx.response.text(role) }
+                if (async != null) for (operation in listOf("accept", "result")) post("/async/$operation") { ctx ->
+                    if (ctx.request.headers["Authorization"] != auth) {
+                        ctx.response.status = HttpStatus.UNAUTHORIZED
+                        ctx.response.text("unauthorized")
+                    } else try {
+                        val msg = Json.decodeFromString<Credit>(ctx.request.text())
+                        validateCredit(db, msg, env("TARGET"))
+                        val receipt = if (operation == "accept")
+                            async.accept(msg.identity, msg.expiresAt, msg.canonicalPayload())
+                        else async.lookup(msg.identity, msg.expiresAt)
+                        if (receipt == null) {
+                            ctx.response.status = HttpStatus.NOT_FOUND
+                            ctx.response.text("UNKNOWN")
+                        } else {
+                            if (receipt.state == AsyncInboxState.RECEIVED) ctx.response.status = HttpStatus.ACCEPTED
+                            ctx.response.text(Json.encodeToString(receipt), "application/json")
+                        }
+                    } catch (_: DeliveryConflict) {
+                        ctx.response.status = HttpStatus.CONFLICT
+                        ctx.response.text("ID_CONFLICT")
+                    } catch (_: DeliveryExpired) {
+                        ctx.response.status = HttpStatus.GONE
+                        ctx.response.text("EXPIRED")
+                    } catch (_: IllegalArgumentException) {
+                        ctx.response.status = HttpStatus.BAD_REQUEST
+                        ctx.response.text("INVALID")
+                    }
+                }
                 if (saga != null) {
                     if (role == "coordinator" && resource != null) {
                         for (operation in listOf("retire", "retirement", "activate")) post("/saga/$operation") { ctx ->
@@ -183,19 +245,56 @@ fun main(args: Array<String>) {
                         } else ctx.response.text(saga.dispatch(ctx.request.text()))
                     }
                 }
-                if (role == "receiver") post("/receive") { ctx ->
+                if (role == "receiver" && async == null) for (operation in listOf("receive", "lookup", "nested", "nested-ack", "no-transaction")) post("/$operation") { ctx ->
                     if (ctx.request.headers["Authorization"] != auth) {
                         ctx.response.status = HttpStatus.UNAUTHORIZED
                         ctx.response.text("unauthorized")
                     } else try {
-                        val receipt = receive(db, Json.decodeFromString(ctx.request.text()), env("TARGET"))
-                        ctx.response.text(Json.encodeToString(receipt), "application/json")
+                        val msg = Json.decodeFromString<Credit>(ctx.request.text())
+                        validateCredit(db, msg, env("TARGET"))
+                        val delivery = CommittedDelivery(db)
+                        val receipt = when (operation) {
+                            "lookup" -> delivery.lookup(msg.identity, msg.expiresAt)
+                            "nested" -> db.transaction {
+                                transaction {
+                                    delivery.applyInTransaction(msg.identity, msg.expiresAt) {
+                                        applyCredit(msg)
+                                        execute("INSERT INTO receipt_outbox(message_id) VALUES (:id)",
+                                            mapOf("id" to msg.identity.messageId))
+                                    }
+                                }
+                                // The test holds this gate in another connection after the nested JOIN returns.
+                                fetchAll("SELECT id FROM receipt_gate WHERE id=1 FOR UPDATE")
+                                throw OuterRollback()
+                            }
+                            "nested-ack" -> db.transaction {
+                                wrongTransaction { delivery.receive(msg.identity, msg.expiresAt) { applyCredit(msg) } }
+                            }
+                            "no-transaction" -> {
+                                wrongTransaction { delivery.applyInTransaction(msg.identity, msg.expiresAt) { applyCredit(msg) } }
+                                error("applyInTransaction accepted a call without a transaction")
+                            }
+                            else -> delivery.receive(msg.identity, msg.expiresAt) { applyCredit(msg) }
+                        }
+                        if (receipt == null) {
+                            ctx.response.status = HttpStatus.NOT_FOUND
+                            ctx.response.text("UNKNOWN")
+                        } else ctx.response.text(Json.encodeToString(receipt), "application/json")
+                    } catch (_: WrongTransaction) {
+                        ctx.response.status = HttpStatus.CONFLICT
+                        ctx.response.text("WRONG_TRANSACTION")
+                    } catch (_: OuterRollback) {
+                        ctx.response.status = HttpStatus.CONFLICT
+                        ctx.response.text("ROLLED_BACK")
                     } catch (_: DeliveryConflict) {
                         ctx.response.status = HttpStatus.CONFLICT
                         ctx.response.text("ID_CONFLICT")
                     } catch (_: DeliveryExpired) {
                         ctx.response.status = HttpStatus.GONE
                         ctx.response.text("EXPIRED")
+                    } catch (_: IllegalArgumentException) {
+                        ctx.response.status = HttpStatus.BAD_REQUEST
+                        ctx.response.text("INVALID")
                     }
                 }
                 if (role == "sender") post("/produce") { ctx ->
@@ -229,4 +328,12 @@ fun main(args: Array<String>) {
         worker?.cancelAndJoin()
         try { client?.close() } finally { SqlxDatabase.close() }
     } }
+}
+
+private suspend fun <T> wrongTransaction(call: suspend () -> T): T = try {
+    call()
+} catch (error: IllegalStateException) {
+    if (error.message != "A receipt cannot escape an uncommitted outer transaction" &&
+        error.message != "applyInTransaction requires a caller transaction") throw error
+    throw WrongTransaction()
 }

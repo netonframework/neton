@@ -39,7 +39,7 @@ class CommittedDelivery(private val db: DbContext) {
     private suspend fun receiveInTransaction(id: DeliveryIdentity, expiresAt: Long, effect: suspend DbContext.() -> Unit): DeliveryReceipt {
         require(id.protocolVersion == 1 && listOf(id.namespace, id.tenant, id.source, id.target, id.messageId,
             id.invocationId).all { it.length in 1..128 } && id.requestDigest.length == 64)
-        check(db.inTransaction())
+        check(db.inTransaction()) { "applyInTransaction requires a caller transaction" }
         val scope = mapOf("ns" to id.namespace, "tenant" to id.tenant, "src" to id.source, "dst" to id.target)
         val key = scope + ("msg" to id.messageId)
         val where = "namespace=:ns AND tenant=:tenant AND source_id=:src AND target_id=:dst"

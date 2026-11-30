@@ -1,0 +1,137 @@
+"""DC-14: recover a committed RECEIVED after killing the real Neton receiver."""
+import argparse
+import hashlib
+import json
+import secrets
+import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+from pathlib import Path
+
+from durable_dc03 import database, expect, hold_table, request, start, stop
+
+
+def run(binary):
+    with ExitStack() as stack:
+        token = secrets.token_hex(32)
+        uri, sql = stack.enter_context(database("receiver"))
+        sql("CREATE TABLE receipt_gate(id integer PRIMARY KEY); INSERT INTO receipt_gate VALUES (1);")
+        identity = {
+            "protocolVersion": 1, "namespace": "dc03", "tenant": "local", "source": "orders", "target": "ledger",
+            "messageId": "async-order-14", "invocationId": "credit-14",
+            "requestDigest": hashlib.sha256(b"credit:v1:7").hexdigest(),
+        }
+        expiry = int(sql("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint + 3600;"))
+
+        def envelope(amount, **binding):
+            key = dict(identity, requestDigest=hashlib.sha256(f"credit:v1:{amount}".encode()).hexdigest(), **binding)
+            return json.dumps({"identity": key, "amount": amount, "expiresAt": expiry}).encode()
+
+        wire = envelope(7)
+
+        def untouched():
+            expect(sql("SELECT balance,applies FROM ledger;"), "0|0")
+            expect(sql("SELECT receipt_id,payload,result IS NULL FROM nd_async_inbox;"), f"{receipt_id}|credit:v1:7|t")
+
+        with hold_table(sql, "receipt_gate") as blocked:
+            first, port = start(stack, binary, "receiver", uri, token, async_inbox=True)
+            blocked(1)
+            expect(request(port, "/async/result", wire, token), (404, b"UNKNOWN"))
+            expect(request(port, "/async/accept", wire), (401, b"unauthorized"))
+            expect(sql("SELECT count(*) FROM nd_async_inbox;"), "0")
+            status, body = request(port, "/async/accept", wire, token)
+            expect(status, 202)
+            receipt_id = json.loads(body)["receiptId"]
+            received = {"identity": identity, "receiptId": receipt_id, "state": "RECEIVED", "result": None}
+            expect(json.loads(body), received)
+            untouched()
+            first.kill()
+            first.wait(timeout=5)
+        untouched()
+
+        with hold_table(sql, "receipt_gate") as blocked:
+            left, port_a = start(stack, binary, "receiver", uri, token, async_inbox=True)
+            right, port_b = start(stack, binary, "receiver", uri, token, async_inbox=True)
+            blocked(2)
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                replies = list(pool.map(lambda port: request(port, "/async/accept", wire, token), (port_a, port_b)))
+            for status, body in replies:
+                expect(status, 202)
+                expect(json.loads(body), received)
+            status, body = request(port_a, "/async/result", wire, token)
+            expect(status, 202)
+            expect(json.loads(body), received)
+            expect(request(port_b, "/async/accept", envelope(8), token), (409, b"ID_CONFLICT"))
+            untouched()
+
+        deadline = time.monotonic() + 7
+        while time.monotonic() < deadline:
+            status, body = request(port_a, "/async/result", wire, token)
+            if status == 200:
+                break
+            expect(status, 202)
+            expect(json.loads(body), received)
+            time.sleep(.02)
+        else:
+            raise AssertionError("workers did not recover the persisted envelope")
+
+        completed = dict(received, state="SUCCEEDED", result="credited:7")
+        expect(json.loads(body), completed)
+        expect(sql("SELECT balance,applies FROM ledger;"), "7|1")
+        expect(sql("SELECT receipt_id,payload,result FROM nd_async_inbox;"), f"{receipt_id}|credit:v1:7|credited:7")
+        stop(left)
+        stop(right)
+        final_worker, port = start(stack, binary, "receiver", uri, token, async_inbox=True)
+        for path in ("/async/accept", "/async/result"):
+            status, body = request(port, path, wire, token)
+            expect(status, 200)
+            expect(json.loads(body), completed)
+        expect(sql("SELECT balance,applies FROM ledger;"), "7|1")
+
+        # The trigger blocks only after the handler has made its business write in the worker transaction.
+        sql("""
+            CREATE TABLE result_gate(id integer PRIMARY KEY);
+            INSERT INTO result_gate VALUES (1);
+            CREATE FUNCTION wait_before_result() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                PERFORM id FROM result_gate WHERE id=1 FOR UPDATE;
+                RETURN NEW;
+            END;
+            $$;
+            CREATE TRIGGER result_barrier BEFORE UPDATE OF result ON nd_async_inbox
+            FOR EACH ROW EXECUTE FUNCTION wait_before_result();
+        """)
+        next_wire = envelope(5, messageId="commit-14", invocationId="credit-commit-14")
+        with hold_table(sql, "result_gate") as blocked:
+            status, body = request(port, "/async/accept", next_wire, token)
+            expect(status, 202)
+            pending_result = json.loads(body)
+            blocked(1)
+            expect(sql("SELECT balance,applies FROM ledger;"), "7|1")
+            status, body = request(port, "/async/result", next_wire, token)
+            expect(status, 202)
+            expect(json.loads(body), pending_result)
+            final_worker.kill()
+            final_worker.wait(timeout=5)
+        expect(sql("SELECT balance,applies FROM ledger;"), "7|1")
+        expect(sql("SELECT result IS NULL FROM nd_async_inbox WHERE message_id='commit-14';"), "t")
+        _, port = start(stack, binary, "receiver", uri, token, async_inbox=True)
+        deadline = time.monotonic() + 7
+        while time.monotonic() < deadline:
+            status, body = request(port, "/async/result", next_wire, token)
+            if status == 200:
+                break
+            expect(status, 202)
+            expect(json.loads(body), pending_result)
+            time.sleep(.02)
+        else:
+            raise AssertionError("worker did not recover the rolled-back transaction")
+        expect(json.loads(body), dict(pending_result, state="SUCCEEDED", result="credited:5"))
+        expect(sql("SELECT balance,applies FROM ledger;"), "12|2")
+        print("DC-14 PASS: kill before work and before result commit, stable 202 and replay, one effect per envelope")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    run(parser.parse_args().binary.resolve(strict=True))
