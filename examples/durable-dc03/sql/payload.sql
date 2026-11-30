@@ -8,3 +8,5 @@ CREATE TABLE payload_delete_gate (id int PRIMARY KEY);
 INSERT INTO payload_delete_gate VALUES (1);
 CREATE TABLE payload_put_gate (id int PRIMARY KEY);
 INSERT INTO payload_put_gate VALUES (1);
+CREATE TABLE payload_renew_gate (id int PRIMARY KEY);
+INSERT INTO payload_renew_gate VALUES (1);

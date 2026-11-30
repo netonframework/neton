@@ -145,7 +145,122 @@ def run(binary):
         print("Payload subset PASS: active references and read lease protect bytes; attach loses to RETIRING; deletion crash and late PUT recovered")
 
 
+def recovery(binary):
+    with ExitStack() as stack:
+        config, exists = minio(stack)
+        uri, sql = stack.enter_context(database("payload"))
+        auth = secrets.token_hex(32)
+        ingress, port = start(stack, binary, "payload", uri, auth, payload=config)
+
+        def call(op, body="", at=None):
+            return request(at or port, f"/payload/{op}", body, auth)
+
+        def begin():
+            status, body = call("begin", "managed")
+            expect(status, 200)
+            return body.decode().split("|")
+
+        def expire(key):
+            sql("UPDATE nd_payload SET retain_until=clock_timestamp(),upload_until=clock_timestamp() WHERE object_key=:'key';", key=key)
+
+        def phase(key):
+            return sql("SELECT state,upload_phase,cleanup_final FROM nd_payload WHERE object_key=:'key';", key=key)
+
+        key, token = begin()
+        expect(call("managed-put", f"{key}|{token}|renewed"), (200, b"STORED"))
+        expect(call("stage", f"{key}|{token}"), (200, b"STAGED"))
+        expect(call("attach", f"{key}|owner"), (200, b"ATTACHED"))
+        expire(key)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            with hold_table(sql, "payload_read_gate") as after_renew:
+                with hold_table(sql, "payload_renew_gate") as before_renew:
+                    reader = pool.submit(call, "renew-read", f"{key}|owner|{uuid.uuid4()}", port)
+                    before_renew(1)
+                    expect(sql("SELECT version FROM nd_payload_reader;"), "0")
+                    old_until = sql("SELECT expires_at::text FROM nd_payload_reader;")
+                    expect(call("detach", f"{key}|owner"), (200, b"DETACHED"))
+                after_renew(1)
+                expect(sql("SELECT version,expires_at>:'old'::timestamptz,expires_at<=hard_until FROM nd_payload_reader;", old=old_until), "1|t|t")
+                expect(call("collect", key), (409, b"REFUSED"))
+                expect(exists(key), True)
+            expect(reader.result(), (200, b"renewed"))
+
+            expect(call("attach", f"{key}|owner"), (200, b"ATTACHED"))
+            with hold_table(sql, "payload_renew_gate") as before_renew:
+                stale = pool.submit(call, "renew-read", f"{key}|owner|{uuid.uuid4()}", port)
+                before_renew(1)
+                sql("UPDATE nd_payload_reader SET expires_at=clock_timestamp()-interval '1 second';")
+            expect(stale.result(), (409, b"REFUSED"))
+            expect(call("detach", f"{key}|owner"), (200, b"DETACHED"))
+
+            late, permit = begin()
+            expect(call("put", f"{late}|bypass"), (409, b"REFUSED"))
+            with hold_table(sql, "payload_put_gate") as blocked:
+                put = pool.submit(call, "managed-put", f"{late}|{permit}|late", port)
+                blocked(1)
+                expect(phase(late), "UPLOADING|IN_FLIGHT|f")
+                expire(late)
+                expect(call("collect", late), (200, b"DELETED"))
+                expect(phase(late), "DELETED|IN_FLIGHT|f")
+                expect(exists(late), False)
+            expect(put.result(), (200, b"STORED"))
+            expect(exists(late), True)
+            expect(phase(late), "DELETED|SETTLED|f")
+            expect(call("stage", f"{late}|{permit}"), (409, b"REFUSED"))
+            expect(call("managed-put", f"{late}|{permit}|duplicate"), (409, b"REFUSED"))
+
+        # Only the late object is due in this loop, so the physical deletion barrier is unambiguous.
+        sql("UPDATE nd_payload SET next_cleanup_at='infinity' WHERE object_key=:'key';", key=key)
+        with hold_table(sql, "payload_delete_gate") as blocked:
+            worker, _ = start(stack, binary, "payload", uri, auth, payload=dict(config, AUTO="1"))
+            blocked(1)
+            expect(exists(late), False)
+            expect(phase(late), "DELETED|SETTLED|f")
+            worker.kill()
+            worker.wait(timeout=5)
+        expect(phase(late), "DELETED|SETTLED|f")
+        start(stack, binary, "payload", uri, auth, payload=dict(config, AUTO="1"))
+        deadline = time.monotonic() + 10
+        while phase(late) != "DELETED|SETTLED|t":
+            if time.monotonic() >= deadline:
+                raise AssertionError("restarted sweeper did not finish the persisted job")
+            time.sleep(.05)
+        expect(exists(late), False)
+
+        unknown, permit = begin()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with hold_table(sql, "payload_put_gate") as blocked:
+                pending = pool.submit(call, "managed-put", f"{unknown}|{permit}|unknown", port)
+                blocked(1)
+                expect(phase(unknown), "UPLOADING|IN_FLIGHT|f")
+                ingress.kill()
+                ingress.wait(timeout=5)
+                try:
+                    pending.result(timeout=10)
+                except (OSError, http.client.HTTPException):
+                    pass
+                else:
+                    raise AssertionError("unknown PUT acknowledged")
+        expire(unknown)
+        deadline = time.monotonic() + 10
+        while phase(unknown) != "DELETED|IN_FLIGHT|f":
+            if time.monotonic() >= deadline:
+                raise AssertionError("unknown PUT was finalized or never swept")
+            time.sleep(.05)
+        first_retry = sql("SELECT next_cleanup_at::text FROM nd_payload WHERE object_key=:'key';", key=unknown)
+        deadline = time.monotonic() + 10
+        while sql("SELECT next_cleanup_at>:'retry'::timestamptz FROM nd_payload WHERE object_key=:'key';",
+                  key=unknown, retry=first_retry) != "t":
+            if time.monotonic() >= deadline:
+                raise AssertionError("unknown PUT was not scheduled again")
+            time.sleep(.05)
+        expect(phase(unknown), "DELETED|IN_FLIGHT|f")
+        print("Payload recovery PASS: fenced renewal, managed late PUT settles, automatic sweep resumes, unknown PUT remains scheduled")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
-    run(parser.parse_args().binary.resolve(strict=True))
+    binary = parser.parse_args().binary.resolve(strict=True)
+    run(binary)
+    recovery(binary)

@@ -80,7 +80,7 @@ fun main(args: Array<String>) {
     val auth = "Bearer " + env("TOKEN").also { require(it.length >= 32) }
     val db = SqlxDatabase.initialize(DatabaseConfig(DatabaseDriver.POSTGRESQL, env("DB")))
     if (role == "payload") {
-        try { payloadFixture(args, env("PORT").toInt(), auth, db) { env("PAYLOAD_" + it) } }
+        try { payloadFixture(args, env("PORT").toInt(), auth, db, getEnv("DC03_PAYLOAD_AUTO") == "1") { env("PAYLOAD_" + it) } }
         finally { runBlocking { SqlxDatabase.close() } }
         return
     }
