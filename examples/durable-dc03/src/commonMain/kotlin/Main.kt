@@ -103,6 +103,7 @@ fun main(args: Array<String>) {
     val auto = getEnv("DC03_SAGA_AUTO") == "1"
     val async = if (role == "receiver" && getEnv("DC03_ASYNC_INBOX") == "1")
         AsyncInbox(db, InboxScope("dc03", "local", "orders", env("TARGET"))) else null
+    val rejectFixture = getEnv("DC03_ASYNC_REJECT") == "1"
     val fixtureRenew = getEnv("DC03_SAGA_RENEW") == "1"
     val operator = getEnv("DC03_SAGA_OPERATOR")?.let { "Bearer " + it }
     val resource = getEnv("DC03_SAGA_RESOURCE")
@@ -124,14 +125,17 @@ fun main(args: Array<String>) {
                 worker = CoroutineScope(Dispatchers.Default).launch {
                     // Fixture barrier; never used by the Inbox implementation.
                     db.fetchAll("SELECT id FROM receipt_gate WHERE id=1 FOR UPDATE")
+                    val handler: suspend DbContext.(DeliveryIdentity, String) -> String = { _, payload ->
+                        check(payload.startsWith(CREDIT_PREFIX))
+                        val amount = payload.removePrefix(CREDIT_PREFIX).toInt()
+                        check(amount in 1..1000)
+                        applyCredit(amount)
+                        if (rejectFixture && amount == 13) throw AsyncInboxRejected("CREDIT_POLICY")
+                        "credited:$amount"
+                    }
                     while (true) {
-                        if (!async.processNext { _, payload ->
-                                check(payload.startsWith(CREDIT_PREFIX))
-                                val amount = payload.removePrefix(CREDIT_PREFIX).toInt()
-                                check(amount in 1..1000)
-                                applyCredit(amount)
-                                "credited:$amount"
-                            }) delay(50)
+                        val processed = if (rejectFixture) async.processNextDeciding(30_000, handler) else async.processNext(handler)
+                        if (!processed) delay(50)
                     }
                 }
             }

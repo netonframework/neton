@@ -57,6 +57,7 @@ def database(role):
             sql((ROOT / "neton-durable/sql/postgresql/V001__dc03_inbox.sql").read_text())
         if role == "receiver":
             sql((ROOT / "neton-durable/sql/postgresql/V002__async_inbox.sql").read_text())
+            sql((ROOT / "neton-durable/sql/postgresql/V007__async_inbox_rejection.sql").read_text())
         if role == "payload":
             sql((ROOT / "neton-durable/sql/postgresql/V003__payload_catalog.sql").read_text())
             sql((ROOT / "neton-durable/sql/postgresql/V004__payload_recovery.sql").read_text())
@@ -119,7 +120,7 @@ def stop(proc):
 
 
 def start(stack, binary, role, uri, token, relay_port=None, target="ledger", saga_urls=None, attempts=8,
-          operator=None, auto=False, renew=False, scheduled=False, control=None, async_inbox=False, payload=None):
+          operator=None, auto=False, renew=False, scheduled=False, control=None, async_inbox=False, payload=None, async_reject=False):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -135,6 +136,7 @@ def start(stack, binary, role, uri, token, relay_port=None, target="ledger", sag
     env["DC03_SAGA_RENEW"] = str(int(renew))
     env["DC03_SAGA_SCHEDULED"] = str(int(scheduled))
     env["DC03_ASYNC_INBOX"] = str(int(async_inbox))
+    env["DC03_ASYNC_REJECT"] = str(int(async_reject))
     env.pop("DC03_SAGA_OPERATOR", None)
     if operator is not None:
         env["DC03_SAGA_OPERATOR"] = operator

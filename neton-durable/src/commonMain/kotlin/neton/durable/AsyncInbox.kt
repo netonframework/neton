@@ -12,10 +12,16 @@ data class InboxScope(val namespace: String, val tenant: String, val source: Str
 }
 
 @Serializable
-enum class AsyncInboxState { RECEIVED, SUCCEEDED }
+enum class AsyncInboxState { RECEIVED, SUCCEEDED, FAILED }
 
 @Serializable
-data class AsyncInboxReceipt(val identity: DeliveryIdentity, val receiptId: String, val state: AsyncInboxState, val result: String?)
+data class AsyncInboxReceipt(val identity: DeliveryIdentity, val receiptId: String, val state: AsyncInboxState,
+    val result: String?, val rejection: String? = null)
+
+/** A safe, stable domain code; do not include arbitrary exception text or customer data in durable receipts. */
+class AsyncInboxRejected(val code: String) : Exception("Async Inbox effect rejected") {
+    init { require(code.matches(Regex("[A-Z][A-Z0-9_]{0,63}"))) }
+}
 
 /**
  * Inline-payload, local database effects only. Authenticate scope and verify the canonical payload digest before entry.
@@ -60,21 +66,60 @@ class AsyncInbox(private val db: DbContext, private val scope: InboxScope) {
         return db.transaction {
             val row = fetchAll("""
                 SELECT message_id,invocation_id,digest,receipt_id::text AS rid,payload
-                FROM nd_async_inbox WHERE $where AND result IS NULL
+                FROM nd_async_inbox WHERE $where AND result IS NULL AND rejection IS NULL
+                    AND (owner_until IS NULL OR owner_until<=clock_timestamp())
                 ORDER BY received_at,message_id LIMIT 1 FOR UPDATE SKIP LOCKED
             """.trimIndent(), scope.params()).singleOrNull() ?: return@transaction false
-            val id = DeliveryIdentity(1, scope.namespace, scope.tenant, scope.source, scope.target,
-                row.string("message_id"), row.string("invocation_id"), row.string("digest"))
-            val result = effect(id, row.string("payload"))
+            val result = effect(identity(row), row.string("payload"))
             requireInline(result)
-            check(execute("UPDATE nd_async_inbox SET result=:result WHERE receipt_id=CAST(:rid AS uuid) AND result IS NULL",
+            check(execute("UPDATE nd_async_inbox SET result=:result,owner_token=NULL,owner_until=NULL WHERE receipt_id=CAST(:rid AS uuid) AND result IS NULL",
                 mapOf("result" to result, "rid" to row.string("rid"))) == 1L)
             true
         }
     }
 
+    /** Use for handlers with definitive rejection. A persisted claim fences the separate failure transaction. */
+    suspend fun processNextDeciding(leaseMillis: Long, effect: suspend DbContext.(DeliveryIdentity, String) -> String): Boolean {
+        check(!db.inTransaction()) { "Async processing requires its own transaction" }
+        require(leaseMillis in 1..60_000)
+        val claim = db.fetchAll("""
+            WITH candidate AS (
+                SELECT receipt_id FROM nd_async_inbox WHERE $where AND result IS NULL AND rejection IS NULL
+                  AND (owner_until IS NULL OR owner_until<=clock_timestamp())
+                ORDER BY received_at,message_id LIMIT 1 FOR UPDATE SKIP LOCKED
+            ) UPDATE nd_async_inbox i SET owner_token=gen_random_uuid(),
+                owner_until=clock_timestamp()+CAST(:lease AS bigint)*interval '1 millisecond'
+            FROM candidate c WHERE i.receipt_id=c.receipt_id
+            RETURNING i.receipt_id::text AS rid,i.owner_token::text AS token
+        """.trimIndent(), scope.params() + ("lease" to leaseMillis)).singleOrNull() ?: return false
+        val key = mapOf("rid" to claim.string("rid"), "token" to claim.string("token"))
+        val owns = "receipt_id=CAST(:rid AS uuid) AND owner_token=CAST(:token AS uuid) AND result IS NULL AND rejection IS NULL"
+        return try {
+            db.transaction {
+                if (fetchAll("SELECT 1 FROM nd_async_inbox WHERE $owns FOR UPDATE", key).isEmpty()) return@transaction false
+                val row = fetchAll("SELECT message_id,invocation_id,digest,payload FROM nd_async_inbox WHERE $owns AND owner_until>clock_timestamp()",
+                    key).singleOrNull() ?: return@transaction false
+                val result = effect(identity(row), row.string("payload"))
+                requireInline(result)
+                check(execute("UPDATE nd_async_inbox SET result=:result,owner_token=NULL,owner_until=NULL WHERE $owns",
+                    key + ("result" to result)) == 1L)
+                true
+            }
+        } catch (rejected: AsyncInboxRejected) {
+            // The effect transaction has unwound; never persist FAILED in that transaction.
+            db.transaction {
+                if (fetchAll("SELECT 1 FROM nd_async_inbox WHERE $owns FOR UPDATE", key).isEmpty()) return@transaction false
+                execute("UPDATE nd_async_inbox SET rejection=:code,owner_token=NULL,owner_until=NULL WHERE $owns AND owner_until>clock_timestamp()",
+                    key + ("code" to rejected.code)) == 1L
+            }
+        }
+    }
+
+    private fun identity(row: Row) = DeliveryIdentity(1, scope.namespace, scope.tenant, scope.source, scope.target,
+        row.string("message_id"), row.string("invocation_id"), row.string("digest"))
+
     private suspend fun find(id: DeliveryIdentity): Row? = db.fetchAll("""
-        SELECT invocation_id,digest,accept_until,receipt_id::text AS rid,payload,result
+        SELECT invocation_id,digest,accept_until,receipt_id::text AS rid,payload,result,rejection
         FROM nd_async_inbox WHERE $where AND message_id=:msg
     """.trimIndent(), scope.params() + ("msg" to id.messageId)).singleOrNull()
 
@@ -82,7 +127,13 @@ class AsyncInbox(private val db: DbContext, private val scope: InboxScope) {
         if (string("invocation_id") != id.invocationId || string("digest") != id.requestDigest ||
             long("accept_until") != acceptUntil) throw DeliveryConflict()
         val result = stringOrNull("result")
-        return AsyncInboxReceipt(id, string("rid"), if (result == null) AsyncInboxState.RECEIVED else AsyncInboxState.SUCCEEDED, result)
+        val rejection = stringOrNull("rejection")
+        val state = when {
+            rejection != null -> AsyncInboxState.FAILED
+            result != null -> AsyncInboxState.SUCCEEDED
+            else -> AsyncInboxState.RECEIVED
+        }
+        return AsyncInboxReceipt(id, string("rid"), state, result, rejection)
     }
 
     private fun validate(id: DeliveryIdentity) {

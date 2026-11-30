@@ -1,0 +1,100 @@
+"""DC-24: a definitive domain rejection cannot commit partial business writes."""
+import argparse
+from contextlib import ExitStack
+import hashlib
+import json
+from pathlib import Path
+import secrets
+import time
+
+from durable_dc03 import database, expect, hold_table, request, start
+
+
+def run(binary):
+    with ExitStack() as stack:
+        uri, sql = stack.enter_context(database("receiver"))
+        auth = secrets.token_hex(32)
+        sql("""
+            CREATE TABLE receipt_gate(id int PRIMARY KEY);
+            INSERT INTO receipt_gate VALUES (1);
+            CREATE TABLE result_gate(id int PRIMARY KEY);
+            INSERT INTO result_gate VALUES (1);
+            CREATE SEQUENCE observed_business_write;
+            CREATE FUNCTION witness_business_write() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                PERFORM nextval('observed_business_write');
+                RETURN NEW;
+            END;
+            $$;
+            CREATE TRIGGER witness_business_write AFTER UPDATE ON ledger
+                FOR EACH ROW EXECUTE FUNCTION witness_business_write();
+            CREATE FUNCTION hold_failure_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                IF NEW.rejection IS NOT NULL THEN
+                    PERFORM id FROM result_gate WHERE id=1 FOR UPDATE;
+                END IF;
+                RETURN NEW;
+            END;
+            $$;
+            CREATE TRIGGER hold_failure_commit BEFORE UPDATE OF rejection ON nd_async_inbox
+                FOR EACH ROW EXECUTE FUNCTION hold_failure_commit();
+        """)
+        expiry = int(sql("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint+3600;"))
+
+        def body(amount):
+            digest = hashlib.sha256(f"credit:v1:{amount}".encode()).hexdigest()
+            return json.dumps({"identity": {
+                "namespace": "dc03", "tenant": "local", "source": "orders", "target": "ledger",
+                "protocolVersion": 1, "messageId": "rejected", "invocationId": "credit", "requestDigest": digest,
+            }, "amount": amount, "expiresAt": expiry}).encode()
+
+        wire = body(13)
+
+        def boot():
+            return start(stack, binary, "receiver", uri, auth, async_inbox=True, async_reject=True)
+
+        worker, port = boot()
+
+        def call(path, message=wire):
+            return request(port, f"/async/{path}", message, auth)
+
+        with hold_table(sql, "result_gate") as blocked:
+            status, ack = call("accept")
+            expect(status, 202)
+            blocked(1)
+            expect(sql("SELECT is_called,last_value FROM observed_business_write;"), "t|1")
+            expect(sql("SELECT balance,applies FROM ledger;"), "0|0")
+            expect(call("result"), (202, ack))
+            token = sql("SELECT owner_token::text FROM nd_async_inbox;")
+            if not token:
+                raise AssertionError("rejection does not have a persisted claim")
+            worker.kill()
+            worker.wait(timeout=5)
+        expect(sql("SELECT rejection IS NULL,owner_token::text FROM nd_async_inbox;"), f"t|{token}")
+        expect(sql("SELECT balance,applies FROM ledger;"), "0|0")
+        _, port = boot()
+        expect(call("accept"), (202, ack))
+        expect(sql("SELECT last_value FROM observed_business_write;"), "1")
+        sql("UPDATE nd_async_inbox SET owner_until=clock_timestamp() WHERE owner_token=:'token';", token=token)
+        deadline = time.monotonic() + 7
+        while True:
+            status, response = call("result")
+            if status == 200:
+                break
+            expect((status, response), (202, ack))
+            if time.monotonic() >= deadline:
+                raise AssertionError("expired rejected claim did not recover")
+            time.sleep(.03)
+        expect(json.loads(response), dict(json.loads(ack), state="FAILED", rejection="CREDIT_POLICY"))
+        expect(call("accept"), (200, response))
+        expect(call("accept", body(14)), (409, b"ID_CONFLICT"))
+        expect(sql("SELECT rejection,owner_token IS NULL FROM nd_async_inbox;"), "CREDIT_POLICY|t")
+        expect(sql("SELECT last_value FROM observed_business_write;"), "2")
+        expect(sql("SELECT balance,applies FROM ledger;"), "0|0")
+        print("DC-24 PASS: confirmed write rolled back, failure commit killed, restart recovers one stable FAILED receipt")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    run(parser.parse_args().binary.resolve(strict=True))
