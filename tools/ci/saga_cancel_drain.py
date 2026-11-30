@@ -1,0 +1,191 @@
+"""Saga cancellation, authoritative timer recovery and post-deadline RESULT handoff over real Neton HTTP."""
+import argparse
+import json
+import secrets
+import socket
+import threading
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+from durable_dc03 import database, expect, request, start
+
+
+def run(binary, mode):
+    with ExitStack() as stack:
+        auth, operator = (secrets.token_hex(32) for _ in range(2))
+        stores = {role: stack.enter_context(database(role)) for role in ("stock", "payment", "coordinator")}
+        ledger = stores["coordinator"][1]
+        saga = uuid.uuid4().hex
+        expiry = int(time.time()) + 3600
+        blocked, proceed = threading.Event(), threading.Event()
+        stack.callback(proceed.set)
+        observed = []
+        _, stock_port = start(stack, binary, "stock", stores["stock"][0], auth)
+        _, payment_port = start(stack, binary, "payment", stores["payment"][0], auth)
+
+        class Relay(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                if self.headers.get("Authorization") != "Bearer " + auth:
+                    self.send_error(401)
+                    return
+                raw = self.rfile.read(int(self.headers["Content-Length"]))
+                action = json.loads(raw)["action"]
+                observed.append((self.path, action))
+                delay_reserve = mode == "cancel" and self.path == "/saga/receive" and action == "reserve"
+                delay_release = mode == "drain" and self.path == "/saga/receive" and action == "release"
+                if delay_reserve:
+                    blocked.set()
+                    if not proceed.wait(10):
+                        self.send_error(504)
+                        return
+                status, result = request(stock_port, self.path, raw, auth)
+                if mode == "cancel" and self.path == "/saga/outcome" and status == 200 and observed.count((self.path, action)) == 2:
+                    bad = json.loads(result)
+                    bad["receipt"]["identity"]["invocationId"] = "an unrelated operation"
+                    result = json.dumps(bad).encode()
+                if delay_release:
+                    blocked.set()
+                    if not proceed.wait(10):
+                        self.send_error(504)
+                        return
+                if delay_reserve:
+                    expect(status, 200)
+                    self.close_connection = True
+                    self.connection.shutdown(socket.SHUT_RDWR)
+                    return
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(result)))
+                self.end_headers()
+                self.wfile.write(result)
+
+        relay = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), Relay))
+        thread = threading.Thread(target=relay.serve_forever, daemon=True)
+        thread.start()
+        stack.callback(thread.join)
+        stack.callback(relay.shutdown)
+        urls = {"stock": f"http://127.0.0.1:{relay.server_port}", "payment": f"http://127.0.0.1:{payment_port}"}
+
+        def coordinator(uri=None, control=None):
+            return start(stack, binary, "coordinator", uri or stores["coordinator"][0], auth, operator=operator,
+                         saga_urls=urls, control=control or {"RESOURCE": "source"}, renew=True)
+
+        proc, port = coordinator()
+
+        def call(op, body="", credential=auth, at=None):
+            return request(at or port, f"/saga/{op}", body, credential)
+
+        def state(sql=ledger):
+            return sql("SELECT state,version,cancel_requested FROM saga_state WHERE id=:'id';", id=saga)
+
+        def stock():
+            return stores["stock"][1]("SELECT reserved,releases FROM reservation WHERE saga_id=:'id';", id=saga)
+
+        def result(role, action):
+            return stores[role][1]("SELECT wire FROM saga_queue WHERE message_id=:'key';",
+                                   key=f"{saga}:{action}:result").encode()
+
+        expect(call("begin", f"{saga}:{expiry}"), (200, b"READY"))
+        if mode == "cancel":
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pending = pool.submit(call, "dispatch", f"{saga}:reserve:command")
+                expect(blocked.wait(5), True)
+                try:
+                    cancel = f"{saga}|cancel-01|0|client requested cancellation"
+                    expect(call("cancel", cancel), (403, b"FORBIDDEN"))
+                    status, receipt = call("cancel", cancel, operator)
+                    expect(status, 200)
+                    expect(json.loads(receipt)["decision"], "APPLIED")
+                    expect(call("cancel", cancel, operator), (200, receipt))
+                    expect(call("cancel", cancel + " changed", operator), (409, b"ID_CONFLICT"))
+                    expect(state(), "RESERVING|1|t")
+                    expect(call("dispatch", f"{saga}:reserve:command"), (200, b"RECONCILE_ONLY"))
+                    expect(call("reconcile", "", operator), (200, b"UNKNOWN"))
+                    expect(ledger("SELECT state FROM nd_timer;"), "FIRED")
+                    expect(ledger("SELECT count(*) FROM saga_probe;"), "1")
+                    expect(stock(), "")
+                finally:
+                    proceed.set()
+                expect(pending.result(), (200, b"UNKNOWN"))
+            expect(stock(), "t|0")
+            proc.kill()
+            proc.wait(timeout=5)
+            _, port = coordinator()
+            expect(call("cancel-status", cancel, operator), (200, receipt))
+            ledger("UPDATE saga_probe SET next_query=clock_timestamp();")
+            expect(call("reconcile", "", operator), (200, b"UNKNOWN"))
+            expect(state(), "RESERVING|1|t")
+            ledger("UPDATE saga_probe SET next_query=clock_timestamp();")
+            expect(call("reconcile", "", operator), (200, b"RECONCILED"))
+            expect(state(), "COMPENSATING|2|t")
+            expect(call("reconcile", "", operator), (200, b"IDLE"))
+            expect(call("receive", result("stock", "reserve"))[0], 200)
+            expect(call("dispatch", f"{saga}:release:command"), (200, b"HANDED_OFF"))
+            expect(call("receive", result("stock", "release"))[0], 200)
+            expect(state(), "COMPENSATED|3|t")
+            expect(stock(), "f|1")
+            expect(observed.count(("/saga/receive", "reserve")), 1)
+            expect(observed.count(("/saga/outcome", "reserve")), 3)
+            expect(stores["payment"][1]("SELECT count(*) FROM payment_decision;"), "0")
+            expect(ledger("SELECT count(*) FROM nd_management_audit;"), "1")
+            new_id = uuid.uuid4().hex
+            expect(call("begin", f"{new_id}:{expiry}"), (200, b"READY"))
+            expect(call("cancel", f"{new_id}|new-cancel|0|no I/O issued", operator)[0], 200)
+            expect(call("dispatch", f"{new_id}:reserve:command"), (200, b"RECONCILE_ONLY"))
+            expect(ledger("SELECT state FROM saga_state WHERE id=:'id';", id=new_id), "CANCELLED")
+            print("Saga cancel/timer PASS: 404 stays unknown, timer recovers by original query after restart, one compensation and no charge")
+            return
+
+        expect(call("dispatch", f"{saga}:reserve:command"), (200, b"HANDED_OFF"))
+        expect(call("receive", result("stock", "reserve"))[0], 200)
+        expect(call("dispatch", f"{saga}:charge:command"), (200, b"HANDED_OFF"))
+        expect(call("receive", result("payment", "charge"))[0], 200)
+        plan = f"{saga}|plan-001|target"
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(call, "dispatch", f"{saga}:release:command")
+            expect(blocked.wait(5), True)
+            try:
+                expect(call("retire", plan, operator), (409, b"CONFLICT"))
+                ledger("UPDATE ns_compensation_drain SET deadline=clock_timestamp()-interval '1 second';")
+                late = result("stock", "release")
+                status, ack = call("receive", late)
+                expect(status, 200)
+                expect(call("receive", late), (200, ack))
+                expect(state(), "COMPENSATING|2|f")
+                expect(ledger("SELECT consumed FROM saga_late_result;"), "f")
+            finally:
+                proceed.set()
+            expect(pending.result(), (200, b"FENCED"))
+        proc.kill()
+        proc.wait(timeout=5)
+        _, port = coordinator()
+        expect(call("retire", plan, operator)[0], 200)
+        expect(call("receive", late), (409, b"ID_CONFLICT"))
+        target_uri, target_sql = stack.enter_context(database("coordinator"))
+        _, target = coordinator(target_uri, {"RESOURCE": "target", "SOURCE": "source", "SOURCE_URL": f"http://127.0.0.1:{port}"})
+        status, activation = call("activate", f"{saga}|plan-001", operator, target)
+        expect(status, 200)
+        expect(call("activate", f"{saga}|plan-001", operator, target), (200, activation))
+        expect(state(target_sql), "COMPENSATED|3|f")
+        expect(target_sql("SELECT consumed FROM saga_late_result;"), "t")
+        expect(call("receive", late, auth, target), (200, ack))
+        expect(call("dispatch", f"{saga}:release:command", auth, target), (200, b"RESULT_RECORDED"))
+        expect(ledger("SELECT retired FROM ns_compensation;"), "t")
+        expect(state(), "COMPENSATING|2|f")
+        expect(stock(), "f|1")
+        expect(observed.count(("/saga/receive", "release")), 1)
+        print("Saga late RESULT PASS: evidence only after deadline, old worker fenced, target consumes durable fact once")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    binary = parser.parse_args().binary.resolve(strict=True)
+    for mode in ("cancel", "drain"):
+        run(binary, mode)

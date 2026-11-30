@@ -10,6 +10,7 @@ sealed interface CompensationClaim {
 
 enum class CompensationFinish { HANDED_OFF, RETRY_READY, NEEDS_ATTENTION, FENCED }
 enum class CompensationRecovery { RESUMED, REPLAYED, CONFLICT, FORBIDDEN }
+enum class CompensationResultAdmission { APPLY, EVIDENCE_ONLY, REJECT }
 
 class CompensationBackoff(private val baseMillis: Int, private val capMillis: Int) {
     init { require(baseMillis > 0 && capMillis >= baseMillis) }
@@ -129,7 +130,7 @@ class CompensationStore(private val db: DbContext) {
         return db.transaction {
             val id = claim.id
             val row = lock(id)
-            if (row.retired || row.state != "LEASED" || row.generation != claim.generation || !unexpired(id)) {
+            if (row.retired || row.state != "LEASED" || row.generation != claim.generation || !unexpired(id) || drainExpired(id)) {
                 return@transaction CompensationFinish.FENCED
             }
             when {
@@ -159,6 +160,17 @@ class CompensationStore(private val db: DbContext) {
         return db.lockOrNull(id)?.retired == false
     }
 
+    /** Before freezing, accept matching late facts without allowing the expired worker to advance the Saga. */
+    suspend fun admitResult(id: String): CompensationResultAdmission {
+        check(db.inTransaction())
+        val row = db.lockOrNull(id) ?: return CompensationResultAdmission.REJECT
+        return when {
+            row.retired -> CompensationResultAdmission.REJECT
+            db.drainExpired(id) -> CompensationResultAdmission.EVIDENCE_ONLY
+            else -> CompensationResultAdmission.APPLY
+        }
+    }
+
     suspend fun retirement(id: String): CompensationTransfer? {
         check(!db.inTransaction())
         return db.transaction {
@@ -184,7 +196,7 @@ class CompensationStore(private val db: DbContext) {
             if (fetchAll("SELECT 1 FROM ns_compensation_drain WHERE id=:id AND plan=:plan AND source=:source AND target=:target",
                     keys).isEmpty()) return@transaction null
             if (row.state == "LEASED") {
-                if (unexpired(id)) return@transaction null
+                if (unexpired(id) && !drainExpired(id)) return@transaction null
                 // An expired worker is fenced, and its attempt remains consumed.
                 if (row.generation == row.max) attention(id, row.generation, "LEASE_EXPIRED", onAttention)
                 else setState(id, "READY")
@@ -243,6 +255,9 @@ class CompensationStore(private val db: DbContext) {
 
     private suspend fun DbContext.draining(id: String): Boolean =
         fetchAll("SELECT 1 FROM ns_compensation_drain WHERE id=:id", mapOf("id" to id)).isNotEmpty()
+
+    private suspend fun DbContext.drainExpired(id: String): Boolean =
+        fetchAll("SELECT 1 FROM ns_compensation_drain WHERE id=:id AND deadline<=clock_timestamp()", mapOf("id" to id)).isNotEmpty()
 
     private suspend fun DbContext.history(id: String, table: String): String =
         fetchAll("SELECT COALESCE(jsonb_agg(to_jsonb(t) ORDER BY to_jsonb(t)), '[]')::text AS data FROM $table t WHERE id=:id",

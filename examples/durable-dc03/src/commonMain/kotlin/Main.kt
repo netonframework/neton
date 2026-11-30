@@ -166,6 +166,28 @@ fun main(args: Array<String>) {
                     }
                 }
                 if (saga != null) {
+                    if (role == "coordinator") for (operation in listOf("cancel", "cancel-status", "reconcile")) post("/saga/$operation") { ctx ->
+                        if (operator == null || ctx.request.headers["Authorization"] != operator) {
+                            ctx.response.status = HttpStatus.FORBIDDEN
+                            ctx.response.text("FORBIDDEN")
+                        } else try {
+                            if (operation == "reconcile") ctx.response.text(saga.reconcile())
+                            else {
+                                val fields = ctx.request.text().split('|', limit = 4)
+                                require(fields.size == 4)
+                                val receipt = saga.cancel(fields[0], fields[1], fields[2].toInt(), fields[3], operation == "cancel-status")
+                                if (receipt == null) ctx.response.status = HttpStatus.NOT_FOUND
+                                else if (receipt.decision == CommandDecision.CONFLICT) ctx.response.status = HttpStatus.CONFLICT
+                                ctx.response.text(receipt?.let { Json.encodeToString(it) } ?: "UNKNOWN")
+                            }
+                        } catch (_: CommandIdentityConflict) {
+                            ctx.response.status = HttpStatus.CONFLICT
+                            ctx.response.text("ID_CONFLICT")
+                        } catch (_: IllegalArgumentException) {
+                            ctx.response.status = HttpStatus.BAD_REQUEST
+                            ctx.response.text("INVALID")
+                        }
+                    }
                     if (role == "coordinator" && resource != null) {
                         for (operation in listOf("retire", "retirement", "activate")) post("/saga/$operation") { ctx ->
                             if (operator == null || ctx.request.headers["Authorization"] != operator) {
@@ -235,7 +257,7 @@ fun main(args: Array<String>) {
                             ctx.response.text("INVALID")
                         }
                     }
-                    if (role == "stock") post("/saga/outcome") { ctx ->
+                    if (role == "stock" || role == "payment") post("/saga/outcome") { ctx ->
                         if (ctx.request.headers["Authorization"] != auth) {
                             ctx.response.status = HttpStatus.UNAUTHORIZED
                             ctx.response.text("unauthorized")
