@@ -59,6 +59,10 @@ abstract fun interface neton.http.client/HttpClientProvider { // neton.http.clie
     abstract fun create(kotlin/Function1<neton.http.client/HttpClientConfig, kotlin/Unit>): neton.http.client/HttpClient // neton.http.client/HttpClientProvider.create|create(kotlin.Function1<neton.http.client.HttpClientConfig,kotlin.Unit>){}[0]
 }
 
+abstract fun interface neton.http.client/ServiceAddressSource { // neton.http.client/ServiceAddressSource|null[0]
+    abstract suspend fun resolve(): kotlin.collections/List<neton.http.client/IpAddress> // neton.http.client/ServiceAddressSource.resolve|resolve(){}[0]
+}
+
 abstract fun interface neton.http.diagnostics/HttpRouteDiagnosticExporter { // neton.http.diagnostics/HttpRouteDiagnosticExporter|null[0]
     abstract suspend fun export(neton.http.diagnostics/HttpRouteDiagnostic) // neton.http.diagnostics/HttpRouteDiagnosticExporter.export|export(neton.http.diagnostics.HttpRouteDiagnostic){}[0]
 }
@@ -533,6 +537,10 @@ final class neton.http.client/GuardedHttpClientProvider { // neton.http.client/G
     final fun create(kotlin/Function1<neton.http.client/HttpClientConfig, kotlin/Unit> = ...): neton.http.client/HttpClient // neton.http.client/GuardedHttpClientProvider.create|create(kotlin.Function1<neton.http.client.HttpClientConfig,kotlin.Unit>){}[0]
 }
 
+final class neton.http.client/HttpCallOverloaded : kotlin/IllegalStateException { // neton.http.client/HttpCallOverloaded|null[0]
+    constructor <init>() // neton.http.client/HttpCallOverloaded.<init>|<init>(){}[0]
+}
+
 final class neton.http.client/HttpClientConfig { // neton.http.client/HttpClientConfig|null[0]
     constructor <init>() // neton.http.client/HttpClientConfig.<init>|<init>(){}[0]
 
@@ -716,6 +724,30 @@ final class neton.http.client/RedactionPolicy { // neton.http.client/RedactionPo
     final fun hashCode(): kotlin/Int // neton.http.client/RedactionPolicy.hashCode|hashCode(){}[0]
     final fun toString(): kotlin/String // neton.http.client/RedactionPolicy.toString|toString(){}[0]
 }
+
+final class neton.http.client/ReliableHttpCalls { // neton.http.client/ReliableHttpCalls|null[0]
+    constructor <init>(neton.http.client/HttpClient, kotlin/Long, kotlin/Long, kotlin/Int, kotlin/Int = ..., kotlin/Long = ...) // neton.http.client/ReliableHttpCalls.<init>|<init>(neton.http.client.HttpClient;kotlin.Long;kotlin.Long;kotlin.Int;kotlin.Int;kotlin.Long){}[0]
+
+    final suspend fun request(neton.http.client/HttpClientRequest): neton.http.client/HttpClientResponse // neton.http.client/ReliableHttpCalls.request|request(neton.http.client.HttpClientRequest){}[0]
+}
+
+final class neton.http.client/ServiceAddressDirectory { // neton.http.client/ServiceAddressDirectory|null[0]
+    constructor <init>(neton.http.client/ServiceAddressSource, kotlin.time/Duration, kotlin.time/Duration = ..., kotlin.time/Duration = ..., kotlin.time/Duration = ...) // neton.http.client/ServiceAddressDirectory.<init>|<init>(neton.http.client.ServiceAddressSource;kotlin.time.Duration;kotlin.time.Duration;kotlin.time.Duration;kotlin.time.Duration){}[0]
+
+    final fun resolverFor(kotlin/String): neton.http.client/HostResolver // neton.http.client/ServiceAddressDirectory.resolverFor|resolverFor(kotlin.String){}[0]
+    final suspend fun snapshot(): neton.http.client/ServiceAddressSnapshot // neton.http.client/ServiceAddressDirectory.snapshot|snapshot(){}[0]
+}
+
+final class neton.http.client/ServiceAddressSnapshot { // neton.http.client/ServiceAddressSnapshot|null[0]
+    final val addresses // neton.http.client/ServiceAddressSnapshot.addresses|{}addresses[0]
+        final fun <get-addresses>(): kotlin.collections/List<neton.http.client/IpAddress> // neton.http.client/ServiceAddressSnapshot.addresses.<get-addresses>|<get-addresses>(){}[0]
+    final val generation // neton.http.client/ServiceAddressSnapshot.generation|{}generation[0]
+        final fun <get-generation>(): kotlin/Long // neton.http.client/ServiceAddressSnapshot.generation.<get-generation>|<get-generation>(){}[0]
+    final val stale // neton.http.client/ServiceAddressSnapshot.stale|{}stale[0]
+        final fun <get-stale>(): kotlin/Boolean // neton.http.client/ServiceAddressSnapshot.stale.<get-stale>|<get-stale>(){}[0]
+}
+
+final class neton.http.client/ServiceAddressesUnavailable : kotlin/IllegalStateException // neton.http.client/ServiceAddressesUnavailable|null[0]
 
 final class neton.http.config/ConsulKvConfigSource : neton.core.config/ExternalConfigSource { // neton.http.config/ConsulKvConfigSource|null[0]
     constructor <init>(kotlin/String, kotlin/String, kotlin/String, kotlin.collections/Set<kotlin/String>, kotlin/String? = ..., kotlin/Int = ..., neton.http.client/HttpClient) // neton.http.config/ConsulKvConfigSource.<init>|<init>(kotlin.String;kotlin.String;kotlin.String;kotlin.collections.Set<kotlin.String>;kotlin.String?;kotlin.Int;neton.http.client.HttpClient){}[0]
@@ -1032,6 +1064,8 @@ final fun (neton.http.adapter/BufferedHttpResponse).neton.http.conformance/toCon
 final fun (neton.http.client/HttpClient.Companion).neton.http.client/create(kotlin/Function1<neton.http.client/HttpClientConfig, kotlin/Unit> = ...): neton.http.client/HttpClient // neton.http.client/create|create@neton.http.client.HttpClient.Companion(kotlin.Function1<neton.http.client.HttpClientConfig,kotlin.Unit>){}[0]
 final fun (neton.http.conformance/ConformanceRequest).neton.http.conformance/toBuffered(): neton.http.adapter/BufferedHttpRequest // neton.http.conformance/toBuffered|toBuffered@neton.http.conformance.ConformanceRequest(){}[0]
 final fun neton.http.adapter/assembleOpenApi(kotlin/String, kotlin/String, kotlin.collections/List<neton.core.module/ModuleInitializer>, neton.http.adapter/OpenApiProfile): kotlinx.serialization.json/JsonObject // neton.http.adapter/assembleOpenApi|assembleOpenApi(kotlin.String;kotlin.String;kotlin.collections.List<neton.core.module.ModuleInitializer>;neton.http.adapter.OpenApiProfile){}[0]
+final fun neton.http.client/dnsServiceAddresses(kotlin/String, neton.http.client/HostResolver = ...): neton.http.client/ServiceAddressSource // neton.http.client/dnsServiceAddresses|dnsServiceAddresses(kotlin.String;neton.http.client.HostResolver){}[0]
+final fun neton.http.client/staticServiceAddresses(kotlin/Array<out neton.http.client/IpAddress>...): neton.http.client/ServiceAddressSource // neton.http.client/staticServiceAddresses|staticServiceAddresses(kotlin.Array<out|neton.http.client.IpAddress>...){}[0]
 final fun neton.http.client/systemHostResolver(): neton.http.client/HostResolver // neton.http.client/systemHostResolver|systemHostResolver(){}[0]
 final fun neton.http.mail/defaultSmtpTransport(): neton.http.mail/SmtpTransport // neton.http.mail/defaultSmtpTransport|defaultSmtpTransport(){}[0]
 final suspend fun (neton.core.http/HttpContext).neton.http.static/sendFile(kotlin/String, kotlin/String? = ...) // neton.http.static/sendFile|sendFile@neton.core.http.HttpContext(kotlin.String;kotlin.String?){}[0]

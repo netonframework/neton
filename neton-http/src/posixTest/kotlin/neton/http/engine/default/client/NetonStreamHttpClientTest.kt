@@ -16,6 +16,10 @@ import neton.http.client.HttpClientException
 import neton.http.client.HttpClientMethod
 import neton.http.client.HttpClientRequest
 import neton.http.client.HttpClientStreamChunk
+import neton.http.client.OutboundAddressPolicy
+import neton.http.client.ReliableHttpCalls
+import neton.http.client.ServiceAddressDirectory
+import neton.http.client.dnsServiceAddresses
 import neton.http.engine.default.TestIdentity
 import neton.http.engine.default.clientTls
 import neton.http.engine.default.testIdentity
@@ -25,6 +29,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 import kotlin.test.fail
+import kotlin.time.Duration.Companion.seconds
 
 /** The built-in client beyond the shared suite: TLS + ALPN, the CONNECT proxy, Host rules, the per-host limit. */
 class NetonStreamHttpClientTest {
@@ -36,6 +41,27 @@ class NetonStreamHttpClientTest {
 
     private fun get(url: String, headers: HttpHeaders = HttpHeaders.EMPTY) =
         HttpClientRequest(method = HttpClientMethod.Get, url = url, headers = headers)
+
+    @Test
+    fun discoveredServiceRetriesOverRealTlsWithoutChangingItsAuthority() = runBlocking {
+        val origin = TestOrigin.start(identity, alpn = listOf("http/1.1")) { 503 to ByteArray(0) }
+        val directory = ServiceAddressDirectory(dnsServiceAddresses("localhost"), freshness = 30.seconds)
+        val client = client {
+            addressPolicy = OutboundAddressPolicy(allowedHosts = setOf("localhost"))
+            hostResolver = directory.resolverFor("localhost")
+        }
+        try {
+            withTimeout(20_000) {
+                val calls = ReliableHttpCalls(client, 10_000, 4_000, 1, maxAttempts = 2, backoffMillis = 0)
+                assertEquals(503, calls.request(get("https://localhost:${origin.port}/service")).statusCode)
+                repeat(2) { assertEquals(listOf("localhost:${origin.port}"), origin.seen.receive().all("host")) }
+                assertEquals(1L, directory.snapshot().generation)
+            }
+        } finally {
+            client.close()
+            origin.stop()
+        }
+    }
 
     @Test
     fun http1OverTlsSendsTheUrlAuthorityAsHost() = runBlocking {
