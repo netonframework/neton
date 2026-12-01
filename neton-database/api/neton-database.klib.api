@@ -50,6 +50,10 @@ open annotation class neton.database.annotations/UpdatedAt : kotlin/Annotation {
     constructor <init>() // neton.database.annotations/UpdatedAt.<init>|<init>(){}[0]
 }
 
+open annotation class neton.database.api/DbTransactionBridgeApi : kotlin/Annotation { // neton.database.api/DbTransactionBridgeApi|null[0]
+    constructor <init>() // neton.database.api/DbTransactionBridgeApi.<init>|<init>(){}[0]
+}
+
 final enum class neton.database.api/JoinType : kotlin/Enum<neton.database.api/JoinType> { // neton.database.api/JoinType|null[0]
     enum entry FULL // neton.database.api/JoinType.FULL|null[0]
     enum entry INNER // neton.database.api/JoinType.INNER|null[0]
@@ -2116,4 +2120,5 @@ final inline fun <#A: reified kotlin/Any, #B: kotlin/Any?> (neton.database.api/R
 final inline fun <#A: reified kotlin/Any> (neton.database.api/Row).neton.database.api/into(): #A // neton.database.api/into|into@neton.database.api.Row(){0§<kotlin.Any>}[0]
 final inline fun <#A: reified kotlin/Any> (neton.database.api/Row).neton.database.api/into(kotlin/String): #A // neton.database.api/into|into@neton.database.api.Row(kotlin.String){0§<kotlin.Any>}[0]
 final inline fun neton.database.dsl/whenNotBlank(kotlin/String?, kotlin/Function1<kotlin/String, neton.database.dsl/ColumnPredicate>): neton.database.dsl/ColumnPredicate // neton.database.dsl/whenNotBlank|whenNotBlank(kotlin.String?;kotlin.Function1<kotlin.String,neton.database.dsl.ColumnPredicate>){}[0]
+final suspend fun (neton.database.api/DbContext).neton.database.api/transactionIdentity(): kotlin/Any? // neton.database.api/transactionIdentity|transactionIdentity@neton.database.api.DbContext(){}[0]
 final suspend fun <#A: kotlin/Any, #B: kotlin/Any> (neton.database.api/Table<#A, #B>).neton.database.api/getOrThrow(#B): #A // neton.database.api/getOrThrow|getOrThrow@neton.database.api.Table<0:0,0:1>(0:1){0§<kotlin.Any>;1§<kotlin.Any>}[0]
