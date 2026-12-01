@@ -102,6 +102,7 @@ def run(binary):
             FOR EACH ROW EXECUTE FUNCTION wait_before_result();
         """)
         next_wire = envelope(5, messageId="commit-14", invocationId="credit-commit-14")
+        alias_wire = envelope(5, messageId="commit-14-alias", invocationId="credit-commit-14")
         with hold_table(sql, "result_gate") as blocked:
             status, body = request(port, "/async/accept", next_wire, token)
             expect(status, 202)
@@ -111,6 +112,15 @@ def run(binary):
             status, body = request(port, "/async/result", next_wire, token)
             expect(status, 202)
             expect(json.loads(body), pending_result)
+            # The running worker holds its canonical row lock; a new alias must still return RECEIVED.
+            status, body = request(port, "/async/accept", alias_wire, token)
+            expect(status, 202)
+            alias_pending = json.loads(body)
+            expect(alias_pending["identity"], json.loads(alias_wire)["identity"])
+            expect(alias_pending["state"], "RECEIVED")
+            expect(alias_pending["receiptId"] != pending_result["receiptId"], True)
+            conflict = envelope(6, messageId="commit-14-conflict", invocationId="credit-commit-14")
+            expect(request(port, "/async/accept", conflict, token), (409, b"ID_CONFLICT"))
             final_worker.kill()
             final_worker.wait(timeout=5)
         expect(sql("SELECT balance,applies FROM ledger;"), "7|1")
@@ -127,8 +137,13 @@ def run(binary):
         else:
             raise AssertionError("worker did not recover the rolled-back transaction")
         expect(json.loads(body), dict(pending_result, state="SUCCEEDED", result="credited:5"))
+        for path in ("/async/accept", "/async/result"):
+            status, body = request(port, path, alias_wire, token)
+            expect(status, 200)
+            expect(json.loads(body), dict(alias_pending, state="SUCCEEDED", result="credited:5"))
+        expect(sql("SELECT count(*) FROM nd_async_inbox WHERE canonical_message_id='commit-14' AND result IS NULL;"), "1")
         expect(sql("SELECT balance,applies FROM ledger;"), "12|2")
-        print("DC-14 PASS: kill before work and before result commit, stable 202 and replay, one effect per envelope")
+        print("DC-14/DC-25 PASS: worker crash, stable 202, message alias shares canonical result, one effect")
 
 
 if __name__ == "__main__":

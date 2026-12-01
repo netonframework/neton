@@ -45,9 +45,18 @@ class AsyncInbox(private val db: DbContext, private val scope: InboxScope) {
                 WHERE :deadline > extract(epoch FROM clock_timestamp()) ON CONFLICT DO NOTHING
             """.trimIndent(), params)
             val row = find(id) ?: run {
-                if (fetchAll("SELECT 1 FROM nd_async_inbox WHERE $where AND invocation_id=:inv",
-                        scope.params() + ("inv" to id.invocationId)).isNotEmpty()) throw DeliveryConflict()
-                throw DeliveryExpired()
+                val canonical = fetchAll("""
+                    SELECT message_id,digest,accept_until,payload FROM nd_async_inbox
+                    WHERE $where AND invocation_id=:inv AND canonical_message_id IS NULL
+                """.trimIndent(), scope.params() + ("inv" to id.invocationId)).singleOrNull() ?: throw DeliveryExpired()
+                if (canonical.string("digest") != id.requestDigest || canonical.long("accept_until") != acceptUntil ||
+                    canonical.string("payload") != canonicalPayload) throw DeliveryConflict()
+                fetchAll("""
+                    INSERT INTO nd_async_inbox(namespace,tenant,source_id,target_id,message_id,invocation_id,digest,accept_until,payload,canonical_message_id)
+                    SELECT :ns,:tenant,:src,:dst,:msg,:inv,:digest,:deadline,'',:canonical
+                    WHERE :deadline > extract(epoch FROM clock_timestamp()) ON CONFLICT DO NOTHING
+                """.trimIndent(), params - "payload" + ("canonical" to canonical.string("message_id")))
+                find(id) ?: throw DeliveryExpired()
             }
             if (row.string("payload") != canonicalPayload) throw DeliveryConflict()
             row.receipt(id, acceptUntil)
@@ -66,9 +75,9 @@ class AsyncInbox(private val db: DbContext, private val scope: InboxScope) {
         return db.transaction {
             val row = fetchAll("""
                 SELECT message_id,invocation_id,digest,receipt_id::text AS rid,payload
-                FROM nd_async_inbox WHERE $where AND result IS NULL AND rejection IS NULL
+                FROM nd_async_inbox WHERE $where AND canonical_message_id IS NULL AND result IS NULL AND rejection IS NULL
                     AND (owner_until IS NULL OR owner_until<=clock_timestamp())
-                ORDER BY received_at,message_id LIMIT 1 FOR UPDATE SKIP LOCKED
+                ORDER BY received_at,message_id LIMIT 1 FOR NO KEY UPDATE SKIP LOCKED
             """.trimIndent(), scope.params()).singleOrNull() ?: return@transaction false
             val result = effect(identity(row), row.string("payload"))
             requireInline(result)
@@ -84,9 +93,9 @@ class AsyncInbox(private val db: DbContext, private val scope: InboxScope) {
         require(leaseMillis in 1..60_000)
         val claim = db.fetchAll("""
             WITH candidate AS (
-                SELECT receipt_id FROM nd_async_inbox WHERE $where AND result IS NULL AND rejection IS NULL
+                SELECT receipt_id FROM nd_async_inbox WHERE $where AND canonical_message_id IS NULL AND result IS NULL AND rejection IS NULL
                   AND (owner_until IS NULL OR owner_until<=clock_timestamp())
-                ORDER BY received_at,message_id LIMIT 1 FOR UPDATE SKIP LOCKED
+                ORDER BY received_at,message_id LIMIT 1 FOR NO KEY UPDATE SKIP LOCKED
             ) UPDATE nd_async_inbox i SET owner_token=gen_random_uuid(),
                 owner_until=clock_timestamp()+CAST(:lease AS bigint)*interval '1 millisecond'
             FROM candidate c WHERE i.receipt_id=c.receipt_id
@@ -96,7 +105,7 @@ class AsyncInbox(private val db: DbContext, private val scope: InboxScope) {
         val owns = "receipt_id=CAST(:rid AS uuid) AND owner_token=CAST(:token AS uuid) AND result IS NULL AND rejection IS NULL"
         return try {
             db.transaction {
-                if (fetchAll("SELECT 1 FROM nd_async_inbox WHERE $owns FOR UPDATE", key).isEmpty()) return@transaction false
+                if (fetchAll("SELECT 1 FROM nd_async_inbox WHERE $owns FOR NO KEY UPDATE", key).isEmpty()) return@transaction false
                 val row = fetchAll("SELECT message_id,invocation_id,digest,payload FROM nd_async_inbox WHERE $owns AND owner_until>clock_timestamp()",
                     key).singleOrNull() ?: return@transaction false
                 val result = effect(identity(row), row.string("payload"))
@@ -108,7 +117,7 @@ class AsyncInbox(private val db: DbContext, private val scope: InboxScope) {
         } catch (rejected: AsyncInboxRejected) {
             // The effect transaction has unwound; never persist FAILED in that transaction.
             db.transaction {
-                if (fetchAll("SELECT 1 FROM nd_async_inbox WHERE $owns FOR UPDATE", key).isEmpty()) return@transaction false
+                if (fetchAll("SELECT 1 FROM nd_async_inbox WHERE $owns FOR NO KEY UPDATE", key).isEmpty()) return@transaction false
                 execute("UPDATE nd_async_inbox SET rejection=:code,owner_token=NULL,owner_until=NULL WHERE $owns AND owner_until>clock_timestamp()",
                     key + ("code" to rejected.code)) == 1L
             }
@@ -119,8 +128,10 @@ class AsyncInbox(private val db: DbContext, private val scope: InboxScope) {
         row.string("message_id"), row.string("invocation_id"), row.string("digest"))
 
     private suspend fun find(id: DeliveryIdentity): Row? = db.fetchAll("""
-        SELECT invocation_id,digest,accept_until,receipt_id::text AS rid,payload,result,rejection
-        FROM nd_async_inbox WHERE $where AND message_id=:msg
+        SELECT a.invocation_id,a.digest,a.accept_until,a.receipt_id::text AS rid,c.payload,c.result,c.rejection
+        FROM nd_async_inbox a JOIN nd_async_inbox c ON c.namespace=a.namespace AND c.tenant=a.tenant
+          AND c.source_id=a.source_id AND c.target_id=a.target_id AND c.message_id=coalesce(a.canonical_message_id,a.message_id)
+        WHERE a.namespace=:ns AND a.tenant=:tenant AND a.source_id=:src AND a.target_id=:dst AND a.message_id=:msg
     """.trimIndent(), scope.params() + ("msg" to id.messageId)).singleOrNull()
 
     private fun Row.receipt(id: DeliveryIdentity, acceptUntil: Long): AsyncInboxReceipt {

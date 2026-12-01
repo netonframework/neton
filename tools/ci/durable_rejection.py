@@ -41,11 +41,11 @@ def run(binary):
         """)
         expiry = int(sql("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint+3600;"))
 
-        def body(amount):
+        def body(amount, message_id="rejected"):
             digest = hashlib.sha256(f"credit:v1:{amount}".encode()).hexdigest()
             return json.dumps({"identity": {
                 "namespace": "dc03", "tenant": "local", "source": "orders", "target": "ledger",
-                "protocolVersion": 1, "messageId": "rejected", "invocationId": "credit", "requestDigest": digest,
+                "protocolVersion": 1, "messageId": message_id, "invocationId": "credit", "requestDigest": digest,
             }, "amount": amount, "expiresAt": expiry}).encode()
 
         wire = body(13)
@@ -89,6 +89,14 @@ def run(binary):
         expect(call("accept"), (200, response))
         expect(call("accept", body(14)), (409, b"ID_CONFLICT"))
         expect(sql("SELECT rejection,owner_token IS NULL FROM nd_async_inbox;"), "CREDIT_POLICY|t")
+        alias = body(13, "rejected-alias")
+        alias_reply = call("accept", alias)
+        expect(alias_reply[0], 200)
+        alias_ack = json.loads(alias_reply[1])
+        expect(alias_ack["identity"], json.loads(alias)["identity"])
+        expect(alias_ack["receiptId"] != json.loads(response)["receiptId"], True)
+        expect((alias_ack["state"], alias_ack["rejection"]), ("FAILED", "CREDIT_POLICY"))
+        expect(call("result", alias), alias_reply)
         expect(sql("SELECT last_value FROM observed_business_write;"), "2")
         expect(sql("SELECT balance,applies FROM ledger;"), "0|0")
         print("DC-24 PASS: confirmed write rolled back, failure commit killed, restart recovers one stable FAILED receipt")

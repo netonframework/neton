@@ -59,6 +59,7 @@ def database(role):
         if role == "receiver":
             sql((ROOT / "neton-durable/sql/postgresql/V002__async_inbox.sql").read_text())
             sql((ROOT / "neton-durable/sql/postgresql/V007__async_inbox_rejection.sql").read_text())
+            sql((ROOT / "neton-durable/sql/postgresql/V012__async_invocation_aliases.sql").read_text())
         if role in {"payload", "migration"}:
             sql((ROOT / "neton-durable/sql/postgresql/V003__payload_catalog.sql").read_text())
             sql((ROOT / "neton-durable/sql/postgresql/V004__payload_recovery.sql").read_text())
