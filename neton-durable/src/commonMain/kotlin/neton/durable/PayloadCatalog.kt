@@ -4,10 +4,17 @@ import neton.database.api.DbContext
 import neton.database.api.Row
 import neton.database.sql.PostgresDialect
 import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.TimeMark
 import kotlin.time.TimeSource
 
 data class PayloadUpload(val key: String, val token: String)
 class PayloadLeaseExpired : IllegalStateException("Payload read lease expired")
+
+/** Used only during the read callback, sequentially. Check again before I/O if the callback has suspended. */
+class PayloadReadLease internal constructor(private val check: () -> Unit, private val extend: suspend () -> Unit) {
+    fun checkLive() = check()
+    suspend fun renew() = extend()
+}
 
 /** The catalog coordinates PostgreSQL metadata; callers still authenticate and scope each operation. */
 class PayloadCatalog(private val db: DbContext, private val tenant: String) {
@@ -86,9 +93,7 @@ class PayloadCatalog(private val db: DbContext, private val tenant: String) {
         hardMillis: Long, getVerified: suspend (key: String, digest: String, renew: suspend () -> Unit) -> T): T? {
         outsideTransaction()
         require(leaseMillis in 1..30_000 && hardMillis in leaseMillis..120_000)
-        var started = TimeSource.Monotonic.markNow()
-        var budget = leaseMillis
-        var version = 0L
+        val started = TimeSource.Monotonic.markNow()
         val params = key(objectKey) + ("token" to readerToken)
         val digest = db.transaction {
             val row = lock(objectKey) ?: return@transaction null
@@ -106,10 +111,68 @@ class PayloadCatalog(private val db: DbContext, private val tenant: String) {
             """.trimIndent(), params + mapOf("token" to readerToken, "lease" to leaseMillis, "hard" to hardMillis)) != 1L) return@transaction null
             row.string("digest")
         } ?: return null
-        fun requireLive() { if (started.elapsedNow() >= budget.milliseconds) throw PayloadLeaseExpired() }
+        return readWithLease(objectKey, params, digest, leaseMillis, started, leaseMillis, 0) { key, expected, lease ->
+            getVerified(key, expected, lease::renew)
+        }
+    }
+
+    /** Reserve once with a fresh token. If the commit is unknown, use [readPrepared], not a new reservation. */
+    suspend fun prepareRead(objectKey: String, owner: String, readerToken: String, leaseMillis: Long, hardMillis: Long): Boolean {
+        outsideTransaction()
+        require(leaseMillis in 1..30_000 && hardMillis in leaseMillis..120_000)
+        return db.transaction {
+            if (lock(objectKey)?.string("state") != "LIVE" || !hasReference(objectKey, owner)) return@transaction false
+            execute("""
+                WITH now AS (SELECT clock_timestamp() AS ts)
+                INSERT INTO nd_payload_reader(tenant,object_key,token,expires_at,hard_until,reserved_owner,available)
+                SELECT :tenant,CAST(:key AS uuid),CAST(:token AS uuid),ts+CAST(:lease AS bigint)*interval '1 millisecond',
+                    ts+CAST(:hard AS bigint)*interval '1 millisecond',:owner,true FROM now
+                WHERE (SELECT count(*) FROM nd_payload_reader WHERE $predicate AND expires_at>ts) < 16
+                ON CONFLICT DO NOTHING
+            """.trimIndent(), key(objectKey) + mapOf("token" to readerToken, "lease" to leaseMillis,
+                "hard" to hardMillis, "owner" to owner)) == 1L
+        }
+    }
+
+    /** Check and claim the reserved token before any I/O, including after an unknown prepare commit. */
+    suspend fun <T : Any> readPrepared(objectKey: String, owner: String, readerToken: String, leaseMillis: Long,
+        getVerified: suspend (key: String, digest: String, lease: PayloadReadLease) -> T): T? {
+        outsideTransaction()
+        require(leaseMillis in 1..30_000)
+        val started = TimeSource.Monotonic.markNow()
+        val params = key(objectKey) + ("token" to readerToken)
+        val proven = db.transaction {
+            val row = lock(objectKey) ?: return@transaction null
+            if (row.string("state") != "LIVE" || !hasReference(objectKey, owner)) return@transaction null
+            val claimed = fetchAll("""
+                WITH now AS (SELECT clock_timestamp() AS ts)
+                UPDATE nd_payload_reader SET available=false,version=version+1 FROM now
+                WHERE $predicate AND token=CAST(:token AS uuid) AND reserved_owner=:owner AND available AND expires_at>ts
+                RETURNING version,floor(extract(epoch FROM expires_at-ts)*1000)::bigint AS remaining
+            """.trimIndent(), params + ("owner" to owner)).singleOrNull() ?: return@transaction null
+            Triple(row.string("digest"), claimed.long("version"), claimed.long("remaining"))
+        } ?: return null
+        return readWithLease(objectKey, params, proven.first, leaseMillis, started, proven.third, proven.second, getVerified)
+    }
+
+    private suspend fun DbContext.hasReference(objectKey: String, owner: String): Boolean =
+        fetchAll("SELECT 1 FROM nd_payload_ref WHERE $predicate AND owner=:owner", key(objectKey) + ("owner" to owner)).isNotEmpty()
+
+    private suspend fun <T : Any> readWithLease(objectKey: String, params: Map<String, String>, digest: String,
+        leaseMillis: Long, start: TimeMark, initialBudget: Long, initialVersion: Long,
+        getVerified: suspend (key: String, digest: String, lease: PayloadReadLease) -> T): T {
+        var started = start
+        var budget = initialBudget
+        var version = initialVersion
+        var callbackActive = true
+        fun requireTime() { if (started.elapsedNow() >= budget.milliseconds) throw PayloadLeaseExpired() }
+        fun requireLive() {
+            if (!callbackActive) throw PayloadLeaseExpired()
+            requireTime()
+        }
         val result = try {
             requireLive()
-            getVerified(objectKey, digest) {
+            getVerified(objectKey, digest, PayloadReadLease(::requireLive) {
                 requireLive()
                 started = TimeSource.Monotonic.markNow()
                 budget = 0 // Unknown or rejected renewal cannot authorize delivery, even if the callback catches the failure.
@@ -126,8 +189,9 @@ class PayloadCatalog(private val db: DbContext, private val tenant: String) {
                 }
                 version++
                 requireLive()
-            }
+            })
         } finally {
+            callbackActive = false
             // On cancellation or an unknown release the lease stops protecting the object at its fixed expiry.
             db.transaction {
                 lock(objectKey)
@@ -135,7 +199,7 @@ class PayloadCatalog(private val db: DbContext, private val tenant: String) {
                     params + ("version" to version))
             }
         }
-        requireLive()
+        requireTime()
         return result
     }
 

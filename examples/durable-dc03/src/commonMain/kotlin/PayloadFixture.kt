@@ -54,7 +54,7 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
             }
             routing {
                 get("/ready") { it.response.text("payload") }
-                for (op in listOf("begin", "put", "managed-put", "stage", "attach", "detach", "read", "renew-read", "collect")) post("/payload/$op") { ctx ->
+                for (op in listOf("begin", "put", "managed-put", "stage", "attach", "detach", "read", "renew-read", "prepare-read", "prepare-read-short", "read-prepared", "collect")) post("/payload/$op") { ctx ->
                     if (ctx.request.headers["Authorization"] != auth) {
                         ctx.response.status = HttpStatus.UNAUTHORIZED
                         ctx.response.text("unauthorized")
@@ -91,6 +91,20 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
                                     renew()
                                 }
                                 db.fetchAll("SELECT id FROM payload_read_gate WHERE id=1 FOR UPDATE")
+                                val bytes = storage.read(objectKey).decodeToString(throwOnInvalidSequence = true)
+                                check(digest(bytes) == expected)
+                                bytes
+                            }
+                            "prepare-read", "prepare-read-short" -> if (catalog.prepareRead(key, fields[1], fields[2],
+                                    if (op == "prepare-read-short") 2_000 else 8_000, 30_000)) {
+                                db.fetchAll("SELECT id FROM payload_prepare_gate WHERE id=1 FOR UPDATE")
+                                "PREPARED"
+                            } else null
+                            "read-prepared" -> catalog.readPrepared(key, fields[1], fields[2], 8_000) { objectKey, expected, lease ->
+                                db.fetchAll("SELECT id FROM payload_read_gate WHERE id=1 FOR UPDATE")
+                                lease.checkLive()
+                                db.execute("INSERT INTO fixture_verified_get(object_key) VALUES (CAST(:key AS uuid))", mapOf("key" to objectKey))
+                                lease.checkLive()
                                 val bytes = storage.read(objectKey).decodeToString(throwOnInvalidSequence = true)
                                 check(digest(bytes) == expected)
                                 bytes

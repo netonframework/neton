@@ -15,7 +15,7 @@ from pathlib import Path
 from durable_dc03 import database, expect, hold_table, request, start, stop
 
 
-def minio(stack):
+def minio(stack, fault_writer=False):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -54,7 +54,18 @@ def minio(stack):
             raise RuntimeError(result.stderr)
         return result.returncode == 0
 
-    return dict(ENDPOINT=endpoint, BUCKET=bucket, ACCESS=access, SECRET=secret), exists
+    config = dict(ENDPOINT=endpoint, BUCKET=bucket, ACCESS=access, SECRET=secret)
+    if not fault_writer:
+        return config, exists
+
+    def overwrite(key, contents):
+        path = root / "fault-object"
+        path.write_bytes(contents)
+        result = aws("put-object", "--bucket", bucket, "--key", key, "--body", str(path))
+        if result.returncode:
+            raise RuntimeError(result.stderr)
+
+    return config, exists, overwrite
 
 
 def run(binary):
@@ -258,9 +269,116 @@ def recovery(binary):
         print("Payload recovery PASS: fenced renewal, managed late PUT settles, automatic sweep resumes, unknown PUT remains scheduled")
 
 
+def recover_read_and_integrity(binary):
+    with ExitStack() as stack:
+        config, exists, overwrite = minio(stack, fault_writer=True)
+        uri, sql = stack.enter_context(database("payload"))
+        auth = secrets.token_hex(32)
+
+        def boot():
+            return start(stack, binary, "payload", uri, auth, payload=config)
+
+        worker, port = boot()
+
+        def call(op, body="", at=None):
+            return request(at or port, f"/payload/{op}", body, auth)
+
+        def begin():
+            status, body = call("begin", "managed")
+            expect(status, 200)
+            return body.decode().split("|")
+
+        def expire(key):
+            sql("UPDATE nd_payload SET retain_until=clock_timestamp(),upload_until=clock_timestamp() WHERE object_key=:'key';", key=key)
+
+        def gets():
+            return sql("SELECT count(*) FROM fixture_verified_get;")
+
+        key, upload = begin()
+        expect(call("managed-put", f"{key}|{upload}|original"), (200, b"STORED"))
+        expect(call("stage", f"{key}|{upload}"), (200, b"STAGED"))
+        expect(call("attach", f"{key}|owner"), (200, b"ATTACHED"))
+        sql("INSERT INTO fixture_payload_owner VALUES ('other');")
+        expect(call("attach", f"{key}|other"), (200, b"ATTACHED"))
+        token = str(uuid.uuid4())
+        envelope = f"{key}|owner|{token}"
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            with hold_table(sql, "payload_prepare_gate") as blocked:
+                pending = pool.submit(call, "prepare-read", envelope, port)
+                blocked(1)
+                expect(sql("SELECT available,version FROM nd_payload_reader;"), "t|0")
+                expect(gets(), "0")
+                worker.kill()
+                worker.wait(timeout=5)
+                try:
+                    pending.result(timeout=10)
+                except (OSError, http.client.HTTPException):
+                    pass
+                else:
+                    raise AssertionError("reservation response was not lost")
+
+            _, port = boot()
+            expect(call("read-prepared", f"{key}|other|{token}"), (409, b"REFUSED"))
+            expect(call("read-prepared", f"{key}|owner|{uuid.uuid4()}"), (409, b"REFUSED"))
+            expect(gets(), "0")
+            with hold_table(sql, "payload_read_gate") as blocked:
+                recovered = pool.submit(call, "read-prepared", envelope, port)
+                blocked(1)
+                expect(sql("SELECT available,version FROM nd_payload_reader;"), "f|1")
+                expect(call("read-prepared", envelope), (409, b"REFUSED"))
+                expect(gets(), "0")
+            expect(recovered.result(), (200, b"original"))
+            expect(gets(), "1")
+            expect(call("read-prepared", envelope), (409, b"REFUSED"))
+
+            # A paused worker wakes after the database expiry; it cannot initiate a GET or return success.
+            stale = f"{key}|owner|{uuid.uuid4()}"
+            with hold_table(sql, "payload_read_gate") as blocked:
+                expect(call("prepare-read-short", stale), (200, b"PREPARED"))
+                paused = pool.submit(call, "read-prepared", stale, port)
+                blocked(1)
+                deadline = time.monotonic() + 5
+                while sql("SELECT expires_at<=clock_timestamp() FROM nd_payload_reader;") != "t":
+                    if time.monotonic() >= deadline:
+                        raise AssertionError("reader did not reach its original deadline")
+                    time.sleep(.03)
+                expect(call("detach", f"{key}|owner"), (200, b"DETACHED"))
+                expect(call("detach", f"{key}|other"), (200, b"DETACHED"))
+                expire(key)
+                expect(call("collect", key), (200, b"DELETED"))
+                expect(exists(key), False)
+            expect(paused.result(), (409, b"REFUSED"))
+            expect(gets(), "1")
+
+        key, upload = begin()
+        expect(call("managed-put", f"{key}|{upload}|intact"), (200, b"STORED"))
+        expect(call("stage", f"{key}|{upload}"), (200, b"STAGED"))
+        expect(call("attach", f"{key}|owner"), (200, b"ATTACHED"))
+        overwrite(key, b"tampered in disposable MinIO")
+        envelope = f"{key}|owner|{uuid.uuid4()}"
+        expect(call("prepare-read", envelope), (200, b"PREPARED"))
+        status, response = call("read-prepared", envelope)
+        expect(status, 500)
+        if b"tampered" in response:
+            raise AssertionError("bad payload was returned to the application")
+        expect(sql("SELECT count(*) FROM nd_payload_reader;"), "0")
+
+        orphan, upload = begin()
+        expect(call("managed-put", f"{orphan}|{upload}|orphan"), (200, b"STORED"))
+        expect(call("stage", f"{orphan}|{uuid.uuid4()}"), (409, b"REFUSED"))
+        expect(call("attach", f"{orphan}|owner"), (409, b"REFUSED"))
+        expect(exists(orphan), True)
+        expire(orphan)
+        expect(call("collect", orphan), (200, b"DELETED"))
+        expect(exists(orphan), False)
+        print("Payload DC-43/DC-19 PASS: lost reservation ACK, single GET, expired read blocked, tamper rejected and orphan swept")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     binary = parser.parse_args().binary.resolve(strict=True)
     run(binary)
     recovery(binary)
+    recover_read_and_integrity(binary)

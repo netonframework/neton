@@ -10,3 +10,6 @@ CREATE TABLE payload_put_gate (id int PRIMARY KEY);
 INSERT INTO payload_put_gate VALUES (1);
 CREATE TABLE payload_renew_gate (id int PRIMARY KEY);
 INSERT INTO payload_renew_gate VALUES (1);
+CREATE TABLE payload_prepare_gate (id int PRIMARY KEY);
+INSERT INTO payload_prepare_gate VALUES (1);
+CREATE TABLE fixture_verified_get (object_key uuid NOT NULL);
