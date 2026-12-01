@@ -26,10 +26,11 @@ data class MigrationBatchReceipt(val id: String, val receiptId: String, val curs
 data class MigrationCutoverPlan(
     val migration: String, val planDigest: String, val sourceResource: String, val sourceEpoch: Long,
     val targetResource: String, val targetIncarnation: String, val targetEpoch: Long, val sourceSnapshotDigest: String,
+    val outboxManaged: Boolean = false,
 )
 
 @Serializable
-data class MigrationRetirementReceipt(val plan: MigrationCutoverPlan, val receiptId: String)
+data class MigrationRetirementReceipt(val plan: MigrationCutoverPlan, val receiptId: String, val outboxManifest: String? = null)
 
 @Serializable
 data class MigrationActivationReceipt(
@@ -42,6 +43,35 @@ class MigrationBatchConflict : IllegalStateException("Migration batch conflicts 
 /** PostgreSQL batch commits and cutover for explicitly provisioned, already-frozen resources. */
 class MigrationBatches(private val db: DbContext, private val resource: String) {
     init { require(db.dialect is PostgresDialect && resource.length in 1..128) }
+
+    /** Import one authenticated frozen Outbox page and advance the existing batch checkpoint atomically. */
+    suspend fun copyOutbox(authority: MigrationAuthority, plan: MigrationCutoverPlan, batch: MigrationBatch,
+        page: OutboxCopyPage): MigrationBatchReceipt {
+        check(!db.inTransaction()) { "Outbox copy owns its transaction boundary" }
+        requirePlan(plan, resource == plan.targetResource)
+        requireAuthorityPlan(authority, plan)
+        if (!plan.outboxManaged || batch.requestDigest != page.digest) throw MigrationBatchConflict()
+        OutboxCopy.validatePage(db, page)
+        db.cutover(plan)
+        return commit(authority, batch) {
+            cutover(plan)
+            OutboxCopy.requireClosedWriter(this, plan)
+            OutboxCopy.applyPage(this, batch, page)
+        }
+    }
+
+    /** Open the standby in the very transaction committing activation, after verifying every copied row. */
+    suspend fun activateOutbox(authority: MigrationAuthority, plan: MigrationCutoverPlan, version: Long, digest: String,
+        readTrustedRetirement: suspend (MigrationCutoverPlan) -> MigrationRetirementReceipt?): MigrationActivationReceipt {
+        if (!plan.outboxManaged || digest != plan.sourceSnapshotDigest) throw MigrationBatchConflict()
+        return activatePlan(authority, plan, version, digest, {
+            readTrustedRetirement(it)?.takeIf { proof -> proof.outboxManifest == digest }
+        }) {
+            OutboxCopy.requireClosedWriter(this, plan)
+            if (OutboxCopy.manifest(this) != digest) throw MigrationBatchConflict()
+            check(execute("UPDATE nd_outbox_writer SET writable=true WHERE singleton") == 1L)
+        }
+    }
 
     /** Caller supplies a canonical digest and bounded local writes; never perform external I/O in [apply]. */
     suspend fun commit(authority: MigrationAuthority, batch: MigrationBatch, apply: suspend DbContext.() -> Unit): MigrationBatchReceipt =
@@ -185,6 +215,19 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
     suspend fun retire(authority: MigrationAuthority, plan: MigrationCutoverPlan,
         readTrustedReservation: suspend (MigrationCutoverPlan) -> MigrationCutoverPlan?,
     ): MigrationRetirementReceipt {
+        if (plan.outboxManaged) throw MigrationBatchConflict()
+        return retirePlan(authority, plan, readTrustedReservation)
+    }
+
+    suspend fun retireOutbox(authority: MigrationAuthority, plan: MigrationCutoverPlan,
+        readTrustedReservation: suspend (MigrationCutoverPlan) -> MigrationCutoverPlan?): MigrationRetirementReceipt {
+        if (!plan.outboxManaged) throw MigrationBatchConflict()
+        return retirePlan(authority, plan, readTrustedReservation)
+    }
+
+    private suspend fun retirePlan(authority: MigrationAuthority, plan: MigrationCutoverPlan,
+        readTrustedReservation: suspend (MigrationCutoverPlan) -> MigrationCutoverPlan?,
+    ): MigrationRetirementReceipt {
         requireAuthorityPlan(authority, plan)
         retirement(plan)?.let { return it }
         if (readTrustedReservation(plan) != plan) throw MigrationBatchConflict()
@@ -193,12 +236,14 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
             retirementReceipt(plan, row)?.let { return@controlled it }
             if (!verified(control, control.long("manifest_version"), plan.sourceSnapshotDigest))
                 throw MigrationBatchConflict()
+            if (plan.outboxManaged) OutboxCopy.requireFrozenSource(this, plan)
+            val manifest = plan.sourceSnapshotDigest.takeIf { plan.outboxManaged }
             val receipt = fetchAll("""
-                INSERT INTO nd_migration_retirement(resource_id,migration_id) VALUES (:resource,:migration)
+                INSERT INTO nd_migration_retirement(resource_id,migration_id,outbox_manifest) VALUES (:resource,:migration,:outbox)
                 RETURNING receipt_id::text AS receipt
-            """.trimIndent(), scope(authority)).single().string("receipt")
+            """.trimIndent(), scope(authority) + ("outbox" to manifest)).single().string("receipt")
             setCutoverPhase(authority, "RETIRED")
-            MigrationRetirementReceipt(plan, receipt)
+            MigrationRetirementReceipt(plan, receipt, manifest)
         }
     }
 
@@ -216,6 +261,14 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
      * The receipt and local opening commit together. Retry/query at the original target, never another one.
      */
     suspend fun activate(authority: MigrationAuthority, plan: MigrationCutoverPlan, version: Long, digest: String,
+        readTrustedRetirement: suspend (MigrationCutoverPlan) -> MigrationRetirementReceipt?,
+        admit: suspend DbContext.() -> Unit,
+    ): MigrationActivationReceipt {
+        if (plan.outboxManaged) throw MigrationBatchConflict()
+        return activatePlan(authority, plan, version, digest, readTrustedRetirement, admit)
+    }
+
+    private suspend fun activatePlan(authority: MigrationAuthority, plan: MigrationCutoverPlan, version: Long, digest: String,
         readTrustedRetirement: suspend (MigrationCutoverPlan) -> MigrationRetirementReceipt?,
         admit: suspend DbContext.() -> Unit,
     ): MigrationActivationReceipt {
@@ -245,8 +298,8 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
     private suspend fun DbContext.cutover(plan: MigrationCutoverPlan): Row {
         val row = fetchAll("""
             SELECT c.plan_digest,c.phase,p.source_resource,p.source_epoch,p.target_resource,p.target_epoch,
-                p.target_incarnation::text AS target_incarnation,p.source_snapshot_digest,
-                r.receipt_id::text AS retirement,a.receipt_id::text AS activation,a.retirement_id::text AS activation_proof,
+                p.target_incarnation::text AS target_incarnation,p.source_snapshot_digest,p.outbox_managed,
+                r.receipt_id::text AS retirement,r.outbox_manifest,a.receipt_id::text AS activation,a.retirement_id::text AS activation_proof,
                 a.manifest_version AS activation_version,a.manifest_digest AS activation_digest
             FROM nd_migration_control c JOIN nd_migration_cutover p USING (resource_id,migration_id)
             LEFT JOIN nd_migration_retirement r USING (resource_id,migration_id)
@@ -257,13 +310,14 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
         if (row.string("plan_digest") != plan.planDigest || row.string("source_resource") != plan.sourceResource ||
             row.long("source_epoch") != plan.sourceEpoch || row.string("target_resource") != plan.targetResource ||
             row.long("target_epoch") != plan.targetEpoch || row.string("target_incarnation") != plan.targetIncarnation ||
-            row.string("source_snapshot_digest") != plan.sourceSnapshotDigest) throw MigrationBatchConflict()
+            row.string("source_snapshot_digest") != plan.sourceSnapshotDigest || row.boolean("outbox_managed") != plan.outboxManaged)
+            throw MigrationBatchConflict()
         return row
     }
 
     private fun retirementReceipt(plan: MigrationCutoverPlan, row: Row): MigrationRetirementReceipt? =
         when (row.string("phase")) {
-            "RETIRED" -> MigrationRetirementReceipt(plan, row.string("retirement"))
+            "RETIRED" -> MigrationRetirementReceipt(plan, row.string("retirement"), row.stringOrNull("outbox_manifest"))
             "FROZEN" -> null
             else -> throw MigrationBatchConflict()
         }

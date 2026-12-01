@@ -60,17 +60,18 @@ def database(role):
             sql((ROOT / "neton-durable/sql/postgresql/V002__async_inbox.sql").read_text())
             sql((ROOT / "neton-durable/sql/postgresql/V007__async_inbox_rejection.sql").read_text())
             sql((ROOT / "neton-durable/sql/postgresql/V012__async_invocation_aliases.sql").read_text())
-        if role in {"payload", "migration"}:
+        if role in {"payload", "migration", "outbox_migration"}:
             sql((ROOT / "neton-durable/sql/postgresql/V003__payload_catalog.sql").read_text())
             sql((ROOT / "neton-durable/sql/postgresql/V004__payload_recovery.sql").read_text())
             sql((ROOT / "neton-durable/sql/postgresql/V008__payload_read_reservation.sql").read_text())
-        if role == "migration":
+        if role in {"migration", "outbox_migration"}:
             sql((ROOT / "neton-durable/sql/postgresql/V005__migration_batches.sql").read_text())
             sql((ROOT / "neton-durable/sql/postgresql/V011__migration_batch_bindings.sql").read_text())
             sql((ROOT / "neton-durable/sql/postgresql/V014__migration_cutover.sql").read_text())
+            sql((ROOT / "neton-durable/sql/postgresql/V016__outbox_cutover_profile.sql").read_text())
         if role == "control":
             sql((ROOT / "neton-durable/sql/postgresql/V006__timers_and_commands.sql").read_text())
-        if role == "outbox":
+        if role in {"outbox", "outbox_migration"}:
             sql((ROOT / "neton-durable/sql/postgresql/V010__keyed_outbox.sql").read_text())
             sql((ROOT / "neton-durable/sql/postgresql/V013__outbox_dispatch.sql").read_text())
             sql((ROOT / "neton-durable/sql/postgresql/V015__outbox_drain.sql").read_text())
@@ -83,7 +84,9 @@ def database(role):
             sql((ROOT / "neton-saga/sql/postgresql/V006__drain_deadline.sql").read_text())
             sql((ROOT / "neton-saga/sql/postgresql/V007__saga_start_keys.sql").read_text())
             sql((ROOT / "neton-durable/sql/postgresql/V006__timers_and_commands.sql").read_text())
-        sql((ROOT / f"examples/durable-dc03/sql/{'saga' if saga else role}.sql").read_text())
+        fixtures = ("migration", "outbox") if role == "outbox_migration" else ("saga" if saga else role,)
+        for fixture in fixtures:
+            sql((ROOT / f"examples/durable-dc03/sql/{fixture}.sql").read_text())
         password = quote(env.get("PGPASSWORD") or "local-fixture", safe="")
         yield f"postgresql://{quote(user, safe='')}:{password}@127.0.0.1:{port}/{name}", sql
     finally:
@@ -131,7 +134,7 @@ def stop(proc):
 
 def start(stack, binary, role, uri, token, relay_port=None, target="ledger", saga_urls=None, attempts=8,
           operator=None, auto=False, renew=False, scheduled=False, control=None, async_inbox=False, payload=None,
-          async_reject=False, cutover=None, outbox_drain=False):
+          async_reject=False, cutover=None, outbox_drain=False, outbox_binding=None):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -146,6 +149,11 @@ def start(stack, binary, role, uri, token, relay_port=None, target="ledger", sag
     if role == "outbox" and relay_port is not None:
         env["DC03_OUTBOX_PEER"] = f"http://127.0.0.1:{relay_port}/outbox/receive"
     env["DC03_OUTBOX_DRAIN"] = str(int(outbox_drain))
+    env.pop("DC03_OUTBOX_RESOURCE", None)
+    env.pop("DC03_OUTBOX_GENERATION", None)
+    if outbox_binding is not None:
+        resource, generation = outbox_binding
+        env.update(DC03_OUTBOX_RESOURCE=resource, DC03_OUTBOX_GENERATION=str(generation))
     for name in ("RESOURCE", "PEER"):
         env.pop("DC03_MIGRATION_" + name, None)
     env.update({"DC03_MIGRATION_" + name: value for name, value in (cutover or {}).items()})

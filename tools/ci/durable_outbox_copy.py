@@ -1,0 +1,241 @@
+"""Copy a frozen PostgreSQL Outbox in pages, then resume at the sole writable target."""
+
+import argparse
+import hashlib
+import json
+import secrets
+import socket
+import time
+import uuid
+from contextlib import ExitStack
+from pathlib import Path
+
+from durable_dc03 import database, expect, request, start, stop
+from durable_outbox_drain import hold_receipt
+
+
+def wait_for(read, accept, description):
+    deadline = time.monotonic() + 10
+    while True:
+        value = read()
+        if accept(value):
+            return value
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"{description}: last observed {value!r}")
+        time.sleep(.03)
+
+
+def snapshot(sql):
+    return sql("""
+        SELECT s.submission_key,s.operation_id,o.message_id,s.request_digest,s.retention_until,
+               o.payload,o.delivery_state,o.attempts,coalesce(o.last_outcome,'-'),coalesce(o.receipt_id,'-'),
+               o.lease_token IS NULL AND o.lease_until IS NULL
+        FROM nd_submission s JOIN nd_outbox o USING (operation_id) ORDER BY s.submission_key;
+    """)
+
+
+def run(binary):
+    with ExitStack() as stack:
+        source, source_sql = stack.enter_context(database("outbox_migration"))
+        target, target_sql = stack.enter_context(database("outbox_migration"))
+        receiver_uri, receiver_sql = stack.enter_context(database("receiver"))
+        auth = secrets.token_hex(32)
+        controller = "controller"
+        source_binding = ("outbox-origin", 7)
+        target_binding = ("outbox-destination", 8)
+
+        for sql, binding, writable in ((source_sql, source_binding, "true"), (target_sql, target_binding, "false")):
+            sql("""
+                UPDATE nd_outbox_writer SET resource_id=:'resource',generation=:'epoch',writable=:'writable',dispatch_limit=1;
+            """, resource=binding[0], epoch=binding[1], writable=writable)
+
+        def outbox(port, op, body=""):
+            return request(port, f"/outbox/{op}", body, auth)
+
+        def launch_outbox(uri, binding, relay):
+            return start(stack, binary, "outbox", uri, auth, relay, outbox_drain=True, outbox_binding=binding)
+
+        def launch_migration(uri, binding, peer=None):
+            config = {"RESOURCE": binding[0]}
+            if peer is not None:
+                config["PEER"] = f"http://127.0.0.1:{peer}"
+            return start(stack, binary, "migration", uri, auth, cutover=config)
+
+        _, receiver = start(stack, binary, "receiver", receiver_uri, auth)
+        proxy, committed, release = hold_receipt(stack, receiver, receiver_sql, auth)
+        _, sender = launch_outbox(source, source_binding, proxy)
+        stack.callback(release.set)
+        expiry = int(source_sql("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint+600;"))
+
+        def input_for(key, payload):
+            return json.dumps(dict(key=key, payload=payload, deadline=expiry))
+
+        original = input_for("ambiguous", "7")
+        pending = input_for("pending", "11")
+        status, original_op = outbox(sender, "submit", original)
+        expect(status, 200)
+        proof = committed.result(timeout=15)
+        expect(proof["identity"]["invocationId"], original_op.decode())
+        original_message = proof["identity"]["messageId"]
+        status, pending_op = outbox(sender, "submit", pending)
+        expect(status, 200)
+        expect(outbox(sender, "manifest"), (503, b"UNKNOWN"))
+        expect(outbox(sender, "export", '{"limit":1}'), (503, b"UNKNOWN"))
+        expect(outbox(sender, "drain", "60000")[0], 200)
+        source_sql("UPDATE nd_outbox_writer SET drain_deadline=clock_timestamp()-interval '1 millisecond';")
+        expect(outbox(sender, "freeze"), (200, b"true"))
+        release.set()
+        expect(outbox(sender, "await-relay"), (200, proof["receiptId"].encode()))
+        frozen = snapshot(source_sql)
+        expect([row.split("|")[6:] for row in frozen.splitlines()],
+               [["RETRY_WAIT", "1", "UNCONFIRMED", "-", "t"], ["READY", "0", "-", "-", "t"]])
+        expect(request(sender, "/outbox/manifest", ""), (401, b"unauthorized"))
+        expect(request(sender, "/outbox/export", '{"limit":1}'), (401, b"unauthorized"))
+        status, source_digest = outbox(sender, "manifest")
+        expect(status, 200)
+        digest = source_digest.decode()
+
+        def export(after=None):
+            return outbox(sender, "export", json.dumps(dict(after=after, limit=1)))
+
+        status, first_wire = export()
+        expect(status, 200)
+        first = json.loads(first_wire)
+        status, second_wire = export(first["last"])
+        expect(status, 200)
+        second = json.loads(second_wire)
+        expect(first.get("after"), None)
+        expect(second["after"], first["last"])
+        for page in (first, second):
+            rows = json.loads(page["rows"])
+            expect(len(rows), 1)
+            expect(rows[0]["message"]["message_id"], page["last"])
+        expect(export(second["last"]), (404, b"NOT_FOUND"))
+        expect(export(), (200, first_wire))
+        expect(outbox(sender, "manifest"), (200, source_digest))
+
+        plan = dict(migration="outbox-copy", sourceResource=source_binding[0],
+                    sourceEpoch=source_binding[1], targetResource=target_binding[0], targetEpoch=target_binding[1],
+                    targetIncarnation=str(uuid.uuid4()), sourceSnapshotDigest=digest, outboxManaged=True)
+        plan["planDigest"] = hashlib.sha256(json.dumps(plan, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+        for sql, binding in ((source_sql, source_binding), (target_sql, target_binding)):
+            sql("""
+                INSERT INTO nd_migration_control(resource_id,migration_id,plan_digest,controller_token,controller_until,phase)
+                VALUES (:'local',:'migration',:'planDigest',:'token',clock_timestamp()+interval '1 hour','FROZEN');
+                INSERT INTO nd_migration_cutover(resource_id,migration_id,source_resource,source_epoch,target_resource,
+                    target_incarnation,target_epoch,source_snapshot_digest,outbox_managed)
+                VALUES (:'local',:'migration',:'sourceResource',:'sourceEpoch',:'targetResource',
+                    :'targetIncarnation',:'targetEpoch',:'sourceSnapshotDigest',true);
+            """, local=binding[0], token=controller, **plan)
+
+        def control_body(version, token=controller):
+            return json.dumps(dict(plan=plan, token=token, version=version, digest=digest)).encode()
+
+        def cutover(port, op, version=0, token=controller):
+            return request(port, f"/migration/cutover/{op}", control_body(version, token), auth)
+
+        def verify(port, version):
+            expect(cutover(port, "verify", version), (200, b"VERIFIED"))
+
+        def batch_body(index, page):
+            return json.dumps(dict(plan=plan, token=controller, id=f"page-{index + 1}",
+                                   expectedVersion=index, cursor=index, nextCursor=index + 1, page=page)).encode()
+
+        copy_path = "/migration/cutover/copy-outbox"
+        _, reservation = launch_migration(target, target_binding)
+        origin_worker, origin = launch_migration(source, source_binding, reservation)
+        import_worker, importer = launch_migration(target, target_binding, origin)
+        first_batch = batch_body(0, first)
+        expect(request(importer, copy_path, first_batch), (401, b"unauthorized"))
+        expect(request(importer, copy_path, batch_body(0, dict(first, rows=first["rows"] + " ")), auth),
+               (409, b"CONFLICT"))
+        expect(request(importer, copy_path, batch_body(1, second), auth), (409, b"CONFLICT"))
+        expect(target_sql("SELECT count(*) FROM nd_outbox;"), "0")
+        status, first_receipt = request(importer, copy_path, first_batch, auth)
+        expect(status, 200)
+        expect(target_sql("SELECT count(*) FROM nd_outbox;"), "1")
+        expect(json.loads(first_receipt)["manifestVersion"], 1)
+
+        # Recover the committed checkpoint from a fresh process before copying the next page.
+        import_worker.kill()
+        import_worker.wait(timeout=5)
+        import_worker, importer = launch_migration(target, target_binding, origin)
+        expect(request(importer, copy_path, first_batch, auth), (200, first_receipt))
+        status, second_receipt = request(importer, copy_path, batch_body(1, second), auth)
+        expect(status, 200)
+        expect(json.loads(second_receipt)["manifestVersion"], 2)
+        expect(snapshot(target_sql), frozen)
+
+        # Observe a real target dispatcher transaction after the copied rows are visible.
+        _, destination = launch_outbox(target, target_binding, receiver)
+        expect(outbox(destination, "await-poll"), (200, b"POLLED"))
+        expect(outbox(destination, "submit", original), (503, b"UNKNOWN"))
+        expect(snapshot(target_sql), frozen)
+        expect(receiver_sql("SELECT balance,applies FROM ledger;"), "7|1")
+        verify(importer, 2)
+        expect(cutover(importer, "activate-outbox", 2), (409, b"CONFLICT"))
+        verify(origin, 0)
+        expect(cutover(origin, "retire"), (409, b"CONFLICT"))
+        expect(request(origin, "/migration/cutover/retire-outbox", control_body(0)), (401, b"unauthorized"))
+        status, retirement = cutover(origin, "retire-outbox")
+        expect(status, 200)
+        retirement = json.loads(retirement)
+        expect(retirement["plan"], plan)
+        expect(retirement["outboxManifest"], digest)
+        expect(cutover(importer, "activate", 2), (409, b"CONFLICT"))
+        expect(request(importer, "/migration/cutover/activate-outbox", control_body(2)), (401, b"unauthorized"))
+
+        expect(target_sql("SELECT writable FROM nd_outbox_writer;"), "f")
+        expect(snapshot(target_sql), frozen)
+        expect(receiver_sql("SELECT balance,applies FROM ledger;"), "7|1")
+
+        # Do not read the activation response. Recover by receipt after both control processes stop.
+        payload = control_body(2)
+        with socket.create_connection(("127.0.0.1", importer), timeout=10) as conn:
+            head = (f"POST /migration/cutover/activate-outbox HTTP/1.1\r\nHost: localhost\r\n"
+                    f"Authorization: Bearer {auth}\r\nContent-Type: application/json\r\n"
+                    f"Content-Length: {len(payload)}\r\nConnection: close\r\n\r\n").encode()
+            conn.sendall(head + payload)
+            receipt_id = wait_for(lambda: target_sql("""
+                SELECT a.receipt_id FROM nd_migration_activation a
+                JOIN nd_migration_control c USING (resource_id,migration_id)
+                JOIN nd_outbox_writer w ON w.resource_id=c.resource_id
+                WHERE c.phase='ACTIVATED' AND w.writable;
+            """), bool, "target activation and writer opening did not commit")
+            import_worker.kill()
+            import_worker.wait(timeout=5)
+        stop(origin_worker)
+        _, importer = launch_migration(target, target_binding)
+        status, activation = cutover(importer, "activation", 2, token="")
+        expect(status, 200)
+        expect(json.loads(activation), dict(plan=plan, retirementId=retirement["receiptId"], receiptId=receipt_id,
+                                           manifestVersion=2, manifestDigest=digest))
+        expect(cutover(importer, "activate-outbox", 2), (200, activation))
+
+        expect(outbox(destination, "find", original), (200, original_op))
+        expect(outbox(destination, "submit", original), (200, original_op))
+        expect(outbox(destination, "find", pending), (200, pending_op))
+        wait_for(lambda: target_sql("SELECT count(*) FROM nd_outbox WHERE delivery_state='HANDED_OFF';"),
+                 lambda n: n == "2", "target did not settle both copied deliveries")
+        expect(target_sql("""
+            SELECT message_id,attempts,receipt_id FROM nd_outbox WHERE operation_id=:'id';
+        """, id=original_op.decode()), f"{original_message}|2|{proof['receiptId']}")
+        pending_message = source_sql("SELECT message_id FROM nd_outbox WHERE operation_id=:'id';", id=pending_op.decode())
+        expect(receiver_sql("SELECT message_id FROM nd_dc03_inbox WHERE invocation_id=:'id';", id=pending_op.decode()),
+               pending_message)
+        expect(receiver_sql("SELECT balance,applies FROM ledger;"), "18|2")
+        expect(receiver_sql("SELECT count(*) FROM nd_dc03_inbox;"), "2")
+        expect(target_sql("SELECT count(*) FROM nd_submission;"), "2")
+        expect(source_sql("SELECT phase FROM nd_migration_control WHERE resource_id=:'resource';", resource=source_binding[0]),
+               "RETIRED")
+        expect(source_sql("SELECT writable FROM nd_outbox_writer;"), "f")
+        expect(outbox(sender, "submit", input_for("retired-source", "99")), (503, b"UNKNOWN"))
+        expect(snapshot(source_sql), frozen)
+        print("Outbox copy PASS: frozen bounded pages, durable batch and activation recovery, stable operation/message IDs, one effect per message")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    run(parser.parse_args().binary.resolve(strict=True))

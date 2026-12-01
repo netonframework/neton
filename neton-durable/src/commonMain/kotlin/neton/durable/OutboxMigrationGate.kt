@@ -45,7 +45,22 @@ class OutboxMigrationGate(private val db: DbContext, writer: OutboxWriter) {
         true
     }
 
-    private suspend fun <T> underGate(block: suspend DbContext.(Row) -> T): T {
+    /** Hash all frozen submission and delivery facts; this digest is part of the trusted cutover plan. */
+    suspend fun manifestDigest(): String = underGate(read = true) { row ->
+        requireFrozen(row)
+        OutboxCopy.manifest(this)
+    }
+
+    suspend fun exportPage(after: String?, limit: Int): OutboxCopyPage? = underGate(read = true) { row ->
+        requireFrozen(row)
+        OutboxCopy.export(this, after, limit)
+    }
+
+    private fun requireFrozen(row: Row) {
+        if (row.longOrNull("deadline") == null || row.boolean("writable")) throw OutboxWriterUnavailable()
+    }
+
+    private suspend fun <T> underGate(read: Boolean = false, block: suspend DbContext.(Row) -> T): T {
         check(!db.inTransaction()) { "Outbox maintenance cannot join a caller transaction" }
         return db.transaction {
             fetchAll("""
@@ -55,7 +70,7 @@ class OutboxMigrationGate(private val db: DbContext, writer: OutboxWriter) {
             """.trimIndent())
             val row = fetchAll("""
                 SELECT writable,(extract(epoch FROM drain_deadline)*1000)::bigint AS deadline
-                FROM nd_outbox_writer WHERE $matchingWriter FOR UPDATE
+                FROM nd_outbox_writer WHERE $matchingWriter FOR ${if (read) "SHARE" else "UPDATE"}
             """.trimIndent(), binding).singleOrNull() ?: throw OutboxWriterUnavailable()
             block(row)
         }

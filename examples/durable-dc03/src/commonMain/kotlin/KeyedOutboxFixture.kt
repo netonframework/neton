@@ -15,6 +15,7 @@ import neton.core.config.getEnv
 import neton.core.http.HttpStatus
 import neton.database.api.DbContext
 import neton.durable.DurableClient
+import neton.durable.MigrationBatchConflict
 import neton.durable.NetonHttpOutboxTransport
 import neton.durable.OutboxDispatcher
 import neton.durable.OutboxHttpPeer
@@ -47,15 +48,20 @@ private data class OutboxInput(
         schemaVersion, payload, deadline, deadline, deadline)
 }
 
+@Serializable
+private data class OutboxExportRequest(val after: String? = null, val limit: Int)
+
 private class FixtureOutboxRollback : RuntimeException()
 
 private class OutboxRelayWitness(private val db: DbContext) : DbContext by db {
+    val firstTurn = CompletableDeferred<Boolean>()
     val decodedReceipt = CompletableDeferred<String>()
     val nextTurn = CompletableDeferred<String>()
     private val settlement = CompletableDeferred<Unit>()
 
     override suspend fun <R> transaction(block: suspend DbContext.() -> R): R {
         val result = db.transaction(block)
+        firstTurn.complete(true)
         // After decoding proof, observe both the settlement and the next claim transaction return.
         if (decodedReceipt.isCompleted && !nextTurn.isCompleted && !settlement.complete(Unit)) {
             nextTurn.complete(decodedReceipt.await())
@@ -75,13 +81,15 @@ private suspend fun rejectOutboxMisuse(message: String, attempt: suspend () -> U
 }
 
 internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db: DbContext) {
-    val writer = OutboxWriter("outbox-fixture", 1)
-    fun client(caller: String = "orders", tenant: String = "local", generation: Long = 1) =
+    val writer = OutboxWriter(getEnv("DC03_OUTBOX_RESOURCE") ?: "outbox-fixture",
+        getEnv("DC03_OUTBOX_GENERATION")?.toLong() ?: 1L)
+    val nextGeneration = if (writer.generation == Long.MAX_VALUE) 1L else writer.generation + 1
+    fun client(caller: String = "orders", tenant: String = "local", generation: Long = writer.generation) =
         DurableClient(db, OutboxScope("dc03", tenant, caller), writer.copy(generation = generation))
     val outbox = client()
     val alternateCaller = client(caller = "other")
     val alternateTenant = client(tenant = "other")
-    val nextRoute = client(generation = 2)
+    val nextRoute = client(generation = nextGeneration)
     val peerUrl = getEnv("DC03_OUTBOX_PEER")
     val drainFixture = getEnv("DC03_OUTBOX_DRAIN") == "1"
     val witness = if (drainFixture && peerUrl != null) OutboxRelayWitness(db) else null
@@ -101,15 +109,19 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
                     pollMillis = 25, sendMillis = if (drainFixture) 60_000 else 2_000,
                     leaseMillis = if (drainFixture) 120_000 else 10_000,
                     initialBackoffMillis = 750, maxBackoffMillis = 3_000,
-                    onWorkerFailure = { witness?.nextTurn?.complete("WORKER_FAILED") }).run()
+                    onWorkerFailure = {
+                        witness?.firstTurn?.complete(false)
+                        witness?.nextTurn?.complete("WORKER_FAILED")
+                    }).run()
             }
         }
         routing {
             get("/ready") { it.response.text("outbox") }
             if (drainFixture) {
                 val gate = OutboxMigrationGate(db, writer)
-                val nextGate = OutboxMigrationGate(db, writer.copy(generation = 2))
-                for (op in listOf("drain", "freeze", "drain-next", "freeze-next", "await-relay")) post("/outbox/$op") { ctx ->
+                val nextGate = OutboxMigrationGate(db, writer.copy(generation = nextGeneration))
+                for (op in listOf("drain", "freeze", "drain-next", "freeze-next", "await-relay", "await-poll",
+                    "manifest", "export")) post("/outbox/$op") { ctx ->
                     if (ctx.request.headers["Authorization"] != auth) {
                         ctx.response.status = HttpStatus.UNAUTHORIZED
                         ctx.response.text("unauthorized")
@@ -118,13 +130,24 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
                         val result = when (op) {
                             "drain", "drain-next" -> selected.beginDrain(Json.decodeFromString<Long>(ctx.request.text())).toString()
                             "freeze", "freeze-next" -> selected.freeze().toString()
-                            else -> withTimeoutOrNull(8_000) { witness?.nextTurn?.await() }
+                            "await-relay" -> withTimeoutOrNull(8_000) { witness?.nextTurn?.await() }
+                            "await-poll" -> withTimeoutOrNull(8_000) { witness?.firstTurn?.await() }
+                                ?.takeIf { it }?.let { "POLLED" }
+                            "manifest" -> gate.manifestDigest()
+                            else -> {
+                                val req = Json.decodeFromString<OutboxExportRequest>(ctx.request.text())
+                                gate.exportPage(req.after, req.limit)?.let { Json.encodeToString(it) }
+                            }
                         }
-                        if (result == null) ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
-                        ctx.response.text(result ?: "UNOBSERVED")
+                        if (result == null) ctx.response.status =
+                            if (op == "export") HttpStatus.NOT_FOUND else HttpStatus.SERVICE_UNAVAILABLE
+                        ctx.response.text(result ?: if (op == "export") "NOT_FOUND" else "UNOBSERVED")
                     } catch (_: OutboxWriterUnavailable) {
                         ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
                         ctx.response.text("UNKNOWN")
+                    } catch (_: MigrationBatchConflict) {
+                        ctx.response.status = HttpStatus.CONFLICT
+                        ctx.response.text("CONFLICT")
                     } catch (_: IllegalArgumentException) {
                         ctx.response.status = HttpStatus.BAD_REQUEST
                         ctx.response.text("INVALID")

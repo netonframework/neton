@@ -15,6 +15,7 @@ import neton.durable.MigrationPayloadBinding
 import neton.durable.MigrationRetirementReceipt
 import neton.durable.MigrationSourceIdentity
 import neton.durable.MigrationSourceRecord
+import neton.durable.OutboxCopyPage
 import neton.durable.PayloadCatalog
 import neton.http.http
 import neton.http.client.HttpClient
@@ -31,6 +32,12 @@ import neton.routing.routing
 private data class CutoverRequest(
     val plan: MigrationCutoverPlan, val token: String = "",
     val version: Long = 0, val digest: String = "",
+)
+
+@Serializable
+private data class OutboxCopyRequest(
+    val plan: MigrationCutoverPlan, val token: String, val id: String,
+    val expectedVersion: Long, val cursor: Long, val nextCursor: Long, val page: OutboxCopyPage,
 )
 
 private class CutoverPeerUnavailable : IllegalStateException()
@@ -56,11 +63,33 @@ internal fun migrationFixture(args: Array<String>, port: Int, auth: String, db: 
             else -> throw CutoverPeerUnavailable()
         }
     }
+    suspend fun trustedReservation(plan: MigrationCutoverPlan): MigrationCutoverPlan? =
+        lookup("reservation", plan)?.let { Json.decodeFromString<MigrationCutoverPlan>(it) }
+    suspend fun trustedRetirement(plan: MigrationCutoverPlan): MigrationRetirementReceipt? =
+        lookup("retirement", plan)?.let { Json.decodeFromString<MigrationRetirementReceipt>(it) }
     try { Neton.run(args) {
         http { this.port = port }
         routing {
             get("/ready") { it.response.text("migration") }
-            for (operation in listOf("reservation", "retire", "retirement", "activate", "activation"))
+            post("/migration/cutover/copy-outbox") { ctx ->
+                if (ctx.request.headers["Authorization"] != auth) {
+                    ctx.response.status = HttpStatus.UNAUTHORIZED
+                    ctx.response.text("unauthorized")
+                } else try {
+                    val req = Json.decodeFromString<OutboxCopyRequest>(ctx.request.text())
+                    val authority = MigrationAuthority(req.plan.migration, req.plan.planDigest, req.token)
+                    val batch = MigrationBatch(req.id, req.page.digest, req.expectedVersion, req.cursor, req.nextCursor)
+                    ctx.response.text(Json.encodeToString(batches.copyOutbox(authority, req.plan, batch, req.page)))
+                } catch (_: MigrationBatchConflict) {
+                    ctx.response.status = HttpStatus.CONFLICT
+                    ctx.response.text("CONFLICT")
+                } catch (_: IllegalArgumentException) {
+                    ctx.response.status = HttpStatus.BAD_REQUEST
+                    ctx.response.text("INVALID")
+                }
+            }
+            for (operation in listOf("reservation", "verify", "retire", "retire-outbox", "retirement",
+                "activate", "activate-outbox", "activation"))
                 post("/migration/cutover/$operation") { ctx ->
                     if (ctx.request.headers["Authorization"] != auth) {
                         ctx.response.status = HttpStatus.UNAUTHORIZED
@@ -71,13 +100,16 @@ internal fun migrationFixture(args: Array<String>, port: Int, auth: String, db: 
                         val authority = MigrationAuthority(plan.migration, plan.planDigest, token)
                         val result = when (operation) {
                             "reservation" -> batches.reservation(plan)?.let { Json.encodeToString(it) }
-                            "retire" -> Json.encodeToString(batches.retire(authority, plan) {
-                                lookup("reservation", it)?.let { body -> Json.decodeFromString<MigrationCutoverPlan>(body) }
-                            })
+                            "verify" -> {
+                                if (!batches.recordVerified(authority, version, digest)) throw MigrationBatchConflict()
+                                "VERIFIED"
+                            }
+                            "retire" -> Json.encodeToString(batches.retire(authority, plan, ::trustedReservation))
+                            "retire-outbox" -> Json.encodeToString(batches.retireOutbox(authority, plan, ::trustedReservation))
                             "retirement" -> batches.retirement(plan)?.let { Json.encodeToString(it) }
-                            "activate" -> Json.encodeToString(batches.activate(authority, plan, version, digest, {
-                                lookup("retirement", it)?.let { body -> Json.decodeFromString<MigrationRetirementReceipt>(body) }
-                            }) {
+                            "activate-outbox" -> Json.encodeToString(
+                                batches.activateOutbox(authority, plan, version, digest, ::trustedRetirement))
+                            "activate" -> Json.encodeToString(batches.activate(authority, plan, version, digest, ::trustedRetirement) {
                                 // Representative activation-local work; it must never replay.
                                 check(execute("INSERT INTO fixture_import(source_id,value) VALUES (0,'opened')") == 1L)
                             })
