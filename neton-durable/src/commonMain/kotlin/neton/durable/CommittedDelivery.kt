@@ -43,18 +43,29 @@ class CommittedDelivery(private val db: DbContext) {
         val scope = mapOf("ns" to id.namespace, "tenant" to id.tenant, "src" to id.source, "dst" to id.target)
         val key = scope + ("msg" to id.messageId)
         val where = "namespace=:ns AND tenant=:tenant AND source_id=:src AND target_id=:dst"
+        val invocation = scope + ("op" to id.invocationId)
+        val parameters = invocation + mapOf("msg" to id.messageId, "digest" to id.requestDigest, "expiry" to expiresAt)
+        val rowFields = "invocation_id,digest,expires_at,receipt_id::text AS rid"
+        val byMessage = "SELECT $rowFields FROM nd_dc03_inbox WHERE $where AND message_id=:msg"
         return with(db) {
             val inserted = fetchAll("""
                 INSERT INTO nd_dc03_inbox(namespace,tenant,source_id,target_id,message_id,invocation_id,digest,expires_at)
                 SELECT :ns,:tenant,:src,:dst,:msg,:op,:digest,:expiry WHERE :expiry > extract(epoch from clock_timestamp())
                 ON CONFLICT DO NOTHING RETURNING message_id
-            """.trimIndent(), key + mapOf("op" to id.invocationId, "digest" to id.requestDigest, "expiry" to expiresAt))
-            val row = fetchAll("SELECT invocation_id,digest,expires_at,receipt_id::text AS rid FROM nd_dc03_inbox WHERE $where AND message_id=:msg",
-                key).singleOrNull()
-            if (row == null) {
-                if (fetchAll("SELECT 1 FROM nd_dc03_inbox WHERE $where AND invocation_id=:op",
-                        scope + ("op" to id.invocationId)).isNotEmpty()) throw DeliveryConflict()
-                throw DeliveryExpired()
+            """.trimIndent(), parameters)
+            val row = fetchAll(byMessage, key).singleOrNull() ?: run {
+                // A different message can refer to the same committed operation, but must have its own receipt.
+                val canonical = fetchAll("SELECT $rowFields FROM nd_dc03_inbox WHERE $where AND invocation_id=:op AND is_alias IS NULL",
+                    invocation).singleOrNull() ?: throw DeliveryExpired()
+                if (canonical.string("digest") != id.requestDigest || canonical.long("expires_at") != expiresAt) {
+                    throw DeliveryConflict()
+                }
+                fetchAll("""
+                    INSERT INTO nd_dc03_inbox(namespace,tenant,source_id,target_id,message_id,invocation_id,digest,expires_at,is_alias)
+                    SELECT :ns,:tenant,:src,:dst,:msg,:op,:digest,:expiry,true WHERE :expiry > extract(epoch from clock_timestamp())
+                    ON CONFLICT DO NOTHING RETURNING $rowFields
+                """.trimIndent(), parameters).singleOrNull() ?: fetchAll(byMessage, key).singleOrNull()
+                    ?: throw DeliveryExpired()
             }
             if (row.string("invocation_id") != id.invocationId || row.string("digest") != id.requestDigest ||
                 row.long("expires_at") != expiresAt) throw DeliveryConflict()

@@ -55,6 +55,7 @@ def database(role):
         saga = role in {"coordinator", "stock", "payment"}
         if role in {"receiver", "projection"} or saga:
             sql((ROOT / "neton-durable/sql/postgresql/V001__dc03_inbox.sql").read_text())
+            sql((ROOT / "neton-durable/sql/postgresql/V009__committed_invocation_aliases.sql").read_text())
         if role == "receiver":
             sql((ROOT / "neton-durable/sql/postgresql/V002__async_inbox.sql").read_text())
             sql((ROOT / "neton-durable/sql/postgresql/V007__async_inbox_rejection.sql").read_text())
