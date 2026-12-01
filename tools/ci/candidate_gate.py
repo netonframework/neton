@@ -25,6 +25,7 @@ def main():
             'Full publication gate requires the macOS ARM64 publisher host')
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
+    retry = ['bash', str(root / 'tools/ci/retry-gradle-central.sh')]
     release = next(line.split('=', 1)[1].strip() for line in (root / 'gradle.properties').read_text().splitlines()
                    if line.startswith('netonVersion='))
     version = release + '-candidate.' + revision[:12]
@@ -55,7 +56,8 @@ def main():
                 repository = output / 'repository'
                 common = [str(root / 'gradlew'), '--no-daemon', '--no-configuration-cache',
                           '--max-workers=2', '-Pnetonstream.local=false']
-                run_logged(common + [f'-PnetonVersion={version}', f'-Pneton.stagingRepository={repository}',
+                run_logged(retry + [str(output / 'publish-attempt')] + common +
+                    [f'-PnetonVersion={version}', f'-Pneton.stagingRepository={repository}',
                     'publishAllPublicationsToStagingLocalRepository'], output / 'publish.log',
                     cwd=root, env=env, timeout=5400)
                 env.pop('ORG_GRADLE_PROJECT_signingInMemoryKey')
@@ -82,7 +84,8 @@ def main():
                 command = common + ['-p', str(consumer), f'-Pcandidate.version={version}',
                     f'-Pcandidate.repository={repository}', 'linkReleaseExecutableMacosArm64']
                 for attempt in (1, 2):
-                    run_logged(command, output / f'consumer-build-{attempt}.log',
+                    run_logged(retry + [str(output / f'consumer-build-{attempt}-attempt')] + command,
+                               output / f'consumer-build-{attempt}.log',
                                cwd=consumer, env=env, timeout=2400)
                 binary = consumer / 'build/bin/macosArm64/releaseExecutable/release-gate.kexe'
                 evidence['binarySha256'] = hashlib.sha256(binary.read_bytes()).hexdigest()
