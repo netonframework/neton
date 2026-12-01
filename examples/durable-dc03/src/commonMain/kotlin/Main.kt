@@ -80,9 +80,14 @@ private suspend fun deliver(db: DbContext, client: HttpClient, url: String, auth
 fun main(args: Array<String>) {
     fun env(key: String) = requireNotNull(getEnv("DC03_" + key))
     val role = env("ROLE")
-    require(role in setOf("sender", "receiver", "coordinator", "stock", "payment", "projection", "payload", "migration", "control"))
+    require(role in setOf("sender", "receiver", "coordinator", "stock", "payment", "projection", "payload", "migration", "control", "outbox"))
     val auth = "Bearer " + env("TOKEN").also { require(it.length >= 32) }
     val db = SqlxDatabase.initialize(DatabaseConfig(DatabaseDriver.POSTGRESQL, env("DB")))
+    if (role == "outbox") {
+        try { keyedOutboxFixture(args, env("PORT").toInt(), auth, db) }
+        finally { runBlocking { SqlxDatabase.close() } }
+        return
+    }
     if (role == "control") {
         try { durableControlFixture(args, env("PORT").toInt(), auth, db) }
         finally { runBlocking { SqlxDatabase.close() } }

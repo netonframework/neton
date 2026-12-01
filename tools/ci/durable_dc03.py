@@ -68,6 +68,8 @@ def database(role):
             sql((ROOT / "neton-durable/sql/postgresql/V011__migration_batch_bindings.sql").read_text())
         if role == "control":
             sql((ROOT / "neton-durable/sql/postgresql/V006__timers_and_commands.sql").read_text())
+        if role == "outbox":
+            sql((ROOT / "neton-durable/sql/postgresql/V010__keyed_outbox.sql").read_text())
         if saga:
             sql((ROOT / "neton-saga/sql/postgresql/V001__compensation.sql").read_text())
             sql((ROOT / "neton-saga/sql/postgresql/V002__recovery.sql").read_text())
@@ -86,7 +88,7 @@ def database(role):
 
 @contextmanager
 def hold_table(sql, table):
-    if table not in {"outbox", "saga_queue", "nd_dc03_inbox", "ns_compensation", "receipt_gate", "result_gate",
+    if table not in {"outbox", "nd_outbox", "saga_queue", "nd_dc03_inbox", "ns_compensation", "receipt_gate", "result_gate",
                      "payload_attach_gate", "payload_read_gate", "payload_delete_gate", "payload_put_gate", "payload_renew_gate",
                      "migration_commit_gate", "timer_fire_gate", "command_commit_gate", "payload_prepare_gate"}:
         raise ValueError("not a fixture lock target")

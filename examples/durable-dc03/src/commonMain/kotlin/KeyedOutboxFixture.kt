@@ -1,0 +1,139 @@
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+import neton.core.Neton
+import neton.core.http.HttpStatus
+import neton.database.api.DbContext
+import neton.durable.DurableClient
+import neton.durable.OutboxAdmissionRejected
+import neton.durable.OutboxScope
+import neton.durable.OutboxWriter
+import neton.durable.OutboxWriterUnavailable
+import neton.durable.Submission
+import neton.durable.SubmissionConflict
+import neton.durable.SubmissionExpired
+import neton.durable.SubmissionLookup
+import neton.durable.transaction
+import neton.http.http
+import neton.routing.get
+import neton.routing.post
+import neton.routing.routing
+
+@Serializable
+private data class OutboxInput(
+    val key: String, val payload: String = "", val deadline: Long = 0,
+    val destination: String = "notifications", val target: String = "ledger",
+    val subscriptionVersion: Int = 1, val schemaVersion: Int = 1,
+) {
+    fun submission() = Submission(key, destination, target, subscriptionVersion, "order-created",
+        schemaVersion, payload, deadline, deadline, deadline)
+}
+
+private class FixtureOutboxRollback : RuntimeException()
+
+private suspend fun rejectOutboxMisuse(message: String, attempt: suspend () -> Unit) {
+    try {
+        attempt()
+    } catch (error: IllegalStateException) {
+        check(error.message?.contains(message) == true) { "Wrong rejection for: $message" }
+        return
+    }
+    error("Outbox misuse was not rejected: $message")
+}
+
+internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db: DbContext) {
+    fun client(caller: String = "orders", tenant: String = "local", generation: Long = 1) =
+        DurableClient(db, OutboxScope("dc03", tenant, caller), OutboxWriter("outbox-fixture", generation))
+    val outbox = client()
+    val alternateCaller = client(caller = "other")
+    val alternateTenant = client(tenant = "other")
+    val nextRoute = client(generation = 2)
+
+    Neton.run(args) {
+        http { this.port = port }
+        routing {
+            get("/ready") { it.response.text("outbox") }
+            for (op in listOf("submit", "submit-other", "find", "find-other", "find-tenant", "find-next",
+                "join", "rollback", "misuse")) post("/outbox/$op") { ctx ->
+                if (ctx.request.headers["Authorization"] != auth) {
+                    ctx.response.status = HttpStatus.UNAUTHORIZED
+                    ctx.response.text("unauthorized")
+                } else try {
+                    val input = Json.decodeFromString<OutboxInput>(ctx.request.text())
+                    val result = when (op) {
+                        "submit", "submit-other" ->
+                            (if (op == "submit") outbox else alternateCaller).submit(input.submission()).operationId
+                        "find", "find-other", "find-tenant", "find-next" -> {
+                            val scoped = when (op) {
+                                "find-other" -> alternateCaller
+                                "find-tenant" -> alternateTenant
+                                "find-next" -> nextRoute
+                                else -> outbox
+                            }
+                            when (val found = scoped.findSubmission(input.key)) {
+                                is SubmissionLookup.Found -> found.receipt.operationId
+                                is SubmissionLookup.NotFound -> "NOT_FOUND"
+                                SubmissionLookup.Expired -> "EXPIRED"
+                                SubmissionLookup.Unknown -> "UNKNOWN"
+                            }
+                        }
+                        "join", "rollback" -> db.transaction(outbox) {
+                            execute("INSERT INTO outbox_fixture_business(submission_key) VALUES (:key)",
+                                mapOf("key" to input.key))
+                            val enlisted = transaction(outbox) { transaction { outbox.enqueue(input.submission()) } }
+                            if (op == "rollback") throw FixtureOutboxRollback()
+                            enlisted.operationId
+                        }
+                        else -> {
+                            val submission = input.submission()
+                            rejectOutboxMisuse("owning coroutine") { outbox.enqueue(submission) }
+                            db.transaction {
+                                rejectOutboxMisuse("owning coroutine") {
+                                    transaction(outbox) { error("Unprepared scope entered business code") }
+                                }
+                                rejectOutboxMisuse("own transaction") { outbox.submit(submission) }
+                                rejectOutboxMisuse("uncommitted transaction") { outbox.findSubmission(input.key) }
+                            }
+                            val alias = object : DbContext by db {}
+                            rejectOutboxMisuse("exact bound DbContext") {
+                                alias.transaction(outbox) { error("Another context entered business code") }
+                            }
+                            val escaped: suspend () -> Unit = db.transaction(outbox) {
+                                rejectOutboxMisuse("owning coroutine") { nextRoute.enqueue(submission) }
+                                coroutineScope {
+                                    async {
+                                        rejectOutboxMisuse("owning coroutine") { outbox.enqueue(submission) }
+                                    }.await()
+                                }
+                                val delayed: suspend () -> Unit = { outbox.enqueue(submission) }
+                                delayed
+                            }
+                            rejectOutboxMisuse("owning coroutine") { escaped() }
+                            "REJECTED"
+                        }
+                    }
+                    ctx.response.text(result)
+                } catch (_: FixtureOutboxRollback) {
+                    ctx.response.status = HttpStatus.CONFLICT
+                    ctx.response.text("ROLLED_BACK")
+                } catch (_: SubmissionConflict) {
+                    ctx.response.status = HttpStatus.CONFLICT
+                    ctx.response.text("CONFLICT")
+                } catch (_: SubmissionExpired) {
+                    ctx.response.status = HttpStatus.CONFLICT
+                    ctx.response.text("EXPIRED")
+                } catch (_: OutboxAdmissionRejected) {
+                    ctx.response.status = HttpStatus.CONFLICT
+                    ctx.response.text("ADMISSION_REJECTED")
+                } catch (_: OutboxWriterUnavailable) {
+                    ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                    ctx.response.text("UNKNOWN")
+                } catch (_: IllegalArgumentException) {
+                    ctx.response.status = HttpStatus.BAD_REQUEST
+                    ctx.response.text("INVALID")
+                }
+            }
+        }
+    }
+}
