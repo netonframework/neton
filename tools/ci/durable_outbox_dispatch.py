@@ -23,6 +23,7 @@ def run(binary):
         third_seen = threading.Event()
         finish_third = threading.Event()
         observed = []
+        disconnects = []
 
         class Relay(BaseHTTPRequestHandler):
             def log_message(self, *_):
@@ -34,8 +35,14 @@ def run(binary):
                 expect(self.headers["Authorization"], "Bearer " + token)
                 status, reply = request(receiver, self.path, wire, token)
                 expect(status, 200)
-                observed.append((wire, reply))
-                attempt = len(observed)
+                if json.loads(wire)["payload"] == "11":
+                    disconnects.append((wire, reply))
+                    if len(disconnects) == 1:
+                        return  # Live sender receives EOF after the receiver committed.
+                    attempt = 0
+                else:
+                    observed.append((wire, reply))
+                    attempt = len(observed)
                 if attempt == 1:
                     first_commit.set()
                     finish_first.wait(15)
@@ -84,7 +91,7 @@ def run(binary):
             CREATE TRIGGER relay_turn BEFORE UPDATE OF delivery_state ON nd_outbox
                 FOR EACH STATEMENT EXECUTE FUNCTION witness_relay_turn();
         """)
-        _, port = start(stack, binary, "outbox", sender_uri, token, proxy.server_port)
+        restarted, port = start(stack, binary, "outbox", sender_uri, token, proxy.server_port)
         deadline = time.monotonic() + 8
         while int(send_sql("SELECT last_value FROM fixture_relay_turns;")) < 3:
             assert time.monotonic() < deadline, "replacement scheduler did not poll durable storage"
@@ -110,7 +117,22 @@ def run(binary):
             time.sleep(.02)
         expect(send_sql("SELECT count(*) FROM outbox_fixture_business;"), "1")
         expect(recv_sql("SELECT count(*) FROM nd_dc03_inbox;"), "1")
+
+        status, disconnected = request(port, "/outbox/join",
+            json.dumps({"key": "disconnect", "payload": "11", "deadline": expiry}), token)
+        expect(status, 200)
+        deadline = time.monotonic() + 8
+        while send_sql("""SELECT delivery_state,attempts,receipt_id IS NOT NULL FROM nd_outbox
+                          WHERE operation_id=:'id';""", id=disconnected.decode()) != "HANDED_OFF|2|t":
+            assert time.monotonic() < deadline, "live worker did not recover the dropped connection"
+            time.sleep(.02)
+        expect(restarted.poll(), None)
+        expect(len(disconnects), 2)
+        expect(disconnects[0], disconnects[1])
+        expect(recv_sql("SELECT balance,applies FROM ledger;"), "18|2")
+        expect(recv_sql("SELECT count(*) FROM nd_dc03_inbox;"), "2")
         print("Automatic Neton HTTP Outbox PASS: cross-process claim cap, lost/wrong receipt recovery, stable identity, one effect")
+        print("DC-02 PASS: live sender recovered post-commit connection loss without duplicate effect")
 
 
 if __name__ == "__main__":
