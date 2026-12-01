@@ -7,6 +7,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -22,6 +23,9 @@ import neton.durable.OutboxHttpPeer
 import neton.durable.OutboxHttpRoute
 import neton.durable.OutboxAdmissionRejected
 import neton.durable.OutboxMigrationGate
+import neton.durable.OutboxOperationStatus
+import neton.durable.OutboxReadAccess
+import neton.durable.OutboxResultStatus
 import neton.durable.OutboxScope
 import neton.durable.OutboxTransport
 import neton.durable.OutboxWriter
@@ -50,6 +54,16 @@ private data class OutboxInput(
 
 @Serializable
 private data class OutboxExportRequest(val after: String? = null, val limit: Int)
+
+@Serializable
+private data class OutboxStatusRequest(
+    val operationId: String, val waitMillis: Long = 0, val checkpoint: String? = null,
+)
+
+private class OutboxStatusCheckpoint(val revoked: Boolean) {
+    val reached = CompletableDeferred<Unit>()
+    val resume = CompletableDeferred<Unit>()
+}
 
 private class FixtureOutboxRollback : RuntimeException()
 
@@ -90,17 +104,21 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
     val alternateCaller = client(caller = "other")
     val alternateTenant = client(tenant = "other")
     val nextRoute = client(generation = nextGeneration)
+    val statusCheckpoints = mapOf("handoff" to OutboxStatusCheckpoint(false), "revoked" to OutboxStatusCheckpoint(true))
     val peerUrl = getEnv("DC03_OUTBOX_PEER")
+    val lookupUrl = getEnv("DC03_OUTBOX_LOOKUP")
     val drainFixture = getEnv("DC03_OUTBOX_DRAIN") == "1"
     val witness = if (drainFixture && peerUrl != null) OutboxRelayWitness(db) else null
-    val httpClient = peerUrl?.let { HttpClient.create {} }
+    val httpClient = (peerUrl ?: lookupUrl)?.let { HttpClient.create {} }
+    val httpTransport = httpClient?.let {
+        NetonHttpOutboxTransport(it, mapOf(OutboxHttpRoute("notifications", "ledger") to
+            OutboxHttpPeer(checkNotNull(peerUrl ?: lookupUrl), auth, lookupUrl)))
+    }
     var relay: Job? = null
 
     try { Neton.run(args) {
         http { this.port = port }
-        if (httpClient != null) onStart {
-            val httpTransport = NetonHttpOutboxTransport(httpClient,
-                mapOf(OutboxHttpRoute("notifications", "ledger") to OutboxHttpPeer(checkNotNull(peerUrl), auth)))
+        if (peerUrl != null && httpTransport != null) onStart {
             val transport = if (witness == null) httpTransport else OutboxTransport { event ->
                 httpTransport.deliver(event)?.also { witness.decodedReceipt.complete(it.receiptId) }
             }
@@ -117,6 +135,63 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
         }
         routing {
             get("/ready") { it.response.text("outbox") }
+            for (op in listOf("status", "status-other", "status-tenant", "status-next", "status-denied",
+                "await-handoff", "await-result", "await-result-denied", "reconcile")) post("/outbox/$op") { ctx ->
+                if (ctx.request.headers["Authorization"] != auth) {
+                    ctx.response.status = HttpStatus.UNAUTHORIZED
+                    ctx.response.text("unauthorized")
+                    return@post null
+                }
+                val input = Json.decodeFromString<OutboxStatusRequest>(ctx.request.text())
+                val (scoped, scope) = when (op) {
+                    "status-other" -> alternateCaller to OutboxScope("dc03", "local", "other")
+                    "status-tenant" -> alternateTenant to OutboxScope("dc03", "other", "orders")
+                    "status-next" -> nextRoute to OutboxScope("dc03", "local", "orders")
+                    else -> outbox to OutboxScope("dc03", "local", "orders")
+                }
+                val checkpoint = input.checkpoint?.let(statusCheckpoints::getValue)
+                var checks = 0
+                val access = OutboxReadAccess { observedScope, observedId ->
+                    check(observedScope == scope && observedId == input.operationId)
+                    // Each read checks before storage and before delivery. Pause before the second read.
+                    if (checkpoint != null && ++checks == 3) {
+                        checkpoint.reached.complete(Unit)
+                        withTimeout(7_000) { checkpoint.resume.await() }
+                    }
+                    !op.endsWith("-denied") && !(checkpoint?.revoked == true && checks > 3)
+                }
+                val result = when (op) {
+                    "await-handoff" -> Json.encodeToString<OutboxOperationStatus>(
+                        scoped.awaitHandoff(input.operationId, input.waitMillis, access))
+                    "await-result", "await-result-denied" -> Json.encodeToString<OutboxResultStatus>(
+                        scoped.awaitResult(input.operationId, access))
+                    "reconcile" -> scoped.reconcileHandoff(input.operationId, access) { event -> httpTransport?.query(event) }.name
+                    else -> Json.encodeToString<OutboxOperationStatus>(scoped.status(input.operationId, access))
+                }
+                ctx.response.text(result)
+            }
+            for ((name, checkpoint) in statusCheckpoints) {
+                post("/outbox/status-checkpoint/$name") { ctx ->
+                    if (ctx.request.headers["Authorization"] != auth) {
+                        ctx.response.status = HttpStatus.UNAUTHORIZED
+                        ctx.response.text("unauthorized")
+                    } else if (withTimeoutOrNull(7_000) { checkpoint.reached.await(); true } == true) {
+                        ctx.response.text("REACHED")
+                    } else {
+                        ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                        ctx.response.text("UNOBSERVED")
+                    }
+                }
+                post("/outbox/status-resume/$name") { ctx ->
+                    if (ctx.request.headers["Authorization"] != auth) {
+                        ctx.response.status = HttpStatus.UNAUTHORIZED
+                        ctx.response.text("unauthorized")
+                    } else {
+                        checkpoint.resume.complete(Unit)
+                        ctx.response.text("RESUMED")
+                    }
+                }
+            }
             if (drainFixture) {
                 val gate = OutboxMigrationGate(db, writer)
                 val nextGate = OutboxMigrationGate(db, writer.copy(generation = nextGeneration))

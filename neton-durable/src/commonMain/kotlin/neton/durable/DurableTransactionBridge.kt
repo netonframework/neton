@@ -27,6 +27,9 @@ internal class DurableTransactionBridge(private val db: DbContext, private val w
         return open(write, block)
     }
 
+    /** Evidence may settle an existing delivery under the shared writer fence, including during drain. */
+    suspend fun <R> settleEvidence(block: suspend DbContext.() -> R): R = standalone(write = false, block)
+
     suspend fun requireEnlisted() {
         val context = currentCoroutineContext()
         context.ensureActive()

@@ -151,7 +151,7 @@ fun main(args: Array<String>) {
             }
             routing {
                 get("/ready") { ctx -> ctx.response.text(role) }
-                if (role == "receiver" && async == null) post("/outbox/receive") { ctx ->
+                if (role == "receiver" && async == null) for (op in listOf("receive", "lookup")) post("/outbox/$op") { ctx ->
                     if (ctx.request.headers["Authorization"] != auth) {
                         ctx.response.status = HttpStatus.UNAUTHORIZED
                         ctx.response.text("unauthorized")
@@ -161,8 +161,13 @@ fun main(args: Array<String>) {
                         require(id.namespace == "dc03" && id.tenant == "local" && id.source == "orders" && id.target == "ledger")
                         require(event.destination == "notifications" && event.operationType == "order-created" &&
                             event.schemaVersion == 1 && event.subscriptionVersion == 1)
-                        val receipt = OutboxEventReceiver(db).receive(event) { applyCredit(it.payload.toInt()) }
-                        ctx.response.text(Json.encodeToString(receipt), "application/json")
+                        val receiver = OutboxEventReceiver(db)
+                        val receipt = if (op == "receive") receiver.receive(event) { applyCredit(it.payload.toInt()) }
+                            else receiver.lookup(event)
+                        if (receipt == null) {
+                            ctx.response.status = HttpStatus.NOT_FOUND
+                            ctx.response.text("UNKNOWN")
+                        } else ctx.response.text(Json.encodeToString(receipt), "application/json")
                     } catch (_: DeliveryConflict) {
                         ctx.response.status = HttpStatus.CONFLICT
                         ctx.response.text("ID_CONFLICT")

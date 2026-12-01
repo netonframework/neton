@@ -10,6 +10,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonPrimitive
 import neton.database.api.DbContext
+import neton.database.api.Row
 import neton.database.sql.PostgresDialect
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.random.Random
@@ -37,18 +38,40 @@ fun interface OutboxTransport {
     suspend fun deliver(event: OutboxEvent): DeliveryReceipt?
 }
 
+internal fun DeliveryReceipt.confirmsHandoff(expected: DeliveryIdentity): Boolean =
+    identity == expected && resultVersion == 1 && receiptId.length in 1..128 && receiptId.all { it in '!'..'~' } &&
+        (state == "RECEIVED" || state == "SUCCEEDED" || state == "FAILED")
+
+internal suspend fun Row.outboxEvent(db: DbContext): OutboxEvent {
+    val event = OutboxEvent(DeliveryIdentity(1, string("namespace"), string("tenant"), string("caller_scope"),
+        string("target_id"), string("message_id"), string("operation_id"), ""), string("destination"),
+        int("subscription_version"), string("operation_type"), int("schema_version"), string("payload"),
+        long("accept_until"), long("execute_until"))
+    return event.copy(identity = event.identity.copy(requestDigest = event.digest(db)))
+}
+
 /** The application authenticates the peer, checks the destination and supported schema before invoking this receiver. */
 class OutboxEventReceiver(private val db: DbContext) {
     private val inbox = CommittedDelivery(db)
 
     suspend fun receive(event: OutboxEvent, effect: suspend DbContext.(OutboxEvent) -> Unit): DeliveryReceipt {
+        validate(event)
+        return inbox.receive(event.identity, event.acceptUntil) { effect(event) }
+    }
+
+    /** Absence is not proof that a delivery did not execute. Apply the same peer and scope checks as for receive. */
+    suspend fun lookup(event: OutboxEvent): DeliveryReceipt? {
+        validate(event)
+        return inbox.lookup(event.identity, event.acceptUntil)
+    }
+
+    private suspend fun validate(event: OutboxEvent) {
         require(event.subscriptionVersion > 0 && event.schemaVersion > 0 && event.acceptUntil > 0 &&
             event.executeUntil >= event.acceptUntil && event.executeUntil <= 253_402_300_799L &&
             event.destination.length in 1..128 && event.operationType.length in 1..128 &&
             event.payload.length <= 16_384 && '\u0000' !in event.payload &&
             event.payload.encodeToByteArray(throwOnInvalidSequence = true).size <= 16_384)
         if (event.digest(db) != event.identity.requestDigest) throw DeliveryConflict()
-        return inbox.receive(event.identity, event.acceptUntil) { effect(event) }
     }
 }
 
@@ -136,11 +159,7 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
               o.message_id::text AS message_id,o.operation_id::text AS operation_id,o.destination,o.subscription_version,
               o.operation_type,o.schema_version,o.payload,o.accept_until,o.execute_until,o.lease_token::text AS lease_token,o.attempts
         """.trimIndent(), limits).singleOrNull() ?: return@transaction null
-        val event = OutboxEvent(DeliveryIdentity(1, row.string("namespace"), row.string("tenant"), row.string("caller_scope"),
-            row.string("target_id"), row.string("message_id"), row.string("operation_id"), ""), row.string("destination"),
-            row.int("subscription_version"), row.string("operation_type"), row.int("schema_version"), row.string("payload"),
-            row.long("accept_until"), row.long("execute_until"))
-        Claim(event.copy(identity = event.identity.copy(requestDigest = event.digest(db))), row.string("lease_token"), row.int("attempts"))
+        Claim(row.outboxEvent(db), row.string("lease_token"), row.int("attempts"))
     }
 
     private suspend fun dispatchOne(): Boolean {
@@ -158,10 +177,7 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
         val permitted = (budget - beforeAuthorization.elapsedNow().inWholeMilliseconds).coerceAtMost(sendMillis)
         if (permitted <= 0) return true
         val ack = withTimeoutOrNull(permitted) { transport.deliver(claim.event) }
-        val valid = ack?.takeIf {
-            it.identity == claim.event.identity && it.resultVersion == 1 && it.receiptId.length in 1..128 &&
-                it.receiptId.all { c -> c in '!'..'~' } && it.state in setOf("RECEIVED", "SUCCEEDED", "FAILED")
-        }
+        val valid = ack?.takeIf { it.confirmsHandoff(claim.event.identity) }
         val shift = (claim.attempts - 1).coerceAtMost(14)
         val cap = (initialBackoffMillis shl shift).coerceAtMost(maxBackoffMillis)
         val jitter = Random.nextLong(cap / 2, cap + 1)

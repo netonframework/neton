@@ -2,6 +2,7 @@ package neton.durable
 
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonPrimitive
 import neton.database.api.DbContext
@@ -14,6 +15,7 @@ data class OutboxScope(val namespace: String, val tenant: String, val caller: St
 }
 
 /** Trusted deployment binding, not a client-selected route. An unfenced old primary is not safe to use. */
+@Serializable
 data class OutboxWriter(val resourceId: String, val generation: Long) {
     init {
         requireOutboxKeys(resourceId)
@@ -83,6 +85,28 @@ class DurableClient(
 ) {
     init { require(db.dialect is PostgresDialect) }
     private val bridge = DurableTransactionBridge(db, writer)
+    private val reader = OutboxReader(db, bridge, scope, writer)
+
+    suspend fun status(operationId: String, access: OutboxReadAccess): OutboxOperationStatus =
+        reader.status(operationId, access)
+
+    /** Observe local handoff without holding a database transaction while waiting. */
+    suspend fun awaitHandoff(operationId: String, waitMillis: Long, access: OutboxReadAccess): OutboxOperationStatus =
+        reader.awaitHandoff(operationId, waitMillis, access)
+
+    /** Query a trusted peer outside the transaction. No result or transport failure authorizes a retry. */
+    suspend fun reconcileHandoff(operationId: String, access: OutboxReadAccess,
+        readTrustedProof: suspend (OutboxEvent) -> DeliveryReceipt?): OutboxHandoffReconciliation =
+        reader.reconcileHandoff(operationId, access, readTrustedProof)
+
+    /** This profile never requests a business result, even after a durable handoff. */
+    suspend fun awaitResult(operationId: String, access: OutboxReadAccess): OutboxResultStatus = when (val view = status(operationId, access)) {
+        is OutboxOperationStatus.Found -> OutboxResultStatus.ResultNotRequested
+        is OutboxOperationStatus.NotFound -> OutboxResultStatus.NotFound(view.writer)
+        OutboxOperationStatus.Expired -> OutboxResultStatus.Expired
+        OutboxOperationStatus.Unknown -> OutboxResultStatus.Unknown
+        OutboxOperationStatus.Forbidden -> OutboxResultStatus.Forbidden
+    }
 
     /** Failures (including cancellation during COMMIT) are not evidence of rollback; find by the same key. */
     suspend fun submit(submission: Submission): SubmissionReceipt {

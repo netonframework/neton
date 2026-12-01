@@ -134,7 +134,7 @@ def stop(proc):
 
 def start(stack, binary, role, uri, token, relay_port=None, target="ledger", saga_urls=None, attempts=8,
           operator=None, auto=False, renew=False, scheduled=False, control=None, async_inbox=False, payload=None,
-          async_reject=False, cutover=None, outbox_drain=False, outbox_binding=None):
+          async_reject=False, cutover=None, outbox_drain=False, outbox_binding=None, outbox_lookup_port=None):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -148,6 +148,9 @@ def start(stack, binary, role, uri, token, relay_port=None, target="ledger", sag
     env.pop("DC03_OUTBOX_PEER", None)
     if role == "outbox" and relay_port is not None:
         env["DC03_OUTBOX_PEER"] = f"http://127.0.0.1:{relay_port}/outbox/receive"
+    env.pop("DC03_OUTBOX_LOOKUP", None)
+    if role == "outbox" and outbox_lookup_port is not None:
+        env["DC03_OUTBOX_LOOKUP"] = f"http://127.0.0.1:{outbox_lookup_port}/outbox/lookup"
     env["DC03_OUTBOX_DRAIN"] = str(int(outbox_drain))
     env.pop("DC03_OUTBOX_RESOURCE", None)
     env.pop("DC03_OUTBOX_GENERATION", None)

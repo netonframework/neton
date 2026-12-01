@@ -12,17 +12,25 @@ import neton.http.client.HttpClientStreamChunk
 data class OutboxHttpRoute(val destination: String, val targetId: String)
 
 /** Trusted deployment settings. Keep cleartext HTTP confined to isolated transport or local testing. */
-class OutboxHttpPeer(val url: String, internal val authorization: String) {
-    init { require((url.startsWith("https://") || url.startsWith("http://")) && authorization.isNotBlank()) }
+class OutboxHttpPeer(val url: String, internal val authorization: String, val lookupUrl: String? = null) {
+    init { require(http(url) && authorization.isNotBlank() && (lookupUrl == null || http(lookupUrl))) }
+
+    private fun http(value: String): Boolean = value.startsWith("https://") || value.startsWith("http://")
 }
 
 /** Borrows the application-owned client. No route, credential, or redirect can be supplied by a message. */
 class NetonHttpOutboxTransport(private val client: HttpClient, peers: Map<OutboxHttpRoute, OutboxHttpPeer>) : OutboxTransport {
     private val peers = peers.toMap()
 
-    override suspend fun deliver(event: OutboxEvent): DeliveryReceipt? {
+    override suspend fun deliver(event: OutboxEvent): DeliveryReceipt? = exchange(event, lookup = false)
+
+    /** A missing or unverifiable response is unknown. This uses a lookup-only peer endpoint. */
+    suspend fun query(event: OutboxEvent): DeliveryReceipt? = exchange(event, lookup = true)
+
+    private suspend fun exchange(event: OutboxEvent, lookup: Boolean): DeliveryReceipt? {
         val peer = peers[OutboxHttpRoute(event.destination, event.identity.target)] ?: return null
-        val request = HttpClientRequest(HttpClientMethod.Post, peer.url,
+        val url = if (lookup) peer.lookupUrl ?: return null else peer.url
+        val request = HttpClientRequest(HttpClientMethod.Post, url,
             HttpHeaders.of("Authorization" to peer.authorization), HttpClientBody.Json(Json.encodeToString(event)))
         val body = ByteArray(8192)
         var size = 0
