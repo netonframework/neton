@@ -21,9 +21,25 @@ data class MigrationRecordMapping(val source: MigrationSourceRecord, val targetI
 data class MigrationBatchReceipt(val id: String, val receiptId: String, val cursor: Long, val manifestVersion: Long,
     val bindings: List<MigrationPayloadBinding> = emptyList())
 
+/** Provision this identity on both databases; the canonical plan digest covers all of these fields. */
+@Serializable
+data class MigrationCutoverPlan(
+    val migration: String, val planDigest: String, val sourceResource: String, val sourceEpoch: Long,
+    val targetResource: String, val targetIncarnation: String, val targetEpoch: Long, val sourceSnapshotDigest: String,
+)
+
+@Serializable
+data class MigrationRetirementReceipt(val plan: MigrationCutoverPlan, val receiptId: String)
+
+@Serializable
+data class MigrationActivationReceipt(
+    val plan: MigrationCutoverPlan, val retirementId: String, val receiptId: String,
+    val manifestVersion: Long, val manifestDigest: String,
+)
+
 class MigrationBatchConflict : IllegalStateException("Migration batch conflicts with its committed identity or current checkpoint")
 
-/** PostgreSQL target-side batch commits. The maintenance layer owns provisioning and retirement proof. */
+/** PostgreSQL batch commits and cutover for explicitly provisioned, already-frozen resources. */
 class MigrationBatches(private val db: DbContext, private val resource: String) {
     init { require(db.dialect is PostgresDialect && resource.length in 1..128) }
 
@@ -42,6 +58,7 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
         require(batch.id.length in 1..128 && hash(batch.requestDigest))
         require(batch.cursor >= 0 && batch.nextCursor > batch.cursor && batch.expectedVersion in 0..<Long.MAX_VALUE)
         return controlled(authority) { control ->
+            if (control.boolean("cutover_source")) throw MigrationBatchConflict()
             val query = scope(authority) + ("batch" to batch.id)
             val previous = fetchAll("""
                 SELECT request_digest,cursor_before,cursor_after,manifest_version,receipt_id::text AS receipt
@@ -138,13 +155,149 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
         }
     }
 
-    /** Runs a bounded, local activation step only against a still-current verification under the exclusive gate. */
+    /** Local-only activation; a registered cross-database plan must use [activate]. */
     suspend fun withVerifiedManifest(authority: MigrationAuthority, version: Long, digest: String,
         apply: suspend DbContext.() -> Unit): Boolean = controlled(authority, exclusive = true) { row ->
-        if (!row.boolean("verified") || row.long("manifest_version") != version || row.string("verified_digest") != digest)
+        if (row.boolean("cutover") || !verified(row, version, digest))
             return@controlled false
         apply()
         true
+    }
+
+    /** Target-side reservation for a trusted source caller. Authorization belongs to the control channel. */
+    suspend fun reservation(plan: MigrationCutoverPlan): MigrationCutoverPlan? {
+        check(!db.inTransaction())
+        requirePlan(plan, resource == plan.targetResource)
+        return db.cutover(plan).takeIf { it.string("phase") == "FROZEN" }?.let { plan }
+    }
+
+    /** Authoritative source lookup. A null means the matching source plan is still frozen, not redirected. */
+    suspend fun retirement(plan: MigrationCutoverPlan): MigrationRetirementReceipt? {
+        check(!db.inTransaction())
+        requirePlan(plan, resource == plan.sourceResource)
+        return retirementReceipt(plan, db.cutover(plan))
+    }
+
+    /**
+     * A new retirement requires a reservation read from the preconfigured trusted target, never supplied by
+     * the operator. No network I/O runs under the gate. On unknown commit, query [retirement] for this plan.
+     */
+    suspend fun retire(authority: MigrationAuthority, plan: MigrationCutoverPlan,
+        readTrustedReservation: suspend (MigrationCutoverPlan) -> MigrationCutoverPlan?,
+    ): MigrationRetirementReceipt {
+        requireAuthorityPlan(authority, plan)
+        retirement(plan)?.let { return it }
+        if (readTrustedReservation(plan) != plan) throw MigrationBatchConflict()
+        return controlled(authority, exclusive = true, terminalPhase = "RETIRED") { control ->
+            val row = cutover(plan)
+            retirementReceipt(plan, row)?.let { return@controlled it }
+            if (!verified(control, control.long("manifest_version"), plan.sourceSnapshotDigest))
+                throw MigrationBatchConflict()
+            val receipt = fetchAll("""
+                INSERT INTO nd_migration_retirement(resource_id,migration_id) VALUES (:resource,:migration)
+                RETURNING receipt_id::text AS receipt
+            """.trimIndent(), scope(authority)).single().string("receipt")
+            setCutoverPhase(authority, "RETIRED")
+            MigrationRetirementReceipt(plan, receipt)
+        }
+    }
+
+    /** Authoritative target lookup, including after controller expiry. Match the original manifest to recover. */
+    suspend fun activation(plan: MigrationCutoverPlan, version: Long, digest: String): MigrationActivationReceipt? {
+        check(!db.inTransaction())
+        requirePlan(plan, resource == plan.targetResource)
+        require(version >= 0 && hash(digest))
+        return activationReceipt(plan, version, digest, db.cutover(plan))
+    }
+
+    /**
+     * Activate only from the preconfigured trusted source's committed retirement lookup. The first activation
+     * checks current verification and runs [admit] for bounded local readiness checks/writes (no external I/O).
+     * The receipt and local opening commit together. Retry/query at the original target, never another one.
+     */
+    suspend fun activate(authority: MigrationAuthority, plan: MigrationCutoverPlan, version: Long, digest: String,
+        readTrustedRetirement: suspend (MigrationCutoverPlan) -> MigrationRetirementReceipt?,
+        admit: suspend DbContext.() -> Unit,
+    ): MigrationActivationReceipt {
+        requireAuthorityPlan(authority, plan)
+        activation(plan, version, digest)?.let { return it }
+        val proof = readTrustedRetirement(plan) ?: throw MigrationBatchConflict()
+        if (proof.plan != plan || !uuid.matches(proof.receiptId)) throw MigrationBatchConflict()
+        return controlled(authority, exclusive = true, terminalPhase = "ACTIVATED") { control ->
+            val prior = activationReceipt(plan, version, digest, cutover(plan))
+            if (prior != null) {
+                if (prior.retirementId != proof.receiptId) throw MigrationBatchConflict()
+                return@controlled prior
+            }
+            if (!verified(control, version, digest)) throw MigrationBatchConflict()
+            admit()
+            val receipt = fetchAll("""
+                INSERT INTO nd_migration_activation(resource_id,migration_id,retirement_id,manifest_version,manifest_digest)
+                VALUES (:resource,:migration,CAST(:retirement AS uuid),:version,:digest)
+                RETURNING receipt_id::text AS receipt
+            """.trimIndent(), scope(authority) + mapOf("retirement" to proof.receiptId, "version" to version, "digest" to digest))
+                .single().string("receipt")
+            setCutoverPhase(authority, "ACTIVATED")
+            MigrationActivationReceipt(plan, proof.receiptId, receipt, version, digest)
+        }
+    }
+
+    private suspend fun DbContext.cutover(plan: MigrationCutoverPlan): Row {
+        val row = fetchAll("""
+            SELECT c.plan_digest,c.phase,p.source_resource,p.source_epoch,p.target_resource,p.target_epoch,
+                p.target_incarnation::text AS target_incarnation,p.source_snapshot_digest,
+                r.receipt_id::text AS retirement,a.receipt_id::text AS activation,a.retirement_id::text AS activation_proof,
+                a.manifest_version AS activation_version,a.manifest_digest AS activation_digest
+            FROM nd_migration_control c JOIN nd_migration_cutover p USING (resource_id,migration_id)
+            LEFT JOIN nd_migration_retirement r USING (resource_id,migration_id)
+            LEFT JOIN nd_migration_activation a USING (resource_id,migration_id)
+            WHERE c.resource_id=:resource AND c.migration_id=:migration
+        """.trimIndent(), mapOf("resource" to resource, "migration" to plan.migration)).singleOrNull()
+            ?: throw MigrationBatchConflict()
+        if (row.string("plan_digest") != plan.planDigest || row.string("source_resource") != plan.sourceResource ||
+            row.long("source_epoch") != plan.sourceEpoch || row.string("target_resource") != plan.targetResource ||
+            row.long("target_epoch") != plan.targetEpoch || row.string("target_incarnation") != plan.targetIncarnation ||
+            row.string("source_snapshot_digest") != plan.sourceSnapshotDigest) throw MigrationBatchConflict()
+        return row
+    }
+
+    private fun retirementReceipt(plan: MigrationCutoverPlan, row: Row): MigrationRetirementReceipt? =
+        when (row.string("phase")) {
+            "RETIRED" -> MigrationRetirementReceipt(plan, row.string("retirement"))
+            "FROZEN" -> null
+            else -> throw MigrationBatchConflict()
+        }
+
+    private fun activationReceipt(plan: MigrationCutoverPlan, version: Long, digest: String, row: Row): MigrationActivationReceipt? =
+        when (row.string("phase")) {
+            "ACTIVATED" -> {
+                if (row.long("activation_version") != version || row.string("activation_digest") != digest)
+                    throw MigrationBatchConflict()
+                MigrationActivationReceipt(plan, row.string("activation_proof"), row.string("activation"), version, digest)
+            }
+            "FROZEN" -> null
+            else -> throw MigrationBatchConflict()
+        }
+
+    private suspend fun DbContext.setCutoverPhase(authority: MigrationAuthority, phase: String) {
+        check(execute("""
+            UPDATE nd_migration_control SET phase=:phase
+            WHERE resource_id=:resource AND migration_id=:migration AND phase='FROZEN'
+        """.trimIndent(), scope(authority) + ("phase" to phase)) == 1L)
+    }
+
+    private fun verified(row: Row, version: Long, digest: String) =
+        row.boolean("verified") && row.long("manifest_version") == version && row.string("verified_digest") == digest
+
+    private fun requirePlan(plan: MigrationCutoverPlan, localMatches: Boolean) {
+        require(localMatches && plan.sourceResource != plan.targetResource &&
+            listOf(plan.migration, plan.sourceResource, plan.targetResource).all { it.length in 1..128 } &&
+            hash(plan.planDigest) && hash(plan.sourceSnapshotDigest) && uuid.matches(plan.targetIncarnation) &&
+            plan.sourceEpoch >= 0 && plan.targetEpoch >= 0)
+    }
+
+    private fun requireAuthorityPlan(authority: MigrationAuthority, plan: MigrationCutoverPlan) {
+        require(authority.migration == plan.migration && authority.planDigest == plan.planDigest)
     }
 
     /** Take over only the still-current expired controller, under the same exclusive resource gate. */
@@ -173,22 +326,30 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
     }
 
     private suspend fun <T> controlled(authority: MigrationAuthority, exclusive: Boolean = false, requireLive: Boolean = true,
+        terminalPhase: String? = null,
         work: suspend DbContext.(Row) -> T): T {
         check(!db.inTransaction()) { "Migration writes own their transaction boundary" }
         require(hash(authority.planDigest) && authority.migration.length in 1..128 && authority.controllerToken.length in 1..128)
         return db.transaction {
+            execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
             execute("SET LOCAL lock_timeout='5s'")
             execute("SET LOCAL statement_timeout='8s'")
             val gate = if (exclusive) "pg_try_advisory_xact_lock" else "pg_try_advisory_xact_lock_shared"
             if (!fetchAll("SELECT $gate(hashtextextended(:gate_key,0)) AS held", mapOf("gate_key" to "neton-durable:$resource"))
                     .single().boolean("held")) throw MigrationBatchConflict()
             val row = fetchAll("""
-                SELECT plan_digest,controller_token,phase,cursor_pos,manifest_version,verified_digest,
-                  verified_version IS NOT NULL AS verified
-                FROM nd_migration_control WHERE resource_id=:resource AND migration_id=:migration FOR UPDATE
+                SELECT c.plan_digest,c.controller_token,c.phase,c.cursor_pos,c.manifest_version,c.verified_digest,
+                    c.verified_version IS NOT NULL AS verified,p.resource_id IS NOT NULL AS cutover,
+                    COALESCE(p.source_resource=c.resource_id,false) AS cutover_source
+                FROM nd_migration_control c LEFT JOIN nd_migration_cutover p USING (resource_id,migration_id)
+                WHERE c.resource_id=:resource AND c.migration_id=:migration FOR UPDATE OF c
             """.trimIndent(), scope(authority)).singleOrNull() ?: throw MigrationBatchConflict()
-            if (row.string("plan_digest") != authority.planDigest || row.string("controller_token") != authority.controllerToken ||
-                row.string("phase") != "FROZEN" || fetchAll("""
+            if (row.string("plan_digest") != authority.planDigest) throw MigrationBatchConflict()
+            if (row.string("phase") != "FROZEN") {
+                if (terminalPhase == row.string("phase")) return@transaction work(row)
+                throw MigrationBatchConflict()
+            }
+            if (row.string("controller_token") != authority.controllerToken || fetchAll("""
                     SELECT controller_until>clock_timestamp() AS live FROM nd_migration_control
                     WHERE resource_id=:resource AND migration_id=:migration
                 """.trimIndent(), scope(authority)).single().boolean("live") != requireLive) throw MigrationBatchConflict()

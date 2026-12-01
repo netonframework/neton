@@ -5,6 +5,7 @@ import neton.database.api.DbSessionProvider
 import neton.database.api.QueryInterceptor
 import neton.database.api.Row
 import neton.database.api.Table
+import neton.database.api.transactionIdentity
 import neton.database.dsl.SelectAst
 import neton.database.dsl.SelectBuilder
 import neton.database.dsl.TableRef
@@ -38,6 +39,8 @@ internal class SqlxDbContext(
     }
 
     override suspend fun inTransaction(): Boolean = sessions.inTransaction()
+
+    internal suspend fun transactionIdentity(): Any? = sessions.transactionIdentity()
 
     override suspend fun <R> transaction(block: suspend DbContext.() -> R): R =
         sessions.transaction { block(this) }

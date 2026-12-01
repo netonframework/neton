@@ -1,11 +1,22 @@
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import neton.core.Neton
+import neton.core.config.getEnv
 import neton.core.http.HttpStatus
 import neton.database.api.DbContext
 import neton.durable.DurableClient
+import neton.durable.NetonHttpOutboxTransport
+import neton.durable.OutboxDispatcher
+import neton.durable.OutboxHttpPeer
+import neton.durable.OutboxHttpRoute
 import neton.durable.OutboxAdmissionRejected
 import neton.durable.OutboxScope
 import neton.durable.OutboxWriter
@@ -16,6 +27,8 @@ import neton.durable.SubmissionExpired
 import neton.durable.SubmissionLookup
 import neton.durable.transaction
 import neton.http.http
+import neton.http.client.HttpClient
+import neton.http.client.create
 import neton.routing.get
 import neton.routing.post
 import neton.routing.routing
@@ -49,9 +62,21 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
     val alternateCaller = client(caller = "other")
     val alternateTenant = client(tenant = "other")
     val nextRoute = client(generation = 2)
+    val peerUrl = getEnv("DC03_OUTBOX_PEER")
+    val httpClient = peerUrl?.let { HttpClient.create {} }
+    var relay: Job? = null
 
-    Neton.run(args) {
+    try { Neton.run(args) {
         http { this.port = port }
+        if (httpClient != null) onStart {
+            val transport = NetonHttpOutboxTransport(httpClient,
+                mapOf(OutboxHttpRoute("notifications", "ledger") to OutboxHttpPeer(checkNotNull(peerUrl), auth)))
+            relay = CoroutineScope(Dispatchers.Default).launch {
+                OutboxDispatcher(db, OutboxWriter("outbox-fixture", 1), transport, concurrency = 1,
+                    pollMillis = 25, sendMillis = 2_000, leaseMillis = 10_000,
+                    initialBackoffMillis = 750, maxBackoffMillis = 3_000).run()
+            }
+        }
         routing {
             get("/ready") { it.response.text("outbox") }
             for (op in listOf("submit", "submit-other", "find", "find-other", "find-tenant", "find-next",
@@ -135,5 +160,5 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
                 }
             }
         }
-    }
+    } } finally { runBlocking { relay?.cancelAndJoin(); httpClient?.close() } }
 }

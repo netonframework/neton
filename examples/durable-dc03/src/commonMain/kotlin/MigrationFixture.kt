@@ -1,27 +1,101 @@
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import neton.core.Neton
+import neton.core.http.HttpHeaders
 import neton.core.http.HttpStatus
 import neton.database.api.DbContext
 import neton.durable.MigrationAuthority
 import neton.durable.MigrationBatch
 import neton.durable.MigrationBatchConflict
 import neton.durable.MigrationBatches
+import neton.durable.MigrationCutoverPlan
 import neton.durable.MigrationPayloadBinding
+import neton.durable.MigrationRetirementReceipt
 import neton.durable.MigrationSourceIdentity
 import neton.durable.MigrationSourceRecord
 import neton.durable.PayloadCatalog
 import neton.http.http
+import neton.http.client.HttpClient
+import neton.http.client.HttpClientBody
+import neton.http.client.HttpClientException
+import neton.http.client.HttpClientMethod
+import neton.http.client.HttpClientRequest
+import neton.http.client.create
 import neton.routing.get
 import neton.routing.post
 import neton.routing.routing
 
-internal fun migrationFixture(args: Array<String>, port: Int, auth: String, db: DbContext) {
-    val batches = MigrationBatches(db, "target")
+@Serializable
+private data class CutoverRequest(
+    val plan: MigrationCutoverPlan, val token: String = "",
+    val version: Long = 0, val digest: String = "",
+)
+
+private class CutoverPeerUnavailable : IllegalStateException()
+
+internal fun migrationFixture(args: Array<String>, port: Int, auth: String, db: DbContext,
+    resource: String = "target", cutoverPeer: String? = null,
+) {
+    val batches = MigrationBatches(db, resource)
     val catalog = PayloadCatalog(db, "migration-target")
-    Neton.run(args) {
+    val client = cutoverPeer?.let { HttpClient.create { } }
+    suspend fun lookup(operation: String, plan: MigrationCutoverPlan): String? {
+        if (cutoverPeer == null || client == null) throw CutoverPeerUnavailable()
+        val response = try {
+            withTimeoutOrNull(3_000) {
+                client.request(HttpClientRequest(HttpClientMethod.Post, "$cutoverPeer/migration/cutover/$operation",
+                    HttpHeaders.of("Authorization" to auth), HttpClientBody.Json(Json.encodeToString(CutoverRequest(plan)))))
+            } ?: throw CutoverPeerUnavailable()
+        } catch (_: HttpClientException) { throw CutoverPeerUnavailable() }
+        return when (response.statusCode) {
+            200 -> response.body
+            404 -> null
+            409 -> throw MigrationBatchConflict()
+            else -> throw CutoverPeerUnavailable()
+        }
+    }
+    try { Neton.run(args) {
         http { this.port = port }
         routing {
             get("/ready") { it.response.text("migration") }
+            for (operation in listOf("reservation", "retire", "retirement", "activate", "activation"))
+                post("/migration/cutover/$operation") { ctx ->
+                    if (ctx.request.headers["Authorization"] != auth) {
+                        ctx.response.status = HttpStatus.UNAUTHORIZED
+                        ctx.response.text("unauthorized")
+                    } else try {
+                        val req = Json.decodeFromString<CutoverRequest>(ctx.request.text())
+                        val (plan, token, version, digest) = req
+                        val authority = MigrationAuthority(plan.migration, plan.planDigest, token)
+                        val result = when (operation) {
+                            "reservation" -> batches.reservation(plan)?.let { Json.encodeToString(it) }
+                            "retire" -> Json.encodeToString(batches.retire(authority, plan) {
+                                lookup("reservation", it)?.let { body -> Json.decodeFromString<MigrationCutoverPlan>(body) }
+                            })
+                            "retirement" -> batches.retirement(plan)?.let { Json.encodeToString(it) }
+                            "activate" -> Json.encodeToString(batches.activate(authority, plan, version, digest, {
+                                lookup("retirement", it)?.let { body -> Json.decodeFromString<MigrationRetirementReceipt>(body) }
+                            }) {
+                                // Representative activation-local work; it must never replay.
+                                check(execute("INSERT INTO fixture_import(source_id,value) VALUES (0,'opened')") == 1L)
+                            })
+                            else -> batches.activation(plan, version, digest)?.let { Json.encodeToString(it) }
+                        }
+                        if (result == null) ctx.response.status = HttpStatus.NOT_FOUND
+                        ctx.response.text(result ?: "NOT_FOUND")
+                    } catch (_: CutoverPeerUnavailable) {
+                        ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                        ctx.response.text("UNKNOWN")
+                    } catch (_: MigrationBatchConflict) {
+                        ctx.response.status = HttpStatus.CONFLICT
+                        ctx.response.text("CONFLICT")
+                    } catch (_: IllegalArgumentException) {
+                        ctx.response.status = HttpStatus.BAD_REQUEST
+                        ctx.response.text("INVALID")
+                    }
+                }
             for (operation in listOf("batch", "verify", "activate", "takeover", "renew", "misuse", "copy", "collect")) post("/migration/$operation") { ctx ->
                 if (ctx.request.headers["Authorization"] != auth) {
                     ctx.response.status = HttpStatus.UNAUTHORIZED
@@ -49,7 +123,8 @@ internal fun migrationFixture(args: Array<String>, port: Int, auth: String, db: 
                         "takeover" -> batches.takeover(authority, 60_000).controllerToken
                         "renew" -> { batches.renewController(authority, 60_000); "RENEWED" }
                         "misuse" -> db.transaction {
-                            check(fetchAll("SELECT pg_try_advisory_xact_lock_shared(hashtextextended('neton-durable:target',0)) AS held")
+                            check(fetchAll("SELECT pg_try_advisory_xact_lock_shared(hashtextextended(:key,0)) AS held",
+                                mapOf("key" to "neton-durable:$resource"))
                                 .single().boolean("held"))
                             try {
                                 batches.renewController(authority, 60_000)
@@ -98,7 +173,8 @@ internal fun migrationFixture(args: Array<String>, port: Int, auth: String, db: 
                             require(fields.size == 3)
                             if (!batches.withVerifiedManifest(authority, fields[1].toLong(), fields[2]) {
                                     // Fixture target only: no deployment or source retirement proof is implied.
-                                    check(execute("UPDATE nd_migration_control SET phase='ACTIVATED' WHERE resource_id='target'") == 1L)
+                                    check(execute("UPDATE nd_migration_control SET phase='ACTIVATED' WHERE resource_id=:resource",
+                                        mapOf("resource" to resource)) == 1L)
                                 }) throw MigrationBatchConflict()
                             "ACTIVATED"
                         }
@@ -113,7 +189,7 @@ internal fun migrationFixture(args: Array<String>, port: Int, auth: String, db: 
                 }
             }
         }
-    }
+    } } finally { runBlocking { client?.close() } }
 }
 
 private suspend fun DbContext.migrationDigest(value: String): String = fetchAll(

@@ -1,15 +1,11 @@
 package neton.durable
 
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonPrimitive
 import neton.database.api.DbContext
 import neton.database.sql.PostgresDialect
-import kotlin.coroutines.AbstractCoroutineContextElement
-import kotlin.coroutines.CoroutineContext
 import kotlin.coroutines.cancellation.CancellationException
 
 /** Supply these values from current authorization, never from an untrusted request body. */
@@ -75,7 +71,7 @@ class OutboxAdmissionRejected : IllegalStateException("Outbox capacity or submis
 class OutboxWriterUnavailable : IllegalStateException("Outbox writer binding is not authoritative")
 
 /**
- * Local PostgreSQL acceptance only: no relay, fan-out, external payload, cleanup or migration.
+ * PostgreSQL submission for one fixed target. The application owns the [OutboxDispatcher] lifecycle.
  * Bind to the exact Neton DbContext on the authoritative primary; authorize before each use.
  * This bounded profile admits at most 4096 distinct keys per database, including expired keys.
  * Keys remain reserved; reaching the cap rejects new work rather than forgetting old identities.
@@ -86,12 +82,12 @@ class DurableClient(
     private val writer: OutboxWriter,
 ) {
     init { require(db.dialect is PostgresDialect) }
+    private val bridge = DurableTransactionBridge(db, writer)
 
     /** Failures (including cancellation during COMMIT) are not evidence of rollback; find by the same key. */
     suspend fun submit(submission: Submission): SubmissionReceipt {
         check(!db.inTransaction()) { "Outbox submit requires its own transaction boundary; use enqueue" }
-        return db.transaction {
-            lockWriter(write = true)
+        return bridge.standalone(write = true) {
             SubmissionReceipt(append(submission))
         }
     }
@@ -100,8 +96,7 @@ class DurableClient(
         requireOutboxKeys(key)
         check(!db.inTransaction()) { "Outbox lookup must not observe an uncommitted transaction" }
         return try {
-            db.transaction {
-                lockWriter(write = false)
+            bridge.standalone(write = false) {
                 val row = fetchAll("""
                     SELECT operation_id::text AS id, retention_until <= extract(epoch FROM clock_timestamp()) AS expired
                     FROM nd_submission WHERE $SCOPED_KEY
@@ -121,59 +116,12 @@ class DurableClient(
     }
 
     suspend fun enqueue(submission: Submission): EnlistedMessage {
-        requireEnlistment()
+        bridge.requireEnlisted()
         return EnlistedMessage(append(submission))
     }
 
-    internal suspend fun <R> transaction(context: DbContext, block: suspend DbContext.() -> R): R {
-        check(context === db) { "Outbox requires its exact bound DbContext" }
-        if (db.inTransaction()) {
-            requireEnlistment()
-            return db.transaction(block)
-        }
-        check(currentCoroutineContext()[OutboxEnlistment] == null) { "Unexpected Outbox transaction scope" }
-        return db.transaction {
-            lockWriter(write = true)
-            val enlistment = OutboxEnlistment(db, writer)
-            withContext(enlistment) {
-                enlistment.owner = checkNotNull(currentCoroutineContext()[Job])
-                try {
-                    block(db)
-                } finally {
-                    enlistment.owner = null
-                }
-            }
-        }
-    }
-
-    private suspend fun requireEnlistment() {
-        val context = currentCoroutineContext()
-        context.ensureActive()
-        val proof = context[OutboxEnlistment]
-        check(proof != null && proof.db === db && proof.writer == writer &&
-            proof.owner != null && proof.owner === context[Job] && db.inTransaction()) {
-            "Outbox enqueue requires an active, prepared transaction in the owning coroutine"
-        }
-    }
-
-    private suspend fun DbContext.lockWriter(write: Boolean) {
-        // Bound lock waits without relaxing a shorter limit configured by the deployment.
-        val settings = fetchAll("""
-            SELECT current_setting('transaction_isolation') AS isolation,
-                CASE WHEN setting::integer NOT BETWEEN 1 AND 5000 THEN set_config('lock_timeout', '5s', true) END
-            FROM pg_settings WHERE name='lock_timeout'
-        """.trimIndent()).single()
-        // A fresh snapshot after acquiring the writer row is required for admission and lookup.
-        check(settings.string("isolation") == "read committed") { "Outbox requires READ COMMITTED" }
-        val binding = fetchAll("""
-            SELECT resource_id, generation, writable FROM nd_outbox_writer
-            WHERE singleton FOR ${if (write) "UPDATE" else "SHARE"}
-        """.trimIndent()).singleOrNull()
-        if (binding == null || !binding.boolean("writable") ||
-            binding.string("resource_id") != writer.resourceId || binding.long("generation") != writer.generation) {
-            throw OutboxWriterUnavailable()
-        }
-    }
+    internal suspend fun <R> transaction(context: DbContext, block: suspend DbContext.() -> R): R =
+        bridge.transaction(context, block)
 
     private suspend fun append(submission: Submission): String {
         val key = keyArgs(submission.key)
@@ -219,12 +167,6 @@ class DurableClient(
 /** Prepare before business SQL; nested calls JOIN only an already prepared transaction. */
 suspend fun <R> DbContext.transaction(durable: DurableClient, block: suspend DbContext.() -> R): R =
     durable.transaction(this, block)
-
-private class OutboxEnlistment(val db: DbContext, val writer: OutboxWriter) :
-    AbstractCoroutineContextElement(OutboxEnlistment) {
-    var owner: Job? = null
-    companion object Key : CoroutineContext.Key<OutboxEnlistment>
-}
 
 private fun requireOutboxKeys(vararg values: String) {
     require(values.all { it.isNotBlank() && it.length <= 128 && '\u0000' !in it &&

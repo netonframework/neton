@@ -1,0 +1,173 @@
+package neton.durable
+
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonPrimitive
+import neton.database.api.DbContext
+import neton.database.sql.PostgresDialect
+import kotlin.coroutines.cancellation.CancellationException
+import kotlin.random.Random
+
+/** Immutable Neton EVENT/NONE envelope. The transport must use a trusted route, never interpret destination as a URL. */
+@Serializable
+data class OutboxEvent(val identity: DeliveryIdentity, val destination: String, val subscriptionVersion: Int,
+    val operationType: String, val schemaVersion: Int, val payload: String, val acceptUntil: Long, val executeUntil: Long) {
+    private fun digestInput(): String = JsonArray(listOf(
+        JsonPrimitive("neton-outbox-event-v1"), JsonPrimitive("EVENT"), JsonPrimitive("NONE"),
+        JsonPrimitive(identity.namespace), JsonPrimitive(identity.tenant), JsonPrimitive(identity.source),
+        JsonPrimitive(identity.target), JsonPrimitive(identity.invocationId),
+        JsonPrimitive(destination), JsonPrimitive(subscriptionVersion), JsonPrimitive(operationType),
+        JsonPrimitive(schemaVersion), JsonPrimitive(payload), JsonPrimitive(acceptUntil), JsonPrimitive(executeUntil),
+    )).toString()
+
+    internal suspend fun digest(db: DbContext): String = db.fetchAll(
+        "SELECT encode(sha256(convert_to(:input,'UTF8')),'hex') AS digest", mapOf("input" to digestInput()),
+    ).single().string("digest")
+}
+
+/** Resolve a trusted peer with persistent message deduplication, and return only authenticated protocol evidence. */
+fun interface OutboxTransport {
+    suspend fun deliver(event: OutboxEvent): DeliveryReceipt?
+}
+
+/** The application authenticates the peer, checks the destination and supported schema before invoking this receiver. */
+class OutboxEventReceiver(private val db: DbContext) {
+    private val inbox = CommittedDelivery(db)
+
+    suspend fun receive(event: OutboxEvent, effect: suspend DbContext.(OutboxEvent) -> Unit): DeliveryReceipt {
+        require(event.subscriptionVersion > 0 && event.schemaVersion > 0 && event.acceptUntil > 0 &&
+            event.executeUntil >= event.acceptUntil && event.executeUntil <= 253_402_300_799L &&
+            event.destination.length in 1..128 && event.operationType.length in 1..128 &&
+            event.payload.length <= 16_384 && '\u0000' !in event.payload &&
+            event.payload.encodeToByteArray(throwOnInvalidSequence = true).size <= 16_384)
+        if (event.digest(db) != event.identity.requestDigest) throw DeliveryConflict()
+        return inbox.receive(event.identity, event.acceptUntil) { effect(event) }
+    }
+}
+
+/** The worker never retains a database session while sending. Cancellation leaves the lease recoverable. */
+class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWriter,
+    private val transport: OutboxTransport, private val concurrency: Int = 2, private val maxAttempts: Int = 8,
+    private val pollMillis: Long = 250, private val sendMillis: Long = 5_000, private val leaseMillis: Long = 15_000,
+    private val initialBackoffMillis: Long = 250, private val maxBackoffMillis: Long = 30_000,
+    private val onWorkerFailure: () -> Unit = {}) {
+    init {
+        require(db.dialect is PostgresDialect && concurrency in 1..64 && maxAttempts in 1..32)
+        require(pollMillis in 10..60_000 && sendMillis in 50..<leaseMillis && leaseMillis in 100..120_000)
+        require(initialBackoffMillis in 10..maxBackoffMillis && maxBackoffMillis <= 120_000)
+    }
+
+    /** Start one lifecycle-owned runner per service instance; cancel and join it before closing the client/pool. */
+    suspend fun run() {
+        check(!db.inTransaction()) { "Outbox dispatch must not join a caller transaction" }
+        // Fail early for a missing or incorrectly installed schema, before accepting worker traffic.
+        db.fetchAll("SELECT o.lease_until,w.dispatch_limit FROM nd_outbox o CROSS JOIN nd_outbox_writer w LIMIT 0")
+        coroutineScope {
+            repeat(concurrency) {
+                launch {
+                    var recoveryDelay = pollMillis.coerceAtMost(5_000)
+                    while (currentCoroutineContext().isActive) {
+                        try {
+                            if (!dispatchOne()) delay(pollMillis)
+                            recoveryDelay = pollMillis.coerceAtMost(5_000)
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {
+                            // A failed commit is ambiguous; wait, then recover via the persisted claim.
+                            onWorkerFailure()
+                            delay(recoveryDelay)
+                            recoveryDelay = (recoveryDelay * 2).coerceAtMost(5_000)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private data class Claim(val event: OutboxEvent, val token: String, val attempts: Int)
+
+    private val binding = mapOf("resource" to writer.resourceId, "generation" to writer.generation)
+
+    private suspend fun DbContext.authoritative(claim: Boolean): Int? {
+        fetchAll("""
+            SELECT set_config('lock_timeout','2s',true) FROM pg_settings
+            WHERE name='lock_timeout' AND setting::integer NOT BETWEEN 1 AND 2000
+        """.trimIndent())
+        return fetchAll("""
+            SELECT dispatch_limit FROM nd_outbox_writer WHERE singleton AND writable AND resource_id=:resource
+              AND generation=:generation FOR ${if (claim) "UPDATE SKIP LOCKED" else "SHARE"}
+        """.trimIndent(), binding).singleOrNull()?.int("dispatch_limit")
+    }
+
+    private suspend fun claim(): Claim? = db.transaction {
+        // The shared writer binding serializes only short claim transactions, so the cap is cross-process.
+        val limit = authoritative(claim = true) ?: return@transaction null
+        val limits = mapOf("attempts" to maxAttempts, "lease" to leaseMillis)
+        execute("""
+            WITH expired AS (
+                SELECT message_id FROM nd_outbox WHERE
+                ((delivery_state IN ('READY','RETRY_WAIT')) OR (delivery_state='LEASED' AND lease_until <= clock_timestamp()))
+                AND (attempts >= :attempts OR accept_until <= extract(epoch FROM clock_timestamp()))
+                ORDER BY next_attempt_at,message_id LIMIT 64 FOR UPDATE SKIP LOCKED
+            ) UPDATE nd_outbox o SET delivery_state='QUARANTINED', lease_token=NULL, lease_until=NULL,
+                last_outcome=CASE WHEN o.attempts=0 THEN 'EXPIRED_UNSENT' ELSE 'UNCONFIRMED' END
+            FROM expired WHERE o.message_id=expired.message_id
+        """.trimIndent(), mapOf("attempts" to maxAttempts))
+        if (fetchAll("SELECT count(*) AS n FROM nd_outbox WHERE delivery_state='LEASED' AND lease_until>clock_timestamp()")
+            .single().long("n") >= limit) return@transaction null
+        val row = fetchAll("""
+            WITH due AS (
+                SELECT message_id FROM nd_outbox WHERE attempts < :attempts
+                  AND accept_until > extract(epoch FROM clock_timestamp())
+                  AND ((delivery_state IN ('READY','RETRY_WAIT') AND next_attempt_at <= clock_timestamp())
+                    OR (delivery_state='LEASED' AND lease_until <= clock_timestamp()))
+                ORDER BY next_attempt_at,message_id LIMIT 1 FOR UPDATE SKIP LOCKED
+            ) UPDATE nd_outbox o SET delivery_state='LEASED', lease_token=gen_random_uuid(),
+                lease_until=clock_timestamp()+CAST(:lease AS bigint)*interval '1 millisecond', attempts=o.attempts+1
+            FROM due WHERE o.message_id=due.message_id RETURNING o.namespace,o.tenant,o.caller_scope,o.target_id,
+              o.message_id::text AS message_id,o.operation_id::text AS operation_id,o.destination,o.subscription_version,
+              o.operation_type,o.schema_version,o.payload,o.accept_until,o.execute_until,o.lease_token::text AS lease_token,o.attempts
+        """.trimIndent(), limits).singleOrNull() ?: return@transaction null
+        val event = OutboxEvent(DeliveryIdentity(1, row.string("namespace"), row.string("tenant"), row.string("caller_scope"),
+            row.string("target_id"), row.string("message_id"), row.string("operation_id"), ""), row.string("destination"),
+            row.int("subscription_version"), row.string("operation_type"), row.int("schema_version"), row.string("payload"),
+            row.long("accept_until"), row.long("execute_until"))
+        Claim(event.copy(identity = event.identity.copy(requestDigest = event.digest(db))), row.string("lease_token"), row.int("attempts"))
+    }
+
+    private suspend fun dispatchOne(): Boolean {
+        check(!db.inTransaction()) { "Outbox dispatch must not join a caller transaction" }
+        val claim = claim() ?: return false
+        val ack = withTimeoutOrNull(sendMillis) { transport.deliver(claim.event) }
+        val valid = ack?.takeIf {
+            it.identity == claim.event.identity && it.resultVersion == 1 && it.receiptId.length in 1..128 &&
+                it.receiptId.all { c -> c in '!'..'~' } && it.state in setOf("RECEIVED", "SUCCEEDED", "FAILED")
+        }
+        val shift = (claim.attempts - 1).coerceAtMost(14)
+        val cap = (initialBackoffMillis shl shift).coerceAtMost(maxBackoffMillis)
+        val jitter = Random.nextLong(cap / 2, cap + 1)
+        db.transaction {
+            if (authoritative(claim = false) == null) return@transaction
+            val key = mapOf("message" to claim.event.identity.messageId, "token" to claim.token)
+            if (fetchAll("""
+                SELECT 1 FROM nd_outbox WHERE message_id=CAST(:message AS uuid) AND lease_token=CAST(:token AS uuid) FOR UPDATE
+            """.trimIndent(), key).isEmpty()) return@transaction
+            execute("""
+                UPDATE nd_outbox SET lease_token=NULL,lease_until=NULL,receipt_id=:receipt,
+                    delivery_state=CASE WHEN CAST(:receipt AS text) IS NOT NULL THEN 'HANDED_OFF'
+                        WHEN attempts>=:attempts OR accept_until<=extract(epoch FROM clock_timestamp()) THEN 'QUARANTINED'
+                        ELSE 'RETRY_WAIT' END,
+                    next_attempt_at=clock_timestamp()+CAST(:delay AS bigint)*interval '1 millisecond',
+                    last_outcome=CASE WHEN CAST(:receipt AS text) IS NULL THEN 'UNCONFIRMED' ELSE NULL END
+                WHERE message_id=CAST(:message AS uuid) AND lease_token=CAST(:token AS uuid) AND lease_until>clock_timestamp()
+            """.trimIndent(), key + mapOf("receipt" to valid?.receiptId, "attempts" to maxAttempts, "delay" to jitter))
+        }
+        return true
+    }
+}

@@ -94,7 +94,8 @@ fun main(args: Array<String>) {
         return
     }
     if (role == "migration") {
-        try { migrationFixture(args, env("PORT").toInt(), auth, db) }
+        try { migrationFixture(args, env("PORT").toInt(), auth, db,
+            getEnv("DC03_MIGRATION_RESOURCE") ?: "target", getEnv("DC03_MIGRATION_PEER")) }
         finally { runBlocking { SqlxDatabase.close() } }
         return
     }
@@ -150,6 +151,29 @@ fun main(args: Array<String>) {
             }
             routing {
                 get("/ready") { ctx -> ctx.response.text(role) }
+                if (role == "receiver" && async == null) post("/outbox/receive") { ctx ->
+                    if (ctx.request.headers["Authorization"] != auth) {
+                        ctx.response.status = HttpStatus.UNAUTHORIZED
+                        ctx.response.text("unauthorized")
+                    } else try {
+                        val event = Json.decodeFromString<OutboxEvent>(ctx.request.text())
+                        val id = event.identity
+                        require(id.namespace == "dc03" && id.tenant == "local" && id.source == "orders" && id.target == "ledger")
+                        require(event.destination == "notifications" && event.operationType == "order-created" &&
+                            event.schemaVersion == 1 && event.subscriptionVersion == 1)
+                        val receipt = OutboxEventReceiver(db).receive(event) { applyCredit(it.payload.toInt()) }
+                        ctx.response.text(Json.encodeToString(receipt), "application/json")
+                    } catch (_: DeliveryConflict) {
+                        ctx.response.status = HttpStatus.CONFLICT
+                        ctx.response.text("ID_CONFLICT")
+                    } catch (_: DeliveryExpired) {
+                        ctx.response.status = HttpStatus.GONE
+                        ctx.response.text("EXPIRED")
+                    } catch (_: IllegalArgumentException) {
+                        ctx.response.status = HttpStatus.BAD_REQUEST
+                        ctx.response.text("INVALID")
+                    }
+                }
                 if (async != null) for (operation in listOf("accept", "result")) post("/async/$operation") { ctx ->
                     if (ctx.request.headers["Authorization"] != auth) {
                         ctx.response.status = HttpStatus.UNAUTHORIZED

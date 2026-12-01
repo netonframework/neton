@@ -67,10 +67,12 @@ def database(role):
         if role == "migration":
             sql((ROOT / "neton-durable/sql/postgresql/V005__migration_batches.sql").read_text())
             sql((ROOT / "neton-durable/sql/postgresql/V011__migration_batch_bindings.sql").read_text())
+            sql((ROOT / "neton-durable/sql/postgresql/V014__migration_cutover.sql").read_text())
         if role == "control":
             sql((ROOT / "neton-durable/sql/postgresql/V006__timers_and_commands.sql").read_text())
         if role == "outbox":
             sql((ROOT / "neton-durable/sql/postgresql/V010__keyed_outbox.sql").read_text())
+            sql((ROOT / "neton-durable/sql/postgresql/V013__outbox_dispatch.sql").read_text())
         if saga:
             sql((ROOT / "neton-saga/sql/postgresql/V001__compensation.sql").read_text())
             sql((ROOT / "neton-saga/sql/postgresql/V002__recovery.sql").read_text())
@@ -127,7 +129,8 @@ def stop(proc):
 
 
 def start(stack, binary, role, uri, token, relay_port=None, target="ledger", saga_urls=None, attempts=8,
-          operator=None, auto=False, renew=False, scheduled=False, control=None, async_inbox=False, payload=None, async_reject=False):
+          operator=None, auto=False, renew=False, scheduled=False, control=None, async_inbox=False, payload=None,
+          async_reject=False, cutover=None):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -138,6 +141,12 @@ def start(stack, binary, role, uri, token, relay_port=None, target="ledger", sag
     env = dict(os.environ, DC03_ROLE=role, DC03_TOKEN=token, DC03_DB=uri, DC03_PORT=str(port), DC03_TARGET=target,
                DC03_URL=f"http://127.0.0.1:{relay_port}/receive")
     env.update({"DC03_SAGA_" + name.upper(): url for name, url in (saga_urls or {}).items()})
+    env.pop("DC03_OUTBOX_PEER", None)
+    if role == "outbox" and relay_port is not None:
+        env["DC03_OUTBOX_PEER"] = f"http://127.0.0.1:{relay_port}/outbox/receive"
+    for name in ("RESOURCE", "PEER"):
+        env.pop("DC03_MIGRATION_" + name, None)
+    env.update({"DC03_MIGRATION_" + name: value for name, value in (cutover or {}).items()})
     env["DC03_SAGA_ATTEMPTS"] = str(attempts)
     env["DC03_SAGA_AUTO"] = str(int(auto))
     env["DC03_SAGA_RENEW"] = str(int(renew))

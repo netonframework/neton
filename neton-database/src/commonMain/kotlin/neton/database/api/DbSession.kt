@@ -2,7 +2,10 @@ package neton.database.api
 
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.withContext
+import neton.database.adapter.sqlx.SqlxDbContext
 import neton.database.sql.Dialect
+import kotlin.concurrent.atomics.AtomicBoolean
+import kotlin.concurrent.atomics.ExperimentalAtomicApi
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
 
@@ -31,6 +34,24 @@ internal interface DbTransactionRunner {
     suspend fun <R> run(block: suspend (DbSession) -> R): R
 }
 
+/** Framework-only SPI for checking a Neton-owned transaction without exposing its session. */
+@RequiresOptIn
+@Retention(AnnotationRetention.BINARY)
+@Target(AnnotationTarget.FUNCTION)
+annotation class DbTransactionBridgeApi
+
+/** Compare by reference. Null means no transaction; unsupported and foreign contexts fail closed. */
+@DbTransactionBridgeApi
+suspend fun DbContext.transactionIdentity(): Any? =
+    (this as? SqlxDbContext ?: error("Transaction bridge requires a Neton database context"))
+        .transactionIdentity()
+
+internal suspend fun DbSessionProvider.transactionIdentity(): Any? {
+    val scope = currentCoroutineContext()[TransactionSession] ?: return null
+    check(current() === scope.session) { "Transaction bridge requires the active database session" }
+    return scope.session.identity
+}
+
 /** Shared coroutine-scoping behavior used by every database adapter. */
 internal class CoroutineDbSessionProvider(
     private val root: DbSession,
@@ -39,17 +60,22 @@ internal class CoroutineDbSessionProvider(
     override val dialect: Dialect get() = root.dialect
 
     override suspend fun current(): DbSession =
-        currentCoroutineContext()[TransactionSession]?.session ?: root
+        ownedSession() ?: root
 
-    override suspend fun inTransaction(): Boolean =
-        currentCoroutineContext()[TransactionSession] != null
+    override suspend fun inTransaction(): Boolean = ownedSession() != null
+
+    private suspend fun ownedSession(): ScopedDbSession? {
+        val scope = currentCoroutineContext()[TransactionSession] ?: return null
+        check(scope.provider === this) { "Cannot use another database resource inside an active transaction" }
+        return scope.session.also { it.requireActive() }
+    }
 
     override suspend fun <R> transaction(block: suspend () -> R): R {
-        if (currentCoroutineContext()[TransactionSession] != null) return block()
+        if (ownedSession() != null) return block()
         return transactions.run { transactionSession ->
             val scoped = ScopedDbSession(transactionSession)
             try {
-                withContext(TransactionSession(scoped)) { block() }
+                withContext(TransactionSession(this, scoped)) { block() }
             } finally {
                 scoped.close()
             }
@@ -57,30 +83,33 @@ internal class CoroutineDbSessionProvider(
     }
 }
 
+@OptIn(ExperimentalAtomicApi::class)
 private class ScopedDbSession(
     private val delegate: DbSession,
 ) : DbSession {
-    private var active = true
+    private val active = AtomicBoolean(true)
+    val identity = Any()
 
     override val dialect: Dialect get() = delegate.dialect
 
     override suspend fun query(sql: String, params: Map<String, Any?>): List<Row> {
-        check(active) { "Transaction session is no longer active" }
+        requireActive()
         return delegate.query(sql, params)
     }
 
     override suspend fun execute(sql: String, params: Map<String, Any?>): Long {
-        check(active) { "Transaction session is no longer active" }
+        requireActive()
         return delegate.execute(sql, params)
     }
 
-    fun close() {
-        active = false
-    }
+    fun requireActive() = check(active.load()) { "Transaction session is no longer active" }
+
+    fun close() = active.store(false)
 }
 
 private class TransactionSession(
-    val session: DbSession,
+    val provider: CoroutineDbSessionProvider,
+    val session: ScopedDbSession,
 ) : AbstractCoroutineContextElement(TransactionSession) {
     companion object Key : CoroutineContext.Key<TransactionSession>
 }

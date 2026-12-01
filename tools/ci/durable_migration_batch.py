@@ -1,4 +1,4 @@
-"""DC-34/DC-50/DC-53 target transaction: Neton HTTP and PostgreSQL crash/replay."""
+"""Durable migration: Neton HTTP and PostgreSQL batch/cutover crash and replay."""
 import argparse
 import hashlib
 import http.client
@@ -208,9 +208,134 @@ def controller_recovery(binary):
         print("DC-46/DC-47/DC-49 target PASS: bounded gate, valid locked batch survives expiry, old token fenced, no automatic activation")
 
 
+def cross_db_cutover(binary):
+    with ExitStack() as stack:
+        auth = secrets.token_hex(32)
+        source, source_sql = stack.enter_context(database("migration"))
+        target_a, sql_a = stack.enter_context(database("migration"))
+        target_b, sql_b = stack.enter_context(database("migration"))
+        plan = dict(migration="plan", planDigest="a" * 64, sourceResource="origin", sourceEpoch=7,
+                    targetResource="dest-a", targetIncarnation="aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa",
+                    targetEpoch=8, sourceSnapshotDigest=hashlib.sha256(b"frozen origin").hexdigest())
+        other = dict(plan, planDigest="b" * 64, targetResource="dest-b",
+                     targetIncarnation="bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb")
+        digest = hashlib.sha256(b"verified imported manifest").hexdigest()
+
+        def provision(sql, local, identity):
+            sql("""
+                INSERT INTO nd_migration_control(resource_id,migration_id,plan_digest,controller_token,controller_until,phase)
+                VALUES (:'local',:'migration',:'planDigest','controller',clock_timestamp()+interval '1 hour','FROZEN');
+                INSERT INTO nd_migration_cutover(resource_id,migration_id,source_resource,source_epoch,target_resource,
+                    target_incarnation,target_epoch,source_snapshot_digest)
+                VALUES (:'local',:'migration',:'sourceResource',:'sourceEpoch',:'targetResource',
+                    :'targetIncarnation',:'targetEpoch',:'sourceSnapshotDigest');
+            """, local=local, **identity)
+
+        def launch(uri, local, peer=None):
+            config = {"RESOURCE": local}
+            if peer is not None:
+                config["PEER"] = f"http://127.0.0.1:{peer}"
+            return start(stack, binary, "migration", uri, auth, cutover=config)
+
+        def body(identity=plan, token="controller", manifest=digest):
+            return json.dumps(dict(plan=identity, token=token, version=1, digest=manifest)).encode()
+
+        def call(port, op, payload=None):
+            return request(port, f"/migration/cutover/{op}", body() if payload is None else payload, auth)
+
+        provision(source_sql, "origin", plan)
+        provision(sql_a, "dest-a", plan)
+        provision(sql_b, "dest-b", other)
+        # Stop just before the source transaction publishes retirement.
+        source_sql("""
+            CREATE TRIGGER hold_retirement BEFORE UPDATE OF phase ON nd_migration_control
+            FOR EACH ROW WHEN (NEW.phase='RETIRED') EXECUTE FUNCTION hold_migration_commit();
+        """)
+        _, reserve_a = launch(target_a, "dest-a")
+        _, reserve_b = launch(target_b, "dest-b")
+        _, origin_a = launch(source, "origin", reserve_a)
+        _, origin_b = launch(source, "origin", reserve_b)
+        worker, dest_a = launch(target_a, "dest-a", origin_a)
+        _, dest_b = launch(target_b, "dest-b", origin_b)
+        status, reservation = call(reserve_b, "reservation", body(other))
+        expect(status, 200)
+        expect(json.loads(reservation), other)
+        expect(call(dest_a, "activate"), (409, b"CONFLICT"))
+        expect(call(origin_a, "retirement"), (404, b"NOT_FOUND"))
+        expect(call(origin_a, "retire"), (409, b"CONFLICT"))  # No verified source snapshot.
+        expect(request(origin_a, "/migration/verify", f"controller|0|{plan['sourceSnapshotDigest']}", auth),
+               (200, b"VERIFIED"))
+        expect(request(dest_a, "/migration/batch", "controller|copy|0|0|1|imported", auth)[0], 200)
+        expect(request(dest_a, "/migration/verify", f"controller|1|{digest}", auth), (200, b"VERIFIED"))
+        expect(request(dest_a, "/migration/activate", f"controller|1|{digest}", auth), (409, b"CONFLICT"))
+        expect(call(dest_a, "activate"), (409, b"CONFLICT"))  # Verified target alone cannot open.
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with hold_table(source_sql, "migration_commit_gate") as blocked:
+                pending = pool.submit(call, origin_a, "retire")
+                blocked(1)
+                expect(call(origin_b, "retire", body(other)), (409, b"CONFLICT"))
+                expect(call(origin_a, "retirement"), (404, b"NOT_FOUND"))
+                expect(call(dest_a, "activate"), (409, b"CONFLICT"))
+                expect(source_sql("SELECT count(*) FROM nd_migration_retirement;"), "0")
+            status, receipt_wire = pending.result()
+        expect(status, 200)
+        retirement = json.loads(receipt_wire)
+        expect(retirement["plan"], plan)
+        expect(source_sql("SELECT receipt_id::text FROM nd_migration_retirement;"), retirement["receiptId"])
+        expect(call(origin_b, "retire", body(other)), (409, b"CONFLICT"))
+        expect(call(dest_b, "activate", body(other)), (409, b"CONFLICT"))
+        expect(call(dest_a, "activate", body(manifest="f" * 64)), (409, b"CONFLICT"))
+        expect(call(dest_a, "activate", body(dict(plan, targetIncarnation=other["targetIncarnation"]))),
+               (409, b"CONFLICT"))
+
+        # Drop the response after a PostgreSQL witness sees the original activation receipt and local effect.
+        payload = body()
+        with socket.create_connection(("127.0.0.1", dest_a), timeout=10) as conn:
+            head = (f"POST /migration/cutover/activate HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {auth}\r\n"
+                    f"Content-Type: application/json\r\nContent-Length: {len(payload)}\r\nConnection: close\r\n\r\n").encode()
+            conn.sendall(head + payload)
+            deadline = time.monotonic() + 7
+            while True:
+                activation = sql_a("""
+                    SELECT a.receipt_id,a.retirement_id FROM nd_migration_activation a
+                    JOIN nd_migration_control c USING (resource_id,migration_id)
+                    WHERE c.phase='ACTIVATED' AND EXISTS (SELECT 1 FROM fixture_import WHERE value='opened');
+                """)
+                if activation:
+                    break
+                if time.monotonic() >= deadline:
+                    raise AssertionError("target activation did not commit atomically")
+                time.sleep(.03)
+            worker.kill()
+            worker.wait(timeout=5)
+
+        sql_a("UPDATE nd_migration_control SET controller_until=clock_timestamp() WHERE resource_id='dest-a';")
+        _, dest_a = launch(target_a, "dest-a")  # No source round trip is needed to recover original receipt.
+        status, original = call(dest_a, "activation", body(token=""))
+        expect(status, 200)
+        receipt = json.loads(original)
+        expect(receipt, dict(plan=plan, retirementId=retirement["receiptId"], receiptId=activation.split("|")[0],
+                             manifestVersion=1, manifestDigest=digest))
+        expect(activation.split("|")[1], retirement["receiptId"])
+        expect(call(dest_a, "activate"), (200, original))
+        expect(call(dest_a, "activation", body(manifest="f" * 64)), (409, b"CONFLICT"))
+        expect(call(origin_b, "retire", body(other)), (409, b"CONFLICT"))
+        expect(call(origin_a, "retirement"), (200, receipt_wire))
+        expect(request(origin_a, "/migration/takeover", "controller", auth), (409, b"CONFLICT"))
+        expect(request(origin_a, "/migration/batch", "controller|late|0|0|1|late", auth), (409, b"CONFLICT"))
+        expect(request(dest_a, "/migration/batch", "controller|late|1|1|2|late", auth), (409, b"CONFLICT"))
+        expect(source_sql("SELECT phase FROM nd_migration_control WHERE resource_id='origin';"), "RETIRED")
+        expect(sql_a("SELECT value FROM fixture_import ORDER BY source_id;"), "opened\nimported")
+        expect(sql_b("SELECT phase FROM nd_migration_control WHERE resource_id='dest-b';"), "FROZEN")
+        expect(sql_b("SELECT count(*) FROM nd_migration_activation;"), "0")
+        print("DC-48 cutover PASS: one destination, source stays retired, original activation recovered after response loss")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     binary = parser.parse_args().binary.resolve(strict=True)
     run(binary)
     controller_recovery(binary)
+    cross_db_cutover(binary)

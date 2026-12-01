@@ -68,6 +68,7 @@ interface DbContext {
      *
      * 给「必须与业务写入同事务」的操作做前置断言用（如事务性 outbox 的 append）：
      * 在事务外执行会立即提交，随后业务失败也收不回来，而这类错误在测试里几乎不会暴露。
+     * A foreign Neton transaction scope is rejected, not treated as permission to open another connection.
      */
     suspend fun inTransaction(): Boolean
 

@@ -12,6 +12,7 @@ kotlin {
     mingwX64()
     sourceSets.commonMain.dependencies {
         api(project(":neton-database"))
+        api(project(":neton-http"))
         implementation(libs.kotlinx.serialization.json)
     }
 }
