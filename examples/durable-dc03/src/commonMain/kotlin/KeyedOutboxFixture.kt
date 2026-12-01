@@ -1,11 +1,13 @@
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import neton.core.Neton
@@ -18,7 +20,9 @@ import neton.durable.OutboxDispatcher
 import neton.durable.OutboxHttpPeer
 import neton.durable.OutboxHttpRoute
 import neton.durable.OutboxAdmissionRejected
+import neton.durable.OutboxMigrationGate
 import neton.durable.OutboxScope
+import neton.durable.OutboxTransport
 import neton.durable.OutboxWriter
 import neton.durable.OutboxWriterUnavailable
 import neton.durable.Submission
@@ -45,6 +49,21 @@ private data class OutboxInput(
 
 private class FixtureOutboxRollback : RuntimeException()
 
+private class OutboxRelayWitness(private val db: DbContext) : DbContext by db {
+    val decodedReceipt = CompletableDeferred<String>()
+    val nextTurn = CompletableDeferred<String>()
+    private val settlement = CompletableDeferred<Unit>()
+
+    override suspend fun <R> transaction(block: suspend DbContext.() -> R): R {
+        val result = db.transaction(block)
+        // After decoding proof, observe both the settlement and the next claim transaction return.
+        if (decodedReceipt.isCompleted && !nextTurn.isCompleted && !settlement.complete(Unit)) {
+            nextTurn.complete(decodedReceipt.await())
+        }
+        return result
+    }
+}
+
 private suspend fun rejectOutboxMisuse(message: String, attempt: suspend () -> Unit) {
     try {
         attempt()
@@ -56,29 +75,62 @@ private suspend fun rejectOutboxMisuse(message: String, attempt: suspend () -> U
 }
 
 internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db: DbContext) {
+    val writer = OutboxWriter("outbox-fixture", 1)
     fun client(caller: String = "orders", tenant: String = "local", generation: Long = 1) =
-        DurableClient(db, OutboxScope("dc03", tenant, caller), OutboxWriter("outbox-fixture", generation))
+        DurableClient(db, OutboxScope("dc03", tenant, caller), writer.copy(generation = generation))
     val outbox = client()
     val alternateCaller = client(caller = "other")
     val alternateTenant = client(tenant = "other")
     val nextRoute = client(generation = 2)
     val peerUrl = getEnv("DC03_OUTBOX_PEER")
+    val drainFixture = getEnv("DC03_OUTBOX_DRAIN") == "1"
+    val witness = if (drainFixture && peerUrl != null) OutboxRelayWitness(db) else null
     val httpClient = peerUrl?.let { HttpClient.create {} }
     var relay: Job? = null
 
     try { Neton.run(args) {
         http { this.port = port }
         if (httpClient != null) onStart {
-            val transport = NetonHttpOutboxTransport(httpClient,
+            val httpTransport = NetonHttpOutboxTransport(httpClient,
                 mapOf(OutboxHttpRoute("notifications", "ledger") to OutboxHttpPeer(checkNotNull(peerUrl), auth)))
+            val transport = if (witness == null) httpTransport else OutboxTransport { event ->
+                httpTransport.deliver(event)?.also { witness.decodedReceipt.complete(it.receiptId) }
+            }
             relay = CoroutineScope(Dispatchers.Default).launch {
-                OutboxDispatcher(db, OutboxWriter("outbox-fixture", 1), transport, concurrency = 1,
-                    pollMillis = 25, sendMillis = 2_000, leaseMillis = 10_000,
-                    initialBackoffMillis = 750, maxBackoffMillis = 3_000).run()
+                OutboxDispatcher(witness ?: db, writer, transport, concurrency = 1,
+                    pollMillis = 25, sendMillis = if (drainFixture) 60_000 else 2_000,
+                    leaseMillis = if (drainFixture) 120_000 else 10_000,
+                    initialBackoffMillis = 750, maxBackoffMillis = 3_000,
+                    onWorkerFailure = { witness?.nextTurn?.complete("WORKER_FAILED") }).run()
             }
         }
         routing {
             get("/ready") { it.response.text("outbox") }
+            if (drainFixture) {
+                val gate = OutboxMigrationGate(db, writer)
+                val nextGate = OutboxMigrationGate(db, writer.copy(generation = 2))
+                for (op in listOf("drain", "freeze", "drain-next", "freeze-next", "await-relay")) post("/outbox/$op") { ctx ->
+                    if (ctx.request.headers["Authorization"] != auth) {
+                        ctx.response.status = HttpStatus.UNAUTHORIZED
+                        ctx.response.text("unauthorized")
+                    } else try {
+                        val selected = if (op.endsWith("-next")) nextGate else gate
+                        val result = when (op) {
+                            "drain", "drain-next" -> selected.beginDrain(Json.decodeFromString<Long>(ctx.request.text())).toString()
+                            "freeze", "freeze-next" -> selected.freeze().toString()
+                            else -> withTimeoutOrNull(8_000) { witness?.nextTurn?.await() }
+                        }
+                        if (result == null) ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                        ctx.response.text(result ?: "UNOBSERVED")
+                    } catch (_: OutboxWriterUnavailable) {
+                        ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                        ctx.response.text("UNKNOWN")
+                    } catch (_: IllegalArgumentException) {
+                        ctx.response.status = HttpStatus.BAD_REQUEST
+                        ctx.response.text("INVALID")
+                    }
+                }
+            }
             for (op in listOf("submit", "submit-other", "find", "find-other", "find-tenant", "find-next",
                 "join", "rollback", "misuse")) post("/outbox/$op") { ctx ->
                 if (ctx.request.headers["Authorization"] != auth) {

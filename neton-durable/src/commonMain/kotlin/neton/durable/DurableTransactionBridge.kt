@@ -67,10 +67,10 @@ internal class DurableTransactionBridge(private val db: DbContext, private val w
         check(settings.size == 3) { "Outbox requires transaction-local timeout settings" }
         check(settings.all { it.string("isolation") == "read committed" }) { "Outbox requires READ COMMITTED" }
         val binding = fetchAll("""
-            SELECT resource_id, generation, writable FROM nd_outbox_writer
+            SELECT resource_id, generation, writable, drain_deadline IS NOT NULL AS draining FROM nd_outbox_writer
             WHERE singleton FOR ${if (write) "UPDATE" else "SHARE"}
         """.trimIndent()).singleOrNull()
-        if (binding == null || !binding.boolean("writable") ||
+        if (binding == null || !binding.boolean("writable") || (write && binding.boolean("draining")) ||
             binding.string("resource_id") != writer.resourceId || binding.long("generation") != writer.generation) {
             throw OutboxWriterUnavailable()
         }

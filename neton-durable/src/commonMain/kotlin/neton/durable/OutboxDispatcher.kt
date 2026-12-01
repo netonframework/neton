@@ -13,6 +13,7 @@ import neton.database.api.DbContext
 import neton.database.sql.PostgresDialect
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.random.Random
+import kotlin.time.TimeSource
 
 /** Immutable Neton EVENT/NONE envelope. The transport must use a trusted route, never interpret destination as a URL. */
 @Serializable
@@ -67,7 +68,7 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
     suspend fun run() {
         check(!db.inTransaction()) { "Outbox dispatch must not join a caller transaction" }
         // Fail early for a missing or incorrectly installed schema, before accepting worker traffic.
-        db.fetchAll("SELECT o.lease_until,w.dispatch_limit FROM nd_outbox o CROSS JOIN nd_outbox_writer w LIMIT 0")
+        db.fetchAll("SELECT o.lease_until,w.dispatch_limit,w.drain_deadline FROM nd_outbox o CROSS JOIN nd_outbox_writer w LIMIT 0")
         coroutineScope {
             repeat(concurrency) {
                 launch {
@@ -101,7 +102,8 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
         """.trimIndent())
         return fetchAll("""
             SELECT dispatch_limit FROM nd_outbox_writer WHERE singleton AND writable AND resource_id=:resource
-              AND generation=:generation FOR ${if (claim) "UPDATE SKIP LOCKED" else "SHARE"}
+              AND generation=:generation ${if (claim) "AND drain_deadline IS NULL" else ""}
+              FOR ${if (claim) "UPDATE SKIP LOCKED" else "SHARE"}
         """.trimIndent(), binding).singleOrNull()?.int("dispatch_limit")
     }
 
@@ -144,7 +146,18 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
     private suspend fun dispatchOne(): Boolean {
         check(!db.inTransaction()) { "Outbox dispatch must not join a caller transaction" }
         val claim = claim() ?: return false
-        val ack = withTimeoutOrNull(sendMillis) { transport.deliver(claim.event) }
+        val key = mapOf("message" to claim.event.identity.messageId, "token" to claim.token)
+        val beforeAuthorization = TimeSource.Monotonic.markNow()
+        val budget = db.fetchAll("""
+            SELECT floor(extract(epoch FROM (LEAST(o.lease_until,w.drain_deadline,
+                to_timestamp(o.accept_until))-clock_timestamp()))*1000)::bigint AS millis
+            FROM nd_outbox o CROSS JOIN nd_outbox_writer w WHERE w.singleton AND w.writable
+              AND w.resource_id=:resource AND w.generation=:generation
+              AND o.message_id=CAST(:message AS uuid) AND o.lease_token=CAST(:token AS uuid)
+        """.trimIndent(), binding + key).singleOrNull()?.long("millis") ?: return true
+        val permitted = (budget - beforeAuthorization.elapsedNow().inWholeMilliseconds).coerceAtMost(sendMillis)
+        if (permitted <= 0) return true
+        val ack = withTimeoutOrNull(permitted) { transport.deliver(claim.event) }
         val valid = ack?.takeIf {
             it.identity == claim.event.identity && it.resultVersion == 1 && it.receiptId.length in 1..128 &&
                 it.receiptId.all { c -> c in '!'..'~' } && it.state in setOf("RECEIVED", "SUCCEEDED", "FAILED")
@@ -154,7 +167,6 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
         val jitter = Random.nextLong(cap / 2, cap + 1)
         db.transaction {
             if (authoritative(claim = false) == null) return@transaction
-            val key = mapOf("message" to claim.event.identity.messageId, "token" to claim.token)
             if (fetchAll("""
                 SELECT 1 FROM nd_outbox WHERE message_id=CAST(:message AS uuid) AND lease_token=CAST(:token AS uuid) FOR UPDATE
             """.trimIndent(), key).isEmpty()) return@transaction
@@ -166,6 +178,8 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
                     next_attempt_at=clock_timestamp()+CAST(:delay AS bigint)*interval '1 millisecond',
                     last_outcome=CASE WHEN CAST(:receipt AS text) IS NULL THEN 'UNCONFIRMED' ELSE NULL END
                 WHERE message_id=CAST(:message AS uuid) AND lease_token=CAST(:token AS uuid) AND lease_until>clock_timestamp()
+                  AND EXISTS (SELECT 1 FROM nd_outbox_writer WHERE singleton AND
+                    (drain_deadline IS NULL OR drain_deadline>clock_timestamp()))
             """.trimIndent(), key + mapOf("receipt" to valid?.receiptId, "attempts" to maxAttempts, "delay" to jitter))
         }
         return true

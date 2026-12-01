@@ -1,0 +1,187 @@
+"""Outbox migration gate with real PostgreSQL and an independently committed HTTP receipt."""
+
+import json
+import secrets
+import sys
+import threading
+from concurrent.futures import Future
+from contextlib import ExitStack
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+from durable_dc03 import database, expect, request, start
+
+
+def hold_receipt(stack, receiver, recv_sql, token):
+    committed = Future()
+    release = threading.Event()
+
+    class Relay(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_POST(self):
+            try:
+                expect(committed.done(), False)
+                expect(self.path, "/outbox/receive")
+                expect(self.headers["Authorization"], "Bearer " + token)
+                wire = self.rfile.read(int(self.headers["Content-Length"]))
+                status, reply = request(receiver, self.path, wire, token)
+                expect(status, 200)
+                identity = json.loads(wire)["identity"]
+                receipt = json.loads(reply)
+                expect(receipt["identity"], identity)
+                # Confirm the receiver's commit on an independent connection before releasing the proof.
+                expect(recv_sql("SELECT receipt_id::text FROM nd_dc03_inbox WHERE message_id=:'id';",
+                                id=identity["messageId"]), receipt["receiptId"])
+                expect(recv_sql("SELECT balance,applies FROM ledger;"), "7|1")
+                committed.set_result(receipt)
+                if not release.wait(50):
+                    raise AssertionError("test did not release the committed receipt")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(reply)))
+                self.end_headers()
+                self.wfile.write(reply)
+            except Exception as error:
+                if not committed.done():
+                    committed.set_exception(error)
+                raise
+
+    proxy = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), Relay))
+    thread = threading.Thread(target=proxy.serve_forever, daemon=True)
+    thread.start()
+    stack.callback(thread.join, 5)
+    stack.callback(proxy.shutdown)
+    return proxy.server_port, committed, release
+
+
+def run_case(binary, *, past_cutoff, freeze_before_receipt=False):
+    with ExitStack() as stack:
+        send_uri, send_sql = stack.enter_context(database("outbox"))
+        recv_uri, recv_sql = stack.enter_context(database("receiver"))
+        token = secrets.token_hex(32)
+        _, receiver = start(stack, binary, "receiver", recv_uri, token)
+        proxy_port, committed, release = hold_receipt(stack, receiver, recv_sql, token)
+        send_sql("UPDATE nd_outbox_writer SET dispatch_limit=1;")
+        worker, sender = start(stack, binary, "outbox", send_uri, token, proxy_port, outbox_drain=True)
+        stack.callback(release.set)
+
+        def post(op, body=""):
+            return request(sender, "/outbox/" + op, body, token)
+
+        def row(operation_id):
+            return send_sql("""
+                SELECT message_id,operation_id,payload,attempts,delivery_state,
+                       coalesce(receipt_id,'-'),coalesce(last_outcome,'-'),
+                       coalesce(lease_token::text,'-'),coalesce(lease_until::text,'-')
+                FROM nd_outbox WHERE operation_id=:'id';
+            """, id=operation_id).split("|")
+
+        def writer():
+            return send_sql("SELECT writable,coalesce(drain_deadline::text,'-') FROM nd_outbox_writer;")
+
+        expiry = int(send_sql("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint+600;"))
+
+        def produce(op, key, payload="7"):
+            return post(op, json.dumps({"key": key, "payload": payload, "deadline": expiry}))
+
+        status, op_id = produce("join", "in-flight")
+        expect(status, 200)
+        receipt = committed.result(timeout=15)
+        op_id = op_id.decode()
+        message_id = receipt["identity"]["messageId"]
+        expect(receipt["identity"]["invocationId"], op_id)
+        leased = row(op_id)
+        expect(leased[:7], [message_id, op_id, "7", "1", "LEASED", "-", "-"])
+        expect([value != "-" for value in leased[7:]], [True, True])
+
+        # Leave another due message behind the held receipt to expose any post-drain claim.
+        status, ready_id = produce("submit", "still-ready", "11")
+        expect(status, 200)
+        ready_id = ready_id.decode()
+        ready = row(ready_id)
+        expect(ready[1:], [ready_id, "11", "0", "READY", "-", "-", "-", "-"])
+
+        expect(request(sender, "/outbox/drain", "60000"), (401, b"unauthorized"))
+        expect(request(sender, "/outbox/freeze", "", "wrong-token"), (401, b"unauthorized"))
+        expect(post("freeze"), (503, b"UNKNOWN"))
+        expect(post("drain-next", "60000"), (503, b"UNKNOWN"))
+        expect(writer(), "t|-")
+        clock_ms = "SELECT floor(extract(epoch FROM clock_timestamp())*1000)::bigint;"
+        before = int(send_sql(clock_ms))
+        status, deadline = post("drain", "60000")
+        after = int(send_sql(clock_ms))
+        expect(status, 200)
+        expect(before <= int(deadline) - 60_000 <= after, True)
+        draining = writer()
+        expect(draining.startswith("t|"), True)
+        expect(send_sql("""
+            SELECT drain_deadline > clock_timestamp()
+               AND abs(extract(epoch FROM drain_deadline)*1000 - :'deadline'::bigint) < 1
+            FROM nd_outbox_writer;
+        """, deadline=deadline.decode()), "t")
+        expect(post("drain", "30000"), (200, deadline))
+        expect(post("freeze-next"), (503, b"UNKNOWN"))
+        expect(post("freeze"), (200, b"false"))
+        expect(writer(), draining)
+        expect(row(op_id), leased)
+
+        expect(produce("join", "rejected-join"), (503, b"UNKNOWN"))
+        expect(produce("submit", "rejected-submit"), (503, b"UNKNOWN"))
+        expect(send_sql("SELECT submission_key FROM outbox_fixture_business;"), "in-flight")
+        expect(send_sql("SELECT submission_key FROM nd_submission ORDER BY submission_key;"), "in-flight\nstill-ready")
+        expect(send_sql("SELECT count(*) FROM nd_outbox;"), "2")
+
+        if past_cutoff:
+            # Advance only the gate clock boundary: the abandoned token was still live at freeze.
+            cutoff = send_sql("""
+                UPDATE nd_outbox_writer SET drain_deadline=clock_timestamp()-interval '1 millisecond'
+                RETURNING drain_deadline::text;
+            """)
+            expect(send_sql("SELECT lease_until > clock_timestamp() FROM nd_outbox WHERE operation_id=:'id';",
+                            id=op_id), "t")
+            settled = leased[:4] + ["RETRY_WAIT", "-", "UNCONFIRMED", "-", "-"]
+            if freeze_before_receipt:
+                expect(post("freeze"), (200, b"true"))
+                expect(writer(), f"f|{cutoff}")
+                expect(row(op_id), settled)
+        else:
+            settled = leased[:4] + ["HANDED_OFF", receipt["receiptId"], "-", "-", "-"]
+
+        # The endpoint only answers after the sender decoded the real proof, returned from
+        # settlement, and completed another claim transaction on the same worker.
+        release.set()
+        expect(post("await-relay"), (200, receipt["receiptId"].encode()))
+        expect(row(op_id), leased if past_cutoff and not freeze_before_receipt else settled)
+        expect(row(ready_id), ready)
+        if not past_cutoff:
+            expect(writer(), draining)
+            expect(post("freeze"), (200, b"true"))
+            expect(writer(), "f" + draining[1:])
+        elif not freeze_before_receipt:
+            expect(writer(), f"t|{cutoff}")
+            expect(post("freeze"), (200, b"true"))
+            expect(writer(), f"f|{cutoff}")
+        frozen = writer()
+        expect(post("freeze"), (200, b"true"))
+        expect(post("freeze-next"), (503, b"UNKNOWN"))
+        expect(post("drain-next", "30000"), (503, b"UNKNOWN"))
+        expect(writer(), frozen)
+        expect(row(op_id), settled)
+        expect(row(ready_id), ready)
+        expect(worker.poll(), None)
+        expect(recv_sql("SELECT balance,applies FROM ledger;"), "7|1")
+        expect(recv_sql("SELECT count(*) FROM nd_dc03_inbox;"), "1")
+
+
+def run(binary):
+    run_case(binary, past_cutoff=False)
+    print("Outbox migration PASS: draining rejects producers and claims, but accepts in-flight proof before cutoff")
+    run_case(binary, past_cutoff=True)
+    run_case(binary, past_cutoff=True, freeze_before_receipt=True)
+    print("Outbox migration PASS: cutoff fences old workers even before freeze; freeze preserves unresolved delivery")
+
+
+if __name__ == "__main__":
+    run(Path(sys.argv[1]).resolve(strict=True))

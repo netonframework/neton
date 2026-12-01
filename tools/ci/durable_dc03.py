@@ -73,6 +73,7 @@ def database(role):
         if role == "outbox":
             sql((ROOT / "neton-durable/sql/postgresql/V010__keyed_outbox.sql").read_text())
             sql((ROOT / "neton-durable/sql/postgresql/V013__outbox_dispatch.sql").read_text())
+            sql((ROOT / "neton-durable/sql/postgresql/V015__outbox_drain.sql").read_text())
         if saga:
             sql((ROOT / "neton-saga/sql/postgresql/V001__compensation.sql").read_text())
             sql((ROOT / "neton-saga/sql/postgresql/V002__recovery.sql").read_text())
@@ -130,7 +131,7 @@ def stop(proc):
 
 def start(stack, binary, role, uri, token, relay_port=None, target="ledger", saga_urls=None, attempts=8,
           operator=None, auto=False, renew=False, scheduled=False, control=None, async_inbox=False, payload=None,
-          async_reject=False, cutover=None):
+          async_reject=False, cutover=None, outbox_drain=False):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -144,6 +145,7 @@ def start(stack, binary, role, uri, token, relay_port=None, target="ledger", sag
     env.pop("DC03_OUTBOX_PEER", None)
     if role == "outbox" and relay_port is not None:
         env["DC03_OUTBOX_PEER"] = f"http://127.0.0.1:{relay_port}/outbox/receive"
+    env["DC03_OUTBOX_DRAIN"] = str(int(outbox_drain))
     for name in ("RESOURCE", "PEER"):
         env.pop("DC03_MIGRATION_" + name, None)
     env.update({"DC03_MIGRATION_" + name: value for name, value in (cutover or {}).items()})
