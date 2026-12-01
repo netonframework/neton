@@ -1,4 +1,4 @@
-"""DC-50 target transaction: real Neton HTTP and PostgreSQL crash/replay."""
+"""DC-34/DC-50/DC-53 target transaction: Neton HTTP and PostgreSQL crash/replay."""
 import argparse
 import hashlib
 import http.client
@@ -29,7 +29,12 @@ def run(binary):
                 FROM nd_migration_control;
             """)
 
-        first = "controller|first|0|0|1|one"
+        def copy(value):
+            status, body = call("copy", f"controller|{value}")
+            expect(status, 200)
+            return body.decode()
+
+        first = "controller|first|0|0|1|one||legacy-a|message-a:42"
         initial = "0|0|-|FROZEN|0|0"
         expect(request(port, "/migration/batch", first), (401, b"unauthorized"))
         with ThreadPoolExecutor(max_workers=1) as pool:
@@ -46,6 +51,7 @@ def run(binary):
                 else:
                     raise AssertionError("uncommitted receipt escaped the target")
         expect(snapshot(), initial)
+        expect(sql("SELECT count(*) FROM nd_migration_mapping;"), "0")
 
         _, port = start(stack, binary, "migration", uri, auth)
         second_worker, other_port = start(stack, binary, "migration", uri, auth)
@@ -64,13 +70,20 @@ def run(binary):
         receipt = json.loads(original)
         expect(receipt["receiptId"], sql("SELECT receipt_id::text FROM nd_migration_batch WHERE batch_id='first';"))
         expect(snapshot(), "1|1|-|FROZEN|1|1")
-        expect(call("batch", "controller|first|0|0|1|changed"), (409, b"CONFLICT"))
+        first_target = sql("SELECT target_id::text FROM nd_migration_mapping WHERE source_resource='legacy-a';")
+        if not first_target:
+            raise AssertionError("first mapping did not commit")
+        expect(call("batch", "controller|first|0|0|1|changed||legacy-a|message-a:42"), (409, b"CONFLICT"))
         digest_one = hashlib.sha256(b"1:one").hexdigest()
         expect(call("verify", f"controller|1|{digest_one}"), (200, b"VERIFIED"))
         expect(snapshot(), "1|1|1|FROZEN|1|1")
 
         # Deliberately never consume the HTTP response. Prove the commit via PostgreSQL, then kill and restart the endpoint.
-        second = b"controller|second|1|1|2|two"
+        wrong_key = copy("wrong")
+        expect(call("batch", f"controller|second|1|1|2|two|{wrong_key}|legacy-b|message-b:42"), (409, b"CONFLICT"))
+        expect(snapshot(), "1|1|1|FROZEN|1|1")
+        winning_key = copy("two")
+        second = f"controller|second|1|1|2|two|{winning_key}|legacy-b|message-b:42".encode()
         with socket.create_connection(("127.0.0.1", other_port), timeout=10) as conn:
             head = (f"POST /migration/batch HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {auth}\r\n"
                     f"Content-Length: {len(second)}\r\nConnection: close\r\n\r\n").encode()
@@ -80,24 +93,61 @@ def run(binary):
                 if time.monotonic() >= deadline:
                     raise AssertionError("second commit not visible as a single checkpoint")
                 time.sleep(.03)
+            second_target = sql("SELECT target_id::text FROM nd_migration_mapping WHERE source_resource='legacy-b';")
+            if not second_target or first_target == second_target:
+                raise AssertionError("the two legacy resources did not receive distinct committed IDs")
             second_worker.kill()
             second_worker.wait(timeout=5)
         _, other_port = start(stack, binary, "migration", uri, auth)
-        status, body = call("batch", second, other_port)
+        retry_key = copy("two")
+        if retry_key == winning_key:
+            raise AssertionError("retry did not use a fresh physical object key")
+        retry = f"controller|second|1|1|2|two|{retry_key}|legacy-b|message-b:42"
+        status, body = call("batch", retry, other_port)
         expect(status, 200)
         expect(json.loads(body), {"id": "second", "cursor": 2, "manifestVersion": 2,
-                                  "receiptId": sql("SELECT receipt_id::text FROM nd_migration_batch WHERE batch_id='second';")})
+                                  "receiptId": sql("SELECT receipt_id::text FROM nd_migration_batch WHERE batch_id='second';"),
+                                  "bindings": [{"slot": "body", "tenant": "migration-target", "objectKey": winning_key,
+                                                "digest": hashlib.sha256(b"two").hexdigest(), "sizeBytes": 3}]})
+        expect(call("batch", second, other_port), (200, body))
+        expect(call("batch", retry.replace("|two|", "|changed|")), (409, b"CONFLICT"))
+        expect(sql("""
+            SELECT b.object_key, r.owner='neton-migration:' || m.receipt_id::text
+            FROM nd_migration_batch_payload b JOIN nd_payload_ref r USING (tenant,object_key)
+            JOIN nd_migration_batch m USING (resource_id,migration_id,batch_id);
+        """), f"{winning_key}|t")
+        expect(sql("SELECT count(*) FROM nd_payload_ref;"), "1")
+        sql("UPDATE nd_payload SET retain_until=clock_timestamp(), upload_until=clock_timestamp();")
+        expect(call("collect", "controller"), (200, b"2"))
+        expect(sql("SELECT object_key,value FROM fixture_copy;"), f"{winning_key}|two")
+        expect(sql("SELECT state,count(*) FROM nd_payload GROUP BY state ORDER BY state;"), "DELETED|2\nLIVE|1")
+        expect(call("batch", retry, other_port), (200, body))
+        expect(sql("""
+            SELECT source_resource, source_key, external_idempotency_key, i.external_key, i.value, target_id
+            FROM nd_migration_mapping m JOIN fixture_import i USING (target_id) ORDER BY source_resource;
+        """), f"legacy-a|42|message-a:42|message-a:42|one|{first_target}\n"
+              f"legacy-b|42|message-b:42|message-b:42|two|{second_target}")
+        expect(call("batch", "controller|third|2|2|3|two||legacy-b|changed-key:42"), (409, b"CONFLICT"))
+        expect(call("batch", "controller|third|2|2|3|changed||legacy-b|message-b:42"), (409, b"CONFLICT"))
         expect(snapshot(), "2|2|-|FROZEN|2|2")
         expect(call("verify", f"controller|1|{digest_one}"), (409, b"CONFLICT"))
         expect(call("activate", f"controller|1|{digest_one}"), (409, b"CONFLICT"))
         contents = sql("SELECT string_agg(source_id::text || ':' || value,',' ORDER BY source_id) FROM fixture_import;")
         expect(contents, "1:one,2:two")
-        digest = hashlib.sha256(contents.encode()).hexdigest()
+        manifest = sql("""
+            SELECT b.object_key, b.digest, b.size_bytes FROM nd_migration_batch_payload b
+            JOIN fixture_copy c USING (object_key)
+            WHERE b.digest=encode(sha256(convert_to(c.value,'UTF8')),'hex') AND b.size_bytes=octet_length(c.value);
+        """)
+        expect(manifest, f"{winning_key}|{hashlib.sha256(b'two').hexdigest()}|3")
+        digest = hashlib.sha256(f"{contents}|{manifest}|{first_target}|{second_target}".encode()).hexdigest()
         expect(call("verify", f"controller|2|{digest}"), (200, b"VERIFIED"))
         expect(call("activate", f"controller|2|{digest}"), (200, b"ACTIVATED"))
         expect(call("batch", "controller|third|2|2|3|three"), (409, b"CONFLICT"))
         expect(snapshot(), "2|2|2|ACTIVATED|2|2")
         print("DC-50 PASS: no partial checkpoint, concurrent replay, commit recovery, stale manifest cannot activate")
+        print("DC-34 PASS: scoped legacy ID mapping, distinct UUIDs, unchanged external keys, no duplicate import")
+        print("DC-53 PASS: fresh attempt after lost receipt returns original binding, orphan is collected, changed content conflicts")
 
 
 def controller_recovery(binary):

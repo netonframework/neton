@@ -11,7 +11,15 @@ data class MigrationBatch(val id: String, val requestDigest: String, val expecte
     val cursor: Long, val nextCursor: Long)
 
 @Serializable
-data class MigrationBatchReceipt(val id: String, val receiptId: String, val cursor: Long, val manifestVersion: Long)
+data class MigrationPayloadBinding(val slot: String, val tenant: String, val objectKey: String, val digest: String, val sizeBytes: Long)
+
+data class MigrationSourceIdentity(val resource: String, val table: String, val key: String, val consumer: String)
+data class MigrationSourceRecord(val identity: MigrationSourceIdentity, val digest: String, val externalIdempotencyKey: String)
+data class MigrationRecordMapping(val source: MigrationSourceRecord, val targetId: String, val created: Boolean)
+
+@Serializable
+data class MigrationBatchReceipt(val id: String, val receiptId: String, val cursor: Long, val manifestVersion: Long,
+    val bindings: List<MigrationPayloadBinding> = emptyList())
 
 class MigrationBatchConflict : IllegalStateException("Migration batch conflicts with its committed identity or current checkpoint")
 
@@ -20,7 +28,17 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
     init { require(db.dialect is PostgresDialect && resource.length in 1..128) }
 
     /** Caller supplies a canonical digest and bounded local writes; never perform external I/O in [apply]. */
-    suspend fun commit(authority: MigrationAuthority, batch: MigrationBatch, apply: suspend DbContext.() -> Unit): MigrationBatchReceipt {
+    suspend fun commit(authority: MigrationAuthority, batch: MigrationBatch, apply: suspend DbContext.() -> Unit): MigrationBatchReceipt =
+        commit(authority, batch, emptyList(), emptyList()) { apply() }
+
+    /**
+     * [MigrationBatch.requestDigest] includes logical slots/content and source records, not attempt keys.
+     * For a new batch, [attempt] must contain only fresh, managed catalog objects staged after verifying
+     * their immutable bytes (including size). [apply] may import new mappings or reuse existing IDs, but
+     * must preserve external keys and must not perform external I/O. A replay never invokes [apply].
+     */
+    suspend fun commit(authority: MigrationAuthority, batch: MigrationBatch, attempt: List<MigrationPayloadBinding>,
+        records: List<MigrationSourceRecord>, apply: suspend DbContext.(List<MigrationRecordMapping>) -> Unit): MigrationBatchReceipt {
         require(batch.id.length in 1..128 && hash(batch.requestDigest))
         require(batch.cursor >= 0 && batch.nextCursor > batch.cursor && batch.expectedVersion in 0..<Long.MAX_VALUE)
         return controlled(authority) { control ->
@@ -33,23 +51,81 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
                 if (previous.string("request_digest") != batch.requestDigest || previous.long("cursor_before") != batch.cursor ||
                     previous.long("cursor_after") != batch.nextCursor || previous.long("manifest_version") != batch.expectedVersion + 1)
                     throw MigrationBatchConflict()
-                return@controlled MigrationBatchReceipt(batch.id, previous.string("receipt"), previous.long("cursor_after"), previous.long("manifest_version"))
+                val bindings = fetchAll("""
+                    SELECT slot,tenant,object_key::text AS object_key,digest,size_bytes FROM nd_migration_batch_payload
+                    WHERE resource_id=:resource AND migration_id=:migration AND batch_id=:batch
+                """.trimIndent(), query).map { row ->
+                    MigrationPayloadBinding(row.string("slot"), row.string("tenant"), row.string("object_key"),
+                        row.string("digest"), row.long("size_bytes"))
+                }.sortedBy { it.slot }
+                return@controlled MigrationBatchReceipt(batch.id, previous.string("receipt"), previous.long("cursor_after"),
+                    previous.long("manifest_version"), bindings)
             }
             if (control.long("cursor_pos") != batch.cursor || control.long("manifest_version") != batch.expectedVersion)
                 throw MigrationBatchConflict()
+            require(attempt.size <= 100 && attempt.distinctBy { it.slot }.size == attempt.size &&
+                attempt.distinctBy { it.objectKey }.size == attempt.size)
+            require(records.size <= 1000 && records.distinctBy { it.identity }.size == records.size)
             val version = batch.expectedVersion + 1
-            apply()
             val receipt = fetchAll("""
                 INSERT INTO nd_migration_batch(resource_id,migration_id,batch_id,request_digest,cursor_before,cursor_after,manifest_version)
                 VALUES (:resource,:migration,:batch,:digest,:before,:after,:version) RETURNING receipt_id::text AS receipt
             """.trimIndent(), query + mapOf("digest" to batch.requestDigest, "before" to batch.cursor, "after" to batch.nextCursor,
                 "version" to version)).single().string("receipt")
+            // Catalog collectors also lock the payload row; acquire multiple keys in a stable order.
+            val bindings = attempt.sortedBy { it.objectKey }.map { bindPayload(query, receipt, it) }.sortedBy { it.slot }
+            val mappings = records.map { mapSource(query, it) }
+            apply(mappings)
             check(execute("""
                 UPDATE nd_migration_control SET cursor_pos=:cursor,manifest_version=:version,verified_version=NULL,verified_digest=NULL
                 WHERE resource_id=:resource AND migration_id=:migration
             """.trimIndent(), scope(authority) + mapOf("cursor" to batch.nextCursor, "version" to version)) == 1L)
-            MigrationBatchReceipt(batch.id, receipt, batch.nextCursor, version)
+            MigrationBatchReceipt(batch.id, receipt, batch.nextCursor, version, bindings)
         }
+    }
+
+    private suspend fun DbContext.bindPayload(query: Map<String, String>, receipt: String,
+        binding: MigrationPayloadBinding): MigrationPayloadBinding {
+        require(binding.slot.length in 1..128 && binding.tenant.length in 1..128 &&
+            uuid.matches(binding.objectKey) && hash(binding.digest) && binding.sizeBytes >= 0)
+        val key = mapOf("tenant" to binding.tenant, "key" to binding.objectKey)
+        val payload = fetchAll("""
+            SELECT state,upload_phase,digest FROM nd_payload
+            WHERE tenant=:tenant AND object_key=CAST(:key AS uuid) FOR UPDATE
+        """.trimIndent(), key).singleOrNull() ?: throw MigrationBatchConflict()
+        if (payload.string("state") != "STAGED" || payload.string("upload_phase") != "SETTLED" ||
+            payload.string("digest") != binding.digest) throw MigrationBatchConflict()
+        if (execute("""
+            INSERT INTO nd_migration_batch_payload(resource_id,migration_id,batch_id,slot,tenant,object_key,digest,size_bytes)
+            VALUES (:resource,:migration,:batch,:slot,:tenant,CAST(:key AS uuid),:digest,:size)
+            ON CONFLICT (object_key) DO NOTHING
+        """.trimIndent(), query + key + mapOf("slot" to binding.slot, "digest" to binding.digest, "size" to binding.sizeBytes)) != 1L ||
+            !PayloadCatalog(this, binding.tenant).attach(binding.objectKey, "neton-migration:$receipt")) throw MigrationBatchConflict()
+        return binding
+    }
+
+    private suspend fun DbContext.mapSource(query: Map<String, String>, record: MigrationSourceRecord): MigrationRecordMapping {
+        val (resource, table, key, consumer) = record.identity
+        require(listOf(resource, table, key, consumer, record.externalIdempotencyKey).all { it.length in 1..256 } && hash(record.digest))
+        val source = query + mapOf("source_resource" to resource, "source_table" to table, "source_key" to key, "consumer" to consumer)
+        val previous = fetchAll("""
+            SELECT target_id::text AS target_id,record_digest,external_idempotency_key FROM nd_migration_mapping
+            WHERE resource_id=:resource AND migration_id=:migration AND source_resource=:source_resource
+              AND source_table=:source_table AND source_key=:source_key AND source_consumer=:consumer
+        """.trimIndent(), source - "batch").singleOrNull()
+        if (previous != null) {
+            if (previous.string("record_digest") != record.digest || previous.string("external_idempotency_key") != record.externalIdempotencyKey)
+                throw MigrationBatchConflict()
+            return MigrationRecordMapping(record, previous.string("target_id"), created = false)
+        }
+        val id = fetchAll("""
+            INSERT INTO nd_migration_mapping(resource_id,migration_id,batch_id,source_resource,source_table,source_key,
+                source_consumer,record_digest,external_idempotency_key)
+            VALUES (:resource,:migration,:batch,:source_resource,:source_table,:source_key,:consumer,:digest,:external_key)
+            RETURNING target_id::text AS target_id
+        """.trimIndent(), source + mapOf("digest" to record.digest, "external_key" to record.externalIdempotencyKey))
+            .single().string("target_id")
+        return MigrationRecordMapping(record, id, created = true)
     }
 
     /** Persist verification only if the independently checked data is still the current version. */
@@ -123,4 +199,6 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
     private fun scope(authority: MigrationAuthority) = mapOf("resource" to resource, "migration" to authority.migration)
 
     private fun hash(value: String) = value.length == 64 && value.all { it in '0'..'9' || it in 'a'..'f' }
+
+    private val uuid = Regex("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 }
