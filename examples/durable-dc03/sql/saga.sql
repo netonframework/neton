@@ -24,3 +24,9 @@ CREATE TABLE saga_late_result (
     wire text NOT NULL,
     consumed boolean NOT NULL DEFAULT false
 );
+
+CREATE TABLE saga_cancel_receipt (
+    receipt_id uuid PRIMARY KEY REFERENCES nd_management_command(receipt_id),
+    saga_id text NOT NULL REFERENCES saga_state(id)
+);
+CREATE INDEX saga_cancel_receipt_by_saga ON saga_cancel_receipt(saga_id);

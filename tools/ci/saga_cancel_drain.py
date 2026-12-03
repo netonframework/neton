@@ -154,7 +154,19 @@ def run(binary, mode):
         expect(call("dispatch", f"{saga}:reserve:command"), (200, b"HANDED_OFF"))
         expect(call("receive", result("stock", "reserve"))[0], 200)
         expect(call("dispatch", f"{saga}:charge:command"), (200, b"HANDED_OFF"))
-        expect(call("cancel", f"{saga}|drain-timer|1|cancel known charge outcome", operator)[0], 200)
+        cancellation = f"{saga}|drain-timer|1|cancel known charge outcome"
+        status, cancel_receipt = call("cancel", cancellation, operator)
+        expect(status, 200)
+        expect(json.loads(cancel_receipt)["decision"], "APPLIED")
+        conflicting_cancel = f"{saga}|stale-cancel|1|stale cancellation"
+        status, conflict_receipt = call("cancel", conflicting_cancel, operator)
+        expect(status, 409)
+        expect(json.loads(conflict_receipt)["decision"], "CONFLICT")
+        unrelated_saga = uuid.uuid4().hex
+        expect(call("begin", f"{unrelated_saga}:{expiry}"), (200, b"READY"))
+        unrelated_cancel = f"{unrelated_saga}|unrelated-cancel|9|stale cancellation elsewhere"
+        expect(call("cancel", unrelated_cancel, operator)[0], 409)
+        expect(ledger("SELECT count(*) FROM nd_management_audit;"), "3")
         expect(call("reconcile", "", operator), (200, b"RECONCILED"))
         expect(ledger("SELECT state FROM nd_timer;"), "FIRED")
         expect(state(), "COMPENSATING|3|t")
@@ -179,9 +191,16 @@ def run(binary, mode):
         proc.wait(timeout=5)
         _, port = coordinator()
         expect(call("retire", plan, operator)[0], 200)
+        expect(call("cancel-status", cancellation, operator), (200, cancel_receipt))
+        late_cancel = f"{saga}|after-retirement|5|late cancellation"
+        expect(call("cancel", late_cancel, operator), (409, b"ID_CONFLICT"))
+        expect(call("cancel-status", late_cancel, operator), (404, b"UNKNOWN"))
         expect(call("receive", late), (409, b"ID_CONFLICT"))
         target_uri, target_sql = stack.enter_context(database("coordinator"))
-        _, target = coordinator(target_uri, {"RESOURCE": "target", "SOURCE": "source", "SOURCE_URL": f"http://127.0.0.1:{port}"})
+        target_control = {"RESOURCE": "target", "SOURCE": "source", "SOURCE_URL": f"http://127.0.0.1:{port}"}
+        target_proc, target = coordinator(target_uri, target_control)
+        expect(call("cancel", cancellation, operator, target), (409, b"ID_CONFLICT"))
+        expect(call("cancel-status", cancellation, operator, target), (404, b"UNKNOWN"))
         status, activation = call("activate", f"{saga}|plan-001", operator, target)
         expect(status, 200)
         expect(call("activate", f"{saga}|plan-001", operator, target), (200, activation))
@@ -189,20 +208,46 @@ def run(binary, mode):
         expect(call("start-status", start_key, auth, target), (200, start_receipt))
         expect(call("start", stable_start, auth, target), (200, start_receipt))
         expect(call("start", f"{start_key}|1|{expiry + 1}", auth, target), (409, b"ID_CONFLICT"))
+        expect(call("cancel-status", cancellation, auth, target), (403, b"FORBIDDEN"))
+        expect(call("cancel-status", cancellation, operator, target), (200, cancel_receipt))
+        expect(call("cancel", cancellation, operator, target), (200, cancel_receipt))
+        expect(call("cancel", cancellation + " changed", operator, target), (409, b"ID_CONFLICT"))
+        expect(call("cancel-status", conflicting_cancel, operator, target), (409, conflict_receipt))
+        expect(call("cancel", conflicting_cancel, operator, target), (409, conflict_receipt))
+        expect(call("cancel-status", unrelated_cancel, operator, target), (404, b"UNKNOWN"))
+        history = """
+            SELECT jsonb_agg(jsonb_build_array(to_jsonb(c),to_jsonb(a),b.saga_id) ORDER BY c.command_id)
+            FROM saga_cancel_receipt b JOIN nd_management_command c USING(receipt_id)
+            JOIN nd_management_audit a USING(receipt_id) WHERE b.saga_id=:'id';
+        """
+        expect(target_sql(history, id=saga), ledger(history, id=saga))
+        expect(target_sql("SELECT count(*) FROM nd_management_audit;"), "2")
         expect(state(target_sql), "COMPENSATED|5|t")
         expect(target_sql("SELECT consumed FROM saga_late_result;"), "t")
         expect(target_sql("SELECT state,generation,max_attempts FROM ns_compensation;"), "NEEDS_ATTENTION|1|1")
         expect(target_sql("SELECT event,reason FROM ns_compensation_audit;"), "NEEDS_ATTENTION|LEASE_EXPIRED")
         for table in ("ns_saga_start", "ns_saga_compensation_member", "ns_compensation_audit",
-                      "nd_timer_owner", "nd_timer", "saga_queue", "nd_dc03_inbox"):
+                      "nd_timer_owner", "nd_timer", "nd_dc03_inbox"):
             rows = f"SELECT jsonb_agg(to_jsonb(t) ORDER BY to_jsonb(t)) FROM {table} t;"
             expect(target_sql(rows), ledger(rows))
+        checkout_queue = """
+            SELECT jsonb_agg(to_jsonb(t) ORDER BY to_jsonb(t))
+            FROM saga_queue t WHERE message_id LIKE :'id'||':%';
+        """
+        expect(target_sql(checkout_queue, id=saga), ledger(checkout_queue, id=saga))
         expect(call("receive", late, auth, target), (200, ack))
         expect(call("dispatch", f"{saga}:release:command", auth, target), (200, b"RESULT_RECORDED"))
         expect(ledger("SELECT retired FROM ns_compensation;"), "t")
         expect(state(), "NEEDS_ATTENTION|4|t")
         expect(stock(), "f|1")
         expect(observed.count(("/saga/receive", "release")), 1)
+        target_proc.kill()
+        target_proc.wait(timeout=5)
+        _, target = coordinator(target_uri, target_control)
+        expect(call("activate", f"{saga}|plan-001", operator, target), (200, activation))
+        expect(call("cancel-status", cancellation, operator, target), (200, cancel_receipt))
+        expect(call("cancel-status", conflicting_cancel, operator, target), (409, conflict_receipt))
+        expect(target_sql(history, id=saga), ledger(history, id=saga))
         print("Whole Saga PASS: stable start, timer, receipts and audit preserved; target consumes late result once")
 
 

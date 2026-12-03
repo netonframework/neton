@@ -1,0 +1,165 @@
+package neton.durable
+
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+import neton.database.api.DbContext
+import neton.database.sql.PostgresDialect
+
+@Serializable
+data class TimerMove(val scope: String, val id: String, val source: String, val target: String) {
+    init {
+        require(listOf(scope, id, source, target).all { it.isNotBlank() && it.length <= 128 && '\u0000' !in it })
+        require(source != target)
+    }
+}
+
+@Serializable
+data class TimerTransfer(val move: TimerMove, val retirementId: String, val digest: String, val snapshot: String)
+
+/**
+ * A bounded, one-way migration of one timer scope. Resource names identify pinned database incarnations.
+ * Authenticated lookups must read the configured primary. None of the remote callbacks run in a transaction.
+ * Only unused leases are requeued: the exclusive fence waits for started local effects to commit or roll back.
+ */
+class TimerMigration(private val db: DbContext, private val resource: String) {
+    init { require(db.dialect is PostgresDialect && resource.length in 1..128) }
+
+    suspend fun reserve(move: TimerMove): Boolean = maintenance(move, move.target) {
+        val row = timerFence(move.scope)
+        if (row != null) return@maintenance row.string("plan") == plan(move) && row.string("phase") != "RETIRED"
+        if (!empty(move.scope)) return@maintenance false
+        execute("INSERT INTO nd_timer_cutover(scope,plan,phase) VALUES(:scope,:plan,'STANDBY')", move.args())
+        true
+    }
+
+    suspend fun reservation(move: TimerMove): TimerMove? {
+        check(!db.inTransaction() && resource == move.target)
+        return db.timerFence(move.scope)?.takeIf {
+            it.string("plan") == plan(move) && it.string("phase") in setOf("STANDBY", "ACTIVE")
+        }?.let { move }
+    }
+
+    suspend fun freeze(move: TimerMove, reservation: suspend (TimerMove) -> TimerMove?): TimerTransfer? {
+        retirement(move)?.let { return it }
+        if (withTimeoutOrNull(8_000) { reservation(move) } != move) return null
+        return maintenance(move, move.source) {
+            retirementInTransaction(move)?.let { return@maintenance it }
+            if (timerFence(move.scope) != null) return@maintenance null
+            require(countRows("nd_timer_owner", move.scope) + countRows("nd_timer", move.scope) <= 4096)
+            execute("""
+                UPDATE nd_timer SET state='SCHEDULED',token=NULL,lease_until=NULL,version=version+1
+                WHERE scope=:scope AND state='LEASED'
+            """.trimIndent(), mapOf("scope" to move.scope))
+            val snapshot = snapshot(move.scope)
+            require(bounded(snapshot))
+            val digest = digest(move, snapshot)
+            val receipt = fetchAll("""
+                INSERT INTO nd_timer_cutover(scope,plan,phase,receipt_id,snapshot,digest)
+                VALUES(:scope,:plan,'RETIRED',gen_random_uuid(),:snapshot,:digest)
+                RETURNING receipt_id::text AS receipt
+            """.trimIndent(), move.args() + mapOf("snapshot" to snapshot, "digest" to digest)).single().string("receipt")
+            TimerTransfer(move, receipt, digest, snapshot)
+        }
+    }
+
+    suspend fun retirement(move: TimerMove): TimerTransfer? {
+        check(!db.inTransaction() && resource == move.source)
+        return db.retirementInTransaction(move)
+    }
+
+    suspend fun activate(move: TimerMove, retired: suspend (TimerMove) -> TimerTransfer?): String? {
+        check(!db.inTransaction() && resource == move.target)
+        db.activation(move)?.let { return it }
+        val proof = withTimeoutOrNull(8_000) { retired(move) } ?: return null
+        if (proof.move != move || !uuid.matches(proof.retirementId) || !bounded(proof.snapshot) ||
+            !hash.matches(proof.digest) || db.digest(move, proof.snapshot) != proof.digest) return null
+        return maintenance(move, move.target) {
+            activation(move)?.let { return@maintenance it }
+            val row = timerFence(move.scope)
+            if (row?.string("plan") != plan(move) || row.string("phase") != "STANDBY" ||
+                !empty(move.scope)) return@maintenance null
+            val args = mapOf("scope" to move.scope, "rows" to proof.snapshot)
+            for ((table, field) in listOf("nd_timer_owner" to "owners", "nd_timer" to "timers")) {
+                val records = "jsonb_populate_recordset(NULL::$table,(CAST(CAST(:rows AS text) AS jsonb))->'$field')"
+                check(fetchAll("SELECT 1 FROM $records r WHERE r.scope IS DISTINCT FROM :scope", args).isEmpty())
+                execute("INSERT INTO $table SELECT * FROM $records", mapOf("rows" to proof.snapshot))
+            }
+            check(countRows("nd_timer_owner", move.scope) + countRows("nd_timer", move.scope) <= 4096)
+            check(snapshot(move.scope) == proof.snapshot)
+            check(fetchAll("SELECT 1 FROM nd_timer WHERE scope=:scope AND (state='LEASED' OR token IS NOT NULL)",
+                mapOf("scope" to move.scope)).isEmpty())
+            fetchAll("""
+                UPDATE nd_timer_cutover SET phase='ACTIVE',receipt_id=gen_random_uuid(),
+                    source_receipt_id=CAST(:receipt AS uuid),digest=:digest
+                WHERE scope=:scope RETURNING receipt_id::text AS receipt
+            """.trimIndent(), mapOf("scope" to move.scope, "digest" to proof.digest,
+                "receipt" to proof.retirementId)).single().string("receipt")
+        }
+    }
+
+    private suspend fun <T> maintenance(move: TimerMove, expected: String, work: suspend DbContext.() -> T): T {
+        check(!db.inTransaction() && resource == expected)
+        return db.transaction {
+            execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            execute("SET LOCAL lock_timeout='5s'")
+            execute("SET LOCAL statement_timeout='10s'")
+            timerLock(move.scope, exclusive = true)
+            work()
+        }
+    }
+
+    private suspend fun DbContext.retirementInTransaction(move: TimerMove): TimerTransfer? =
+        timerFence(move.scope)?.takeIf { it.string("phase") == "RETIRED" && it.string("plan") == plan(move) }?.let {
+            TimerTransfer(move, it.string("receipt"), it.string("digest"), it.string("snapshot"))
+        }
+
+    private suspend fun DbContext.activation(move: TimerMove): String? =
+        timerFence(move.scope)?.takeIf { it.string("phase") == "ACTIVE" && it.string("plan") == plan(move) }?.string("receipt")
+
+    private suspend fun DbContext.snapshot(scope: String): String = fetchAll("""
+        SELECT jsonb_build_object('owners', COALESCE(
+            (SELECT jsonb_agg(to_jsonb(t) ORDER BY t.slot COLLATE "C") FROM nd_timer_owner t WHERE t.scope=:scope), '[]'::jsonb),
+            'timers', COALESCE(
+            (SELECT jsonb_agg(to_jsonb(t) ORDER BY t.slot COLLATE "C",t.incarnation,t.generation) FROM nd_timer t WHERE t.scope=:scope),
+            '[]'::jsonb))::text AS snapshot
+    """.trimIndent(), mapOf("scope" to scope)).single().string("snapshot")
+
+    private suspend fun DbContext.digest(move: TimerMove, snapshot: String): String = fetchAll(
+        "SELECT encode(sha256(convert_to(:data,'UTF8')),'hex') AS digest",
+        mapOf("data" to "neton-timer-move-v1:${plan(move)}:$snapshot")).single().string("digest")
+
+    private suspend fun DbContext.countRows(table: String, scope: String): Long =
+        fetchAll("SELECT count(*) AS n FROM $table WHERE scope=:scope", mapOf("scope" to scope)).single().long("n")
+
+    private suspend fun DbContext.empty(scope: String) = countRows("nd_timer_owner", scope) == 0L
+    private fun bounded(snapshot: String) = snapshot.length <= 2_000_000 && snapshot.encodeToByteArray().size <= 2_000_000
+    private fun plan(move: TimerMove) = Json.encodeToString(move)
+    private fun TimerMove.args() = mapOf("scope" to scope, "plan" to plan(this))
+
+    private companion object {
+        val uuid = Regex("[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+        val hash = Regex("[0-9a-f]{64}")
+    }
+}
+
+private suspend fun DbContext.timerFence(scope: String) =
+    fetchAll("SELECT plan,phase,receipt_id::text AS receipt,snapshot,digest FROM nd_timer_cutover WHERE scope=:scope",
+        mapOf("scope" to scope)).singleOrNull()
+
+private suspend fun DbContext.timerLock(scope: String, exclusive: Boolean) {
+    val fn = if (exclusive) "pg_advisory_xact_lock" else "pg_advisory_xact_lock_shared"
+    val isolation = fetchAll("""
+        SELECT $fn(hashtextextended(:scope,72669234))::text AS locked,
+            current_setting('transaction_isolation') AS level
+    """.trimIndent(), mapOf("scope" to scope)).single().string("level")
+    check(isolation == "read committed") { "Timer admission requires a fresh snapshot after the migration lock" }
+}
+
+internal suspend fun DbContext.timerAuthority(scope: String): Boolean {
+    check(inTransaction())
+    timerLock(scope, exclusive = false)
+    val phase = fetchAll("SELECT phase FROM nd_timer_cutover WHERE scope=:scope",
+        mapOf("scope" to scope)).singleOrNull()?.string("phase")
+    return phase == null || phase == "ACTIVE"
+}

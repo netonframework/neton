@@ -1,0 +1,74 @@
+package neton.durable
+
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.coroutines.cancellation.CancellationException
+import neton.database.api.DbContext
+
+/** NotFound requires both proven authority and a successful target lookup. */
+sealed interface AuthorityLookup<out T> {
+    data class Found<T>(val value: T) : AuthorityLookup<T>
+    data object NotFound : AuthorityLookup<Nothing>
+    data object Unknown : AuthorityLookup<Nothing>
+}
+
+/**
+ * Original receipt lookup for one pinned PostgreSQL Inbox scope and profile. Bind the plan and the
+ * primary connections from trusted configuration, never a request. The caller must authenticate the
+ * lookup and authorize this scope. Neither profile replays delivery, even if the receipt is missing.
+ */
+class InboxAuthorityRead(
+    private val targetDb: DbContext,
+    private val plan: InboxMigrationPlan,
+    manifestVersion: Long,
+    readSourceRetirement: suspend (InboxMigrationPlan) -> MigrationRetirementReceipt?,
+) {
+    init {
+        val (move, cutover) = plan
+        require(!cutover.outboxManaged && move.migration == cutover.migration &&
+            move.sourceResource == cutover.sourceResource && move.sourceEpoch == cutover.sourceEpoch &&
+            move.targetResource == cutover.targetResource && move.targetEpoch == cutover.targetEpoch &&
+            move.targetIncarnation == cutover.targetIncarnation)
+    }
+
+    private val resolver = MigrationAuthorityResolver(plan.cutover, manifestVersion, plan.cutover.sourceSnapshotDigest,
+        { readSourceRetirement(plan) }, MigrationBatches(targetDb, plan.move.targetResource)::activation)
+
+    suspend fun lookupCommitted(id: DeliveryIdentity, expiresAt: Long): AuthorityLookup<DeliveryReceipt> {
+        validateLookup(id, InboxProfile.COMMITTED)
+        return lookup { CommittedDelivery(targetDb).lookupAt(id, expiresAt, it) }
+    }
+
+    /** A FOUND RECEIVED receipt is still in progress, not proof of success. */
+    suspend fun lookupAsync(id: DeliveryIdentity, acceptUntil: Long): AuthorityLookup<AsyncInboxReceipt> {
+        validateLookup(id, InboxProfile.ASYNC)
+        return lookup { AsyncInbox(targetDb, plan.move.scope).lookupAt(id, acceptUntil, it) }
+    }
+
+    private suspend fun validateLookup(id: DeliveryIdentity, profile: InboxProfile) {
+        val scope = plan.move.scope
+        require(profile == plan.move.profile && id.protocolVersion == 1 &&
+            id.namespace == scope.namespace && id.tenant == scope.tenant &&
+            id.source == scope.source && id.target == scope.target)
+        require(listOf(id.messageId, id.invocationId).all { it.length in 1..128 && '\u0000' !in it } &&
+            inboxHash(id.requestDigest))
+        check(!targetDb.inTransaction()) { "An authority lookup must not join a caller transaction" }
+    }
+
+    private suspend fun <T : Any> lookup(read: suspend (MigrationActivationReceipt) -> T?): AuthorityLookup<T> = authorityRead {
+        val proof = resolver.resolve() ?: return@authorityRead AuthorityLookup.Unknown
+        read(proof)?.let { AuthorityLookup.Found(it) } ?: AuthorityLookup.NotFound
+    }
+}
+
+internal suspend fun <T : Any> authorityRead(read: suspend () -> AuthorityLookup<T>): AuthorityLookup<T> = try {
+    withTimeoutOrNull(AUTHORITY_READ_MILLIS) { read() } ?: AuthorityLookup.Unknown
+} catch (cancelled: CancellationException) {
+    throw cancelled
+} catch (conflict: DeliveryConflict) {
+    throw conflict
+} catch (_: Exception) {
+    currentCoroutineContext().ensureActive()
+    AuthorityLookup.Unknown
+}

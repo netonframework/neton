@@ -30,6 +30,23 @@ internal suspend fun DbContext.inboxAdmission(scope: InboxScope, profile: InboxP
     if (!fence.boolean("opened") || fence.string("profile") != profile.name) throw InboxUnavailable()
 }
 
+/** A routed read is stricter than ordinary admission: an unprovisioned database is not the target. */
+internal suspend fun DbContext.inboxAuthorityAdmission(scope: InboxScope, profile: InboxProfile,
+    proof: MigrationActivationReceipt) {
+    inboxLock(scope)
+    val plan = proof.plan
+    if (fetchAll("""
+        SELECT 1 FROM nd_inbox_cutover f JOIN nd_migration_cutover p USING (resource_id)
+        JOIN nd_migration_control c USING (resource_id,migration_id)
+        JOIN nd_migration_activation a USING (resource_id,migration_id)
+        WHERE $inboxWhere AND f.standby AND f.opened AND f.profile=:profile
+          AND f.resource_id=:target_resource AND c.migration_id=:migration
+          AND c.phase='ACTIVATED' AND c.plan_digest=:plan AND a.receipt_id=CAST(:receipt AS uuid)
+    """.trimIndent(), scope.params() + mapOf("profile" to profile.name, "target_resource" to plan.targetResource,
+        "migration" to plan.migration, "plan" to plan.planDigest, "receipt" to proof.receiptId)).isEmpty())
+        throw InboxUnavailable()
+}
+
 private suspend fun DbContext.inboxFence(scope: InboxScope): Row? = fetchAll("""
     SELECT f.profile,f.standby,f.opened,f.resource_id,p.source_snapshot_digest,p.activation_group,c.plan_digest
     FROM nd_inbox_cutover f JOIN nd_migration_cutover p USING (resource_id)

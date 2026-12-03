@@ -1,0 +1,83 @@
+package neton.durable
+
+import neton.database.api.DbContext
+
+/**
+ * Read one migrated payload by its original batch and slot from a deployment-pinned PostgreSQL target
+ * and catalog tenant. The caller authorizes that key before entry. This is for the generic external
+ * payload migration profile, not arbitrary catalog keys or an Outbox writer.
+ *
+ * [readTarget] must use the pinned target store, enforce the byte limit as it reads and honor cancellation.
+ * It runs with a bounded read lease; call [PayloadReadLease.checkLive] before issuing further I/O.
+ */
+class ExternalPayloadAuthorityRead(
+    private val targetDb: DbContext,
+    private val plan: MigrationCutoverPlan,
+    manifestVersion: Long,
+    manifestDigest: String,
+    private val targetTenant: String,
+    readSourceRetirement: suspend (MigrationCutoverPlan) -> MigrationRetirementReceipt?,
+    private val readTarget: suspend (key: String, maxBytes: Int, lease: PayloadReadLease) -> ByteArray,
+    private val sha256: suspend (ByteArray) -> String,
+) {
+    init {
+        require(!plan.outboxManaged)
+        require(targetTenant.length in 1..128 && '\u0000' !in targetTenant)
+    }
+
+    private val catalog = PayloadCatalog(targetDb, targetTenant)
+    private val resolver = MigrationAuthorityResolver(plan, manifestVersion, manifestDigest,
+        readSourceRetirement, MigrationBatches(targetDb, plan.targetResource)::activation)
+
+    /** A catalog/lease/store failure is Unknown, never evidence that the original slot did not exist. */
+    suspend fun lookup(batchId: String, slot: String, readerToken: String): AuthorityLookup<ByteArray> {
+        require(listOf(batchId, slot).all { it.length in 1..128 && '\u0000' !in it } && uuid.matches(readerToken))
+        check(!targetDb.inTransaction()) { "An authority lookup must not join a caller transaction" }
+        return authorityRead {
+            val activation = resolver.resolve() ?: return@authorityRead AuthorityLookup.Unknown
+            val bound = binding(activation, batchId, slot) ?: return@authorityRead AuthorityLookup.NotFound
+            val bytes = catalog.readLeased(bound.key, "neton-migration:${bound.receipt}", readerToken,
+                AUTHORITY_READ_MILLIS, AUTHORITY_READ_MILLIS) { key, digest, lease ->
+                if (digest != bound.digest || binding(activation, batchId, slot) != bound) throw MigrationBatchConflict()
+                lease.checkLive()
+                val result = readTarget(key, bound.size, lease)
+                lease.checkLive()
+                if (result.size != bound.size || sha256(result) != bound.digest) throw MigrationBatchConflict()
+                result
+            } ?: return@authorityRead AuthorityLookup.Unknown
+            if (binding(activation, batchId, slot) != bound) AuthorityLookup.Unknown else AuthorityLookup.Found(bytes)
+        }
+    }
+
+    private data class Binding(val key: String, val digest: String, val size: Int, val receipt: String)
+
+    private suspend fun binding(activation: MigrationActivationReceipt, batchId: String, slot: String): Binding? =
+        targetDb.transaction {
+            execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            // Use the migration controller's gate, but never hold it across object-store I/O.
+            val held = fetchAll("SELECT pg_try_advisory_xact_lock_shared(hashtextextended(:gate,0)) AS held",
+                mapOf("gate" to "neton-durable:${plan.targetResource}")).single().boolean("held")
+            if (!held) throw MigrationBatchConflict()
+            val scope = mapOf("resource" to plan.targetResource, "migration" to plan.migration)
+            val live = fetchAll("""
+                SELECT 1 FROM nd_migration_control c JOIN nd_migration_activation a USING (resource_id,migration_id)
+                WHERE c.resource_id=:resource AND c.migration_id=:migration AND c.phase='ACTIVATED'
+                  AND c.plan_digest=:plan AND a.receipt_id=CAST(:receipt AS uuid)
+            """.trimIndent(), scope + mapOf("plan" to plan.planDigest, "receipt" to activation.receiptId))
+            if (live.isEmpty()) throw MigrationBatchConflict()
+            val row = fetchAll("""
+                SELECT p.object_key::text AS key,p.digest,p.size_bytes,b.receipt_id::text AS receipt
+                FROM nd_migration_batch_payload p JOIN nd_migration_batch b USING (resource_id,migration_id,batch_id)
+                WHERE p.resource_id=:resource AND p.migration_id=:migration AND p.batch_id=:batch AND p.slot=:slot
+                  AND p.tenant=:tenant AND b.manifest_version<=:version
+            """.trimIndent(), scope + mapOf("batch" to batchId, "slot" to slot, "tenant" to targetTenant,
+                "version" to activation.manifestVersion)).singleOrNull() ?: return@transaction null
+            val size = row.long("size_bytes")
+            if (size !in 0..1_048_576L) throw MigrationBatchConflict()
+            Binding(row.string("key"), row.string("digest"), size.toInt(), row.string("receipt"))
+        }
+
+    private companion object {
+        val uuid = Regex("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+    }
+}

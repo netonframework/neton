@@ -37,6 +37,7 @@ class CommittedDelivery(private val db: DbContext) {
 
     /** Join the caller's transaction without releasing an uncommitted wire ACK. */
     suspend fun applyInTransaction(id: DeliveryIdentity, expiresAt: Long, effect: suspend DbContext.() -> Unit) {
+        check(db.inTransaction()) { "applyInTransaction requires a caller transaction" }
         db.inboxAdmission(id.inboxScope(), InboxProfile.COMMITTED)
         receiveInTransaction(id, expiresAt, effect)
     }
@@ -44,7 +45,6 @@ class CommittedDelivery(private val db: DbContext) {
     private suspend fun receiveInTransaction(id: DeliveryIdentity, expiresAt: Long, effect: suspend DbContext.() -> Unit): DeliveryReceipt {
         require(id.protocolVersion == 1 && listOf(id.namespace, id.tenant, id.source, id.target, id.messageId,
             id.invocationId).all { it.length in 1..128 } && id.requestDigest.length == 64)
-        check(db.inTransaction()) { "applyInTransaction requires a caller transaction" }
         val scope = mapOf("ns" to id.namespace, "tenant" to id.tenant, "src" to id.source, "dst" to id.target)
         val key = scope + ("msg" to id.messageId)
         val where = "namespace=:ns AND tenant=:tenant AND source_id=:src AND target_id=:dst"
@@ -80,12 +80,14 @@ class CommittedDelivery(private val db: DbContext) {
     }
 
     /** Read from the authoritative writer, using the same authenticated scope as receive. */
-    suspend fun lookup(id: DeliveryIdentity, expiresAt: Long): DeliveryReceipt? {
+    suspend fun lookup(id: DeliveryIdentity, expiresAt: Long): DeliveryReceipt? = lookupAt(id, expiresAt, null)
+
+    internal suspend fun lookupAt(id: DeliveryIdentity, expiresAt: Long, proof: MigrationActivationReceipt?): DeliveryReceipt? {
         check(!db.inTransaction()) { "An authoritative lookup must not observe uncommitted caller writes" }
         if (id.protocolVersion != 1) throw DeliveryConflict()
         val scope = id.inboxScope()
         return db.transaction {
-            inboxAdmission(scope, InboxProfile.COMMITTED)
+            if (proof == null) inboxAdmission(scope, InboxProfile.COMMITTED) else inboxAuthorityAdmission(scope, InboxProfile.COMMITTED, proof)
             val row = fetchAll("""
                 SELECT invocation_id,digest,expires_at,receipt_id::text AS rid FROM nd_dc03_inbox
                 WHERE namespace=:ns AND tenant=:tenant AND source_id=:src AND target_id=:dst AND message_id=:msg

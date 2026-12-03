@@ -65,11 +65,13 @@ class AsyncInbox(private val db: DbContext, private val scope: InboxScope) {
         }
     }
 
-    suspend fun lookup(id: DeliveryIdentity, acceptUntil: Long): AsyncInboxReceipt? {
+    suspend fun lookup(id: DeliveryIdentity, acceptUntil: Long): AsyncInboxReceipt? = lookupAt(id, acceptUntil, null)
+
+    internal suspend fun lookupAt(id: DeliveryIdentity, acceptUntil: Long, proof: MigrationActivationReceipt?): AsyncInboxReceipt? {
         validate(id)
         check(!db.inTransaction()) { "An async lookup must not observe uncommitted caller writes" }
         return db.transaction {
-            inboxAdmission(scope, InboxProfile.ASYNC)
+            if (proof == null) inboxAdmission(scope, InboxProfile.ASYNC) else inboxAuthorityAdmission(scope, InboxProfile.ASYNC, proof)
             find(id)?.receipt(id, acceptUntil)
         }
     }

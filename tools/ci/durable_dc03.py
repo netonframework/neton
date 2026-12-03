@@ -76,6 +76,7 @@ def database(role):
             sql((ROOT / "neton-durable/sql/postgresql/V011__migration_batch_bindings.sql").read_text())
         if role == "control":
             sql((ROOT / "neton-durable/sql/postgresql/V006__timers_and_commands.sql").read_text())
+            sql((ROOT / "neton-durable/sql/postgresql/V021__timer_cutover.sql").read_text())
         if role in {"outbox", "outbox_migration"}:
             sql((ROOT / "neton-durable/sql/postgresql/V010__keyed_outbox.sql").read_text())
             sql((ROOT / "neton-durable/sql/postgresql/V013__outbox_dispatch.sql").read_text())
@@ -93,6 +94,7 @@ def database(role):
             sql((ROOT / "neton-saga/sql/postgresql/V007__saga_start_keys.sql").read_text())
             sql((ROOT / "neton-saga/sql/postgresql/V008__whole_saga_snapshot.sql").read_text())
             sql((ROOT / "neton-durable/sql/postgresql/V006__timers_and_commands.sql").read_text())
+            sql((ROOT / "neton-durable/sql/postgresql/V021__timer_cutover.sql").read_text())
         fixtures = ("migration", "outbox") if role == "outbox_migration" else ("saga" if saga else role,)
         for fixture in fixtures:
             sql((ROOT / f"examples/durable-dc03/sql/{fixture}.sql").read_text())

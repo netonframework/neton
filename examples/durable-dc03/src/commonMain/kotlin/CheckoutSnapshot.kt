@@ -5,7 +5,8 @@ import neton.saga.SagaStartBinding
 @Serializable
 internal data class CheckoutSnapshot(val saga: String, val version: Int, val state: String,
     val cancelRequested: Boolean, val start: SagaStartBinding?, val outbox: String, val inbox: String,
-    val timerOwners: String, val timers: String, val probes: String, val lateResults: String)
+    val timerOwners: String, val timers: String, val probes: String, val lateResults: String,
+    val cancellationAudit: String)
 
 // Every relation is selected and validated against the same fixed checkout scope on both sides.
 internal enum class CheckoutSnapshotRows(private val table: String, private val scope: String) {

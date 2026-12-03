@@ -19,6 +19,7 @@ class DurableTimers(private val db: DbContext, private val scope: String) {
     suspend fun recreate(slot: String, updateOwner: suspend DbContext.() -> Unit = {}): TimerOwner {
         validate(slot)
         return db.transaction {
+            check(timerAuthority(scope)) { "Timer scope is not writable" }
             val args = args(slot)
             execute("INSERT INTO nd_timer_owner(scope,slot) VALUES (:scope,:slot) ON CONFLICT DO NOTHING", args)
             val old = owner(slot) ?: error("Missing timer owner")
@@ -47,6 +48,7 @@ class DurableTimers(private val db: DbContext, private val scope: String) {
         validate(expected.slot)
         require(expected.generation in 0..<Long.MAX_VALUE)
         return db.transaction {
+            if (!timerAuthority(scope)) return@transaction null
             if (owner(expected.slot) != expected) return@transaction null
             cancelTimer(expected)
             val next = expected.copy(generation = expected.generation + 1)
@@ -61,7 +63,9 @@ class DurableTimers(private val db: DbContext, private val scope: String) {
     suspend fun claim(leaseMillis: Long): TimerClaim? {
         check(!db.inTransaction())
         require(leaseMillis in 1..60_000)
-        return db.fetchAll("""
+        return db.transaction {
+            if (!timerAuthority(scope)) return@transaction null
+            fetchAll("""
             WITH candidate AS (
                 SELECT scope,slot,incarnation,generation FROM nd_timer WHERE scope=:scope
                   AND due_ms<=floor(extract(epoch FROM clock_timestamp())*1000)
@@ -71,7 +75,8 @@ class DurableTimers(private val db: DbContext, private val scope: String) {
                 lease_until=clock_timestamp()+CAST(:lease AS bigint)*interval '1 millisecond'
               FROM candidate c WHERE (t.scope,t.slot,t.incarnation,t.generation)=(c.scope,c.slot,c.incarnation,c.generation)
               RETURNING t.slot,t.incarnation::text AS incarnation,t.generation,t.token::text AS token,t.version
-        """.trimIndent(), mapOf("scope" to scope, "lease" to leaseMillis)).singleOrNull()?.let(::readClaim)
+            """.trimIndent(), mapOf("scope" to scope, "lease" to leaseMillis)).singleOrNull()?.let(::readClaim)
+        }
     }
 
     suspend fun renew(claim: TimerClaim, leaseMillis: Long): TimerClaim? {
@@ -100,6 +105,7 @@ class DurableTimers(private val db: DbContext, private val scope: String) {
         validate(claim.owner.slot)
         return db.transaction {
             execute("SET LOCAL lock_timeout='5s'")
+            if (!timerAuthority(scope)) return@transaction null
             if (owner(claim.owner.slot) != claim.owner) return@transaction null
             val id = identity(claim.owner)
             if (fetchAll("SELECT 1 FROM nd_timer WHERE $where FOR UPDATE", id).isEmpty()) return@transaction null

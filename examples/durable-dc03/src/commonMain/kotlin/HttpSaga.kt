@@ -18,6 +18,7 @@ import neton.durable.DeliveryReceipt
 import neton.durable.DurableCommands
 import neton.durable.DurableTimers
 import neton.durable.CommandDecision
+import neton.durable.CommandIdentityConflict
 import neton.durable.CommandReceipt
 import neton.http.client.*
 import neton.saga.CompensationClaim
@@ -50,8 +51,8 @@ internal class HttpSaga(private val db: DbContext, private val role: String, pri
     private val endpoint: (String) -> String) {
     private val inbox = CommittedDelivery(db)
     private val compensation = CompensationStore(db)
-    private val handoff = WholeSagaSnapshotHandoff(db, CheckoutSnapshot.serializer(), schemaVersion = 1)
-    private val commands = DurableCommands(db, "checkout")
+    private val handoff = WholeSagaSnapshotHandoff(db, CheckoutSnapshot.serializer(), schemaVersion = 2)
+    private val commands = DurableCommands(db, CheckoutCancellationSnapshot.SCOPE)
     private val timers = DurableTimers(db, "checkout-reconcile")
     private val starts = SagaStarts(db, SagaStartScope("checkout", "local", startCaller))
     private val leases = mutableMapOf<String, CompensationClaim.Acquired>()
@@ -83,11 +84,14 @@ internal class HttpSaga(private val db: DbContext, private val role: String, pri
         require(role == "coordinator" && saga.length == 32 && saga.all { it in "0123456789abcdef" } && reason.length in 1..256)
         val digest = db.fetchAll("SELECT encode(sha256(convert_to(:input,'UTF8')),'hex') AS digest",
             mapOf("input" to "cancel:v1:$saga:$version:$reason")).single().string("digest")
-        if (lookup) return commands.lookup("checkout-operator", id, digest) { true }
-        return commands.execute("checkout-operator", id, digest, { true }) {
+        val actor = CheckoutCancellationSnapshot.ACTOR
+        if (lookup) return commands.lookup(actor, id, digest) { true }
+        return commands.execute(actor, id, digest, { true }) {
             val params = mapOf("id" to saga)
             val row = fetchAll("SELECT state,version,cancel_requested FROM saga_state WHERE id=:id FOR UPDATE", params).singleOrNull()
-                ?: return@execute CommandDecision.CONFLICT
+                ?: throw CommandIdentityConflict()
+            if (handoff.isRetired(saga)) throw CommandIdentityConflict()
+            CheckoutCancellationSnapshot.bind(this, saga, id)
             val state = row.string("state")
             if (row.int("version") != version || row.boolean("cancel_requested") || state !in setOf("RESERVING", "CHARGING"))
                 return@execute CommandDecision.CONFLICT
@@ -247,7 +251,7 @@ internal class HttpSaga(private val db: DbContext, private val role: String, pri
                 starts.snapshotBinding(saga), CheckoutSnapshotRows.OUTBOX.read(this, saga),
                 CheckoutSnapshotRows.INBOX.read(this, saga), CheckoutSnapshotRows.TIMER_OWNERS.read(this, saga),
                 CheckoutSnapshotRows.TIMERS.read(this, saga), CheckoutSnapshotRows.PROBES.read(this, saga),
-                CheckoutSnapshotRows.LATE_RESULTS.read(this, saga))
+                CheckoutSnapshotRows.LATE_RESULTS.read(this, saga), CheckoutCancellationSnapshot.read(this, saga))
         }
     }
 
@@ -271,6 +275,7 @@ internal class HttpSaga(private val db: DbContext, private val role: String, pri
             check(execute("INSERT INTO saga_state(id,state,version,cancel_requested) VALUES(:id,:state,:version,:cancel)",
                 key + mapOf("state" to snapshot.state, "version" to snapshot.version, "cancel" to snapshot.cancelRequested)) == 1L)
             snapshot.start?.let { starts.restoreBinding(it) }
+            CheckoutCancellationSnapshot.restore(this, saga, snapshot.cancellationAudit)
             CheckoutSnapshotRows.OUTBOX.restore(this, saga, snapshot.outbox)
             CheckoutSnapshotRows.INBOX.restore(this, saga, snapshot.inbox)
             CheckoutSnapshotRows.TIMER_OWNERS.restore(this, saga, snapshot.timerOwners)

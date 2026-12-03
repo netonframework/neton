@@ -21,6 +21,8 @@ import neton.http.client.*
 import neton.http.http
 import neton.routing.*
 import neton.saga.SagaStartConflict
+import neton.storage.SourceConfig
+import neton.storage.StorageOperatorFactory
 
 @Serializable
 private data class Credit(val identity: DeliveryIdentity, val amount: Int, val expiresAt: Long)
@@ -82,7 +84,8 @@ fun main(args: Array<String>) {
         runBlocking { verifyAuthorityResolution() }
         return
     }
-    if (args.singleOrNull() in setOf("--verify-inbox-migration", "--verify-migration-group", "--verify-saga-members")) {
+    if (args.singleOrNull() in setOf("--verify-inbox-migration", "--verify-migration-group", "--verify-saga-members",
+            "--verify-timer-migration", "--verify-inbox-authority", "--verify-payload-authority")) {
         runBlocking {
             val source = DatabaseConfig(DatabaseDriver.POSTGRESQL, checkNotNull(getEnv("DC03_INBOX_SOURCE")))
             val target = DatabaseConfig(DatabaseDriver.POSTGRESQL, checkNotNull(getEnv("DC03_INBOX_TARGET")))
@@ -91,6 +94,22 @@ fun main(args: Array<String>) {
                     when (args[0]) {
                         "--verify-migration-group" -> verifyMigrationGroup(from, to)
                         "--verify-saga-members" -> verifySagaMembers(from, to)
+                        "--verify-timer-migration" -> verifyTimerMigration(from, to)
+                        "--verify-inbox-authority" -> verifyInboxAuthority(from, to)
+                        "--verify-payload-authority" -> {
+                            val storeClient = HttpClient.create { }
+                            fun storage(prefix: String) = StorageOperatorFactory.create(
+                                getEnv(prefix + "ENDPOINT")?.let { endpoint ->
+                                    SourceConfig(type = "s3", endpoint = endpoint, region = "us-east-1",
+                                        bucket = checkNotNull(getEnv(prefix + "BUCKET")),
+                                        accessKey = checkNotNull(getEnv(prefix + "ACCESS")),
+                                        secretKey = checkNotNull(getEnv(prefix + "SECRET")), pathStyle = true)
+                                } ?: SourceConfig(basePath = checkNotNull(getEnv(prefix + "DIR"))), storeClient
+                            )
+                            try {
+                                verifyExternalPayloadAuthority(from, to, storage("DC03_STORE_SOURCE_"), storage("DC03_STORE_TARGET_"))
+                            } finally { storeClient.close() }
+                        }
                         else -> inboxMigrationHarness(from, to)
                     }
                 }
@@ -99,6 +118,9 @@ fun main(args: Array<String>) {
         println(when (args[0]) {
             "--verify-migration-group" -> "Grouped migration PASS: partial retirement fenced, original proof resumes, each target opens once"
             "--verify-saga-members" -> "Saga members PASS: all claims drained, failed apply rolled back, original plan opens once"
+            "--verify-timer-migration" -> "Timer migration step complete"
+            "--verify-inbox-authority" -> "Inbox authority PASS: original receipt, no source fallback, no repeat effect"
+            "--verify-payload-authority" -> "Payload authority PASS: original batch slot, target proof and lease, no fallback"
             else -> "Inbox migration PASS: fenced profiles, stable aliases and receipts, pending work resumes once"
         })
         return
@@ -241,6 +263,12 @@ fun main(args: Array<String>) {
                     }
                 }
                 if (saga != null) {
+                    val participantPeer = getEnv("DC03_SAGA_PARTICIPANT_PEER")
+                    if (participantPeer != null) {
+                        val controlAuth = checkNotNull(operator)
+                        checkoutParticipantMigrationRoutes(db, checkNotNull(client), role, checkNotNull(resource),
+                            CheckoutParticipantPeer(participantPeer, env("SAGA_PARTICIPANT_PEER_URL"), controlAuth), controlAuth)
+                    }
                     if (role == "coordinator") for (operation in listOf("start", "start-status")) post("/saga/$operation") { ctx ->
                         if (ctx.request.headers["Authorization"] != auth) {
                             ctx.response.status = HttpStatus.UNAUTHORIZED
