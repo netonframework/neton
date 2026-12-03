@@ -11,7 +11,7 @@ data class SagaHandoffPlan(val id: String, val plan: String, val source: String,
     init { require(listOf(id, plan, source, target).all { it.length in 1..256 } && source != target) }
 }
 
-/** Typed, bounded snapshot for a single compensation. Application code owns its workflow-specific rows. */
+/** Legacy single-command handoff. Use [WholeSagaSnapshotHandoff] for new fixed Saga memberships. */
 class SagaSnapshotHandoff<T : Any>(db: DbContext, private val codec: KSerializer<T>, private val schemaVersion: Int) {
     private val store = CompensationStore(db)
 

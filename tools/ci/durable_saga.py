@@ -183,7 +183,7 @@ def run(binary, scenario):
                         raw = self.rfile.read(int(self.headers["Content-Length"]))
                         status, ack = request(target_port, self.path, raw, operator)
                         expect(status, 200)
-                        expect(target_sql("SELECT activation_id::text FROM ns_compensation_handoff;"), ack.decode())
+                        expect(target_sql("SELECT activation_id::text FROM ns_saga_snapshot WHERE phase='ACTIVE';"), ack.decode())
                         discarded.append(ack)
                         self.close_connection = True
                         self.connection.shutdown(socket.SHUT_RDWR)
@@ -245,7 +245,7 @@ def run(binary, scenario):
             source_port = services["coordinator"][1]
             _, target_port = boot_target()
             expect(request(target_port, "/saga/activate", activation, operator), active)
-            expect(target_sql("SELECT count(*) FROM ns_compensation_handoff;"), "1")
+            expect(target_sql("SELECT count(*) FROM ns_saga_snapshot WHERE phase='ACTIVE';"), "1")
             expect(target_sql(lease), "READY|1")
             target_sql("UPDATE ns_compensation SET next_attempt_at=clock_timestamp()-interval '1 second';")
             expect(request(target_port, "/saga/dispatch", cid, token), (200, b"UNKNOWN"))

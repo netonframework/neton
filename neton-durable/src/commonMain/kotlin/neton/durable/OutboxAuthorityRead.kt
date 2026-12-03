@@ -4,9 +4,10 @@ import kotlinx.coroutines.withTimeoutOrNull
 import neton.database.api.DbContext
 
 /**
- * Short operational status at the original Outbox target. Construct from trusted deployment configuration
+ * Authoritative access at the original Outbox target. Construct from trusted deployment configuration
  * and bind [targetDb] to the target primary. Obtain the source receipt from an authenticated pinned source
- * lookup; the activation and status are read locally from the same target. Do not bind from request data.
+ * lookup; the activation and Outbox are accessed locally on the same target. Do not bind from request data.
+ * Authorize submission and submission-key lookup before calling, and derive the scope from that authorization.
  */
 class OutboxAuthorityRead(
     private val targetDb: DbContext,
@@ -19,6 +20,26 @@ class OutboxAuthorityRead(
     private val writer = OutboxWriter(plan.targetResource, plan.targetEpoch)
     private val resolver = MigrationAuthorityResolver(plan, manifestVersion, plan.sourceSnapshotDigest,
         readSourceRetirement, MigrationBatches(targetDb, plan.targetResource)::activation)
+
+    /**
+     * Submit once, only after proving authority. The proof deadline never wraps the write transaction.
+     * A failed or cancelled submit may have committed. Resolve that uncertainty with [findSubmission]
+     * using the original key, never by silently retrying or falling back to another writer.
+     */
+    suspend fun submit(scope: OutboxScope, submission: Submission): SubmissionReceipt {
+        check(!targetDb.inTransaction()) { "Outbox authority submit requires its own transaction boundary" }
+        if (resolver.resolve() == null) throw OutboxWriterUnavailable()
+        return DurableClient(targetDb, scope, writer).submit(submission)
+    }
+
+    /** Observe the original key under the live target fence. Missing proof is Unknown, not NotFound. */
+    suspend fun findSubmission(scope: OutboxScope, key: String): SubmissionLookup {
+        check(!targetDb.inTransaction()) { "Outbox authority lookup must not join a caller transaction" }
+        return withTimeoutOrNull(AUTHORITY_READ_MILLIS) {
+            if (resolver.resolve() == null) return@withTimeoutOrNull SubmissionLookup.Unknown
+            DurableClient(targetDb, scope, writer).findSubmission(key)
+        } ?: SubmissionLookup.Unknown
+    }
 
     /** [scope] and [access] come from current authorization. This never polls, redirects, or reads the source's rows. */
     suspend fun status(scope: OutboxScope, operationId: String, access: OutboxReadAccess): OutboxOperationStatus {

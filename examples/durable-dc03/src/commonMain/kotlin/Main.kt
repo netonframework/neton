@@ -82,15 +82,25 @@ fun main(args: Array<String>) {
         runBlocking { verifyAuthorityResolution() }
         return
     }
-    if (args.contentEquals(arrayOf("--verify-inbox-migration"))) {
+    if (args.singleOrNull() in setOf("--verify-inbox-migration", "--verify-migration-group", "--verify-saga-members")) {
         runBlocking {
             val source = DatabaseConfig(DatabaseDriver.POSTGRESQL, checkNotNull(getEnv("DC03_INBOX_SOURCE")))
             val target = DatabaseConfig(DatabaseDriver.POSTGRESQL, checkNotNull(getEnv("DC03_INBOX_TARGET")))
             SqlxDatabase.withIsolatedContext(source) { from ->
-                SqlxDatabase.withIsolatedContext(target) { to -> inboxMigrationHarness(from, to) }
+                SqlxDatabase.withIsolatedContext(target) { to ->
+                    when (args[0]) {
+                        "--verify-migration-group" -> verifyMigrationGroup(from, to)
+                        "--verify-saga-members" -> verifySagaMembers(from, to)
+                        else -> inboxMigrationHarness(from, to)
+                    }
+                }
             }
         }
-        println("Inbox migration PASS: fenced profiles, stable aliases and receipts, pending work resumes once")
+        println(when (args[0]) {
+            "--verify-migration-group" -> "Grouped migration PASS: partial retirement fenced, original proof resumes, each target opens once"
+            "--verify-saga-members" -> "Saga members PASS: all claims drained, failed apply rolled back, original plan opens once"
+            else -> "Inbox migration PASS: fenced profiles, stable aliases and receipts, pending work resumes once"
+        })
         return
     }
     fun env(key: String) = requireNotNull(getEnv("DC03_" + key))

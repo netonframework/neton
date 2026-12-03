@@ -69,6 +69,7 @@ def database(role):
             sql((ROOT / "neton-durable/sql/postgresql/V014__migration_cutover.sql").read_text())
             sql((ROOT / "neton-durable/sql/postgresql/V016__outbox_cutover_profile.sql").read_text())
             sql((ROOT / "neton-durable/sql/postgresql/V018__inbox_cutover.sql").read_text())
+            sql((ROOT / "neton-durable/sql/postgresql/V020__migration_activation_group.sql").read_text())
         if role in {"migration", "outbox_migration", "receiver"}:
             if role == "receiver":
                 sql((ROOT / "neton-durable/sql/postgresql/V003__payload_catalog.sql").read_text())
@@ -81,6 +82,7 @@ def database(role):
             sql((ROOT / "neton-durable/sql/postgresql/V015__outbox_drain.sql").read_text())
             sql((ROOT / "neton-durable/sql/postgresql/V006__timers_and_commands.sql").read_text())
             sql((ROOT / "neton-durable/sql/postgresql/V017__outbox_recovery_audit.sql").read_text())
+            sql((ROOT / "neton-durable/sql/postgresql/V019__outbox_recovery_copy.sql").read_text())
         if saga:
             sql((ROOT / "neton-saga/sql/postgresql/V001__compensation.sql").read_text())
             sql((ROOT / "neton-saga/sql/postgresql/V002__recovery.sql").read_text())
@@ -89,6 +91,7 @@ def database(role):
             sql((ROOT / "neton-saga/sql/postgresql/V005__drained_migration.sql").read_text())
             sql((ROOT / "neton-saga/sql/postgresql/V006__drain_deadline.sql").read_text())
             sql((ROOT / "neton-saga/sql/postgresql/V007__saga_start_keys.sql").read_text())
+            sql((ROOT / "neton-saga/sql/postgresql/V008__whole_saga_snapshot.sql").read_text())
             sql((ROOT / "neton-durable/sql/postgresql/V006__timers_and_commands.sql").read_text())
         fixtures = ("migration", "outbox") if role == "outbox_migration" else ("saga" if saga else role,)
         for fixture in fixtures:

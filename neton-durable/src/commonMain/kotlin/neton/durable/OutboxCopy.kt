@@ -3,17 +3,19 @@ package neton.durable
 import kotlinx.serialization.Serializable
 import neton.database.api.DbContext
 
-/** Version-one, bounded PostgreSQL transfer page; use only on the authenticated maintenance channel. */
+/** Bounded PostgreSQL transfer page; use only on the authenticated maintenance channel. */
 @Serializable
 data class OutboxCopyPage(val after: String?, val last: String, val rows: String, val digest: String)
 
 internal object OutboxCopy {
     const val MAX_PAGE = 16
+    private const val MAX_RECORDS = 4096L
+    private const val MAX_BYTES = 2_000_000
     private val uuid = Regex("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
-    fun validateCursor(value: String?) = require(value == null || uuid.matches(value))
+    fun validateCursor(value: String?) = require(value == null || uuid.matches(value.removePrefix("r:")))
 
-    // The v1 wire shape is explicit. Never export lease tokens or depend on the session time zone.
+    // Never export lease tokens or depend on the session time zone.
     private val record = """
         jsonb_build_object('submission',jsonb_build_object(
           'namespace',s.namespace,'tenant',s.tenant,'caller_scope',s.caller_scope,'submission_key',s.submission_key,
@@ -28,17 +30,37 @@ internal object OutboxCopy {
              'evidence_applied',nullif(o.evidence_applied,false),'evidence_conflict',o.evidence_conflict)))
     """.trimIndent()
     private const val joined = "FROM nd_outbox o JOIN nd_submission s USING (operation_id,namespace,tenant,caller_scope)"
-    private const val intake = "FROM jsonb_to_recordset(CAST(CAST(:rows AS text) AS jsonb)) AS x(submission jsonb,message jsonb)"
+    private const val recoveryCommands = "FROM nd_management_command WHERE scope='$outboxRecoveryCommandScope'"
+    private val stream = """
+        SELECT o.message_id::text COLLATE "C" AS cursor,$record AS item $joined
+        UNION ALL
+        SELECT ('r:' || h.receipt_id::text) COLLATE "C",jsonb_build_object(
+          'recovery',to_jsonb(h) || jsonb_build_object(
+            'decided_at',to_char(h.decided_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"')))
+        FROM nd_outbox_recovery_history h
+    """.trimIndent()
+    private const val intake = "FROM jsonb_array_elements(CAST(CAST(:rows AS text) AS jsonb)) WITH ORDINALITY AS x(item,ord)"
+    private const val message = "item->'message'"
+    private const val submission = "item->'submission'"
+    private const val recovery = "item->'recovery'"
 
     suspend fun manifest(db: DbContext): String {
         val row = db.fetchAll("""
-            SELECT count(*) AS copied_count,(SELECT count(*) FROM nd_submission) AS submitted_count,
-                count(*) FILTER (WHERE o.delivery_state='LEASED') AS leased_count,
-                encode(sha256(convert_to('neton-outbox-copy-v1:' || coalesce(string_agg(
-                  encode(sha256(convert_to(($record)::text,'UTF8')),'hex'),'' ORDER BY o.message_id),''),'UTF8')),'hex') AS digest
-            $joined
+            SELECT count(*) AS total,count(*) FILTER (WHERE cursor LIKE 'r:%') AS history_count,
+                (SELECT count(*) FROM nd_submission) AS submitted_count,
+                (SELECT count(*) FROM nd_outbox) AS outbox_count,
+                (SELECT count(*) $recoveryCommands) AS command_count,
+                (SELECT count(*) FROM nd_outbox_recovery_audit) AS recovery_audit_count,
+                count(*) FILTER (WHERE item->'message'->>'delivery_state'='LEASED') AS leased_count,
+                encode(sha256(convert_to('neton-outbox-copy-v2:' || coalesce(string_agg(
+                  encode(sha256(convert_to(item::text,'UTF8')),'hex'),'' ORDER BY cursor),''),'UTF8')),'hex') AS digest
+            FROM ($stream ORDER BY cursor LIMIT ${MAX_RECORDS + 1}) records
         """.trimIndent()).single()
-        if (row.long("copied_count") != row.long("submitted_count") || row.long("copied_count") > 4096 ||
+        val total = row.long("total")
+        val history = row.long("history_count")
+        if (total > MAX_RECORDS || total - history != row.long("submitted_count") ||
+            total - history != row.long("outbox_count") || history != row.long("command_count") ||
+            history != row.long("recovery_audit_count") ||
             row.long("leased_count") != 0L) throw MigrationBatchConflict()
         return row.string("digest")
     }
@@ -47,26 +69,27 @@ internal object OutboxCopy {
         validateCursor(after)
         require(limit in 1..MAX_PAGE)
         val row = db.fetchAll("""
-            SELECT jsonb_agg(item ORDER BY message_id)::text AS rows, max(message_id::text) AS last FROM (
-              SELECT o.message_id,$record AS item $joined
-              WHERE CAST(:after AS text) IS NULL OR o.message_id>CAST(CAST(:after AS text) AS uuid)
-              ORDER BY o.message_id LIMIT :limit
+            SELECT CASE WHEN octet_length(jsonb_agg(item ORDER BY cursor)::text)<=${MAX_BYTES}
+                     THEN jsonb_agg(item ORDER BY cursor)::text END AS rows,max(cursor) AS last FROM (
+              SELECT cursor,item FROM ($stream) records
+              WHERE CAST(:after AS text) IS NULL OR cursor>CAST(:after AS text)
+              ORDER BY cursor LIMIT :limit
             ) page HAVING count(*) > 0
         """.trimIndent(), mapOf("after" to after, "limit" to limit)).singleOrNull() ?: return null
         val last = row.string("last")
-        val rows = row.string("rows")
+        val rows = row.stringOrNull("rows") ?: throw MigrationBatchConflict()
         return OutboxCopyPage(after, last, rows, digest(db, after, last, rows))
     }
 
     suspend fun validatePage(db: DbContext, page: OutboxCopyPage) {
         validateCursor(page.after)
         validateCursor(page.last)
-        require(page.rows.length in 1..2_000_000 && page.rows.encodeToByteArray(throwOnInvalidSequence = true).size <= 2_000_000)
+        require(page.rows.length in 1..MAX_BYTES && page.rows.encodeToByteArray(throwOnInvalidSequence = true).size <= MAX_BYTES)
         if (digest(db, page.after, page.last, page.rows) != page.digest) throw MigrationBatchConflict()
     }
 
     private suspend fun digest(db: DbContext, after: String?, last: String, rows: String): String = db.fetchAll("""
-        SELECT encode(sha256(convert_to('neton-outbox-page-v1:' || coalesce(CAST(:after AS text),'') || ':' || :last || ':' || :rows,
+        SELECT encode(sha256(convert_to('neton-outbox-page-v2:' || coalesce(CAST(:after AS text),'') || ':' || :last || ':' || :rows,
           'UTF8')),'hex') AS digest
     """.trimIndent(), mapOf("after" to after, "last" to last, "rows" to rows)).single().string("digest")
 
@@ -89,26 +112,61 @@ internal object OutboxCopy {
 
     suspend fun applyPage(db: DbContext, batch: MigrationBatch, page: OutboxCopyPage) = with(db) {
         val checkpoint = fetchAll("""
-            SELECT coalesce((SELECT message_id::text FROM nd_outbox ORDER BY message_id DESC LIMIT 1),'') AS last,
-              (SELECT count(*) FROM nd_outbox) AS copied,(SELECT count(*) FROM nd_submission) AS submitted
+            SELECT coalesce((SELECT 'r:' || receipt_id::text $recoveryCommands ORDER BY receipt_id DESC LIMIT 1),
+                (SELECT message_id::text FROM nd_outbox ORDER BY message_id DESC LIMIT 1),'') AS last,
+              (SELECT count(*) FROM nd_outbox) AS copied,(SELECT count(*) FROM nd_submission) AS submitted,
+              (SELECT count(*) $recoveryCommands) AS history_count
         """.trimIndent()).single()
-        if (checkpoint.string("last") != page.after.orEmpty() || checkpoint.long("copied") != batch.cursor ||
-            checkpoint.long("submitted") != batch.cursor || batch.nextCursor > 4096) throw MigrationBatchConflict()
+        if (checkpoint.string("last") != page.after.orEmpty() ||
+            checkpoint.long("copied") + checkpoint.long("history_count") != batch.cursor ||
+            checkpoint.long("submitted") != checkpoint.long("copied") || batch.nextCursor > MAX_RECORDS)
+            throw MigrationBatchConflict()
         val args = mapOf("rows" to page.rows)
         val rows = fetchAll("""
-            SELECT message->>'message_id' AS id,message->>'delivery_state' AS state,
-              jsonb_exists(message,'lease_token') OR jsonb_exists(message,'lease_until') AS has_lease $intake
+            SELECT coalesce('r:' || ($recovery->>'receipt_id'),$message->>'message_id','') AS id,
+              jsonb_exists(item,'recovery') AS history,
+              coalesce(CASE WHEN jsonb_exists(item,'recovery') THEN
+                NOT jsonb_exists(item,'message') AND NOT jsonb_exists(item,'submission')
+                AND $recovery->>'scope'='$outboxRecoveryCommandScope'
+                AND $recovery->>'outcome' IN ('APPLIED','CONFLICT')
+                AND $recovery->>'digest' ~ '^[0-9a-f]{64}$'
+                AND length($recovery->>'actor') BETWEEN 1 AND 128
+                AND length($recovery->>'command_id') BETWEEN 1 AND 128
+              ELSE jsonb_typeof($submission)='object'
+                AND NOT jsonb_exists($message,'lease_token') AND NOT jsonb_exists($message,'lease_until')
+                AND $message->>'delivery_state' IN ('READY','RETRY_WAIT','HANDED_OFF','QUARANTINED')
+              END,false) AS valid
+            $intake ORDER BY ord LIMIT ${MAX_PAGE + 1}
         """.trimIndent(), args)
         if (rows.size !in 1..MAX_PAGE || rows.size.toLong() != batch.nextCursor - batch.cursor ||
-            rows.any { it.boolean("has_lease") || it.string("state") !in setOf("READY", "RETRY_WAIT", "HANDED_OFF", "QUARANTINED") })
+            rows.any { !it.boolean("valid") })
             throw MigrationBatchConflict()
         val ids = rows.map { it.string("id") }
-        if (ids.last() != page.last || !ids.all(uuid::matches) || !ids.zipWithNext().all { (a,b) -> a < b } ||
+        if (ids.last() != page.last || rows.zip(ids).any { (row, id) ->
+                if (row.boolean("history")) !id.startsWith("r:") || !uuid.matches(id.removePrefix("r:"))
+                else !uuid.matches(id)
+            } || !ids.zipWithNext().all { (a,b) -> a < b } ||
             (page.after != null && ids.first() <= page.after)) throw MigrationBatchConflict()
-        check(execute("INSERT INTO nd_submission SELECT (jsonb_populate_record(NULL::nd_submission,x.submission)).* $intake", args) == rows.size.toLong())
-        check(execute("""
-            INSERT INTO nd_outbox SELECT (jsonb_populate_record(NULL::nd_outbox,
-              '{"replay_limit":0,"evidence_applied":false}'::jsonb || x.message)).* $intake
-        """.trimIndent(), args) == rows.size.toLong())
+        val history = rows.count { it.boolean("history") }.toLong()
+        val messages = rows.size - history
+        if (messages > 0) {
+            check(execute("""
+                INSERT INTO nd_submission SELECT (jsonb_populate_record(NULL::nd_submission,$submission)).*
+                $intake WHERE NOT jsonb_exists(item,'recovery')
+            """.trimIndent(), args) == messages)
+            check(execute("""
+                INSERT INTO nd_outbox SELECT (jsonb_populate_record(NULL::nd_outbox,
+                  '{"replay_limit":0,"evidence_applied":false}'::jsonb || ($message))).*
+                $intake WHERE NOT jsonb_exists(item,'recovery')
+            """.trimIndent(), args) == messages)
+        }
+        if (history > 0) {
+            for (table in listOf("nd_management_command", "nd_management_audit", "nd_outbox_recovery_audit")) {
+                check(execute("""
+                    INSERT INTO $table SELECT (jsonb_populate_record(NULL::$table,$recovery)).*
+                    $intake WHERE jsonb_exists(item,'recovery')
+                """.trimIndent(), args) == history)
+            }
+        }
     }
 }

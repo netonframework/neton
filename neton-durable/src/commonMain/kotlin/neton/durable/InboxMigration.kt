@@ -31,7 +31,7 @@ internal suspend fun DbContext.inboxAdmission(scope: InboxScope, profile: InboxP
 }
 
 private suspend fun DbContext.inboxFence(scope: InboxScope): Row? = fetchAll("""
-    SELECT f.profile,f.standby,f.opened,f.resource_id,p.source_snapshot_digest,c.plan_digest
+    SELECT f.profile,f.standby,f.opened,f.resource_id,p.source_snapshot_digest,p.activation_group,c.plan_digest
     FROM nd_inbox_cutover f JOIN nd_migration_cutover p USING (resource_id)
     JOIN nd_migration_control c USING (resource_id,migration_id)
     WHERE $inboxWhere
@@ -69,14 +69,18 @@ class InboxMigration(private val db: DbContext, private val resource: String, pr
     }
 
     /** Reserve one empty scope on this exact target incarnation. Never expose an unprovisioned standby. */
-    suspend fun reserve(plan: InboxMigrationPlan, controller: String, leaseMillis: Long) = maintenance {
+    suspend fun reserve(plan: InboxMigrationPlan, controller: String, leaseMillis: Long, activationGroup: String? = null) = maintenance {
+        require(activationGroup == null || inboxHash(activationGroup))
         validatePlan(plan, standby = true)
         inboxLock(plan.move.scope, exclusive = true)
         val existing = inboxFence(plan.move.scope)
-        if (existing != null) requireFence(plan, existing, standby = true)
+        if (existing != null) {
+            requireFence(plan, existing, standby = true)
+            if (existing.stringOrNull("activation_group") != activationGroup) throw MigrationBatchConflict()
+        }
         else {
             InboxSnapshot.requireEmpty(this, plan.move)
-            register(plan, controller, leaseMillis, standby = true)
+            register(plan, controller, leaseMillis, standby = true, activationGroup = activationGroup)
         }
     }
 
@@ -135,18 +139,28 @@ class InboxMigration(private val db: DbContext, private val resource: String, pr
     }
 
     suspend fun activate(authority: MigrationAuthority, plan: InboxMigrationPlan, version: Long,
-        trustedRetirement: suspend (InboxMigrationPlan) -> MigrationRetirementReceipt?): MigrationActivationReceipt {
+        trustedRetirement: suspend (InboxMigrationPlan) -> MigrationRetirementReceipt?): MigrationActivationReceipt =
+        activate(authority, plan, version, trustedRetirement, null)
+
+    suspend fun activateGrouped(authority: MigrationAuthority, plan: InboxMigrationPlan, version: Long,
+        barrier: MigrationActivationBarrier): MigrationActivationReceipt = activate(authority, plan, version, { null }, barrier)
+
+    private suspend fun activate(authority: MigrationAuthority, plan: InboxMigrationPlan, version: Long,
+        trustedRetirement: suspend (InboxMigrationPlan) -> MigrationRetirementReceipt?,
+        barrier: MigrationActivationBarrier?): MigrationActivationReceipt {
         check(!db.inTransaction())
         db.validatePlan(plan, standby = true)
         requireAuthority(authority, plan)
         requireFence(plan, db.inboxFence(plan.move.scope), standby = true, allowOpened = true)
-        val receipt = batches.activate(authority, plan.cutover, version, plan.cutover.sourceSnapshotDigest,
-            { trustedRetirement(plan) }) {
+        val admit: suspend DbContext.() -> Unit = {
             inboxLock(plan.move.scope, exclusive = true)
             requireFence(plan, inboxFence(plan.move.scope), standby = true)
             if (InboxSnapshot.manifest(this, plan.move) != plan.cutover.sourceSnapshotDigest) throw MigrationBatchConflict()
             check(execute("UPDATE nd_inbox_cutover SET opened=true WHERE $inboxWhere", plan.move.scope.params()) == 1L)
         }
+        val member = MigrationGroupMember(plan.cutover, version, plan.cutover.sourceSnapshotDigest)
+        val receipt = if (barrier == null) batches.activate(authority, plan.cutover, version, member.manifestDigest,
+            { trustedRetirement(plan) }, admit) else batches.activateGrouped(authority, member, barrier, admit)
         // Generic activation replay does not invoke our admission callback.
         val opened = db.inboxFence(plan.move.scope)
         requireFence(plan, opened, standby = true, allowOpened = true)
@@ -189,7 +203,8 @@ class InboxMigration(private val db: DbContext, private val resource: String, pr
             move.sourceEpoch, move.targetResource, move.targetIncarnation, move.targetEpoch, snapshot))
     }
 
-    private suspend fun DbContext.register(plan: InboxMigrationPlan, controller: String, leaseMillis: Long, standby: Boolean) {
+    private suspend fun DbContext.register(plan: InboxMigrationPlan, controller: String, leaseMillis: Long, standby: Boolean,
+        activationGroup: String? = null) {
         require(controller.length in 1..128 && '\u0000' !in controller && leaseMillis in 1..120_000)
         val args = plan.move.params() + mapOf("resource" to resource, "plan" to plan.cutover.planDigest,
             "snapshot" to plan.cutover.sourceSnapshotDigest, "token" to controller, "lease" to leaseMillis, "standby" to standby)
@@ -203,9 +218,9 @@ class InboxMigration(private val db: DbContext, private val resource: String, pr
             throw MigrationBatchConflict()
         check(execute("""
             INSERT INTO nd_migration_cutover(resource_id,migration_id,source_resource,source_epoch,target_resource,
-                target_incarnation,target_epoch,source_snapshot_digest)
-            VALUES (:resource,:migration,:source,:source_epoch,:target,CAST(CAST(:incarnation AS text) AS uuid),:target_epoch,:snapshot)
-        """.trimIndent(), args - setOf("profile", "plan", "token", "lease", "standby")) == 1L)
+                target_incarnation,target_epoch,source_snapshot_digest,activation_group)
+            VALUES (:resource,:migration,:source,:source_epoch,:target,CAST(CAST(:incarnation AS text) AS uuid),:target_epoch,:snapshot,:group)
+        """.trimIndent(), (args - setOf("profile", "plan", "token", "lease", "standby")) + ("group" to activationGroup)) == 1L)
         check(execute("""
             INSERT INTO nd_inbox_cutover(namespace,tenant,source_id,target_id,profile,resource_id,standby)
             VALUES (:ns,:tenant,:src,:dst,:profile,:resource,:standby)

@@ -1,13 +1,30 @@
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import neton.core.http.HttpStatus
 import neton.core.interfaces.RequestEngine
 import neton.durable.OutboxAuthorityRead
+import neton.durable.OutboxAdmissionRejected
 import neton.durable.OutboxOperationStatus
 import neton.durable.OutboxReadAccess
 import neton.durable.OutboxScope
+import neton.durable.OutboxWriterUnavailable
+import neton.durable.Submission
+import neton.durable.SubmissionConflict
+import neton.durable.SubmissionExpired
+import neton.durable.SubmissionLookup
 import neton.routing.post
+import kotlin.coroutines.cancellation.CancellationException
 
 private val authorityOperationUuid = Regex("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+
+@Serializable
+private data class AuthoritySubmission(val key: String, val payload: String, val deadline: Long) {
+    fun submission() = Submission(key, "notifications", "ledger", 1, "order-created", 1,
+        payload, deadline, deadline, deadline)
+}
+
+@Serializable
+private data class AuthoritySubmissionKey(val key: String)
 
 /** Fixture registration only; applications provide their own current scope and permission policy. */
 internal fun RequestEngine.outboxAuthorityStatusRoute(read: OutboxAuthorityRead, scope: OutboxScope, auth: String) {
@@ -31,5 +48,59 @@ internal fun RequestEngine.outboxAuthorityStatusRoute(read: OutboxAuthorityRead,
         if (observation == OutboxOperationStatus.Unknown) ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
         if (observation == OutboxOperationStatus.Forbidden) ctx.response.status = HttpStatus.FORBIDDEN
         ctx.response.text(Json.encodeToString<OutboxOperationStatus>(observation), "application/json; charset=utf-8")
+    }
+    post("/outbox/authority-submit") { ctx ->
+        ctx.response.header("Cache-Control", "no-store")
+        if (ctx.request.headers["Authorization"] != auth) {
+            ctx.response.status = HttpStatus.UNAUTHORIZED
+            ctx.response.text("unauthorized")
+            return@post null
+        }
+        val submission = try {
+            Json.decodeFromString<AuthoritySubmission>(ctx.request.text()).submission()
+        } catch (_: IllegalArgumentException) {
+            ctx.response.status = HttpStatus.BAD_REQUEST
+            ctx.response.text("invalid submission")
+            return@post null
+        }
+        val (status, body) = try {
+            HttpStatus.OK to read.submit(scope, submission).operationId
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: OutboxWriterUnavailable) {
+            HttpStatus.SERVICE_UNAVAILABLE to "UNKNOWN"
+        } catch (_: SubmissionConflict) {
+            HttpStatus.CONFLICT to "CONFLICT"
+        } catch (_: SubmissionExpired) {
+            HttpStatus.GONE to "EXPIRED"
+        } catch (_: OutboxAdmissionRejected) {
+            HttpStatus.TOO_MANY_REQUESTS to "REJECTED"
+        } catch (_: Exception) {
+            // A failed response is not proof of rollback; look up this exact key without resubmitting.
+            HttpStatus.SERVICE_UNAVAILABLE to "COMMIT_UNKNOWN"
+        }
+        ctx.response.status = status
+        ctx.response.text(body)
+    }
+    post("/outbox/authority-find") { ctx ->
+        ctx.response.header("Cache-Control", "no-store")
+        if (ctx.request.headers["Authorization"] != auth) {
+            ctx.response.status = HttpStatus.UNAUTHORIZED
+            ctx.response.text("unauthorized")
+            return@post null
+        }
+        val (status, body) = try {
+            val key = Json.decodeFromString<AuthoritySubmissionKey>(ctx.request.text()).key
+            when (val result = read.findSubmission(scope, key)) {
+                is SubmissionLookup.Found -> HttpStatus.OK to result.receipt.operationId
+                is SubmissionLookup.NotFound -> HttpStatus.NOT_FOUND to "NOT_FOUND"
+                SubmissionLookup.Expired -> HttpStatus.GONE to "EXPIRED"
+                SubmissionLookup.Unknown -> HttpStatus.SERVICE_UNAVAILABLE to "UNKNOWN"
+            }
+        } catch (_: IllegalArgumentException) {
+            HttpStatus.BAD_REQUEST to "invalid submission key"
+        }
+        ctx.response.status = status
+        ctx.response.text(body)
     }
 }

@@ -7,7 +7,7 @@ import secrets
 import socket
 import time
 import uuid
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 from durable_dc03 import database, expect, request, start, stop
@@ -71,6 +71,21 @@ def run(binary):
 
         def input_for(key, payload):
             return json.dumps(dict(key=key, payload=payload, deadline=expiry))
+
+        def submit_authority(port, body):
+            return outbox(port, "authority-submit", body)
+
+        def find_authority(port, key):
+            return outbox(port, "authority-find", json.dumps(dict(key=key)))
+
+        @contextmanager
+        def send_without_reading(port, path, payload):
+            with socket.create_connection(("127.0.0.1", port), timeout=10) as conn:
+                head = (f"POST {path} HTTP/1.1\r\nHost: localhost\r\n"
+                        f"Authorization: Bearer {auth}\r\nContent-Type: application/json\r\n"
+                        f"Content-Length: {len(payload)}\r\nConnection: close\r\n\r\n").encode()
+                conn.sendall(head + payload)
+                yield
 
         original = input_for("ambiguous", "7")
         pending = input_for("pending", "11")
@@ -151,6 +166,10 @@ def run(binary):
         authority_path = "/outbox/authority-status/" + original_op.decode()
         expect(request(importer, authority_path, "")[0], 401)
         expect(request(importer, authority_path, "", auth)[0], 503)
+        expect(request(importer, "/outbox/authority-submit", original), (401, b"unauthorized"))
+        expect(request(importer, "/outbox/authority-find", '{"key":"ambiguous"}'), (401, b"unauthorized"))
+        expect(submit_authority(importer, input_for("before-retirement", "99")), (503, b"UNKNOWN"))
+        expect(find_authority(importer, "ambiguous"), (503, b"UNKNOWN"))
         first_batch = batch_body(0, first)
         expect(request(importer, copy_path, first_batch), (401, b"unauthorized"))
         expect(request(importer, copy_path, batch_body(0, dict(first, rows=first["rows"] + " ")), auth),
@@ -165,7 +184,7 @@ def run(binary):
         # Recover the committed checkpoint from a fresh process before copying the next page.
         import_worker.kill()
         import_worker.wait(timeout=5)
-        import_worker, importer = launch_migration(target, target_binding, origin)
+        import_worker, importer = launch_migration(target, target_binding, origin, plan)
         expect(request(importer, copy_path, first_batch, auth), (200, first_receipt))
         status, second_receipt = request(importer, copy_path, batch_body(1, second), auth)
         expect(status, 200)
@@ -190,18 +209,15 @@ def run(binary):
         expect(retirement["outboxManifest"], digest)
         expect(cutover(importer, "activate", 2), (409, b"CONFLICT"))
         expect(request(importer, "/migration/cutover/activate-outbox", control_body(2)), (401, b"unauthorized"))
+        expect(submit_authority(importer, input_for("before-activation", "99")), (503, b"UNKNOWN"))
+        expect(find_authority(importer, "ambiguous"), (503, b"UNKNOWN"))
 
         expect(target_sql("SELECT writable FROM nd_outbox_writer;"), "f")
         expect(snapshot(target_sql), frozen)
         expect(receiver_sql("SELECT balance,applies FROM ledger;"), "7|1")
 
         # Do not read the activation response. Recover by receipt after both control processes stop.
-        payload = control_body(2)
-        with socket.create_connection(("127.0.0.1", importer), timeout=10) as conn:
-            head = (f"POST /migration/cutover/activate-outbox HTTP/1.1\r\nHost: localhost\r\n"
-                    f"Authorization: Bearer {auth}\r\nContent-Type: application/json\r\n"
-                    f"Content-Length: {len(payload)}\r\nConnection: close\r\n\r\n").encode()
-            conn.sendall(head + payload)
+        with send_without_reading(importer, "/migration/cutover/activate-outbox", control_body(2)):
             receipt_id = wait_for(lambda: target_sql("""
                 SELECT a.receipt_id FROM nd_migration_activation a
                 JOIN nd_migration_control c USING (resource_id,migration_id)
@@ -210,7 +226,7 @@ def run(binary):
             """), bool, "target activation and writer opening did not commit")
             import_worker.kill()
             import_worker.wait(timeout=5)
-        _, importer = launch_migration(target, target_binding, origin, plan)
+        import_worker, importer = launch_migration(target, target_binding, origin, plan)
         status, view = request(importer, authority_path, "", auth)
         expect(status, 200)
         expect(json.loads(view)["view"]["writer"], {"resourceId": target_binding[0], "generation": target_binding[1]})
@@ -219,34 +235,53 @@ def run(binary):
         status, absent = request(importer, missing, "", auth)
         expect(status, 200)
         expect(json.loads(absent)["type"].endswith("NotFound"), True)
+        expect(find_authority(importer, "ambiguous"), (200, original_op))
+        expect(find_authority(importer, "pending"), (200, pending_op))
+        expect(submit_authority(importer, original), (200, original_op))
+        expect(submit_authority(importer, input_for("ambiguous", "99")), (409, b"CONFLICT"))
+        expect(find_authority(importer, "new-after-cutover"), (404, b"NOT_FOUND"))
+
+        # Withhold the HTTP response from the caller and witness the target commit from PostgreSQL.
+        # Recover after a process restart using only the original submission key, without resubmission.
+        with send_without_reading(importer, "/outbox/authority-submit", input_for("new-after-cutover", "13").encode()):
+            new_op = wait_for(lambda: target_sql("""
+                SELECT s.operation_id FROM nd_submission s JOIN nd_outbox o USING (operation_id)
+                WHERE s.submission_key='new-after-cutover' AND o.payload='13';
+            """), bool, "new authoritative submission did not commit")
+            import_worker.kill()
+            import_worker.wait(timeout=5)
+        _, importer = launch_migration(target, target_binding, origin, plan)
+        expect(find_authority(importer, "new-after-cutover"), (200, new_op.encode()))
+
         stop(origin_worker)
         expect(request(importer, authority_path, "", auth)[0], 503)
+        expect(find_authority(importer, "new-after-cutover"), (503, b"UNKNOWN"))
+        expect(find_authority(importer, "source-offline"), (503, b"UNKNOWN"))
+        expect(submit_authority(importer, input_for("source-offline", "99")), (503, b"UNKNOWN"))
+        expect(target_sql("SELECT count(*) FROM nd_submission WHERE submission_key='source-offline';"), "0")
         status, activation = cutover(importer, "activation", 2, token="")
         expect(status, 200)
         expect(json.loads(activation), dict(plan=plan, retirementId=retirement["receiptId"], receiptId=receipt_id,
                                            manifestVersion=2, manifestDigest=digest))
         expect(cutover(importer, "activate-outbox", 2), (200, activation))
 
-        expect(outbox(destination, "find", original), (200, original_op))
-        expect(outbox(destination, "submit", original), (200, original_op))
-        expect(outbox(destination, "find", pending), (200, pending_op))
         wait_for(lambda: target_sql("SELECT count(*) FROM nd_outbox WHERE delivery_state='HANDED_OFF';"),
-                 lambda n: n == "2", "target did not settle both copied deliveries")
+                 lambda n: n == "3", "target did not settle the copied and new deliveries")
         expect(target_sql("""
             SELECT message_id,attempts,receipt_id FROM nd_outbox WHERE operation_id=:'id';
         """, id=original_op.decode()), f"{original_message}|2|{proof['receiptId']}")
         pending_message = source_sql("SELECT message_id FROM nd_outbox WHERE operation_id=:'id';", id=pending_op.decode())
         expect(receiver_sql("SELECT message_id FROM nd_dc03_inbox WHERE invocation_id=:'id';", id=pending_op.decode()),
                pending_message)
-        expect(receiver_sql("SELECT balance,applies FROM ledger;"), "18|2")
-        expect(receiver_sql("SELECT count(*) FROM nd_dc03_inbox;"), "2")
-        expect(target_sql("SELECT count(*) FROM nd_submission;"), "2")
+        expect(receiver_sql("SELECT balance,applies FROM ledger;"), "31|3")
+        expect(receiver_sql("SELECT count(*) FROM nd_dc03_inbox;"), "3")
+        expect(target_sql("SELECT count(*) FROM nd_submission;"), "3")
         expect(source_sql("SELECT phase FROM nd_migration_control WHERE resource_id=:'resource';", resource=source_binding[0]),
                "RETIRED")
         expect(source_sql("SELECT writable FROM nd_outbox_writer;"), "f")
         expect(outbox(sender, "submit", input_for("retired-source", "99")), (503, b"UNKNOWN"))
         expect(snapshot(source_sql), frozen)
-        print("Outbox copy PASS: frozen bounded pages, durable batch and activation recovery, stable operation/message IDs, one effect per message")
+        print("Outbox copy PASS: stable copied IDs, pinned writes and key recovery, proof failure closes routes, one effect per message")
 
 
 if __name__ == "__main__":

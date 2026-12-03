@@ -62,11 +62,20 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
 
     /** Open the standby in the very transaction committing activation, after verifying every copied row. */
     suspend fun activateOutbox(authority: MigrationAuthority, plan: MigrationCutoverPlan, version: Long, digest: String,
-        readTrustedRetirement: suspend (MigrationCutoverPlan) -> MigrationRetirementReceipt?): MigrationActivationReceipt {
+        readTrustedRetirement: suspend (MigrationCutoverPlan) -> MigrationRetirementReceipt?): MigrationActivationReceipt =
+        activateOutbox(authority, plan, version, digest, readTrustedRetirement, null)
+
+    suspend fun activateGroupedOutbox(authority: MigrationAuthority, member: MigrationGroupMember,
+        barrier: MigrationActivationBarrier): MigrationActivationReceipt = activateOutbox(authority, member.plan,
+        member.manifestVersion, member.manifestDigest, { barrier.retirement(member) }, barrier)
+
+    private suspend fun activateOutbox(authority: MigrationAuthority, plan: MigrationCutoverPlan, version: Long, digest: String,
+        readTrustedRetirement: suspend (MigrationCutoverPlan) -> MigrationRetirementReceipt?,
+        barrier: MigrationActivationBarrier?): MigrationActivationReceipt {
         if (!plan.outboxManaged || digest != plan.sourceSnapshotDigest) throw MigrationBatchConflict()
         return activatePlan(authority, plan, version, digest, {
             readTrustedRetirement(it)?.takeIf { proof -> proof.outboxManifest == digest }
-        }) {
+        }, barrier) {
             OutboxCopy.requireClosedWriter(this, plan)
             if (OutboxCopy.manifest(this) != digest) throw MigrationBatchConflict()
             check(execute("UPDATE nd_outbox_writer SET writable=true WHERE singleton") == 1L)
@@ -265,11 +274,19 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
         admit: suspend DbContext.() -> Unit,
     ): MigrationActivationReceipt {
         if (plan.outboxManaged) throw MigrationBatchConflict()
-        return activatePlan(authority, plan, version, digest, readTrustedRetirement, admit)
+        return activatePlan(authority, plan, version, digest, readTrustedRetirement, null, admit)
+    }
+
+    suspend fun activateGrouped(authority: MigrationAuthority, member: MigrationGroupMember,
+        barrier: MigrationActivationBarrier, admit: suspend DbContext.() -> Unit): MigrationActivationReceipt {
+        if (member.plan.outboxManaged) throw MigrationBatchConflict()
+        return activatePlan(authority, member.plan, member.manifestVersion, member.manifestDigest,
+            { barrier.retirement(member) }, barrier, admit)
     }
 
     private suspend fun activatePlan(authority: MigrationAuthority, plan: MigrationCutoverPlan, version: Long, digest: String,
         readTrustedRetirement: suspend (MigrationCutoverPlan) -> MigrationRetirementReceipt?,
+        barrier: MigrationActivationBarrier?,
         admit: suspend DbContext.() -> Unit,
     ): MigrationActivationReceipt {
         requireAuthorityPlan(authority, plan)
@@ -277,12 +294,18 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
         val proof = readTrustedRetirement(plan) ?: throw MigrationBatchConflict()
         if (proof.plan != plan || !uuid.matches(proof.receiptId)) throw MigrationBatchConflict()
         return controlled(authority, exclusive = true, terminalPhase = "ACTIVATED") { control ->
-            val prior = activationReceipt(plan, version, digest, cutover(plan))
+            val row = cutover(plan)
+            val prior = activationReceipt(plan, version, digest, row)
             if (prior != null) {
                 if (prior.retirementId != proof.receiptId) throw MigrationBatchConflict()
                 return@controlled prior
             }
             if (!verified(control, version, digest)) throw MigrationBatchConflict()
+            val expectedGroup = row.stringOrNull("activation_group")
+            if (expectedGroup != null) {
+                if (barrier?.matches(expectedGroup, MigrationGroupMember(plan, version, digest), proof) != true)
+                    throw MigrationBatchConflict()
+            } else if (barrier != null) throw MigrationBatchConflict()
             admit()
             val receipt = fetchAll("""
                 INSERT INTO nd_migration_activation(resource_id,migration_id,retirement_id,manifest_version,manifest_digest)
@@ -298,7 +321,7 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
     private suspend fun DbContext.cutover(plan: MigrationCutoverPlan): Row {
         val row = fetchAll("""
             SELECT c.plan_digest,c.phase,p.source_resource,p.source_epoch,p.target_resource,p.target_epoch,
-                p.target_incarnation::text AS target_incarnation,p.source_snapshot_digest,p.outbox_managed,
+                p.target_incarnation::text AS target_incarnation,p.source_snapshot_digest,p.outbox_managed,p.activation_group,
                 r.receipt_id::text AS retirement,r.outbox_manifest,a.receipt_id::text AS activation,a.retirement_id::text AS activation_proof,
                 a.manifest_version AS activation_version,a.manifest_digest AS activation_digest
             FROM nd_migration_control c JOIN nd_migration_cutover p USING (resource_id,migration_id)

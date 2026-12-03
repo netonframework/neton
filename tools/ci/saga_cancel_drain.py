@@ -1,8 +1,10 @@
 """Saga cancellation, authoritative timer recovery and post-deadline RESULT handoff over real Neton HTTP."""
 import argparse
 import json
+import os
 import secrets
 import socket
+import subprocess
 import threading
 import time
 import uuid
@@ -74,7 +76,8 @@ def run(binary, mode):
 
         def coordinator(uri=None, control=None):
             return start(stack, binary, "coordinator", uri or stores["coordinator"][0], auth, operator=operator,
-                         saga_urls=urls, control=control or {"RESOURCE": "source"}, renew=True)
+                         saga_urls=urls, control=control or {"RESOURCE": "source"}, renew=True,
+                         attempts=1 if mode == "drain" else 8)
 
         proc, port = coordinator()
 
@@ -91,8 +94,8 @@ def run(binary, mode):
             return stores[role][1]("SELECT wire FROM saga_queue WHERE message_id=:'key';",
                                    key=f"{saga}:{action}:result").encode()
 
-        expect(call("begin", f"{saga}:{expiry}"), (200, b"READY"))
         if mode == "cancel":
+            expect(call("begin", f"{saga}:{expiry}"), (200, b"READY"))
             with ThreadPoolExecutor(max_workers=1) as pool:
                 pending = pool.submit(call, "dispatch", f"{saga}:reserve:command")
                 expect(blocked.wait(5), True)
@@ -142,22 +145,32 @@ def run(binary, mode):
             print("Saga cancel/timer PASS: 404 stays unknown, timer recovers by original query after restart, one compensation and no charge")
             return
 
+        start_key = "checkout-drained-" + saga
+        stable_start = f"{start_key}|1|{expiry}"
+        status, start_receipt = call("start", stable_start)
+        expect(status, 200)
+        saga = json.loads(start_receipt)["sagaId"]
+        expect(call("start-status", start_key), (200, start_receipt))
         expect(call("dispatch", f"{saga}:reserve:command"), (200, b"HANDED_OFF"))
         expect(call("receive", result("stock", "reserve"))[0], 200)
         expect(call("dispatch", f"{saga}:charge:command"), (200, b"HANDED_OFF"))
-        expect(call("receive", result("payment", "charge"))[0], 200)
+        expect(call("cancel", f"{saga}|drain-timer|1|cancel known charge outcome", operator)[0], 200)
+        expect(call("reconcile", "", operator), (200, b"RECONCILED"))
+        expect(ledger("SELECT state FROM nd_timer;"), "FIRED")
+        expect(state(), "COMPENSATING|3|t")
         plan = f"{saga}|plan-001|target"
         with ThreadPoolExecutor(max_workers=1) as pool:
             pending = pool.submit(call, "dispatch", f"{saga}:release:command")
             expect(blocked.wait(5), True)
             try:
                 expect(call("retire", plan, operator), (409, b"CONFLICT"))
-                ledger("UPDATE ns_compensation_drain SET deadline=clock_timestamp()-interval '1 second';")
+                ledger("UPDATE ns_saga_snapshot SET deadline=clock_timestamp()-interval '1 second' WHERE saga_id=:'id' AND phase='DRAINING';",
+                       id=saga)
                 late = result("stock", "release")
                 status, ack = call("receive", late)
                 expect(status, 200)
                 expect(call("receive", late), (200, ack))
-                expect(state(), "COMPENSATING|2|f")
+                expect(state(), "COMPENSATING|3|t")
                 expect(ledger("SELECT consumed FROM saga_late_result;"), "f")
             finally:
                 proceed.set()
@@ -172,15 +185,25 @@ def run(binary, mode):
         status, activation = call("activate", f"{saga}|plan-001", operator, target)
         expect(status, 200)
         expect(call("activate", f"{saga}|plan-001", operator, target), (200, activation))
-        expect(state(target_sql), "COMPENSATED|3|f")
+        expect(target_sql("SELECT activation_id::text FROM ns_saga_snapshot WHERE phase='ACTIVE';"), activation.decode())
+        expect(call("start-status", start_key, auth, target), (200, start_receipt))
+        expect(call("start", stable_start, auth, target), (200, start_receipt))
+        expect(call("start", f"{start_key}|1|{expiry + 1}", auth, target), (409, b"ID_CONFLICT"))
+        expect(state(target_sql), "COMPENSATED|5|t")
         expect(target_sql("SELECT consumed FROM saga_late_result;"), "t")
+        expect(target_sql("SELECT state,generation,max_attempts FROM ns_compensation;"), "NEEDS_ATTENTION|1|1")
+        expect(target_sql("SELECT event,reason FROM ns_compensation_audit;"), "NEEDS_ATTENTION|LEASE_EXPIRED")
+        for table in ("ns_saga_start", "ns_saga_compensation_member", "ns_compensation_audit",
+                      "nd_timer_owner", "nd_timer", "saga_queue", "nd_dc03_inbox"):
+            rows = f"SELECT jsonb_agg(to_jsonb(t) ORDER BY to_jsonb(t)) FROM {table} t;"
+            expect(target_sql(rows), ledger(rows))
         expect(call("receive", late, auth, target), (200, ack))
         expect(call("dispatch", f"{saga}:release:command", auth, target), (200, b"RESULT_RECORDED"))
         expect(ledger("SELECT retired FROM ns_compensation;"), "t")
-        expect(state(), "COMPENSATING|2|f")
+        expect(state(), "NEEDS_ATTENTION|4|t")
         expect(stock(), "f|1")
         expect(observed.count(("/saga/receive", "release")), 1)
-        print("Saga late RESULT PASS: evidence only after deadline, old worker fenced, target consumes durable fact once")
+        print("Whole Saga PASS: stable start, timer, receipts and audit preserved; target consumes late result once")
 
 
 if __name__ == "__main__":
@@ -189,3 +212,6 @@ if __name__ == "__main__":
     binary = parser.parse_args().binary.resolve(strict=True)
     for mode in ("cancel", "drain"):
         run(binary, mode)
+    with database("coordinator") as (source, _), database("coordinator") as (target, _):
+        subprocess.run([binary, "--verify-saga-members"], check=True, timeout=30,
+                       env=dict(os.environ, DC03_INBOX_SOURCE=source, DC03_INBOX_TARGET=target))

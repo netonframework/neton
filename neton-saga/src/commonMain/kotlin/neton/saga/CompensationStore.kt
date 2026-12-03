@@ -1,5 +1,6 @@
 package neton.saga
 
+import kotlinx.serialization.Serializable
 import neton.database.api.DbContext
 import neton.database.sql.PostgresDialect
 
@@ -187,6 +188,8 @@ class CompensationStore(private val db: DbContext) {
         check(!db.inTransaction())
         return db.transaction {
             val row = lockOrNull(id) ?: return@transaction null
+            if (fetchAll("SELECT 1 FROM ns_saga_compensation_member WHERE command_id=:id", mapOf("id" to id)).isNotEmpty())
+                return@transaction null
             transfer(id)?.let {
                 return@transaction it.takeIf { row.retired && it.plan == plan && it.source == source && it.target == target }
             }
@@ -253,11 +256,55 @@ class CompensationStore(private val db: DbContext) {
         """.trimIndent(), mapOf("id" to id, "plan" to plan, "target" to local, "source" to source))
             .singleOrNull()?.string("activation")
 
-    private suspend fun DbContext.draining(id: String): Boolean =
-        fetchAll("SELECT 1 FROM ns_compensation_drain WHERE id=:id", mapOf("id" to id)).isNotEmpty()
+    private suspend fun DbContext.draining(id: String): Boolean = drainExists(id, expired = false)
 
-    private suspend fun DbContext.drainExpired(id: String): Boolean =
-        fetchAll("SELECT 1 FROM ns_compensation_drain WHERE id=:id AND deadline<=clock_timestamp()", mapOf("id" to id)).isNotEmpty()
+    private suspend fun DbContext.drainExpired(id: String): Boolean = drainExists(id, expired = true)
+
+    private suspend fun DbContext.drainExists(id: String, expired: Boolean): Boolean {
+        val deadline = if (expired) " AND deadline<=clock_timestamp()" else ""
+        return fetchAll("""
+            SELECT 1 FROM ns_compensation_drain WHERE id=:id $deadline
+            UNION ALL SELECT 1 FROM ns_saga_compensation_member m JOIN ns_saga_snapshot s USING(saga_id)
+                WHERE m.command_id=:id AND s.phase='DRAINING' $deadline
+        """.trimIndent(), mapOf("id" to id)).isNotEmpty()
+    }
+
+    /** The caller supplies the persisted member IDs in a stable lock order. */
+    internal suspend fun lockMembers(ids: List<String>) {
+        check(db.inTransaction())
+        for (id in ids) check(!db.lock(id).retired)
+    }
+
+    internal suspend fun membersDrained(ids: List<String>): Boolean = ids.none { id ->
+        db.lock(id).state == "LEASED" && db.unexpired(id) && !db.drainExpired(id)
+    }
+
+    internal suspend fun freezeMembers(ids: List<String>, onAttention: suspend DbContext.(String) -> Unit): List<FrozenCompensation> {
+        check(db.inTransaction())
+        return ids.map { id ->
+            val row = db.lock(id)
+            if (row.state == "LEASED") {
+                if (row.generation == row.max) db.attention(id, row.generation, "LEASE_EXPIRED") { onAttention(id) }
+                else db.setState(id, "READY")
+            }
+            val fields = db.fetchAll("SELECT state,next_attempt_at::text AS due FROM ns_compensation WHERE id=:id",
+                mapOf("id" to id)).single()
+            check(db.execute("UPDATE ns_compensation SET retired=true WHERE id=:id", mapOf("id" to id)) == 1L)
+            FrozenCompensation(id, row.generation, row.max, fields.string("state"), fields.string("due"),
+                db.history(id, "ns_compensation_audit"), db.history(id, "ns_compensation_recovery"))
+        }
+    }
+
+    internal suspend fun importMember(member: FrozenCompensation) {
+        check(db.inTransaction() && member.valid())
+        check(db.execute("""
+            INSERT INTO ns_compensation(id,max_attempts,generation,next_attempt_at,state)
+            VALUES(:id,:max,:gen,CAST(:due AS timestamptz),:state)
+        """.trimIndent(), mapOf("id" to member.id, "max" to member.budget, "gen" to member.generation,
+            "due" to member.dueAt, "state" to member.state)) == 1L)
+        db.restoreHistory("ns_compensation_audit", member.id, member.audit)
+        db.restoreHistory("ns_compensation_recovery", member.id, member.recovery)
+    }
 
     private suspend fun DbContext.history(id: String, table: String): String =
         fetchAll("SELECT COALESCE(jsonb_agg(to_jsonb(t) ORDER BY to_jsonb(t)), '[]')::text AS data FROM $table t WHERE id=:id",
@@ -317,5 +364,16 @@ class CompensationStore(private val db: DbContext) {
         setState(id, "NEEDS_ATTENTION")
         check(execute("INSERT INTO ns_compensation_audit(id,generation,event,reason) VALUES(:id,:gen,'NEEDS_ATTENTION',:reason)",
             mapOf("id" to id, "gen" to generation, "reason" to reason)) == 1L)
+    }
+}
+
+@Serializable
+internal data class FrozenCompensation(val id: String, val generation: Int, val budget: Int, val state: String,
+    val dueAt: String, val audit: String, val recovery: String) {
+    fun valid(): Boolean = generation in 0..budget && budget > 0 && when (state) {
+        "READY" -> generation < budget
+        "HANDED_OFF" -> generation > 0
+        "NEEDS_ATTENTION" -> generation == budget
+        else -> false
     }
 }

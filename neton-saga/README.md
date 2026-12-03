@@ -50,8 +50,30 @@ transaction. A retry of the same plan can read that original receipt even if
 the source process is unavailable. Deployments must use unique, non-cloned
 resource identities and an authenticated control channel.
 
-This is not a workflow definition engine, full workflow migration, a multi-tenant
-admission policy, cross-database consensus or a generic evidence backend. The HTTP
-acceptance covers the checkout checkpoint, scoped Inbox/Outbox, compensation,
-and audit records. It does not move live leases or cover arbitrary application
-schemas, batched migration, external objects or all r26 migration faults.
+V008 and `WholeSagaSnapshotHandoff` add a Saga-scoped handoff. Apply V008 before
+starting upgraded compensation workers. Register the complete fixed set of fresh
+commands (1 to 64) in the transaction that writes their outbox intents. A command
+can belong to only one Saga and cannot use single-command retirement after it joins.
+The source locks all members in a stable order. A shared drain deadline blocks new
+claims and renewal; no retirement proof is visible until every member has finished
+or been fenced. Never copy a live lease. The typed checkpoint, generations,
+budgets, due times, attention and recovery audit become one bounded retirement
+proof. Activation restores them with one stable Saga-level receipt. Duplicate
+activation can retrieve the local receipt without contacting the source.
+
+Application callbacks must fence all their writers under a checkpoint lock after
+member locks, and use the supplied local transaction to capture or restore rows.
+Checkout covers the original scoped start-key binding (when started by key),
+workflow state/version, scoped Inbox and Outbox, forward reconciliation history,
+and late release results. Obsolete forward timers are cancelled before capture;
+their owner identity and terminal history are preserved. Checkout actually has one
+business compensation. The module supports multiple members without pretending
+checkout has another business action. Checkout does not migrate participant
+databases or its unlinked cancellation control receipts/audit.
+
+This is a bounded, one-way handoff, not general cross-database atomicity, an
+automatically inferred workflow snapshot, or a multi-resource coordinator.
+The destination resource name must identify a unique incarnation and proof must
+come from the configured source writer. There is no reopen, chained transfer,
+live timer portability, arbitrary application schema support, or automatic
+enrollment of pre-V008 checkout rows.

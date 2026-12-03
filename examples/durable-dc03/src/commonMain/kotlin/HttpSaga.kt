@@ -25,7 +25,6 @@ import neton.saga.CompensationFinish
 import neton.saga.CompensationStore
 import neton.saga.CompensationRecovery
 import neton.saga.CompensationBackoff
-import neton.saga.CompensationTransfer
 import neton.saga.CompensationResultAdmission
 import neton.saga.ExternalOutcomeQuery
 import neton.saga.ExternalReconciler
@@ -33,7 +32,9 @@ import neton.saga.SagaStartReceipt
 import neton.saga.SagaStartScope
 import neton.saga.SagaStarts
 import neton.saga.SagaHandoffPlan
-import neton.saga.SagaSnapshotHandoff
+import neton.saga.SagaCompensationMember
+import neton.saga.SagaSnapshotTransfer
+import neton.saga.WholeSagaSnapshotHandoff
 
 @Serializable
 private data class SagaWire(val saga: String, val action: String, val result: String,
@@ -42,20 +43,6 @@ private data class SagaWire(val saga: String, val action: String, val result: St
 @Serializable
 internal data class SagaOutcome(val receipt: DeliveryReceipt, val resultWire: String)
 
-@Serializable
-internal data class HandoffWire(val id: String, val plan: String, val source: String, val target: String,
-    val generation: Int, val budget: Int, val dueAt: String, val payload: String,
-    val state: String = "READY", val audit: String = "[]", val recovery: String = "[]") {
-    constructor(value: CompensationTransfer) : this(value.id, value.plan, value.source, value.target,
-        value.generation, value.budget, value.dueAt, value.payload, value.state, value.audit, value.recovery)
-    fun proof() = CompensationTransfer(id, plan, source, target, generation, budget, dueAt, payload, state, audit, recovery)
-}
-
-@Serializable
-private data class CheckoutSnapshot(val saga: String, val version: Int, val wire: String,
-    val state: String, val outbox: String, val inbox: String, val cancelRequested: Boolean = false,
-    val lateResult: String? = null)
-
 /** Fixed checkout example. Receipt acknowledgement is independent of Saga advancement. */
 internal class HttpSaga(private val db: DbContext, private val role: String, private val client: HttpClient,
     private val auth: String, private val compensationAttempts: Int, private val auto: Boolean,
@@ -63,7 +50,7 @@ internal class HttpSaga(private val db: DbContext, private val role: String, pri
     private val endpoint: (String) -> String) {
     private val inbox = CommittedDelivery(db)
     private val compensation = CompensationStore(db)
-    private val handoff = SagaSnapshotHandoff(db, CheckoutSnapshot.serializer(), schemaVersion = 1)
+    private val handoff = WholeSagaSnapshotHandoff(db, CheckoutSnapshot.serializer(), schemaVersion = 1)
     private val commands = DurableCommands(db, "checkout")
     private val timers = DurableTimers(db, "checkout-reconcile")
     private val starts = SagaStarts(db, SagaStartScope("checkout", "local", startCaller))
@@ -115,7 +102,7 @@ internal class HttpSaga(private val db: DbContext, private val role: String, pri
             } else if (next == "COMPENSATING") {
                 val release = wire(saga, "release", "", Json.decodeFromString<SagaWire>(pending.string("wire")).expiry)
                 enqueue(release)
-                compensation.register(release.identity.messageId, compensationAttempts)
+                registerCompensation(release)
             }
             CommandDecision.APPLIED
         }
@@ -127,7 +114,11 @@ internal class HttpSaga(private val db: DbContext, private val role: String, pri
         timers.claim(30_000)?.let { claim ->
             timers.fire(claim) {
                 val (saga, action) = claim.owner.slot.split(':', limit = 2)
-                execute("INSERT INTO saga_probe(saga_id,action) VALUES (:saga,:action) ON CONFLICT DO NOTHING",
+                execute("""
+                    INSERT INTO saga_probe(saga_id,action)
+                    SELECT id,:action FROM saga_state WHERE id=:saga AND cancel_requested AND state IN ('RESERVING','CHARGING')
+                    ON CONFLICT DO NOTHING
+                """.trimIndent(),
                     mapOf("saga" to saga, "action" to action))
             }
         }
@@ -177,6 +168,10 @@ internal class HttpSaga(private val db: DbContext, private val role: String, pri
             mapOf("id" to message.identity.messageId, "wire" to Json.encodeToString(message))) == 1L)
     }
 
+    private suspend fun registerCompensation(release: SagaWire) {
+        handoff.register(release.saga, listOf(SagaCompensationMember(release.identity.messageId, compensationAttempts)))
+    }
+
     suspend fun begin(saga: String, expiry: Long) {
         check(role == "coordinator")
         db.transaction {
@@ -216,6 +211,8 @@ internal class HttpSaga(private val db: DbContext, private val role: String, pri
                 val admission = compensation.admitResult("${msg.saga}:release:command")
                 if (admission == CompensationResultAdmission.REJECT) throw DeliveryConflict()
                 evidenceOnly = admission == CompensationResultAdmission.EVIDENCE_ONLY
+            } else if (role == "coordinator") {
+                if (!lockWritableCheckout(msg.saga)) throw DeliveryConflict()
             }
         }) {
             if (evidenceOnly) {
@@ -227,62 +224,73 @@ internal class HttpSaga(private val db: DbContext, private val role: String, pri
         }
     }
 
-    suspend fun retire(saga: String, plan: String, local: String, target: String): HandoffWire? {
-        return handoff.retire(SagaHandoffPlan("$saga:release:command", plan, local, target), onAttention = {
-            execute("UPDATE saga_state SET state='NEEDS_ATTENTION',version=version+1 WHERE id=:id AND state='COMPENSATING'",
-                mapOf("id" to saga))
+    private suspend fun DbContext.lockWritableCheckout(saga: String): Boolean =
+        fetchAll("SELECT 1 FROM saga_state WHERE id=:id FOR UPDATE", mapOf("id" to saga)).isNotEmpty() &&
+            !handoff.isRetired(saga)
+
+    suspend fun retire(saga: String, plan: String, local: String, target: String): SagaSnapshotTransfer? {
+        val key = mapOf("id" to saga)
+        return handoff.retire(SagaHandoffPlan(saga, plan, local, target), lockCheckpoint = {
+            lockWritableCheckout(saga) &&
+                fetchAll("SELECT state FROM saga_state WHERE id=:id", key).single().string("state") in transferable
+        }, onAttention = {
+            execute("UPDATE saga_state SET state='NEEDS_ATTENTION',version=version+1 WHERE id=:id AND state='COMPENSATING'", key)
         }) {
-            fetchAll("""
-                SELECT s.version,s.state,s.cancel_requested,q.wire,
-                  (SELECT wire FROM saga_late_result WHERE saga_id=:id AND NOT consumed) AS late,
-                  (SELECT COALESCE(jsonb_agg(to_jsonb(o) ORDER BY o.message_id), '[]')::text
-                   FROM saga_queue o WHERE split_part(o.message_id,':',1)=:id) AS outbox,
-                  (SELECT COALESCE(jsonb_agg(to_jsonb(i) ORDER BY i.message_id), '[]')::text
-                   FROM nd_dc03_inbox i WHERE i.namespace='checkout' AND i.target_id='coordinator'
-                     AND split_part(i.message_id,':',1)=:id) AS inbox
-                FROM saga_state s JOIN saga_queue q ON q.message_id=:command
-                WHERE s.id=:id AND s.state IN ('COMPENSATING','COMPENSATED','NEEDS_ATTENTION')
-            """.trimIndent(), mapOf("id" to saga, "command" to "$saga:release:command")).singleOrNull()?.let {
-                CheckoutSnapshot(saga, it.int("version"), it.string("wire"),
-                    it.string("state"), it.string("outbox"), it.string("inbox"), it.boolean("cancel_requested"), it.stringOrNull("late"))
-            }
-        }?.let(::HandoffWire)
+            // Reconciliation is only for unresolved forward steps. Fence obsolete timer claims but retain their history.
+            execute("""
+                UPDATE nd_timer SET state='CANCELLED',token=NULL,lease_until=NULL,version=version+1
+                WHERE scope='checkout-reconcile' AND slot IN (:id||':reserve',:id||':charge') AND state IN ('SCHEDULED','LEASED')
+            """.trimIndent(), key)
+            fetchAll("SELECT 1 FROM saga_probe WHERE saga_id=:id FOR UPDATE", key)
+            val row = fetchAll("SELECT version,state,cancel_requested FROM saga_state WHERE id=:id", key).single()
+            CheckoutSnapshot(saga, row.int("version"), row.string("state"), row.boolean("cancel_requested"),
+                starts.snapshotBinding(saga), CheckoutSnapshotRows.OUTBOX.read(this, saga),
+                CheckoutSnapshotRows.INBOX.read(this, saga), CheckoutSnapshotRows.TIMER_OWNERS.read(this, saga),
+                CheckoutSnapshotRows.TIMERS.read(this, saga), CheckoutSnapshotRows.PROBES.read(this, saga),
+                CheckoutSnapshotRows.LATE_RESULTS.read(this, saga))
+        }
     }
 
-    suspend fun retirement(saga: String): HandoffWire? =
-        compensation.retirement("$saga:release:command")?.let(::HandoffWire)
+    suspend fun retirement(saga: String): SagaSnapshotTransfer? = handoff.retirement(saga)
 
     suspend fun activate(saga: String, plan: String, local: String, source: String, sourceUrl: String, control: String): String? {
-        val pinned = SagaHandoffPlan("$saga:release:command", plan, source, local)
+        val pinned = SagaHandoffPlan(saga, plan, source, local)
         return handoff.activate(pinned, trustedRetirement = {
             val response = try {
                 client.request(HttpClientRequest(HttpClientMethod.Post, "$sourceUrl/saga/retirement",
                     HttpHeaders.of("Authorization" to control), HttpClientBody.Json(saga)))
             } catch (_: HttpClientException) { null }
-            response?.takeIf { it.statusCode == 200 }?.let { Json.decodeFromString<HandoffWire>(it.body).proof() }
-        }, verify = { snapshot ->
-            val command = Json.decodeFromString<SagaWire>(snapshot.wire)
-            snapshot.saga == saga && command.saga == saga && command.action == "release" && command.result.isEmpty() &&
-                db.wire(saga, "release", "", command.expiry) == command &&
-                snapshot.state in setOf("COMPENSATING", "COMPENSATED", "NEEDS_ATTENTION")
+            try { response?.takeIf { it.statusCode == 200 }?.let { Json.decodeFromString<SagaSnapshotTransfer>(it.body) } }
+            catch (_: IllegalArgumentException) { null }
+        }, verify = { snapshot, members ->
+            snapshot.saga == saga && snapshot.state in transferable && snapshot.version > 0 &&
+                members == listOf("$saga:release:command") &&
+                (snapshot.start?.let { it.flowVersion == 1 && starts.accepts(it, saga, "checkout") } ?: true)
         }) { snapshot ->
+            val key = mapOf("id" to saga)
             check(execute("INSERT INTO saga_state(id,state,version,cancel_requested) VALUES(:id,:state,:version,:cancel)",
-                mapOf("id" to saga, "state" to snapshot.state, "version" to snapshot.version, "cancel" to snapshot.cancelRequested)) == 1L)
-            execute("INSERT INTO saga_queue SELECT * FROM jsonb_populate_recordset(NULL::saga_queue,CAST(:data AS jsonb))",
-                mapOf("data" to snapshot.outbox))
-            execute("INSERT INTO nd_dc03_inbox SELECT * FROM jsonb_populate_recordset(NULL::nd_dc03_inbox,CAST(:data AS jsonb))",
-                mapOf("data" to snapshot.inbox))
-            check(fetchAll("SELECT wire FROM saga_queue WHERE message_id=:id", mapOf("id" to pinned.id))
-                .single().string("wire") == snapshot.wire)
-            snapshot.lateResult?.let { raw ->
+                key + mapOf("state" to snapshot.state, "version" to snapshot.version, "cancel" to snapshot.cancelRequested)) == 1L)
+            snapshot.start?.let { starts.restoreBinding(it) }
+            CheckoutSnapshotRows.OUTBOX.restore(this, saga, snapshot.outbox)
+            CheckoutSnapshotRows.INBOX.restore(this, saga, snapshot.inbox)
+            CheckoutSnapshotRows.TIMER_OWNERS.restore(this, saga, snapshot.timerOwners)
+            CheckoutSnapshotRows.TIMERS.restore(this, saga, snapshot.timers)
+            CheckoutSnapshotRows.PROBES.restore(this, saga, snapshot.probes)
+            CheckoutSnapshotRows.LATE_RESULTS.restore(this, saga, snapshot.lateResults)
+            val command = fetchAll("SELECT wire FROM saga_queue WHERE message_id=:id", mapOf("id" to "$saga:release:command"))
+                .single().string("wire").let { Json.decodeFromString<SagaWire>(it) }
+            check(command == wire(saga, "release", "", command.expiry))
+            fetchAll("SELECT wire FROM saga_late_result WHERE saga_id=:id AND NOT consumed", key)
+                .singleOrNull()?.string("wire")?.let { raw ->
                 val result = validated(raw)
                 if (result.saga != saga || result.action != "release" || result.result != "ok") throw DeliveryConflict()
                 applyMessage(result, migratedEvidence = true)
-                check(execute("INSERT INTO saga_late_result(saga_id,wire,consumed) VALUES (:id,:wire,true)",
-                    mapOf("id" to saga, "wire" to raw)) == 1L)
+                check(execute("UPDATE saga_late_result SET consumed=true WHERE saga_id=:id AND NOT consumed", key) == 1L)
             }
         }
     }
+
+    private val transferable = setOf("COMPENSATING", "COMPENSATED", "NEEDS_ATTENTION")
 
     suspend fun outcome(raw: String): SagaOutcome? {
         val cmd = validated(raw)
@@ -319,7 +327,7 @@ internal class HttpSaga(private val db: DbContext, private val role: String, pri
                 if (next != null) {
                     val commandToSend = wire(msg.saga, next, "", msg.expiry)
                     enqueue(commandToSend)
-                    if (next == "release") compensation.register(commandToSend.identity.messageId, compensationAttempts)
+                    if (next == "release") registerCompensation(commandToSend)
                 }
             } else {
                 check(msg.result.isEmpty())
@@ -349,10 +357,13 @@ internal class HttpSaga(private val db: DbContext, private val role: String, pri
                 SELECT message_id FROM saga_queue q WHERE receipt IS NULL AND NOT EXISTS (
                     SELECT 1 FROM ns_compensation c WHERE c.id=q.message_id AND
                       (c.retired OR EXISTS(SELECT 1 FROM ns_compensation_drain d WHERE d.id=c.id) OR
+                       EXISTS(SELECT 1 FROM ns_saga_compensation_member m JOIN ns_saga_snapshot h USING(saga_id)
+                              WHERE m.command_id=c.id AND h.phase='DRAINING') OR
                        c.state='NEEDS_ATTENTION' OR c.next_attempt_at > clock_timestamp() OR
                        (c.state='LEASED' AND c.lease_until > clock_timestamp()))
-                ) AND NOT EXISTS (SELECT 1 FROM saga_state s WHERE s.cancel_requested AND
-                    q.message_id IN (s.id||':reserve:command',s.id||':charge:command'))
+                ) AND NOT EXISTS (SELECT 1 FROM saga_state s WHERE
+                    (q.message_id=s.id||':reserve:command' AND (s.cancel_requested OR s.state<>'RESERVING')) OR
+                    (q.message_id=s.id||':charge:command' AND (s.cancel_requested OR s.state<>'CHARGING')))
                   AND NOT EXISTS (SELECT 1 FROM saga_late_result r WHERE r.consumed AND q.message_id=r.saga_id||':release:command')
                 ORDER BY message_id LIMIT 1
             """.trimIndent())
@@ -364,15 +375,19 @@ internal class HttpSaga(private val db: DbContext, private val role: String, pri
         if (row.stringOrNull("receipt") != null) return "HANDED_OFF"
         val raw = row.string("wire")
         val msg = Json.decodeFromString<SagaWire>(raw)
-        if (role == "coordinator" && msg.result.isEmpty() && msg.action != "release") {
-            val allowed = db.transaction {
-                val cancelled = fetchAll("SELECT cancel_requested FROM saga_state WHERE id=:id FOR UPDATE",
-                    mapOf("id" to msg.saga)).single().boolean("cancel_requested")
-                if (cancelled) return@transaction false
+        val forward = role == "coordinator" && msg.result.isEmpty() && msg.action != "release"
+        if (forward) {
+            val blocked = db.transaction {
+                if (!lockWritableCheckout(msg.saga)) return@transaction "RETIRED"
+                val checkpoint = fetchAll("SELECT state,cancel_requested FROM saga_state WHERE id=:id",
+                    mapOf("id" to msg.saga)).single()
+                val expected = if (msg.action == "reserve") "RESERVING" else "CHARGING"
+                if (checkpoint.boolean("cancel_requested") || checkpoint.string("state") != expected)
+                    return@transaction "RECONCILE_ONLY"
                 execute("UPDATE saga_queue SET attempted=true WHERE message_id=:id AND NOT attempted", key)
-                true
+                null
             }
-            if (!allowed) return "RECONCILE_ONLY"
+            if (blocked != null) return blocked
         }
         if (msg.action == "release" && msg.result.isEmpty()) {
             if (db.fetchAll("SELECT 1 FROM saga_late_result WHERE saga_id=:id AND consumed", mapOf("id" to msg.saga)).isNotEmpty())
@@ -398,11 +413,14 @@ internal class HttpSaga(private val db: DbContext, private val role: String, pri
             }
         }
         val receipt = send(raw, msg) ?: return "UNKNOWN"
-        if (db.execute("UPDATE saga_queue SET receipt=:receipt WHERE message_id=:id AND receipt IS NULL",
-                key + ("receipt" to receipt.receiptId)) == 0L) {
-            check(db.fetchAll("SELECT receipt FROM saga_queue WHERE message_id=:id", key).single().string("receipt") == receipt.receiptId)
+        return db.transaction {
+            if (forward && !lockWritableCheckout(msg.saga)) return@transaction "RETIRED"
+            if (execute("UPDATE saga_queue SET receipt=:receipt WHERE message_id=:id AND receipt IS NULL",
+                    key + ("receipt" to receipt.receiptId)) == 0L) {
+                check(fetchAll("SELECT receipt FROM saga_queue WHERE message_id=:id", key).single().string("receipt") == receipt.receiptId)
+            }
+            "HANDED_OFF"
         }
-        return "HANDED_OFF"
     }
 
     private suspend fun sendClaimed(lease: CompensationClaim.Acquired, raw: String, msg: SagaWire):

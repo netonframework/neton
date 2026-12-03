@@ -1,14 +1,20 @@
 package neton.saga
 
+import kotlinx.serialization.Serializable
 import neton.database.api.DbContext
 import neton.database.api.Row
 import neton.database.sql.PostgresDialect
 
+@Serializable
 data class SagaStartScope(val namespace: String, val tenant: String, val caller: String) {
     init { require(listOf(namespace, tenant, caller).all(::validKey)) }
 }
 
 data class SagaStartReceipt(val sagaId: String, val flowVersion: Int)
+
+@Serializable
+data class SagaStartBinding(val scope: SagaStartScope, val flow: String, val key: String,
+    val sagaId: String, val flowVersion: Int, val inputDigest: String)
 
 class SagaStartConflict : Exception("Start key is already bound to different inputs or a different flow version")
 
@@ -42,6 +48,34 @@ class SagaStarts(private val db: DbContext, private val scope: SagaStartScope) {
     suspend fun findStart(flow: String, key: String): SagaStartReceipt? {
         check(!db.inTransaction()) { "Start lookup must not observe uncommitted writes" }
         return read(args(flow, key))?.let(::receipt)
+    }
+
+    /** Export the original binding under the caller's checkpoint lock, not a newly generated ID. */
+    suspend fun snapshotBinding(sagaId: String): SagaStartBinding? {
+        check(db.inTransaction())
+        return db.fetchAll("""
+            SELECT namespace,tenant,caller_scope,flow_name,start_key,flow_version,input_digest
+            FROM ns_saga_start WHERE saga_id=CAST(:id AS uuid)
+        """.trimIndent(), mapOf("id" to sagaId)).singleOrNull()?.let {
+            SagaStartBinding(SagaStartScope(it.string("namespace"), it.string("tenant"), it.string("caller_scope")),
+                it.string("flow_name"), it.string("start_key"), sagaId, it.int("flow_version"), it.string("input_digest"))
+        }
+    }
+
+    fun accepts(binding: SagaStartBinding, sagaId: String, flow: String): Boolean =
+        binding.scope == scope && binding.sagaId == sagaId && binding.flow == flow && validKey(binding.key) &&
+            binding.flowVersion > 0 && binding.inputDigest.length == 64 &&
+            binding.inputDigest.all { it in '0'..'9' || it in 'a'..'f' }
+
+    /** An existing key or Saga ID is a destination conflict, never an overwrite. */
+    suspend fun restoreBinding(binding: SagaStartBinding) {
+        check(db.inTransaction())
+        require(accepts(binding, binding.sagaId, binding.flow))
+        check(db.execute("""
+            INSERT INTO ns_saga_start(namespace,tenant,caller_scope,flow_name,start_key,flow_version,input_digest,saga_id)
+            VALUES(:ns,:tenant,:caller,:flow,:key,:version,:digest,CAST(:id AS uuid))
+        """.trimIndent(), args(binding.flow, binding.key) + mapOf("version" to binding.flowVersion,
+            "digest" to binding.inputDigest, "id" to binding.sagaId)) == 1L)
     }
 
     private suspend fun read(params: Map<String, String>): Row? = db.fetchAll("""
