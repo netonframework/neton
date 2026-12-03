@@ -8,8 +8,11 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import neton.core.Neton
+import neton.core.config.getEnv
 import neton.core.http.HttpStatus
 import neton.database.api.DbContext
+import neton.durable.MigrationBatchConflict
+import neton.durable.MigrationPayloadCopyRejected
 import neton.durable.PayloadCatalog
 import neton.durable.PayloadLeaseExpired
 import neton.durable.PayloadUpload
@@ -23,7 +26,8 @@ import neton.storage.SourceConfig
 import neton.storage.StorageOperatorFactory
 import neton.storage.WriteOptions
 
-internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: DbContext, auto: Boolean, env: (String) -> String) {
+internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: DbContext, auto: Boolean,
+    migrationDb: DbContext = db, env: (String) -> String) {
     val client = HttpClient.create { }
     val storage = StorageOperatorFactory.create(SourceConfig(type = "s3", endpoint = env("ENDPOINT"),
         region = "us-east-1", bucket = env("BUCKET"), accessKey = env("ACCESS"), secretKey = env("SECRET"), pathStyle = true), client)
@@ -40,6 +44,14 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
         mapOf("payload" to payload)).single().string("digest")
 
     try {
+        val migration = getEnv("DC03_PAYLOAD_TARGET_ENDPOINT")?.let { endpoint ->
+            val bucket = env("TARGET_BUCKET")
+            require(endpoint != env("ENDPOINT") || bucket != env("BUCKET"))
+            val target = StorageOperatorFactory.create(SourceConfig(type = "s3", endpoint = endpoint,
+                region = "us-east-1", bucket = bucket, accessKey = env("TARGET_ACCESS"),
+                secretKey = env("TARGET_SECRET"), pathStyle = true), client)
+            ExternalPayloadMigrationFixture(migrationDb, db, catalog, storage, target)
+        }
         Neton.run(args) {
             http { this.port = port }
             if (auto) onStart {
@@ -54,6 +66,22 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
             }
             routing {
                 get("/ready") { it.response.text("payload") }
+                if (migration != null) for (op in listOf("prepare", "copy", "rollback", "takeover", "collect"))
+                    post("/external-payload/$op") { ctx ->
+                        if (ctx.request.headers["Authorization"] != auth) {
+                            ctx.response.status = HttpStatus.UNAUTHORIZED
+                            ctx.response.text("unauthorized")
+                        } else {
+                            val result = try { migration.call(op, ctx.request.text()) }
+                            catch (_: MigrationBatchConflict) { null }
+                            catch (_: MigrationPayloadCopyRejected) { null }
+                            catch (_: MigrationPayloadCopyRejectedForFixture) { null }
+                            catch (_: PayloadLeaseExpired) { null }
+                            catch (_: IllegalArgumentException) { null }
+                            if (result == null) ctx.response.status = HttpStatus.CONFLICT
+                            ctx.response.text(result ?: "REFUSED")
+                        }
+                    }
                 for (op in listOf("begin", "put", "managed-put", "stage", "attach", "detach", "read", "renew-read", "prepare-read", "prepare-read-short", "read-prepared", "collect")) post("/payload/$op") { ctx ->
                     if (ctx.request.headers["Authorization"] != auth) {
                         ctx.response.status = HttpStatus.UNAUTHORIZED

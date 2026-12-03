@@ -138,7 +138,8 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
             WITH expired AS (
                 SELECT message_id FROM nd_outbox WHERE
                 ((delivery_state IN ('READY','RETRY_WAIT')) OR (delivery_state='LEASED' AND lease_until <= clock_timestamp()))
-                AND (attempts >= :attempts OR accept_until <= extract(epoch FROM clock_timestamp()))
+                AND (attempts >= CASE WHEN replay_limit>0 THEN replay_limit ELSE :attempts END
+                    OR accept_until <= extract(epoch FROM clock_timestamp()))
                 ORDER BY next_attempt_at,message_id LIMIT 64 FOR UPDATE SKIP LOCKED
             ) UPDATE nd_outbox o SET delivery_state='QUARANTINED', lease_token=NULL, lease_until=NULL,
                 last_outcome=CASE WHEN o.attempts=0 THEN 'EXPIRED_UNSENT' ELSE 'UNCONFIRMED' END
@@ -148,7 +149,7 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
             .single().long("n") >= limit) return@transaction null
         val row = fetchAll("""
             WITH due AS (
-                SELECT message_id FROM nd_outbox WHERE attempts < :attempts
+                SELECT message_id FROM nd_outbox WHERE attempts < CASE WHEN replay_limit>0 THEN replay_limit ELSE :attempts END
                   AND accept_until > extract(epoch FROM clock_timestamp())
                   AND ((delivery_state IN ('READY','RETRY_WAIT') AND next_attempt_at <= clock_timestamp())
                     OR (delivery_state='LEASED' AND lease_until <= clock_timestamp()))
@@ -189,7 +190,8 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
             execute("""
                 UPDATE nd_outbox SET lease_token=NULL,lease_until=NULL,receipt_id=:receipt,
                     delivery_state=CASE WHEN CAST(:receipt AS text) IS NOT NULL THEN 'HANDED_OFF'
-                        WHEN attempts>=:attempts OR accept_until<=extract(epoch FROM clock_timestamp()) THEN 'QUARANTINED'
+                        WHEN attempts>=CASE WHEN replay_limit>0 THEN replay_limit ELSE :attempts END
+                            OR accept_until<=extract(epoch FROM clock_timestamp()) THEN 'QUARANTINED'
                         ELSE 'RETRY_WAIT' END,
                     next_attempt_at=clock_timestamp()+CAST(:delay AS bigint)*interval '1 millisecond',
                     last_outcome=CASE WHEN CAST(:receipt AS text) IS NULL THEN 'UNCONFIRMED' ELSE NULL END

@@ -30,6 +30,12 @@ internal class DurableTransactionBridge(private val db: DbContext, private val w
     /** Evidence may settle an existing delivery under the shared writer fence, including during drain. */
     suspend fun <R> settleEvidence(block: suspend DbContext.() -> R): R = standalone(write = false, block)
 
+    /** Used only at the top of an existing management command transaction, before taking its row locks. */
+    suspend fun fenceManagementWrite() {
+        check(db.transactionIdentity() != null) { "Outbox management requires an active transaction" }
+        db.lockWriter(write = true)
+    }
+
     suspend fun requireEnlisted() {
         val context = currentCoroutineContext()
         context.ensureActive()

@@ -1,4 +1,7 @@
-plugins { alias(libs.plugins.kotlin.multiplatform) }
+plugins {
+    alias(libs.plugins.kotlin.multiplatform)
+    alias(libs.plugins.kotlin.serialization)
+}
 
 repositories { mavenCentral() }
 
@@ -7,5 +10,8 @@ kotlin {
     linuxX64()
     linuxArm64()
     mingwX64()
-    sourceSets.commonMain.dependencies { api(project(":neton-database")) }
+    sourceSets.commonMain.dependencies {
+        api(project(":neton-database"))
+        api(libs.kotlinx.serialization.json)
+    }
 }

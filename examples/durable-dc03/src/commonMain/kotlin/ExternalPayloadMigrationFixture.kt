@@ -1,0 +1,54 @@
+import kotlinx.serialization.json.Json
+import neton.database.api.DbContext
+import neton.durable.ExternalPayloadMigration
+import neton.durable.MigrationAuthority
+import neton.durable.MigrationBatch
+import neton.durable.MigrationBatches
+import neton.durable.MigrationPayloadCopyRejected
+import neton.durable.MigrationPayloadSource
+import neton.durable.PayloadCatalog
+import neton.storage.StorageOperator
+import neton.storage.WriteOptions
+
+internal class ExternalPayloadMigrationFixture(private val db: DbContext, sourceDb: DbContext, source: PayloadCatalog,
+    sourceStore: StorageOperator, private val targetStore: StorageOperator) {
+    private val target = PayloadCatalog(db, "migration-target")
+    private val batches = MigrationBatches(db, "target")
+    private val migration = ExternalPayloadMigration(source, "origin", db, "target", "migration-target",
+        readSource = { key, limit, lease ->
+            sourceDb.fetchAll("SELECT id FROM payload_read_gate WHERE id=1 FOR UPDATE")
+            lease.checkLive()
+            require(sourceStore.stat(key).size == limit.toLong())
+            lease.checkLive()
+            sourceStore.read(key)
+        }, putTargetOnce = { key, bytes ->
+            targetStore.write(key, bytes, WriteOptions(overwrite = false))
+        }, readTarget = { key, limit ->
+            db.fetchAll("SELECT id FROM payload_renew_gate WHERE id=1 FOR UPDATE")
+            require(targetStore.stat(key).size == limit.toLong())
+            targetStore.read(key)
+        }, sha256 = { bytes ->
+            db.fetchAll("SELECT encode(sha256(decode(:hex,'hex')),'hex') AS digest",
+                mapOf("hex" to bytes.toHexString())).single().string("digest")
+        })
+
+    suspend fun call(operation: String, input: String): String {
+        if (operation == "collect") return target.cleanupBatch(10, 500) { key -> targetStore.delete(key) }.toString()
+        val fields = input.split('|')
+        val authority = MigrationAuthority("plan", "a".repeat(64), fields[0])
+        if (operation == "takeover") return batches.takeover(authority, 60_000).controllerToken
+        require(fields.size == 10)
+        val batch = MigrationBatch(fields[1], "b".repeat(64), fields[2].toLong(), fields[3].toLong(), fields[4].toLong())
+        val payload = MigrationPayloadSource("body", fields[5], fields[6], fields[7], fields[8].toLong())
+        val prepared = migration.prepare(payload, fields[9])
+        if (operation == "prepare") return Json.encodeToString(prepared.binding)
+        db.fetchAll("SELECT id FROM payload_prepare_gate WHERE id=1 FOR UPDATE")
+        return Json.encodeToString(migration.commit(authority, batch, prepared) { binding, _ ->
+            check(execute("INSERT INTO fixture_import(source_id,value) VALUES (:id,:key)",
+                mapOf("id" to batch.nextCursor, "key" to binding.objectKey)) == 1L)
+            if (operation == "rollback") throw MigrationPayloadCopyRejectedForFixture()
+        })
+    }
+}
+
+internal class MigrationPayloadCopyRejectedForFixture : IllegalStateException()

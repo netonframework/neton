@@ -23,7 +23,9 @@ internal object OutboxCopy {
           'subscription_version',o.subscription_version,'operation_type',o.operation_type,'schema_version',o.schema_version,
           'kind',o.kind,'reply_mode',o.reply_mode,'payload',o.payload,'accept_until',o.accept_until,'execute_until',o.execute_until,
           'delivery_state',o.delivery_state,'attempts',o.attempts,'receipt_id',o.receipt_id,'last_outcome',o.last_outcome,
-          'next_attempt_at',to_char(o.next_attempt_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"')))
+          'next_attempt_at',to_char(o.next_attempt_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"')) ||
+          jsonb_strip_nulls(jsonb_build_object('replay_limit',nullif(o.replay_limit,0),
+             'evidence_applied',nullif(o.evidence_applied,false),'evidence_conflict',o.evidence_conflict)))
     """.trimIndent()
     private const val joined = "FROM nd_outbox o JOIN nd_submission s USING (operation_id,namespace,tenant,caller_scope)"
     private const val intake = "FROM jsonb_to_recordset(CAST(CAST(:rows AS text) AS jsonb)) AS x(submission jsonb,message jsonb)"
@@ -104,6 +106,9 @@ internal object OutboxCopy {
         if (ids.last() != page.last || !ids.all(uuid::matches) || !ids.zipWithNext().all { (a,b) -> a < b } ||
             (page.after != null && ids.first() <= page.after)) throw MigrationBatchConflict()
         check(execute("INSERT INTO nd_submission SELECT (jsonb_populate_record(NULL::nd_submission,x.submission)).* $intake", args) == rows.size.toLong())
-        check(execute("INSERT INTO nd_outbox SELECT (jsonb_populate_record(NULL::nd_outbox,x.message)).* $intake", args) == rows.size.toLong())
+        check(execute("""
+            INSERT INTO nd_outbox SELECT (jsonb_populate_record(NULL::nd_outbox,
+              '{"replay_limit":0,"evidence_applied":false}'::jsonb || x.message)).* $intake
+        """.trimIndent(), args) == rows.size.toLong())
     }
 }

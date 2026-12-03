@@ -3,6 +3,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import neton.core.Neton
+import neton.core.config.getEnv
 import neton.core.http.HttpHeaders
 import neton.core.http.HttpStatus
 import neton.database.api.DbContext
@@ -16,6 +17,8 @@ import neton.durable.MigrationRetirementReceipt
 import neton.durable.MigrationSourceIdentity
 import neton.durable.MigrationSourceRecord
 import neton.durable.OutboxCopyPage
+import neton.durable.OutboxAuthorityRead
+import neton.durable.OutboxScope
 import neton.durable.PayloadCatalog
 import neton.http.http
 import neton.http.client.HttpClient
@@ -67,10 +70,15 @@ internal fun migrationFixture(args: Array<String>, port: Int, auth: String, db: 
         lookup("reservation", plan)?.let { Json.decodeFromString<MigrationCutoverPlan>(it) }
     suspend fun trustedRetirement(plan: MigrationCutoverPlan): MigrationRetirementReceipt? =
         lookup("retirement", plan)?.let { Json.decodeFromString<MigrationRetirementReceipt>(it) }
+    val authorityRead = getEnv("DC03_MIGRATION_AUTHORITY_PLAN")?.let {
+        OutboxAuthorityRead(db, Json.decodeFromString<MigrationCutoverPlan>(it),
+            checkNotNull(getEnv("DC03_MIGRATION_AUTHORITY_VERSION")).toLong(), ::trustedRetirement)
+    }
     try { Neton.run(args) {
         http { this.port = port }
         routing {
             get("/ready") { it.response.text("migration") }
+            if (authorityRead != null) outboxAuthorityStatusRoute(authorityRead, OutboxScope("dc03", "local", "orders"), auth)
             post("/migration/cutover/copy-outbox") { ctx ->
                 if (ctx.request.headers["Authorization"] != auth) {
                     ctx.response.status = HttpStatus.UNAUTHORIZED

@@ -105,17 +105,23 @@ internal class OutboxReader(private val db: DbContext, private val bridge: Durab
             null
         } ?: return OutboxHandoffReconciliation.UNKNOWN
         if (!access.allowed(scope, operationId)) return OutboxHandoffReconciliation.FORBIDDEN
-        if (!proof.confirmsHandoff(event.identity)) return OutboxHandoffReconciliation.CONFLICT
         return try {
             bridge.settleEvidence {
                 val current = delivery(operationId, lock = true) ?: return@settleEvidence OutboxHandoffReconciliation.UNKNOWN
                 if (current.outboxEvent(this) != event) return@settleEvidence OutboxHandoffReconciliation.CONFLICT
                 val receiptId = current.stringOrNull("receipt_id")
-                if (receiptId != null) return@settleEvidence if (receiptId == proof.receiptId) {
-                    OutboxHandoffReconciliation.ALREADY_APPLIED
-                } else OutboxHandoffReconciliation.CONFLICT
+                val matches = proof.confirmsHandoff(event.identity)
+                if (!matches || (receiptId != null && receiptId != proof.receiptId)) {
+                    execute("""
+                        UPDATE nd_outbox SET evidence_conflict=encode(sha256(convert_to(:fingerprint,'UTF8')),'hex')
+                        WHERE message_id=CAST(CAST(:message AS text) AS uuid) AND evidence_conflict IS NULL
+                    """.trimIndent(), mapOf("message" to event.identity.messageId, "fingerprint" to
+                        (if (matches) "receipt:" else "identity:") + proof.receiptId.filter { it in '!'..'~' }.take(128)))
+                    return@settleEvidence OutboxHandoffReconciliation.CONFLICT
+                }
+                if (receiptId != null) return@settleEvidence OutboxHandoffReconciliation.ALREADY_APPLIED
                 val settled = execute("""
-                    UPDATE nd_outbox SET delivery_state='HANDED_OFF',receipt_id=:receipt,last_outcome=NULL,
+                    UPDATE nd_outbox SET delivery_state='HANDED_OFF',receipt_id=:receipt,last_outcome=NULL,evidence_applied=true,
                         lease_token=NULL,lease_until=NULL WHERE message_id=CAST(CAST(:message AS text) AS uuid)
                         AND EXISTS (SELECT 1 FROM nd_submission s WHERE s.operation_id=nd_outbox.operation_id
                           AND s.retention_until>extract(epoch FROM clock_timestamp()))

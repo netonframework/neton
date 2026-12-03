@@ -64,17 +64,23 @@ def database(role):
             sql((ROOT / "neton-durable/sql/postgresql/V003__payload_catalog.sql").read_text())
             sql((ROOT / "neton-durable/sql/postgresql/V004__payload_recovery.sql").read_text())
             sql((ROOT / "neton-durable/sql/postgresql/V008__payload_read_reservation.sql").read_text())
-        if role in {"migration", "outbox_migration"}:
+        if role in {"migration", "outbox_migration", "receiver", "projection"} or saga:
             sql((ROOT / "neton-durable/sql/postgresql/V005__migration_batches.sql").read_text())
-            sql((ROOT / "neton-durable/sql/postgresql/V011__migration_batch_bindings.sql").read_text())
             sql((ROOT / "neton-durable/sql/postgresql/V014__migration_cutover.sql").read_text())
             sql((ROOT / "neton-durable/sql/postgresql/V016__outbox_cutover_profile.sql").read_text())
+            sql((ROOT / "neton-durable/sql/postgresql/V018__inbox_cutover.sql").read_text())
+        if role in {"migration", "outbox_migration", "receiver"}:
+            if role == "receiver":
+                sql((ROOT / "neton-durable/sql/postgresql/V003__payload_catalog.sql").read_text())
+            sql((ROOT / "neton-durable/sql/postgresql/V011__migration_batch_bindings.sql").read_text())
         if role == "control":
             sql((ROOT / "neton-durable/sql/postgresql/V006__timers_and_commands.sql").read_text())
         if role in {"outbox", "outbox_migration"}:
             sql((ROOT / "neton-durable/sql/postgresql/V010__keyed_outbox.sql").read_text())
             sql((ROOT / "neton-durable/sql/postgresql/V013__outbox_dispatch.sql").read_text())
             sql((ROOT / "neton-durable/sql/postgresql/V015__outbox_drain.sql").read_text())
+            sql((ROOT / "neton-durable/sql/postgresql/V006__timers_and_commands.sql").read_text())
+            sql((ROOT / "neton-durable/sql/postgresql/V017__outbox_recovery_audit.sql").read_text())
         if saga:
             sql((ROOT / "neton-saga/sql/postgresql/V001__compensation.sql").read_text())
             sql((ROOT / "neton-saga/sql/postgresql/V002__recovery.sql").read_text())
@@ -157,7 +163,7 @@ def start(stack, binary, role, uri, token, relay_port=None, target="ledger", sag
     if outbox_binding is not None:
         resource, generation = outbox_binding
         env.update(DC03_OUTBOX_RESOURCE=resource, DC03_OUTBOX_GENERATION=str(generation))
-    for name in ("RESOURCE", "PEER"):
+    for name in ("RESOURCE", "PEER", "AUTHORITY_PLAN", "AUTHORITY_VERSION"):
         env.pop("DC03_MIGRATION_" + name, None)
     env.update({"DC03_MIGRATION_" + name: value for name, value in (cutover or {}).items()})
     env["DC03_SAGA_ATTEMPTS"] = str(attempts)

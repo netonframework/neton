@@ -5,6 +5,7 @@ import neton.database.api.DbContext
 import neton.database.api.Row
 import neton.database.sql.PostgresDialect
 
+@Serializable
 data class InboxScope(val namespace: String, val tenant: String, val source: String, val target: String) {
     init { require(listOf(namespace, tenant, source, target).all { it.length in 1..128 && '\u0000' !in it }) }
 
@@ -39,6 +40,7 @@ class AsyncInbox(private val db: DbContext, private val scope: InboxScope) {
         val params = scope.params() + mapOf("msg" to id.messageId, "inv" to id.invocationId,
             "digest" to id.requestDigest, "deadline" to acceptUntil, "payload" to canonicalPayload)
         return db.transaction {
+            inboxAdmission(scope, InboxProfile.ASYNC)
             fetchAll("""
                 INSERT INTO nd_async_inbox(namespace,tenant,source_id,target_id,message_id,invocation_id,digest,accept_until,payload)
                 SELECT :ns,:tenant,:src,:dst,:msg,:inv,:digest,:deadline,:payload
@@ -66,13 +68,17 @@ class AsyncInbox(private val db: DbContext, private val scope: InboxScope) {
     suspend fun lookup(id: DeliveryIdentity, acceptUntil: Long): AsyncInboxReceipt? {
         validate(id)
         check(!db.inTransaction()) { "An async lookup must not observe uncommitted caller writes" }
-        return find(id)?.receipt(id, acceptUntil)
+        return db.transaction {
+            inboxAdmission(scope, InboxProfile.ASYNC)
+            find(id)?.receipt(id, acceptUntil)
+        }
     }
 
     /** The row lock is the claim. Only bounded local transactional effects are allowed; do not perform network I/O here. */
     suspend fun processNext(effect: suspend DbContext.(DeliveryIdentity, String) -> String): Boolean {
         check(!db.inTransaction()) { "Async processing requires its own transaction" }
         return db.transaction {
+            inboxAdmission(scope, InboxProfile.ASYNC)
             val row = fetchAll("""
                 SELECT message_id,invocation_id,digest,receipt_id::text AS rid,payload
                 FROM nd_async_inbox WHERE $where AND canonical_message_id IS NULL AND result IS NULL AND rejection IS NULL
@@ -91,7 +97,9 @@ class AsyncInbox(private val db: DbContext, private val scope: InboxScope) {
     suspend fun processNextDeciding(leaseMillis: Long, effect: suspend DbContext.(DeliveryIdentity, String) -> String): Boolean {
         check(!db.inTransaction()) { "Async processing requires its own transaction" }
         require(leaseMillis in 1..60_000)
-        val claim = db.fetchAll("""
+        val claim = db.transaction {
+            inboxAdmission(scope, InboxProfile.ASYNC)
+            fetchAll("""
             WITH candidate AS (
                 SELECT receipt_id FROM nd_async_inbox WHERE $where AND canonical_message_id IS NULL AND result IS NULL AND rejection IS NULL
                   AND (owner_until IS NULL OR owner_until<=clock_timestamp())
@@ -100,11 +108,13 @@ class AsyncInbox(private val db: DbContext, private val scope: InboxScope) {
                 owner_until=clock_timestamp()+CAST(:lease AS bigint)*interval '1 millisecond'
             FROM candidate c WHERE i.receipt_id=c.receipt_id
             RETURNING i.receipt_id::text AS rid,i.owner_token::text AS token
-        """.trimIndent(), scope.params() + ("lease" to leaseMillis)).singleOrNull() ?: return false
+            """.trimIndent(), scope.params() + ("lease" to leaseMillis)).singleOrNull()
+        } ?: return false
         val key = mapOf("rid" to claim.string("rid"), "token" to claim.string("token"))
         val owns = "receipt_id=CAST(:rid AS uuid) AND owner_token=CAST(:token AS uuid) AND result IS NULL AND rejection IS NULL"
         return try {
             db.transaction {
+                inboxAdmission(scope, InboxProfile.ASYNC)
                 if (fetchAll("SELECT 1 FROM nd_async_inbox WHERE $owns FOR NO KEY UPDATE", key).isEmpty()) return@transaction false
                 val row = fetchAll("SELECT message_id,invocation_id,digest,payload FROM nd_async_inbox WHERE $owns AND owner_until>clock_timestamp()",
                     key).singleOrNull() ?: return@transaction false
@@ -117,6 +127,7 @@ class AsyncInbox(private val db: DbContext, private val scope: InboxScope) {
         } catch (rejected: AsyncInboxRejected) {
             // The effect transaction has unwound; never persist FAILED in that transaction.
             db.transaction {
+                inboxAdmission(scope, InboxProfile.ASYNC)
                 if (fetchAll("SELECT 1 FROM nd_async_inbox WHERE $owns FOR NO KEY UPDATE", key).isEmpty()) return@transaction false
                 execute("UPDATE nd_async_inbox SET rejection=:code,owner_token=NULL,owner_until=NULL WHERE $owns AND owner_until>clock_timestamp()",
                     key + ("code" to rejected.code)) == 1L

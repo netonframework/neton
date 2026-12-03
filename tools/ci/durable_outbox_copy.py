@@ -55,10 +55,12 @@ def run(binary):
         def launch_outbox(uri, binding, relay):
             return start(stack, binary, "outbox", uri, auth, relay, outbox_drain=True, outbox_binding=binding)
 
-        def launch_migration(uri, binding, peer=None):
+        def launch_migration(uri, binding, peer=None, authority_plan=None):
             config = {"RESOURCE": binding[0]}
             if peer is not None:
                 config["PEER"] = f"http://127.0.0.1:{peer}"
+            if authority_plan is not None:
+                config.update(AUTHORITY_PLAN=json.dumps(authority_plan), AUTHORITY_VERSION="2")
             return start(stack, binary, "migration", uri, auth, cutover=config)
 
         _, receiver = start(stack, binary, "receiver", receiver_uri, auth)
@@ -145,7 +147,10 @@ def run(binary):
         copy_path = "/migration/cutover/copy-outbox"
         _, reservation = launch_migration(target, target_binding)
         origin_worker, origin = launch_migration(source, source_binding, reservation)
-        import_worker, importer = launch_migration(target, target_binding, origin)
+        import_worker, importer = launch_migration(target, target_binding, origin, plan)
+        authority_path = "/outbox/authority-status/" + original_op.decode()
+        expect(request(importer, authority_path, "")[0], 401)
+        expect(request(importer, authority_path, "", auth)[0], 503)
         first_batch = batch_body(0, first)
         expect(request(importer, copy_path, first_batch), (401, b"unauthorized"))
         expect(request(importer, copy_path, batch_body(0, dict(first, rows=first["rows"] + " ")), auth),
@@ -205,8 +210,17 @@ def run(binary):
             """), bool, "target activation and writer opening did not commit")
             import_worker.kill()
             import_worker.wait(timeout=5)
+        _, importer = launch_migration(target, target_binding, origin, plan)
+        status, view = request(importer, authority_path, "", auth)
+        expect(status, 200)
+        expect(json.loads(view)["view"]["writer"], {"resourceId": target_binding[0], "generation": target_binding[1]})
+        expect(json.loads(view)["view"]["operationId"], original_op.decode())
+        missing = "/outbox/authority-status/00000000-0000-0000-0000-000000000001"
+        status, absent = request(importer, missing, "", auth)
+        expect(status, 200)
+        expect(json.loads(absent)["type"].endswith("NotFound"), True)
         stop(origin_worker)
-        _, importer = launch_migration(target, target_binding)
+        expect(request(importer, authority_path, "", auth)[0], 503)
         status, activation = cutover(importer, "activation", 2, token="")
         expect(status, 200)
         expect(json.loads(activation), dict(plan=plan, retirementId=retirement["receiptId"], receiptId=receipt_id,

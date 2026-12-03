@@ -48,6 +48,16 @@ object SqlxDatabase {
 
     fun currentDriver(): DatabaseDriver = driver
 
+    /** Explicit maintenance scope for a second resource. Does not replace the application context. */
+    suspend fun <R> withIsolatedContext(config: DatabaseConfig, block: suspend (DbContext) -> R): R {
+        val handle = createSqlxDriver(config)
+        try {
+            return block(SqlxDbContext(SqlxSessionProvider(handle.executor, config.driver.toDialect())))
+        } finally {
+            kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) { handle.close() }
+        }
+    }
+
     internal fun requireContext(): DbContext = context
         ?: error("Database context is not initialized. Install database { } before using a Table.")
 

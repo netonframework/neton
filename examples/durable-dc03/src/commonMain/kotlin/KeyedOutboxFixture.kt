@@ -25,6 +25,10 @@ import neton.durable.OutboxAdmissionRejected
 import neton.durable.OutboxMigrationGate
 import neton.durable.OutboxOperationStatus
 import neton.durable.OutboxReadAccess
+import neton.durable.OutboxRecovery
+import neton.durable.OutboxRecoveryCommand
+import neton.durable.CommandDenied
+import neton.durable.CommandIdentityConflict
 import neton.durable.OutboxResultStatus
 import neton.durable.OutboxScope
 import neton.durable.OutboxTransport
@@ -59,6 +63,10 @@ private data class OutboxExportRequest(val after: String? = null, val limit: Int
 private data class OutboxStatusRequest(
     val operationId: String, val waitMillis: Long = 0, val checkpoint: String? = null,
 )
+
+@Serializable
+private data class OutboxReplayRequest(val operationId: String, val commandId: String, val expectedAttempts: Int,
+    val hold: Boolean = false)
 
 private class OutboxStatusCheckpoint(val revoked: Boolean) {
     val reached = CompletableDeferred<Unit>()
@@ -104,7 +112,8 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
     val alternateCaller = client(caller = "other")
     val alternateTenant = client(tenant = "other")
     val nextRoute = client(generation = nextGeneration)
-    val statusCheckpoints = mapOf("handoff" to OutboxStatusCheckpoint(false), "revoked" to OutboxStatusCheckpoint(true))
+    val statusCheckpoints = mapOf("handoff" to OutboxStatusCheckpoint(false), "revoked" to OutboxStatusCheckpoint(true),
+        "recovery" to OutboxStatusCheckpoint(false))
     val peerUrl = getEnv("DC03_OUTBOX_PEER")
     val lookupUrl = getEnv("DC03_OUTBOX_LOOKUP")
     val drainFixture = getEnv("DC03_OUTBOX_DRAIN") == "1"
@@ -135,6 +144,34 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
         }
         routing {
             get("/ready") { it.response.text("outbox") }
+            for (op in listOf("recover", "recover-denied")) post("/outbox/$op") { ctx ->
+                if (ctx.request.headers["Authorization"] != auth) {
+                    ctx.response.status = HttpStatus.UNAUTHORIZED
+                    ctx.response.text("unauthorized")
+                } else try {
+                    val input = Json.decodeFromString<OutboxReplayRequest>(ctx.request.text())
+                    val result = OutboxRecovery(db, OutboxScope("dc03", "local", "orders"), writer).replay(
+                        OutboxRecoveryCommand(input.operationId, input.commandId, input.expectedAttempts, "OPERATOR_RETRY"),
+                        "fixture-operator") {
+                        if (input.hold && op == "recover") {
+                            val checkpoint = statusCheckpoints.getValue("recovery")
+                            checkpoint.reached.complete(Unit)
+                            withTimeout(7_000) { checkpoint.resume.await() }
+                        }
+                        op == "recover"
+                    }
+                    ctx.response.text(Json.encodeToString(result))
+                } catch (_: CommandDenied) {
+                    ctx.response.status = HttpStatus.FORBIDDEN
+                    ctx.response.text("DENIED")
+                } catch (_: CommandIdentityConflict) {
+                    ctx.response.status = HttpStatus.CONFLICT
+                    ctx.response.text("ID_CONFLICT")
+                } catch (_: OutboxWriterUnavailable) {
+                    ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                    ctx.response.text("UNKNOWN")
+                }
+            }
             for (op in listOf("status", "status-other", "status-tenant", "status-next", "status-denied",
                 "await-handoff", "await-result", "await-result-denied", "reconcile")) post("/outbox/$op") { ctx ->
                 if (ctx.request.headers["Authorization"] != auth) {

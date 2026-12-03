@@ -28,11 +28,16 @@ class CommittedDelivery(private val db: DbContext) {
     suspend fun receiveGuarded(id: DeliveryIdentity, expiresAt: Long,
         before: suspend DbContext.() -> Unit, effect: suspend DbContext.() -> Unit): DeliveryReceipt {
         check(!db.inTransaction()) { "A receipt cannot escape an uncommitted outer transaction" }
-        return db.transaction { before(); receiveInTransaction(id, expiresAt, effect) }
+        return db.transaction {
+            inboxAdmission(id.inboxScope(), InboxProfile.COMMITTED)
+            before()
+            receiveInTransaction(id, expiresAt, effect)
+        }
     }
 
     /** Join the caller's transaction without releasing an uncommitted wire ACK. */
     suspend fun applyInTransaction(id: DeliveryIdentity, expiresAt: Long, effect: suspend DbContext.() -> Unit) {
+        db.inboxAdmission(id.inboxScope(), InboxProfile.COMMITTED)
         receiveInTransaction(id, expiresAt, effect)
     }
 
@@ -78,13 +83,18 @@ class CommittedDelivery(private val db: DbContext) {
     suspend fun lookup(id: DeliveryIdentity, expiresAt: Long): DeliveryReceipt? {
         check(!db.inTransaction()) { "An authoritative lookup must not observe uncommitted caller writes" }
         if (id.protocolVersion != 1) throw DeliveryConflict()
-        val row = db.fetchAll("""
-            SELECT invocation_id,digest,expires_at,receipt_id::text AS rid FROM nd_dc03_inbox
-            WHERE namespace=:ns AND tenant=:tenant AND source_id=:src AND target_id=:dst AND message_id=:msg
-        """.trimIndent(), mapOf("ns" to id.namespace, "tenant" to id.tenant, "src" to id.source,
-            "dst" to id.target, "msg" to id.messageId)).singleOrNull() ?: return null
-        if (row.string("invocation_id") != id.invocationId || row.string("digest") != id.requestDigest ||
-            row.long("expires_at") != expiresAt) throw DeliveryConflict()
-        return DeliveryReceipt(id, row.string("rid"), "SUCCEEDED", 1)
+        val scope = id.inboxScope()
+        return db.transaction {
+            inboxAdmission(scope, InboxProfile.COMMITTED)
+            val row = fetchAll("""
+                SELECT invocation_id,digest,expires_at,receipt_id::text AS rid FROM nd_dc03_inbox
+                WHERE namespace=:ns AND tenant=:tenant AND source_id=:src AND target_id=:dst AND message_id=:msg
+            """.trimIndent(), scope.params() + ("msg" to id.messageId)).singleOrNull() ?: return@transaction null
+            if (row.string("invocation_id") != id.invocationId || row.string("digest") != id.requestDigest ||
+                row.long("expires_at") != expiresAt) throw DeliveryConflict()
+            DeliveryReceipt(id, row.string("rid"), "SUCCEEDED", 1)
+        }
     }
 }
+
+private fun DeliveryIdentity.inboxScope() = InboxScope(namespace, tenant, source, target)

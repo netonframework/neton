@@ -17,7 +17,7 @@ class PayloadReadLease internal constructor(private val check: () -> Unit, priva
 }
 
 /** The catalog coordinates PostgreSQL metadata; callers still authenticate and scope each operation. */
-class PayloadCatalog(private val db: DbContext, private val tenant: String) {
+class PayloadCatalog(private val db: DbContext, internal val tenant: String) {
     init {
         require(db.dialect is PostgresDialect)
         require(tenant.isNotBlank())
@@ -29,7 +29,31 @@ class PayloadCatalog(private val db: DbContext, private val tenant: String) {
     suspend fun begin(uploadMillis: Long, retainMillis: Long, managed: Boolean = false): PayloadUpload {
         outsideTransaction()
         require(uploadMillis in 1..86_400_000 && retainMillis in uploadMillis..2_592_000_000)
-        return db.fetchAll("""
+        return db.insertUpload(uploadMillis, retainMillis, managed)
+    }
+
+    /** Use a dedicated target tenant whose migration uploads all go through this admission path. */
+    internal suspend fun beginManagedCopy(uploadMillis: Long, retainMillis: Long): PayloadUpload? {
+        outsideTransaction()
+        require(uploadMillis in 1..86_400_000 && retainMillis in uploadMillis..2_592_000_000)
+        return db.transaction {
+            execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            execute("SET LOCAL statement_timeout='5s'")
+            if (!fetchAll("SELECT pg_try_advisory_xact_lock(hashtextextended(:scope,0)) AS held",
+                    mapOf("scope" to "neton-payload-copy:$tenant")).single().boolean("held")) return@transaction null
+            val pending = fetchAll("""
+                SELECT count(*) AS pending FROM (
+                    SELECT 1 FROM nd_payload p WHERE p.tenant=:tenant AND NOT p.cleanup_final
+                      AND NOT EXISTS (SELECT 1 FROM nd_payload_ref r WHERE r.tenant=p.tenant AND r.object_key=p.object_key)
+                    LIMIT 100
+                ) AS copies
+            """.trimIndent(), mapOf("tenant" to tenant)).single().long("pending")
+            if (pending >= 100) null else insertUpload(uploadMillis, retainMillis, managed = true)
+        }
+    }
+
+    private suspend fun DbContext.insertUpload(uploadMillis: Long, retainMillis: Long, managed: Boolean): PayloadUpload =
+        fetchAll("""
             INSERT INTO nd_payload(tenant,upload_until,retain_until,upload_phase)
             VALUES (:tenant,clock_timestamp()+CAST(:upload AS bigint)*interval '1 millisecond',
                 clock_timestamp()+CAST(:retain AS bigint)*interval '1 millisecond',:phase)
@@ -37,7 +61,6 @@ class PayloadCatalog(private val db: DbContext, private val tenant: String) {
         """.trimIndent(), mapOf("tenant" to tenant, "upload" to uploadMillis, "retain" to retainMillis,
             "phase" to if (managed) "UNCLAIMED" else "LEGACY"))
             .single().let { PayloadUpload(it.string("key"), it.string("token")) }
-    }
 
     /** Exclusively issue one synchronous, non-retried PUT. Do not grant direct upload access for this key. */
     suspend fun uploadOnce(upload: PayloadUpload, put: suspend (String) -> Unit): Boolean {
@@ -90,7 +113,13 @@ class PayloadCatalog(private val db: DbContext, private val tenant: String) {
 
     /** A buffered read with sequential checkpoints. The callback must verify the returned bytes before delivery. */
     suspend fun <T : Any> readRenewing(objectKey: String, owner: String, readerToken: String, leaseMillis: Long,
-        hardMillis: Long, getVerified: suspend (key: String, digest: String, renew: suspend () -> Unit) -> T): T? {
+        hardMillis: Long, getVerified: suspend (key: String, digest: String, renew: suspend () -> Unit) -> T): T? =
+        readLeased(objectKey, owner, readerToken, leaseMillis, hardMillis) { key, digest, lease ->
+            getVerified(key, digest, lease::renew)
+        }
+
+    internal suspend fun <T : Any> readLeased(objectKey: String, owner: String, readerToken: String, leaseMillis: Long,
+        hardMillis: Long, getVerified: suspend (key: String, digest: String, lease: PayloadReadLease) -> T): T? {
         outsideTransaction()
         require(leaseMillis in 1..30_000 && hardMillis in leaseMillis..120_000)
         val started = TimeSource.Monotonic.markNow()
@@ -111,9 +140,7 @@ class PayloadCatalog(private val db: DbContext, private val tenant: String) {
             """.trimIndent(), params + mapOf("token" to readerToken, "lease" to leaseMillis, "hard" to hardMillis)) != 1L) return@transaction null
             row.string("digest")
         } ?: return null
-        return readWithLease(objectKey, params, digest, leaseMillis, started, leaseMillis, 0) { key, expected, lease ->
-            getVerified(key, expected, lease::renew)
-        }
+        return readWithLease(objectKey, params, digest, leaseMillis, started, leaseMillis, 0, getVerified)
     }
 
     /** Reserve once with a fresh token. If the commit is unknown, use [readPrepared], not a new reservation. */
@@ -249,7 +276,7 @@ class PayloadCatalog(private val db: DbContext, private val tenant: String) {
     private suspend fun lock(objectKey: String): Row? = db.fetchAll(
         "SELECT state,digest,upload_phase,cleanup_final::int::bigint AS finalized FROM nd_payload WHERE $predicate FOR UPDATE", key(objectKey)).singleOrNull()
 
-    private suspend fun outsideTransaction() {
+    internal suspend fun outsideTransaction() {
         check(!db.inTransaction()) { "Payload I/O requires its own transaction boundary" }
     }
 }

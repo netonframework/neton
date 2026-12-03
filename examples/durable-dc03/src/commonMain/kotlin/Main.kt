@@ -78,6 +78,21 @@ private suspend fun deliver(db: DbContext, client: HttpClient, url: String, auth
 
 @OptIn(neton.core.annotations.InternalNetonApi::class)
 fun main(args: Array<String>) {
+    if (args.contentEquals(arrayOf("--verify-authority"))) {
+        runBlocking { verifyAuthorityResolution() }
+        return
+    }
+    if (args.contentEquals(arrayOf("--verify-inbox-migration"))) {
+        runBlocking {
+            val source = DatabaseConfig(DatabaseDriver.POSTGRESQL, checkNotNull(getEnv("DC03_INBOX_SOURCE")))
+            val target = DatabaseConfig(DatabaseDriver.POSTGRESQL, checkNotNull(getEnv("DC03_INBOX_TARGET")))
+            SqlxDatabase.withIsolatedContext(source) { from ->
+                SqlxDatabase.withIsolatedContext(target) { to -> inboxMigrationHarness(from, to) }
+            }
+        }
+        println("Inbox migration PASS: fenced profiles, stable aliases and receipts, pending work resumes once")
+        return
+    }
     fun env(key: String) = requireNotNull(getEnv("DC03_" + key))
     val role = env("ROLE")
     require(role in setOf("sender", "receiver", "coordinator", "stock", "payment", "projection", "payload", "migration", "control", "outbox"))
@@ -100,7 +115,15 @@ fun main(args: Array<String>) {
         return
     }
     if (role == "payload") {
-        try { payloadFixture(args, env("PORT").toInt(), auth, db, getEnv("DC03_PAYLOAD_AUTO") == "1") { env("PAYLOAD_" + it) } }
+        val autoPayload = getEnv("DC03_PAYLOAD_AUTO") == "1"
+        fun servePayload(target: DbContext) = payloadFixture(args, env("PORT").toInt(), auth, db, autoPayload, target) { env("PAYLOAD_" + it) }
+        try {
+            val targetUri = getEnv("DC03_PAYLOAD_TARGET_DB")
+            if (targetUri == null) servePayload(db)
+            else runBlocking {
+                SqlxDatabase.withIsolatedContext(DatabaseConfig(DatabaseDriver.POSTGRESQL, targetUri)) { servePayload(it) }
+            }
+        }
         finally { runBlocking { SqlxDatabase.close() } }
         return
     }

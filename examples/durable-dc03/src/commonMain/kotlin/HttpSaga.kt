@@ -32,6 +32,8 @@ import neton.saga.ExternalReconciler
 import neton.saga.SagaStartReceipt
 import neton.saga.SagaStartScope
 import neton.saga.SagaStarts
+import neton.saga.SagaHandoffPlan
+import neton.saga.SagaSnapshotHandoff
 
 @Serializable
 private data class SagaWire(val saga: String, val action: String, val result: String,
@@ -61,6 +63,7 @@ internal class HttpSaga(private val db: DbContext, private val role: String, pri
     private val endpoint: (String) -> String) {
     private val inbox = CommittedDelivery(db)
     private val compensation = CompensationStore(db)
+    private val handoff = SagaSnapshotHandoff(db, CheckoutSnapshot.serializer(), schemaVersion = 1)
     private val commands = DurableCommands(db, "checkout")
     private val timers = DurableTimers(db, "checkout-reconcile")
     private val starts = SagaStarts(db, SagaStartScope("checkout", "local", startCaller))
@@ -225,7 +228,7 @@ internal class HttpSaga(private val db: DbContext, private val role: String, pri
     }
 
     suspend fun retire(saga: String, plan: String, local: String, target: String): HandoffWire? {
-        return compensation.retire("$saga:release:command", plan, local, target, onAttention = {
+        return handoff.retire(SagaHandoffPlan("$saga:release:command", plan, local, target), onAttention = {
             execute("UPDATE saga_state SET state='NEEDS_ATTENTION',version=version+1 WHERE id=:id AND state='COMPENSATING'",
                 mapOf("id" to saga))
         }) {
@@ -240,8 +243,8 @@ internal class HttpSaga(private val db: DbContext, private val role: String, pri
                 FROM saga_state s JOIN saga_queue q ON q.message_id=:command
                 WHERE s.id=:id AND s.state IN ('COMPENSATING','COMPENSATED','NEEDS_ATTENTION')
             """.trimIndent(), mapOf("id" to saga, "command" to "$saga:release:command")).singleOrNull()?.let {
-                Json.encodeToString(CheckoutSnapshot(saga, it.int("version"), it.string("wire"),
-                    it.string("state"), it.string("outbox"), it.string("inbox"), it.boolean("cancel_requested"), it.stringOrNull("late")))
+                CheckoutSnapshot(saga, it.int("version"), it.string("wire"),
+                    it.string("state"), it.string("outbox"), it.string("inbox"), it.boolean("cancel_requested"), it.stringOrNull("late"))
             }
         }?.let(::HandoffWire)
     }
@@ -250,29 +253,26 @@ internal class HttpSaga(private val db: DbContext, private val role: String, pri
         compensation.retirement("$saga:release:command")?.let(::HandoffWire)
 
     suspend fun activate(saga: String, plan: String, local: String, source: String, sourceUrl: String, control: String): String? {
-        compensation.activation("$saga:release:command", plan, local, source)?.let { return it }
-        val response = try {
-            withTimeoutOrNull(8_000) {
+        val pinned = SagaHandoffPlan("$saga:release:command", plan, source, local)
+        return handoff.activate(pinned, trustedRetirement = {
+            val response = try {
                 client.request(HttpClientRequest(HttpClientMethod.Post, "$sourceUrl/saga/retirement",
                     HttpHeaders.of("Authorization" to control), HttpClientBody.Json(saga)))
-            }
-        } catch (_: HttpClientException) { null } ?: return null
-        if (response.statusCode != 200) return null
-        val proof = Json.decodeFromString<HandoffWire>(response.body)
-        if (proof.id != "$saga:release:command" || proof.plan != plan) return null
-        val snapshot = Json.decodeFromString<CheckoutSnapshot>(proof.payload)
-        val command = Json.decodeFromString<SagaWire>(snapshot.wire)
-        if (snapshot.saga != saga || command.saga != saga || command.action != "release" || command.result.isNotEmpty() ||
-            db.wire(saga, "release", "", command.expiry) != command ||
-            snapshot.state !in setOf("COMPENSATING", "COMPENSATED", "NEEDS_ATTENTION")) return null
-        return compensation.activate(proof.proof(), local, source) {
+            } catch (_: HttpClientException) { null }
+            response?.takeIf { it.statusCode == 200 }?.let { Json.decodeFromString<HandoffWire>(it.body).proof() }
+        }, verify = { snapshot ->
+            val command = Json.decodeFromString<SagaWire>(snapshot.wire)
+            snapshot.saga == saga && command.saga == saga && command.action == "release" && command.result.isEmpty() &&
+                db.wire(saga, "release", "", command.expiry) == command &&
+                snapshot.state in setOf("COMPENSATING", "COMPENSATED", "NEEDS_ATTENTION")
+        }) { snapshot ->
             check(execute("INSERT INTO saga_state(id,state,version,cancel_requested) VALUES(:id,:state,:version,:cancel)",
                 mapOf("id" to saga, "state" to snapshot.state, "version" to snapshot.version, "cancel" to snapshot.cancelRequested)) == 1L)
             execute("INSERT INTO saga_queue SELECT * FROM jsonb_populate_recordset(NULL::saga_queue,CAST(:data AS jsonb))",
                 mapOf("data" to snapshot.outbox))
             execute("INSERT INTO nd_dc03_inbox SELECT * FROM jsonb_populate_recordset(NULL::nd_dc03_inbox,CAST(:data AS jsonb))",
                 mapOf("data" to snapshot.inbox))
-            check(fetchAll("SELECT wire FROM saga_queue WHERE message_id=:id", mapOf("id" to proof.id))
+            check(fetchAll("SELECT wire FROM saga_queue WHERE message_id=:id", mapOf("id" to pinned.id))
                 .single().string("wire") == snapshot.wire)
             snapshot.lateResult?.let { raw ->
                 val result = validated(raw)
