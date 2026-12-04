@@ -477,7 +477,7 @@ fun main(args: Array<String>) {
                     }
                 }
                 if (role == "receiver" && async == null) for (operation in listOf("receive", "lookup", "nested",
-                    "nested-ack", "no-transaction", "foreign-transaction", "different-session")) post("/$operation") { ctx ->
+                    "nested-ack", "nested-expiry", "no-transaction", "foreign-transaction", "different-session")) post("/$operation") { ctx ->
                     if (ctx.request.headers["Authorization"] != auth) {
                         ctx.response.status = HttpStatus.UNAUTHORIZED
                         ctx.response.text("unauthorized")
@@ -501,6 +501,18 @@ fun main(args: Array<String>) {
                             }
                             "nested-ack" -> db.transaction {
                                 wrongTransaction { delivery.receive(msg.identity, msg.expiresAt) { applyCredit(msg, receiptTenant) } }
+                            }
+                            "nested-expiry" -> {
+                                db.transaction {
+                                    try {
+                                        delivery.applyInTransaction(msg.identity, msg.expiresAt) { applyCredit(msg, receiptTenant) }
+                                        error("Joined inbox unexpectedly admitted an expired message")
+                                    } catch (_: DeliveryExpired) {
+                                        execute("INSERT INTO fixture_inbox_expiry_commit(message_id) VALUES (:id)",
+                                            mapOf("id" to msg.identity.messageId))
+                                    }
+                                }
+                                throw DeliveryExpired()
                             }
                             "foreign-transaction", "different-session" -> {
                                 val uri = if (operation == "foreign-transaction") env("RECEIPT_FOREIGN_DB") else env("DB")

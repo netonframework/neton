@@ -157,9 +157,10 @@ def deadline_on_insert(binary, async_profile):
             INSERT INTO command_commit_gate VALUES (1);
             CREATE TABLE receipt_gate(id int PRIMARY KEY);
             INSERT INTO receipt_gate VALUES (1);
+            CREATE TABLE fixture_inbox_expiry_commit(message_id text PRIMARY KEY);
             CREATE FUNCTION stall_inbox_insert() RETURNS trigger LANGUAGE plpgsql AS $$
             BEGIN
-                IF NEW.message_id='deadline-new' OR ({alias_test}) THEN
+                IF NEW.message_id IN ('deadline-new','deadline-joined') OR ({alias_test}) THEN
                     PERFORM id FROM command_commit_gate WHERE id=1 FOR UPDATE;
                 END IF;
                 RETURN NEW;
@@ -190,10 +191,16 @@ def deadline_on_insert(binary, async_profile):
         alias = envelope("deadline-alias", "deadline-credit")
         expect(request(port, accept, original, token)[0], 202 if async_profile else 200)
         cutoff = "SELECT extract(epoch FROM clock_timestamp())>=:'deadline'::bigint;"
-        with ThreadPoolExecutor(2) as workers:
+        targets = [(accept, fresh), (accept, alias)]
+        if not async_profile:
+            joined_id = dict(protocolVersion=1, namespace="dc03", tenant="local", source="orders", target="ledger",
+                             messageId="deadline-joined", invocationId="deadline-nested",
+                             requestDigest=hashlib.sha256(b"credit:v1:7").hexdigest())
+            targets.append(("/nested-expiry", json.dumps(dict(identity=joined_id, amount=7, expiresAt=expiry))))
+        with ThreadPoolExecutor(len(targets)) as workers:
             with hold_table(sql, "command_commit_gate") as blocked:
-                attempts = [workers.submit(request, port, accept, body, token) for body in (fresh, alias)]
-                blocked(2)
+                attempts = [workers.submit(request, port, path, body, token) for path, body in targets]
+                blocked(len(targets))
                 expect(sql(cutoff, deadline=expiry), "f")
                 wait_until = time.monotonic() + 6
                 while sql(cutoff, deadline=expiry) != "t":
@@ -202,6 +209,9 @@ def deadline_on_insert(binary, async_profile):
             for attempt in attempts:
                 expect(attempt.result(timeout=8), (410, b"EXPIRED"))
         expect(sql(f"SELECT message_id FROM {table};"), "deadline-original")
+        if not async_profile:
+            expect(sql("SELECT message_id FROM fixture_inbox_expiry_commit;"), "deadline-joined")
+            expect(request(port, "/lookup", targets[-1][1], token), (404, b"UNKNOWN"))
         for body in (fresh, alias):
             expect(request(port, lookup, body, token), (404, b"UNKNOWN"))
         deadline = time.monotonic() + 8
