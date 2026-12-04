@@ -488,6 +488,7 @@ jobs:
           python3 -B tools/ci/durable_migration_batch.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
           python3 -B tools/ci/durable_control.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
           python3 -B tools/ci/saga_cancel_drain.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
+          python3 -B tools/ci/saga_cancel_final.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
           python3 -B tools/ci/saga_forward_cutover.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
           python3 -B tools/ci/saga_recovery_capacity.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
           python3 -B tools/ci/saga_workflow_versions.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe

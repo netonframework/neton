@@ -80,6 +80,7 @@ internal class HttpSaga(private val db: DbContext, private val role: String, pri
     private val reserve = getEnv("DC03_SAGA_RECOVERY_RESERVE")?.toInt() ?: 128
     private val queueProfile = RecoveryQueueProfile(queueBound, reserve, reserve)
     private val queueTurn = RecoveryQueueTurn()
+    private val acceptPayment = role == "payment" && getEnv("DC03_SAGA_ACCEPT_PAYMENT") == "1"
 
     private fun queueLane(id: String): RecoveryQueueLane = when {
         id.endsWith(":reserve:command") -> RecoveryQueueLane.NORMAL
@@ -426,6 +427,7 @@ internal class HttpSaga(private val db: DbContext, private val role: String, pri
             val expected = when (snapshot.state) {
                 "RESERVING" -> "reserve"
                 "CHARGING" -> "charge"
+                "NEEDS_ATTENTION" -> if (hasAppliedLateResult(saga, "charge")) "charge" else "release"
                 else -> "release"
             }
             val command = fetchAll("SELECT wire FROM saga_queue WHERE message_id=:id", mapOf("id" to "$saga:$expected:command"))
@@ -462,6 +464,10 @@ internal class HttpSaga(private val db: DbContext, private val role: String, pri
         if (sent != Json.encodeToString(command)) throw DeliveryConflict()
     }
 
+    private suspend fun DbContext.hasAppliedLateResult(saga: String, action: String): Boolean = fetchAll("""
+        SELECT 1 FROM saga_late_result WHERE saga_id=:id AND consumed AND (wire::jsonb->>'action')=:action
+    """.trimIndent(), mapOf("id" to saga, "action" to action)).isNotEmpty()
+
     private suspend fun DbContext.applyMessage(msg: SagaWire, migratedEvidence: Boolean = false) {
             val key = mapOf("id" to msg.saga)
             if (role == "coordinator") {
@@ -477,6 +483,12 @@ internal class HttpSaga(private val db: DbContext, private val role: String, pri
                 }
                 if (execute("UPDATE saga_state SET state=:after,version=version+1 WHERE id=:id AND state=:before",
                         key + mapOf("before" to before, "after" to after)) != 1L) throw DeliveryConflict()
+                if (msg.action == "charge" && msg.result == "ok" && cancelled) {
+                    // The payment committed independently. Keep its evidence with the Inbox ACK;
+                    // attention is not authorization to refund or release stock.
+                    check(execute("INSERT INTO saga_late_result(saga_id,wire,consumed) VALUES (:id,:wire,true)",
+                        key + ("wire" to Json.encodeToString(msg))) == 1L)
+                }
                 if (msg.action != "release") execute("DELETE FROM saga_probe WHERE saga_id=:id", key)
                 if (next != null) {
                     val commandToSend = wire(msg.saga, next, "", msg.expiry, msg.flowVersion)
@@ -491,9 +503,9 @@ internal class HttpSaga(private val db: DbContext, private val role: String, pri
                         "ok"
                     }
                     "charge" -> {
-                        // This test merchant declines the charge. Persist the decision, not a debit.
+                        // The fixed merchant declines by default. Its durable result wire records the decision.
                         execute("INSERT INTO payment_decision(saga_id) VALUES(:id)", key)
-                        "declined"
+                        if (acceptPayment) "ok" else "declined"
                     }
                     "release" -> {
                         check(execute("UPDATE reservation SET reserved=false,releases=releases+1 WHERE saga_id=:id AND reserved", key) == 1L)
@@ -530,7 +542,8 @@ internal class HttpSaga(private val db: DbContext, private val role: String, pri
                 ) AND NOT EXISTS (SELECT 1 FROM saga_state s WHERE
                     (q.message_id=s.id||':reserve:command' AND (s.cancel_requested OR s.state<>'RESERVING')) OR
                     (q.message_id=s.id||':charge:command' AND (s.cancel_requested OR s.state<>'CHARGING')))
-                  AND NOT EXISTS (SELECT 1 FROM saga_late_result r WHERE r.consumed AND q.message_id=r.saga_id||':release:command')
+                  AND NOT EXISTS (SELECT 1 FROM saga_late_result r WHERE r.consumed
+                    AND (r.wire::jsonb->>'action')='release' AND q.message_id=r.saga_id||':release:command')
                   AND NOT EXISTS (SELECT 1 FROM ns_saga_snapshot h WHERE h.phase='RETIRED'
                     AND h.saga_id=split_part(q.message_id,':',1))
                   $skipInactive
@@ -564,7 +577,7 @@ internal class HttpSaga(private val db: DbContext, private val role: String, pri
             if (blocked != null) return blocked
         }
         if (msg.action == "release" && msg.result.isEmpty()) {
-            if (db.fetchAll("SELECT 1 FROM saga_late_result WHERE saga_id=:id AND consumed", mapOf("id" to msg.saga)).isNotEmpty())
+            if (db.hasAppliedLateResult(msg.saga, "release"))
                 return "RESULT_RECORDED"
             val onAttention: suspend DbContext.() -> Unit = {
                 // An authoritative callback can beat the transport ACK. Never undo its completed result.

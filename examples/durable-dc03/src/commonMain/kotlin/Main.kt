@@ -15,6 +15,7 @@ import neton.core.http.HttpHeaders
 import neton.core.http.HttpContext
 import neton.core.http.HttpStatus
 import neton.database.adapter.sqlx.SqlxDatabase
+import neton.database.adapter.sqlx.isPostgresDiskFull
 import neton.database.api.DbContext
 import neton.database.config.DatabaseConfig
 import neton.database.config.DatabaseDriver
@@ -532,6 +533,11 @@ fun main(args: Array<String>) {
                     } catch (_: IllegalArgumentException) {
                         ctx.response.status = HttpStatus.BAD_REQUEST
                         ctx.response.text("INVALID")
+                    } catch (error: Exception) {
+                        if (!error.isPostgresDiskFull()) throw error
+                        println("DURABLE_STORAGE_PAUSED reason=DISK_FULL sqlstate=53100")
+                        ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                        ctx.response.text("STORAGE_PAUSED:DISK_FULL")
                     }
                 }
                 if (role == "sender") post("/produce") { ctx ->

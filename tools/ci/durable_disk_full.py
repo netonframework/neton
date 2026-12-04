@@ -1,0 +1,276 @@
+"""DC-18: real PostgreSQL ENOSPC on an isolated Darwin tablespace.
+
+Run with the durable-dc03 binary and hdiutil, initdb, pg_ctl and psql on PATH.
+The receiver must map SQLSTATE 53100 to 503 STORAGE_PAUSED:DISK_FULL and
+emit DURABLE_STORAGE_PAUSED reason=DISK_FULL sqlstate=53100.
+No existing database is used.
+"""
+
+import argparse
+import errno
+import hashlib
+import json
+import os
+import re
+import secrets
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from contextlib import ExitStack, contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from unittest.mock import patch
+
+from durable_dc03 import database, expect, request, start, stop
+
+
+MIB = 1024 * 1024
+IMAGE_MIB = 32
+PAUSED = (503, b"STORAGE_PAUSED:DISK_FULL")
+ADMIN = "dc18_fixture"
+TABLESPACE = "dc18_disk"
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def command(*args, **kwargs):
+    return subprocess.run(args, check=True, timeout=60, **kwargs)
+
+
+@contextmanager
+def disk_image():
+    work = Path(tempfile.mkdtemp(prefix="neton-dc18-image-")).resolve()
+    image, mount = work / "dc18.dmg", work / "volume"
+    try:
+        if shutil.disk_usage(work).free < 512 * MIB:
+            raise RuntimeError("insufficient host headroom for the bounded image and scratch cluster")
+        mount.mkdir()
+        command("hdiutil", "create", "-size", f"{IMAGE_MIB}m", "-fs", "HFS+",
+                "-volname", "Neton DC18", "-type", "UDIF", "-nospotlight", image)
+        command("hdiutil", "attach", "-nobrowse", "-owners", "on", "-mountpoint", mount, image)
+        assert mount.is_mount() and mount.stat().st_dev != work.stat().st_dev, f"not an isolated mount: {mount}"
+        capacity = os.statvfs(mount)
+        assert 0 < capacity.f_blocks * capacity.f_frsize <= IMAGE_MIB * MIB
+        tablespace = mount / "tablespace"
+        tablespace.mkdir(mode=0o700)
+        yield mount, tablespace
+    finally:
+        if mount.is_mount():
+            try:
+                command("hdiutil", "detach", mount)
+            except (subprocess.SubprocessError, OSError):
+                print(f"Detach failed; preserved fixture at {work}", file=sys.stderr)
+                raise
+        if mount.is_mount():
+            raise RuntimeError(f"image is still mounted; preserved fixture at {work}")
+        shutil.rmtree(work)
+
+
+@contextmanager
+def scratch_postgres(work):
+    data, log = work / "pgdata", work / "postgres.log"
+    password = secrets.token_hex(32)
+    pwfile = work / "pg-password"
+    with os.fdopen(os.open(pwfile, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as out:
+        out.write(password + "\n")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("PG")}
+    env["LC_ALL"] = "C"
+    try:
+        command("initdb", "-D", data, "-U", ADMIN, "--auth=scram-sha-256",
+                "--locale=C", "--encoding=UTF8", f"--pwfile={pwfile}", env=env,
+                stdout=subprocess.DEVNULL)
+    finally:
+        pwfile.unlink()
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    env.update(PGHOST="127.0.0.1", PGPORT=str(port), PGUSER=ADMIN,
+               PGPASSWORD=password, PGCONNECT_TIMEOUT="5")
+    options = (f"-h 127.0.0.1 -p {port} -c unix_socket_directories='' "
+               "-c log_error_verbosity=verbose -c lc_messages=C -c autovacuum=off")
+    try:
+        command("pg_ctl", "-D", data, "-l", log, "-o", options, "-w", "-t", "20", "start", env=env)
+        reported = command("psql", "-XAtw", "-d", "postgres", "-c", "SHOW data_directory",
+                           env=env, text=True, capture_output=True).stdout.strip()
+        expect(Path(reported).resolve(strict=True), data.resolve(strict=True))
+        with patch.dict(os.environ, env, clear=True):
+            yield log
+    finally:
+        if (data / "postmaster.pid").exists():
+            command("pg_ctl", "-D", data, "-m", "fast", "-w", "-t", "20", "stop", env=env)
+
+
+def fill_image(mount, filler, page_size):
+    # Use real writes, not truncation/sparse allocation. The exclusive file is on
+    # the verified mounted device and the loop has an independent hard byte cap.
+    assert mount.is_mount() and filler.parent == mount
+    budget = IMAGE_MIB * MIB
+    chunk = b"x" * MIB
+    step = MIB
+    block = os.statvfs(mount).f_frsize
+    with filler.open("xb", buffering=0) as out:
+        expect(os.fstat(out.fileno()).st_dev, mount.stat().st_dev)
+        written = 0
+        while written < budget:
+            try:
+                count = out.write(chunk[:min(step, budget - written)])
+            except OSError as error:
+                if error.errno != errno.ENOSPC:
+                    raise
+                if step == block:
+                    break
+                step = block
+            else:
+                assert count and count > 0, "no progress writing the bounded image"
+                written += count
+        else:
+            raise AssertionError("bounded image did not report ENOSPC")
+        os.fsync(out.fileno())
+    free = os.statvfs(mount)
+    assert free.f_bavail * free.f_frsize < page_size, "image still has room for a PostgreSQL page"
+
+
+def run_receiver(binary, work, mount, tablespace, pg_log):
+    with ExitStack() as stack:
+        uri, sql = stack.enter_context(database("receiver"))
+        sql("CREATE TABLESPACE " + TABLESPACE + " LOCATION :'path';", path=tablespace)
+        sql("""
+            ALTER TABLE ledger ADD COLUMN padding text;
+            ALTER TABLE ledger ALTER COLUMN padding SET STORAGE PLAIN;
+            UPDATE ledger SET padding=repeat('x',6500);
+            ALTER TABLE ledger SET TABLESPACE dc18_disk;
+            ALTER INDEX ledger_pkey SET TABLESPACE dc18_disk;
+            VACUUM FULL ledger;
+            CHECKPOINT;
+        """)
+        relation, heap_bytes, page_bytes = sql("""
+            SELECT pg_relation_filepath('ledger'), pg_relation_size('ledger'), current_setting('block_size');
+        """).split("|")
+        assert relation.startswith("pg_tblspc/"), relation
+        data_dir = Path(sql("SHOW data_directory"))
+        physical = (data_dir / relation).resolve(strict=True)
+        assert physical.is_relative_to(tablespace) and physical.stat().st_dev == mount.stat().st_dev, physical
+        expect(int(heap_bytes), int(page_bytes))
+        expect(sql("""
+            SELECT string_agg(c.relname, ',' ORDER BY c.relname)
+            FROM pg_class c JOIN pg_tablespace t ON t.oid=c.reltablespace
+            WHERE t.spcname='dc18_disk';
+        """), "ledger,ledger_pkey")
+
+        token = secrets.token_hex(32)
+        expiry = int(sql("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint + 600;"))
+        message = "dc18-disk-full"
+        identity = {
+            "protocolVersion": 1, "namespace": "dc03", "tenant": "local", "source": "orders",
+            "target": "ledger", "messageId": message, "invocationId": message,
+            "requestDigest": hashlib.sha256(b"credit:v1:7").hexdigest(),
+        }
+        body = json.dumps({"identity": identity, "amount": 7, "expiresAt": expiry}).encode()
+        with patch.object(tempfile, "tempdir", str(work)):
+            _, port = start(stack, binary, "receiver", uri, token)
+        app_log, = work.glob("*/process.log")
+        sender_uri, sender_sql = stack.enter_context(database("sender"))
+        observations = []
+
+        class ObserveDelivery(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                if self.path != "/receive" or self.headers.get("Authorization") != "Bearer " + token:
+                    self.send_error(400)
+                    return
+                wire = self.rfile.read(int(self.headers["Content-Length"]))
+                status, response = request(port, "/receive", wire, token)
+                # Observe and forward the real receiver response without changing its status or body.
+                observations.append((wire, status, response))
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(response)))
+                self.end_headers()
+                self.wfile.write(response)
+
+        relay = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), ObserveDelivery))
+        thread = threading.Thread(target=relay.serve_forever, daemon=True)
+        thread.start()
+        stack.callback(thread.join)
+        stack.callback(relay.shutdown)
+        sender, sender_port = start(stack, binary, "sender", sender_uri, token, relay_port=relay.server_port)
+        expect(request(sender_port, "/produce", body, token), (200, b"READY"))
+        expect(sender_sql("SELECT message_id,state,attempts,receipt IS NULL FROM outbox;"), f"{message}|READY|0|t")
+        expect(sender_sql("SELECT wire FROM outbox;").encode(), body)
+        expect(observations, [])
+        filler = mount / "dc18-enospc-filler"
+        fill_image(mount, filler, int(page_bytes))
+        offset = pg_log.stat().st_size
+        log_offset = app_log.stat().st_size
+        expect(request(sender_port, "/recover", b"", token), (200, b"UNKNOWN"))
+        expect(sender_sql("SELECT message_id,state,attempts,receipt IS NULL FROM outbox;"), f"{message}|UNKNOWN|1|t")
+        with pg_log.open("rb") as log:
+            log.seek(offset)
+            errors = log.read().decode(errors="replace")
+        assert any("ERROR:" in line and "53100:" in line and relation in line
+                   and "No space left on device" in line for line in errors.splitlines()), errors
+        expect(sql("SELECT balance,applies FROM ledger;"), "0|0")
+        expect(sql("SELECT count(*) FROM nd_dc03_inbox;"), "0")
+        expect(request(port, "/lookup", body, token), (404, b"UNKNOWN"))
+        print("DC-18: PostgreSQL 53100 extending the ledger; receiver rolled back and sender stayed UNKNOWN")
+        expect(observations, [(body, *PAUSED)])
+        diagnostic = "DURABLE_STORAGE_PAUSED reason=DISK_FULL sqlstate=53100"
+        deadline = time.monotonic() + 3
+        with app_log.open("rb") as log:
+            log.seek(log_offset)
+            while True:
+                warnings = ANSI.sub("", log.read().decode(errors="replace"))
+                if diagnostic in warnings:
+                    break
+                if time.monotonic() >= deadline:
+                    raise AssertionError(f"missing pause diagnostic {diagnostic!r}: {warnings}")
+                log.seek(log_offset)
+                time.sleep(.02)
+
+        stop(sender)
+        filler.unlink()
+        _, sender_port = start(stack, binary, "sender", sender_uri, token, relay_port=relay.server_port)
+        expect(sender_sql("SELECT message_id,state,attempts,receipt IS NULL FROM outbox;"), f"{message}|UNKNOWN|1|t")
+        expect(request(sender_port, "/recover", b"", token), (200, b"HANDED_OFF"))
+        expect(len(observations), 2)
+        retry_wire, status, receipt = observations[1]
+        expect(retry_wire, body)
+        expect(status, 200)
+        receipt_id = sql("SELECT receipt_id::text FROM nd_dc03_inbox WHERE message_id=:'id';", id=message)
+        assert receipt_id, "successful retry has no independently visible receipt"
+        expect(sender_sql("SELECT message_id,state,attempts,receipt FROM outbox;"), f"{message}|HANDED_OFF|2|{receipt_id}")
+        expect(sender_sql("SELECT message_id,amount FROM orders;"), f"{message}|7")
+        expect(request(sender_port, "/recover", b"", token), (200, b"IDLE"))
+        expect(len(observations), 2)
+        expect(json.loads(receipt), {"identity": identity, "receiptId": receipt_id,
+                                    "state": "SUCCEEDED", "resultVersion": 1})
+        expect(request(port, "/lookup", body, token), (200, receipt))
+        expect(sql("SELECT balance,applies FROM ledger;"), "7|1")
+        expect(sql("SELECT count(*) FROM nd_dc03_inbox;"), "1")
+
+
+def run(binary):
+    if not __debug__:
+        raise RuntimeError("run this acceptance without Python -O")
+    if sys.platform != "darwin" or os.geteuid() == 0:
+        raise RuntimeError("real ENOSPC fixture requires Darwin and an ordinary local user")
+    with disk_image() as (mount, tablespace):
+        work = Path(tempfile.mkdtemp(prefix="neton-dc18-pg-")).resolve()
+        try:
+            with scratch_postgres(work) as pg_log:
+                run_receiver(binary, work, mount, tablespace, pg_log)
+        finally:
+            if (work / "pgdata/postmaster.pid").exists():
+                raise RuntimeError(f"scratch PostgreSQL did not stop; preserved fixture at {work}")
+            shutil.rmtree(work)
+    print("DC-18 PASS: real PostgreSQL 53100 paused the receiver; original retry committed exactly once")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    run(parser.parse_args().binary.resolve(strict=True))

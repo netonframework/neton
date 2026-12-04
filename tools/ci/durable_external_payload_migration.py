@@ -1,4 +1,4 @@
-"""DC-51/DC-53 slice: real PostgreSQL and separate disposable source/target MinIO stores."""
+"""DC-44/DC-51/DC-53 slices: real PostgreSQL and independent disposable MinIO stores."""
 
 import argparse
 import hashlib
@@ -8,17 +8,87 @@ import secrets
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from threading import Event, Lock, Thread
+from urllib.parse import urlsplit
 
 from durable_dc03 import ROOT, database, expect, hold_table, request, start, stop
 from durable_payload import minio
+
+
+def object_relay(stack, endpoint):
+    """Pause one signed request per verb before forwarding it unchanged to MinIO."""
+    upstream = urlsplit(endpoint)
+    armed = {}
+    guard = Lock()
+
+    class Relay(BaseHTTPRequestHandler):
+        def forward(self):
+            if self.headers.get("Transfer-Encoding") is not None:
+                self.send_error(501, "Fixture expects fixed-length object requests")
+                return
+            body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            with guard:
+                gate = armed.pop(self.command, None)
+            if gate is not None:
+                arrived, release, paths = gate
+                paths.append(self.path)
+                arrived.set()
+                if not release.wait(8):
+                    self.send_error(504, "Object fault barrier did not release")
+                    return
+            # Host is signed by the storage client; preserve it even though the relay dials MinIO directly.
+            with closing(http.client.HTTPConnection(upstream.hostname, upstream.port, timeout=5)) as conn:
+                conn.request(self.command, self.path, body if body else None, dict(self.headers))
+                reply = conn.getresponse()
+                data = reply.read()
+                self.send_response_only(reply.status)
+                for name, value in reply.getheaders():
+                    if name.lower() not in {"connection", "transfer-encoding"}:
+                        self.send_header(name, value)
+                self.end_headers()
+                if data:
+                    self.wfile.write(data)
+
+        do_PUT = do_DELETE = do_HEAD = do_GET = forward
+
+        def log_message(self, *args):
+            pass
+
+    relay = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), Relay))
+    Thread(target=relay.serve_forever, daemon=True).start()
+    stack.callback(relay.shutdown)
+
+    @contextmanager
+    def hold(verb):
+        arrived, release, paths = Event(), Event(), []
+        with guard:
+            if verb in armed:
+                raise AssertionError(f"already holding {verb}")
+            armed[verb] = (arrived, release, paths)
+
+        def wait_for_request():
+            if not arrived.wait(6):
+                raise AssertionError(f"signed {verb} did not reach the MinIO relay")
+            return urlsplit(paths[0]).path.rsplit("/", 1)[-1]
+
+        try:
+            yield wait_for_request
+        finally:
+            with guard:
+                armed.pop(verb, None)
+            release.set()
+
+    return f"http://127.0.0.1:{relay.server_port}", hold
 
 
 def run(binary):
     with ExitStack() as stack:
         source, source_exists, overwrite_source = minio(stack, fault_writer=True)
         target, target_exists, overwrite_target = minio(stack, fault_writer=True)
+        target["ENDPOINT"], hold_object = object_relay(stack, target["ENDPOINT"])
         source_uri, source_sql = stack.enter_context(database("payload"))
         uri, sql = stack.enter_context(database("migration"))
         sql((ROOT / "examples/durable-dc03/sql/payload.sql").read_text())
@@ -93,7 +163,7 @@ def run(binary):
         stop(proc)
         overwrite_source(key, None)
         expect(source_exists(key), False)
-        _, port = start(stack, binary, "payload", source_uri, auth, payload=config)
+        proc, port = start(stack, binary, "payload", source_uri, auth, payload=config)
         winner = sql("SELECT object_key FROM nd_migration_batch_payload;")
         before = sql("SELECT object_key,state,upload_phase FROM nd_payload ORDER BY object_key;")
         # Any object read by the copy path would wait on one of these barriers.
@@ -120,27 +190,70 @@ def run(binary):
                                           digest=digest, sizeBytes=len(content))])
         expect(checkpoint(), "1|1|1|1|1")
 
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            with hold_table(sql, "payload_prepare_gate") as waiting:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            # Retire only the earlier unreferenced attempt. Its old DELETE must not affect either winner.
+            sql("""UPDATE nd_payload SET retain_until=clock_timestamp(),upload_until=clock_timestamp()
+                   WHERE object_key=:'key';""", key=staged)
+            with hold_object("PUT") as held_put, hold_object("DELETE") as held_delete:
                 stale = pool.submit(call, "copy", inputs("second", version=1))
-                waiting(1)
+                stale_key = held_put()
+                expect(sql("SELECT upload_phase FROM nd_payload WHERE object_key=:'key';", key=stale_key), "IN_FLIGHT")
+                expect(target_exists(stale_key), False)
+                deleting = pool.submit(call, "collect")
+                expect(held_delete(), staged)
+                expect(sql("SELECT state FROM nd_payload WHERE object_key=:'key';", key=staged), "RETIRING")
+                expect(target_exists(staged), True)
+                expect(call("takeover", "controller"), (409, b"REFUSED"))
                 sql("UPDATE nd_migration_control SET controller_until=clock_timestamp();")
-                status, new_controller = call("takeover", "controller")
+                status, raw = call("takeover", "controller")
                 expect(status, 200)
+                new_controller = raw.decode()
+                expect(call("takeover", "controller"), (409, b"REFUSED"))
+                expect(recover(), (409, b"REFUSED"))
+                expect(sql("SELECT phase,plan_digest FROM nd_migration_control;"), "FROZEN|" + "a" * 64)
+                status, raw = recover(controller=new_controller)
+                expect(status, 200)
+                expect(json.loads(raw), receipt)
+                expect(recover(batch="second", version=1, controller=new_controller), (200, b"null"))
+                status, raw = call("copy", inputs("second", new_controller, version=1))
+                expect(status, 200)
+                second_receipt = json.loads(raw)
+                second_key = second_receipt["bindings"][0]["objectKey"]
+                expect(len({winner, staged, stale_key, second_key}), 4)
+                expect(checkpoint(), "2|2|2|2|2")
             expect(stale.result(), (409, b"REFUSED"))
-        status, _ = call("copy", inputs("second", new_controller.decode(), version=1))
-        expect(status, 200)
+            expect(deleting.result(), (200, b"1"))
+        expect(target_exists(stale_key), True)
+        expect(target_exists(staged), False)
+        expect(target_exists(second_key), True)
+        expect(sql("SELECT count(*) FROM nd_payload_ref WHERE object_key IN (:'stale',:'deleted');",
+                   stale=stale_key, deleted=staged), "0")
         expect(checkpoint(), "2|2|2|2|2")
+
+        stop(proc)
+        _, port = start(stack, binary, "payload", source_uri, auth, payload=config)
+        before = sql("SELECT object_key,state,upload_phase FROM nd_payload ORDER BY object_key;")
+        with hold_table(source_sql, "payload_read_gate"), hold_table(sql, "payload_renew_gate"):
+            for batch, version, expected in (("first", 0, receipt), ("second", 1, second_receipt)):
+                status, raw = recover(batch=batch, version=version, controller=new_controller)
+                expect(status, 200)
+                expect(json.loads(raw), expected)
+        expect(sql("SELECT object_key,state,upload_phase FROM nd_payload ORDER BY object_key;"), before)
+        expect(checkpoint(), "2|2|2|2|2")
+        expect(sql("SELECT source_id,value FROM fixture_import ORDER BY source_id;"), f"1|{winner}\n2|{second_key}")
+        expect(recover(batch="second", version=1), (409, b"REFUSED"))
         orphans = sql("""UPDATE nd_payload SET retain_until=clock_timestamp(),upload_until=clock_timestamp()
-                         WHERE tenant='migration-target' AND state<>'LIVE' RETURNING object_key;""").splitlines()
-        expect(len(orphans), 5)
-        expect(call("collect"), (200, b"5"))
+                         WHERE tenant='migration-target' AND state<>'LIVE' AND NOT cleanup_final
+                         RETURNING object_key;""").splitlines()
+        expect(len(orphans), 4)
+        expect(call("collect"), (200, b"4"))
         for orphan in orphans:
             expect(target_exists(orphan), False)
         expect(source_exists(key), True)
         expect(target_exists(key), False)
         for live in sql("SELECT object_key FROM nd_migration_batch_payload;").splitlines():
             expect(target_exists(live), True)
+        print("DC-44 subset PASS: expired controller fenced while old MinIO PUT/DELETE held; original batch receipts survive takeover and restart")
 
 
 if __name__ == "__main__":
