@@ -10,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from durable_dc03 import ROOT, database, expect, request, start, stop
 
@@ -59,8 +60,16 @@ def run(binary):
         # The scratch target has the same fixture schema, so replace it atomically.
         subprocess.run(["pg_restore", "--clean", "--if-exists", "--no-owner", "--no-privileges",
                         "--file", restore_sql, backup], check=True)
-        subprocess.run(["psql", "-Xq", "-v", "ON_ERROR_STOP=1", "--single-transaction",
-                        "-d", restored_uri, "-f", restore_sql, "-f", QUARANTINE], check=True)
+        restore = ["psql", "-Xq", "-v", "ON_ERROR_STOP=1", "--single-transaction",
+                   "-d", restored_uri, "-f", restore_sql]
+        restored("UPDATE nd_outbox_writer SET resource_id='before-restore',generation=90,writable=false;")
+        failed = subprocess.run(restore + ["-c", "DELETE FROM public.nd_outbox_writer", "-f", QUARANTINE],
+                                capture_output=True, text=True)
+        assert failed.returncode and "Missing restored Outbox writer binding" in failed.stderr, failed.stderr
+        expect(restored("SELECT resource_id,generation,writable FROM nd_outbox_writer;"), "before-restore|90|f")
+        expect(restored("SELECT count(*) FROM nd_outbox;"), "0")
+        expect(restored("SELECT to_regprocedure('public.nd_reject_restored_outbox_writer_change()') IS NULL;"), "t")
+        subprocess.run(restore + ["-f", QUARANTINE], check=True)
         expect(json.loads(restored(ENVELOPE, id=operation)), snapshot)
         expect(restored("SELECT generation, writable FROM nd_outbox_writer;"), "2|f")
 
@@ -70,10 +79,34 @@ def run(binary):
                                 capture_output=True, text=True)
         assert reopen.returncode and "Restored Outbox writer is quarantined" in reopen.stderr, reopen.stderr
 
+        # Use a real independent login for dispatch and reconciliation rather than the
+        # fixture table owner. PostgreSQL row locks require UPDATE on the locked table.
+        role = "dc21_runtime_" + secrets.token_hex(8)
+        password = secrets.token_hex(24)
+        restored('CREATE ROLE :"role" LOGIN PASSWORD :\'password\';', role=role, password=password)
+        stack.callback(restored, 'DROP ROLE :"role";', role=role)
+        stack.callback(restored, 'DROP OWNED BY :"role";', role=role)
+        restored("""
+            GRANT USAGE ON SCHEMA public TO :"role";
+            GRANT SELECT, UPDATE ON public.nd_outbox_writer,public.nd_outbox TO :"role";
+            GRANT SELECT ON public.nd_submission TO :"role";
+        """, role=role)
+        address = urlsplit(restored_uri)
+        runtime_uri = address._replace(netloc=f"{role}:{password}@{address.hostname}:{address.port}").geturl()
+        for command, error in (
+            ("UPDATE public.nd_outbox_writer SET writable=true", "Restored Outbox writer is quarantined"),
+            ("ALTER TABLE public.nd_outbox_writer DISABLE TRIGGER nd_restored_outbox_quarantine", "must be owner"),
+            ("DROP FUNCTION public.nd_reject_restored_outbox_writer_change() CASCADE", "must be owner"),
+            ("SET session_replication_role=replica", "permission denied"),
+        ):
+            rejected = subprocess.run(["psql", "-Xqw", "-v", "ON_ERROR_STOP=1", "-d", runtime_uri, "-c", command],
+                                      capture_output=True, text=True)
+            assert rejected.returncode and error in rejected.stderr, rejected.stderr
+
         # The peer has no dedupe record. A replay would apply the original effect again
         # there. Confirm the running worker reaches admission for both generations.
         for generation in (1, 2):
-            worker, port = start(stack, binary, "outbox", restored_uri, token, empty_port, outbox_drain=True,
+            worker, port = start(stack, binary, "outbox", runtime_uri, token, empty_port, outbox_drain=True,
                                  outbox_binding=("outbox-fixture", generation))
             expect(request(port, "/outbox/await-poll", "", token), (200, b"POLLED"))
             expect(request(port, "/outbox/submit", submission, token)[0], 503)
@@ -83,6 +116,7 @@ def run(binary):
         expect(empty("SELECT applies FROM ledger;"), "0")
         expect(empty("SELECT count(*) FROM nd_dc03_inbox;"), "0")
         expect(receiver("SELECT balance, applies FROM ledger;"), "7|1")
+        print("DC-21 restore boundary PASS: failed seal rolled back the archive and the runtime login could not remove quarantine")
         print("DC-21 PASS: pre-ack Outbox restore stayed sealed; original envelope and independent receipt preserved")
 
         mode = "empty"
@@ -135,7 +169,7 @@ def run(binary):
         expect(lookups, [])
 
         def restored_worker():
-            return start(stack, binary, "outbox", restored_uri, token, empty_port, outbox_drain=True,
+            return start(stack, binary, "outbox", runtime_uri, token, empty_port, outbox_drain=True,
                          outbox_binding=("outbox-fixture", 2), outbox_lookup_port=peer.server_port)
 
         worker, port = restored_worker()

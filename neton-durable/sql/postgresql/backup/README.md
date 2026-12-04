@@ -8,8 +8,10 @@ invocation against the offline target. Do not use the quarantine script on a liv
 
 The script increments the writer generation, marks it not writable and prevents normal
 writer changes. Both old and new worker generations must refuse claims. The application
-role must not own the table, have DDL privileges, or be able to bypass its triggers.
-If restore or quarantine fails, do not route application traffic to the target.
+role must be a separate login that cannot assume the owner or maintenance role, alter
+the table or trigger function, or bypass the trigger. The restore transaction is
+all-or-nothing: a failed quarantine must roll back the restored data as well. If either
+step fails, keep the target offline even if it still contains its prior contents.
 
 For an authorized operator, `RestoredOutboxReconciliation` can record handoff evidence
 for an envelope still within its evidence retention window. Use the restored writer's
@@ -21,3 +23,5 @@ This profile intentionally offers no automatic unlock or replay command. Quarant
 not isolate an old primary or protect a raw clone made outside this restore procedure.
 
 The integration entry point is `tools/ci/durable_outbox_backup.py <native-fixture>`.
+Use a disposable PostgreSQL instance whose fixture administrator can create databases
+and the temporary runtime login; the fixture drops both after the test.
