@@ -5,7 +5,10 @@ import json
 import secrets
 import subprocess
 import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from durable_dc03 import ROOT, database, expect, request, start, stop
@@ -81,6 +84,94 @@ def run(binary):
         expect(empty("SELECT count(*) FROM nd_dc03_inbox;"), "0")
         expect(receiver("SELECT balance, applies FROM ledger;"), "7|1")
         print("DC-21 PASS: pre-ack Outbox restore stayed sealed; original envelope and independent receipt preserved")
+
+        mode = "empty"
+        lookups = []
+        reached, release = threading.Event(), threading.Event()
+
+        class EvidencePeer(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_POST(self):
+                expect(self.path, "/outbox/lookup")
+                expect(self.headers["Authorization"], "Bearer " + token)
+                raw = self.rfile.read(int(self.headers["Content-Length"]))
+                identity = json.loads(raw)["identity"]
+                expect(identity["messageId"], snapshot["message_id"])
+                expect(identity["invocationId"], operation)
+                lookups.append(raw)
+                status, body = request(empty_port if mode == "empty" else receiver_port, self.path, raw, token)
+                if mode == "mismatch":
+                    expect(status, 200)
+                    wrong = json.loads(body)
+                    wrong["identity"]["requestDigest"] = "0" * 64
+                    body = json.dumps(wrong).encode()
+                if mode == "hold":
+                    expect(status, 200)
+                    reached.set()
+                    expect(release.wait(8), True)
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        peer = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), EvidencePeer))
+        thread = threading.Thread(target=peer.serve_forever, daemon=True)
+        thread.start()
+        stack.callback(thread.join, 5)
+        stack.callback(peer.shutdown)
+        stack.callback(release.set)
+
+        proof_request = json.dumps({"operationId": operation})
+
+        def reconcile(at):
+            return request(at, "/outbox/reconcile-restored", proof_request, token)
+
+        _, wrong_writer = start(stack, binary, "outbox", source_uri, token, outbox_lookup_port=peer.server_port)
+        expect(reconcile(wrong_writer), (200, b"UNKNOWN"))
+        source("UPDATE nd_outbox_writer SET writable=false;")
+        expect(reconcile(wrong_writer), (200, b"UNKNOWN"))
+        expect(lookups, [])
+
+        def restored_worker():
+            return start(stack, binary, "outbox", restored_uri, token, empty_port, outbox_drain=True,
+                         outbox_binding=("outbox-fixture", 2), outbox_lookup_port=peer.server_port)
+
+        worker, port = restored_worker()
+        expect(reconcile(port), (200, b"UNKNOWN"))
+        mode = "mismatch"
+        expect(reconcile(port), (200, b"CONFLICT"))
+        expect(restored("SELECT delivery_state, attempts, receipt_id IS NULL FROM nd_outbox;"), "READY|0|t")
+        mode = "hold"
+        with ThreadPoolExecutor(1) as pool:
+            pending = pool.submit(reconcile, port)
+            try:
+                expect(reached.wait(6), True)
+                # Simulate privileged maintenance changing the proof of quarantine during lookup.
+                # Keep writable=false regardless of trigger state; no live worker can acquire a claim.
+                restored("ALTER TABLE nd_outbox_writer DISABLE TRIGGER nd_restored_outbox_quarantine;")
+            finally:
+                release.set()
+            expect(pending.result(timeout=8), (200, b"UNKNOWN"))
+        restored("ALTER TABLE nd_outbox_writer ENABLE ALWAYS TRIGGER nd_restored_outbox_quarantine;")
+        expect(restored("SELECT delivery_state, attempts, receipt_id IS NULL FROM nd_outbox;"), "READY|0|t")
+
+        mode = "normal"
+        expect(reconcile(port), (200, b"APPLIED"))
+        stop(worker)
+        _, port = restored_worker()
+        expect(reconcile(port), (200, b"ALREADY_APPLIED"))
+        expect(request(port, "/outbox/await-poll", "", token), (200, b"POLLED"))
+        expect(request(port, "/outbox/submit", submission, token), (503, b"UNKNOWN"))
+        expect(restored("SELECT delivery_state, attempts, receipt_id,evidence_applied FROM nd_outbox;"),
+               f"HANDED_OFF|0|{receipt.decode()}|t")
+        expect(restored("SELECT generation,writable FROM nd_outbox_writer;"), "2|f")
+        expect(empty("SELECT balance,applies FROM ledger;"), "0|0")
+        expect(receiver("SELECT balance,applies FROM ledger;"), "7|1")
+        expect(len(lookups), 5)
+        expect(len(set(lookups)), 1)
+        print("DC-21 restore evidence PASS: independent proof durable after restart, seal rechecked, no replay or automatic unlock")
 
 
 if __name__ == "__main__":

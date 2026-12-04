@@ -35,6 +35,7 @@ import neton.durable.OutboxScope
 import neton.durable.OutboxTransport
 import neton.durable.OutboxWriter
 import neton.durable.OutboxWriterUnavailable
+import neton.durable.RestoredOutboxReconciliation
 import neton.durable.Submission
 import neton.durable.SubmissionConflict
 import neton.durable.SubmissionExpired
@@ -198,7 +199,7 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
                 }
             }
             for (op in listOf("status", "status-other", "status-tenant", "status-next", "status-denied",
-                "await-handoff", "await-result", "await-result-denied", "reconcile")) post("/outbox/$op") { ctx ->
+                "await-handoff", "await-result", "await-result-denied", "reconcile", "reconcile-restored")) post("/outbox/$op") { ctx ->
                 if (ctx.request.headers["Authorization"] != auth) {
                     ctx.response.status = HttpStatus.UNAUTHORIZED
                     ctx.response.text("unauthorized")
@@ -228,6 +229,8 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
                     "await-result", "await-result-denied" -> Json.encodeToString<OutboxResultStatus>(
                         scoped.awaitResult(input.operationId, access))
                     "reconcile" -> scoped.reconcileHandoff(input.operationId, access) { event -> httpTransport?.query(event) }.name
+                    "reconcile-restored" -> RestoredOutboxReconciliation(db, scope, writer)
+                        .reconcile(input.operationId, access) { event -> httpTransport?.query(event) }.name
                     else -> Json.encodeToString<OutboxOperationStatus>(scoped.status(input.operationId, access))
                 }
                 ctx.response.text(result)

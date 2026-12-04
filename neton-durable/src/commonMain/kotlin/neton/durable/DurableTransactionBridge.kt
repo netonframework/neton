@@ -30,6 +30,26 @@ internal class DurableTransactionBridge(private val db: DbContext, private val w
     /** Evidence may settle an existing delivery under the shared writer fence, including during drain. */
     suspend fun <R> settleEvidence(block: suspend DbContext.() -> R): R = standalone(write = false, block)
 
+    /** A sealed restore may record evidence, but cannot claim, submit or change its writer gate. */
+    suspend fun <R> restoredEvidence(block: suspend DbContext.() -> R): R {
+        check(db.transactionIdentity() == null) { "Restored evidence requires its own transaction boundary" }
+        return db.transaction {
+            transactionLimits()
+            execute("SET LOCAL search_path = pg_catalog, public")
+            val sealed = fetchAll("""
+                SELECT 1 FROM public.nd_outbox_writer WHERE singleton AND NOT writable
+                  AND resource_id=:resource AND generation=:generation
+                  AND EXISTS (SELECT 1 FROM pg_catalog.pg_trigger
+                    WHERE tgrelid='public.nd_outbox_writer'::regclass AND NOT tgisinternal
+                      AND tgname='nd_restored_outbox_quarantine' AND tgenabled='A'
+                      AND tgfoid=to_regprocedure('public.nd_reject_restored_outbox_writer_change()'))
+                FOR SHARE
+            """.trimIndent(), mapOf("resource" to writer.resourceId, "generation" to writer.generation)).isNotEmpty()
+            if (!sealed) throw OutboxWriterUnavailable()
+            block(this)
+        }
+    }
+
     /** Used only at the top of an existing management command transaction, before taking its row locks. */
     suspend fun fenceManagementWrite() {
         check(db.transactionIdentity() != null) { "Outbox management requires an active transaction" }
@@ -63,7 +83,7 @@ internal class DurableTransactionBridge(private val db: DbContext, private val w
         }
     }
 
-    private suspend fun DbContext.lockWriter(write: Boolean) {
+    private suspend fun DbContext.transactionLimits() {
         // Apply local caps before taking the gate, without lengthening a deployment's tighter limits.
         val settings = fetchAll("""
             SELECT current_setting('transaction_isolation') AS isolation,
@@ -75,6 +95,10 @@ internal class DurableTransactionBridge(private val db: DbContext, private val w
         // A fresh snapshot after acquiring the writer row is required for admission and lookup.
         check(settings.size == 3) { "Outbox requires transaction-local timeout settings" }
         check(settings.all { it.string("isolation") == "read committed" }) { "Outbox requires READ COMMITTED" }
+    }
+
+    private suspend fun DbContext.lockWriter(write: Boolean) {
+        transactionLimits()
         val binding = fetchAll("""
             SELECT resource_id, generation, writable, drain_deadline IS NOT NULL AS draining FROM nd_outbox_writer
             WHERE singleton FOR ${if (write) "UPDATE" else "SHARE"}

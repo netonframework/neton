@@ -43,6 +43,16 @@ sealed interface OutboxResultStatus {
 
 enum class OutboxHandoffReconciliation { APPLIED, ALREADY_APPLIED, CONFLICT, UNKNOWN, FORBIDDEN }
 
+/** Record independent authenticated receiver evidence while the restored PostgreSQL writer remains sealed. */
+class RestoredOutboxReconciliation(db: DbContext, scope: OutboxScope, writer: OutboxWriter) {
+    private val reader = OutboxReader(db, DurableTransactionBridge(db, writer), scope, writer)
+
+    /** [readTrustedProof] must query the original recipient; never call its delivery endpoint. */
+    suspend fun reconcile(operationId: String, access: OutboxReadAccess,
+        readTrustedProof: suspend (OutboxEvent) -> DeliveryReceipt?): OutboxHandoffReconciliation =
+        reader.reconcileHandoff(operationId, access, readTrustedProof, restoredOnly = true)
+}
+
 internal class OutboxReader(private val db: DbContext, private val bridge: DurableTransactionBridge,
     private val scope: OutboxScope, private val writer: OutboxWriter) {
 
@@ -85,11 +95,11 @@ internal class OutboxReader(private val db: DbContext, private val bridge: Durab
     }
 
     suspend fun reconcileHandoff(operationId: String, access: OutboxReadAccess,
-        readTrustedProof: suspend (OutboxEvent) -> DeliveryReceipt?): OutboxHandoffReconciliation {
+        readTrustedProof: suspend (OutboxEvent) -> DeliveryReceipt?, restoredOnly: Boolean = false): OutboxHandoffReconciliation {
         checkBoundary(operationId)
         if (!access.allowed(scope, operationId)) return OutboxHandoffReconciliation.FORBIDDEN
         val event = try {
-            bridge.standalone(write = false) { delivery(operationId, lock = false)?.outboxEvent(this) }
+            evidenceFence(restoredOnly) { delivery(operationId, lock = false)?.outboxEvent(this) }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
@@ -106,9 +116,9 @@ internal class OutboxReader(private val db: DbContext, private val bridge: Durab
         } ?: return OutboxHandoffReconciliation.UNKNOWN
         if (!access.allowed(scope, operationId)) return OutboxHandoffReconciliation.FORBIDDEN
         return try {
-            bridge.settleEvidence {
-                val current = delivery(operationId, lock = true) ?: return@settleEvidence OutboxHandoffReconciliation.UNKNOWN
-                if (current.outboxEvent(this) != event) return@settleEvidence OutboxHandoffReconciliation.CONFLICT
+            evidenceFence(restoredOnly) {
+                val current = delivery(operationId, lock = true) ?: return@evidenceFence OutboxHandoffReconciliation.UNKNOWN
+                if (current.outboxEvent(this) != event) return@evidenceFence OutboxHandoffReconciliation.CONFLICT
                 val receiptId = current.stringOrNull("receipt_id")
                 val matches = proof.confirmsHandoff(event.identity)
                 if (!matches || (receiptId != null && receiptId != proof.receiptId)) {
@@ -117,9 +127,9 @@ internal class OutboxReader(private val db: DbContext, private val bridge: Durab
                         WHERE message_id=CAST(CAST(:message AS text) AS uuid) AND evidence_conflict IS NULL
                     """.trimIndent(), mapOf("message" to event.identity.messageId, "fingerprint" to
                         (if (matches) "receipt:" else "identity:") + proof.receiptId.filter { it in '!'..'~' }.take(128)))
-                    return@settleEvidence OutboxHandoffReconciliation.CONFLICT
+                    return@evidenceFence OutboxHandoffReconciliation.CONFLICT
                 }
-                if (receiptId != null) return@settleEvidence OutboxHandoffReconciliation.ALREADY_APPLIED
+                if (receiptId != null) return@evidenceFence OutboxHandoffReconciliation.ALREADY_APPLIED
                 val settled = execute("""
                     UPDATE nd_outbox SET delivery_state='HANDED_OFF',receipt_id=:receipt,last_outcome=NULL,evidence_applied=true,
                         lease_token=NULL,lease_until=NULL WHERE message_id=CAST(CAST(:message AS text) AS uuid)
@@ -135,6 +145,9 @@ internal class OutboxReader(private val db: DbContext, private val bridge: Durab
             OutboxHandoffReconciliation.UNKNOWN
         }
     }
+
+    private suspend fun <T> evidenceFence(restoredOnly: Boolean, block: suspend DbContext.() -> T): T =
+        if (restoredOnly) bridge.restoredEvidence(block) else bridge.settleEvidence(block)
 
     private suspend fun DbContext.delivery(operationId: String, lock: Boolean): Row? = fetchAll("""
         SELECT o.namespace,o.tenant,o.caller_scope,o.target_id,o.message_id::text AS message_id,
