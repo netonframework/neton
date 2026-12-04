@@ -5,6 +5,7 @@ import secrets
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -135,5 +136,129 @@ def run(binary):
         print("DC-02 PASS: live sender recovered post-commit connection loss without duplicate effect")
 
 
+def recover_saturated_outage(binary):
+    with ExitStack() as stack:
+        sender_uri, sql = stack.enter_context(database("outbox"))
+        receiver_uri, recv_sql = stack.enter_context(database("receiver"))
+        auth = secrets.token_hex(32)
+        _, receiver = start(stack, binary, "receiver", receiver_uri, auth)
+        producers = [start(stack, binary, "outbox", sender_uri, auth)[1] for _ in range(2)]
+        expires = int(sql("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint+600;"))
+
+        def submit(port, key):
+            return request(port, "/outbox/submit", json.dumps({"key": key, "payload": "3", "deadline": expires}), auth)
+
+        sql("""UPDATE nd_outbox_writer SET dispatch_limit=2;
+               INSERT INTO nd_submission(namespace,tenant,caller_scope,submission_key,request_digest,retention_until)
+               SELECT 'fixture','capacity','fixture',n::text,'v1:sha256:'||repeat('a',64),1 FROM generate_series(1,4071) n;
+               CREATE TABLE fixture_retry_turn(message_id uuid,attempt int,kind text,planned timestamptz,observed timestamptz);
+               CREATE FUNCTION witness_retry_turn() RETURNS trigger LANGUAGE plpgsql AS $$
+               BEGIN
+                 IF NEW.delivery_state='LEASED' THEN
+                   INSERT INTO fixture_retry_turn VALUES(NEW.message_id,NEW.attempts,'CLAIM',OLD.next_attempt_at,clock_timestamp());
+                 ELSIF NEW.delivery_state='RETRY_WAIT' THEN
+                   INSERT INTO fixture_retry_turn VALUES(NEW.message_id,NEW.attempts,'RETRY',NEW.next_attempt_at,clock_timestamp());
+                 END IF;
+                 RETURN NEW;
+               END; $$;
+               CREATE TRIGGER fixture_retry_turn AFTER UPDATE OF delivery_state ON nd_outbox
+                   FOR EACH ROW EXECUTE FUNCTION witness_retry_turn();
+               CREATE SEQUENCE fixture_dispatch_polls;
+               CREATE FUNCTION witness_dispatch_poll() RETURNS trigger LANGUAGE plpgsql AS $$
+               BEGIN PERFORM nextval('fixture_dispatch_polls'); RETURN NULL; END; $$;
+               CREATE TRIGGER fixture_dispatch_poll BEFORE UPDATE OF delivery_state ON nd_outbox
+                   FOR EACH STATEMENT EXECUTE FUNCTION witness_dispatch_poll();""")
+        for index in range(24):
+            expect(submit(producers[0], f"outage-{index}")[0], 200)
+        with ThreadPoolExecutor(2) as workers:
+            decisions = sorted(result.result() for result in (
+                workers.submit(submit, producers[0], "limiter-a"), workers.submit(submit, producers[1], "limiter-b")))
+        expect([status for status, _ in decisions], [200, 409])
+        expect(decisions[1][1], b"ADMISSION_REJECTED")
+        expect(sql("SELECT (SELECT count(*) FROM nd_submission),(SELECT count(*) FROM nd_outbox);"), "4096|25")
+
+        online, two_inflight, release = (threading.Event() for _ in range(3))
+        lock = threading.Lock()
+        wires, active, peak = {}, 0, 0
+
+        class Relay(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_POST(self):
+                nonlocal active, peak
+                expect(self.path, "/outbox/receive")
+                expect(self.headers["Authorization"], "Bearer " + auth)
+                raw = self.rfile.read(int(self.headers["Content-Length"]))
+                identity = json.loads(raw)["identity"]
+                with lock:
+                    expect(wires.setdefault(identity["messageId"], raw), raw)
+                if not online.is_set():
+                    return  # Hard disconnect before forwarding anything to the receiver.
+                with lock:
+                    active += 1
+                    if not release.is_set():
+                        peak = max(peak, active)
+                        if active == 2:
+                            two_inflight.set()
+                try:
+                    if not release.wait(5):
+                        raise AssertionError("fixture did not release the two in-flight deliveries")
+                    status, receipt = request(receiver, self.path, raw, auth)
+                    expect(status, 200)
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(receipt)))
+                    self.end_headers()
+                    self.wfile.write(receipt)
+                finally:
+                    with lock:
+                        active -= 1
+
+        proxy = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), Relay))
+        serving = threading.Thread(target=proxy.serve_forever, daemon=True)
+        serving.start()
+        stack.callback(serving.join)
+        stack.callback(proxy.shutdown)
+        stack.callback(release.set)
+        for _ in range(2):
+            start(stack, binary, "outbox", sender_uri, auth, proxy.server_port, outbox_concurrency=2)
+
+        def until(statement, wanted):
+            deadline = time.monotonic() + 12
+            while sql(statement) != wanted:
+                if time.monotonic() >= deadline:
+                    raise AssertionError(f"did not reach {wanted!r}: {sql(statement)!r}")
+                time.sleep(.025)
+
+        until("SELECT count(DISTINCT message_id) FROM fixture_retry_turn WHERE kind='RETRY' AND attempt>=2;", "25")
+        expect(sql("SELECT count(*) FROM nd_outbox WHERE receipt_id IS NOT NULL;"), "0")
+        expect(recv_sql("SELECT balance,applies FROM ledger;"), "0|0")
+        expect(submit(producers[0], "extra-during-outage"), (409, b"ADMISSION_REJECTED"))
+        expect(submit(producers[1], "outage-0")[0], 200)
+
+        online.set()
+        try:
+            expect(two_inflight.wait(6), True)
+            # Two other worker coroutines must actually poll while both slots are occupied.
+            polls = int(sql("SELECT last_value FROM fixture_dispatch_polls;"))
+            until(f"SELECT last_value>={polls + 4} FROM fixture_dispatch_polls;", "t")
+            expect(sql("SELECT count(*) FROM nd_outbox WHERE delivery_state='LEASED';"), "2")
+        finally:
+            release.set()
+        until("SELECT count(*) FROM nd_outbox WHERE delivery_state='HANDED_OFF' AND receipt_id IS NOT NULL;", "25")
+        expect(peak, 2)
+        expect(len(wires), 25)
+        expect(recv_sql("SELECT balance,applies FROM ledger;"), "75|25")
+        expect(sql("SELECT count(*) FROM fixture_retry_turn WHERE kind='CLAIM' AND observed<planned;"), "0")
+        expect(sql("""SELECT count(*) FROM fixture_retry_turn WHERE kind='RETRY' AND attempt=1
+                       AND (planned-observed NOT BETWEEN interval '320 ms' AND interval '750 ms');"""), "0")
+        expect(sql("""SELECT count(*) FROM fixture_retry_turn WHERE kind='RETRY' AND attempt=2
+                       AND (planned-observed NOT BETWEEN interval '680 ms' AND interval '1500 ms');"""), "0")
+        expect(sql("SELECT count(*) FROM nd_outbox WHERE attempts NOT BETWEEN 3 AND 8;"), "0")
+        print("DC-11 Outbox PASS: saturated queue, repeated disconnect, persisted jitter, two concurrent sends, original messages applied once")
+
+
 if __name__ == "__main__":
-    run(Path(sys.argv[1]).resolve(strict=True))
+    binary = Path(sys.argv[1]).resolve(strict=True)
+    run(binary)
+    recover_saturated_outage(binary)
