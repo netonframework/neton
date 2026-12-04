@@ -193,6 +193,7 @@ class PayloadCatalog(private val db: DbContext, internal val tenant: String) {
             val row = lock(objectKey) ?: return@transaction null
             if (row.string("state") != "LIVE" || !hasReference(objectKey, owner)) return@transaction null
             row.requireHealthy()
+            if (!lockReader(params)) return@transaction null
             val claimed = fetchAll("""
                 WITH now AS (SELECT clock_timestamp() AS ts)
                 UPDATE nd_payload_reader SET available=false,version=version+1 FROM now
@@ -206,6 +207,10 @@ class PayloadCatalog(private val db: DbContext, internal val tenant: String) {
 
     private suspend fun DbContext.hasReference(objectKey: String, owner: String): Boolean =
         fetchAll("SELECT 1 FROM nd_payload_ref WHERE $predicate AND owner=:owner", key(objectKey) + ("owner" to owner)).isNotEmpty()
+
+    // Keep payload -> reader lock order and evaluate the deadline only after any reader wait.
+    private suspend fun DbContext.lockReader(params: Map<String, String>): Boolean =
+        fetchAll("SELECT 1 FROM nd_payload_reader WHERE $predicate AND token=CAST(:token AS uuid) FOR UPDATE", params).isNotEmpty()
 
     private suspend fun <T : Any> readWithLease(objectKey: String, params: Map<String, String>, digest: String,
         leaseMillis: Long, start: TimeMark, initialBudget: Long, initialVersion: Long,
@@ -229,6 +234,7 @@ class PayloadCatalog(private val db: DbContext, internal val tenant: String) {
                 budget = 0 // Unknown or rejected renewal cannot authorize delivery, even if the callback catches the failure.
                 budget = db.transaction {
                     (lock(objectKey) ?: error("Missing payload")).requireHealthy()
+                    if (!lockReader(params)) throw PayloadLeaseExpired()
                     if (!readerBudgetGate()) throw PayloadLeaseExpired()
                     fetchAll("""
                         WITH now AS (SELECT clock_timestamp() AS ts)

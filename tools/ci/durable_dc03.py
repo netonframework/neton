@@ -123,6 +123,12 @@ def hold_payload_row(sql, key):
                               "payload row")
 
 
+def hold_payload_reader(sql, key, token):
+    return _hold_fixture_lock(sql, f"SELECT pg_backend_pid() FROM nd_payload_reader "
+                              f"WHERE tenant='local' AND object_key='{uuid.UUID(key)}' "
+                              f"AND token='{uuid.UUID(token)}' FOR UPDATE;", "payload reader row")
+
+
 @contextmanager
 def _hold_fixture_lock(sql, query, label):
     locker = subprocess.Popen(["psql", "-XqAtw", "-h", "127.0.0.1", "-d", sql("SELECT current_database();")],

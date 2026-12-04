@@ -12,7 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
 
-from durable_dc03 import ROOT, database, expect, hold_payload_row, hold_table, request, start, stop
+from durable_dc03 import ROOT, database, expect, hold_payload_reader, hold_payload_row, hold_table, request, start, stop
 
 
 def minio(stack, fault_writer=False):
@@ -69,6 +69,15 @@ def minio(stack, fault_writer=False):
             raise RuntimeError(result.stderr)
 
     return config, exists, overwrite
+
+
+def wait_reader_deadline(sql, token):
+    query = "SELECT expires_at>clock_timestamp() FROM nd_payload_reader WHERE token=:'token';"
+    expect(sql(query, token=token), "t")
+    until = time.monotonic() + 6
+    while sql(query, token=token) == "t":
+        assert time.monotonic() < until, "reader deadline did not advance"
+        time.sleep(.025)
 
 
 def run(binary):
@@ -235,6 +244,17 @@ def recovery(binary):
                 before_renew(1)
                 sql("UPDATE nd_payload_reader SET expires_at=clock_timestamp()-interval '1 second';")
             expect(stale.result(), (409, b"REFUSED"))
+
+            token = str(uuid.uuid4())
+            with ExitStack() as reader_lock:
+                with hold_table(sql, "payload_renew_gate") as before_renew:
+                    renewing = pool.submit(call, "renew-read", f"{key}|owner|{token}", port)
+                    before_renew(1)
+                    sql("UPDATE nd_payload_reader SET expires_at=clock_timestamp()+interval '2 seconds' WHERE token=:'token';", token=token)
+                    blocked = reader_lock.enter_context(hold_payload_reader(sql, key, token))
+                blocked(1)
+                wait_reader_deadline(sql, token)
+            expect(renewing.result(), (409, b"REFUSED"))
             expect(call("detach", f"{key}|owner"), (200, b"DETACHED"))
 
             late, permit = begin()
@@ -365,14 +385,30 @@ def recover_read_and_integrity(binary):
             expect(gets(), "1")
             expect(call("read-prepared", envelope), (409, b"REFUSED"))
 
+            token = str(uuid.uuid4())
+            blocked_read = f"{key}|owner|{token}"
+            expect(call("prepare-read-short", blocked_read), (200, b"PREPARED"))
+            with hold_payload_reader(sql, key, token) as blocked:
+                claiming = pool.submit(call, "read-prepared", blocked_read, port)
+                blocked(1)
+                wait_reader_deadline(sql, token)
+            expect(claiming.result(timeout=8), (409, b"REFUSED"))
+            expect(sql("SELECT available,version FROM nd_payload_reader WHERE token=:'token';", token=token), "t|0")
+            expect(gets(), "1")
+            # This isolated test has no sweeper; clear the expired, unused fixture reservation.
+            expect(sql("DELETE FROM nd_payload_reader WHERE token=:'token' AND expires_at<=clock_timestamp() RETURNING token::text;",
+                       token=token), token)
+
             # A paused worker wakes after the database expiry; it cannot initiate a GET or return success.
-            stale = f"{key}|owner|{uuid.uuid4()}"
+            stale_token = str(uuid.uuid4())
+            stale = f"{key}|owner|{stale_token}"
             with hold_table(sql, "payload_read_gate") as blocked:
                 expect(call("prepare-read-short", stale), (200, b"PREPARED"))
                 paused = pool.submit(call, "read-prepared", stale, port)
                 blocked(1)
                 deadline = time.monotonic() + 5
-                while sql("SELECT expires_at<=clock_timestamp() FROM nd_payload_reader;") != "t":
+                while sql("SELECT expires_at<=clock_timestamp() FROM nd_payload_reader WHERE token=:'token';",
+                          token=stale_token) != "t":
                     if time.monotonic() >= deadline:
                         raise AssertionError("reader did not reach its original deadline")
                     time.sleep(.03)
