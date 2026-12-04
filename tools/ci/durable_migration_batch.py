@@ -289,6 +289,33 @@ def cross_db_cutover(binary):
         expect(call(dest_a, "activate", body(dict(plan, targetIncarnation=other["targetIncarnation"]))),
                (409, b"CONFLICT"))
 
+        # Rebuild the same logical target in a separate database, with a registered new
+        # incarnation and epoch. Both targets reach the same authoritative source.
+        rebuilt, rebuilt_sql = stack.enter_context(database("migration"))
+        new_generation = dict(plan, planDigest="c" * 64, targetEpoch=plan["targetEpoch"] + 1,
+                              targetIncarnation="cccccccc-cccc-4ccc-accc-cccccccccccc")
+        provision(rebuilt_sql, "dest-a", new_generation)
+        # The legacy batch fixture hardcodes the original plan digest. Seed the rebuilt
+        # import and its checkpoint together, then verify through the cutover endpoint.
+        rebuilt_sql("""
+            BEGIN;
+            INSERT INTO fixture_import(source_id,value) VALUES (1,'imported');
+            INSERT INTO nd_migration_batch(resource_id,migration_id,batch_id,request_digest,
+                cursor_before,cursor_after,manifest_version)
+            VALUES ('dest-a','plan','copy',:'batch_digest',0,1,1);
+            UPDATE nd_migration_control SET cursor_pos=1,manifest_version=1 WHERE resource_id='dest-a';
+            COMMIT;
+        """, batch_digest=hashlib.sha256(b"plan:v1|0|1|imported").hexdigest())
+        _, rebuilt_port = launch(rebuilt, "dest-a", origin_a)
+        status, reservation = call(rebuilt_port, "reservation", body(new_generation))
+        expect(status, 200)
+        expect(json.loads(reservation), new_generation)
+        expect(call(rebuilt_port, "verify", body(new_generation)), (200, b"VERIFIED"))
+        expect(call(origin_a, "retirement"), (200, receipt_wire))
+        expect(call(rebuilt_port, "activate"), (409, b"CONFLICT"))
+        expect(call(rebuilt_port, "activate", body(new_generation)), (409, b"CONFLICT"))
+        expect(call(rebuilt_port, "activation", body(new_generation)), (404, b"NOT_FOUND"))
+
         # Drop the response after a PostgreSQL witness sees the original activation receipt and local effect.
         payload = body()
         with socket.create_connection(("127.0.0.1", dest_a), timeout=10) as conn:
@@ -319,6 +346,12 @@ def cross_db_cutover(binary):
                              manifestVersion=1, manifestDigest=digest))
         expect(activation.split("|")[1], retirement["receiptId"])
         expect(call(dest_a, "activate"), (200, original))
+        expect(call(rebuilt_port, "activation"), (409, b"CONFLICT"))
+        expect(call(rebuilt_port, "activate"), (409, b"CONFLICT"))
+        expect(call(rebuilt_port, "activate", body(new_generation)), (409, b"CONFLICT"))
+        expect(rebuilt_sql("SELECT phase FROM nd_migration_control WHERE resource_id='dest-a';"), "FROZEN")
+        expect(rebuilt_sql("SELECT count(*) FROM nd_migration_activation;"), "0")
+        expect(rebuilt_sql("SELECT value FROM fixture_import ORDER BY source_id;"), "imported")
         expect(call(dest_a, "activation", body(manifest="f" * 64)), (409, b"CONFLICT"))
         expect(call(origin_b, "retire", body(other)), (409, b"CONFLICT"))
         expect(call(origin_a, "retirement"), (200, receipt_wire))
@@ -330,6 +363,7 @@ def cross_db_cutover(binary):
         expect(sql_b("SELECT phase FROM nd_migration_control WHERE resource_id='dest-b';"), "FROZEN")
         expect(sql_b("SELECT count(*) FROM nd_migration_activation;"), "0")
         print("DC-48 cutover PASS: one destination, source stays retired, original activation recovered after response loss")
+        print("DC-52 target generation PASS: rebuilt target stayed frozen, original target replay recovered its receipt")
 
 
 if __name__ == "__main__":

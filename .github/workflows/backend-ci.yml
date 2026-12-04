@@ -476,6 +476,7 @@ jobs:
           python3 -B tools/ci/durable_outbox_dispatch.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
           python3 -B tools/ci/durable_outbox_drain.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
           python3 -B tools/ci/durable_outbox_copy.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
+          python3 -B tools/ci/durable_outbox_backup.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
           examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe --verify-authority
           python3 -B tools/ci/durable_inbox_migration.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
           python3 -B tools/ci/durable_outbox_status.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
