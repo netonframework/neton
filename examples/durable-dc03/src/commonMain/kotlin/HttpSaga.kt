@@ -70,7 +70,7 @@ internal class HttpSaga(private val db: DbContext, private val role: String, pri
     private val endpoint: (String) -> String) {
     private val inbox = CommittedDelivery(db)
     private val compensation = CompensationStore(db)
-    private val handoff = WholeSagaSnapshotHandoff(db, CheckoutSnapshot.serializer(), schemaVersion = 3)
+    private val handoff = WholeSagaSnapshotHandoff(db, CheckoutSnapshot.serializer(), schemaVersion = 4)
     private val cancellation = SagaCancellation(db, CheckoutCancellationSnapshot.SCOPE)
     private val timers = DurableTimers(db, "checkout-reconcile")
     private val starts = SagaStarts(db, SagaStartScope("checkout", "local", startCaller))

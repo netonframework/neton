@@ -194,6 +194,8 @@ def run(binary, scenario):
                 dispatch("coordinator", "release:command", "NEEDS_ATTENTION")
                 expect(stock(), "f|1")
                 recovery = f"{saga}|recovery-01|1|3|receiver-idempotency-verified:migration"
+                rejected = f"{saga}|migration-stale|0|3|receiver-idempotency-verified:migration"
+                expect(request(source_port, "/saga/recover", rejected, operator), (409, b"CONFLICT"))
                 raw = recovery.encode()
                 with socket.create_connection(("127.0.0.1", source_port), timeout=5) as conn:
                     head = (f"POST /saga/recover HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {operator}\r\n"
@@ -256,6 +258,7 @@ def run(binary, scenario):
                 expect(request(target_port, "/saga/activate", activation, operator), (200, discarded[0]))
                 expect(request(target_port, "/saga/activate", f"{saga}|wrong", operator), (409, b"CONFLICT"))
                 expect(request(target_port, "/saga/recover-status", recovery, operator), (200, b"RESUMED"))
+                expect(request(target_port, "/saga/recover-status", rejected, operator), (409, b"CONFLICT"))
                 expect(request(target_port, "/saga/recover", recovery, operator), (200, b"REPLAYED"))
                 expect(target_sql("SELECT state,version FROM saga_state;"), "COMPENSATED|5")
                 for table in ("ns_compensation_audit", "ns_compensation_recovery", "nd_dc03_inbox", "saga_queue"):
@@ -374,12 +377,18 @@ def run(binary, scenario):
             expect(request(port, lookup, base, token), (403, b"FORBIDDEN"))
             expect(request(port, lookup, base, operator), (404, b"UNKNOWN"))
             expect(request(port, restore, base, token), (403, b"FORBIDDEN"))
-            expect(request(port, restore, base.replace("|3|", "|2|"), operator), (409, b"CONFLICT"))
-            expect(request(port, restore, base.replace("|1|", "|0|"), operator), (409, b"CONFLICT"))
+            stale_version = f"{saga}|stale-version|1|2|receiver-idempotency-verified:incident-17"
+            stale_generation = f"{saga}|stale-generation|0|3|receiver-idempotency-verified:incident-17"
+            for rejected in (stale_version, stale_generation):
+                expect(request(port, restore, rejected, operator), (409, b"CONFLICT"))
+                expect(request(port, lookup, rejected, operator), (409, b"CONFLICT"))
+                expect(request(port, restore, rejected, operator), (409, b"CONFLICT"))
+            # Correcting operands must not turn a recorded conflict under the same key into an action.
+            expect(request(port, restore, base.replace("recovery-01", "stale-version"), operator), (409, b"CONFLICT"))
             expect(request(port, restore, base.replace("receiver-idempotency-verified:", "invalid:"), operator),
                    (403, b"FORBIDDEN"))
             expect(state(), "NEEDS_ATTENTION|3")
-            expect(coordinator_sql("SELECT count(*) FROM ns_compensation_recovery;"), "0")
+            expect(coordinator_sql("SELECT outcome,count(*) FROM ns_compensation_recovery GROUP BY outcome;"), "CONFLICT|2")
             with ThreadPoolExecutor(2) as pool:
                 with hold_table(coordinator_sql, "ns_compensation") as wait_for:
                     jobs = [pool.submit(request, port, restore, base, operator) for _ in range(2)]
@@ -404,8 +413,11 @@ def run(binary, scenario):
             expect(len(seen[command_id]), 1)
             expect(queried[command_id][0][0], 200)
             expect(coordinator_sql("""
-                SELECT request_id,actor,generation,workflow_version,evidence FROM ns_compensation_recovery;
+                SELECT request_id,actor,generation,workflow_version,evidence FROM ns_compensation_recovery WHERE outcome='RESUMED';
             """), "recovery-01|checkout-operator|1|3|receiver-idempotency-verified:incident-17")
+            expect(request(services["coordinator"][1], lookup, stale_version, operator), (409, b"CONFLICT"))
+            expect(coordinator_sql("SELECT outcome,count(*) FROM ns_compensation_recovery GROUP BY outcome ORDER BY outcome;"),
+                   "CONFLICT|2\nRESUMED|1")
             expect(request(services["coordinator"][1], restore, base, operator), (200, b"REPLAYED"))
             expect(request(services["coordinator"][1], lookup, base, operator), (200, b"RESUMED"))
             expect(state(), "COMPENSATED|5")

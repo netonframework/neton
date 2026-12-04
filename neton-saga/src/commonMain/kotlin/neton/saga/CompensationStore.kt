@@ -101,21 +101,27 @@ class CompensationStore(private val db: DbContext) {
             val key = mapOf("id" to id, "request" to requestId)
             val prior = recordedRecovery(key, generation, version, actor, evidence)
             if (prior != null) return@transaction if (prior == CompensationRecovery.RESUMED) CompensationRecovery.REPLAYED else prior
-            if (row.retired || draining(id) || row.state != "NEEDS_ATTENTION" || row.generation != generation || row.max == Int.MAX_VALUE ||
-                !restoreCheckpoint()) return@transaction CompensationRecovery.CONFLICT
-            check(execute("UPDATE ns_compensation SET max_attempts=max_attempts+1,state='READY',next_attempt_at=clock_timestamp() WHERE id=:id",
-                mapOf("id" to id)) == 1L)
+            // A displaced writer cannot mint a new decision that the destination would not see.
+            if (row.retired || draining(id)) return@transaction CompensationRecovery.CONFLICT
+            val resume = row.state == "NEEDS_ATTENTION" && row.generation == generation && row.max < Int.MAX_VALUE &&
+                restoreCheckpoint()
+            val decision = if (resume) CompensationRecovery.RESUMED else CompensationRecovery.CONFLICT
+            if (resume) {
+                check(execute("UPDATE ns_compensation SET max_attempts=max_attempts+1,state='READY',next_attempt_at=clock_timestamp() WHERE id=:id",
+                    mapOf("id" to id)) == 1L)
+            }
             check(execute("""
-                INSERT INTO ns_compensation_recovery(id,request_id,generation,workflow_version,actor,evidence)
-                VALUES (:id,:request,:gen,:version,:actor,:evidence)
-            """.trimIndent(), key + mapOf("gen" to generation, "version" to version, "actor" to actor, "evidence" to evidence)) == 1L)
-            CompensationRecovery.RESUMED
+                INSERT INTO ns_compensation_recovery(id,request_id,generation,workflow_version,actor,evidence,outcome)
+                VALUES (:id,:request,:gen,:version,:actor,:evidence,:outcome)
+            """.trimIndent(), key + mapOf("gen" to generation, "version" to version, "actor" to actor, "evidence" to evidence,
+                "outcome" to decision.name)) == 1L)
+            decision
         }
     }
 
     /**
-     * Look up an already accepted recovery by the original command inputs on this store.
-     * Null means no matching key was recorded here, not proof that recovery can be started.
+     * Look up an already decided recovery by the original command inputs on this store.
+     * Null means no key was recorded here, not proof that recovery can be started.
      * Route to the authoritative writer separately; this call never evaluates the workflow CAS.
      */
     suspend fun findRecovery(id: String, requestId: String, generation: Int, version: Int, actor: String, evidence: String,
@@ -129,12 +135,12 @@ class CompensationStore(private val db: DbContext) {
     private suspend fun DbContext.recordedRecovery(key: Map<String, String>, generation: Int, version: Int,
         actor: String, evidence: String): CompensationRecovery? {
         val prior = fetchAll("""
-            SELECT generation,workflow_version,actor,evidence FROM ns_compensation_recovery
+            SELECT generation,workflow_version,actor,evidence,outcome FROM ns_compensation_recovery
             WHERE id=:id AND request_id=:request
         """.trimIndent(), key).singleOrNull() ?: return null
         return if (prior.int("generation") == generation && prior.int("workflow_version") == version &&
             prior.string("actor") == actor && prior.string("evidence") == evidence
-        ) CompensationRecovery.RESUMED else CompensationRecovery.CONFLICT
+        ) CompensationRecovery.valueOf(prior.string("outcome")) else CompensationRecovery.CONFLICT
     }
 
     /** Record a matched durable receipt, or report uncertainty without inventing a business result. */
@@ -333,7 +339,16 @@ class CompensationStore(private val db: DbContext) {
         val key = mapOf("id" to id, "payload" to payload)
         val rows = "jsonb_populate_recordset(NULL::$table, CAST(:payload AS jsonb))"
         check(fetchAll("SELECT 1 FROM $rows r WHERE r.id IS DISTINCT FROM :id", key).isEmpty())
-        execute("INSERT INTO $table SELECT * FROM $rows", mapOf("payload" to payload))
+        if (table == "ns_compensation_recovery") {
+            // Pre-V009 snapshots contain only accepted recovery entries.
+            execute("""
+                INSERT INTO ns_compensation_recovery(id,request_id,generation,workflow_version,actor,evidence,occurred_at,outcome)
+                SELECT id,request_id,generation,workflow_version,actor,evidence,occurred_at,coalesce(outcome,'RESUMED')
+                FROM $rows
+            """.trimIndent(), mapOf("payload" to payload))
+        } else {
+            execute("INSERT INTO $table SELECT * FROM $rows", mapOf("payload" to payload))
+        }
     }
 
     private suspend fun DbContext.insertHandoff(id: String, plan: String, source: String, target: String, payload: String,

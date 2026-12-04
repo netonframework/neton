@@ -15,10 +15,18 @@ It grants one additional attempt for the existing identity; the audit also serve
 as the idempotency record for an identical management request. `renew` and takeover
 serialize on the same row, using database time after acquiring its lock.
 
-`findRecovery` reads that accepted audit outcome by the exact original command
-inputs, with authorization and no checkpoint change. Use the bound authoritative
-store after a cutover. A missing row is not proof that retrying is safe, and a
-conflict rejected before recovery is not persisted as an accepted audit.
+V009 makes definitive conflicts for an existing, writable command durable as well.
+Apply V009 and update both handoff participants before issuing new decisions.
+Finish any in-flight plan with its original binaries before upgrading, then bump
+the application's snapshot version (Checkout uses version 4) so an older target
+cannot interpret rejected commands as accepted. Older snapshots contain only
+accepted recoveries. A missing command or displaced writer does not create an
+outcome; authorization failures do not create audit rows.
+
+`findRecovery` reads the stored decision by the exact original command inputs,
+with authorization and no checkpoint change. Use the bound authoritative store
+after a cutover. A missing row is not proof that retrying is safe. Changing the
+operands after a recorded conflict requires a different command key.
 
 A handoff receipt is not the asynchronous business result, and
 local fencing does not stop HTTP already sent by the old worker. The receiving

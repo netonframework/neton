@@ -99,6 +99,7 @@ def database(role, *, payload_quarantine=True):
             sql((ROOT / "neton-saga/sql/postgresql/V006__drain_deadline.sql").read_text())
             sql((ROOT / "neton-saga/sql/postgresql/V007__saga_start_keys.sql").read_text())
             sql((ROOT / "neton-saga/sql/postgresql/V008__whole_saga_snapshot.sql").read_text())
+            sql((ROOT / "neton-saga/sql/postgresql/V009__compensation_recovery_decision.sql").read_text())
             sql((ROOT / "neton-durable/sql/postgresql/V006__timers_and_commands.sql").read_text())
             sql((ROOT / "neton-durable/sql/postgresql/V021__timer_cutover.sql").read_text())
         fixtures = ("migration", "outbox") if role == "outbox_migration" else ("saga" if saga else role,)
