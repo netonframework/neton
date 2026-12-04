@@ -12,7 +12,7 @@ from pathlib import Path
 from durable_dc03 import database, expect, request, start
 
 
-def hold_receipt(stack, receiver, recv_sql, token, envelopes=None):
+def hold_receipt(stack, receiver, recv_sql, token, envelopes=None, observe=None):
     committed = Future()
     release = threading.Event()
 
@@ -28,6 +28,8 @@ def hold_receipt(stack, receiver, recv_sql, token, envelopes=None):
                 wire = self.rfile.read(int(self.headers["Content-Length"]))
                 if envelopes is not None:
                     envelopes.append(wire)
+                if observe is not None:
+                    observe(wire, self.headers.get("traceparent"))
                 status, reply = request(receiver, self.path, wire, token)
                 expect(status, 200)
                 identity = json.loads(wire)["identity"]

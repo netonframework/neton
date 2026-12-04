@@ -3,12 +3,16 @@
 import argparse
 import hashlib
 import json
+import re
 import secrets
 import socket
+import threading
 import time
 import uuid
 from contextlib import ExitStack, contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from queue import Queue
 
 from durable_dc03 import database, expect, request, start, stop
 from durable_outbox_drain import hold_receipt
@@ -53,7 +57,8 @@ def run(binary):
             return request(port, f"/outbox/{op}", body, auth)
 
         def launch_outbox(uri, binding, relay):
-            return start(stack, binary, "outbox", uri, auth, relay, outbox_drain=True, outbox_binding=binding)
+            return start(stack, binary, "outbox", uri, auth, relay, outbox_drain=True,
+                         outbox_binding=binding, trace={"PROPAGATE": "1"})
 
         def launch_migration(uri, binding, peer=None, authority_plan=None):
             config = {"RESOURCE": binding[0]}
@@ -64,9 +69,10 @@ def run(binary):
             return start(stack, binary, "migration", uri, auth, cutover=config)
 
         _, receiver = start(stack, binary, "receiver", receiver_uri, auth)
-        proxy, committed, release = hold_receipt(stack, receiver, receiver_sql, auth)
-        _, sender = launch_outbox(source, source_binding, proxy)
-        stack.callback(release.set)
+        original_trace = Queue()
+        proxy, committed, release = hold_receipt(stack, receiver, receiver_sql, auth,
+                                                  observe=lambda wire, header: original_trace.put((wire, header)))
+        _, producer = launch_outbox(source, source_binding, None)
         expiry = int(source_sql("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint+600;"))
 
         def input_for(key, payload):
@@ -89,13 +95,25 @@ def run(binary):
 
         original = input_for("ambiguous", "7")
         pending = input_for("pending", "11")
-        status, original_op = outbox(sender, "submit", original)
+        status, original_op = outbox(producer, "submit", original)
         expect(status, 200)
         source_sql("""
             UPDATE nd_outbox SET delivery_trace_id=repeat('a',32),delivery_parent_span_id=repeat('b',16)
             WHERE operation_id=:'id';
         """, id=original_op.decode())
+        _, sender = launch_outbox(source, source_binding, proxy)
+        stack.callback(release.set)
         proof = committed.result(timeout=15)
+        source_wire, source_header = original_trace.get(timeout=5)
+
+        def span(header):
+            match = re.fullmatch(r"00-([0-9a-f]{32})-([0-9a-f]{16})-00", header or "")
+            assert match is not None, header
+            expect(match[1], "a" * 32)
+            assert match[2] not in {"0" * 16, "b" * 16}
+            return match[2]
+
+        source_span = span(source_header)
         expect(proof["identity"]["invocationId"], original_op.decode())
         original_message = proof["identity"]["messageId"]
         status, pending_op = outbox(sender, "submit", pending)
@@ -199,7 +217,29 @@ def run(binary):
         """, id=original_op.decode()), "a" * 32 + "|" + "b" * 16)
 
         # Observe a real target dispatcher transaction after the copied rows are visible.
-        _, destination = launch_outbox(target, target_binding, receiver)
+        target_trace = Queue()
+
+        class TargetRelay(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_POST(self):
+                expect(self.path, "/outbox/receive")
+                expect(self.headers.get("Authorization"), "Bearer " + auth)
+                raw = self.rfile.read(int(self.headers["Content-Length"]))
+                target_trace.put((raw, self.headers.get("traceparent")))
+                status, reply = request(receiver, self.path, raw, auth)
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(reply)))
+                self.end_headers()
+                self.wfile.write(reply)
+
+        target_proxy = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), TargetRelay))
+        serving = threading.Thread(target=target_proxy.serve_forever, daemon=True)
+        serving.start()
+        stack.callback(serving.join, 5)
+        stack.callback(target_proxy.shutdown)
+        _, destination = launch_outbox(target, target_binding, target_proxy.server_port)
         expect(outbox(destination, "await-poll"), (200, b"POLLED"))
         expect(outbox(destination, "submit", original), (503, b"UNKNOWN"))
         expect(snapshot(target_sql), frozen)
@@ -274,6 +314,11 @@ def run(binary):
 
         wait_for(lambda: target_sql("SELECT count(*) FROM nd_outbox WHERE delivery_state='HANDED_OFF';"),
                  lambda n: n == "3", "target did not settle the copied and new deliveries")
+        forwarded = [target_trace.get(timeout=5) for _ in range(3)]
+        (retried,) = [header for raw, header in forwarded if raw == source_wire]
+        assert span(retried) != source_span
+        expect([header for raw, header in forwarded if raw != source_wire], [None, None])
+        expect(target_trace.empty(), True)
         expect(target_sql("""
             SELECT message_id,attempts,receipt_id FROM nd_outbox WHERE operation_id=:'id';
         """, id=original_op.decode()), f"{original_message}|2|{proof['receiptId']}")
@@ -288,7 +333,7 @@ def run(binary):
         expect(source_sql("SELECT writable FROM nd_outbox_writer;"), "f")
         expect(outbox(sender, "submit", input_for("retired-source", "99")), (503, b"UNKNOWN"))
         expect(snapshot(source_sql), frozen)
-        print("Outbox copy PASS: stable copied IDs, pinned writes and key recovery, proof failure closes routes, one effect per message")
+        print("Outbox copy PASS: stable copied IDs and trace, fresh retry span, pinned key recovery, one effect per message")
 
 
 if __name__ == "__main__":

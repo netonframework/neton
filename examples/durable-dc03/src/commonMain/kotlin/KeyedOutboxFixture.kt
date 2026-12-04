@@ -127,7 +127,8 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
     val httpClient = (peerUrl ?: lookupUrl)?.let { HttpClient.create {} }
     val httpTransport = httpClient?.let {
         NetonHttpOutboxTransport(it, mapOf(OutboxHttpRoute("notifications", "ledger") to
-            OutboxHttpPeer(checkNotNull(peerUrl ?: lookupUrl), auth, lookupUrl)))
+            OutboxHttpPeer(checkNotNull(peerUrl ?: lookupUrl), auth, lookupUrl,
+                propagateDeliveryTrace = getEnv("DC03_TRACE_PROPAGATE") == "1")))
     }
     var relay: Job? = null
     var sweeper: Job? = null
