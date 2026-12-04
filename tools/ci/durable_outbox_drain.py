@@ -12,7 +12,7 @@ from pathlib import Path
 from durable_dc03 import database, expect, request, start
 
 
-def hold_receipt(stack, receiver, recv_sql, token):
+def hold_receipt(stack, receiver, recv_sql, token, envelopes=None):
     committed = Future()
     release = threading.Event()
 
@@ -26,6 +26,8 @@ def hold_receipt(stack, receiver, recv_sql, token):
                 expect(self.path, "/outbox/receive")
                 expect(self.headers["Authorization"], "Bearer " + token)
                 wire = self.rfile.read(int(self.headers["Content-Length"]))
+                if envelopes is not None:
+                    envelopes.append(wire)
                 status, reply = request(receiver, self.path, wire, token)
                 expect(status, 200)
                 identity = json.loads(wire)["identity"]
@@ -175,12 +177,70 @@ def run_case(binary, *, past_cutoff, freeze_before_receipt=False):
         expect(recv_sql("SELECT count(*) FROM nd_dc03_inbox;"), "1")
 
 
+def run_takeover(binary):
+    with ExitStack() as stack:
+        send_uri, send_sql = stack.enter_context(database("outbox"))
+        recv_uri, recv_sql = stack.enter_context(database("receiver"))
+        token = secrets.token_hex(32)
+        _, receiver = start(stack, binary, "receiver", recv_uri, token)
+        envelopes = []
+        old_proxy, old_committed, old_release = hold_receipt(stack, receiver, recv_sql, token, envelopes)
+        new_proxy, new_committed, new_release = hold_receipt(stack, receiver, recv_sql, token, envelopes)
+        send_sql("UPDATE nd_outbox_writer SET dispatch_limit=1;")
+        _, old_worker = start(stack, binary, "outbox", send_uri, token, old_proxy, outbox_drain=True)
+        stack.callback(old_release.set)
+
+        def post(port, op, body=""):
+            return request(port, "/outbox/" + op, body, token)
+
+        def state():
+            return send_sql("""
+                SELECT delivery_state,attempts,coalesce(lease_token::text,'-'),coalesce(receipt_id,'-')
+                FROM nd_outbox;
+            """).split("|")
+
+        expiry = int(send_sql("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint+600;"))
+        expect(post(old_worker, "submit", json.dumps({"key": "old-lease", "payload": "7", "deadline": expiry}))[0], 200)
+        proof = old_committed.result(timeout=15)
+        old = state()
+        expect(old[:2], ["LEASED", "1"])
+        expect(old[3], "-")
+        expect(old[2] != "-", True)
+
+        # Move only the persisted cutoff, not either worker's socket deadline.
+        expect(send_sql("""
+            UPDATE nd_outbox SET lease_until=clock_timestamp()-interval '1 millisecond'
+            WHERE lease_token=CAST(:'token' AS uuid) AND delivery_state='LEASED'
+            RETURNING message_id::text;
+        """, token=old[2]), proof["identity"]["messageId"])
+        _, new_worker = start(stack, binary, "outbox", send_uri, token, new_proxy, outbox_drain=True)
+        stack.callback(new_release.set)
+        expect(new_committed.result(timeout=15), proof)
+        new = state()
+        expect(new[:2], ["LEASED", "2"])
+        expect(new[3], "-")
+        expect(new[2] not in {"-", old[2]}, True)
+        expect(envelopes, [envelopes[0], envelopes[0]])
+
+        receipt = proof["receiptId"]
+        old_release.set()
+        expect(post(old_worker, "await-relay"), (200, receipt.encode()))
+        expect(state(), new)
+        new_release.set()
+        expect(post(new_worker, "await-relay"), (200, receipt.encode()))
+        expect(state(), ["HANDED_OFF", "2", "-", receipt])
+        expect(recv_sql("SELECT balance,applies FROM ledger;"), "7|1")
+        expect(recv_sql("SELECT count(*) FROM nd_dc03_inbox;"), "1")
+    print("DC-05 Outbox PASS: replaced worker could not settle the new lease; same envelope and receipt, one effect")
+
+
 def run(binary):
     run_case(binary, past_cutoff=False)
     print("Outbox migration PASS: draining rejects producers and claims, but accepts in-flight proof before cutoff")
     run_case(binary, past_cutoff=True)
     run_case(binary, past_cutoff=True, freeze_before_receipt=True)
     print("Outbox migration PASS: cutoff fences old workers even before freeze; freeze preserves unresolved delivery")
+    run_takeover(binary)
 
 
 if __name__ == "__main__":
