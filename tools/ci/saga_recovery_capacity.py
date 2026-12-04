@@ -118,7 +118,38 @@ def run(binary):
         send(f"{charging}:release:command")
         for saga in (charging, cancellation):
             expect(stock("SELECT releases FROM reservation WHERE saga_id=:'saga'", saga=saga), "1")
-        print("DC-18 checkout PASS: two-instance admission, reserved recovery, draining, explicit full alarm and same-key retry")
+
+        # Keep the normal lane continuously eligible during recovery selection. Both
+        # coordinators take turns through the same automatic selector used by runDispatcher.
+        expect(pending(), "0")
+        for cycle in range(6):
+            compensation = begin(f"dc18-fair-release-{cycle}")
+            send(f"{compensation}:reserve:command")
+            expect(call("cancel", f"{compensation}|fair-cancel-{cycle}|0|restore capacity", operator)[0], 200)
+            result = begin(f"dc18-fair-result-{cycle}")
+            send(f"{result}:reserve:command")
+            normal = begin(f"dc18-fair-normal-{cycle}")
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                arrivals = [executor.submit(call, "receive", wire(stock, f"{saga}:reserve:result"), instance=instance)
+                            for saga, instance in ((compensation, port), (result, other_port))]
+                for arrival in arrivals:
+                    expect(arrival.result(timeout=10)[0], 200)
+            release_key, result_key = f"{compensation}:release:command", f"{result}:charge:command"
+            expect(pending(), "3")
+            for caller in range(4):
+                send(instance=(port, other_port)[(cycle + caller) % 2])
+                if handed_off(release_key) == handed_off(result_key) == "t":
+                    break
+                if handed_off(f"{normal}:reserve:command") == "t":
+                    normal = begin(f"dc18-fair-refill-{cycle}-{caller}")
+            expect(handed_off(release_key), "t")
+            expect(handed_off(result_key), "t")
+            expect(stock("SELECT releases FROM reservation WHERE saga_id=:'saga'", saga=compensation), "1")
+            expect(payment("SELECT count(*) FROM payment_decision WHERE saga_id=:'saga'", saga=result), "1")
+            if handed_off(f"{normal}:reserve:command") != "t":
+                send(f"{normal}:reserve:command")
+            expect(pending(), "0")
+        print("DC-18 checkout PASS: two-instance admission, reserved recovery, sustained normal-lane pressure and same-key retry")
 
 
 if __name__ == "__main__":
