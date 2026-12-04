@@ -185,10 +185,12 @@ fun main(args: Array<String>) {
     }
     var worker: Job? = null
     val saga = if (role in setOf("coordinator", "stock", "payment")) {
+        val handlerVersions = (getEnv("DC03_SAGA_HANDLER_VERSIONS") ?: "1").split(',')
+            .map { it.toInt().also { version -> require(version in 1..2) } }.toSet()
         HttpSaga(db, role, checkNotNull(client), auth, getEnv("DC03_SAGA_ATTEMPTS")?.toInt() ?: 8, auto,
             getEnv("DC03_SAGA_SCHEDULED") == "1", getEnv("DC03_SAGA_START_CALLER") ?: "orders", group,
             group != null && resource == group.config.coordinatorTarget,
-            participantPeer != null, groupStandby) {
+            participantPeer != null, groupStandby, handlerVersions) {
             target -> group?.config?.businessOrigin(target, checkNotNull(resource)) ?: env("SAGA_" + target.uppercase())
         }
     } else null
@@ -325,6 +327,9 @@ fun main(args: Array<String>) {
                         } catch (_: CommandIdentityConflict) {
                             ctx.response.status = HttpStatus.CONFLICT
                             ctx.response.text("ID_CONFLICT")
+                        } catch (_: CheckoutHandlerUnavailable) {
+                            ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                            ctx.response.text("HANDLER_UNAVAILABLE")
                         } catch (_: IllegalArgumentException) {
                             ctx.response.status = HttpStatus.BAD_REQUEST
                             ctx.response.text("INVALID")
@@ -361,6 +366,9 @@ fun main(args: Array<String>) {
                             if (result.name == "CONFLICT") ctx.response.status = HttpStatus.CONFLICT
                             if (result.name == "FORBIDDEN") ctx.response.status = HttpStatus.FORBIDDEN
                             ctx.response.text(result.name)
+                        } catch (_: CheckoutHandlerUnavailable) {
+                            ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                            ctx.response.text("HANDLER_UNAVAILABLE")
                         } catch (_: IllegalArgumentException) {
                             ctx.response.status = HttpStatus.BAD_REQUEST
                             ctx.response.text("INVALID")
@@ -380,6 +388,9 @@ fun main(args: Array<String>) {
                             val (id, expiry) = ctx.request.text().split(':', limit = 2)
                             saga.begin(id, expiry.toLong())
                             ctx.response.text("READY")
+                        } catch (_: CheckoutHandlerUnavailable) {
+                            ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                            ctx.response.text("HANDLER_UNAVAILABLE")
                         } catch (_: CheckoutStartUnavailable) {
                             ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
                             ctx.response.text("START_AUTHORITY_UNKNOWN")
@@ -391,6 +402,9 @@ fun main(args: Array<String>) {
                             ctx.response.text("unauthorized")
                         } else try {
                             ctx.response.text(Json.encodeToString(saga.receive(ctx.request.text())), "application/json")
+                        } catch (_: CheckoutHandlerUnavailable) {
+                            ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                            ctx.response.text("HANDLER_UNAVAILABLE")
                         } catch (_: DeliveryConflict) {
                             ctx.response.status = HttpStatus.CONFLICT
                             ctx.response.text("ID_CONFLICT")
@@ -412,6 +426,9 @@ fun main(args: Array<String>) {
                                 ctx.response.status = HttpStatus.NOT_FOUND
                                 ctx.response.text("UNKNOWN")
                             } else ctx.response.text(Json.encodeToString(outcome), "application/json")
+                        } catch (_: CheckoutHandlerUnavailable) {
+                            ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                            ctx.response.text("HANDLER_UNAVAILABLE")
                         } catch (_: DeliveryConflict) {
                             ctx.response.status = HttpStatus.CONFLICT
                             ctx.response.text("ID_CONFLICT")

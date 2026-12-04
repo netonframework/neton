@@ -37,9 +37,12 @@ internal class ExternalPayloadMigrationFixture(private val db: DbContext, source
         val fields = input.split('|')
         val authority = MigrationAuthority("plan", "a".repeat(64), fields[0])
         if (operation == "takeover") return batches.takeover(authority, 60_000).controllerToken
-        require(fields.size == 10)
+        // Copy without a reader token is an explicit receipt query, never a transfer attempt.
+        val recover = operation == "copy" && fields.size == 9
+        require(recover || fields.size == 10)
         val batch = MigrationBatch(fields[1], "b".repeat(64), fields[2].toLong(), fields[3].toLong(), fields[4].toLong())
         val payload = MigrationPayloadSource("body", fields[5], fields[6], fields[7], fields[8].toLong())
+        if (recover) return Json.encodeToString(migration.recover(authority, batch, payload))
         val prepared = migration.prepare(payload, fields[9])
         if (operation == "prepare") return Json.encodeToString(prepared.binding)
         db.fetchAll("SELECT id FROM payload_prepare_gate WHERE id=1 FOR UPDATE")

@@ -6,6 +6,8 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import neton.core.component.NetonContext
@@ -13,6 +15,7 @@ import neton.core.http.HandlerArgs
 import neton.core.http.HttpContext
 import neton.core.http.HttpHeaders
 import neton.core.http.HttpMethod
+import neton.core.http.HttpStatus
 import neton.core.http.adapter.HttpServerConfig
 import neton.core.interfaces.RequestEngine
 import neton.core.interfaces.RouteDefinition
@@ -21,6 +24,7 @@ import neton.http.client.HttpClient
 import neton.http.client.HttpClientMethod
 import neton.http.client.HttpClientRequest
 import neton.http.client.HttpClientResponse
+import neton.http.client.ReliableHttpCalls
 import neton.http.client.create
 import neton.http.engine.default.DefaultHttpAdapter
 import neton.http.engine.default.DefaultHttpOptions
@@ -102,6 +106,70 @@ class HttpTraceContextTest {
                 val right = async { hit() }
                 assertNotEquals(foreign, left.await())
                 assertNotEquals(left.await(), right.await())
+                assertNull(currentHttpTrace())
+            } finally {
+                client.close()
+                front.second.stop()
+                back.second.stop()
+                proxy.join()
+                upstream.join()
+            }
+        }
+    }
+
+    @Test fun automaticRetryUsesTheSameOperationAndDistinctTrustedHttpAttempts() = runBlocking {
+        withTimeout(15_000) {
+            val front = adapter()
+            val back = adapter()
+            val client = HttpClient.create { }
+            val backReady = CompletableDeferred<Unit>()
+            val frontReady = CompletableDeferred<Unit>()
+            val guard = Mutex()
+            val received = mutableListOf<HttpTraceContext>()
+            val backContext = context(true) { http ->
+                val trace = checkNotNull(currentHttpTrace())
+                assertNull(http.request.headers["baggage"])
+                assertNull(http.request.headers["tracestate"])
+                guard.withLock {
+                    received += trace
+                    if (received.size == 1) http.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                }
+                "received"
+            }
+            val frontContext = context(false) {
+                val parent = checkNotNull(currentHttpTrace())
+                val attempts = mutableListOf<HttpTraceContext>()
+                val observed = object : HttpClient by client {
+                    override suspend fun request(request: HttpClientRequest): HttpClientResponse {
+                        attempts += checkNotNull(currentHttpTrace())
+                        return client.request(request)
+                    }
+                }
+                val trusted = object : HttpClient by observed {
+                    override suspend fun request(request: HttpClientRequest): HttpClientResponse =
+                        observed.requestWithTraceToTrustedPeer(request)
+                }
+                val calls = ReliableHttpCalls(trusted, totalMillis = 4_000, attemptMillis = 2_000,
+                    maxInFlight = 1, maxAttempts = 2, backoffMillis = 0)
+                val response = withContext(Dispatchers.Default) {
+                    calls.request(HttpClientRequest(HttpClientMethod.Get, url(back.first),
+                        HttpHeaders.of("baggage" to "private", "tracestate" to "private")))
+                }
+                assertEquals(200, response.statusCode)
+                assertEquals(listOf(parent.spanId, parent.spanId), attempts.map { it.parentSpanId })
+                assertEquals(2, attempts.map { it.spanId }.distinct().size)
+                val peer = guard.withLock { received.toList() }
+                assertEquals(attempts.map { it.spanId }, peer.map { it.parentSpanId })
+                assertEquals(listOf(parent.traceId, parent.traceId), peer.map { it.traceId })
+                assertEquals(parent.spanId, currentHttpTrace()?.spanId)
+                "ok"
+            }
+            val upstream = launch(Dispatchers.Default) { back.second.start(backContext) { backReady.complete(Unit) } }
+            val proxy = launch(Dispatchers.Default) { front.second.start(frontContext) { frontReady.complete(Unit) } }
+            try {
+                backReady.await()
+                frontReady.await()
+                assertEquals(200, client.request(HttpClientRequest(HttpClientMethod.Get, url(front.first))).statusCode)
                 assertNull(currentHttpTrace())
             } finally {
                 client.close()

@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing
 from pathlib import Path
 
-from durable_dc03 import ROOT, database, expect, hold_table, request, start
+from durable_dc03 import ROOT, database, expect, hold_table, request, start, stop
 from durable_payload import minio
 
 
@@ -19,12 +19,12 @@ def run(binary):
     with ExitStack() as stack:
         source, source_exists, overwrite_source = minio(stack, fault_writer=True)
         target, target_exists, overwrite_target = minio(stack, fault_writer=True)
-        source_uri, _ = stack.enter_context(database("payload"))
+        source_uri, source_sql = stack.enter_context(database("payload"))
         uri, sql = stack.enter_context(database("migration"))
         sql((ROOT / "examples/durable-dc03/sql/payload.sql").read_text())
         config = source | {"TARGET_" + key: value for key, value in target.items()} | {"TARGET_DB": uri}
         auth = secrets.token_hex(32)
-        _, port = start(stack, binary, "payload", source_uri, auth, payload=config)
+        proc, port = start(stack, binary, "payload", source_uri, auth, payload=config)
 
         def call(op, body=""):
             return request(port, "/external-payload/" + op, body, auth)
@@ -44,6 +44,9 @@ def run(binary):
 
         def inputs(batch="first", controller="controller", version=0, owner="owner"):
             return f"{controller}|{batch}|{version}|{version}|{version + 1}|{key}|{owner}|{digest}|{len(content)}|{uuid.uuid4()}"
+
+        def recover(**kwargs):
+            return call("copy", inputs(**kwargs).rsplit("|", 1)[0])
 
         def checkpoint():
             return sql("""
@@ -87,11 +90,31 @@ def run(binary):
                 if time.monotonic() >= deadline:
                     raise AssertionError("batch did not commit before dropping its HTTP response")
                 time.sleep(.02)
+        stop(proc)
+        overwrite_source(key, None)
+        expect(source_exists(key), False)
         _, port = start(stack, binary, "payload", source_uri, auth, payload=config)
         winner = sql("SELECT object_key FROM nd_migration_batch_payload;")
+        before = sql("SELECT object_key,state,upload_phase FROM nd_payload ORDER BY object_key;")
+        # Any object read by the copy path would wait on one of these barriers.
+        with hold_table(source_sql, "payload_read_gate"), hold_table(sql, "payload_renew_gate"):
+            status, raw = recover()
+        expect(status, 200)
+        recovered = json.loads(raw)
+        expect(recovered["receiptId"], sql("SELECT receipt_id FROM nd_migration_batch;"))
+        expect(recovered["bindings"], [dict(slot="body", tenant="migration-target", objectKey=winner,
+                                            digest=digest, sizeBytes=len(content))])
+        expect(recover(owner="different"), (409, b"REFUSED"))
+        expect(recover(controller="stale"), (409, b"REFUSED"))
+        expect(recover(batch="not-committed", version=1), (200, b"null"))
+        expect(sql("SELECT object_key,state,upload_phase FROM nd_payload ORDER BY object_key;"), before)
+        expect(checkpoint(), "1|1|1|1|1")
+        print("DC-53 PASS: restart recovers the original binding while the source object is missing, without staging a copy")
+        overwrite_source(key, content)
         status, raw = call("copy", inputs())
         expect(status, 200)
         receipt = json.loads(raw)
+        expect(receipt, recovered)
         expect(receipt["receiptId"], sql("SELECT receipt_id FROM nd_migration_batch;"))
         expect(receipt["bindings"], [dict(slot="body", tenant="migration-target", objectKey=winner,
                                           digest=digest, sizeBytes=len(content))])

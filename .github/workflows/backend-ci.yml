@@ -28,6 +28,7 @@ jobs:
           python3 -m unittest discover -s tools/ci -p test_retry_gradle_central.py
           python3 -m unittest discover -s tools/ci -p test_repeat_transport_tests.py
           python3 -m unittest discover -s tools/ci -p test_http_soak.py
+          python3 -m unittest discover -s tools/ci -p test_release_perf_gate.py
           python3 tools/ci/verify_release_baseline.py --online --output build/release-baseline/central.json
       - uses: actions/upload-artifact@v7.0.2
         if: always()
@@ -485,6 +486,7 @@ jobs:
           python3 -B tools/ci/durable_control.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
           python3 -B tools/ci/saga_cancel_drain.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
           python3 -B tools/ci/saga_forward_cutover.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
+          python3 -B tools/ci/saga_workflow_versions.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
           python3 -B tools/ci/durable_timer_migration.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
           python3 -B tools/ci/durable_additional_authority.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
           python3 -B tools/ci/checkout_participant_move.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe

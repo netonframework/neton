@@ -39,12 +39,13 @@ import neton.saga.WholeSagaSnapshotHandoff
 
 @Serializable
 private data class SagaWire(val saga: String, val action: String, val result: String,
-    val expiry: Long, val identity: DeliveryIdentity)
+    val expiry: Long, val identity: DeliveryIdentity, val flowVersion: Int = 1)
 
 @Serializable
 internal data class SagaOutcome(val receipt: DeliveryReceipt, val resultWire: String)
 
 internal class CheckoutStartUnavailable : IllegalStateException()
+internal class CheckoutHandlerUnavailable : IllegalStateException()
 
 /** Fixed checkout example. Receipt acknowledgement is independent of Saga advancement. */
 internal class HttpSaga(private val db: DbContext, private val role: String, private val client: HttpClient,
@@ -53,6 +54,7 @@ internal class HttpSaga(private val db: DbContext, private val role: String, pri
     private val migrationTarget: Boolean = false,
     private val participantCutover: Boolean = false,
     private val participantStandby: Boolean = false,
+    private val handlerVersions: Set<Int>,
     private val endpoint: (String) -> String) {
     private val inbox = CommittedDelivery(db)
     private val compensation = CompensationStore(db)
@@ -69,13 +71,15 @@ internal class HttpSaga(private val db: DbContext, private val role: String, pri
         return compensation.renew(lease, 30_000)
     }
 
-    suspend fun recover(saga: String, request: String, generation: Int, version: Int, evidence: String): CompensationRecovery =
-        compensation.recover("$saga:release:command", request, generation, version, "checkout-operator", evidence,
+    suspend fun recover(saga: String, request: String, generation: Int, version: Int, evidence: String): CompensationRecovery {
+        if (db.flowVersion(saga) !in handlerVersions) throw CheckoutHandlerUnavailable()
+        return compensation.recover("$saga:release:command", request, generation, version, "checkout-operator", evidence,
             authorize = { _, _, proof -> proof.startsWith("receiver-idempotency-verified:") && proof.substringAfter(':').isNotBlank() },
             restoreCheckpoint = {
                 execute("UPDATE saga_state SET state='COMPENSATING',version=version+1 WHERE id=:id AND state='NEEDS_ATTENTION' AND version=:version",
                     mapOf("id" to saga, "version" to version)) == 1L
             })
+    }
 
     suspend fun runDispatcher(): Unit {
         while (true) {
@@ -96,6 +100,8 @@ internal class HttpSaga(private val db: DbContext, private val role: String, pri
             val row = fetchAll("SELECT state,version,cancel_requested FROM saga_state WHERE id=:id FOR UPDATE", params).singleOrNull()
                 ?: throw CommandIdentityConflict()
             if (handoff.isRetired(saga)) throw CommandIdentityConflict()
+            val flowVersion = flowVersion(saga)
+            if (flowVersion !in handlerVersions) throw CheckoutHandlerUnavailable()
             CheckoutCancellationSnapshot.bind(this, saga, id)
             val state = row.string("state")
             if (row.int("version") != version || row.boolean("cancel_requested") || state !in setOf("RESERVING", "CHARGING"))
@@ -109,7 +115,7 @@ internal class HttpSaga(private val db: DbContext, private val role: String, pri
                 val owner = timers.recreate("$saga:$action")
                 checkNotNull(timers.schedule(owner, 0))
             } else if (next == "COMPENSATING") {
-                val release = wire(saga, "release", "", Json.decodeFromString<SagaWire>(pending.string("wire")).expiry)
+                val release = wire(saga, "release", "", Json.decodeFromString<SagaWire>(pending.string("wire")).expiry, flowVersion)
                 enqueue(release)
                 registerCheckout(saga)
             }
@@ -122,7 +128,7 @@ internal class HttpSaga(private val db: DbContext, private val role: String, pri
         check(role == "coordinator")
         timers.claim(30_000)?.let { claim ->
             val (saga, action) = claim.owner.slot.split(':', limit = 2)
-            timers.fireWhen(claim, { lockWritableCheckout(saga) }) {
+            timers.fireWhen(claim, { lockWritableCheckout(saga) && flowVersion(saga) in handlerVersions }) {
                 execute("""
                     INSERT INTO saga_probe(saga_id,action)
                     SELECT id,:action FROM saga_state WHERE id=:saga AND cancel_requested AND state IN ('RESERVING','CHARGING')
@@ -135,8 +141,9 @@ internal class HttpSaga(private val db: DbContext, private val role: String, pri
             SELECT p.saga_id FROM saga_probe p JOIN saga_state s ON s.id=p.saga_id
             WHERE p.next_query<=clock_timestamp() AND s.cancel_requested AND s.state IN ('RESERVING','CHARGING')
               AND NOT EXISTS (SELECT 1 FROM ns_saga_snapshot h WHERE h.saga_id=p.saga_id AND h.phase='RETIRED')
+              AND $supportedCheckout
             ORDER BY p.next_query,p.saga_id LIMIT 1
-        """.trimIndent()).singleOrNull()?.string("saga_id") ?: return "IDLE"
+        """.trimIndent(), handlerParameters).singleOrNull()?.string("saga_id") ?: return "IDLE"
         val row = db.transaction {
             if (!lockWritableCheckout(candidate)) return@transaction null
             fetchAll("""
@@ -158,11 +165,13 @@ internal class HttpSaga(private val db: DbContext, private val role: String, pri
             receive(reported.resultWire)
             "RECONCILED"
         } catch (_: IllegalArgumentException) { "UNKNOWN" }
+        catch (_: CheckoutHandlerUnavailable) { "UNKNOWN" }
         catch (_: DeliveryConflict) { "UNKNOWN" }
         catch (_: DeliveryExpired) { "UNKNOWN" }
     }
 
-    private suspend fun DbContext.wire(saga: String, action: String, result: String, expiry: Long): SagaWire {
+    private suspend fun DbContext.wire(saga: String, action: String, result: String, expiry: Long,
+        flowVersion: Int = 1): SagaWire {
         require(saga.length == 32 && saga.all { it in "0123456789abcdef" })
         val participant = when (action) {
             "reserve", "release" -> "stock"
@@ -175,9 +184,22 @@ internal class HttpSaga(private val db: DbContext, private val role: String, pri
         val dst = if (result.isEmpty()) participant else "coordinator"
         val mid = if (result.isEmpty()) "$op:command" else "$op:result"
         val digest = fetchAll("SELECT encode(sha256(convert_to(:input, 'UTF8')), 'hex') AS digest",
-            mapOf("input" to "checkout:v1:$op:$result:$expiry")).single().string("digest")
-        return SagaWire(saga, action, result, expiry, DeliveryIdentity(1, "checkout", "local", src, dst, mid, op, digest))
+            mapOf("input" to "checkout:v$flowVersion:$op:$result:$expiry")).single().string("digest")
+        return SagaWire(saga, action, result, expiry, DeliveryIdentity(1, "checkout", "local", src, dst, mid, op, digest), flowVersion)
     }
+
+    // The start binding is immutable; legacy /begin rows have no binding and are always v1.
+    private suspend fun DbContext.flowVersion(saga: String): Int = fetchAll("""
+        SELECT flow_version FROM ns_saga_start WHERE saga_id=CAST(:id AS uuid)
+          AND namespace='checkout' AND tenant='local' AND flow_name='checkout'
+    """.trimIndent(), mapOf("id" to saga)).singleOrNull()?.int("flow_version") ?: 1
+
+    private val handlerParameters = mapOf("v1" to (1 in handlerVersions), "v2" to (2 in handlerVersions))
+    private val supportedCheckout = """
+        COALESCE((SELECT CASE b.flow_version WHEN 1 THEN :v1 WHEN 2 THEN :v2 ELSE false END
+            FROM ns_saga_start b WHERE b.saga_id=CAST(s.id AS uuid) AND b.namespace='checkout'
+                AND b.tenant='local' AND b.flow_name='checkout'),:v1)
+    """.trimIndent()
 
     private suspend fun DbContext.enqueue(message: SagaWire) {
         check(execute("INSERT INTO saga_queue(message_id,wire) VALUES(:id,:wire)",
@@ -193,6 +215,7 @@ internal class HttpSaga(private val db: DbContext, private val role: String, pri
     suspend fun begin(saga: String, expiry: Long) {
         check(role == "coordinator")
         if (migrationTarget) throw CheckoutStartUnavailable()
+        if (1 !in handlerVersions) throw CheckoutHandlerUnavailable()
         db.transaction {
             val command = wire(saga, "reserve", "", expiry)
             if (execute("INSERT INTO saga_state(id,state) VALUES(:id,'RESERVING') ON CONFLICT DO NOTHING",
@@ -206,15 +229,15 @@ internal class HttpSaga(private val db: DbContext, private val role: String, pri
     suspend fun start(key: String, version: Int, expiry: Long): SagaStartReceipt {
         require(role == "coordinator")
         val digest = db.fetchAll("SELECT encode(sha256(convert_to(:input,'UTF8')),'hex') AS digest",
-            mapOf("input" to "checkout-start:v1:$expiry")).single().string("digest")
+            mapOf("input" to "checkout-start:v$version:$expiry")).single().string("digest")
         return starts.start("checkout", key, version, digest) { receipt ->
             if (migrationTarget) throw CheckoutStartUnavailable()
-            require(version == 1)
+            require(version in handlerVersions)
             if (!fetchAll("SELECT :expiry > extract(epoch FROM clock_timestamp()) AS live",
                     mapOf("expiry" to expiry)).single().boolean("live")) throw DeliveryExpired()
             check(execute("INSERT INTO saga_state(id,state) VALUES (:saga,'RESERVING')", mapOf("saga" to receipt.sagaId)) == 1L)
             registerCheckout(receipt.sagaId)
-            enqueue(wire(receipt.sagaId, "reserve", "", expiry))
+            enqueue(wire(receipt.sagaId, "reserve", "", expiry, receipt.flowVersion))
         }
     }
 
@@ -224,7 +247,8 @@ internal class HttpSaga(private val db: DbContext, private val role: String, pri
 
     private suspend fun validated(raw: String): SagaWire {
         val msg = Json.decodeFromString<SagaWire>(raw)
-        val expected = db.wire(msg.saga, msg.action, msg.result, msg.expiry)
+        if (msg.flowVersion !in handlerVersions) throw CheckoutHandlerUnavailable()
+        val expected = db.wire(msg.saga, msg.action, msg.result, msg.expiry, msg.flowVersion)
         if (msg != expected || msg.identity.target != role) throw DeliveryConflict()
         return msg
     }
@@ -233,6 +257,7 @@ internal class HttpSaga(private val db: DbContext, private val role: String, pri
         val msg = validated(raw)
         var evidenceOnly = false
         return inbox.receiveGuarded(msg.identity, msg.expiry, before = {
+            if (role == "coordinator" && flowVersion(msg.saga) != msg.flowVersion) throw DeliveryConflict()
             if (role == "coordinator" && msg.action == "release") {
                 val admission = compensation.admitResult("${msg.saga}:release:command")
                 if (admission == CompensationResultAdmission.REJECT) throw DeliveryConflict()
@@ -312,7 +337,8 @@ internal class HttpSaga(private val db: DbContext, private val role: String, pri
         }, verify = { snapshot, members ->
             snapshot.saga == saga && snapshot.state in transferable && snapshot.version >= 0 &&
                 members == listOf("$saga:release:command") &&
-                (snapshot.start?.let { it.flowVersion == 1 && starts.accepts(it, saga, "checkout") } ?: true) &&
+                (snapshot.start?.flowVersion ?: 1) in handlerVersions &&
+                (snapshot.start?.let { starts.accepts(it, saga, "checkout") } ?: true) &&
                 snapshot.group == group?.config && (group?.activateParticipants(pinned) ?: true)
         }) { snapshot ->
             val key = mapOf("id" to saga)
@@ -332,7 +358,7 @@ internal class HttpSaga(private val db: DbContext, private val role: String, pri
             }
             val command = fetchAll("SELECT wire FROM saga_queue WHERE message_id=:id", mapOf("id" to "$saga:$expected:command"))
                 .single().string("wire").let { Json.decodeFromString<SagaWire>(it) }
-            check(command == wire(saga, expected, "", command.expiry))
+            check(command == wire(saga, expected, "", command.expiry, snapshot.start?.flowVersion ?: 1))
             if (snapshot.state in forwardStates) check(fetchAll(
                 "SELECT 1 FROM saga_queue WHERE message_id=:id", mapOf("id" to "$saga:release:command")).isEmpty())
             fetchAll("SELECT wire FROM saga_late_result WHERE saga_id=:id AND NOT consumed", key)
@@ -358,7 +384,7 @@ internal class HttpSaga(private val db: DbContext, private val role: String, pri
     }
 
     private suspend fun DbContext.verifyCommand(msg: SagaWire) {
-        val command = wire(msg.saga, msg.action, "", msg.expiry)
+        val command = wire(msg.saga, msg.action, "", msg.expiry, msg.flowVersion)
         val sent = fetchAll("SELECT wire FROM saga_queue WHERE message_id=:id",
             mapOf("id" to command.identity.messageId)).singleOrNull()?.string("wire")
         if (sent != Json.encodeToString(command)) throw DeliveryConflict()
@@ -381,7 +407,7 @@ internal class HttpSaga(private val db: DbContext, private val role: String, pri
                         key + mapOf("before" to before, "after" to after)) != 1L) throw DeliveryConflict()
                 if (msg.action != "release") execute("DELETE FROM saga_probe WHERE saga_id=:id", key)
                 if (next != null) {
-                    val commandToSend = wire(msg.saga, next, "", msg.expiry)
+                    val commandToSend = wire(msg.saga, next, "", msg.expiry, msg.flowVersion)
                     enqueue(commandToSend)
                     if (next == "release") registerCheckout(msg.saga)
                 }
@@ -403,12 +429,17 @@ internal class HttpSaga(private val db: DbContext, private val role: String, pri
                     }
                     else -> throw DeliveryConflict()
                 }
-                enqueue(wire(msg.saga, msg.action, result, msg.expiry))
+                enqueue(wire(msg.saga, msg.action, result, msg.expiry, msg.flowVersion))
             }
     }
 
     suspend fun dispatch(id: String): String {
         val pending = id.ifEmpty {
+            val versionFilter = if (role == "coordinator") """
+                AND EXISTS (SELECT 1 FROM saga_state s WHERE s.id=split_part(q.message_id,':',1) AND $supportedCheckout)
+            """.trimIndent() else """
+                AND CASE COALESCE(q.wire::jsonb->>'flowVersion','1') WHEN '1' THEN :v1 WHEN '2' THEN :v2 ELSE false END
+            """.trimIndent()
             val skipInactive = if (participantStandby) """
                 AND EXISTS (SELECT 1 FROM checkout_participant_move m
                     WHERE m.saga_id=split_part(q.message_id,':',1) AND m.phase='ACTIVE')
@@ -431,8 +462,9 @@ internal class HttpSaga(private val db: DbContext, private val role: String, pri
                   AND NOT EXISTS (SELECT 1 FROM ns_saga_snapshot h WHERE h.phase='RETIRED'
                     AND h.saga_id=split_part(q.message_id,':',1))
                   $skipInactive
+                  $versionFilter
                 ORDER BY message_id LIMIT 1
-            """.trimIndent())
+            """.trimIndent(), handlerParameters)
                 .singleOrNull()?.string("message_id") ?: return "IDLE"
         }
         val key = mapOf("id" to pending)
@@ -441,6 +473,8 @@ internal class HttpSaga(private val db: DbContext, private val role: String, pri
         if (row.stringOrNull("receipt") != null) return "HANDED_OFF"
         val raw = row.string("wire")
         val msg = Json.decodeFromString<SagaWire>(raw)
+        if (role == "coordinator" && db.flowVersion(msg.saga) != msg.flowVersion) throw DeliveryConflict()
+        if (msg.flowVersion !in handlerVersions) return "HANDLER_UNAVAILABLE"
         if (participantCutover && !db.transaction { participantWritable(msg.saga) }) return "RETIRED"
         val forward = role == "coordinator" && msg.result.isEmpty() && msg.action != "release"
         if (forward) {
@@ -515,6 +549,8 @@ internal class HttpSaga(private val db: DbContext, private val role: String, pri
                     }
                     reconciler.resolve(msg) ?: (null to null)
                 } else send(raw, msg) to null
+            } catch (_: CheckoutHandlerUnavailable) {
+                null to null
             } catch (_: IllegalArgumentException) {
                 null to null
             } catch (_: DeliveryConflict) {

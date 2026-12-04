@@ -59,9 +59,12 @@ def minio(stack, fault_writer=False):
         return config, exists
 
     def overwrite(key, contents):
-        path = root / "fault-object"
-        path.write_bytes(contents)
-        result = aws("put-object", "--bucket", bucket, "--key", key, "--body", str(path))
+        if contents is None:
+            result = aws("delete-object", "--bucket", bucket, "--key", key)
+        else:
+            path = root / "fault-object"
+            path.write_bytes(contents)
+            result = aws("put-object", "--bucket", bucket, "--key", key, "--body", str(path))
         if result.returncode:
             raise RuntimeError(result.stderr)
 

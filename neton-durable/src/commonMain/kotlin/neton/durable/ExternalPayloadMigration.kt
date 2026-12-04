@@ -20,8 +20,8 @@ class MigrationPayloadCopyRejected internal constructor(reason: String) : Illega
 class ExternalPayloadMigration(
     private val source: PayloadCatalog,
     private val sourceResource: String,
-    targetDb: DbContext,
-    targetResource: String,
+    private val targetDb: DbContext,
+    private val targetResource: String,
     private val targetTenant: String,
     private val readSource: suspend (key: String, maxBytes: Int, lease: PayloadReadLease) -> ByteArray,
     private val putTargetOnce: suspend (key: String, bytes: ByteArray) -> Unit,
@@ -41,9 +41,8 @@ class ExternalPayloadMigration(
 
     /** Stage outside any transaction. Failure leaves no target reference; never reissue a PUT to the attempt key. */
     suspend fun prepare(payload: MigrationPayloadSource, readerToken: String): Prepared {
-        require(payload.slot.length in 1..128 && payload.owner.length in 1..256 &&
-            uuid.matches(payload.objectKey) && uuid.matches(readerToken) && hash(payload.digest) &&
-            payload.sizeBytes in 0..1_048_576L)
+        validate(payload)
+        require(uuid.matches(readerToken))
         target.outsideTransaction()
         val size = payload.sizeBytes.toInt()
         val bytes = source.readLeased(payload.objectKey, payload.owner, readerToken, 8_000, 8_000) { key, digest, lease ->
@@ -73,16 +72,65 @@ class ExternalPayloadMigration(
      * slot, byte metadata and mappings, not the attempt key. Retry at the same target with the original
      * logical batch and either the same preparation or a fresh one. [apply] runs only for the winning commit
      * and must use local DB operations only; the returned receipt is authoritative even with another key.
+     * On an unknown commit outcome, call [recover] before staging a fresh attempt.
      */
     suspend fun commit(authority: MigrationAuthority, batch: MigrationBatch, prepared: Prepared,
         records: List<MigrationSourceRecord> = emptyList(),
         apply: suspend DbContext.(MigrationPayloadBinding, List<MigrationRecordMapping>) -> Unit,
     ): MigrationBatchReceipt {
-        require(prepared.scope === this && hash(batch.requestDigest) && records.size <= 1000)
+        require(prepared.scope === this)
         target.outsideTransaction()
         val snapshot = records.toList()
-        val source = prepared.source
-        val digest = sha256(buildString {
+        return batches.commit(authority, batch.copy(requestDigest = logicalDigest(batch, prepared.source, snapshot)),
+            listOf(prepared.binding), snapshot) { mappings ->
+            apply(prepared.binding, mappings)
+        }
+    }
+
+    /**
+     * Recover a committed receipt by its original logical input before preparing another attempt.
+     * Reads only the target database; neither store nor the source catalog is consulted. A successful
+     * lookup proves the binding was committed, not that the object is still readable. A null result
+     * means no receipt was visible in this snapshot; an in-flight commit may still win. The current
+     * controller can recover while frozen (with a live lease) or after target activation.
+     */
+    suspend fun recover(authority: MigrationAuthority, batch: MigrationBatch, payload: MigrationPayloadSource,
+        records: List<MigrationSourceRecord> = emptyList()): MigrationBatchReceipt? {
+        target.outsideTransaction()
+        require(authority.migration.length in 1..128 && hash(authority.planDigest) &&
+            authority.controllerToken.length in 1..128 && batch.id.length in 1..128 &&
+            batch.cursor >= 0 && batch.nextCursor > batch.cursor && batch.expectedVersion in 0..<Long.MAX_VALUE)
+        val digest = logicalDigest(batch, payload, records.toList())
+        // One snapshot observes the control row, committed receipt and immutable binding together.
+        val row = targetDb.fetchAll("""
+            SELECT b.request_digest,b.cursor_before,b.cursor_after,b.manifest_version,b.receipt_id::text AS receipt,
+                p.slot,p.tenant,p.object_key::text AS object_key,p.digest,p.size_bytes
+            FROM nd_migration_control c
+            LEFT JOIN nd_migration_cutover cutover USING (resource_id,migration_id)
+            LEFT JOIN nd_migration_batch b ON b.resource_id=c.resource_id AND b.migration_id=c.migration_id AND b.batch_id=:batch
+            LEFT JOIN nd_migration_batch_payload p ON (p.resource_id,p.migration_id,p.batch_id)=(b.resource_id,b.migration_id,b.batch_id)
+            WHERE c.resource_id=:resource AND c.migration_id=:migration
+                AND c.plan_digest=:plan AND c.controller_token=:controller
+                AND (c.phase='ACTIVATED' OR (c.phase='FROZEN' AND c.controller_until>statement_timestamp()))
+                AND cutover.source_resource IS DISTINCT FROM c.resource_id
+        """.trimIndent(), mapOf("resource" to targetResource, "migration" to authority.migration,
+            "plan" to authority.planDigest, "controller" to authority.controllerToken, "batch" to batch.id))
+            .singleOrNull() ?: throw MigrationBatchConflict()
+        val receipt = row.stringOrNull("receipt") ?: return null
+        if (row.string("request_digest") != digest || row.long("cursor_before") != batch.cursor ||
+            row.long("cursor_after") != batch.nextCursor || row.long("manifest_version") != batch.expectedVersion + 1 ||
+            row.stringOrNull("slot") != payload.slot || row.stringOrNull("tenant") != targetTenant ||
+            row.stringOrNull("digest") != payload.digest || row.long("size_bytes") != payload.sizeBytes)
+            throw MigrationBatchConflict()
+        return MigrationBatchReceipt(batch.id, receipt, row.long("cursor_after"), row.long("manifest_version"),
+            listOf(MigrationPayloadBinding(payload.slot, targetTenant, row.string("object_key"), payload.digest, payload.sizeBytes)))
+    }
+
+    private suspend fun logicalDigest(batch: MigrationBatch, source: MigrationPayloadSource,
+        records: List<MigrationSourceRecord>): String {
+        validate(source)
+        require(hash(batch.requestDigest) && records.size <= 1000)
+        return sha256(buildString {
             fun field(value: String) { append(value.length).append(':').append(value) }
             field("neton-external-payload-batch-v1")
             field(batch.requestDigest)
@@ -94,7 +142,7 @@ class ExternalPayloadMigration(
             field(source.owner)
             field(source.digest)
             field(source.sizeBytes.toString())
-            for (record in snapshot) {
+            for (record in records) {
                 val id = record.identity
                 for (value in listOf(id.resource, id.table, id.key, id.consumer, record.externalIdempotencyKey)) {
                     require(value.length in 1..256)
@@ -104,9 +152,11 @@ class ExternalPayloadMigration(
                 field(record.digest)
             }
         }.encodeToByteArray())
-        return batches.commit(authority, batch.copy(requestDigest = digest), listOf(prepared.binding), snapshot) { mappings ->
-            apply(prepared.binding, mappings)
-        }
+    }
+
+    private fun validate(payload: MigrationPayloadSource) {
+        require(payload.slot.length in 1..128 && payload.owner.length in 1..256 &&
+            uuid.matches(payload.objectKey) && hash(payload.digest) && payload.sizeBytes in 0..1_048_576L)
     }
 
     private fun hash(value: String) = value.length == 64 && value.all { it in '0'..'9' || it in 'a'..'f' }

@@ -1,5 +1,6 @@
 package neton.database.adapter.sqlx
 
+import io.github.smyrgeorge.sqlx4k.SQLError
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
@@ -138,6 +139,7 @@ class PostgresReleaseGateTest {
                 }
                 assertEquals(listOf(1L, 4L), db.fetchAll("SELECT id FROM $table ORDER BY id").map { it.long("id") })
                 assertTrue(!db.inTransaction())
+                verifyPoolExhaustion(uri, table)
                 println("NETON_POSTGRES_TRANSACTIONS_EXECUTED")
             }
         } finally {
@@ -147,6 +149,40 @@ class PostgresReleaseGateTest {
                 db.execute("DROP TABLE IF EXISTS $ddlProbe")
             } finally {
                 SqlxDatabase.close()
+            }
+        }
+    }
+
+    private suspend fun verifyPoolExhaustion(uri: String, table: String) {
+        SqlxDatabase.withIsolatedContext(DatabaseConfig(DatabaseDriver.POSTGRESQL, uri,
+            maxConnections = 1, connectionTimeout = 300)) { one ->
+            withTimeout(4_000) {
+                coroutineScope {
+                    val acquired = CompletableDeferred<Unit>()
+                    val release = CompletableDeferred<Unit>()
+                    val held = async {
+                        one.transaction {
+                            execute("INSERT INTO $table VALUES (7, 70)")
+                            acquired.complete(Unit)
+                            release.await()
+                        }
+                    }
+                    acquired.await()
+                    try {
+                        val timeout = assertFailsWith<SQLError> {
+                            one.transaction { error("A second transaction entered a one-connection pool") }
+                        }
+                        assertEquals(SQLError.Code.PoolTimedOut, timeout.code)
+                        assertTrue(!one.inTransaction())
+                    } finally {
+                        release.complete(Unit)
+                    }
+                    held.await()
+                }
+                assertEquals(listOf(1L, 4L, 7L), one.transaction {
+                    fetchAll("SELECT id FROM $table ORDER BY id").map { it.long("id") }
+                })
+                println("NETON_POSTGRES_POOL_EXHAUSTION_EXECUTED")
             }
         }
     }
