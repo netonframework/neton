@@ -392,9 +392,24 @@ def expired_delivery_window(binary):
                 else:
                     raise AssertionError("killed compactor returned a response")
         expect(detail(), intact)
-        expect(compact(restarted), (200, b"1"))
-        expect(compact(restarted), (200, b"0"))
+        sql("""CREATE SEQUENCE fixture_compaction_attempts;
+               CREATE FUNCTION fail_first_compaction() RETURNS trigger LANGUAGE plpgsql AS $$
+               BEGIN
+                   IF nextval('fixture_compaction_attempts')=1 THEN RAISE EXCEPTION 'fixture storage failure'; END IF;
+                   RETURN NEW;
+               END; $$;
+               CREATE TRIGGER fail_first_compaction AFTER UPDATE OF payload ON nd_outbox
+                   FOR EACH ROW EXECUTE FUNCTION fail_first_compaction();""")
         redacted = "|t|" + intact.split("|", 2)[2]
+        for _ in range(2):
+            start(stack, binary, "outbox", uri, auth, outbox_retention_millis=100)
+        deadline = time.monotonic() + 8
+        while detail() != redacted:
+            if time.monotonic() >= deadline:
+                raise AssertionError("background compaction did not recover after a failed write")
+            time.sleep(.02)
+        expect(sql("SELECT last_value FROM fixture_compaction_attempts;"), "2")
+        expect(compact(restarted), (200, b"0"))
         expect(detail(), redacted)
         expect(sql("SELECT payload FROM nd_outbox WHERE delivery_state='QUARANTINED' ORDER BY payload;"), "11\n13")
 
@@ -441,7 +456,7 @@ def expired_delivery_window(binary):
         expect(target_sql("""SELECT o.payload,s.details_compacted,o.receipt_id,s.request_digest
                              FROM nd_submission s JOIN nd_outbox o USING(operation_id) WHERE s.operation_id=:'id';""", id=ids["7"]), redacted)
         expect(target_sql("SELECT count(*) FROM nd_submission WHERE details_compacted;"), "1")
-        print("DC-12/DC-28/DC-35 Outbox retention PASS: crash-safe redaction, permanent expiry, unchanged unknown payloads and migrated marker")
+        print("DC-12/DC-28/DC-35 Outbox retention PASS: failed background write retried once, crash-safe redaction, permanent expiry and migrated marker")
 
 
 def run(binary):

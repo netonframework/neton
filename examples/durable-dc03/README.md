@@ -68,3 +68,5 @@ External reader admission allows 16 live leases per object, 64 per tenant, and 2
 ## Outbox Retention
 
 Apply V026 and update all Outbox readers and migration participants before running `OutboxRetention.compactAcknowledged`. Complete in-flight migrations with their original build before enabling compaction. A page without a compaction marker remains readable; a page with the marker requires an updated target. Compaction is explicit maintenance on the open writer, is bounded per call, and removes only the inline payload of expired, confirmed deliveries without conflicting evidence. The operation key, digest, receipt and audit remain, so this does not reclaim the submission-key budget. Unknown or disputed deliveries are not compacted.
+
+To automate maintenance, launch `OutboxRetention.run` from an owned service scope and provide a failure observer. The worker pauses between bounded batches, does not write from standby/draining writers, and must be cancelled and joined before closing the database. The example leaves it disabled unless `DC03_OUTBOX_RETENTION_MILLIS` is set to a positive interval.

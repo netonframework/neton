@@ -1,13 +1,35 @@
 package neton.durable
 
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import neton.database.api.DbContext
 import neton.database.sql.PostgresDialect
+import kotlin.coroutines.cancellation.CancellationException
 
 /** PostgreSQL maintenance for the bound single-target Outbox. Authorize the maintenance caller before entry. */
-class OutboxRetention(db: DbContext, writer: OutboxWriter) {
+class OutboxRetention(private val db: DbContext, writer: OutboxWriter) {
     init { require(db.dialect is PostgresDialect) }
 
     private val bridge = DurableTransactionBridge(db, writer)
+
+    /** Run explicitly from a service-owned scope. Cancel and join before closing its database. */
+    suspend fun run(intervalMillis: Long, limit: Int = 32, onFailure: () -> Unit) {
+        require(intervalMillis in 100..3_600_000 && limit in 1..64)
+        check(!db.inTransaction()) { "Outbox retention cannot run in a caller transaction" }
+        while (currentCoroutineContext().isActive) {
+            try {
+                compactAcknowledged(limit)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: OutboxWriterUnavailable) {
+                // Standby, drain and retirement are not worker failures.
+            } catch (_: Exception) {
+                onFailure()
+            }
+            delay(intervalMillis)
+        }
+    }
 
     /** Redact expired, confirmed payloads without deleting their stable identities, receipts or audit. */
     suspend fun compactAcknowledged(limit: Int): Int {

@@ -111,6 +111,9 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
     fun client(caller: String = "orders", tenant: String = "local", generation: Long = writer.generation) =
         DurableClient(db, OutboxScope("dc03", tenant, caller), writer.copy(generation = generation))
     val outbox = client()
+    val retention = OutboxRetention(db, writer)
+    val sweepMillis = (getEnv("DC03_OUTBOX_RETENTION_MILLIS") ?: "0").toLong()
+    require(sweepMillis == 0L || sweepMillis in 100..3_600_000)
     val alternateCaller = client(caller = "other")
     val alternateTenant = client(tenant = "other")
     val nextRoute = client(generation = nextGeneration)
@@ -126,9 +129,15 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
             OutboxHttpPeer(checkNotNull(peerUrl ?: lookupUrl), auth, lookupUrl)))
     }
     var relay: Job? = null
+    var sweeper: Job? = null
 
     try { Neton.run(args) {
         http { this.port = port }
+        if (sweepMillis > 0) onStart {
+            sweeper = CoroutineScope(Dispatchers.Default).launch {
+                retention.run(sweepMillis, limit = 1) { println("OUTBOX_RETENTION_SWEEP_FAILED") }
+            }
+        }
         if (peerUrl != null && httpTransport != null) onStart {
             val transport = if (witness == null) httpTransport else OutboxTransport { event ->
                 httpTransport.deliver(event)?.also { witness.decodedReceipt.complete(it.receiptId) }
@@ -151,7 +160,7 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
                     ctx.response.status = HttpStatus.UNAUTHORIZED
                     ctx.response.text("unauthorized")
                 } else try {
-                    ctx.response.text(OutboxRetention(db, writer).compactAcknowledged(ctx.request.text().toInt()).toString())
+                    ctx.response.text(retention.compactAcknowledged(ctx.request.text().toInt()).toString())
                 } catch (_: OutboxWriterUnavailable) {
                     ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
                     ctx.response.text("UNKNOWN")
@@ -363,5 +372,5 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
                 }
             }
         }
-    } } finally { runBlocking { relay?.cancelAndJoin(); httpClient?.close() } }
+    } } finally { runBlocking { sweeper?.cancelAndJoin(); relay?.cancelAndJoin(); httpClient?.close() } }
 }
