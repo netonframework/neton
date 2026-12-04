@@ -345,6 +345,27 @@ def expired_delivery_window(binary):
         expect(status, 200)
         expect(json.loads(audit)["decision"], "CONFLICT")
 
+        # Simulate a retention boundary while a management retry waits for its
+        # row. Keep the transport cutoff open to isolate the retention check.
+        retry_operation = ids["13"]
+        sql("UPDATE nd_outbox SET accept_until=:'until',execute_until=:'until' WHERE operation_id=:'id';",
+            until=expires+3600, id=retry_operation)
+        command = json.dumps(dict(operationId=retry_operation, commandId="retention-on-lock", expectedAttempts=attempt))
+        with ThreadPoolExecutor(1) as workers:
+            with hold_outbox_row(sql, retry_operation) as blocked:
+                pending = workers.submit(request, submission, "/outbox/recover", command, auth)
+                blocked(1)
+                sql("UPDATE nd_submission SET retention_until=floor(extract(epoch FROM clock_timestamp()))::bigint WHERE operation_id=:'id';",
+                    id=retry_operation)
+            decision = pending.result(timeout=8)
+        expect(decision[0], 200)
+        expect(json.loads(decision[1])["decision"], "CONFLICT")
+        expect(request(submission, "/outbox/recover", command, auth), decision)
+        expect(sql("SELECT delivery_state,replay_limit FROM nd_outbox WHERE operation_id=:'id';", id=retry_operation), "QUARANTINED|0")
+        expect(sql("SELECT count(*) FROM nd_outbox_recovery_history WHERE command_id='retention-on-lock' AND outcome='CONFLICT';"), "1")
+        sql("UPDATE nd_outbox SET accept_until=:'until',execute_until=:'until' WHERE operation_id=:'id';",
+            until=expires, id=retry_operation)
+
         # Retention can end while the peer is returning an otherwise matching proof.
         with ThreadPoolExecutor(1) as workers:
             pending = workers.submit(query, restarted, "11")

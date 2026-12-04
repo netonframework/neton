@@ -10,6 +10,15 @@ import neton.database.api.transactionIdentity
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
 
+internal fun outboxOperationKey(scope: OutboxScope, operationId: String) =
+    mapOf("namespace" to scope.namespace, "tenant" to scope.tenant, "caller" to scope.caller, "id" to operationId)
+
+// A row lock can outlive an eligibility decision. Read deadlines in a fresh statement after this lock.
+internal suspend fun DbContext.lockOutboxOperation(scope: OutboxScope, operationId: String): Boolean = fetchAll("""
+    SELECT 1 FROM nd_outbox WHERE namespace=:namespace AND tenant=:tenant AND caller_scope=:caller
+      AND operation_id=CAST(CAST(:id AS text) AS uuid) FOR UPDATE
+""".trimIndent(), outboxOperationKey(scope, operationId)).isNotEmpty()
+
 /** A local PostgreSQL writer gate. DbContext alone owns commit and rollback. */
 @OptIn(DbTransactionBridgeApi::class)
 internal class DurableTransactionBridge(private val db: DbContext, private val writer: OutboxWriter) {

@@ -20,12 +20,11 @@ class OutboxRecovery(private val db: DbContext, private val scope: OutboxScope, 
     suspend fun replay(command: OutboxRecoveryCommand, actor: String, authorize: suspend () -> Boolean): CommandReceipt {
         val digest = authorizedDigest(command, actor, authorize)
         return commands.executeGuarded(actor, command.commandId, digest, authorize, { gate.fenceManagementWrite() }) { receipt ->
-            val args = mapOf("id" to command.operationId, "ns" to scope.namespace, "tenant" to scope.tenant,
-                "caller" to scope.caller, "attempts" to command.expectedAttempts)
-            val updated = execute("""
+            val args = outboxOperationKey(scope, command.operationId) + ("attempts" to command.expectedAttempts)
+            val updated = if (!lockOutboxOperation(scope, command.operationId)) 0L else execute("""
                 UPDATE nd_outbox o SET delivery_state='READY',next_attempt_at=clock_timestamp(),replay_limit=o.attempts+1
                 FROM nd_submission s WHERE o.operation_id=CAST(CAST(:id AS text) AS uuid)
-                  AND o.namespace=:ns AND o.tenant=:tenant AND o.caller_scope=:caller
+                  AND o.namespace=:namespace AND o.tenant=:tenant AND o.caller_scope=:caller
                   AND s.operation_id=o.operation_id AND NOT s.details_compacted
                   AND s.retention_until>extract(epoch FROM clock_timestamp())
                   AND o.accept_until>extract(epoch FROM clock_timestamp())
@@ -33,7 +32,7 @@ class OutboxRecovery(private val db: DbContext, private val scope: OutboxScope, 
             """.trimIndent(), args)
             check(execute("""
                 INSERT INTO nd_outbox_recovery_audit(receipt_id,namespace,tenant,caller_scope,operation_id,expected_attempts,reason_code)
-                VALUES (CAST(CAST(:receipt AS text) AS uuid),:ns,:tenant,:caller,CAST(CAST(:id AS text) AS uuid),:attempts,:reason)
+                VALUES (CAST(CAST(:receipt AS text) AS uuid),:namespace,:tenant,:caller,CAST(CAST(:id AS text) AS uuid),:attempts,:reason)
             """.trimIndent(), args + mapOf("receipt" to receipt, "reason" to command.reasonCode)) == 1L)
             if (updated == 1L) CommandDecision.APPLIED else CommandDecision.CONFLICT
         }
