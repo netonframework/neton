@@ -11,7 +11,7 @@ kotlin {
     linuxArm64()
     mingwX64()
     sourceSets.commonMain.dependencies {
-        api(project(":neton-database"))
+        api(project(":neton-durable"))
         api(libs.kotlinx.serialization.json)
         implementation(libs.kotlinx.coroutines.core)
     }

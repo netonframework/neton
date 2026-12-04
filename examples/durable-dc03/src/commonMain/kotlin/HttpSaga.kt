@@ -20,7 +20,6 @@ import neton.durable.DeliveryConflict
 import neton.durable.DeliveryExpired
 import neton.durable.DeliveryIdentity
 import neton.durable.DeliveryReceipt
-import neton.durable.DurableCommands
 import neton.durable.DurableTimers
 import neton.durable.CommandDecision
 import neton.durable.CommandIdentityConflict
@@ -37,6 +36,8 @@ import neton.saga.ExternalReconciler
 import neton.saga.SagaStartReceipt
 import neton.saga.SagaStartScope
 import neton.saga.SagaStarts
+import neton.saga.SagaCancelCommand
+import neton.saga.SagaCancellation
 import neton.saga.SagaHandoffPlan
 import neton.saga.SagaCompensationMember
 import neton.saga.SagaSnapshotTransfer
@@ -70,7 +71,7 @@ internal class HttpSaga(private val db: DbContext, private val role: String, pri
     private val inbox = CommittedDelivery(db)
     private val compensation = CompensationStore(db)
     private val handoff = WholeSagaSnapshotHandoff(db, CheckoutSnapshot.serializer(), schemaVersion = 3)
-    private val commands = DurableCommands(db, CheckoutCancellationSnapshot.SCOPE)
+    private val cancellation = SagaCancellation(db, CheckoutCancellationSnapshot.SCOPE)
     private val timers = DurableTimers(db, "checkout-reconcile")
     private val starts = SagaStarts(db, SagaStartScope("checkout", "local", startCaller))
     private val leases = mutableMapOf<String, CompensationClaim.Acquired>()
@@ -158,11 +159,10 @@ internal class HttpSaga(private val db: DbContext, private val role: String, pri
 
     suspend fun cancel(saga: String, id: String, version: Int, reason: String, lookup: Boolean): CommandReceipt? {
         require(role == "coordinator" && saga.length == 32 && saga.all { it in "0123456789abcdef" } && reason.length in 1..256)
-        val digest = db.fetchAll("SELECT encode(sha256(convert_to(:input,'UTF8')),'hex') AS digest",
-            mapOf("input" to "cancel:v1:$saga:$version:$reason")).single().string("digest")
+        val command = SagaCancelCommand(saga, id, version, reason)
         val actor = CheckoutCancellationSnapshot.ACTOR
-        if (lookup) return commands.lookup(actor, id, digest) { true }
-        return commands.execute(actor, id, digest, { true }) {
+        if (lookup) return cancellation.findCancel(command, actor) { true }
+        return cancellation.cancel(command, actor, { true }) {
             val params = mapOf("id" to saga)
             val row = fetchAll("SELECT state,version,cancel_requested FROM saga_state WHERE id=:id FOR UPDATE", params).singleOrNull()
                 ?: throw CommandIdentityConflict()
@@ -172,7 +172,7 @@ internal class HttpSaga(private val db: DbContext, private val role: String, pri
             CheckoutCancellationSnapshot.bind(this, saga, id)
             val state = row.string("state")
             if (row.int("version") != version || row.boolean("cancel_requested") || state !in setOf("RESERVING", "CHARGING"))
-                return@execute CommandDecision.CONFLICT
+                return@cancel CommandDecision.CONFLICT
             val action = if (state == "RESERVING") "reserve" else "charge"
             val pending = fetchAll("SELECT wire,attempted FROM saga_queue WHERE message_id=:id", mapOf("id" to "$saga:$action:command")).single()
             val attempted = pending.boolean("attempted")

@@ -102,9 +102,25 @@ def run(binary, mode):
                 try:
                     cancel = f"{saga}|cancel-01|0|client requested cancellation"
                     expect(call("cancel", cancel), (403, b"FORBIDDEN"))
+                    raw = cancel.encode()
+                    with socket.create_connection(("127.0.0.1", port), timeout=5) as conn:
+                        head = (f"POST /saga/cancel HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {operator}\r\n"
+                                f"Content-Length: {len(raw)}\r\nConnection: close\r\n\r\n").encode()
+                        conn.sendall(head + raw)
+                        until = time.monotonic() + 5
+                        while not (committed := ledger("""
+                            SELECT receipt_id::text FROM nd_management_command WHERE command_id='cancel-01' AND outcome='APPLIED';
+                        """)):
+                            assert time.monotonic() < until, "cancellation did not commit before the reply was abandoned"
+                            time.sleep(.025)
                     status, receipt = call("cancel", cancel, operator)
                     expect(status, 200)
-                    expect(json.loads(receipt)["decision"], "APPLIED")
+                    expect(json.loads(receipt), {"receiptId": committed, "decision": "APPLIED"})
+                    expect(ledger("""
+                        SELECT c.digest=encode(sha256(convert_to(:'input','UTF8')),'hex'),count(a.*)
+                        FROM nd_management_command c JOIN nd_management_audit a USING(receipt_id)
+                        WHERE c.command_id='cancel-01' GROUP BY c.digest;
+                    """, input=f"cancel:v1:{saga}:0:client requested cancellation"), "t|1")
                     expect(call("cancel", cancel, operator), (200, receipt))
                     expect(call("cancel", cancel + " changed", operator), (409, b"ID_CONFLICT"))
                     expect(state(), "RESERVING|1|t")

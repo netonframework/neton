@@ -38,6 +38,14 @@ External participants can supply an `ExternalOutcomeQuery` and an operation/evid
 binder. A missing or mismatched result cannot authorize execution. Authority
 authentication and evidence validation are part of the adapter contract.
 
+`SagaCancellation` uses Durable's management-command tables; apply Durable V006
+before enabling it. Use a stable command scope for the authorized workflow domain
+and pass the actor from trusted authentication. The application callback checks
+the expected checkpoint version and persists the cancellation intent in the supplied
+transaction. It must not call a remote participant. `findCancel` re-authorizes and
+uses the original command inputs to recover the receipt without rerunning the callback.
+The receipt confirms the local decision, not compensation or workflow completion.
+
 V004/V005 support an explicitly operated, one-way handoff to a uniquely named target.
 The persisted drain intent disallows new claims and renewal. A current worker can
 finish within its original lease. An expired worker is fenced and its attempt remains
