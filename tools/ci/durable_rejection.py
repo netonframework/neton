@@ -28,6 +28,15 @@ def run(binary):
             $$;
             CREATE TRIGGER witness_business_write AFTER UPDATE ON ledger
                 FOR EACH ROW EXECUTE FUNCTION witness_business_write();
+            CREATE SEQUENCE observed_claim_scans;
+            CREATE FUNCTION witness_claim_scan() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                PERFORM nextval('observed_claim_scans');
+                RETURN NULL;
+            END;
+            $$;
+            CREATE TRIGGER witness_claim_scan BEFORE UPDATE OF owner_token ON nd_async_inbox
+                FOR EACH STATEMENT EXECUTE FUNCTION witness_claim_scan();
             CREATE FUNCTION hold_failure_commit() RETURNS trigger LANGUAGE plpgsql AS $$
             BEGIN
                 IF NEW.rejection IS NOT NULL THEN
@@ -55,8 +64,8 @@ def run(binary):
 
         worker, port = boot()
 
-        def call(path, message=wire):
-            return request(port, f"/async/{path}", message, auth)
+        def call(path, message=wire, *, instance=None):
+            return request(port if instance is None else instance, f"/async/{path}", message, auth)
 
         with hold_table(sql, "result_gate") as blocked:
             status, ack = call("accept")
@@ -68,6 +77,19 @@ def run(binary):
             token = sql("SELECT owner_token::text FROM nd_async_inbox;")
             if not token:
                 raise AssertionError("rejection does not have a persisted claim")
+
+            competitor, other_port = boot()
+            scans = int(sql("SELECT last_value FROM observed_claim_scans;"))
+            # The first processor is blocked in its rejection update, so any new
+            # claim scans are from the second process, not a readiness assumption.
+            until = time.monotonic() + 5
+            while int(sql("SELECT last_value FROM observed_claim_scans;")) < scans + 2:
+                assert time.monotonic() < until, "second process never attempted to claim"
+                time.sleep(.025)
+            expect(call("result", instance=other_port), (202, ack))
+            expect(call("accept", instance=other_port), (202, ack))
+            expect(sql("SELECT owner_token::text FROM nd_async_inbox;"), token)
+            expect(sql("SELECT last_value FROM observed_business_write;"), "1")
             worker.kill()
             worker.wait(timeout=5)
         expect(sql("SELECT rejection IS NULL,owner_token::text FROM nd_async_inbox;"), f"t|{token}")
@@ -87,6 +109,8 @@ def run(binary):
             time.sleep(.03)
         expect(json.loads(response), dict(json.loads(ack), state="FAILED", rejection="CREDIT_POLICY"))
         expect(call("accept"), (200, response))
+        expect(call("result", instance=other_port), (200, response))
+        expect(competitor.poll(), None)
         expect(call("accept", body(14)), (409, b"ID_CONFLICT"))
         expect(sql("SELECT rejection,owner_token IS NULL FROM nd_async_inbox;"), "CREDIT_POLICY|t")
         alias = body(13, "rejected-alias")
@@ -99,7 +123,7 @@ def run(binary):
         expect(call("result", alias), alias_reply)
         expect(sql("SELECT last_value FROM observed_business_write;"), "2")
         expect(sql("SELECT balance,applies FROM ledger;"), "0|0")
-        print("DC-24 PASS: confirmed write rolled back, failure commit killed, restart recovers one stable FAILED receipt")
+        print("DC-24 PASS: competing process sees RECEIVED, killed failure commit recovers one stable FAILED receipt")
 
 
 if __name__ == "__main__":
