@@ -456,6 +456,97 @@ def interrupted_schema_upgrade(binary):
         print("DC-27 payload subset PASS: interrupted and rolled-back V023 never enables readers; forward retry preserves key, reference and bytes")
 
 
+def legacy_payload_writer_fence(binary):
+    with ExitStack() as stack:
+        legacy = "dc27_" + uuid.uuid4().hex
+        password = secrets.token_hex(32)
+
+        def role_sql(statement):
+            return subprocess.run(["psql", "-Xqw", "-h", "127.0.0.1", "-d", "postgres", "-v", "ON_ERROR_STOP=1",
+                                   "-v", f"legacy={legacy}"], input=statement, text=True, check=True, timeout=10)
+
+        # No shared role or database is modified; drop the disposable database before dropping its role.
+        role_sql(f"CREATE ROLE :\"legacy\" LOGIN PASSWORD '{password}';")
+        stack.callback(role_sql, 'DROP ROLE :"legacy";')
+        uri, sql = stack.enter_context(database("payload", payload_quarantine=False))
+        config, _, seed_object = minio(stack, fault_writer=True)
+        key = str(uuid.uuid4())
+        sql("""INSERT INTO nd_payload(tenant,object_key,upload_until,retain_until,state,digest)
+               VALUES ('local', :'key', clock_timestamp(), clock_timestamp()+interval '1 hour',
+                       'LIVE', encode(sha256(convert_to('legacy-owned','UTF8')),'hex'));
+               INSERT INTO nd_payload_ref VALUES ('local', :'key', 'owner');
+               GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO :"legacy";""",
+            key=key, legacy=legacy)
+        seed_object(key, b"legacy-owned")
+        psql = ["psql", "-XqAtw", "-h", "127.0.0.1", "-d", sql("SELECT current_database();")]
+        env = dict(os.environ, PGUSER=legacy, PGPASSWORD=password, PGCONNECT_TIMEOUT="5")
+        fence = (ROOT / "neton-durable/sql/postgresql/maintenance/fence_legacy_payload_role.sql").read_text()
+
+        # An indirect column grant cannot silently leave a writer active. Failure rolls back direct revocation too.
+        sql('GRANT UPDATE(digest) ON nd_payload TO PUBLIC;')
+        rejected = subprocess.run([*psql, "-v", "ON_ERROR_STOP=1", "-v", f"legacy_payload_role={legacy}"],
+                                  input=fence, capture_output=True, text=True, timeout=10)
+        expect(rejected.returncode, 3)
+        if "legacy payload role retains write privileges on public.nd_payload" not in rejected.stderr:
+            raise AssertionError(f"wrong privilege fence rejection: {rejected.stderr}")
+        expect(sql("SELECT has_table_privilege(:'legacy','nd_payload','UPDATE');", legacy=legacy), "t")
+        sql('REVOKE UPDATE(digest) ON nd_payload FROM PUBLIC;')
+
+        with subprocess.Popen(psql, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              text=True, env=env) as old:
+            try:
+                old.stdin.write("BEGIN;\nSET LOCAL statement_timeout='5s';\n"
+                                "UPDATE nd_payload SET retain_until=retain_until+interval '1 hour';\nSELECT pg_backend_pid();\n")
+                old.stdin.flush()
+                pid = int(old.stdout.readline())
+                with ThreadPoolExecutor(2) as pool:
+                    cutover = pool.submit(sql, fence, legacy_payload_role=legacy)
+                    try:
+                        deadline = time.monotonic() + 3
+                        while sql("""SELECT count(*) FROM pg_stat_activity WHERE datname=current_database()
+                                     AND :'pid'::int=ANY(pg_blocking_pids(pid));""", pid=pid) != "1":
+                            if cutover.done() or time.monotonic() >= deadline:
+                                raise AssertionError("privilege fence did not wait for admitted legacy transaction")
+                            time.sleep(.02)
+                        queued_name = "dc27-queued-" + legacy
+                        queued = pool.submit(subprocess.run, [*psql, "-v", "ON_ERROR_STOP=1"],
+                            input="\\set VERBOSITY verbose\nUPDATE nd_payload SET digest='queued';\n",
+                            capture_output=True, text=True, env=dict(env, PGAPPNAME=queued_name), timeout=8)
+                        while sql("""SELECT count(*) FROM pg_stat_activity a JOIN pg_stat_activity f
+                                     ON f.pid=ANY(pg_blocking_pids(a.pid))
+                                     WHERE a.datname=current_database() AND a.application_name=:'name'
+                                       AND f.query LIKE 'LOCK TABLE public.nd_payload,%';""", name=queued_name) != "1":
+                            if queued.done() or time.monotonic() >= deadline:
+                                raise AssertionError("new legacy write did not queue behind the privilege fence")
+                            time.sleep(.02)
+                    finally:
+                        old.stdin.write("COMMIT;\n")
+                        old.stdin.flush()
+                    cutover.result(timeout=7)
+                    denied = queued.result(timeout=7)
+                    expect(denied.returncode, 3)
+                    expect(denied.stderr.count("42501:"), 1)
+
+                probes = ("\\set VERBOSITY verbose\nUPDATE nd_payload SET digest='changed';\n"
+                          "DELETE FROM nd_payload_ref;\nDELETE FROM nd_payload_reader;\n")
+                _, stderr = old.communicate(probes, timeout=5)
+                expect(stderr.count("42501:"), 3)
+                restarted = subprocess.run(psql, input=probes, capture_output=True, text=True, env=env, timeout=5)
+                expect(restarted.stderr.count("42501:"), 3)
+            finally:
+                if old.poll() is None:
+                    old.kill()
+                    old.wait(timeout=5)
+
+        sql(fence, legacy_payload_role=legacy)
+        sql("BEGIN;\n" + (ROOT / "neton-durable/sql/postgresql/V023__payload_quarantine.sql").read_text() + "\nCOMMIT;")
+        auth = secrets.token_hex(32)
+        _, port = start(stack, binary, "payload", uri, auth, payload=config)
+        expect(request(port, "/payload/read", f"{key}|owner|{uuid.uuid4()}", auth), (200, b"legacy-owned"))
+        expect(sql("SELECT object_key,owner FROM nd_payload_ref;"), f"{key}|owner")
+        print("DC-27 payload fence PASS: admitted transaction drains; queued, pooled and reconnected legacy sessions cannot write")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
@@ -464,3 +555,4 @@ if __name__ == "__main__":
     recovery(binary)
     recover_read_and_integrity(binary)
     interrupted_schema_upgrade(binary)
+    legacy_payload_writer_fence(binary)
