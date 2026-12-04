@@ -13,7 +13,7 @@ from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from durable_dc03 import database, expect, hold_table, request, start, stop
+from durable_dc03 import database, expect, hold_outbox_row, hold_table, request, start, stop
 
 
 def migrate_recovery_history(stack, binary, token, send_uri, send_sql, sender, receipts):
@@ -252,6 +252,7 @@ def expired_delivery_window(binary):
         original_wires = {}
         sent = []
         confirmed = {}
+        wrong_proof = False
 
         class Peer(BaseHTTPRequestHandler):
             def log_message(self, *_):
@@ -278,6 +279,10 @@ def expired_delivery_window(binary):
                 if status == 200 and payload == "11":
                     delayed.set()
                     expect(release.wait(8), True)
+                    if wrong_proof:
+                        bad = json.loads(reply)
+                        bad["identity"]["requestDigest"] = "0" * 64
+                        reply = json.dumps(bad).encode()
                 self.send_response(status)
                 self.send_header("Content-Length", str(len(reply)))
                 self.end_headers()
@@ -350,6 +355,20 @@ def expired_delivery_window(binary):
             finally:
                 release.set()
             expect(pending.result(timeout=8), (200, b"UNKNOWN"))
+
+        # Now let an unmatching proof reach the write transaction while retention
+        # is still valid. Its Outbox row lock must not authorize a stale snapshot.
+        wrong_proof = True
+        sql("UPDATE nd_submission SET retention_until=:'retain' WHERE operation_id=:'id';",
+            retain=expires+3600, id=ids["11"])
+        with ThreadPoolExecutor(1) as workers:
+            with hold_outbox_row(sql, ids["11"]) as blocked:
+                pending = workers.submit(query, restarted, "11")
+                blocked(1)
+                sql("UPDATE nd_submission SET retention_until=floor(extract(epoch FROM clock_timestamp()))::bigint WHERE operation_id=:'id';",
+                    id=ids["11"])
+            expect(pending.result(timeout=8), (200, b"UNKNOWN"))
+        expect(sql("SELECT evidence_conflict IS NULL FROM nd_outbox WHERE operation_id=:'id';", id=ids["11"]), "t")
         expect(request(restarted, "/outbox/submit", bodies["11"], auth), (409, b"EXPIRED"))
         renewed = json.dumps(dict(json.loads(bodies["11"]), deadline=expires+300))
         expect(request(restarted, "/outbox/submit", renewed, auth), (409, b"CONFLICT"))

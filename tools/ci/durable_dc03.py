@@ -129,6 +129,11 @@ def hold_payload_reader(sql, key, token):
                               f"AND token='{uuid.UUID(token)}' FOR UPDATE;", "payload reader row")
 
 
+def hold_outbox_row(sql, operation):
+    return _hold_fixture_lock(sql, f"SELECT pg_backend_pid() FROM nd_outbox "
+                              f"WHERE operation_id='{uuid.UUID(operation)}' FOR UPDATE;", "Outbox row")
+
+
 @contextmanager
 def _hold_fixture_lock(sql, query, label):
     locker = subprocess.Popen(["psql", "-XqAtw", "-h", "127.0.0.1", "-d", sql("SELECT current_database();")],

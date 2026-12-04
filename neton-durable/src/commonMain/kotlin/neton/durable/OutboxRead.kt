@@ -99,7 +99,7 @@ internal class OutboxReader(private val db: DbContext, private val bridge: Durab
         checkBoundary(operationId)
         if (!access.allowed(scope, operationId)) return OutboxHandoffReconciliation.FORBIDDEN
         val event = try {
-            evidenceFence(restoredOnly) { delivery(operationId, lock = false)?.outboxEvent(this) }
+            evidenceFence(restoredOnly) { delivery(operationId)?.outboxEvent(this) }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
@@ -117,16 +117,21 @@ internal class OutboxReader(private val db: DbContext, private val bridge: Durab
         if (!access.allowed(scope, operationId)) return OutboxHandoffReconciliation.FORBIDDEN
         return try {
             evidenceFence(restoredOnly) {
-                val current = delivery(operationId, lock = true) ?: return@evidenceFence OutboxHandoffReconciliation.UNKNOWN
+                if (!lockDelivery(operationId)) return@evidenceFence OutboxHandoffReconciliation.UNKNOWN
+                val current = delivery(operationId) ?: return@evidenceFence OutboxHandoffReconciliation.UNKNOWN
                 if (current.outboxEvent(this) != event) return@evidenceFence OutboxHandoffReconciliation.CONFLICT
                 val receiptId = current.stringOrNull("receipt_id")
                 val matches = proof.confirmsHandoff(event.identity)
                 if (!matches || (receiptId != null && receiptId != proof.receiptId)) {
-                    execute("""
+                    val recorded = execute("""
                         UPDATE nd_outbox SET evidence_conflict=encode(sha256(convert_to(:fingerprint,'UTF8')),'hex')
                         WHERE message_id=CAST(CAST(:message AS text) AS uuid) AND evidence_conflict IS NULL
+                        AND EXISTS (SELECT 1 FROM nd_submission s WHERE s.operation_id=nd_outbox.operation_id
+                          AND NOT s.details_compacted AND s.retention_until>extract(epoch FROM clock_timestamp()))
                     """.trimIndent(), mapOf("message" to event.identity.messageId, "fingerprint" to
                         (if (matches) "receipt:" else "identity:") + proof.receiptId.filter { it in '!'..'~' }.take(128)))
+                    if (recorded == 0L && delivery(operationId) == null)
+                        return@evidenceFence OutboxHandoffReconciliation.UNKNOWN
                     return@evidenceFence OutboxHandoffReconciliation.CONFLICT
                 }
                 if (receiptId != null) return@evidenceFence OutboxHandoffReconciliation.ALREADY_APPLIED
@@ -149,7 +154,13 @@ internal class OutboxReader(private val db: DbContext, private val bridge: Durab
     private suspend fun <T> evidenceFence(restoredOnly: Boolean, block: suspend DbContext.() -> T): T =
         if (restoredOnly) bridge.restoredEvidence(block) else bridge.settleEvidence(block)
 
-    private suspend fun DbContext.delivery(operationId: String, lock: Boolean): Row? = fetchAll("""
+    // A row lock can outlive the validity observed by the locking statement.
+    private suspend fun DbContext.lockDelivery(operationId: String): Boolean = fetchAll("""
+        SELECT 1 FROM nd_outbox WHERE namespace=:namespace AND tenant=:tenant AND caller_scope=:caller
+          AND operation_id=CAST(CAST(:id AS text) AS uuid) FOR UPDATE
+    """.trimIndent(), deliveryKey(operationId)).isNotEmpty()
+
+    private suspend fun DbContext.delivery(operationId: String): Row? = fetchAll("""
         SELECT o.namespace,o.tenant,o.caller_scope,o.target_id,o.message_id::text AS message_id,
           o.operation_id::text AS operation_id,o.destination,o.subscription_version,o.operation_type,o.schema_version,
           o.payload,o.accept_until,o.execute_until,o.receipt_id
@@ -157,9 +168,10 @@ internal class OutboxReader(private val db: DbContext, private val bridge: Durab
         WHERE o.namespace=:namespace AND o.tenant=:tenant AND o.caller_scope=:caller
           AND o.operation_id=CAST(CAST(:id AS text) AS uuid) AND NOT s.details_compacted
           AND s.retention_until>extract(epoch FROM clock_timestamp())
-        ${if (lock) "FOR UPDATE OF o" else ""}
-    """.trimIndent(), mapOf("namespace" to scope.namespace, "tenant" to scope.tenant,
-        "caller" to scope.caller, "id" to operationId)).singleOrNull()
+    """.trimIndent(), deliveryKey(operationId)).singleOrNull()
+
+    private fun deliveryKey(operationId: String) =
+        mapOf("namespace" to scope.namespace, "tenant" to scope.tenant, "caller" to scope.caller, "id" to operationId)
 
     private suspend fun pollUntil(operationId: String, budget: Long, clock: kotlin.time.TimeMark,
         access: OutboxReadAccess): OutboxOperationStatus {
