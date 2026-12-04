@@ -9,6 +9,10 @@ import kotlin.time.TimeSource
 
 data class PayloadUpload(val key: String, val token: String)
 class PayloadLeaseExpired : IllegalStateException("Payload read lease expired")
+enum class PayloadIntegrityProblem { MISSING, DIGEST_MISMATCH }
+
+/** Throw from a verified read only on definitive loss or corruption, not on ambiguous storage errors. */
+class PayloadIntegrityFailure(val problem: PayloadIntegrityProblem) : IllegalStateException(problem.name)
 
 /** Used only during the read callback, sequentially. Check again before I/O if the callback has suspended. */
 class PayloadReadLease internal constructor(private val check: () -> Unit, private val extend: suspend () -> Unit) {
@@ -93,7 +97,8 @@ class PayloadCatalog(private val db: DbContext, internal val tenant: String) {
     /** Join the owner transaction. The caller must lock the authorized owner before touching the payload. */
     suspend fun attach(objectKey: String, owner: String): Boolean {
         check(db.inTransaction())
-        if (lock(objectKey)?.string("state") !in setOf("STAGED", "LIVE")) return false
+        val row = lock(objectKey) ?: return false
+        if (row.string("state") !in setOf("STAGED", "LIVE") || row.integrityProblem() != null) return false
         db.execute("INSERT INTO nd_payload_ref(tenant,object_key,owner) VALUES (:tenant,CAST(:key AS uuid),:owner) ON CONFLICT DO NOTHING",
             key(objectKey) + ("owner" to owner))
         db.execute("UPDATE nd_payload SET state='LIVE' WHERE $predicate AND state='STAGED'", key(objectKey))
@@ -130,6 +135,7 @@ class PayloadCatalog(private val db: DbContext, internal val tenant: String) {
             val params = key(objectKey)
             if (fetchAll("SELECT 1 FROM nd_payload_ref WHERE $predicate AND owner=:owner",
                     params + ("owner" to owner)).isEmpty()) return@transaction null
+            row.requireHealthy()
             if (execute("""
                 WITH now AS (SELECT clock_timestamp() AS ts)
                 INSERT INTO nd_payload_reader(tenant,object_key,token,expires_at,hard_until)
@@ -148,7 +154,9 @@ class PayloadCatalog(private val db: DbContext, internal val tenant: String) {
         outsideTransaction()
         require(leaseMillis in 1..30_000 && hardMillis in leaseMillis..120_000)
         return db.transaction {
-            if (lock(objectKey)?.string("state") != "LIVE" || !hasReference(objectKey, owner)) return@transaction false
+            val row = lock(objectKey) ?: return@transaction false
+            if (row.string("state") != "LIVE" || !hasReference(objectKey, owner)) return@transaction false
+            row.requireHealthy()
             execute("""
                 WITH now AS (SELECT clock_timestamp() AS ts)
                 INSERT INTO nd_payload_reader(tenant,object_key,token,expires_at,hard_until,reserved_owner,available)
@@ -171,6 +179,7 @@ class PayloadCatalog(private val db: DbContext, internal val tenant: String) {
         val proven = db.transaction {
             val row = lock(objectKey) ?: return@transaction null
             if (row.string("state") != "LIVE" || !hasReference(objectKey, owner)) return@transaction null
+            row.requireHealthy()
             val claimed = fetchAll("""
                 WITH now AS (SELECT clock_timestamp() AS ts)
                 UPDATE nd_payload_reader SET available=false,version=version+1 FROM now
@@ -192,6 +201,8 @@ class PayloadCatalog(private val db: DbContext, internal val tenant: String) {
         var budget = initialBudget
         var version = initialVersion
         var callbackActive = true
+        var observed: PayloadIntegrityFailure? = null
+        var quarantined: PayloadIntegrityProblem?
         fun requireTime() { if (started.elapsedNow() >= budget.milliseconds) throw PayloadLeaseExpired() }
         fun requireLive() {
             if (!callbackActive) throw PayloadLeaseExpired()
@@ -204,7 +215,7 @@ class PayloadCatalog(private val db: DbContext, internal val tenant: String) {
                 started = TimeSource.Monotonic.markNow()
                 budget = 0 // Unknown or rejected renewal cannot authorize delivery, even if the callback catches the failure.
                 budget = db.transaction {
-                    lock(objectKey) ?: error("Missing payload")
+                    (lock(objectKey) ?: error("Missing payload")).requireHealthy()
                     fetchAll("""
                         WITH now AS (SELECT clock_timestamp() AS ts)
                         UPDATE nd_payload_reader SET version=version+1,
@@ -217,15 +228,24 @@ class PayloadCatalog(private val db: DbContext, internal val tenant: String) {
                 version++
                 requireLive()
             })
+        } catch (failure: PayloadIntegrityFailure) {
+            observed = failure
+            throw failure
         } finally {
             callbackActive = false
             // On cancellation or an unknown release the lease stops protecting the object at its fixed expiry.
-            db.transaction {
-                lock(objectKey)
+            quarantined = db.transaction {
+                val row = lock(objectKey)
+                observed?.let { failure ->
+                    execute("UPDATE nd_payload SET integrity_problem=:problem WHERE $predicate AND state='LIVE' AND digest=:digest AND integrity_problem IS NULL",
+                        key(objectKey) + mapOf("problem" to failure.problem.name, "digest" to digest))
+                }
                 execute("DELETE FROM nd_payload_reader WHERE $predicate AND token=CAST(:token AS uuid) AND version=:version",
                     params + ("version" to version))
+                row?.integrityProblem()
             }
         }
+        quarantined?.let { throw PayloadIntegrityFailure(it) }
         requireTime()
         return result
     }
@@ -235,6 +255,7 @@ class PayloadCatalog(private val db: DbContext, internal val tenant: String) {
         outsideTransaction()
         val proof = db.transaction {
             val row = lock(objectKey) ?: return@transaction null
+            if (row.integrityProblem() != null) return@transaction null
             if (row.long("finalized") == 1L) return@transaction "FINAL"
             val state = row.string("state")
             val params = key(objectKey)
@@ -260,7 +281,7 @@ class PayloadCatalog(private val db: DbContext, internal val tenant: String) {
         require(limit in 1..100 && retryMillis in 100..60_000)
         val batch = db.fetchAll("""
             WITH due AS (
-                SELECT object_key FROM nd_payload WHERE tenant=:tenant AND NOT cleanup_final
+                SELECT object_key FROM nd_payload WHERE tenant=:tenant AND NOT cleanup_final AND integrity_problem IS NULL
                   AND next_cleanup_at<=clock_timestamp() AND retain_until<=clock_timestamp() AND upload_until<=clock_timestamp()
                   AND NOT EXISTS (SELECT 1 FROM nd_payload_ref r WHERE r.tenant=:tenant AND r.object_key=nd_payload.object_key)
                 ORDER BY next_cleanup_at, object_key LIMIT :limit FOR UPDATE SKIP LOCKED
@@ -274,7 +295,13 @@ class PayloadCatalog(private val db: DbContext, internal val tenant: String) {
     private fun key(objectKey: String) = mapOf("tenant" to tenant, "key" to objectKey)
 
     private suspend fun lock(objectKey: String): Row? = db.fetchAll(
-        "SELECT state,digest,upload_phase,cleanup_final::int::bigint AS finalized FROM nd_payload WHERE $predicate FOR UPDATE", key(objectKey)).singleOrNull()
+        "SELECT state,digest,upload_phase,integrity_problem,cleanup_final::int::bigint AS finalized FROM nd_payload WHERE $predicate FOR UPDATE", key(objectKey)).singleOrNull()
+
+    private fun Row.integrityProblem(): PayloadIntegrityProblem? = stringOrNull("integrity_problem")?.let(PayloadIntegrityProblem::valueOf)
+
+    private fun Row.requireHealthy() {
+        integrityProblem()?.let { throw PayloadIntegrityFailure(it) }
+    }
 
     internal suspend fun outsideTransaction() {
         check(!db.inTransaction()) { "Payload I/O requires its own transaction boundary" }

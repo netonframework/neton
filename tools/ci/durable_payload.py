@@ -363,11 +363,36 @@ def recover_read_and_integrity(binary):
         overwrite(key, b"tampered in disposable MinIO")
         envelope = f"{key}|owner|{uuid.uuid4()}"
         expect(call("prepare-read", envelope), (200, b"PREPARED"))
-        status, response = call("read-prepared", envelope)
-        expect(status, 500)
-        if b"tampered" in response:
-            raise AssertionError("bad payload was returned to the application")
+        expect(call("read-prepared", envelope), (503, b"PAYLOAD_UNAVAILABLE:DIGEST_MISMATCH"))
         expect(sql("SELECT count(*) FROM nd_payload_reader;"), "0")
+        expect(sql("SELECT integrity_problem FROM nd_payload WHERE object_key=:'key';", key=key), "DIGEST_MISMATCH")
+
+        missing, upload = begin()
+        expect(call("managed-put", f"{missing}|{upload}|immutable"), (200, b"STORED"))
+        expect(call("stage", f"{missing}|{upload}"), (200, b"STAGED"))
+        expect(call("attach", f"{missing}|owner"), (200, b"ATTACHED"))
+        expire(missing)
+        overwrite(missing, None)
+        expect(exists(missing), False)
+        expect(call("read", f"{missing}|unknown|{uuid.uuid4()}"), (409, b"REFUSED"))
+        expect(call("read", f"{missing}|owner|{uuid.uuid4()}"), (503, b"PAYLOAD_UNAVAILABLE:MISSING"))
+        expect(sql("SELECT state,integrity_problem FROM nd_payload WHERE object_key=:'key';", key=missing), "LIVE|MISSING")
+        expect(sql("SELECT owner FROM nd_payload_ref WHERE object_key=:'key';", key=missing), "owner")
+        expect(sql("SELECT count(*) FROM nd_payload_reader;"), "0")
+        expect(call("collect", missing), (409, b"REFUSED"))
+
+        stop(worker)
+        worker, port = boot()
+        # An operational reappearance must not undo the durable decision or permit another GET.
+        overwrite(missing, b"immutable")
+        with hold_table(sql, "payload_read_gate"):
+            expect(call("read", f"{missing}|owner|{uuid.uuid4()}"), (503, b"PAYLOAD_UNAVAILABLE:MISSING"))
+            expect(call("prepare-read", f"{missing}|owner|{uuid.uuid4()}"), (503, b"PAYLOAD_UNAVAILABLE:MISSING"))
+        expect(call("read", f"{missing}|unknown|{uuid.uuid4()}"), (409, b"REFUSED"))
+        expect(call("attach", f"{missing}|owner"), (409, b"REFUSED"))
+        expect(call("detach", f"{missing}|owner"), (200, b"DETACHED"))
+        expect(call("collect", missing), (409, b"REFUSED"))
+        expect(exists(missing), True)
 
         orphan, upload = begin()
         expect(call("managed-put", f"{orphan}|{upload}|orphan"), (200, b"STORED"))
@@ -377,7 +402,7 @@ def recover_read_and_integrity(binary):
         expire(orphan)
         expect(call("collect", orphan), (200, b"DELETED"))
         expect(exists(orphan), False)
-        print("Payload DC-43/DC-19 PASS: lost reservation ACK, single GET, expired read blocked, tamper rejected and orphan swept")
+        print("Payload DC-43/DC-19 PASS: lost reservation ACK, expired read blocked, missing/corrupt objects isolated across restart, orphan swept")
 
 
 if __name__ == "__main__":

@@ -14,6 +14,8 @@ import neton.database.api.DbContext
 import neton.durable.MigrationBatchConflict
 import neton.durable.MigrationPayloadCopyRejected
 import neton.durable.PayloadCatalog
+import neton.durable.PayloadIntegrityFailure
+import neton.durable.PayloadIntegrityProblem
 import neton.durable.PayloadLeaseExpired
 import neton.durable.PayloadUpload
 import neton.http.client.HttpClient
@@ -24,6 +26,7 @@ import neton.routing.post
 import neton.routing.routing
 import neton.storage.SourceConfig
 import neton.storage.StorageOperatorFactory
+import neton.storage.StorageNotFoundException
 import neton.storage.WriteOptions
 
 internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: DbContext, auto: Boolean,
@@ -42,6 +45,16 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
 
     suspend fun digest(payload: String) = db.fetchAll("SELECT encode(sha256(convert_to(:payload, 'UTF8')), 'hex') AS digest",
         mapOf("payload" to payload)).single().string("digest")
+
+    suspend fun readVerified(key: String, expected: String): String {
+        val bytes = try { storage.read(key) } catch (_: StorageNotFoundException) {
+            throw PayloadIntegrityFailure(PayloadIntegrityProblem.MISSING)
+        }
+        val actual = db.fetchAll("SELECT encode(sha256(decode(:hex,'hex')), 'hex') AS digest",
+            mapOf("hex" to bytes.toHexString())).single().string("digest")
+        if (actual != expected) throw PayloadIntegrityFailure(PayloadIntegrityProblem.DIGEST_MISMATCH)
+        return bytes.decodeToString(throwOnInvalidSequence = true)
+    }
 
     try {
         val migration = getEnv("DC03_PAYLOAD_TARGET_ENDPOINT")?.let { endpoint ->
@@ -76,6 +89,7 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
                             catch (_: MigrationBatchConflict) { null }
                             catch (_: MigrationPayloadCopyRejected) { null }
                             catch (_: MigrationPayloadCopyRejectedForFixture) { null }
+                            catch (_: PayloadIntegrityFailure) { null }
                             catch (_: PayloadLeaseExpired) { null }
                             catch (_: IllegalArgumentException) { null }
                             if (result == null) ctx.response.status = HttpStatus.CONFLICT
@@ -133,9 +147,7 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
                                     renew()
                                 }
                                 db.fetchAll("SELECT id FROM payload_read_gate WHERE id=1 FOR UPDATE")
-                                val bytes = storage.read(objectKey).decodeToString(throwOnInvalidSequence = true)
-                                check(digest(bytes) == expected)
-                                bytes
+                                readVerified(objectKey, expected)
                             }
                             "prepare-read", "prepare-read-short" -> if (catalog.prepareRead(key, fields[1], fields[2],
                                     if (op == "prepare-read-short") 2_000 else 8_000, 30_000)) {
@@ -147,12 +159,15 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
                                 lease.checkLive()
                                 db.execute("INSERT INTO fixture_verified_get(object_key) VALUES (CAST(:key AS uuid))", mapOf("key" to objectKey))
                                 lease.checkLive()
-                                val bytes = storage.read(objectKey).decodeToString(throwOnInvalidSequence = true)
-                                check(digest(bytes) == expected)
-                                bytes
+                                readVerified(objectKey, expected)
                             }
                             else -> if (catalog.collect(key, ::delete)) "DELETED" else null
                         } } catch (_: PayloadLeaseExpired) { null }
+                        catch (failure: PayloadIntegrityFailure) {
+                            ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                            ctx.response.text("PAYLOAD_UNAVAILABLE:${failure.problem.name}")
+                            return@post null
+                        }
                         if (response == null) ctx.response.status = HttpStatus.CONFLICT
                         ctx.response.text(response ?: "REFUSED")
                     }

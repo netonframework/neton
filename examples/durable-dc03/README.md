@@ -52,3 +52,9 @@ Workflow definition versioning, general external evidence providers and cleanup
 remain outside this example.
 Loopback credentials are not a production transport security configuration. No broker or release publication
 is required.
+
+## External Payload Integrity
+
+Apply Durable PostgreSQL migration `V023__payload_quarantine.sql` before starting payload readers or collectors. Drain older payload workers before enabling quarantine; they do not recognize its marker. A read callback should report `PayloadIntegrityFailure` only for a definitive missing immutable object or verified digest mismatch. Timeouts and unknown storage responses are not proof of corruption.
+
+Quarantine preserves the catalog key and existing references and blocks new reads, attachments and automatic collection. An object reappearing at the same key does not clear quarantine. This fixture deliberately provides no automatic unquarantine operation.

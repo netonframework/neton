@@ -64,6 +64,7 @@ def database(role):
             sql((ROOT / "neton-durable/sql/postgresql/V003__payload_catalog.sql").read_text())
             sql((ROOT / "neton-durable/sql/postgresql/V004__payload_recovery.sql").read_text())
             sql((ROOT / "neton-durable/sql/postgresql/V008__payload_read_reservation.sql").read_text())
+            sql((ROOT / "neton-durable/sql/postgresql/V023__payload_quarantine.sql").read_text())
         if role in {"migration", "outbox_migration", "receiver", "projection"} or saga:
             sql((ROOT / "neton-durable/sql/postgresql/V005__migration_batches.sql").read_text())
             sql((ROOT / "neton-durable/sql/postgresql/V014__migration_cutover.sql").read_text())
