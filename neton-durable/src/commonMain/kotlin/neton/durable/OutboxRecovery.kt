@@ -26,7 +26,8 @@ class OutboxRecovery(private val db: DbContext, private val scope: OutboxScope, 
                 UPDATE nd_outbox o SET delivery_state='READY',next_attempt_at=clock_timestamp(),replay_limit=o.attempts+1
                 FROM nd_submission s WHERE o.operation_id=CAST(CAST(:id AS text) AS uuid)
                   AND o.namespace=:ns AND o.tenant=:tenant AND o.caller_scope=:caller
-                  AND s.operation_id=o.operation_id AND s.retention_until>extract(epoch FROM clock_timestamp())
+                  AND s.operation_id=o.operation_id AND NOT s.details_compacted
+                  AND s.retention_until>extract(epoch FROM clock_timestamp())
                   AND o.accept_until>extract(epoch FROM clock_timestamp())
                   AND o.delivery_state='QUARANTINED' AND o.attempts=:attempts AND o.replay_limit=0
             """.trimIndent(), args)

@@ -19,7 +19,8 @@ internal object OutboxCopy {
     private val record = """
         jsonb_build_object('submission',jsonb_build_object(
           'namespace',s.namespace,'tenant',s.tenant,'caller_scope',s.caller_scope,'submission_key',s.submission_key,
-          'operation_id',s.operation_id,'request_digest',s.request_digest,'retention_until',s.retention_until),
+          'operation_id',s.operation_id,'request_digest',s.request_digest,'retention_until',s.retention_until) ||
+          jsonb_strip_nulls(jsonb_build_object('details_compacted',nullif(s.details_compacted,false))),
           'message',jsonb_build_object('message_id',o.message_id,'namespace',o.namespace,'tenant',o.tenant,
           'caller_scope',o.caller_scope,'operation_id',o.operation_id,'destination',o.destination,'target_id',o.target_id,
           'subscription_version',o.subscription_version,'operation_type',o.operation_type,'schema_version',o.schema_version,
@@ -136,6 +137,8 @@ internal object OutboxCopy {
               ELSE jsonb_typeof($submission)='object'
                 AND NOT jsonb_exists($message,'lease_token') AND NOT jsonb_exists($message,'lease_until')
                 AND $message->>'delivery_state' IN ('READY','RETRY_WAIT','HANDED_OFF','QUARANTINED')
+                AND (NOT coalesce(($submission->>'details_compacted')::boolean,false) OR
+                     ($message->>'delivery_state'='HANDED_OFF' AND $message->>'payload'='' AND $message->>'receipt_id' IS NOT NULL))
               END,false) AS valid
             $intake ORDER BY ord LIMIT ${MAX_PAGE + 1}
         """.trimIndent(), args)
@@ -152,7 +155,8 @@ internal object OutboxCopy {
         val messages = rows.size - history
         if (messages > 0) {
             check(execute("""
-                INSERT INTO nd_submission SELECT (jsonb_populate_record(NULL::nd_submission,$submission)).*
+                INSERT INTO nd_submission SELECT (jsonb_populate_record(NULL::nd_submission,
+                  '{"details_compacted":false}'::jsonb || ($submission))).*
                 $intake WHERE NOT jsonb_exists(item,'recovery')
             """.trimIndent(), args) == messages)
             check(execute("""

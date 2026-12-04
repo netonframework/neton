@@ -123,7 +123,7 @@ class DurableClient(
         return try {
             bridge.standalone(write = false) {
                 val row = fetchAll("""
-                    SELECT operation_id::text AS id, retention_until <= extract(epoch FROM clock_timestamp()) AS expired
+                    SELECT operation_id::text AS id, (details_compacted OR retention_until <= extract(epoch FROM clock_timestamp())) AS expired
                     FROM nd_submission WHERE $SCOPED_KEY
                 """.trimIndent(), keyArgs(key)).singleOrNull()
                 when {
@@ -153,7 +153,7 @@ class DurableClient(
         val input = submission.digestInput()
         val prior = db.fetchAll("""
             SELECT operation_id::text AS id, request_digest = $DIGEST AS matches,
-                retention_until <= extract(epoch FROM clock_timestamp()) AS expired
+                (details_compacted OR retention_until <= extract(epoch FROM clock_timestamp())) AS expired
             FROM nd_submission WHERE $SCOPED_KEY
         """.trimIndent(), key + ("input" to input)).singleOrNull()
         if (prior != null) {

@@ -52,7 +52,7 @@ internal class OutboxReader(private val db: DbContext, private val bridge: Durab
         val observation = try {
             bridge.standalone(write = false) {
                 val row = fetchAll("""
-                    SELECT s.retention_until<=extract(epoch FROM clock_timestamp()) AS expired,
+                    SELECT (s.details_compacted OR s.retention_until<=extract(epoch FROM clock_timestamp())) AS expired,
                       o.message_id::text AS message_id,o.target_id,o.delivery_state,o.receipt_id,o.attempts
                     FROM nd_submission s LEFT JOIN nd_outbox o USING(namespace,tenant,caller_scope,operation_id)
                     WHERE s.namespace=:namespace AND s.tenant=:tenant AND s.caller_scope=:caller
@@ -124,7 +124,7 @@ internal class OutboxReader(private val db: DbContext, private val bridge: Durab
                     UPDATE nd_outbox SET delivery_state='HANDED_OFF',receipt_id=:receipt,last_outcome=NULL,evidence_applied=true,
                         lease_token=NULL,lease_until=NULL WHERE message_id=CAST(CAST(:message AS text) AS uuid)
                         AND EXISTS (SELECT 1 FROM nd_submission s WHERE s.operation_id=nd_outbox.operation_id
-                          AND s.retention_until>extract(epoch FROM clock_timestamp()))
+                          AND NOT s.details_compacted AND s.retention_until>extract(epoch FROM clock_timestamp()))
                 """.trimIndent(), mapOf("receipt" to proof.receiptId, "message" to event.identity.messageId))
                 if (settled == 1L) OutboxHandoffReconciliation.APPLIED else OutboxHandoffReconciliation.UNKNOWN
             }
@@ -142,7 +142,8 @@ internal class OutboxReader(private val db: DbContext, private val bridge: Durab
           o.payload,o.accept_until,o.execute_until,o.receipt_id
         FROM nd_outbox o JOIN nd_submission s USING(namespace,tenant,caller_scope,operation_id)
         WHERE o.namespace=:namespace AND o.tenant=:tenant AND o.caller_scope=:caller
-          AND o.operation_id=CAST(CAST(:id AS text) AS uuid) AND s.retention_until>extract(epoch FROM clock_timestamp())
+          AND o.operation_id=CAST(CAST(:id AS text) AS uuid) AND NOT s.details_compacted
+          AND s.retention_until>extract(epoch FROM clock_timestamp())
         ${if (lock) "FOR UPDATE OF o" else ""}
     """.trimIndent(), mapOf("namespace" to scope.namespace, "tenant" to scope.tenant,
         "caller" to scope.caller, "id" to operationId)).singleOrNull()

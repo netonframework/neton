@@ -27,6 +27,7 @@ import neton.durable.OutboxOperationStatus
 import neton.durable.OutboxReadAccess
 import neton.durable.OutboxRecovery
 import neton.durable.OutboxRecoveryCommand
+import neton.durable.OutboxRetention
 import neton.durable.CommandDenied
 import neton.durable.CommandIdentityConflict
 import neton.durable.OutboxResultStatus
@@ -145,6 +146,20 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
         }
         routing {
             get("/ready") { it.response.text("outbox") }
+            post("/outbox/compact") { ctx ->
+                if (ctx.request.headers["Authorization"] != auth) {
+                    ctx.response.status = HttpStatus.UNAUTHORIZED
+                    ctx.response.text("unauthorized")
+                } else try {
+                    ctx.response.text(OutboxRetention(db, writer).compactAcknowledged(ctx.request.text().toInt()).toString())
+                } catch (_: OutboxWriterUnavailable) {
+                    ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                    ctx.response.text("UNKNOWN")
+                } catch (_: IllegalArgumentException) {
+                    ctx.response.status = HttpStatus.BAD_REQUEST
+                    ctx.response.text("INVALID")
+                }
+            }
             for (op in listOf("recover", "recover-denied")) post("/outbox/$op") { ctx ->
                 if (ctx.request.headers["Authorization"] != auth) {
                     ctx.response.status = HttpStatus.UNAUTHORIZED

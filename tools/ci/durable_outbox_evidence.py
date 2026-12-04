@@ -1,6 +1,7 @@
 """Reconcile Outbox handoff and carry definitive recovery receipts across a real cutover."""
 
 import hashlib
+import http.client
 import json
 import secrets
 import sys
@@ -12,7 +13,7 @@ from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from durable_dc03 import database, expect, request, start, stop
+from durable_dc03 import database, expect, hold_table, request, start, stop
 
 
 def migrate_recovery_history(stack, binary, token, send_uri, send_sql, sender, receipts):
@@ -291,7 +292,7 @@ def expired_delivery_window(binary):
 
         def boot(send):
             return start(stack, binary, "outbox", uri, auth, peer.server_port if send else None,
-                         outbox_lookup_port=peer.server_port)
+                         outbox_drain=True, outbox_lookup_port=peer.server_port)
 
         def expire_count():
             return sql("SELECT count(*) FROM nd_outbox WHERE delivery_state='QUARANTINED' AND receipt_id IS NULL;")
@@ -357,6 +358,90 @@ def expired_delivery_window(binary):
         expect(len(sent), observed)
         expect(ledger("SELECT balance,applies FROM ledger;"), "18|2")
         print("DC-17 Outbox PASS: expired sends stay fenced, retained outcome reconciles, proof racing retention expiry is ignored")
+
+        def compact(port):
+            return request(port, "/outbox/compact", "1", auth)
+
+        expect(compact(restarted), (200, b"0"))
+        sql("""UPDATE nd_submission SET retention_until=floor(extract(epoch FROM clock_timestamp()))::bigint
+                 WHERE operation_id=:'id';
+               CREATE TABLE command_commit_gate(id int PRIMARY KEY);
+               INSERT INTO command_commit_gate VALUES (1);
+               CREATE FUNCTION witness_compaction() RETURNS trigger LANGUAGE plpgsql AS $$
+               BEGIN PERFORM 1 FROM command_commit_gate WHERE id=1 FOR UPDATE; RETURN NEW; END; $$;
+               CREATE TRIGGER witness_compaction AFTER UPDATE OF payload ON nd_outbox
+                 FOR EACH ROW EXECUTE FUNCTION witness_compaction();""", id=ids["7"])
+
+        def detail():
+            return sql("""SELECT o.payload,s.details_compacted,o.receipt_id,s.request_digest
+                          FROM nd_submission s JOIN nd_outbox o USING(operation_id) WHERE s.operation_id=:'id';""", id=ids["7"])
+
+        intact = detail()
+        old, compactor = boot(False)
+        with ThreadPoolExecutor(1) as workers:
+            with hold_table(sql, "command_commit_gate") as blocked:
+                pending = workers.submit(compact, compactor)
+                blocked(1)
+                expect(detail(), intact)
+                old.kill()
+                old.wait(timeout=5)
+                try:
+                    pending.result(timeout=5)
+                except (ConnectionResetError, http.client.RemoteDisconnected):
+                    pass
+                else:
+                    raise AssertionError("killed compactor returned a response")
+        expect(detail(), intact)
+        expect(compact(restarted), (200, b"1"))
+        expect(compact(restarted), (200, b"0"))
+        redacted = "|t|" + intact.split("|", 2)[2]
+        expect(detail(), redacted)
+        expect(sql("SELECT payload FROM nd_outbox WHERE delivery_state='QUARANTINED' ORDER BY payload;"), "11\n13")
+
+        # Simulate a stale time-based expiry observation: the persisted marker still prevents disclosure/replay.
+        sql("UPDATE nd_submission SET retention_until=:'retain' WHERE operation_id=:'id';", retain=expires+3600, id=ids["7"])
+        expect(request(restarted, "/outbox/submit", bodies["7"], auth), (409, b"EXPIRED"))
+        expect(query(restarted, "7"), (200, b"UNKNOWN"))
+        status, view = request(restarted, "/outbox/status", json.dumps({"operationId": ids["7"]}), auth)
+        expect(status, 200)
+        result = json.loads(view)
+        expect(result.pop("type").rsplit(".", 1)[-1].lower(), "expired")
+        expect(result, {})
+        expect(request(restarted, "/outbox/drain", "60000", auth)[0], 200)
+        sql("UPDATE nd_outbox_writer SET drain_deadline=clock_timestamp()-interval '1 second';")
+        expect(request(restarted, "/outbox/freeze", "", auth), (200, b"true"))
+        expect(compact(restarted), (503, b"UNKNOWN"))
+        status, manifest = request(restarted, "/outbox/manifest", "", auth)
+        expect(status, 200)
+        status, raw = request(restarted, "/outbox/export", '{"limit":16}', auth)
+        expect(status, 200)
+        page = json.loads(raw)
+        records = json.loads(page["rows"])
+        protected = next(row for row in records if row.get("submission", {}).get("operation_id") == ids["7"])
+        expect(protected["submission"]["details_compacted"], True)
+        expect(protected["message"]["payload"], "")
+
+        target_uri, target_sql = stack.enter_context(database("outbox_migration"))
+        source_resource, source_epoch = sql("SELECT resource_id,generation FROM nd_outbox_writer;").split("|")
+        plan = dict(migration="compact-copy", sourceResource=source_resource, sourceEpoch=int(source_epoch),
+                    targetResource="compact-target", targetEpoch=int(source_epoch)+1, targetIncarnation=str(uuid.uuid4()),
+                    sourceSnapshotDigest=manifest.decode(), outboxManaged=True)
+        plan["planDigest"] = hashlib.sha256(json.dumps(plan, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        target_sql("""UPDATE nd_outbox_writer SET resource_id=:'targetResource',generation=:'targetEpoch',writable=false;
+                      INSERT INTO nd_migration_control(resource_id,migration_id,plan_digest,controller_token,controller_until,phase)
+                      VALUES (:'targetResource',:'migration',:'planDigest','controller',clock_timestamp()+interval '1 hour','FROZEN');
+                      INSERT INTO nd_migration_cutover(resource_id,migration_id,source_resource,source_epoch,target_resource,
+                          target_incarnation,target_epoch,source_snapshot_digest,outbox_managed)
+                      VALUES (:'targetResource',:'migration',:'sourceResource',:'sourceEpoch',:'targetResource',
+                              :'targetIncarnation',:'targetEpoch',:'sourceSnapshotDigest',true);""", **plan)
+        _, target = start(stack, binary, "migration", target_uri, auth, cutover={"RESOURCE": plan["targetResource"]})
+        status, _ = request(target, "/migration/cutover/copy-outbox", json.dumps(dict(plan=plan, token="controller",
+            id="only-page", expectedVersion=0, cursor=0, nextCursor=len(records), page=page)), auth)
+        expect(status, 200)
+        expect(target_sql("""SELECT o.payload,s.details_compacted,o.receipt_id,s.request_digest
+                             FROM nd_submission s JOIN nd_outbox o USING(operation_id) WHERE s.operation_id=:'id';""", id=ids["7"]), redacted)
+        expect(target_sql("SELECT count(*) FROM nd_submission WHERE details_compacted;"), "1")
+        print("DC-12/DC-28/DC-35 Outbox retention PASS: crash-safe redaction, permanent expiry, unchanged unknown payloads and migrated marker")
 
 
 def run(binary):
