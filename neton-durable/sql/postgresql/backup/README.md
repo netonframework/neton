@@ -13,6 +13,11 @@ the table or trigger function, or bypass the trigger. The restore transaction is
 all-or-nothing: a failed quarantine must roll back the restored data as well. If either
 step fails, keep the target offline even if it still contains its prior contents.
 
+An archive made from an already-quarantined database is also supported. The
+restore transaction replaces its seal under the writer table lock, advances
+the archived generation, and preserves the previously recorded evidence.
+This local generation is not proof that another database is fenced.
+
 For an authorized operator, `RestoredOutboxReconciliation` can record handoff evidence
 for an envelope still within its evidence retention window. Use the restored writer's
 resource and generation, and query only the original, independently authenticated

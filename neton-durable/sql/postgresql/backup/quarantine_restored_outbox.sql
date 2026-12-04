@@ -6,6 +6,10 @@
 -- Do not use this step on the live primary. It does not fence a different database.
 LOCK TABLE public.nd_outbox_writer IN ACCESS EXCLUSIVE MODE;
 
+-- A backup may contain an earlier seal. Replace it under the lock in this
+-- same transaction, so an error restores the previous seal and generation.
+DROP TRIGGER IF EXISTS nd_restored_outbox_quarantine ON public.nd_outbox_writer;
+
 DO $$
 BEGIN
     UPDATE public.nd_outbox_writer
@@ -17,7 +21,7 @@ BEGIN
 END;
 $$;
 
-CREATE FUNCTION public.nd_reject_restored_outbox_writer_change() RETURNS trigger LANGUAGE plpgsql AS $$
+CREATE OR REPLACE FUNCTION public.nd_reject_restored_outbox_writer_change() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
     RAISE EXCEPTION 'Restored Outbox writer is quarantined; reconcile against independent evidence'
         USING ERRCODE = '55000';

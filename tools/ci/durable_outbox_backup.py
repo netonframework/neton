@@ -194,7 +194,7 @@ def run(binary):
         mode = "normal"
         expect(reconcile(port), (200, b"APPLIED"))
         stop(worker)
-        _, port = restored_worker()
+        worker, port = restored_worker()
         expect(reconcile(port), (200, b"ALREADY_APPLIED"))
         expect(request(port, "/outbox/await-poll", "", token), (200, b"POLLED"))
         expect(request(port, "/outbox/submit", submission, token), (503, b"UNKNOWN"))
@@ -206,6 +206,46 @@ def run(binary):
         expect(len(lookups), 5)
         expect(len(set(lookups)), 1)
         print("DC-21 restore evidence PASS: independent proof durable after restart, seal rechecked, no replay or automatic unlock")
+
+        # An archive from the already-quarantined recovery contains the seal itself.
+        # Restore it into another disposable database, never reopen it in the old one.
+        stop(worker)
+        sealed_backup, sealed_sql = work / "sealed.dump", work / "sealed.sql"
+        subprocess.run(["pg_dump", "--format=custom", "--file", sealed_backup, restored_uri], check=True)
+        subprocess.run(["pg_restore", "--clean", "--if-exists", "--no-owner", "--no-privileges",
+                        "--file", sealed_sql, sealed_backup], check=True)
+        repeated_uri, repeated = stack.enter_context(database("outbox"))
+        repeat_restore = ["psql", "-Xq", "-v", "ON_ERROR_STOP=1", "--single-transaction",
+                          "-d", repeated_uri, "-f", sealed_sql]
+        failed = subprocess.run(repeat_restore + ["-c", "ALTER TABLE public.nd_outbox_writer "
+                                "ADD CONSTRAINT fixture_generation_limit CHECK (generation <= 2)", "-f", QUARANTINE],
+                                capture_output=True, text=True)
+        assert failed.returncode and 'violates check constraint "fixture_generation_limit"' in failed.stderr, failed.stderr
+        expect(repeated("SELECT count(*) FROM nd_outbox;"), "0")
+        expect(repeated("SELECT count(*) FROM pg_trigger WHERE tgrelid='nd_outbox_writer'::regclass AND tgname='nd_restored_outbox_quarantine';"), "0")
+        subprocess.run(repeat_restore + ["-f", QUARANTINE], check=True)
+        expect(repeated("SELECT generation,writable FROM nd_outbox_writer;"), "3|f")
+        expect(repeated("SELECT tgenabled FROM pg_trigger WHERE tgrelid='nd_outbox_writer'::regclass AND tgname='nd_restored_outbox_quarantine';"), "A")
+        expect(json.loads(repeated(ENVELOPE, id=operation)), snapshot)
+        expect(repeated("SELECT delivery_state,attempts,receipt_id,evidence_applied FROM nd_outbox;"),
+               f"HANDED_OFF|0|{receipt.decode()}|t")
+        repeated("""
+            GRANT USAGE ON SCHEMA public TO :"role";
+            GRANT SELECT, UPDATE ON public.nd_outbox_writer,public.nd_outbox TO :"role";
+            GRANT SELECT ON public.nd_submission TO :"role";
+        """, role=role)
+        repeated_login = urlsplit(repeated_uri)._replace(netloc=urlsplit(runtime_uri).netloc).geturl()
+        for generation in (2, 3):
+            second_worker, second_port = start(stack, binary, "outbox", repeated_login, token, empty_port,
+                outbox_drain=True, outbox_binding=("outbox-fixture", generation), outbox_lookup_port=peer.server_port)
+            expect(request(second_port, "/outbox/await-poll", "", token), (200, b"POLLED"))
+            expect(reconcile(second_port), (200, b"ALREADY_APPLIED" if generation == 3 else b"UNKNOWN"))
+            expect(request(second_port, "/outbox/submit", submission, token), (503, b"UNKNOWN"))
+            stop(second_worker)
+            expect(len(lookups), 5 if generation == 2 else 6)
+        expect(len(set(lookups)), 1)
+        expect(empty("SELECT balance,applies FROM ledger;"), "0|0")
+        print("DC-21 sealed archive PASS: renewed fence, original evidence, no replay")
 
 
 if __name__ == "__main__":
