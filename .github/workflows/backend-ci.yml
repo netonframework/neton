@@ -65,6 +65,8 @@ jobs:
       - name: Resolve the baseline and run HTTP and WebSocket contracts
         if: matrix.target != 'linuxArm64'
         shell: bash
+        env:
+          NETON_CENTRAL_MAX_ATTEMPTS: ${{ matrix.target == 'linuxX64' && '6' || '3' }}
         run: |
           bash tools/ci/retry-gradle-central.sh "$RUNNER_TEMP/transport-gradle" \
             ./gradlew --no-daemon --warning-mode=fail \

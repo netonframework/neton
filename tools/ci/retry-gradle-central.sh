@@ -8,7 +8,12 @@ fi
 
 prefix="$1"
 shift
-for attempt in 1 2 3; do
+max_attempts="${NETON_CENTRAL_MAX_ATTEMPTS:-3}"
+if [[ ! "$max_attempts" =~ ^[1-6]$ ]]; then
+  echo "NETON_CENTRAL_MAX_ATTEMPTS must be between 1 and 6" >&2
+  exit 2
+fi
+for ((attempt = 1; attempt <= max_attempts; attempt++)); do
   log="$prefix-$attempt.log"
   if "$@" 2>&1 | tee "$log"; then
     exit 0
@@ -16,7 +21,7 @@ for attempt in 1 2 3; do
     status=$?
   fi
 
-  if [[ "$attempt" == 3 ]] || grep -q '^> Task ' "$log" ||
+  if (( attempt == max_attempts )) || grep -q '^> Task ' "$log" ||
      ! grep -Eq 'Could not resolve (all )?(artifacts|dependencies)|Repository MavenRepo is disabled' "$log" ||
      ! grep -Eq "Could not (GET|HEAD) 'https://repo\.maven\.apache\.org/maven2/[^']+'\. Received status code 429 from server" "$log"; then
     exit "$status"
