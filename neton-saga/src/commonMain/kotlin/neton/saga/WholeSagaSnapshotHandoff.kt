@@ -43,7 +43,7 @@ class WholeSagaSnapshotHandoff<T : Any>(
             mapOf("id" to sagaId)).isNotEmpty()
     }
 
-    /** Call under the application checkpoint lock before deciding a new management command. */
+    /** Call under the application checkpoint lock before deciding a new command or authorizing a forward send. */
     suspend fun acceptsNewCommands(sagaId: String): Boolean {
         check(db.inTransaction())
         return db.fetchAll("SELECT 1 FROM ns_saga_snapshot WHERE saga_id=:id AND phase IN ('DRAINING','RETIRED')",

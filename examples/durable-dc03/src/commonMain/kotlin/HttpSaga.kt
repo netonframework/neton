@@ -539,6 +539,9 @@ internal class HttpSaga(private val db: DbContext, private val role: String, pri
                 AND NOT EXISTS (SELECT 1 FROM checkout_participant_move m
                     WHERE m.saga_id=split_part(q.message_id,':',1) AND m.phase<>'ACTIVE')
                 """.trimIndent() else ""
+            val forwardDrainFilter = if (role == "coordinator") """
+                OR (h.phase='DRAINING' AND q.message_id IN (h.saga_id||':reserve:command', h.saga_id||':charge:command'))
+            """.trimIndent() else ""
             queueTurn.select { lane, after -> db.fetchAll("""
                 SELECT message_id FROM saga_queue q WHERE receipt IS NULL AND NOT EXISTS (
                     SELECT 1 FROM ns_compensation c WHERE c.id=q.message_id AND
@@ -552,8 +555,8 @@ internal class HttpSaga(private val db: DbContext, private val role: String, pri
                     (q.message_id=s.id||':charge:command' AND (s.cancel_requested OR s.state<>'CHARGING')))
                   AND NOT EXISTS (SELECT 1 FROM saga_late_result r WHERE r.consumed
                     AND (r.wire::jsonb->>'action')='release' AND q.message_id=r.saga_id||':release:command')
-                  AND NOT EXISTS (SELECT 1 FROM ns_saga_snapshot h WHERE h.phase='RETIRED'
-                    AND h.saga_id=split_part(q.message_id,':',1))
+                  AND NOT EXISTS (SELECT 1 FROM ns_saga_snapshot h WHERE h.saga_id=split_part(q.message_id,':',1)
+                    AND (h.phase='RETIRED' $forwardDrainFilter))
                   $skipInactive
                   $versionFilter
                   AND ($laneSql)=:lane
@@ -574,6 +577,7 @@ internal class HttpSaga(private val db: DbContext, private val role: String, pri
         if (forward) {
             val blocked = db.transaction {
                 if (!lockWritableCheckout(msg.saga)) return@transaction "RETIRED"
+                if (!handoff.acceptsNewCommands(msg.saga)) return@transaction "DRAINING"
                 val checkpoint = fetchAll("SELECT state,cancel_requested FROM saga_state WHERE id=:id",
                     mapOf("id" to msg.saga)).single()
                 val expected = if (msg.action == "reserve") "RESERVING" else "CHARGING"

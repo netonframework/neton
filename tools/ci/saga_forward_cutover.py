@@ -160,6 +160,24 @@ def run(binary, early=False):
             plan = uuid.uuid4().hex
             reserve_key = f"{saga}:reserve:command"
             expect(source(CHECKPOINT, id=saga), "RESERVING|0|f")
+            # Pin the drain open with a fixture lease, before any forward attempt is authorized.
+            expect(source("""
+                UPDATE ns_compensation SET state='LEASED',generation=1,
+                  lease_until=clock_timestamp()+interval '1 hour'
+                WHERE id=:'id'||':release:command' AND state='READY' RETURNING generation;
+            """, id=saga), "1")
+            expect(call(src_port, "retire", f"{saga}|{plan}|target", admin=True)[0], 409)
+            expect(source("SELECT phase FROM ns_saga_snapshot WHERE saga_id=:'id';", id=saga), "DRAINING")
+            expect(call(src_port, "dispatch", reserve_key), (200, b"DRAINING"))
+            expect(call(src_port, "dispatch"), (200, b"IDLE"))
+            expect(source("SELECT attempted,receipt IS NULL FROM saga_queue WHERE message_id=:'key';", key=reserve_key), "f|t")
+            expect(stock("SELECT count(*) FROM reservation;"), "0")
+            with lock:
+                expect(observed[("/saga/receive", "reserve")], 0)
+            expect(source("""
+                UPDATE ns_compensation SET state='READY',generation=0,lease_until=NULL
+                WHERE id=:'id'||':release:command' AND generation=1 RETURNING generation;
+            """, id=saga), "0")
             expect(call(src_port, "retire", f"{saga}|{plan}|target", admin=True)[0], 200)
             expect(call(src_port, "dispatch", reserve_key), (200, b"RETIRED"))
             _, dst_port = boot(target_uri, {"RESOURCE": "target", "SOURCE": "source",
@@ -173,6 +191,8 @@ def run(binary, early=False):
             expect(target(CHECKPOINT, id=saga), "CHARGING|1|f")
             expect(stock("SELECT count(*) FROM reservation;"), "0")
             expect(new_stock("SELECT count(*) FROM reservation;"), "1")
+            with lock:
+                expect(observed[("/saga/receive", "reserve")], 1)
             print("Forward Saga RESERVING PASS: original unsent intent advances only on the new writer")
             return
         expect(call(src_port, "dispatch", f"{saga}:reserve:command"), (200, b"HANDED_OFF"))
