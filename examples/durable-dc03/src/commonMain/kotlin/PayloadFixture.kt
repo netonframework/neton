@@ -31,6 +31,14 @@ import neton.storage.WriteOptions
 
 internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: DbContext, auto: Boolean,
     migrationDb: DbContext = db, env: (String) -> String) {
+    runBlocking {
+        for (catalogDb in if (migrationDb === db) listOf(db) else listOf(db, migrationDb)) {
+            check(catalogDb.fetchAll("""
+                SELECT EXISTS (SELECT 1 FROM pg_constraint
+                    WHERE conrelid=to_regclass('nd_payload') AND conname='nd_payload_integrity_problem' AND convalidated) AS ready
+            """.trimIndent()).single().boolean("ready")) { "DURABLE_PAYLOAD_SCHEMA_REQUIRES_V023" }
+        }
+    }
     val client = HttpClient.create { }
     val storage = StorageOperatorFactory.create(SourceConfig(type = "s3", endpoint = env("ENDPOINT"),
         region = "us-east-1", bucket = env("BUCKET"), accessKey = env("ACCESS"), secretKey = env("SECRET"), pathStyle = true), client)

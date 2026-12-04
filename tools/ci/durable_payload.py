@@ -12,7 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
 
-from durable_dc03 import database, expect, hold_table, request, start, stop
+from durable_dc03 import ROOT, database, expect, hold_table, request, start, stop
 
 
 def minio(stack, fault_writer=False):
@@ -405,6 +405,57 @@ def recover_read_and_integrity(binary):
         print("Payload DC-43/DC-19 PASS: lost reservation ACK, expired read blocked, missing/corrupt objects isolated across restart, orphan swept")
 
 
+def interrupted_schema_upgrade(binary):
+    with ExitStack() as stack:
+        config, _, seed_object = minio(stack, fault_writer=True)
+        uri, sql = stack.enter_context(database("payload", payload_quarantine=False))
+        auth = secrets.token_hex(32)
+        key = str(uuid.uuid4())
+        sql("""INSERT INTO nd_payload(tenant,object_key,upload_until,retain_until,state,digest)
+               VALUES ('local', :'key', clock_timestamp(), clock_timestamp()+interval '1 hour',
+                       'LIVE', encode(sha256(convert_to('before-upgrade','UTF8')),'hex'));
+               INSERT INTO nd_payload_ref VALUES ('local', :'key', 'owner');""", key=key)
+        seed_object(key, b"before-upgrade")
+        stable = sql("SELECT object_key,state,digest FROM nd_payload;")
+        ddl = (ROOT / "neton-durable/sql/postgresql/V023__payload_quarantine.sql").read_text()
+
+        def not_installed():
+            expect(sql("SELECT count(*) FROM information_schema.columns WHERE table_name='nd_payload' AND column_name='integrity_problem';"), "0")
+            expect(sql("SELECT object_key,state,digest FROM nd_payload;"), stable)
+            expect(sql("SELECT object_key,owner FROM nd_payload_ref;"), f"{key}|owner")
+            start(stack, binary, "payload", uri, auth, payload=config,
+                  expected_start_failure="DURABLE_PAYLOAD_SCHEMA_REQUIRES_V023")
+
+        # The client reports after both ALTER statements, with its transaction still open.
+        # Killing the client must roll back the schema as one unit before the next startup.
+        env = dict(os.environ, PGCONNECT_TIMEOUT="5")
+        with subprocess.Popen(["psql", "-XqAtw", "-h", "127.0.0.1", "-d", sql("SELECT current_database();"),
+                               "-v", "ON_ERROR_STOP=1"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              text=True, env=env) as client:
+            try:
+                client.stdin.write("BEGIN;\nSET LOCAL statement_timeout='5s';\n" + ddl + "\nSELECT pg_backend_pid();\n")
+                client.stdin.flush()
+                backend = int(client.stdout.readline())
+            finally:
+                client.kill()
+                client.wait(timeout=5)
+        deadline = time.monotonic() + 5
+        while sql("SELECT count(*) FROM pg_stat_activity WHERE pid=:'pid';", pid=backend) != "0":
+            if time.monotonic() >= deadline:
+                raise AssertionError("terminated schema transaction did not release its PostgreSQL session")
+            time.sleep(.02)
+        not_installed()
+        sql("BEGIN;\n" + ddl + "\nROLLBACK;")
+        not_installed()
+        sql("BEGIN;\n" + ddl + "\nCOMMIT;")
+
+        _, port = start(stack, binary, "payload", uri, auth, payload=config)
+        expect(request(port, "/payload/read", f"{key}|owner|{uuid.uuid4()}", auth), (200, b"before-upgrade"))
+        expect(sql("SELECT object_key,state,digest FROM nd_payload;"), stable)
+        expect(sql("SELECT object_key,owner FROM nd_payload_ref;"), f"{key}|owner")
+        print("DC-27 payload subset PASS: interrupted and rolled-back V023 never enables readers; forward retry preserves key, reference and bytes")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
@@ -412,3 +463,4 @@ if __name__ == "__main__":
     run(binary)
     recovery(binary)
     recover_read_and_integrity(binary)
+    interrupted_schema_upgrade(binary)

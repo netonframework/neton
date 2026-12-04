@@ -40,7 +40,7 @@ def request(port, path, body=None, token=None):
 
 
 @contextmanager
-def database(role):
+def database(role, *, payload_quarantine=True):
     name = "dc03_" + role + "_" + uuid.uuid4().hex
     user = os.environ.get("PGUSER", getpass.getuser())
     port = int(os.environ.get("PGPORT", "5432"))
@@ -64,7 +64,8 @@ def database(role):
             sql((ROOT / "neton-durable/sql/postgresql/V003__payload_catalog.sql").read_text())
             sql((ROOT / "neton-durable/sql/postgresql/V004__payload_recovery.sql").read_text())
             sql((ROOT / "neton-durable/sql/postgresql/V008__payload_read_reservation.sql").read_text())
-            sql((ROOT / "neton-durable/sql/postgresql/V023__payload_quarantine.sql").read_text())
+            if payload_quarantine:
+                sql((ROOT / "neton-durable/sql/postgresql/V023__payload_quarantine.sql").read_text())
         if role in {"migration", "outbox_migration", "receiver", "projection"} or saga:
             sql((ROOT / "neton-durable/sql/postgresql/V005__migration_batches.sql").read_text())
             sql((ROOT / "neton-durable/sql/postgresql/V014__migration_cutover.sql").read_text())
@@ -148,7 +149,7 @@ def stop(proc):
 def start(stack, binary, role, uri, token, relay_port=None, target="ledger", saga_urls=None, attempts=8,
           operator=None, auto=False, renew=False, scheduled=False, control=None, async_inbox=False, payload=None,
           async_reject=False, cutover=None, outbox_drain=False, outbox_binding=None, outbox_lookup_port=None,
-          receipt_foreign_db=None, trace=None, receipt_tenant=None):
+          receipt_foreign_db=None, trace=None, receipt_tenant=None, expected_start_failure=None):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -199,10 +200,15 @@ def start(stack, binary, role, uri, token, relay_port=None, target="ledger", sag
         try:
             status, body = request(port, "/ready")
             if status == 200 and body.decode().strip('"') == role:
+                if expected_start_failure is not None:
+                    raise AssertionError(f"{role} became ready without required migration")
                 return proc, port
         except OSError:
             pass
         time.sleep(.05)
+    if expected_start_failure is not None and proc.poll() not in (None, 0):
+        if expected_start_failure in (work / "process.log").read_text():
+            return proc, port
     raise RuntimeError(f"{role} failed readiness (exit={proc.poll()})")
 
 
