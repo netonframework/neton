@@ -18,6 +18,7 @@ import neton.durable.PayloadIntegrityFailure
 import neton.durable.PayloadIntegrityProblem
 import neton.durable.PayloadLeaseExpired
 import neton.durable.PayloadUpload
+import neton.durable.PayloadUploadUnavailable
 import neton.http.client.HttpClient
 import neton.http.client.create
 import neton.http.http
@@ -94,6 +95,11 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
                             ctx.response.text("unauthorized")
                         } else {
                             val result = try { migration.call(op, ctx.request.text()) }
+                            catch (_: PayloadUploadUnavailable) {
+                                ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                                ctx.response.text("PAYLOAD_UPLOAD_PAUSED")
+                                return@post null
+                            }
                             catch (_: MigrationBatchConflict) { null }
                             catch (_: MigrationPayloadCopyRejected) { null }
                             catch (_: MigrationPayloadCopyRejectedForFixture) { null }
@@ -171,6 +177,11 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
                             }
                             else -> if (catalog.collect(key, ::delete)) "DELETED" else null
                         } } catch (_: PayloadLeaseExpired) { null }
+                        catch (_: PayloadUploadUnavailable) {
+                            ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                            ctx.response.text("PAYLOAD_UPLOAD_PAUSED")
+                            return@post null
+                        }
                         catch (failure: PayloadIntegrityFailure) {
                             ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
                             ctx.response.text("PAYLOAD_UNAVAILABLE:${failure.problem.name}")

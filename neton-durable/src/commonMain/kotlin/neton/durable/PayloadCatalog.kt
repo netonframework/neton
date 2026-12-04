@@ -8,6 +8,7 @@ import kotlin.time.TimeMark
 import kotlin.time.TimeSource
 
 data class PayloadUpload(val key: String, val token: String)
+class PayloadUploadUnavailable : IllegalStateException("Payload upload admission paused")
 class PayloadLeaseExpired : IllegalStateException("Payload read lease expired")
 enum class PayloadIntegrityProblem { MISSING, DIGEST_MISMATCH }
 
@@ -29,15 +30,11 @@ class PayloadCatalog(private val db: DbContext, internal val tenant: String) {
 
     private val predicate = "tenant=:tenant AND object_key=CAST(:key AS uuid)"
 
-    /** Register before granting any key-scoped, time-bounded upload capability. */
-    suspend fun begin(uploadMillis: Long, retainMillis: Long, managed: Boolean = false): PayloadUpload {
-        outsideTransaction()
-        require(uploadMillis in 1..86_400_000 && retainMillis in uploadMillis..2_592_000_000)
-        return db.insertUpload(uploadMillis, retainMillis, managed)
-    }
+    /** Register before granting an upload capability. Throws [PayloadUploadUnavailable] when admission is busy or full. */
+    suspend fun begin(uploadMillis: Long, retainMillis: Long, managed: Boolean = false): PayloadUpload =
+        tryBegin(uploadMillis, retainMillis, managed) ?: throw PayloadUploadUnavailable()
 
-    /** Use a dedicated target tenant whose migration uploads all go through this admission path. */
-    internal suspend fun beginManagedCopy(uploadMillis: Long, retainMillis: Long): PayloadUpload? {
+    private suspend fun tryBegin(uploadMillis: Long, retainMillis: Long, managed: Boolean): PayloadUpload? {
         outsideTransaction()
         require(uploadMillis in 1..86_400_000 && retainMillis in uploadMillis..2_592_000_000)
         return db.transaction {
@@ -52,7 +49,7 @@ class PayloadCatalog(private val db: DbContext, internal val tenant: String) {
                     LIMIT 100
                 ) AS copies
             """.trimIndent(), mapOf("tenant" to tenant)).single().long("pending")
-            if (pending >= 100) null else insertUpload(uploadMillis, retainMillis, managed = true)
+            if (pending >= 100) null else insertUpload(uploadMillis, retainMillis, managed)
         }
     }
 

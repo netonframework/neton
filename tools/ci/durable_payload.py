@@ -599,6 +599,64 @@ def reclaim_dead_readers(binary):
         print("DC-05/DC-28 payload subset PASS: restart reclaims crashed reader; live lease, reference and original bytes preserved")
 
 
+def upload_admission_recovers_only_proven_space(binary):
+    with ExitStack() as stack:
+        config, exists = minio(stack)
+        uri, sql = stack.enter_context(database("payload"))
+        auth = secrets.token_hex(32)
+        original, first = start(stack, binary, "payload", uri, auth, payload=config)
+        _, second = start(stack, binary, "payload", uri, auth, payload=config)
+
+        def call(port, operation, body):
+            return request(port, f"/payload/{operation}", body, auth)
+
+        def begin(port):
+            status, response = call(port, "begin", "managed")
+            expect(status, 200)
+            return response.decode().split("|")
+
+        unknown, permit = begin(first)
+        with ThreadPoolExecutor(1) as worker:
+            with hold_table(sql, "payload_put_gate") as blocked:
+                put = worker.submit(call, first, "managed-put", f"{unknown}|{permit}|abandoned")
+                blocked(1)
+                expect(sql("SELECT upload_phase FROM nd_payload WHERE object_key=:'key';", key=unknown), "IN_FLIGHT")
+                original.kill()
+                original.wait(timeout=5)
+                try:
+                    put.result(timeout=5)
+                except (ConnectionResetError, http.client.RemoteDisconnected):
+                    pass
+                else:
+                    raise AssertionError("crashed PUT returned a response")
+
+        _, first = start(stack, binary, "payload", uri, auth, payload=config)
+        unissued = [begin(second)[0] for _ in range(98)]
+        expect(sql("SELECT count(*) FROM nd_payload WHERE NOT cleanup_final;"), "99")
+        with ThreadPoolExecutor(2) as workers:
+            contenders = [workers.submit(call, first, "begin", "managed"),
+                          workers.submit(call, second, "begin", "")]
+            decisions = sorted((result.result() for result in contenders), key=lambda value: value[0])
+        expect([decision[0] for decision in decisions], [200, 503])
+        expect(decisions[1][1], b"PAYLOAD_UPLOAD_PAUSED")
+        expect(sql("SELECT count(*) FROM nd_payload WHERE NOT cleanup_final;"), "100")
+
+        def collect(key):
+            sql("UPDATE nd_payload SET upload_until=clock_timestamp(),retain_until=clock_timestamp() WHERE object_key=:'key';", key=key)
+            expect(call(second, "collect", key), (200, b"DELETED"))
+            expect(exists(key), False)
+            return sql("SELECT state,upload_phase,cleanup_final FROM nd_payload WHERE object_key=:'key';", key=key)
+
+        expect(collect(unknown), "DELETED|IN_FLIGHT|f")
+        expect(call(first, "begin", "managed"), (503, b"PAYLOAD_UPLOAD_PAUSED"))
+        expect(collect(unissued[0]), "DELETED|UNCLAIMED|t")
+        fresh, _ = begin(first)
+        assert fresh not in {unknown, *unissued}
+        expect(sql("SELECT count(*) FROM nd_payload WHERE NOT cleanup_final;"), "100")
+        expect(call(second, "begin", "managed"), (503, b"PAYLOAD_UPLOAD_PAUSED"))
+        print("DC-38 payload admission PASS: two processes share one cap, unresolved PUT holds capacity, proven cleanup restores one slot")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
@@ -609,3 +667,4 @@ if __name__ == "__main__":
     interrupted_schema_upgrade(binary)
     legacy_payload_writer_fence(binary)
     reclaim_dead_readers(binary)
+    upload_admission_recovers_only_proven_space(binary)

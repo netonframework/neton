@@ -60,3 +60,5 @@ Apply Durable PostgreSQL migration `V023__payload_quarantine.sql` before startin
 Quarantine preserves the catalog key and existing references and blocks new reads, attachments and automatic collection. An object reappearing at the same key does not clear quarantine. This fixture deliberately provides no automatic unquarantine operation.
 
 Apply `V024__payload_reader_sweep.sql` before enabling automatic cleanup on large catalogs. Each sweep removes at most its configured batch limit of expired reader rows independently of object collection. It never removes a live reference. Use a fresh token for each `prepareRead` acquisition and use `readPrepared` to query an uncertain acquisition rather than reissuing it.
+
+Ordinary uploads and migration copies use the same per-tenant admission check. When admission is busy or the tenant has 100 unresolved, unreferenced catalog entries, the fixture returns 503 without creating another upload key. A deleted object with an unknown outstanding PUT continues to count until storage quiescence is proven. Detaching an existing live object can add cleanup work; admission does not evict references or claim a global resource limit.

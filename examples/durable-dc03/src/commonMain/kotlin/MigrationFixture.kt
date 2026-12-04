@@ -20,6 +20,7 @@ import neton.durable.OutboxCopyPage
 import neton.durable.OutboxAuthorityRead
 import neton.durable.OutboxScope
 import neton.durable.PayloadCatalog
+import neton.durable.PayloadUploadUnavailable
 import neton.http.http
 import neton.http.client.HttpClient
 import neton.http.client.HttpClientBody
@@ -223,6 +224,9 @@ internal fun migrationFixture(args: Array<String>, port: Int, auth: String, db: 
                 } catch (_: MigrationBatchConflict) {
                     ctx.response.status = HttpStatus.CONFLICT
                     ctx.response.text("CONFLICT")
+                } catch (_: PayloadUploadUnavailable) {
+                    ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                    ctx.response.text("PAYLOAD_UPLOAD_PAUSED")
                 } catch (_: IllegalArgumentException) {
                     ctx.response.status = HttpStatus.BAD_REQUEST
                     ctx.response.text("INVALID")

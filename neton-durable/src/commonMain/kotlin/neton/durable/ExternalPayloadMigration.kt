@@ -55,8 +55,7 @@ class ExternalPayloadMigration(
             }
         } ?: throw MigrationPayloadCopyRejected("Source read lease unavailable")
 
-        val upload = target.beginManagedCopy(60_000, 60_000)
-            ?: throw MigrationPayloadCopyRejected("Target copy admission unavailable")
+        val upload = target.begin(60_000, 60_000, managed = true)
         if (upload.key == payload.objectKey) throw MigrationPayloadCopyRejected("Target key is not independent")
         if (!target.uploadOnce(upload) { key -> putTargetOnce(key, bytes) })
             throw MigrationPayloadCopyRejected("Target upload unavailable")
