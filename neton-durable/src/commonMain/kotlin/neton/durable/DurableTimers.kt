@@ -94,18 +94,23 @@ class DurableTimers(private val db: DbContext, private val scope: String) {
     suspend fun abandon(claim: TimerClaim): Boolean = owned(claim) { finish(claim, "SCHEDULED"); true } == true
 
     /** Commit the timer and the bounded local effect together. External I/O must be recorded as intent only. */
-    suspend fun fire(claim: TimerClaim, effect: suspend DbContext.() -> Unit): Boolean = owned(claim) {
+    suspend fun fire(claim: TimerClaim, effect: suspend DbContext.() -> Unit): Boolean = fireWhen(claim, { true }, effect)
+
+    /** Acquire the application's checkpoint fence before locking the timer owner. No external I/O. */
+    suspend fun fireWhen(claim: TimerClaim, before: suspend DbContext.() -> Boolean,
+        effect: suspend DbContext.() -> Unit): Boolean = owned(claim, before) {
         effect()
         finish(claim, "FIRED")
         true
     } == true
 
-    private suspend fun <T> owned(claim: TimerClaim, work: suspend DbContext.() -> T): T? {
+    private suspend fun <T> owned(claim: TimerClaim, before: suspend DbContext.() -> Boolean = { true },
+        work: suspend DbContext.() -> T): T? {
         check(!db.inTransaction())
         validate(claim.owner.slot)
         return db.transaction {
             execute("SET LOCAL lock_timeout='5s'")
-            if (!timerAuthority(scope)) return@transaction null
+            if (!timerAuthority(scope) || !before()) return@transaction null
             if (owner(claim.owner.slot) != claim.owner) return@transaction null
             val id = identity(claim.owner)
             if (fetchAll("SELECT 1 FROM nd_timer WHERE $where FOR UPDATE", id).isEmpty()) return@transaction null

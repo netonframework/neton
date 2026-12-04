@@ -24,7 +24,7 @@ internal data class CheckoutParticipantPeer(val incarnation: String, val origin:
 /** Install on a stock/payment server only. The client must not follow redirects. */
 internal fun RequestEngine.checkoutParticipantMigrationRoutes(
     db: DbContext, client: HttpClient, role: String, incarnation: String,
-    peer: CheckoutParticipantPeer, operatorAuthorization: String,
+    peer: CheckoutParticipantPeer, operatorAuthorization: String, groupedStandby: Boolean? = null,
 ) {
     require(role in setOf("stock", "payment") && participantResource.matches(incarnation) && incarnation != peer.incarnation)
     require(operatorAuthorization.isNotBlank())
@@ -53,7 +53,8 @@ internal fun RequestEngine.checkoutParticipantMigrationRoutes(
         val isSource = operation == "retire" || operation == "retirement"
         val source = if (isSource) incarnation else peer.incarnation
         val target = if (isSource) peer.incarnation else incarnation
-        if (plan == null || plan.role != role || plan.source != source || plan.target != target || plan.version != 1 ||
+        if (plan == null || (groupedStandby != null && groupedStandby == isSource) ||
+            plan.role != role || plan.source != source || plan.target != target || plan.version != 1 ||
             !participantKey.matches(plan.saga) || !participantKey.matches(plan.id)) {
             ctx.response.status = HttpStatus.BAD_REQUEST
             ctx.response.text("INVALID_PLAN")

@@ -23,3 +23,29 @@ checkoutParticipantMigrationRoutes(
 Pin both incarnations, the peer origin and its operator credential in deployment configuration. Use distinct business and operator credentials. HTTPS or explicit loopback HTTP is accepted; do not use a client that follows redirects. The routes are `POST /saga/participant-migration/{reserve,reserved,retire,retirement,activate}` with the same `CheckoutParticipantPlan` JSON. Only the operator credential can access them. The source calls the configured target's `reserved` route before the first retirement; target reservation is durable, immutable and matched against the whole plan. The target calls the configured source's `retirement` route only if the matching activation receipt is absent locally. There is no URL, credential, or external proof field in the request contract. A non-200 control result is not proof that a state transition rolled back.
 
 `python3 -Bu tools/ci/checkout_participant_move.py` provisions independent disposable PostgreSQL databases through the existing fixture helper. It checks retirement against an in-flight write, blocks writes to standby and retired scopes, kills the activation backend before commit, verifies replay after a committed activation and compares the original keys, receipts and effects. This is SQL integration evidence; it does not start Neton or verify the HTTP routing switch.
+
+## Grouped forward Checkout
+
+Both coordinator deployments use the same `DC03_SAGA_GROUP_PEERS` manifest: `coordinatorSource`,
+`coordinatorTarget`, and `stockSource`, `stockTarget`, `paymentSource`, `paymentTarget` peers
+(each with its own incarnation and pinned HTTP origin). Set `DC03_SAGA_GROUP_TOKEN` on all
+members, distinct from both the business and operator credentials. Grouped participant targets set
+`DC03_SAGA_GROUP_STANDBY=1`; they do not accept any business writes until that Saga is activated.
+The participant control endpoints use the group credential, not the ordinary operator credential.
+Keep the group credential with the coordinator and its configured participant control services.
+
+The coordinator freezes its checkpoint and pins this manifest in a v3 snapshot. Activation verifies
+the original manifest before touching a participant. Both source participants must produce committed
+retirement receipts before either target opens. The coordinator opens last and routes business calls
+to the target peers. Local transactions may commit at different times; an interrupted pass resumes
+the same plan and cannot reopen a source. A migration-only coordinator target cannot create a new
+Saga or claim a missing start key; imported keys still return the original receipt.
+
+An already started external call can finish arriving after its source was fenced. SQL commits and
+new work are fenced, and the original Inbox identity deduplicates a late envelope; the transport
+does not guarantee exactly-once delivery. Only the fixed Checkout profiles are covered here.
+Do not mix independent timer-scope migration with a Checkout group on the same timer scope.
+Finish any v2 snapshot already in flight with the original build.
+
+`python3 -Bu tools/ci/saga_forward_cutover.py <fixture-binary>` exercises the group over real
+Neton HTTP with six independent PostgreSQL databases.

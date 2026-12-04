@@ -173,11 +173,23 @@ fun main(args: Array<String>) {
     val operator = getEnv("DC03_SAGA_OPERATOR")?.let { "Bearer " + it }
     val resource = getEnv("DC03_SAGA_RESOURCE")
     require(operator == null || (operator != auth && operator.length >= 39))
+    val groupAuth = getEnv("DC03_SAGA_GROUP_TOKEN")?.also { require(it.length >= 32) }?.let { "Bearer " + it }
+    val participantPeer = getEnv("DC03_SAGA_PARTICIPANT_PEER")
+    val groupStandby = getEnv("DC03_SAGA_GROUP_STANDBY") == "1"
+    require(!groupStandby || (groupAuth != null && participantPeer != null))
+    require(groupAuth == null || (groupAuth != auth && groupAuth != operator))
+    val group = getEnv("DC03_SAGA_GROUP_PEERS")?.let {
+        val config = Json.decodeFromString<CheckoutGroupConfig>(it)
+        require(role == "coordinator" && resource in setOf(config.coordinatorSource, config.coordinatorTarget))
+        CheckoutSamePlanMigration(checkNotNull(client), config, checkNotNull(groupAuth))
+    }
     var worker: Job? = null
     val saga = if (role in setOf("coordinator", "stock", "payment")) {
         HttpSaga(db, role, checkNotNull(client), auth, getEnv("DC03_SAGA_ATTEMPTS")?.toInt() ?: 8, auto,
-            getEnv("DC03_SAGA_SCHEDULED") == "1", getEnv("DC03_SAGA_START_CALLER") ?: "orders") {
-            target -> env("SAGA_" + target.uppercase())
+            getEnv("DC03_SAGA_SCHEDULED") == "1", getEnv("DC03_SAGA_START_CALLER") ?: "orders", group,
+            group != null && resource == group.config.coordinatorTarget,
+            participantPeer != null, groupStandby) {
+            target -> group?.config?.businessOrigin(target, checkNotNull(resource)) ?: env("SAGA_" + target.uppercase())
         }
     } else null
     try {
@@ -263,11 +275,11 @@ fun main(args: Array<String>) {
                     }
                 }
                 if (saga != null) {
-                    val participantPeer = getEnv("DC03_SAGA_PARTICIPANT_PEER")
                     if (participantPeer != null) {
-                        val controlAuth = checkNotNull(operator)
+                        val controlAuth = groupAuth ?: checkNotNull(operator)
                         checkoutParticipantMigrationRoutes(db, checkNotNull(client), role, checkNotNull(resource),
-                            CheckoutParticipantPeer(participantPeer, env("SAGA_PARTICIPANT_PEER_URL"), controlAuth), controlAuth)
+                            CheckoutParticipantPeer(participantPeer, env("SAGA_PARTICIPANT_PEER_URL"), controlAuth), controlAuth,
+                            if (groupAuth == null) null else groupStandby)
                     }
                     if (role == "coordinator") for (operation in listOf("start", "start-status")) post("/saga/$operation") { ctx ->
                         if (ctx.request.headers["Authorization"] != auth) {
@@ -282,6 +294,9 @@ fun main(args: Array<String>) {
                             }
                             if (receipt == null) ctx.response.status = HttpStatus.NOT_FOUND
                             ctx.response.text(receipt?.let { Json.encodeToString(StartWireReceipt(it.sagaId, it.flowVersion)) } ?: "NOT_FOUND")
+                        } catch (_: CheckoutStartUnavailable) {
+                            ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                            ctx.response.text("START_AUTHORITY_UNKNOWN")
                         } catch (_: SagaStartConflict) {
                             ctx.response.status = HttpStatus.CONFLICT
                             ctx.response.text("ID_CONFLICT")
@@ -361,10 +376,13 @@ fun main(args: Array<String>) {
                         if (ctx.request.headers["Authorization"] != auth) {
                             ctx.response.status = HttpStatus.UNAUTHORIZED
                             ctx.response.text("unauthorized")
-                        } else {
+                        } else try {
                             val (id, expiry) = ctx.request.text().split(':', limit = 2)
                             saga.begin(id, expiry.toLong())
                             ctx.response.text("READY")
+                        } catch (_: CheckoutStartUnavailable) {
+                            ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                            ctx.response.text("START_AUTHORITY_UNKNOWN")
                         }
                     }
                     post("/saga/receive") { ctx ->

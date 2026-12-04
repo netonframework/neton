@@ -226,10 +226,14 @@ def run(binary, mode):
         expect(target_sql("SELECT consumed FROM saga_late_result;"), "t")
         expect(target_sql("SELECT state,generation,max_attempts FROM ns_compensation;"), "NEEDS_ATTENTION|1|1")
         expect(target_sql("SELECT event,reason FROM ns_compensation_audit;"), "NEEDS_ATTENTION|LEASE_EXPIRED")
-        for table in ("ns_saga_start", "ns_saga_compensation_member", "ns_compensation_audit",
+        for table in ("ns_saga_start", "ns_compensation_audit",
                       "nd_timer_owner", "nd_timer", "nd_dc03_inbox"):
             rows = f"SELECT jsonb_agg(to_jsonb(t) ORDER BY to_jsonb(t)) FROM {table} t;"
             expect(target_sql(rows), ledger(rows))
+        membership = "SELECT command_id FROM ns_saga_compensation_member WHERE saga_id=:'id';"
+        expect(target_sql(membership, id=saga), ledger(membership, id=saga))
+        expect(ledger(membership, id=unrelated_saga), f"{unrelated_saga}:release:command")
+        expect(target_sql(membership, id=unrelated_saga), "")
         checkout_queue = """
             SELECT jsonb_agg(to_jsonb(t) ORDER BY to_jsonb(t))
             FROM saga_queue t WHERE message_id LIKE :'id'||':%';
@@ -237,7 +241,9 @@ def run(binary, mode):
         expect(target_sql(checkout_queue, id=saga), ledger(checkout_queue, id=saga))
         expect(call("receive", late, auth, target), (200, ack))
         expect(call("dispatch", f"{saga}:release:command", auth, target), (200, b"RESULT_RECORDED"))
-        expect(ledger("SELECT retired FROM ns_compensation;"), "t")
+        retired = "SELECT retired FROM ns_compensation WHERE id=:'id'||':release:command';"
+        expect(ledger(retired, id=saga), "t")
+        expect(ledger(retired, id=unrelated_saga), "f")
         expect(state(), "NEEDS_ATTENTION|4|t")
         expect(stock(), "f|1")
         expect(observed.count(("/saga/receive", "release")), 1)

@@ -6,7 +6,7 @@ import neton.saga.SagaStartBinding
 internal data class CheckoutSnapshot(val saga: String, val version: Int, val state: String,
     val cancelRequested: Boolean, val start: SagaStartBinding?, val outbox: String, val inbox: String,
     val timerOwners: String, val timers: String, val probes: String, val lateResults: String,
-    val cancellationAudit: String)
+    val cancellationAudit: String, val group: CheckoutGroupConfig? = null)
 
 // Every relation is selected and validated against the same fixed checkout scope on both sides.
 internal enum class CheckoutSnapshotRows(private val table: String, private val scope: String) {
@@ -18,10 +18,6 @@ internal enum class CheckoutSnapshotRows(private val table: String, private val 
         AND message_id=invocation_id||':result'
     """.trimIndent()),
     TIMER_OWNERS("nd_timer_owner", "scope='checkout-reconcile' AND slot IN (:id||':reserve',:id||':charge')"),
-    TIMERS("nd_timer", """
-        scope='checkout-reconcile' AND slot IN (:id||':reserve',:id||':charge')
-        AND state IN ('FIRED','CANCELLED')
-    """.trimIndent()),
     PROBES("saga_probe", "saga_id=:id"),
     LATE_RESULTS("saga_late_result", "saga_id=:id");
 
