@@ -192,6 +192,12 @@ def run(binary, mode):
             expect(blocked.wait(5), True)
             try:
                 expect(call("retire", plan, operator), (409, b"CONFLICT"))
+                expect(ledger("SELECT phase FROM ns_saga_snapshot WHERE saga_id=:'id';", id=saga), "DRAINING")
+                during_drain = f"{saga}|after-drain|3|new cancellation during drain"
+                expect(call("cancel", during_drain, operator), (409, b"ID_CONFLICT"))
+                expect(call("cancel-status", during_drain, operator), (404, b"UNKNOWN"))
+                expect(call("cancel", cancellation, operator), (200, cancel_receipt))
+                expect(ledger("SELECT count(*) FROM nd_management_audit;"), "3")
                 ledger("UPDATE ns_saga_snapshot SET deadline=clock_timestamp()-interval '1 second' WHERE saga_id=:'id' AND phase='DRAINING';",
                        id=saga)
                 late = result("stock", "release")

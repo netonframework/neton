@@ -174,7 +174,7 @@ internal class HttpSaga(private val db: DbContext, private val role: String, pri
             val params = mapOf("id" to saga)
             val row = fetchAll("SELECT state,version,cancel_requested FROM saga_state WHERE id=:id FOR UPDATE", params).singleOrNull()
                 ?: throw CommandIdentityConflict()
-            if (handoff.isRetired(saga)) throw CommandIdentityConflict()
+            if (!handoff.acceptsNewCommands(saga)) throw CommandIdentityConflict()
             val flowVersion = flowVersion(saga)
             if (flowVersion !in handlerVersions) throw CheckoutHandlerUnavailable()
             CheckoutCancellationSnapshot.bind(this, saga, id)
