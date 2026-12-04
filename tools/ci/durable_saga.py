@@ -26,7 +26,7 @@ def run(binary, scenario):
                   {"reserve:command", "charge:command"} if scenario == "forward-loss" else
                   {"release:command"} if scenario in ("recovery", "schedule", "transfer", "migration") else set())
         held_ack, resume_ack = threading.Event(), threading.Event()
-        hold_release = scenario in ("takeover", "expired", "schedule")
+        hold_release = scenario in ("takeover", "expired", "schedule", "deadline-race")
         attempts = {"exhaustion": 2, "expired": 1, "recovery": 1, "migration": 1}.get(scenario, 8)
 
         def state():
@@ -114,7 +114,7 @@ def run(binary, scenario):
                 services[role] = start(stack, binary, role, stores[role][0], token, saga_urls=urls,
                                        attempts=attempts, operator=operator if role == "coordinator" else None,
                                        auto=auto, renew=hold_release or scenario == "migration",
-                                       scheduled=scenario in ("schedule", "transfer", "migration"),
+                                       scheduled=scenario in ("schedule", "transfer", "migration", "deadline-race"),
                                        control=control)
 
         def crash_and_restart(auto=False):
@@ -415,6 +415,53 @@ def run(binary, scenario):
             expect(stock(), "t|0")
             print("Saga exhaustion PASS: bounded by persisted attempts; pending responsibility and single audit survive restart")
             return
+        if scenario == "deadline-race":
+            port = services["coordinator"][1]
+            command = f"{saga}:release:command"
+            result = f"{saga}:release:result"
+            with ThreadPoolExecutor(2) as pool:
+                pending = pool.submit(request, port, "/saga/dispatch", command, token)
+                try:
+                    expect(held_ack.wait(7), True)
+                    expect(coordinator_sql(lease), "LEASED|1")
+                    dispatch("stock", "release:result")
+                    expect(state(), "COMPENSATED|3")
+                    expect(stored_receipt("coordinator", "release:command"), "")
+
+                    coordinator_sql("UPDATE ns_compensation SET lease_until=clock_timestamp()+interval '4 seconds';")
+                    with hold_table(coordinator_sql, "ns_compensation") as blocked:
+                        renewal = pool.submit(request, port, "/saga/renew", command, token)
+                        blocked(1)  # The old worker must have acquired its in-memory claim.
+                        resume_ack.set()
+                        blocked(2)
+                        expiry = "SELECT lease_until<=clock_timestamp() FROM ns_compensation;"
+                        expect(coordinator_sql(expiry), "f")
+                        deadline = time.monotonic() + 6
+                        while coordinator_sql(expiry) != "t":
+                            if time.monotonic() >= deadline:
+                                raise AssertionError("database lease did not expire behind the lock")
+                            time.sleep(.02)
+                    expect(renewal.result(), (200, b"FENCED"))
+                    expect(pending.result(), (200, b"FENCED"))
+                finally:
+                    resume_ack.set()
+
+            expect(coordinator_sql(lease), "LEASED|1")
+            expect(stored_receipt("coordinator", "release:command"), "")
+            expect(state(), "COMPENSATED|3")
+            wire, result_receipt = seen[result][0]
+            crash_and_restart()
+            expect(request(services["coordinator"][1], "/saga/receive", wire, token), (200, result_receipt))
+            dispatch("coordinator", "release:command")
+            expect(coordinator_sql(lease), "HANDED_OFF|2")
+            expect(stored_receipt("coordinator", "release:command"), json.loads(seen[command][0][1])["receiptId"])
+            expect(deliveries[command], 1)
+            expect(len(queried[command]), 1)
+            expect(stock(), "f|1")
+            expect(state(), "COMPENSATED|3")
+            expect(coordinator_sql(audit), "")
+            print("DC-26 Checkout PASS: RESULT beat ACK; renew and finish crossed expiry under lock; generation 2 reconciled without resend")
+            return
         if hold_release:
             _, replacement = start(stack, binary, "coordinator", stores["coordinator"][0], token, saga_urls=urls)
             old_port = services["coordinator"][1]
@@ -514,5 +561,5 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("binary", type=Path)
     binary = parser.parse_args().binary.resolve(strict=True)
-    for scenario in ("forward-loss", "replay", "exhaustion", "takeover", "expired", "recovery", "schedule", "transfer", "migration"):
+    for scenario in ("forward-loss", "replay", "exhaustion", "takeover", "expired", "deadline-race", "recovery", "schedule", "transfer", "migration"):
         run(binary, scenario)
