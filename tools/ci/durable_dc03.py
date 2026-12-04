@@ -148,7 +148,7 @@ def stop(proc):
 def start(stack, binary, role, uri, token, relay_port=None, target="ledger", saga_urls=None, attempts=8,
           operator=None, auto=False, renew=False, scheduled=False, control=None, async_inbox=False, payload=None,
           async_reject=False, cutover=None, outbox_drain=False, outbox_binding=None, outbox_lookup_port=None,
-          receipt_foreign_db=None, trace=None):
+          receipt_foreign_db=None, trace=None, receipt_tenant=None):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -160,6 +160,9 @@ def start(stack, binary, role, uri, token, relay_port=None, target="ledger", sag
                DC03_URL=f"http://127.0.0.1:{relay_port}/receive")
     if receipt_foreign_db is not None:
         env["DC03_RECEIPT_FOREIGN_DB"] = receipt_foreign_db
+    env.pop("DC03_RECEIPT_TENANT", None)
+    if receipt_tenant is not None:
+        env["DC03_RECEIPT_TENANT"] = receipt_tenant
     env.update({"DC03_TRACE_" + name: value for name, value in (trace or {}).items()})
     env.update({"DC03_SAGA_" + name.upper(): url for name, url in (saga_urls or {}).items()})
     env.pop("DC03_OUTBOX_PEER", None)

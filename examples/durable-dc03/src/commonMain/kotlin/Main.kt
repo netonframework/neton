@@ -45,16 +45,20 @@ private suspend fun HttpContext.recoveryQueuePaused(error: CheckoutRecoveryQueue
     response.text("RECOVERY_QUEUE_PAUSED:${error.reason.name}")
 }
 
-private suspend fun validateCredit(db: DbContext, msg: Credit, target: String) {
+private suspend fun validateCredit(db: DbContext, msg: Credit, target: String, tenant: String = "local") {
     val id = msg.identity
-    require(id.namespace == "dc03" && id.tenant == "local" && id.source == "orders" && id.target == target)
+    require(id.namespace == "dc03" && id.tenant == tenant && id.source == "orders" && id.target == target)
     require(msg.amount in 1..1000)
     val digest = db.fetchAll("SELECT encode(sha256(convert_to(:canonical, 'UTF8')), 'hex') AS digest",
         mapOf("canonical" to msg.canonicalPayload())).single().string("digest")
     require(id.requestDigest == digest)
 }
 
-private suspend fun DbContext.applyCredit(msg: Credit) = applyCredit(msg.amount)
+private suspend fun DbContext.applyCredit(msg: Credit, tenant: String?) {
+    if (tenant == null) return applyCredit(msg.amount)
+    check(execute("UPDATE tenant_ledger SET balance=balance+:amount, applies=applies+1 WHERE tenant=:tenant",
+        mapOf("amount" to msg.amount, "tenant" to tenant)) == 1L)
+}
 
 private suspend fun DbContext.applyCredit(amount: Int) {
     check(execute("UPDATE ledger SET balance=balance+:amount, applies=applies+1 WHERE id=1",
@@ -180,6 +184,8 @@ fun main(args: Array<String>) {
     val auto = getEnv("DC03_SAGA_AUTO") == "1"
     val async = if (role == "receiver" && getEnv("DC03_ASYNC_INBOX") == "1")
         AsyncInbox(db, InboxScope("dc03", "local", "orders", env("TARGET"))) else null
+    val receiptTenant = getEnv("DC03_RECEIPT_TENANT")
+    require(receiptTenant == null || (role == "receiver" && async == null && receiptTenant.matches(Regex("[a-z]{1,32}"))))
     val rejectFixture = getEnv("DC03_ASYNC_REJECT") == "1"
     val fixtureRenew = getEnv("DC03_SAGA_RENEW") == "1"
     val operator = getEnv("DC03_SAGA_OPERATOR")?.let { "Bearer " + it }
@@ -232,7 +238,7 @@ fun main(args: Array<String>) {
             }
             routing {
                 get("/ready") { ctx -> ctx.response.text(role) }
-                if (role == "receiver" && async == null) for (op in listOf("receive", "lookup")) post("/outbox/$op") { ctx ->
+                if (role == "receiver" && async == null && receiptTenant == null) for (op in listOf("receive", "lookup")) post("/outbox/$op") { ctx ->
                     if (ctx.request.headers["Authorization"] != auth) {
                         ctx.response.status = HttpStatus.UNAUTHORIZED
                         ctx.response.text("unauthorized")
@@ -477,14 +483,14 @@ fun main(args: Array<String>) {
                         ctx.response.text("unauthorized")
                     } else try {
                         val msg = Json.decodeFromString<Credit>(ctx.request.text())
-                        validateCredit(db, msg, env("TARGET"))
+                        validateCredit(db, msg, env("TARGET"), receiptTenant ?: "local")
                         val delivery = CommittedDelivery(db)
                         val receipt = when (operation) {
                             "lookup" -> delivery.lookup(msg.identity, msg.expiresAt)
                             "nested" -> db.transaction {
                                 transaction {
                                     delivery.applyInTransaction(msg.identity, msg.expiresAt) {
-                                        applyCredit(msg)
+                                        applyCredit(msg, receiptTenant)
                                         execute("INSERT INTO receipt_outbox(message_id) VALUES (:id)",
                                             mapOf("id" to msg.identity.messageId))
                                     }
@@ -494,7 +500,7 @@ fun main(args: Array<String>) {
                                 throw OuterRollback()
                             }
                             "nested-ack" -> db.transaction {
-                                wrongTransaction { delivery.receive(msg.identity, msg.expiresAt) { applyCredit(msg) } }
+                                wrongTransaction { delivery.receive(msg.identity, msg.expiresAt) { applyCredit(msg, receiptTenant) } }
                             }
                             "foreign-transaction", "different-session" -> {
                                 val uri = if (operation == "foreign-transaction") env("RECEIPT_FOREIGN_DB") else env("DB")
@@ -502,17 +508,17 @@ fun main(args: Array<String>) {
                                     other.transaction {
                                         check(inTransaction())
                                         wrongTransaction {
-                                            delivery.applyInTransaction(msg.identity, msg.expiresAt) { applyCredit(msg) }
+                                            delivery.applyInTransaction(msg.identity, msg.expiresAt) { applyCredit(msg, receiptTenant) }
                                         }
                                     }
                                 }
                                 error("applyInTransaction accepted a different database session")
                             }
                             "no-transaction" -> {
-                                wrongTransaction { delivery.applyInTransaction(msg.identity, msg.expiresAt) { applyCredit(msg) } }
+                                wrongTransaction { delivery.applyInTransaction(msg.identity, msg.expiresAt) { applyCredit(msg, receiptTenant) } }
                                 error("applyInTransaction accepted a call without a transaction")
                             }
-                            else -> delivery.receive(msg.identity, msg.expiresAt) { applyCredit(msg) }
+                            else -> delivery.receive(msg.identity, msg.expiresAt) { applyCredit(msg, receiptTenant) }
                         }
                         if (receipt == null) {
                             ctx.response.status = HttpStatus.NOT_FOUND

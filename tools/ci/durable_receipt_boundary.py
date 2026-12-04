@@ -102,7 +102,72 @@ def run(binary):
         print("DC-04 partial: expired replay returns its original receipt, never-seen expired envelope is rejected")
 
 
+def tenant_isolation(binary):
+    with ExitStack() as stack:
+        uri, sql = stack.enter_context(database("receiver"))
+        sql("""CREATE TABLE tenant_ledger (tenant text PRIMARY KEY, balance integer NOT NULL, applies integer NOT NULL);
+               INSERT INTO tenant_ledger VALUES ('alpha',0,0), ('beta',0,0);""")
+        tenants = {tenant: secrets.token_hex(32) for tenant in ("alpha", "beta")}
+        expires = int(sql("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint + 3600;"))
+
+        def boot(tenant):
+            return start(stack, binary, "receiver", uri, tenants[tenant], receipt_tenant=tenant)
+
+        replicas = {tenant: boot(tenant) for tenant in tenants}
+
+        def envelope(tenant, amount, message="same-key"):
+            return json.dumps({"identity": {"protocolVersion": 1, "namespace": "dc03", "tenant": tenant,
+                "source": "orders", "target": "ledger", "messageId": message, "invocationId": "same-invocation",
+                "requestDigest": hashlib.sha256(f"credit:v1:{amount}".encode()).hexdigest()},
+                "amount": amount, "expiresAt": expires}).encode()
+
+        def call(tenant, op, body, token=None):
+            return request(replicas[tenant][1], "/" + op, body, token or tenants[tenant])
+
+        wires = {"alpha": envelope("alpha", 7), "beta": envelope("beta", 11)}
+        status, alpha = call("alpha", "receive", wires["alpha"])
+        expect(status, 200)
+        expect(call("beta", "lookup", wires["beta"]), (404, b"UNKNOWN"))
+
+        with ThreadPoolExecutor(max_workers=4) as workers:
+            actions = [(tenant, workers.submit(call, tenant, "receive", wires[tenant]))
+                       for tenant in ("alpha", "beta", "alpha", "beta")]
+            responses = {"alpha": (200, alpha)}
+            for tenant, future in actions:
+                actual = future.result()
+                expect(actual[0], 200)
+                expect(actual, responses.setdefault(tenant, actual))
+
+        receipt_ids = {}
+        for tenant, other, amount in (("alpha", "beta", 7), ("beta", "alpha", 11)):
+            expect(call(tenant, "lookup", wires[other]), (400, b"INVALID"))
+            expect(call(tenant, "receive", wires[other]), (400, b"INVALID"))
+            expect(call(tenant, "lookup", wires[tenant], tenants[other]), (401, b"unauthorized"))
+            expect(call(tenant, "receive", envelope(tenant, amount + 1)), (409, b"ID_CONFLICT"))
+            receipt = json.loads(responses[tenant][1])
+            expect(receipt["identity"], json.loads(wires[tenant])["identity"])
+            receipt_ids[tenant] = receipt["receiptId"]
+            alias = envelope(tenant, amount, "alias-key")
+            status, raw = call(tenant, "receive", alias)
+            expect(status, 200)
+            assert json.loads(raw)["receiptId"] != receipt_ids[tenant], "alias shares the original receipt identity"
+            expect(call(tenant, "lookup", alias), (200, raw))
+            stop(replicas[tenant][0])
+            replicas[tenant] = boot(tenant)
+            expect(call(tenant, "lookup", wires[tenant]), responses[tenant])
+            expect(call(tenant, "lookup", alias), (200, raw))
+
+        assert len(set(receipt_ids.values())) == 2, "two tenants received the same receipt identity"
+        expect(sql("SELECT tenant,balance,applies FROM tenant_ledger ORDER BY tenant;"), "alpha|7|1\nbeta|11|1")
+        expect(sql("SELECT tenant,receipt_id::text FROM nd_dc03_inbox WHERE message_id='same-key' ORDER BY tenant;"),
+               f"alpha|{receipt_ids['alpha']}\nbeta|{receipt_ids['beta']}")
+        expect(sql("SELECT tenant,count(*) FROM nd_dc03_inbox GROUP BY tenant ORDER BY tenant;"), "alpha|2\nbeta|2")
+        print("DC-04 PASS: separately authenticated tenants share one PostgreSQL without sharing keys, effects, or receipts")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
-    run(parser.parse_args().binary.resolve())
+    binary = parser.parse_args().binary.resolve(strict=True)
+    run(binary)
+    tenant_isolation(binary)

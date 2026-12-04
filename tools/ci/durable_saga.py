@@ -494,10 +494,18 @@ def run(binary, scenario):
         expect(stock(), "f|1")
         expect(state(), "COMPENSATED|3")
         expect(stores["payment"][1]("SELECT count(*) FROM payment_decision;"), "1")
-        expect(stores["coordinator"][1]("SELECT count(*) FROM saga_queue;"), "3")
+        expected_queues = {
+            "coordinator": ("charge:command", "release:command", "reserve:command"),
+            "stock": ("release:result", "reserve:result"),
+            "payment": ("charge:result",),
+        }
         for role in roles:
             dispatch(role, answer="IDLE")
+            expect(stores[role][1]("SELECT message_id,receipt IS NOT NULL FROM saga_queue ORDER BY message_id;"),
+                   "\n".join(f"{saga}:{suffix}|t" for suffix in expected_queues[role]))
+        expect(deliveries[f"{saga}:release:result"], 2)
         expect(losses, set())
+        print("DC-23 Checkout PASS: terminal RESULT receipt replayed; all three queues contain only the original command/result inventory")
         print("Saga HTTP PASS: async results; compensation rollback; command and result ACK lost after commit; "
               "three-process restart; same command/result replayed; one release and one terminal transition")
 
