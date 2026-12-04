@@ -63,7 +63,10 @@ internal fun outboxTraceFixture(args: Array<String>, role: String, port: Int, au
                     OutboxHttpPeer(peer, auth, propagateDeliveryTrace = getEnv("DC03_TRACE_PROPAGATE") == "1")))
                 relay = CoroutineScope(Dispatchers.Default).launch {
                     OutboxDispatcher(db, writer, transport, concurrency = 1, pollMillis = 25, sendMillis = 5_000,
-                        leaseMillis = 6_000, initialBackoffMillis = 100, maxBackoffMillis = 100).run()
+                        leaseMillis = 6_000, initialBackoffMillis = 100, maxBackoffMillis = 100,
+                        onWorkerFailure = {
+                            check(getEnv("DC03_TRACE_FAIL_OBSERVER") != "1") { "fixture observer failed" }
+                        }).run()
                 }
             }
             routing {

@@ -76,7 +76,10 @@ class OutboxEventReceiver(private val db: DbContext) {
     }
 }
 
-/** The worker never retains a database session while sending. Cancellation leaves the lease recoverable. */
+/**
+ * The worker never retains a database session while sending. Cancellation leaves the lease recoverable.
+ * Ordinary [onWorkerFailure] exceptions cannot stop recovery; cancellation is propagated.
+ */
 class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWriter,
     private val transport: OutboxTransport, private val concurrency: Int = 2, private val maxAttempts: Int = 8,
     private val pollMillis: Long = 250, private val sendMillis: Long = 5_000, private val leaseMillis: Long = 15_000,
@@ -105,7 +108,13 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
                             throw cancelled
                         } catch (_: Exception) {
                             // A failed commit is ambiguous; wait, then recover via the persisted claim.
-                            onWorkerFailure()
+                            try {
+                                onWorkerFailure()
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (_: Exception) {
+                                // Diagnostics must not prevent recovery of a persisted claim.
+                            }
                             delay(recoveryDelay)
                             recoveryDelay = (recoveryDelay * 2).coerceAtMost(5_000)
                         }

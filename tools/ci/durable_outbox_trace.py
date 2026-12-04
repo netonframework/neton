@@ -106,9 +106,10 @@ def run(binary):
         stack.callback(relay.shutdown)
         stack.callback(release_dropped_ack.set)
 
-        def sender(propagate):
+        def sender(propagate, fail_observer=False):
             return start(stack, binary, "outbox", sender_uri, token, trace={
                 "FIXTURE": "1", "PROPAGATE": str(int(propagate)),
+                "FAIL_OBSERVER": str(int(fail_observer)),
                 "PEER": f"http://127.0.0.1:{relay.server_port}/trace-receive",
             })
 
@@ -183,12 +184,31 @@ def run(binary):
         expect(receiver_sql("SELECT balance,applies FROM ledger"), "7|1")
 
         stop(proc)
-        _, port = sender(False)
+        sender_sql("""
+            CREATE SEQUENCE trace_fixture_finish_attempt;
+            CREATE FUNCTION trace_fixture_reject_first_finish() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                IF nextval('trace_fixture_finish_attempt') = 1 THEN
+                    RAISE EXCEPTION 'fixture failed Outbox settlement';
+                END IF;
+                RETURN NEW;
+            END;
+            $$;
+            CREATE TRIGGER trace_fixture_reject_first_finish BEFORE UPDATE ON nd_outbox
+            FOR EACH ROW WHEN (OLD.delivery_state = 'LEASED' AND NEW.delivery_state = 'HANDED_OFF')
+            EXECUTE FUNCTION trace_fixture_reject_first_finish();
+        """)
+        _, port = sender(False, fail_observer=True)
         unrelated, other_origin_span = submit(port, json.dumps({"key": "opt-out", "deadline": deadline}), OTHER)
         fourth, missing, untraced_receipt = observed(4)
         expect(missing, None)
         assert fourth != first
-        delivered(unrelated, 1, untraced_receipt)
+        fifth, missing, recovered_untraced = observed(5)
+        expect(fifth, fourth)
+        expect(missing, None)
+        expect(recovered_untraced, untraced_receipt)
+        delivered(unrelated, 2, untraced_receipt)
+        expect(sender_sql("SELECT last_value FROM trace_fixture_finish_attempt;"), "2")
         expect(sender_sql("""
             SELECT trace_id,parent_span_id FROM trace_fixture_sender_attempt ORDER BY seq DESC LIMIT 1;
         """), f"{OTHER}|{other_origin_span}")
@@ -196,8 +216,8 @@ def run(binary):
             SELECT (trace_id <> :'foreign'),parent_span_id IS NULL FROM trace_fixture_attempt ORDER BY seq DESC LIMIT 1
         """, foreign=OTHER), "t|t")
         expect(receiver_sql("SELECT balance,applies FROM ledger"), "14|2")
-        expect(count, 4)
-    print("N12-05 Outbox trace PASS: stable wire and trace, distinct retry spans, restart and peer opt-out")
+        expect(count, 5)
+    print("N12-05 Outbox trace PASS: stable wire and trace, retry spans, restart, opt-out and observer failure recovery")
 
 
 if __name__ == "__main__":
