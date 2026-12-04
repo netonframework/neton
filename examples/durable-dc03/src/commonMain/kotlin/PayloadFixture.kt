@@ -43,7 +43,8 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
     val client = HttpClient.create { }
     val storage = StorageOperatorFactory.create(SourceConfig(type = "s3", endpoint = env("ENDPOINT"),
         region = "us-east-1", bucket = env("BUCKET"), accessKey = env("ACCESS"), secretKey = env("SECRET"), pathStyle = true), client)
-    val catalog = PayloadCatalog(db, "local")
+    val drainEnabled = getEnv("DC03_PAYLOAD_IO_DRAIN") == "1"
+    val catalog = PayloadCatalog(db, "local", drainEnabled)
     var worker: Job? = null
 
     suspend fun delete(key: String) {
@@ -67,6 +68,7 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
 
     try {
         val migration = getEnv("DC03_PAYLOAD_TARGET_ENDPOINT")?.let { endpoint ->
+            require(!drainEnabled) { "The payload drain fixture does not drive migration activation" }
             val bucket = env("TARGET_BUCKET")
             require(endpoint != env("ENDPOINT") || bucket != env("BUCKET"))
             val target = StorageOperatorFactory.create(SourceConfig(type = "s3", endpoint = endpoint,
@@ -88,6 +90,21 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
             }
             routing {
                 get("/ready") { it.response.text("payload") }
+                if (drainEnabled) for (op in listOf("start", "status")) post("/payload/io-drain/$op") { ctx ->
+                    if (ctx.request.headers["Authorization"] != auth) {
+                        ctx.response.status = HttpStatus.UNAUTHORIZED
+                        ctx.response.text("unauthorized")
+                    } else {
+                        val parts = ctx.request.text().split('|', limit = 2)
+                        val id = parts.first()
+                        val status = if (id.length !in 1..128) null
+                        else if (op == "status") catalog.ioDrainStatus(id)
+                        else parts.getOrNull(1)?.toLongOrNull()?.takeIf { it in 1..120_000 }
+                            ?.let { catalog.startIoDrain(id, it) }
+                        if (status == null) ctx.response.status = HttpStatus.CONFLICT
+                        ctx.response.text(status?.name ?: "REFUSED")
+                    }
+                }
                 if (migration != null) for (op in listOf("prepare", "copy", "rollback", "takeover", "collect"))
                     post("/external-payload/$op") { ctx ->
                         if (ctx.request.headers["Authorization"] != auth) {
@@ -119,8 +136,9 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
                         val fields = ctx.request.text().split('|', limit = 3)
                         val key = fields.first()
                         val response = try { when (op) {
-                            "begin" -> catalog.begin(60_000, 60_000, managed = key == "managed").let { "${it.key}|${it.token}" }
-                            "put" -> if (db.fetchAll("SELECT 1 FROM nd_payload WHERE tenant='local' AND upload_phase='LEGACY' AND object_key=CAST(:key AS uuid)",
+                            "begin" -> if (drainEnabled && key != "managed") null
+                            else catalog.begin(60_000, 60_000, managed = key == "managed").let { "${it.key}|${it.token}" }
+                            "put" -> if (!drainEnabled && db.fetchAll("SELECT 1 FROM nd_payload WHERE tenant='local' AND upload_phase='LEGACY' AND object_key=CAST(:key AS uuid)",
                                     mapOf("key" to key)).isNotEmpty()) {
                                 // Fault barrier after the fixture accepted the upload request, before writing to S3.
                                 db.fetchAll("SELECT id FROM payload_put_gate WHERE id=1 FOR UPDATE")

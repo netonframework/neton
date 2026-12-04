@@ -1,0 +1,116 @@
+"""DC-41 managed payload I/O slice: real Neton HTTP, PostgreSQL and MinIO."""
+import argparse
+import secrets
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+from pathlib import Path
+
+from durable_dc03 import ROOT, database, expect, hold_table, request, start, stop
+from durable_payload import minio
+
+
+def run(binary, config, exists, timeout, reader_first):
+    with ExitStack() as stack:
+        uri, sql = stack.enter_context(database("payload"))
+        sql((ROOT / "neton-durable/sql/postgresql/V027__payload_io_drain.sql").read_text())
+        auth = secrets.token_hex(32)
+
+        def service():
+            return start(stack, binary, "payload", uri, auth, payload=dict(config, IO_DRAIN="1"))
+
+        process, port = service()
+
+        def call(op, body="", token=auth):
+            return request(port, f"/payload/{op}", body, token)
+
+        def begin():
+            status, body = call("begin", "managed")
+            expect(status, 200)
+            return body.decode().split("|")
+
+        key, token = begin()
+        expect(call("managed-put", f"{key}|{token}|original"), (200, b"STORED"))
+        expect(call("stage", f"{key}|{token}"), (200, b"STAGED"))
+        expect(call("attach", f"{key}|owner"), (200, b"ATTACHED"))
+        pending, pending_token = begin()
+        unused, unused_token = begin()
+        read_token = str(uuid.uuid4())
+        prepared = str(uuid.uuid4())
+        read_args = f"{key}|owner|{read_token}"
+        plan = "cutover"
+        duration = 750 if timeout else 30_000
+        start_args = f"{plan}|{duration}"
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            with ExitStack() as upload_gate, ExitStack() as read_gate:
+                writing = upload_gate.enter_context(hold_table(sql, "payload_put_gate"))
+                upload = pool.submit(call, "managed-put", f"{pending}|{pending_token}|accepted-before-cutoff")
+                writing(1)
+                reading = read_gate.enter_context(hold_table(sql, "payload_read_gate"))
+                reader = pool.submit(call, "read", read_args)
+                reading(1)
+                with hold_table(sql, "payload_renew_gate") as renewing:
+                    renewal = pool.submit(call, "renew-read", f"{key}|owner|{uuid.uuid4()}")
+                    renewing(1)
+                    expect(call("io-drain/start", start_args, None), (401, b"unauthorized"))
+                    expect(call("io-drain/start", start_args), (200, b"WAITING"))
+                    cutoff = sql("SELECT deadline FROM nd_payload_io_drain;")
+                expect(renewal.result(), (409, b"REFUSED"))
+                if timeout:
+                    end = time.monotonic() + 5
+                    while call("io-drain/status", plan) != (200, b"DEADLINE_EXCEEDED"):
+                        if time.monotonic() >= end:
+                            raise AssertionError("The original drain deadline did not elapse")
+                        time.sleep(.025)
+                elif reader_first:
+                    read_gate.close()
+                    expect(reader.result(), (200, b"original"))
+                    # The capability expiry says nothing about the PUT that already started.
+                    sql("UPDATE nd_payload SET upload_until=clock_timestamp() WHERE object_key=:'key';", key=pending)
+                    expect(call("io-drain/status", plan), (200, b"WAITING"))
+                else:
+                    upload_gate.close()
+                    expect(upload.result(), (200, b"STORED"))
+                    expect(call("io-drain/status", plan), (200, b"WAITING"))
+                read_gate.close()
+                upload_gate.close()
+                expect(reader.result(), (409, b"REFUSED") if timeout else (200, b"original"))
+                expect(sql("SELECT count(*) FROM nd_payload_reader;"), "0")
+                expect(upload.result(), (200, b"STORED"))
+
+        outcome = (200, b"DEADLINE_EXCEEDED" if timeout else b"QUIESCENT")
+        expect(exists(pending), True)
+        expect(exists(unused), False)
+        expect(sql("SELECT upload_phase FROM nd_payload WHERE object_key=:'key';", key=pending), "SETTLED")
+        expect(call("io-drain/status", plan), outcome)
+        stop(process)
+        _, port = service()
+        expect(call("io-drain/start", start_args), outcome)
+        expect(sql("SELECT deadline FROM nd_payload_io_drain;"), cutoff)
+        expect(call("io-drain/start", f"{plan}|{duration + 1}"), (409, b"REFUSED"))
+        expect(call("io-drain/start", f"other|{duration}"), (409, b"REFUSED"))
+        expect(call("begin", "managed"), (503, b"PAYLOAD_UPLOAD_PAUSED"))
+        expect(call("managed-put", f"{unused}|{unused_token}|forbidden"), (409, b"REFUSED"))
+        expect(call("managed-put", f"{pending}|{pending_token}|replay"), (409, b"REFUSED"))
+        expect(call("stage", f"{pending}|{pending_token}"), (409, b"REFUSED"))
+        sql("UPDATE nd_payload SET retain_until=clock_timestamp(),upload_until=clock_timestamp() WHERE object_key=:'key';",
+            key=pending)
+        expect(call("collect", pending), (409, b"REFUSED"))
+        expect(exists(pending), True)
+        expect(call("read", f"{key}|owner|{uuid.uuid4()}"), (409, b"REFUSED"))
+        expect(call("prepare-read", f"{key}|owner|{prepared}"), (409, b"REFUSED"))
+        expect(exists(unused), False)
+        expect(sql("SELECT count(*) FROM nd_payload_reader;"), "0")
+        print(f"DC-41 payload PASS: {outcome[1].decode()} survives restart; no new reads or PUTs")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    binary = parser.parse_args().binary.resolve(strict=True)
+    with ExitStack() as stack:
+        config, exists = minio(stack)
+        for timeout, reader_first in ((False, True), (False, False), (True, True)):
+            run(binary, config, exists, timeout, reader_first)

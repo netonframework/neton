@@ -6,3 +6,21 @@ Use this procedure for the PostgreSQL payload catalog in the `public` schema whe
 2. Against the intended database run `psql -X -v ON_ERROR_STOP=1 -v legacy_payload_role=OLD_ROLE -f fence_legacy_payload_role.sql` as the catalog owner. The transaction waits for existing catalog writes, then revokes the legacy role and checks remaining direct and column privileges. A failure (including a lock timeout or write permission inherited from `PUBLIC`) rolls back the fence. Keep the new writer stopped until this step is confirmed; rerunning the same operation is safe.
 3. Drain or revoke the legacy object-store credentials and account for outstanding PUTs and DELETEs separately. PostgreSQL permissions cannot cancel external I/O or make an old process forget an already-authorized request.
 4. Apply V023 in a committed migration transaction. Start only updated components using the new role. If the DDL fails after a successful fence, keep the old role fenced and retry the migration. Do not automatically re-grant privileges or roll back to a binary that ignores quarantine.
+
+## Draining managed payload I/O
+
+This V027 profile is opt-in and one-way. Use a dedicated managed-only tenant.
+Stop legacy ingress, external upload grants and existing delete workers before
+starting the drain. Enable `ioDrainEnabled` on every surviving catalog instance
+for the tenant; clients without that option do not participate in the gate.
+
+Start with a fixed drain ID and duration. An exact retry observes the original
+deadline rather than extending it. New reader claims, renewals, uploads, staging
+and collections are refused. Existing buffered reads may deliver before the
+deadline, while previous PUTs may record their result for cleanup; an unknown
+PUT keeps the drain from reporting quiescence. Once the deadline passes, the
+source stays closed even if later local cleanup completes.
+
+Quiescence covers live reader leases and tracked PUTs, not other business
+writers, already-issued DELETEs or transport operations outside the catalog.
+Do not use this status as a proof of migration authority or to open a target.

@@ -21,14 +21,34 @@ class PayloadReadLease internal constructor(private val check: () -> Unit, priva
     suspend fun renew() = extend()
 }
 
-/** The catalog coordinates PostgreSQL metadata; callers still authenticate and scope each operation. */
-class PayloadCatalog(private val db: DbContext, internal val tenant: String) {
+/** The catalog coordinates PostgreSQL metadata; callers still authenticate and scope each operation.
+ * Set [ioDrainEnabled] only with V027 installed and every client of the dedicated tenant opted in.
+ */
+class PayloadCatalog(private val db: DbContext, internal val tenant: String, ioDrainEnabled: Boolean) {
+    constructor(db: DbContext, tenant: String) : this(db, tenant, false)
+
     init {
         require(db.dialect is PostgresDialect)
         require(tenant.isNotBlank())
     }
 
     private val predicate = "tenant=:tenant AND object_key=CAST(:key AS uuid)"
+    private val ioDrain = if (ioDrainEnabled) PayloadIoDrain(db, tenant) else null
+
+    /** Requires V027 and a dedicated managed-only tenant with all catalog actors opted in.
+     * Stop existing delete workers first; this drain is not a proof about already-issued DELETEs.
+     * Null means busy or a different plan; replay never extends the deadline. No automatic reopening.
+     */
+    suspend fun startIoDrain(id: String, timeoutMillis: Long): PayloadIoDrainStatus? {
+        outsideTransaction()
+        return checkNotNull(ioDrain).start(id, timeoutMillis)
+    }
+
+    /** Observational only: quiescence means no live catalog leases or unresolved PUTs, not migration authority. */
+    suspend fun ioDrainStatus(id: String): PayloadIoDrainStatus? {
+        outsideTransaction()
+        return checkNotNull(ioDrain).status(id)
+    }
 
     /** Register before granting an upload capability. Throws [PayloadUploadUnavailable] when admission is busy or full. */
     suspend fun begin(uploadMillis: Long, retainMillis: Long, managed: Boolean = false): PayloadUpload =
@@ -37,9 +57,11 @@ class PayloadCatalog(private val db: DbContext, internal val tenant: String) {
     private suspend fun tryBegin(uploadMillis: Long, retainMillis: Long, managed: Boolean): PayloadUpload? {
         outsideTransaction()
         require(uploadMillis in 1..86_400_000 && retainMillis in uploadMillis..2_592_000_000)
+        require(ioDrain == null || managed) { "I/O drain does not support direct uploads" }
         return db.transaction {
             execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
             execute("SET LOCAL statement_timeout='5s'")
+            if (ioDrain?.admit(this) == false) return@transaction null
             if (!fetchAll("SELECT pg_try_advisory_xact_lock(hashtextextended(:scope,0)) AS held",
                     mapOf("scope" to "neton-payload-copy:$tenant")).single().boolean("held")) return@transaction null
             val pending = fetchAll("""
@@ -93,6 +115,10 @@ class PayloadCatalog(private val db: DbContext, internal val tenant: String) {
 
     private suspend fun updateCurrentUpload(params: Map<String, String>, update: String): Boolean =
         db.transaction {
+            if (ioDrain != null) {
+                execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+                if (!ioDrain.admit(this)) return@transaction false
+            }
             // A lock-only blocker need not make UPDATE re-evaluate a predicate
             // it checked before waiting. Compare the deadline after acquiring the row.
             if (fetchAll("""
@@ -138,6 +164,7 @@ class PayloadCatalog(private val db: DbContext, internal val tenant: String) {
         val params = key(objectKey) + ("token" to readerToken)
         val digest = db.transaction {
             execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            if (ioDrain?.admit(this) == false) return@transaction null
             val row = lock(objectKey) ?: return@transaction null
             if (row.string("state") != "LIVE") return@transaction null
             if (!hasReference(objectKey, owner)) return@transaction null
@@ -154,6 +181,7 @@ class PayloadCatalog(private val db: DbContext, internal val tenant: String) {
         require(leaseMillis in 1..30_000 && hardMillis in leaseMillis..120_000)
         return db.transaction {
             execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            if (ioDrain?.admit(this) == false) return@transaction false
             val row = lock(objectKey) ?: return@transaction false
             if (row.string("state") != "LIVE" || !hasReference(objectKey, owner)) return@transaction false
             row.requireHealthy()
@@ -190,6 +218,10 @@ class PayloadCatalog(private val db: DbContext, internal val tenant: String) {
         val started = TimeSource.Monotonic.markNow()
         val params = key(objectKey) + ("token" to readerToken)
         val proven = db.transaction {
+            if (ioDrain != null) {
+                execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+                if (!ioDrain.admit(this)) return@transaction null
+            }
             val row = lock(objectKey) ?: return@transaction null
             if (row.string("state") != "LIVE" || !hasReference(objectKey, owner)) return@transaction null
             row.requireHealthy()
@@ -221,6 +253,7 @@ class PayloadCatalog(private val db: DbContext, internal val tenant: String) {
         var callbackActive = true
         var observed: PayloadIntegrityFailure? = null
         var quarantined: PayloadIntegrityProblem?
+        var deliveryAllowed = true
         fun requireTime() { if (started.elapsedNow() >= budget.milliseconds) throw PayloadLeaseExpired() }
         fun requireLive() {
             if (!callbackActive) throw PayloadLeaseExpired()
@@ -233,6 +266,10 @@ class PayloadCatalog(private val db: DbContext, internal val tenant: String) {
                 started = TimeSource.Monotonic.markNow()
                 budget = 0 // Unknown or rejected renewal cannot authorize delivery, even if the callback catches the failure.
                 budget = db.transaction {
+                    if (ioDrain != null) {
+                        execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+                        if (!ioDrain.admit(this)) throw PayloadLeaseExpired()
+                    }
                     (lock(objectKey) ?: error("Missing payload")).requireHealthy()
                     if (!lockReader(params)) throw PayloadLeaseExpired()
                     if (!readerBudgetGate()) throw PayloadLeaseExpired()
@@ -255,6 +292,7 @@ class PayloadCatalog(private val db: DbContext, internal val tenant: String) {
             callbackActive = false
             // On cancellation or an unknown release the lease stops protecting the object at its fixed expiry.
             quarantined = db.transaction {
+                if (ioDrain != null) execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
                 val row = lock(objectKey)
                 observed?.let { failure ->
                     execute("UPDATE nd_payload SET integrity_problem=:problem WHERE $predicate AND state='LIVE' AND digest=:digest AND integrity_problem IS NULL",
@@ -262,10 +300,12 @@ class PayloadCatalog(private val db: DbContext, internal val tenant: String) {
                 }
                 execute("DELETE FROM nd_payload_reader WHERE $predicate AND token=CAST(:token AS uuid) AND version=:version",
                     params + ("version" to version))
+                if (ioDrain != null) deliveryAllowed = ioDrain.mayDeliver(this)
                 row?.integrityProblem()
             }
         }
         quarantined?.let { throw PayloadIntegrityFailure(it) }
+        if (!deliveryAllowed) throw PayloadLeaseExpired()
         requireTime()
         return result
     }
@@ -274,6 +314,10 @@ class PayloadCatalog(private val db: DbContext, internal val tenant: String) {
     suspend fun collect(objectKey: String, delete: suspend (String) -> Unit): Boolean {
         outsideTransaction()
         val proof = db.transaction {
+            if (ioDrain != null) {
+                execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+                if (!ioDrain.admit(this)) return@transaction null
+            }
             val row = lock(objectKey) ?: return@transaction null
             if (row.integrityProblem() != null) return@transaction null
             if (row.long("finalized") == 1L) return@transaction "FINAL"
