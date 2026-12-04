@@ -48,9 +48,13 @@ def object_relay(stack, endpoint):
                 for name, value in reply.getheaders():
                     if name.lower() not in {"connection", "transfer-encoding"}:
                         self.send_header(name, value)
-                self.end_headers()
-                if data:
-                    self.wfile.write(data)
+                try:
+                    self.end_headers()
+                    if data:
+                        self.wfile.write(data)
+                except (BrokenPipeError, ConnectionResetError):
+                    if gate is None:
+                        raise
 
         do_PUT = do_DELETE = do_HEAD = do_GET = forward
 
@@ -231,7 +235,7 @@ def run(binary):
         expect(checkpoint(), "2|2|2|2|2")
 
         stop(proc)
-        _, port = start(stack, binary, "payload", source_uri, auth, payload=config)
+        proc, port = start(stack, binary, "payload", source_uri, auth, payload=config)
         before = sql("SELECT object_key,state,upload_phase FROM nd_payload ORDER BY object_key;")
         with hold_table(source_sql, "payload_read_gate"), hold_table(sql, "payload_renew_gate"):
             for batch, version, expected in (("first", 0, receipt), ("second", 1, second_receipt)):
@@ -254,6 +258,47 @@ def run(binary):
         for live in sql("SELECT object_key FROM nd_migration_batch_payload;").splitlines():
             expect(target_exists(live), True)
         print("DC-44 subset PASS: expired controller fenced while old MinIO PUT/DELETE held; original batch receipts survive takeover and restart")
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with hold_object("PUT") as held_put:
+                inflight = pool.submit(call, "copy", inputs("third", new_controller, version=2))
+                crashed_key = held_put()
+                expect(target_exists(crashed_key), False)
+                proc.kill()
+                proc.wait(timeout=5)
+                try:
+                    inflight.result(timeout=5)
+                except (ConnectionResetError, http.client.RemoteDisconnected):
+                    pass
+                else:
+                    raise AssertionError("the killed controller returned an HTTP response")
+                expect(checkpoint(), "2|2|2|2|2")
+
+        _, port = start(stack, binary, "payload", source_uri, auth, payload=config)
+        # The relay still delivered the admitted PUT after the process died. Its
+        # object is not evidence that the batch ever committed or may be opened.
+        deadline = time.monotonic() + 5
+        while not target_exists(crashed_key):
+            if time.monotonic() >= deadline:
+                raise AssertionError("held PUT did not reach MinIO after controller crash")
+            time.sleep(.02)
+        expect(call("takeover", new_controller), (409, b"REFUSED"))
+        sql("UPDATE nd_migration_control SET controller_until=clock_timestamp();")
+        status, raw = call("takeover", new_controller)
+        expect(status, 200)
+        successor = raw.decode()
+        expect(sql("SELECT phase,plan_digest FROM nd_migration_control;"), "FROZEN|" + "a" * 64)
+        expect(recover(batch="third", version=2, controller=successor), (200, b"null"))
+        expect(call("copy", inputs("third", new_controller, version=2)), (409, b"REFUSED"))
+        status, raw = call("copy", inputs("third", successor, version=2))
+        expect(status, 200)
+        third_key = json.loads(raw)["bindings"][0]["objectKey"]
+        assert third_key != crashed_key
+        expect(recover(batch="third", version=2, controller=successor), (200, raw))
+        expect(checkpoint(), "3|3|3|3|3")
+        expect(sql("SELECT count(*) FROM nd_payload_ref WHERE object_key=:'key';", key=crashed_key), "0")
+        expect(target_exists(third_key), True)
+        print("DC-44 PASS: controller killed before PUT returned; late object remains unbound; original batch commits only under successor")
 
 
 if __name__ == "__main__":

@@ -23,6 +23,7 @@ def run(binary, scenario):
         stores = {role: stack.enter_context(database(role)) for role in roles}
         services, urls, seen, queried, deliveries = {}, {}, {}, {}, {}
         losses = ({"release:command", "release:result"} if scenario == "replay" else
+                  {"reserve:command", "charge:command"} if scenario == "forward-loss" else
                   {"release:command"} if scenario in ("recovery", "schedule", "transfer", "migration") else set())
         held_ack, resume_ack = threading.Event(), threading.Event()
         hold_release = scenario in ("takeover", "expired", "schedule")
@@ -81,8 +82,14 @@ def run(binary, scenario):
                                 raise AssertionError("test did not release the old worker")
                         if fault in losses:
                             # These reads use independent connections after the receiver returned.
-                            expect(stock(), "f|1")
-                            expect(state(), "COMPENSATING|2" if fault.endswith(":command") else "COMPENSATED|3")
+                            if scenario == "forward-loss":
+                                expect(stock(), "t|0")
+                                expect(state(), "RESERVING|0" if fault == "reserve:command" else "CHARGING|1")
+                                if fault == "charge:command":
+                                    expect(stores["payment"][1]("SELECT count(*) FROM payment_decision;"), "1")
+                            else:
+                                expect(stock(), "f|1")
+                                expect(state(), "COMPENSATING|2" if fault.endswith(":command") else "COMPENSATED|3")
                             losses.remove(fault)
                             self.close_connection = True
                             self.connection.shutdown(socket.SHUT_RDWR)
@@ -102,11 +109,13 @@ def run(binary, scenario):
         def boot(auto=False):
             # Start the compensation target before enabling the coordinator's one restored attempt.
             for role in (("stock", "payment", "coordinator") if auto else roles):
+                control = ({"RESOURCE": "source-1"} if role == "coordinator" and scenario in ("transfer", "migration") else
+                           {"ACCEPT_PAYMENT": "1"} if role == "payment" and scenario == "forward-loss" else None)
                 services[role] = start(stack, binary, role, stores[role][0], token, saga_urls=urls,
                                        attempts=attempts, operator=operator if role == "coordinator" else None,
                                        auto=auto, renew=hold_release or scenario == "migration",
                                        scheduled=scenario in ("schedule", "transfer", "migration"),
-                                       control={"RESOURCE": "source-1"} if role == "coordinator" and scenario in ("transfer", "migration") else None)
+                                       control=control)
 
         def crash_and_restart(auto=False):
             for proc, _ in services.values():
@@ -123,6 +132,35 @@ def run(binary, scenario):
         urls.update({role: relay_for(role) for role in roles})
         boot()
         call("coordinator", "begin", f"{saga}:{int(time.time()) + 600}", "READY")
+        if scenario == "forward-loss":
+            for participant, action, pending, completed in (
+                ("stock", "reserve", "RESERVING|0", "CHARGING|1"),
+                ("payment", "charge", "CHARGING|1", "SUCCEEDED|2"),
+            ):
+                command = f"{action}:command"
+                mid = f"{saga}:{command}"
+                dispatch("coordinator", command, "UNKNOWN")
+                expect(state(), pending)
+                expect(stored_receipt("coordinator", command), "")
+                original, durable_ack = seen[mid][0]
+                crash_and_restart()
+                status, reply = request(services[participant][1], "/saga/outcome", original, token)
+                expect(status, 200)
+                outcome = json.loads(reply)
+                expect(outcome["receipt"], json.loads(durable_ack))
+                expect(json.loads(outcome["resultWire"])["result"], "ok")
+                expect(deliveries[mid], 1)
+                dispatch("coordinator", command)
+                expect(seen[mid], [(original, durable_ack)] * 2)
+                expect(stored_receipt("coordinator", command), json.loads(durable_ack)["receiptId"])
+                dispatch(participant, f"{action}:result")
+                expect(state(), completed)
+            expect(stock(), "t|0")
+            expect(stores["payment"][1]("SELECT count(*) FROM payment_decision;"), "1")
+            expect(losses, set())
+            dispatch("coordinator", answer="IDLE")
+            print("DC-06 PASS: reserve and successful charge committed before ACK loss; original keys recover only one effect each")
+            return
         dispatch("coordinator", "reserve:command")
         expect(state(), "RESERVING|0")
         expect(stock(), "t|0")
@@ -468,5 +506,5 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("binary", type=Path)
     binary = parser.parse_args().binary.resolve(strict=True)
-    for scenario in ("replay", "exhaustion", "takeover", "expired", "recovery", "schedule", "transfer", "migration"):
+    for scenario in ("forward-loss", "replay", "exhaustion", "takeover", "expired", "recovery", "schedule", "transfer", "migration"):
         run(binary, scenario)
