@@ -10,7 +10,7 @@ from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from durable_dc03 import database, expect, request, start
+from durable_dc03 import database, expect, request, start, stop
 
 
 def run(binary):
@@ -158,10 +158,14 @@ def recover_saturated_outage(binary):
                    INSERT INTO fixture_retry_turn VALUES(NEW.message_id,NEW.attempts,'CLAIM',OLD.next_attempt_at,clock_timestamp());
                  ELSIF NEW.delivery_state='RETRY_WAIT' THEN
                    INSERT INTO fixture_retry_turn VALUES(NEW.message_id,NEW.attempts,'RETRY',NEW.next_attempt_at,clock_timestamp());
+                   IF NEW.attempts=2 THEN
+                     -- Test control: park the second retry after recording the actual jitter.
+                     NEW.next_attempt_at=clock_timestamp()+interval '1 hour';
+                   END IF;
                  END IF;
                  RETURN NEW;
                END; $$;
-               CREATE TRIGGER fixture_retry_turn AFTER UPDATE OF delivery_state ON nd_outbox
+               CREATE TRIGGER fixture_retry_turn BEFORE UPDATE OF delivery_state ON nd_outbox
                    FOR EACH ROW EXECUTE FUNCTION witness_retry_turn();
                CREATE SEQUENCE fixture_dispatch_polls;
                CREATE FUNCTION witness_dispatch_poll() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -220,8 +224,12 @@ def recover_saturated_outage(binary):
         stack.callback(serving.join)
         stack.callback(proxy.shutdown)
         stack.callback(release.set)
-        for _ in range(2):
-            start(stack, binary, "outbox", sender_uri, auth, proxy.server_port, outbox_concurrency=2)
+        def start_workers(*, witness=False):
+            return [start(stack, binary, "outbox", sender_uri, auth, proxy.server_port,
+                          outbox_concurrency=2, outbox_drain=witness)
+                    for _ in range(2)]
+
+        workers = start_workers()
 
         def until(statement, wanted):
             deadline = time.monotonic() + 12
@@ -230,13 +238,26 @@ def recover_saturated_outage(binary):
                     raise AssertionError(f"did not reach {wanted!r}: {sql(statement)!r}")
                 time.sleep(.025)
 
-        until("SELECT count(DISTINCT message_id) FROM fixture_retry_turn WHERE kind='RETRY' AND attempt>=2;", "25")
+        until("SELECT count(*) FROM nd_outbox WHERE delivery_state='RETRY_WAIT' AND attempts=2;", "25")
         expect(sql("SELECT count(*) FROM nd_outbox WHERE receipt_id IS NOT NULL;"), "0")
         expect(recv_sql("SELECT balance,applies FROM ledger;"), "0|0")
         expect(submit(producers[0], "extra-during-outage"), (409, b"ADMISSION_REJECTED"))
         expect(submit(producers[1], "outage-0")[0], 200)
 
+        for worker, _ in workers:
+            stop(worker)
+        parked = sql("SELECT string_agg(message_id::text || '/' || next_attempt_at::text,',' ORDER BY message_id) FROM nd_outbox;")
         online.set()
+        restarted = start_workers(witness=True)
+        for _, port in restarted:
+            expect(request(port, "/outbox/await-poll", "", auth), (200, b"POLLED"))
+        polls = int(sql("SELECT last_value FROM fixture_dispatch_polls;"))
+        until(f"SELECT last_value>={polls + 8} FROM fixture_dispatch_polls;", "t")
+        expect(sql("SELECT string_agg(message_id::text || '/' || next_attempt_at::text,',' ORDER BY message_id) FROM nd_outbox;"), parked)
+        expect(sql("SELECT count(*) FROM fixture_retry_turn WHERE kind='CLAIM' AND attempt>2;"), "0")
+        expect(recv_sql("SELECT balance,applies FROM ledger;"), "0|0")
+        # Move the persisted eligibility boundary, without sleeping or changing host clocks.
+        sql("UPDATE nd_outbox SET next_attempt_at=clock_timestamp() WHERE delivery_state='RETRY_WAIT';")
         try:
             expect(two_inflight.wait(6), True)
             # Two other worker coroutines must actually poll while both slots are occupied.
@@ -254,8 +275,9 @@ def recover_saturated_outage(binary):
                        AND (planned-observed NOT BETWEEN interval '320 ms' AND interval '750 ms');"""), "0")
         expect(sql("""SELECT count(*) FROM fixture_retry_turn WHERE kind='RETRY' AND attempt=2
                        AND (planned-observed NOT BETWEEN interval '680 ms' AND interval '1500 ms');"""), "0")
-        expect(sql("SELECT count(*) FROM nd_outbox WHERE attempts NOT BETWEEN 3 AND 8;"), "0")
-        print("DC-11 Outbox PASS: saturated queue, repeated disconnect, persisted jitter, two concurrent sends, original messages applied once")
+        expect(sql("SELECT count(*) FROM nd_outbox WHERE attempts<>3;"), "0")
+        expect([worker.poll() for worker, _ in restarted], [None, None])
+        print("DC-11 Outbox PASS: saturated outage, persisted jitter and restart cutoff, two concurrent sends, one effect per message")
 
 
 if __name__ == "__main__":
