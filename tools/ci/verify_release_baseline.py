@@ -7,7 +7,10 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import sys
+import time
 import tomllib
+import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
 
@@ -105,9 +108,18 @@ def verify_metadata(artifact, extension, data):
 
 
 def fetch(url):
-    with urllib.request.urlopen(url, timeout=30) as response:
-        require(response.status == 200, f"Cannot retrieve {url}")
-        return response.read()
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(url, timeout=30) as response:
+                require(response.status == 200, f"Cannot retrieve {url}")
+                return response.read()
+        except urllib.error.HTTPError as exc:
+            exc.close()
+            if exc.code != 429 or not url.startswith(CENTRAL) or exc.geturl() != url or attempt == 2:
+                raise
+            delay = (attempt + 1) * 30
+            print(f"Maven Central throttled {url}; retrying in {delay}s", file=sys.stderr)
+            time.sleep(delay)
 
 
 def remote_tag(repository, tag):

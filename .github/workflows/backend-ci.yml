@@ -64,21 +64,23 @@ jobs:
       - name: Resolve the baseline and run HTTP and WebSocket contracts
         if: matrix.target != 'linuxArm64'
         shell: bash
-        run: >-
-          ./gradlew --no-daemon --warning-mode=fail
-          -Pnetonstream.local=false -Pbaseline.target=${{ matrix.target }}
-          -I tools/ci/release-baseline.init.gradle verifyReleaseDependencyBaseline
-          :neton-http:${{ matrix.target }}Test :neton-websocket:${{ matrix.target }}Test
+        run: |
+          bash tools/ci/retry-gradle-central.sh "$RUNNER_TEMP/transport-gradle" \
+            ./gradlew --no-daemon --warning-mode=fail \
+            -Pnetonstream.local=false -Pbaseline.target=${{ matrix.target }} \
+            -I tools/ci/release-baseline.init.gradle verifyReleaseDependencyBaseline \
+            :neton-http:${{ matrix.target }}Test :neton-websocket:${{ matrix.target }}Test
       - name: Provide ARM64 C bridge cross-compiler
         if: matrix.target == 'linuxArm64'
         run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
       - name: Cross-build ARM64 tests against published dependencies
         if: matrix.target == 'linuxArm64'
-        run: >-
-          ./gradlew --no-daemon --warning-mode=fail
-          -Pnetonstream.local=false -Pbaseline.target=linuxArm64
-          -I tools/ci/release-baseline.init.gradle verifyReleaseDependencyBaseline
-          :neton-http:linkDebugTestLinuxArm64 :neton-websocket:linkDebugTestLinuxArm64
+        run: |
+          bash tools/ci/retry-gradle-central.sh "$RUNNER_TEMP/transport-gradle" \
+            ./gradlew --no-daemon --warning-mode=fail \
+            -Pnetonstream.local=false -Pbaseline.target=linuxArm64 \
+            -I tools/ci/release-baseline.init.gradle verifyReleaseDependencyBaseline \
+            :neton-http:linkDebugTestLinuxArm64 :neton-websocket:linkDebugTestLinuxArm64
       - name: Stage candidate-bound ARM64 executables
         if: matrix.target == 'linuxArm64'
         run: |
@@ -100,6 +102,7 @@ jobs:
         with:
           name: transport-stability-${{ matrix.target }}-${{ github.sha }}
           path: |
+            ${{ runner.temp }}/transport-gradle-*.log
             build/release-baseline/
             neton-http/build/test-results/
             neton-websocket/build/test-results/

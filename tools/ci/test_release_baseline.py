@@ -3,8 +3,10 @@ import hashlib
 import json
 from pathlib import Path
 import unittest
+from unittest.mock import Mock, call, patch
+from urllib.error import HTTPError
 
-from verify_release_baseline import validate, verify_metadata, verify_online, verify_source_lock, verify_toolchain, verify_source_revisions
+from verify_release_baseline import CENTRAL, fetch, validate, verify_metadata, verify_online, verify_source_lock, verify_toolchain, verify_source_revisions
 
 
 class ReleaseBaselineTest(unittest.TestCase):
@@ -115,6 +117,31 @@ class ReleaseBaselineTest(unittest.TestCase):
             raise OSError("repository unavailable")
         with self.assertRaises(OSError):
             verify_online(self.manifest, unavailable)
+
+    def test_only_pinned_central_429_retries(self):
+        url = CENTRAL + "io/0.4.1/io-0.4.1.pom"
+        response = Mock(status=200)
+        response.read.return_value = b"fixed bytes"
+        context = Mock()
+        context.__enter__ = Mock(return_value=response)
+        context.__exit__ = Mock(return_value=False)
+        error = HTTPError(url, 429, "Too Many Requests", {}, None)
+        with patch("verify_release_baseline.urllib.request.urlopen", side_effect=[error, context]) as open_url, \
+             patch("verify_release_baseline.time.sleep") as sleep:
+            self.assertEqual(fetch(url), b"fixed bytes")
+            self.assertEqual(open_url.call_args_list, [call(url, timeout=30)] * 2)
+            sleep.assert_called_once_with(30)
+
+    def test_failed_retry_and_unrelated_error_remain_failure(self):
+        url = CENTRAL + "io/0.4.1/io-0.4.1.pom"
+        for origin, status, times in ((url, 429, 3), (url, 404, 1), ("https://other.example/io.pom", 429, 1)):
+            with self.subTest(origin=origin, status=status), \
+                 patch("verify_release_baseline.urllib.request.urlopen", side_effect=HTTPError(origin, status, "error", {}, None)) as open_url, \
+                 patch("verify_release_baseline.time.sleep") as sleep:
+                with self.assertRaises(HTTPError):
+                    fetch(url)
+                self.assertEqual(open_url.call_count, times)
+                self.assertEqual(sleep.call_args_list, [call(30), call(60)][:times - 1])
 
 
 if __name__ == "__main__":
