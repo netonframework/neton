@@ -84,6 +84,7 @@ def database(role):
             sql((ROOT / "neton-durable/sql/postgresql/V006__timers_and_commands.sql").read_text())
             sql((ROOT / "neton-durable/sql/postgresql/V017__outbox_recovery_audit.sql").read_text())
             sql((ROOT / "neton-durable/sql/postgresql/V019__outbox_recovery_copy.sql").read_text())
+            sql((ROOT / "neton-durable/sql/postgresql/V022__outbox_delivery_trace.sql").read_text())
         if saga:
             sql((ROOT / "neton-saga/sql/postgresql/V001__compensation.sql").read_text())
             sql((ROOT / "neton-saga/sql/postgresql/V002__recovery.sql").read_text())
@@ -145,7 +146,8 @@ def stop(proc):
 
 def start(stack, binary, role, uri, token, relay_port=None, target="ledger", saga_urls=None, attempts=8,
           operator=None, auto=False, renew=False, scheduled=False, control=None, async_inbox=False, payload=None,
-          async_reject=False, cutover=None, outbox_drain=False, outbox_binding=None, outbox_lookup_port=None):
+          async_reject=False, cutover=None, outbox_drain=False, outbox_binding=None, outbox_lookup_port=None,
+          receipt_foreign_db=None, trace=None):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -155,6 +157,9 @@ def start(stack, binary, role, uri, token, relay_port=None, target="ledger", sag
         f'[application]\nname = "dc03-{role}"\n[server]\nhost = "127.0.0.1"\nport = {port}\n')
     env = dict(os.environ, DC03_ROLE=role, DC03_TOKEN=token, DC03_DB=uri, DC03_PORT=str(port), DC03_TARGET=target,
                DC03_URL=f"http://127.0.0.1:{relay_port}/receive")
+    if receipt_foreign_db is not None:
+        env["DC03_RECEIPT_FOREIGN_DB"] = receipt_foreign_db
+    env.update({"DC03_TRACE_" + name: value for name, value in (trace or {}).items()})
     env.update({"DC03_SAGA_" + name.upper(): url for name, url in (saga_urls or {}).items()})
     env.pop("DC03_OUTBOX_PEER", None)
     if role == "outbox" and relay_port is not None:

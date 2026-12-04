@@ -1,0 +1,104 @@
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+import neton.core.Neton
+import neton.core.config.getEnv
+import neton.core.http.HttpStatus
+import neton.database.api.DbContext
+import neton.durable.DurableClient
+import neton.durable.NetonHttpOutboxTransport
+import neton.durable.OutboxDispatcher
+import neton.durable.OutboxEvent
+import neton.durable.OutboxEventReceiver
+import neton.durable.OutboxHttpPeer
+import neton.durable.OutboxHttpRoute
+import neton.durable.OutboxScope
+import neton.durable.OutboxWriter
+import neton.durable.Submission
+import neton.durable.currentOutboxHttpAttempt
+import neton.http.client.HttpClient
+import neton.http.client.HttpClientRequest
+import neton.http.client.create
+import neton.http.diagnostics.currentHttpTrace
+import neton.http.diagnostics.httpTraceContext
+import neton.http.http
+import neton.routing.get
+import neton.routing.post
+import neton.routing.routing
+
+@Serializable
+private data class TraceSubmission(val key: String, val deadline: Long)
+
+internal fun outboxTraceFixture(args: Array<String>, role: String, port: Int, auth: String, db: DbContext) {
+    require(role == "outbox" || role == "receiver")
+    val peer = getEnv("DC03_TRACE_PEER")
+    val client = if (role == "outbox") HttpClient.create {} else null
+    val writer = OutboxWriter("outbox-fixture", 1)
+    val durable = DurableClient(db, OutboxScope("dc03", "local", "orders"), writer)
+    var relay: Job? = null
+    try {
+        Neton.run(args) {
+            http { this.port = port }
+            // This fixture listens only on loopback. Production must check its own trusted transport peers.
+            httpTraceContext { true }
+            if (client != null && peer != null) onStart {
+                val instrumented = object : HttpClient by client {
+                    override fun stream(request: HttpClientRequest) = flow {
+                        val attempt = checkNotNull(currentOutboxHttpAttempt())
+                        db.execute("""
+                            INSERT INTO trace_fixture_sender_attempt(trace_id,span_id,parent_span_id)
+                            VALUES (:trace,:span,:parent)
+                        """.trimIndent(), mapOf("trace" to attempt.traceId, "span" to attempt.spanId,
+                            "parent" to attempt.parentSpanId))
+                        client.stream(request).collect { emit(it) }
+                    }
+                }
+                val transport = NetonHttpOutboxTransport(instrumented, mapOf(OutboxHttpRoute("notifications", "ledger") to
+                    OutboxHttpPeer(peer, auth, propagateDeliveryTrace = getEnv("DC03_TRACE_PROPAGATE") == "1")))
+                relay = CoroutineScope(Dispatchers.Default).launch {
+                    OutboxDispatcher(db, writer, transport, concurrency = 1, pollMillis = 25, sendMillis = 5_000,
+                        leaseMillis = 6_000, initialBackoffMillis = 100, maxBackoffMillis = 100).run()
+                }
+            }
+            routing {
+                get("/ready") { it.response.text(role) }
+                if (role == "outbox") post("/trace-submit") { ctx ->
+                    if (ctx.request.headers["Authorization"] != auth) {
+                        ctx.response.status = HttpStatus.UNAUTHORIZED
+                        return@post null
+                    }
+                    val input = Json.decodeFromString<TraceSubmission>(ctx.request.text())
+                    val receipt = durable.submit(Submission(input.key, "notifications", "ledger", 1, "order-created", 1,
+                        "7", input.deadline, input.deadline, input.deadline))
+                    ctx.response.text(receipt.operationId + "/" + checkNotNull(currentHttpTrace()).spanId)
+                }
+                if (role == "receiver") post("/trace-receive") { ctx ->
+                    if (ctx.request.headers["Authorization"] != auth) {
+                        ctx.response.status = HttpStatus.UNAUTHORIZED
+                        return@post null
+                    }
+                    check(ctx.request.headers["tracestate"] == null && ctx.request.headers["baggage"] == null)
+                    val trace = checkNotNull(currentHttpTrace())
+                    val event = Json.decodeFromString<OutboxEvent>(ctx.request.text())
+                    val receipt = OutboxEventReceiver(db).receive(event) {
+                        check(execute("UPDATE ledger SET balance=balance+7,applies=applies+1 WHERE id=1") == 1L)
+                    }
+                    db.execute("""
+                        INSERT INTO trace_fixture_attempt(message_id,trace_id,parent_span_id,receipt_id)
+                        VALUES (:message,:trace,CAST(:parent AS text),:receipt)
+                    """.trimIndent(), mapOf("message" to event.identity.messageId, "trace" to trace.traceId,
+                        "parent" to trace.parentSpanId, "receipt" to receipt.receiptId))
+                    ctx.response.text(Json.encodeToString(receipt), "application/json")
+                }
+            }
+        }
+    } finally {
+        runBlocking { relay?.cancelAndJoin(); client?.close() }
+    }
+}

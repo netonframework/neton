@@ -8,6 +8,11 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import neton.core.config.getEnv
 import neton.core.http.HttpHeaders
 import neton.database.api.DbContext
 import neton.durable.CommittedDelivery
@@ -36,6 +41,10 @@ import neton.saga.SagaHandoffPlan
 import neton.saga.SagaCompensationMember
 import neton.saga.SagaSnapshotTransfer
 import neton.saga.WholeSagaSnapshotHandoff
+import neton.saga.RecoveryQueueLane
+import neton.saga.RecoveryQueuePause
+import neton.saga.RecoveryQueueProfile
+import neton.saga.RecoveryQueueTurn
 
 @Serializable
 private data class SagaWire(val saga: String, val action: String, val result: String,
@@ -46,6 +55,8 @@ internal data class SagaOutcome(val receipt: DeliveryReceipt, val resultWire: St
 
 internal class CheckoutStartUnavailable : IllegalStateException()
 internal class CheckoutHandlerUnavailable : IllegalStateException()
+internal class CheckoutRecoveryQueueUnavailable(val reason: RecoveryQueuePause, val lane: RecoveryQueueLane) :
+    IllegalStateException("RECOVERY_QUEUE_PAUSED:${reason.name}")
 
 /** Fixed checkout example. Receipt acknowledgement is independent of Saga advancement. */
 internal class HttpSaga(private val db: DbContext, private val role: String, private val client: HttpClient,
@@ -65,6 +76,53 @@ internal class HttpSaga(private val db: DbContext, private val role: String, pri
     private val leases = mutableMapOf<String, CompensationClaim.Acquired>()
     private val leaseLock = Mutex()
     private val backoff = CompensationBackoff(2_000, 30_000)
+    private val queueBound = getEnv("DC03_SAGA_QUEUE_BOUND")?.toInt() ?: 4096
+    private val reserve = getEnv("DC03_SAGA_RECOVERY_RESERVE")?.toInt() ?: 128
+    private val queueProfile = RecoveryQueueProfile(queueBound, reserve, reserve)
+    private val queueTurn = RecoveryQueueTurn()
+
+    private fun queueLane(id: String): RecoveryQueueLane = when {
+        id.endsWith(":reserve:command") -> RecoveryQueueLane.NORMAL
+        id.endsWith(":release:command") -> RecoveryQueueLane.COMPENSATION
+        else -> RecoveryQueueLane.RESULT
+    }
+
+    // Same classification for capacity accounting, dispatch and migration restore.
+    private val laneSql = """
+        CASE WHEN q.message_id LIKE '%:reserve:command' THEN 'NORMAL'
+             WHEN q.message_id LIKE '%:release:command' THEN 'COMPENSATION' ELSE 'RESULT' END
+    """.trimIndent()
+
+    private suspend fun DbContext.reserveQueueSlots(lanes: List<RecoveryQueueLane>) {
+        if (lanes.isEmpty()) return
+        check(inTransaction())
+        // Use a separate statement after taking the gate so READ COMMITTED sees
+        // the preceding writer's commit. No queue row lock or network I/O here.
+        val isolation = fetchAll("""
+            SELECT pg_advisory_xact_lock(hashtextextended('dc03:checkout:queue-capacity',0))::text AS locked,
+                   current_setting('transaction_isolation') AS level
+        """.trimIndent()).single().string("level")
+        check(isolation == "read committed") { "Queue admission requires a fresh snapshot after the capacity lock" }
+        val counts = IntArray(RecoveryQueueLane.entries.size)
+        fetchAll("""
+            SELECT lane,CAST(count(*) AS integer) AS used
+            FROM (SELECT $laneSql AS lane FROM saga_queue q WHERE q.receipt IS NULL LIMIT :bound) q
+            GROUP BY lane
+        """.trimIndent(), mapOf("bound" to queueBound)).forEach {
+            counts[RecoveryQueueLane.valueOf(it.string("lane")).ordinal] = it.int("used")
+        }
+        for (lane in lanes) {
+            val pause = queueProfile.admit(lane, counts[RecoveryQueueLane.NORMAL.ordinal],
+                counts[RecoveryQueueLane.COMPENSATION.ordinal], counts[RecoveryQueueLane.RESULT.ordinal])
+            if (pause != null) {
+                if (pause == RecoveryQueuePause.PHYSICAL_BOUND) {
+                    println("DC18_QUEUE_PAUSED reason=PHYSICAL_BOUND role=$role lane=$lane maxPending=$queueBound")
+                }
+                throw CheckoutRecoveryQueueUnavailable(pause, lane)
+            }
+            counts[lane.ordinal]++
+        }
+    }
 
     suspend fun renew(id: String): Boolean {
         val lease = leaseLock.withLock { leases[id] } ?: return false
@@ -83,8 +141,16 @@ internal class HttpSaga(private val db: DbContext, private val role: String, pri
 
     suspend fun runDispatcher(): Unit {
         while (true) {
-            if (role == "coordinator") reconcile()
-            dispatch("")
+            if (role == "coordinator") try {
+                reconcile()
+            } catch (_: CheckoutRecoveryQueueUnavailable) {
+                // A blocked result must not prevent dispatch from freeing queue capacity.
+            }
+            try {
+                dispatch("")
+            } catch (_: CheckoutRecoveryQueueUnavailable) {
+                // Local completion rolled back. Keep polling other eligible work instead of losing the worker.
+            }
             delay(200)
         }
     }
@@ -202,6 +268,7 @@ internal class HttpSaga(private val db: DbContext, private val role: String, pri
     """.trimIndent()
 
     private suspend fun DbContext.enqueue(message: SagaWire) {
+        reserveQueueSlots(listOf(queueLane(message.identity.messageId)))
         check(execute("INSERT INTO saga_queue(message_id,wire) VALUES(:id,:wire)",
             mapOf("id" to message.identity.messageId, "wire" to Json.encodeToString(message))) == 1L)
     }
@@ -346,6 +413,11 @@ internal class HttpSaga(private val db: DbContext, private val role: String, pri
                 key + mapOf("state" to snapshot.state, "version" to snapshot.version, "cancel" to snapshot.cancelRequested)) == 1L)
             snapshot.start?.let { starts.restoreBinding(it) }
             CheckoutCancellationSnapshot.restore(this, saga, snapshot.cancellationAudit)
+            val pendingLanes = Json.parseToJsonElement(snapshot.outbox).jsonArray.mapNotNull {
+                val row = it.jsonObject
+                if (row["receipt"] == JsonNull) queueLane(row.getValue("message_id").jsonPrimitive.content) else null
+            }
+            reserveQueueSlots(pendingLanes)
             CheckoutSnapshotRows.OUTBOX.restore(this, saga, snapshot.outbox)
             CheckoutSnapshotRows.INBOX.restore(this, saga, snapshot.inbox)
             CheckoutForwardTimers.restore(this, saga, CheckoutForwardTimers.Snapshot(snapshot.timerOwners, snapshot.timers))
@@ -408,8 +480,8 @@ internal class HttpSaga(private val db: DbContext, private val role: String, pri
                 if (msg.action != "release") execute("DELETE FROM saga_probe WHERE saga_id=:id", key)
                 if (next != null) {
                     val commandToSend = wire(msg.saga, next, "", msg.expiry, msg.flowVersion)
-                    enqueue(commandToSend)
                     if (next == "release") registerCheckout(msg.saga)
+                    enqueue(commandToSend)
                 }
             } else {
                 check(msg.result.isEmpty())
@@ -447,7 +519,7 @@ internal class HttpSaga(private val db: DbContext, private val role: String, pri
                 AND NOT EXISTS (SELECT 1 FROM checkout_participant_move m
                     WHERE m.saga_id=split_part(q.message_id,':',1) AND m.phase<>'ACTIVE')
                 """.trimIndent() else ""
-            db.fetchAll("""
+            queueTurn.select { lane, after -> db.fetchAll("""
                 SELECT message_id FROM saga_queue q WHERE receipt IS NULL AND NOT EXISTS (
                     SELECT 1 FROM ns_compensation c WHERE c.id=q.message_id AND
                       (c.retired OR EXISTS(SELECT 1 FROM ns_compensation_drain d WHERE d.id=c.id) OR
@@ -463,9 +535,10 @@ internal class HttpSaga(private val db: DbContext, private val role: String, pri
                     AND h.saga_id=split_part(q.message_id,':',1))
                   $skipInactive
                   $versionFilter
-                ORDER BY message_id LIMIT 1
-            """.trimIndent(), handlerParameters)
-                .singleOrNull()?.string("message_id") ?: return "IDLE"
+                  AND ($laneSql)=:lane
+                ORDER BY (q.message_id > :after) DESC, q.message_id LIMIT 1
+            """.trimIndent(), handlerParameters + mapOf("lane" to lane.name, "after" to (after ?: "")))
+                .singleOrNull()?.string("message_id") } ?: return "IDLE"
         }
         val key = mapOf("id" to pending)
         val row = db.fetchAll("SELECT wire,receipt FROM saga_queue WHERE message_id=:id", key).singleOrNull()

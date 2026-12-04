@@ -27,7 +27,8 @@ internal object OutboxCopy {
           'delivery_state',o.delivery_state,'attempts',o.attempts,'receipt_id',o.receipt_id,'last_outcome',o.last_outcome,
           'next_attempt_at',to_char(o.next_attempt_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"')) ||
           jsonb_strip_nulls(jsonb_build_object('replay_limit',nullif(o.replay_limit,0),
-             'evidence_applied',nullif(o.evidence_applied,false),'evidence_conflict',o.evidence_conflict)))
+             'evidence_applied',nullif(o.evidence_applied,false),'evidence_conflict',o.evidence_conflict,
+             'delivery_trace_id',o.delivery_trace_id,'delivery_parent_span_id',o.delivery_parent_span_id)))
     """.trimIndent()
     private const val joined = "FROM nd_outbox o JOIN nd_submission s USING (operation_id,namespace,tenant,caller_scope)"
     private const val recoveryCommands = "FROM nd_management_command WHERE scope='$outboxRecoveryCommandScope'"

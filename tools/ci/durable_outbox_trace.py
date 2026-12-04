@@ -1,0 +1,206 @@
+"""N12-05: persistent keyed Outbox trace across retry and worker process death."""
+import argparse
+import http.client
+import json
+import queue
+import re
+import secrets
+import threading
+import time
+from contextlib import ExitStack
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+from durable_dc03 import database, expect, start, stop
+
+
+TRACE = "4bf92f3577b34da6a3ce929d0e0e4736"
+OTHER = "6ef92f3577b34da6a3ce929d0e0e4737"
+PARENT = "00f067aa0ba902b7"
+RAW = "not-for-delivery"
+WIRE = re.compile(r"00-([0-9a-f]{32})-([0-9a-f]{16})-00")
+
+
+def post(port, path, wire, token, headers=None):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    try:
+        conn.request("POST", path, wire, {"Content-Type": "application/json",
+                     "Authorization": "Bearer " + token, **(headers or {})})
+        response = conn.getresponse()
+        return response.status, response.read()
+    finally:
+        conn.close()
+
+
+def run(binary):
+    with ExitStack() as stack:
+        token = secrets.token_hex(32)
+        sender_uri, sender_sql = stack.enter_context(database("outbox"))
+        receiver_uri, receiver_sql = stack.enter_context(database("receiver"))
+        sender_sql("""
+            CREATE TABLE trace_fixture_sender_attempt (
+                seq bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+                trace_id text NOT NULL, span_id text NOT NULL, parent_span_id text NOT NULL
+            );
+        """)
+        receiver_sql("""
+            CREATE TABLE trace_fixture_attempt (
+                seq bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+                message_id text NOT NULL, trace_id text NOT NULL, parent_span_id text,
+                receipt_id text NOT NULL
+            );
+        """)
+        _, receiver_port = start(stack, binary, "receiver", receiver_uri, token, trace={"FIXTURE": "1"})
+        observations = queue.Queue()
+        release_dropped_ack = threading.Event()
+        count_lock = threading.Lock()
+        count = 0
+
+        class Relay(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def do_POST(self):
+                nonlocal count
+                try:
+                    expect(self.path, "/trace-receive")
+                    expect(self.headers["Authorization"], "Bearer " + token)
+                    expect(self.headers["tracestate"], None)
+                    expect(self.headers["baggage"], None)
+                    raw = self.rfile.read(int(self.headers["Content-Length"]))
+                    assert RAW.encode() not in raw and b"trace" not in raw
+                    trace = self.headers["traceparent"]
+                    with count_lock:
+                        count += 1
+                        attempt = count
+                    if attempt == 1:
+                        # Definite failure, before the receiver executes.
+                        self.send_response(503)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        observations.put((attempt, raw, trace, None))
+                        return
+                    status, ack = post(receiver_port, self.path, raw, token,
+                                       {"traceparent": trace} if trace else None)
+                    expect(status, 200)
+                    observations.put((attempt, raw, trace, json.loads(ack)["receiptId"]))
+                    if attempt == 2:
+                        # Receipt is committed but cannot reach this worker before it dies.
+                        if not release_dropped_ack.wait(15):
+                            raise AssertionError("sender was not killed while the receipt was held")
+                        self.close_connection = True
+                        return
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(ack)))
+                    self.end_headers()
+                    self.wfile.write(ack)
+                except Exception as error:
+                    observations.put(error)
+                    self.close_connection = True
+
+        relay = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), Relay))
+        thread = threading.Thread(target=relay.serve_forever, daemon=True)
+        thread.start()
+        stack.callback(thread.join)
+        stack.callback(relay.shutdown)
+        stack.callback(release_dropped_ack.set)
+
+        def sender(propagate):
+            return start(stack, binary, "outbox", sender_uri, token, trace={
+                "FIXTURE": "1", "PROPAGATE": str(int(propagate)),
+                "PEER": f"http://127.0.0.1:{relay.server_port}/trace-receive",
+            })
+
+        def submit(port, payload, trace):
+            status, body = post(port, "/trace-submit", payload, token, {
+                "traceparent": f"00-{trace}-{PARENT}-01", "baggage": "sensitive=" + RAW, "tracestate": "vendor=" + RAW,
+            })
+            expect(status, 200)
+            return body.decode().strip('"').split("/")
+
+        def observed(index):
+            value = observations.get(timeout=15)
+            if isinstance(value, Exception):
+                raise value
+            expect(value[0], index)
+            return value[1:]
+
+        def trace_span(header):
+            match = WIRE.fullmatch(header or "")
+            assert match, f"invalid traceparent: {header!r}"
+            expect(match[1], TRACE)
+            assert match[2] not in (PARENT, "0" * 16)
+            return match[2]
+
+        def delivered(operation, attempts, receipt):
+            deadline = time.monotonic() + 12
+            while time.monotonic() < deadline:
+                found = sender_sql("""
+                    SELECT delivery_state,attempts,coalesce(receipt_id,'') FROM nd_outbox WHERE operation_id=:'op';
+                """, op=operation)
+                if found == f"HANDED_OFF|{attempts}|{receipt}":
+                    return
+                time.sleep(.025)
+            raise AssertionError(f"handoff did not settle: {found!r}")
+
+        proc, port = sender(True)
+        deadline = int(time.time()) + 180
+        payload = json.dumps({"key": "restarted", "deadline": deadline})
+        operation, origin_span = submit(port, payload, TRACE)
+        first, trace_one, _ = observed(1)
+        second, trace_two, committed = observed(2)
+        expect(second, first)
+        expect(receiver_sql("SELECT balance,applies FROM ledger"), "7|1")
+        retry_operation, retry_span = submit(port, payload, OTHER)
+        expect(retry_operation, operation)
+        assert origin_span not in (retry_span, PARENT)
+        expect(sender_sql("""
+            SELECT delivery_state,attempts,delivery_trace_id,delivery_parent_span_id,receipt_id IS NULL
+            FROM nd_outbox WHERE operation_id=:'op';
+        """, op=operation), f"LEASED|2|{TRACE}|{origin_span}|t")
+        expect(sender_sql("SELECT count(*) FROM nd_outbox WHERE to_jsonb(nd_outbox)::text LIKE '%not-for-delivery%'"), "0")
+        proc.kill()
+        proc.wait(timeout=5)
+        release_dropped_ack.set()
+
+        proc, _ = sender(True)
+        third, trace_three, recovered = observed(3)
+        expect(third, first)
+        expect(recovered, committed)
+        spans = [trace_span(value) for value in (trace_one, trace_two, trace_three)]
+        expect(len(set(spans)), 3)
+        assert origin_span not in spans
+        expect(sender_sql("""
+            SELECT string_agg(trace_id || '/' || span_id || '/' || parent_span_id,',' ORDER BY seq)
+            FROM trace_fixture_sender_attempt;
+        """), ",".join(f"{TRACE}/{span}/{origin_span}" for span in spans))
+        expect(receiver_sql("""
+            SELECT string_agg(trace_id || '/' || parent_span_id || '/' || receipt_id,',' ORDER BY seq)
+            FROM trace_fixture_attempt;
+        """), ",".join(f"{TRACE}/{span}/{committed}" for span in spans[1:]))
+        delivered(operation, 3, committed)
+        expect(receiver_sql("SELECT balance,applies FROM ledger"), "7|1")
+
+        stop(proc)
+        _, port = sender(False)
+        unrelated, other_origin_span = submit(port, json.dumps({"key": "opt-out", "deadline": deadline}), OTHER)
+        fourth, missing, untraced_receipt = observed(4)
+        expect(missing, None)
+        assert fourth != first
+        delivered(unrelated, 1, untraced_receipt)
+        expect(sender_sql("""
+            SELECT trace_id,parent_span_id FROM trace_fixture_sender_attempt ORDER BY seq DESC LIMIT 1;
+        """), f"{OTHER}|{other_origin_span}")
+        expect(receiver_sql("""
+            SELECT (trace_id <> :'foreign'),parent_span_id IS NULL FROM trace_fixture_attempt ORDER BY seq DESC LIMIT 1
+        """, foreign=OTHER), "t|t")
+        expect(receiver_sql("SELECT balance,applies FROM ledger"), "14|2")
+        expect(count, 4)
+    print("N12-05 Outbox trace PASS: stable wire and trace, distinct retry spans, restart and peer opt-out")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("binary", type=lambda value: str(Path(value).resolve()))
+    run(parser.parse_args().binary)

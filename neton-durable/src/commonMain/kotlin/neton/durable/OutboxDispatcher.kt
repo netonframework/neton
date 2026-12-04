@@ -5,6 +5,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonArray
@@ -114,7 +115,7 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
         }
     }
 
-    private data class Claim(val event: OutboxEvent, val token: String, val attempts: Int)
+    private data class Claim(val event: OutboxEvent, val token: String, val attempts: Int, val trace: OutboxDeliveryTrace?)
 
     private val binding = mapOf("resource" to writer.resourceId, "generation" to writer.generation)
 
@@ -158,9 +159,11 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
                 lease_until=clock_timestamp()+CAST(:lease AS bigint)*interval '1 millisecond', attempts=o.attempts+1
             FROM due WHERE o.message_id=due.message_id RETURNING o.namespace,o.tenant,o.caller_scope,o.target_id,
               o.message_id::text AS message_id,o.operation_id::text AS operation_id,o.destination,o.subscription_version,
-              o.operation_type,o.schema_version,o.payload,o.accept_until,o.execute_until,o.lease_token::text AS lease_token,o.attempts
+              o.operation_type,o.schema_version,o.payload,o.accept_until,o.execute_until,o.lease_token::text AS lease_token,o.attempts,
+              o.delivery_trace_id,o.delivery_parent_span_id
         """.trimIndent(), limits).singleOrNull() ?: return@transaction null
-        Claim(row.outboxEvent(db), row.string("lease_token"), row.int("attempts"))
+        val trace = row.stringOrNull("delivery_trace_id")?.let { OutboxDeliveryTrace(it, row.string("delivery_parent_span_id")) }
+        Claim(row.outboxEvent(db), row.string("lease_token"), row.int("attempts"), trace)
     }
 
     private suspend fun dispatchOne(): Boolean {
@@ -177,7 +180,11 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
         """.trimIndent(), binding + key).singleOrNull()?.long("millis") ?: return true
         val permitted = (budget - beforeAuthorization.elapsedNow().inWholeMilliseconds).coerceAtMost(sendMillis)
         if (permitted <= 0) return true
-        val ack = withTimeoutOrNull(permitted) { transport.deliver(claim.event) }
+        val ack = withTimeoutOrNull(permitted) {
+            val trace = claim.trace
+            if (trace == null) transport.deliver(claim.event)
+            else withContext(trace) { transport.deliver(claim.event) }
+        }
         val valid = ack?.takeIf { it.confirmsHandoff(claim.event.identity) }
         val shift = (claim.attempts - 1).coerceAtMost(14)
         val cap = (initialBackoffMillis shl shift).coerceAtMost(maxBackoffMillis)

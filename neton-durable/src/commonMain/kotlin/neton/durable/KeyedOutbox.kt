@@ -7,6 +7,7 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonPrimitive
 import neton.database.api.DbContext
 import neton.database.sql.PostgresDialect
+import neton.http.diagnostics.currentHttpTrace
 import kotlin.coroutines.cancellation.CancellationException
 
 /** Supply these values from current authorization, never from an untrusted request body. */
@@ -162,6 +163,7 @@ class DurableClient(
         }
 
         // One statement even if business code catches a rejection inside the outer transaction.
+        val trace = currentHttpTrace()
         return db.fetchAll("""
             WITH admitted AS (
                 INSERT INTO nd_submission(namespace, tenant, caller_scope, submission_key, request_digest, retention_until)
@@ -172,15 +174,18 @@ class DurableClient(
                 RETURNING operation_id, namespace, tenant, caller_scope
             )
             INSERT INTO nd_outbox(namespace, tenant, caller_scope, operation_id, destination, target_id, subscription_version,
-                                  operation_type, schema_version, kind, reply_mode, payload, accept_until, execute_until)
+                                  operation_type, schema_version, kind, reply_mode, payload, accept_until, execute_until,
+                                  delivery_trace_id, delivery_parent_span_id)
             SELECT namespace, tenant, caller_scope, operation_id, :destination, :target, :subscription,
-                   :operation, :schema, 'EVENT', 'NONE', :payload, :accept, :execute
+                   :operation, :schema, 'EVENT', 'NONE', :payload, :accept, :execute,
+                   CAST(:trace AS text), CAST(:parent AS text)
             FROM admitted RETURNING operation_id::text AS id
         """.trimIndent(), key + mapOf(
             "input" to input, "destination" to submission.destination, "target" to submission.targetId,
             "subscription" to submission.subscriptionVersion, "operation" to submission.operationType,
             "schema" to submission.schemaVersion, "payload" to submission.payload, "accept" to submission.acceptUntil,
             "execute" to submission.executeUntil, "retain" to submission.retentionUntil,
+            "trace" to trace?.traceId, "parent" to trace?.spanId,
         )).singleOrNull()?.string("id") ?: throw OutboxAdmissionRejected()
     }
 

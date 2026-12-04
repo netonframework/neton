@@ -13,5 +13,7 @@ kotlin {
     sourceSets.commonMain.dependencies {
         api(project(":neton-database"))
         api(libs.kotlinx.serialization.json)
+        implementation(libs.kotlinx.coroutines.core)
     }
+    sourceSets.commonTest.dependencies { implementation(kotlin("test")) }
 }

@@ -468,7 +468,8 @@ jobs:
           command -v psql || sudo apt-get install -y postgresql-client-16
           bash tools/ci/retry-gradle-central.sh "$RUNNER_TEMP/durable-gradle" \
             ./gradlew --no-daemon --console=plain -I tools/ci/require-published-dependencies.init.gradle \
-            -Pnetonstream.local=false -Pneton.database.driver=postgres :examples:durable-dc03:linkDebugExecutableLinuxX64
+            -Pnetonstream.local=false -Pneton.database.driver=postgres \
+            :examples:durable-dc03:linkDebugExecutableLinuxX64 :neton-saga:linuxX64Test
           python3 tools/ci/durable_dc03.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
           python3 tools/ci/durable_receipt_boundary.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
           python3 -B tools/ci/durable_invocation_alias.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
@@ -477,6 +478,7 @@ jobs:
           python3 -B tools/ci/durable_outbox_drain.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
           python3 -B tools/ci/durable_outbox_copy.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
           python3 -B tools/ci/durable_outbox_backup.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
+          python3 -B tools/ci/durable_outbox_trace.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
           examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe --verify-authority
           python3 -B tools/ci/durable_inbox_migration.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
           python3 -B tools/ci/durable_outbox_status.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
@@ -487,6 +489,7 @@ jobs:
           python3 -B tools/ci/durable_control.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
           python3 -B tools/ci/saga_cancel_drain.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
           python3 -B tools/ci/saga_forward_cutover.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
+          python3 -B tools/ci/saga_recovery_capacity.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
           python3 -B tools/ci/saga_workflow_versions.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
           python3 -B tools/ci/durable_timer_migration.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
           python3 -B tools/ci/durable_additional_authority.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe

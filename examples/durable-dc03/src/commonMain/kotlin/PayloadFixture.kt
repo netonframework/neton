@@ -82,7 +82,8 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
                             ctx.response.text(result ?: "REFUSED")
                         }
                     }
-                for (op in listOf("begin", "put", "managed-put", "stage", "attach", "detach", "read", "renew-read", "prepare-read", "prepare-read-short", "read-prepared", "collect")) post("/payload/$op") { ctx ->
+                for (op in listOf("begin", "put", "managed-put", "stage", "attach", "detach", "read", "renew-read",
+                    "read-in-transaction", "prepare-read", "prepare-read-short", "read-prepared", "collect")) post("/payload/$op") { ctx ->
                     if (ctx.request.headers["Authorization"] != auth) {
                         ctx.response.status = HttpStatus.UNAUTHORIZED
                         ctx.response.text("unauthorized")
@@ -112,6 +113,19 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
                                 }
                                 else if (op == "detach" && catalog.detach(key, owner)) "DETACHED"
                                 else null
+                            }
+                            "read-in-transaction" -> db.transaction {
+                                check(fetchAll("SELECT 1 FROM fixture_payload_owner WHERE id=:id FOR UPDATE",
+                                    mapOf("id" to fields[1])).isNotEmpty())
+                                try {
+                                    catalog.readRenewing(key, fields[1], fields[2], 8_000, 30_000) { _, _, _ ->
+                                        error("Storage callback entered inside the locked transaction")
+                                    }
+                                    error("Payload read did not reject the caller's transaction")
+                                } catch (error: IllegalStateException) {
+                                    if (error.message != "Payload I/O requires its own transaction boundary") throw error
+                                    null
+                                }
                             }
                             "read", "renew-read" -> catalog.readRenewing(key, fields[1], fields[2], 8_000, 30_000) { objectKey, expected, renew ->
                                 if (op == "renew-read") {

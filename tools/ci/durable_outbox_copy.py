@@ -91,6 +91,10 @@ def run(binary):
         pending = input_for("pending", "11")
         status, original_op = outbox(sender, "submit", original)
         expect(status, 200)
+        source_sql("""
+            UPDATE nd_outbox SET delivery_trace_id=repeat('a',32),delivery_parent_span_id=repeat('b',16)
+            WHERE operation_id=:'id';
+        """, id=original_op.decode())
         proof = committed.result(timeout=15)
         expect(proof["identity"]["invocationId"], original_op.decode())
         original_message = proof["identity"]["messageId"]
@@ -190,6 +194,9 @@ def run(binary):
         expect(status, 200)
         expect(json.loads(second_receipt)["manifestVersion"], 2)
         expect(snapshot(target_sql), frozen)
+        expect(target_sql("""
+            SELECT delivery_trace_id,delivery_parent_span_id FROM nd_outbox WHERE operation_id=:'id';
+        """, id=original_op.decode()), "a" * 32 + "|" + "b" * 16)
 
         # Observe a real target dispatcher transaction after the copied rows are visible.
         _, destination = launch_outbox(target, target_binding, receiver)

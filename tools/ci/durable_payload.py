@@ -106,6 +106,8 @@ def run(binary):
             expect(attaching.result(), (200, b"ATTACHED"))
             expect(collecting.result(), (409, b"REFUSED"))
             expect(exists(key), True)
+            expect(call("read-in-transaction", f"{key}|owner|{uuid.uuid4()}"), (409, b"REFUSED"))
+            expect(sql("SELECT count(*) FROM nd_payload_reader;"), "0")
             with hold_table(sql, "payload_read_gate") as blocked:
                 reader = pool.submit(call, "read", f"{key}|owner|{uuid.uuid4()}", port)
                 try:

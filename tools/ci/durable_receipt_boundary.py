@@ -16,12 +16,13 @@ def run(binary):
     with ExitStack() as stack:
         token = secrets.token_hex(32)
         uri, sql = stack.enter_context(database("receiver"))
+        foreign, foreign_sql = stack.enter_context(database("receiver"))
         sql("""
             CREATE TABLE receipt_gate(id integer PRIMARY KEY);
             INSERT INTO receipt_gate VALUES (1);
             CREATE TABLE receipt_outbox(message_id text PRIMARY KEY);
         """)
-        receiver, port = start(stack, binary, "receiver", uri, token)
+        receiver, port = start(stack, binary, "receiver", uri, token, receipt_foreign_db=foreign)
         expiry = int(sql("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint + 3600;"))
 
         def credit(message_id, amount=7, expires_at=expiry, **identity_changes):
@@ -43,6 +44,10 @@ def run(binary):
         wire = credit("nested")
         expect(call("/nested-ack", wire), (409, b"WRONG_TRANSACTION"))
         expect(call("/no-transaction", wire), (409, b"WRONG_TRANSACTION"))
+        expect(call("/foreign-transaction", wire), (409, b"WRONG_TRANSACTION"))
+        expect(call("/different-session", wire), (409, b"WRONG_TRANSACTION"))
+        expect(foreign_sql("SELECT count(*) FROM nd_dc03_inbox;"), "0")
+        expect(foreign_sql("SELECT balance,applies FROM ledger;"), "0|0")
         untouched()
         with ThreadPoolExecutor(max_workers=1) as executor:
             with hold_table(sql, "receipt_gate") as blocked:
@@ -93,7 +98,7 @@ def run(binary):
         expect(call("/receive", credit("never-seen", expires_at=short_expiry)), (410, b"EXPIRED"))
         expect(sql("SELECT balance,applies FROM ledger;"), "14|2")
         print("DC-20: nested JOIN is invisible and outer rollback leaves no durable ACK or event")
-        print("DC-15 partial: durable lookup survives loss and restart; out-of-transaction calls are rejected")
+        print("DC-15 PASS: stable receipt after restart; unbound, foreign database and different session rejected without effects")
         print("DC-04 partial: expired replay returns its original receipt, never-seen expired envelope is rejected")
 
 

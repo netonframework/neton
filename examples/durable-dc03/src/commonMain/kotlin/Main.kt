@@ -12,6 +12,7 @@ import kotlinx.serialization.json.Json
 import neton.core.Neton
 import neton.core.config.getEnv
 import neton.core.http.HttpHeaders
+import neton.core.http.HttpContext
 import neton.core.http.HttpStatus
 import neton.database.adapter.sqlx.SqlxDatabase
 import neton.database.api.DbContext
@@ -37,6 +38,11 @@ private fun Credit.canonicalPayload() = "$CREDIT_PREFIX$amount"
 private class OuterRollback : Exception()
 
 private class WrongTransaction : Exception()
+
+private suspend fun HttpContext.recoveryQueuePaused(error: CheckoutRecoveryQueueUnavailable) {
+    response.status = HttpStatus.SERVICE_UNAVAILABLE
+    response.text("RECOVERY_QUEUE_PAUSED:${error.reason.name}")
+}
 
 private suspend fun validateCredit(db: DbContext, msg: Credit, target: String) {
     val id = msg.identity
@@ -130,6 +136,11 @@ fun main(args: Array<String>) {
     require(role in setOf("sender", "receiver", "coordinator", "stock", "payment", "projection", "payload", "migration", "control", "outbox"))
     val auth = "Bearer " + env("TOKEN").also { require(it.length >= 32) }
     val db = SqlxDatabase.initialize(DatabaseConfig(DatabaseDriver.POSTGRESQL, env("DB")))
+    if (getEnv("DC03_TRACE_FIXTURE") == "1") {
+        try { outboxTraceFixture(args, role, env("PORT").toInt(), auth, db) }
+        finally { runBlocking { SqlxDatabase.close() } }
+        return
+    }
     if (role == "outbox") {
         try { keyedOutboxFixture(args, env("PORT").toInt(), auth, db) }
         finally { runBlocking { SqlxDatabase.close() } }
@@ -296,6 +307,8 @@ fun main(args: Array<String>) {
                             }
                             if (receipt == null) ctx.response.status = HttpStatus.NOT_FOUND
                             ctx.response.text(receipt?.let { Json.encodeToString(StartWireReceipt(it.sagaId, it.flowVersion)) } ?: "NOT_FOUND")
+                        } catch (error: CheckoutRecoveryQueueUnavailable) {
+                            ctx.recoveryQueuePaused(error)
                         } catch (_: CheckoutStartUnavailable) {
                             ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
                             ctx.response.text("START_AUTHORITY_UNKNOWN")
@@ -324,6 +337,8 @@ fun main(args: Array<String>) {
                                 else if (receipt.decision == CommandDecision.CONFLICT) ctx.response.status = HttpStatus.CONFLICT
                                 ctx.response.text(receipt?.let { Json.encodeToString(it) } ?: "UNKNOWN")
                             }
+                        } catch (error: CheckoutRecoveryQueueUnavailable) {
+                            ctx.recoveryQueuePaused(error)
                         } catch (_: CommandIdentityConflict) {
                             ctx.response.status = HttpStatus.CONFLICT
                             ctx.response.text("ID_CONFLICT")
@@ -340,7 +355,7 @@ fun main(args: Array<String>) {
                             if (operator == null || ctx.request.headers["Authorization"] != operator) {
                                 ctx.response.status = HttpStatus.FORBIDDEN
                                 ctx.response.text("FORBIDDEN")
-                            } else {
+                            } else try {
                                 val fields = ctx.request.text().split('|')
                                 val id = fields[0]
                                 val result = when (operation) {
@@ -352,6 +367,8 @@ fun main(args: Array<String>) {
                                 }
                                 if (result == null) ctx.response.status = HttpStatus.CONFLICT
                                 ctx.response.text(result ?: "CONFLICT")
+                            } catch (error: CheckoutRecoveryQueueUnavailable) {
+                                ctx.recoveryQueuePaused(error)
                             }
                         }
                     }
@@ -388,6 +405,8 @@ fun main(args: Array<String>) {
                             val (id, expiry) = ctx.request.text().split(':', limit = 2)
                             saga.begin(id, expiry.toLong())
                             ctx.response.text("READY")
+                        } catch (error: CheckoutRecoveryQueueUnavailable) {
+                            ctx.recoveryQueuePaused(error)
                         } catch (_: CheckoutHandlerUnavailable) {
                             ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
                             ctx.response.text("HANDLER_UNAVAILABLE")
@@ -402,6 +421,8 @@ fun main(args: Array<String>) {
                             ctx.response.text("unauthorized")
                         } else try {
                             ctx.response.text(Json.encodeToString(saga.receive(ctx.request.text())), "application/json")
+                        } catch (error: CheckoutRecoveryQueueUnavailable) {
+                            ctx.recoveryQueuePaused(error)
                         } catch (_: CheckoutHandlerUnavailable) {
                             ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
                             ctx.response.text("HANDLER_UNAVAILABLE")
@@ -441,10 +462,15 @@ fun main(args: Array<String>) {
                         if (ctx.request.headers["Authorization"] != auth) {
                             ctx.response.status = HttpStatus.UNAUTHORIZED
                             ctx.response.text("unauthorized")
-                        } else ctx.response.text(saga.dispatch(ctx.request.text()))
+                        } else try {
+                            ctx.response.text(saga.dispatch(ctx.request.text()))
+                        } catch (error: CheckoutRecoveryQueueUnavailable) {
+                            ctx.recoveryQueuePaused(error)
+                        }
                     }
                 }
-                if (role == "receiver" && async == null) for (operation in listOf("receive", "lookup", "nested", "nested-ack", "no-transaction")) post("/$operation") { ctx ->
+                if (role == "receiver" && async == null) for (operation in listOf("receive", "lookup", "nested",
+                    "nested-ack", "no-transaction", "foreign-transaction", "different-session")) post("/$operation") { ctx ->
                     if (ctx.request.headers["Authorization"] != auth) {
                         ctx.response.status = HttpStatus.UNAUTHORIZED
                         ctx.response.text("unauthorized")
@@ -468,6 +494,18 @@ fun main(args: Array<String>) {
                             }
                             "nested-ack" -> db.transaction {
                                 wrongTransaction { delivery.receive(msg.identity, msg.expiresAt) { applyCredit(msg) } }
+                            }
+                            "foreign-transaction", "different-session" -> {
+                                val uri = if (operation == "foreign-transaction") env("RECEIPT_FOREIGN_DB") else env("DB")
+                                SqlxDatabase.withIsolatedContext(DatabaseConfig(DatabaseDriver.POSTGRESQL, uri)) { other ->
+                                    other.transaction {
+                                        check(inTransaction())
+                                        wrongTransaction {
+                                            delivery.applyInTransaction(msg.identity, msg.expiresAt) { applyCredit(msg) }
+                                        }
+                                    }
+                                }
+                                error("applyInTransaction accepted a different database session")
                             }
                             "no-transaction" -> {
                                 wrongTransaction { delivery.applyInTransaction(msg.identity, msg.expiresAt) { applyCredit(msg) } }
@@ -533,6 +571,7 @@ private suspend fun <T> wrongTransaction(call: suspend () -> T): T = try {
     call()
 } catch (error: IllegalStateException) {
     if (error.message != "A receipt cannot escape an uncommitted outer transaction" &&
-        error.message != "applyInTransaction requires a caller transaction") throw error
+        error.message != "applyInTransaction requires a caller transaction" &&
+        error.message != "Cannot use another database resource inside an active transaction") throw error
     throw WrongTransaction()
 }
