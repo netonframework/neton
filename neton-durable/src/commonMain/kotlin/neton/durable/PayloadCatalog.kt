@@ -275,10 +275,19 @@ class PayloadCatalog(private val db: DbContext, internal val tenant: String) {
         return true
     }
 
-    /** Reserve a bounded sweep before doing I/O. A killed collector becomes eligible again at its persisted retry time. */
+    /** Reclaim expired reader rows, then reserve a bounded sweep before doing I/O. Returns the object collection count. */
     suspend fun cleanupBatch(limit: Int, retryMillis: Long, delete: suspend (String) -> Unit): Int {
         outsideTransaction()
         require(limit in 1..100 && retryMillis in 100..60_000)
+        // Separate committed statement: never take a payload lock while holding a reader lock.
+        db.execute("""
+            WITH expired AS (
+                SELECT object_key,token FROM nd_payload_reader WHERE tenant=:tenant AND expires_at<=statement_timestamp()
+                ORDER BY expires_at,object_key,token LIMIT :limit FOR UPDATE SKIP LOCKED
+            ) DELETE FROM nd_payload_reader r USING expired e
+            WHERE r.tenant=:tenant AND r.object_key=e.object_key AND r.token=e.token
+              AND r.expires_at<=statement_timestamp()
+        """.trimIndent(), mapOf("tenant" to tenant, "limit" to limit))
         val batch = db.fetchAll("""
             WITH due AS (
                 SELECT object_key FROM nd_payload WHERE tenant=:tenant AND NOT cleanup_final AND integrity_problem IS NULL

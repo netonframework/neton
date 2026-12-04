@@ -547,6 +547,58 @@ def legacy_payload_writer_fence(binary):
         print("DC-27 payload fence PASS: admitted transaction drains; queued, pooled and reconnected legacy sessions cannot write")
 
 
+def reclaim_dead_readers(binary):
+    with ExitStack() as stack:
+        config, exists = minio(stack)
+        uri, sql = stack.enter_context(database("payload"))
+        auth = secrets.token_hex(32)
+        original, port = start(stack, binary, "payload", uri, auth, payload=config)
+
+        def call(op, body=""):
+            return request(port, f"/payload/{op}", body, auth)
+
+        status, body = call("begin", "managed")
+        expect(status, 200)
+        key, upload = body.decode().split("|")
+        expect(call("managed-put", f"{key}|{upload}|keep-recovery-input"), (200, b"STORED"))
+        expect(call("stage", f"{key}|{upload}"), (200, b"STAGED"))
+        expect(call("attach", f"{key}|owner"), (200, b"ATTACHED"))
+        dead, live = str(uuid.uuid4()), str(uuid.uuid4())
+        with ThreadPoolExecutor(1) as pool:
+            with hold_table(sql, "payload_read_gate") as blocked:
+                pending = pool.submit(call, "read", f"{key}|owner|{dead}")
+                blocked(1)
+                expect(sql("SELECT count(*) FROM nd_payload_reader WHERE token=:'id';", id=dead), "1")
+                original.kill()
+                original.wait(timeout=5)
+                try:
+                    pending.result(timeout=5)
+                except (ConnectionResetError, http.client.RemoteDisconnected):
+                    pass
+                else:
+                    raise AssertionError("killed reader returned a response")
+
+        expect(sql("SELECT count(*) FROM nd_payload_reader WHERE token=:'id';", id=dead), "1")
+        sql("""UPDATE nd_payload_reader SET expires_at=clock_timestamp()-interval '1 second' WHERE token=:'id';
+               UPDATE nd_payload SET retain_until=clock_timestamp(),upload_until=clock_timestamp()
+                 WHERE object_key=:'key';""", id=dead, key=key)
+        _, port = start(stack, binary, "payload", uri, auth, payload=config | {"AUTO": "1"})
+        expect(call("prepare-read", f"{key}|owner|{live}"), (200, b"PREPARED"))
+        deadline = time.monotonic() + 5
+        while sql("SELECT count(*) FROM nd_payload_reader WHERE token=:'id';", id=dead) != "0":
+            if time.monotonic() >= deadline:
+                raise AssertionError("restart did not reclaim the expired reader for a live reference")
+            time.sleep(.02)
+        expect(sql("SELECT token::text FROM nd_payload_reader;"), live)
+        expect(call("read-prepared", f"{key}|owner|{dead}"), (409, b"REFUSED"))
+        expect(call("collect", key), (409, b"REFUSED"))
+        expect(exists(key), True)
+        expect(call("read-prepared", f"{key}|owner|{live}"), (200, b"keep-recovery-input"))
+        expect(sql("SELECT count(*) FROM nd_payload_reader;"), "0")
+        expect(sql("SELECT object_key,owner FROM nd_payload_ref;"), f"{key}|owner")
+        print("DC-05/DC-28 payload subset PASS: restart reclaims crashed reader; live lease, reference and original bytes preserved")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
@@ -556,3 +608,4 @@ if __name__ == "__main__":
     recover_read_and_integrity(binary)
     interrupted_schema_upgrade(binary)
     legacy_payload_writer_fence(binary)
+    reclaim_dead_readers(binary)

@@ -58,3 +58,5 @@ is required.
 Apply Durable PostgreSQL migration `V023__payload_quarantine.sql` before starting payload readers or collectors. Drain older payload workers before enabling quarantine; they do not recognize its marker. A read callback should report `PayloadIntegrityFailure` only for a definitive missing immutable object or verified digest mismatch. Timeouts and unknown storage responses are not proof of corruption.
 
 Quarantine preserves the catalog key and existing references and blocks new reads, attachments and automatic collection. An object reappearing at the same key does not clear quarantine. This fixture deliberately provides no automatic unquarantine operation.
+
+Apply `V024__payload_reader_sweep.sql` before enabling automatic cleanup on large catalogs. Each sweep removes at most its configured batch limit of expired reader rows independently of object collection. It never removes a live reference. Use a fresh token for each `prepareRead` acquisition and use `readPrepared` to query an uncertain acquisition rather than reissuing it.

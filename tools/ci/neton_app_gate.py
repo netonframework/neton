@@ -40,7 +40,9 @@ def main():
     run_logged(["git", "checkout", "--detach", pin], output / "pin.log", cwd=app, env=env, timeout=60)
     require(subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=app, text=True).strip() == pin, "Application pin mismatch")
     wrapper = app / ("gradlew.bat" if os.name == "nt" else "gradlew")
-    command = [str(wrapper), "--no-daemon", "--max-workers=2", f"-PnetonVersion={manifest['version']}",
+    # Retain repository-resolution diagnostics for the Linux candidate's isolated Gradle home.
+    diagnostics = ["--info"] if args.target == "linuxX64" else []
+    command = [str(wrapper), "--no-daemon", "--max-workers=2", *diagnostics, f"-PnetonVersion={manifest['version']}",
                f"-Pneton.repository={repository}", "linkReleaseExecutable" + args.target[0].upper() + args.target[1:]]
     for attempt in (1, 2):
         run_logged(command, output / f"build-{attempt}.log", cwd=app, env=env, timeout=2400)
