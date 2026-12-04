@@ -15,22 +15,42 @@ data class TimerClaim(val owner: TimerOwner, val token: String, val version: Lon
 class DurableTimers(private val db: DbContext, private val scope: String) {
     init { require(db.dialect is PostgresDialect && scope.length in 1..128) }
 
-    /** Install or replace an owner while enlisting its application lifecycle change in the same transaction. */
+    /** Apply the local application change before locking the timer owner, in the same transaction. No external I/O. */
     suspend fun recreate(slot: String, updateOwner: suspend DbContext.() -> Unit = {}): TimerOwner {
         validate(slot)
         return db.transaction {
             check(timerAuthority(scope)) { "Timer scope is not writable" }
+            updateOwner()
             val args = args(slot)
             execute("INSERT INTO nd_timer_owner(scope,slot) VALUES (:scope,:slot) ON CONFLICT DO NOTHING", args)
             val old = owner(slot) ?: error("Missing timer owner")
             cancelTimer(old)
-            updateOwner()
-            readOwner(fetchAll("""
-                UPDATE nd_timer_owner SET incarnation=gen_random_uuid(),generation=0 WHERE scope=:scope AND slot=:slot
-                RETURNING slot,incarnation::text AS incarnation,generation
-            """.trimIndent(), args).single())
+            rotateOwner(slot)
         }
     }
+
+    /**
+     * Archive an eligible application owner and fence its timer in the same transaction. [canArchive]
+     * locks and checks the application owner first; [archive] changes only local state already covered
+     * by that lock. Neither callback may do external I/O. A stale timer identity never runs [archive].
+     * The slot retains an unissued incarnation and old terminal history; only explicit [recreate] reopens it.
+     */
+    suspend fun retire(expected: TimerOwner, canArchive: suspend DbContext.() -> Boolean,
+        archive: suspend DbContext.() -> Unit): Boolean {
+        validate(expected.slot)
+        return db.transaction {
+            if (!timerAuthority(scope) || !canArchive() || owner(expected.slot) != expected) return@transaction false
+            cancelTimer(expected)
+            rotateOwner(expected.slot)
+            archive()
+            true
+        }
+    }
+
+    private suspend fun DbContext.rotateOwner(slot: String): TimerOwner = readOwner(fetchAll("""
+        UPDATE nd_timer_owner SET incarnation=gen_random_uuid(),generation=0 WHERE scope=:scope AND slot=:slot
+        RETURNING slot,incarnation::text AS incarnation,generation
+    """.trimIndent(), args(slot)).single())
 
     suspend fun schedule(expected: TimerOwner, dueMs: Long): TimerOwner? {
         require(dueMs >= 0)

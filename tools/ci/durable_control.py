@@ -159,7 +159,92 @@ def run(binary):
         print("DC-32/DC-37 PASS: owner fence, renewal, reclaim and generation reuse; rollback before fire commit and restart")
 
 
+def archive_owner(binary):
+    with ExitStack() as stack:
+        uri, sql = stack.enter_context(database("control"))
+        auth = secrets.token_hex(32)
+        sql("""CREATE TABLE fixture_timer_lifecycle (slot text PRIMARY KEY,state text NOT NULL);
+               INSERT INTO fixture_timer_lifecycle VALUES ('archive','ACTIVE');""")
+        proc, first = start(stack, binary, "control", uri, auth)
+        _, second = start(stack, binary, "control", uri, auth)
+
+        def call(port, operation, body=""):
+            return request(port, f"/control/{operation}", json.dumps(body) if isinstance(body, dict) else body, auth)
+
+        def value(port, operation, body=""):
+            status, wire = call(port, operation, body)
+            expect(status, 200)
+            return json.loads(wire)
+
+        def state():
+            return sql("SELECT l.state,t.state FROM fixture_timer_lifecycle l JOIN nd_timer t USING(slot) WHERE t.incarnation=:'id';",
+                       id=owner["incarnation"])
+
+        owner = value(first, "schedule", value(first, "recreate", "archive"))
+        claim = value(first, "claim")
+        expect(call(first, "archive", owner), (409, b"FENCED"))
+        expect(state(), "ACTIVE|LEASED")
+        sql("UPDATE fixture_timer_lifecycle SET state='TERMINAL';")
+
+        with ThreadPoolExecutor(1) as workers:
+            with hold_table(sql, "command_commit_gate") as blocked:
+                archive = workers.submit(call, first, "archive", owner)
+                blocked(1)
+                expect(state(), "TERMINAL|LEASED")
+                proc.kill()
+                proc.wait(timeout=5)
+                try:
+                    archive.result(timeout=5)
+                except (ConnectionResetError, http.client.RemoteDisconnected):
+                    pass
+                else:
+                    raise AssertionError("terminated archive request returned a response")
+
+        expect(state(), "TERMINAL|LEASED")
+        claim = value(second, "renew", claim)
+        _, first = start(stack, binary, "control", uri, auth)
+        with ThreadPoolExecutor(3) as workers:
+            with hold_table(sql, "command_commit_gate") as blocked:
+                archive = workers.submit(call, first, "archive", owner)
+                blocked(1)
+                firing = workers.submit(call, second, "fire", claim)
+                scheduling = workers.submit(call, second, "schedule", owner)
+                blocked(3)
+                expect(state(), "TERMINAL|LEASED")
+            expect(archive.result(), (200, b"ARCHIVED"))
+            expect(firing.result(), (409, b"FENCED"))
+            expect(scheduling.result(), (409, b"FENCED"))
+
+        expect(state(), "ARCHIVED|CANCELLED")
+        expect(call(second, "archive", owner), (409, b"FENCED"))
+        expect(call(second, "claim"), (409, b"FENCED"))
+        expect(sql("SELECT count(*) FROM fixture_timer_effect;"), "0")
+
+        renewed = value(second, "schedule", value(second, "restore-owner", "archive"))
+        expect(renewed["generation"], owner["generation"])
+        assert renewed["incarnation"] != owner["incarnation"]
+        expect(call(second, "fire", claim), (409, b"FENCED"))
+        current = value(second, "claim")
+        sql("UPDATE fixture_timer_lifecycle SET state='TERMINAL' WHERE slot='archive';")
+        with ThreadPoolExecutor(2) as workers:
+            with hold_table(sql, "timer_fire_gate") as blocked:
+                fire = workers.submit(call, second, "fire", current)
+                blocked(1)
+                archive = workers.submit(call, first, "archive", renewed)
+                blocked(2)
+                expect(sql("SELECT count(*) FROM fixture_timer_effect;"), "0")
+            expect(fire.result(), (200, b"FIRED"))
+            expect(archive.result(), (200, b"ARCHIVED"))
+        expect(call(second, "fire", current), (409, b"FENCED"))
+        expect(sql("SELECT count(*) FROM fixture_timer_effect;"), "1")
+        expect(state(), "ARCHIVED|CANCELLED")
+        expect(sql("SELECT state FROM nd_timer WHERE incarnation=:'id';", id=renewed["incarnation"]), "FIRED")
+        print("DC-12/DC-28 timer owner PASS: active archive denied, crash rolls back, committed archive fences queued and recreated-owner stale work")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
-    run(parser.parse_args().binary.resolve(strict=True))
+    binary = parser.parse_args().binary.resolve(strict=True)
+    run(binary)
+    archive_owner(binary)

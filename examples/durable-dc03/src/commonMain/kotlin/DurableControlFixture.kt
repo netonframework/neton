@@ -27,7 +27,7 @@ internal fun durableControlFixture(args: Array<String>, port: Int, auth: String,
         http { this.port = port }
         routing {
             get("/ready") { it.response.text("control") }
-            for (op in listOf("recreate", "schedule", "claim", "renew", "abandon", "fire", "command", "lookup")) post("/control/$op") { ctx ->
+            for (op in listOf("recreate", "restore-owner", "schedule", "claim", "renew", "abandon", "fire", "archive", "command", "lookup")) post("/control/$op") { ctx ->
                 if (ctx.request.headers["Authorization"] != auth) {
                     ctx.response.status = HttpStatus.UNAUTHORIZED
                     ctx.response.text("unauthorized")
@@ -35,10 +35,25 @@ internal fun durableControlFixture(args: Array<String>, port: Int, auth: String,
                     val wire = ctx.request.text()
                     val response = when (op) {
                         "recreate" -> Json.encodeToString(timers.recreate(wire))
+                        "restore-owner" -> Json.encodeToString(timers.recreate(wire) {
+                            check(execute("UPDATE fixture_timer_lifecycle SET state='ACTIVE' WHERE slot=:slot AND state='ARCHIVED'",
+                                mapOf("slot" to wire)) == 1L)
+                        })
                         "schedule" -> timers.schedule(Json.decodeFromString(wire), 0)?.let { Json.encodeToString(it) }
                         "claim" -> timers.claim(45_000)?.let { Json.encodeToString(it) }
                         "renew" -> timers.renew(Json.decodeFromString(wire), 45_000)?.let { Json.encodeToString(it) }
                         "abandon" -> if (timers.abandon(Json.decodeFromString(wire))) "RELEASED" else null
+                        "archive" -> {
+                            val expected = Json.decodeFromString<TimerOwner>(wire)
+                            val key = mapOf("slot" to expected.slot)
+                            if (timers.retire(expected, canArchive = {
+                                    fetchAll("SELECT state FROM fixture_timer_lifecycle WHERE slot=:slot FOR UPDATE", key)
+                                        .singleOrNull()?.string("state") == "TERMINAL"
+                                }) {
+                                    check(execute("UPDATE fixture_timer_lifecycle SET state='ARCHIVED' WHERE slot=:slot", key) == 1L)
+                                    fetchAll("SELECT id FROM command_commit_gate WHERE id=1 FOR UPDATE")
+                                }) "ARCHIVED" else null
+                        }
                         "fire" -> {
                             val claim = Json.decodeFromString<TimerClaim>(wire)
                             if (timers.fire(claim) {
