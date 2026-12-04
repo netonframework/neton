@@ -2,6 +2,7 @@ package neton.durable
 
 import kotlinx.serialization.Serializable
 import neton.database.api.DbContext
+import neton.database.api.Row
 import neton.database.sql.PostgresDialect
 
 @Serializable
@@ -52,12 +53,20 @@ class CommittedDelivery(private val db: DbContext) {
         val parameters = invocation + mapOf("msg" to id.messageId, "digest" to id.requestDigest, "expiry" to expiresAt)
         val rowFields = "invocation_id,digest,expires_at,receipt_id::text AS rid"
         val byMessage = "SELECT $rowFields FROM nd_dc03_inbox WHERE $where AND message_id=:msg"
+        suspend fun checkNew(row: Row?) {
+            if (row?.boolean("in_window") != false) return
+            // This entry point can join a caller transaction. Do not leave a late
+            // receipt behind if the caller catches DeliveryExpired and commits.
+            check(db.execute("DELETE FROM nd_dc03_inbox WHERE $where AND message_id=:msg", key) == 1L)
+            throw DeliveryExpired()
+        }
         return with(db) {
             val inserted = fetchAll("""
                 INSERT INTO nd_dc03_inbox(namespace,tenant,source_id,target_id,message_id,invocation_id,digest,expires_at)
                 SELECT :ns,:tenant,:src,:dst,:msg,:op,:digest,:expiry WHERE :expiry > extract(epoch from clock_timestamp())
-                ON CONFLICT DO NOTHING RETURNING message_id
+                ON CONFLICT DO NOTHING RETURNING expires_at>extract(epoch FROM clock_timestamp()) AS in_window
             """.trimIndent(), parameters)
+            checkNew(inserted.singleOrNull())
             val row = fetchAll(byMessage, key).singleOrNull() ?: run {
                 // A different message can refer to the same committed operation, but must have its own receipt.
                 val canonical = fetchAll("SELECT $rowFields FROM nd_dc03_inbox WHERE $where AND invocation_id=:op AND is_alias IS NULL",
@@ -68,8 +77,8 @@ class CommittedDelivery(private val db: DbContext) {
                 fetchAll("""
                     INSERT INTO nd_dc03_inbox(namespace,tenant,source_id,target_id,message_id,invocation_id,digest,expires_at,is_alias)
                     SELECT :ns,:tenant,:src,:dst,:msg,:op,:digest,:expiry,true WHERE :expiry > extract(epoch from clock_timestamp())
-                    ON CONFLICT DO NOTHING RETURNING $rowFields
-                """.trimIndent(), parameters).singleOrNull() ?: fetchAll(byMessage, key).singleOrNull()
+                    ON CONFLICT DO NOTHING RETURNING $rowFields,expires_at>extract(epoch FROM clock_timestamp()) AS in_window
+                """.trimIndent(), parameters).singleOrNull().also { checkNew(it) } ?: fetchAll(byMessage, key).singleOrNull()
                     ?: throw DeliveryExpired()
             }
             if (row.string("invocation_id") != id.invocationId || row.string("digest") != id.requestDigest ||

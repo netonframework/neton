@@ -41,11 +41,14 @@ class AsyncInbox(private val db: DbContext, private val scope: InboxScope) {
             "digest" to id.requestDigest, "deadline" to acceptUntil, "payload" to canonicalPayload)
         return db.transaction {
             inboxAdmission(scope, InboxProfile.ASYNC)
-            fetchAll("""
+            val inserted = fetchAll("""
                 INSERT INTO nd_async_inbox(namespace,tenant,source_id,target_id,message_id,invocation_id,digest,accept_until,payload)
                 SELECT :ns,:tenant,:src,:dst,:msg,:inv,:digest,:deadline,:payload
                 WHERE :deadline > extract(epoch FROM clock_timestamp()) ON CONFLICT DO NOTHING
-            """.trimIndent(), params)
+                RETURNING accept_until>extract(epoch FROM clock_timestamp()) AS in_window
+            """.trimIndent(), params).singleOrNull()
+            // The row can wait in INSERT after the input filter has already passed.
+            if (inserted?.boolean("in_window") == false) throw DeliveryExpired()
             val row = find(id) ?: run {
                 val canonical = fetchAll("""
                     SELECT message_id,digest,accept_until,payload FROM nd_async_inbox
@@ -53,11 +56,13 @@ class AsyncInbox(private val db: DbContext, private val scope: InboxScope) {
                 """.trimIndent(), scope.params() + ("inv" to id.invocationId)).singleOrNull() ?: throw DeliveryExpired()
                 if (canonical.string("digest") != id.requestDigest || canonical.long("accept_until") != acceptUntil ||
                     canonical.string("payload") != canonicalPayload) throw DeliveryConflict()
-                fetchAll("""
+                val alias = fetchAll("""
                     INSERT INTO nd_async_inbox(namespace,tenant,source_id,target_id,message_id,invocation_id,digest,accept_until,payload,canonical_message_id)
                     SELECT :ns,:tenant,:src,:dst,:msg,:inv,:digest,:deadline,'',:canonical
                     WHERE :deadline > extract(epoch FROM clock_timestamp()) ON CONFLICT DO NOTHING
-                """.trimIndent(), params - "payload" + ("canonical" to canonical.string("message_id")))
+                    RETURNING accept_until>extract(epoch FROM clock_timestamp()) AS in_window
+                """.trimIndent(), params - "payload" + ("canonical" to canonical.string("message_id"))).singleOrNull()
+                if (alias?.boolean("in_window") == false) throw DeliveryExpired()
                 find(id) ?: throw DeliveryExpired()
             }
             if (row.string("payload") != canonicalPayload) throw DeliveryConflict()

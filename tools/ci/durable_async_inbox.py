@@ -146,7 +146,81 @@ def run(binary):
         print("DC-14/DC-25 PASS: worker crash, stable 202, message alias shares canonical result, one effect")
 
 
+def deadline_on_insert(binary, async_profile):
+    with ExitStack() as stack:
+        uri, sql = stack.enter_context(database("receiver"))
+        token = secrets.token_hex(32)
+        table = "nd_async_inbox" if async_profile else "nd_dc03_inbox"
+        alias_test = "NEW.canonical_message_id IS NOT NULL" if async_profile else "NEW.is_alias IS TRUE"
+        sql(f"""
+            CREATE TABLE command_commit_gate(id int PRIMARY KEY);
+            INSERT INTO command_commit_gate VALUES (1);
+            CREATE TABLE receipt_gate(id int PRIMARY KEY);
+            INSERT INTO receipt_gate VALUES (1);
+            CREATE FUNCTION stall_inbox_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                IF NEW.message_id='deadline-new' OR ({alias_test}) THEN
+                    PERFORM id FROM command_commit_gate WHERE id=1 FOR UPDATE;
+                END IF;
+                RETURN NEW;
+            END; $$;
+            CREATE TRIGGER stall_inbox_insert BEFORE INSERT ON {table}
+                FOR EACH ROW EXECUTE FUNCTION stall_inbox_insert();
+        """)
+        _, port = start(stack, binary, "receiver", uri, token, async_inbox=async_profile)
+        expiry = int(sql("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint+4;"))
+        accept = "/async/accept" if async_profile else "/outbox/receive"
+        lookup = "/async/result" if async_profile else "/outbox/lookup"
+
+        def envelope(message, invocation):
+            identity = dict(protocolVersion=1, namespace="dc03", tenant="local",
+                            source="orders", target="ledger", messageId=message, invocationId=invocation)
+            if async_profile:
+                identity["requestDigest"] = hashlib.sha256(b"credit:v1:7").hexdigest()
+                return json.dumps(dict(identity=identity, amount=7, expiresAt=expiry))
+            digest = ["neton-outbox-event-v1", "EVENT", "NONE", "dc03", "local", "orders", "ledger",
+                      invocation, "notifications", 1, "order-created", 1, "7", expiry, expiry]
+            identity["requestDigest"] = hashlib.sha256(json.dumps(digest, separators=(",", ":")).encode()).hexdigest()
+            return json.dumps(dict(identity=identity, destination="notifications", subscriptionVersion=1,
+                                   operationType="order-created", schemaVersion=1, payload="7",
+                                   acceptUntil=expiry, executeUntil=expiry))
+
+        original = envelope("deadline-original", "deadline-credit")
+        fresh = envelope("deadline-new", "deadline-other-credit")
+        alias = envelope("deadline-alias", "deadline-credit")
+        expect(request(port, accept, original, token)[0], 202 if async_profile else 200)
+        cutoff = "SELECT extract(epoch FROM clock_timestamp())>=:'deadline'::bigint;"
+        with ThreadPoolExecutor(2) as workers:
+            with hold_table(sql, "command_commit_gate") as blocked:
+                attempts = [workers.submit(request, port, accept, body, token) for body in (fresh, alias)]
+                blocked(2)
+                expect(sql(cutoff, deadline=expiry), "f")
+                wait_until = time.monotonic() + 6
+                while sql(cutoff, deadline=expiry) != "t":
+                    assert time.monotonic() < wait_until, "database admission deadline did not advance"
+                    time.sleep(.025)
+            for attempt in attempts:
+                expect(attempt.result(timeout=8), (410, b"EXPIRED"))
+        expect(sql(f"SELECT message_id FROM {table};"), "deadline-original")
+        for body in (fresh, alias):
+            expect(request(port, lookup, body, token), (404, b"UNKNOWN"))
+        deadline = time.monotonic() + 8
+        while True:
+            status, proof = request(port, lookup, original, token)
+            if status == 200:
+                break
+            expect(status, 202)
+            assert time.monotonic() < deadline, "accepted operation never completed"
+            time.sleep(.03)
+        expect(request(port, accept, original, token), (200, proof))
+        expect(sql("SELECT balance,applies FROM ledger;"), "7|1")
+        print(f"DC-17 Inbox PASS ({table}): blocked inserts expired without new messages or aliases; stable original receipt")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
-    run(parser.parse_args().binary.resolve(strict=True))
+    binary = parser.parse_args().binary.resolve(strict=True)
+    run(binary)
+    for async_profile in (False, True):
+        deadline_on_insert(binary, async_profile)
