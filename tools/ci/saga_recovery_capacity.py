@@ -1,12 +1,13 @@
 """DC-18 checkout: real HTTP and PostgreSQL, finite pending-row capacity."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 import json
 from pathlib import Path
 import secrets
 import subprocess
 
-from durable_dc03 import database, expect, request, start
+from durable_dc03 import database, expect, hold_table, request, start
 
 
 def process_log(pid):
@@ -26,21 +27,23 @@ def run(binary):
         expiry = coordinator("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint+3600")
         _, stock_port = start(stack, binary, "stock", stock_uri, auth)
         _, payment_port = start(stack, binary, "payment", payment_uri, auth)
+        peers = {"stock": f"http://127.0.0.1:{stock_port}", "payment": f"http://127.0.0.1:{payment_port}"}
+        capacity = {"QUEUE_BOUND": "3", "RECOVERY_RESERVE": "1"}
         proc, port = start(stack, binary, "coordinator", uri, auth, operator=operator,
-                           saga_urls={"stock": f"http://127.0.0.1:{stock_port}",
-                                      "payment": f"http://127.0.0.1:{payment_port}"},
-                           control={"QUEUE_BOUND": "3", "RECOVERY_RESERVE": "1"})
+                           saga_urls=peers, control=capacity)
+        _, other_port = start(stack, binary, "coordinator", uri, auth, operator=operator,
+                              saga_urls=peers, control=capacity)
 
-        def call(operation, body="", token=auth):
-            return request(port, f"/saga/{operation}", body, token)
+        def call(operation, body="", token=auth, *, instance=port):
+            return request(instance, f"/saga/{operation}", body, token)
 
         def begin(key):
             status, body = call("start", f"{key}|1|{expiry}")
             expect(status, 200)
             return json.loads(body)["sagaId"]
 
-        def send(key=""):
-            expect(call("dispatch", key), (200, b"HANDED_OFF"))
+        def send(key="", *, instance=port):
+            expect(call("dispatch", key, instance=instance), (200, b"HANDED_OFF"))
 
         def wire(store, key):
             data = store("SELECT wire FROM saga_queue WHERE message_id=:'key'", key=key)
@@ -71,10 +74,25 @@ def run(binary):
         continuing = begin("dc18-continuation")
         send(f"{continuing}:reserve:command")
 
-        # Saturate normal admission, then prove both kinds of recovery can commit.
-        normal = begin("dc18-normal")
+        # Hold the first queue insert after admission. PostgreSQL must see both
+        # requests blocked before release, including any waiter on the capacity gate.
+        keys = ("dc18-normal-a", "dc18-normal-b")
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            with hold_table(coordinator, "saga_queue") as blocked:
+                requests = [executor.submit(call, "start", f"{key}|1|{expiry}", instance=target)
+                            for key, target in zip(keys, (port, other_port))]
+                blocked(2)
+                expect(pending(), "0")
+            replies = [attempt.result(timeout=10) for attempt in requests]
+        expect(sorted(status for status, _ in replies), [200, 503])
+        (winner,) = (i for i, (status, _) in enumerate(replies) if status == 200)
+        normal = json.loads(replies[winner][1])["sagaId"]
+        expect(call("start-status", keys[1 - winner], instance=other_port)[0], 404)
+        expect(pending(), "1")
+
+        # Both reserved lanes remain available across service instances.
         expect(call("start", f"dc18-blocked|1|{expiry}")[0], 503)
-        expect(call("receive", wire(stock, f"{cancellation}:reserve:result"))[0], 200)
+        expect(call("receive", wire(stock, f"{cancellation}:reserve:result"), instance=other_port)[0], 200)
         expect(state(cancellation), "COMPENSATING|2")
         expect(call("receive", wire(stock, f"{continuing}:reserve:result"))[0], 200)
         expect(state(continuing), "CHARGING|1")
@@ -87,20 +105,20 @@ def run(binary):
         # All subsequent calls are barriers on committed state, not sleeps.
         send()
         expect(handed_off(f"{normal}:reserve:command"), "t")
-        send()
+        send(instance=other_port)
         expect(handed_off(f"{cancellation}:release:command"), "t")
         send()
         expect(handed_off(f"{continuing}:charge:command"), "t")
         assert "DC18_QUEUE_PAUSED reason=PHYSICAL_BOUND role=coordinator lane=COMPENSATION maxPending=3" in process_log(proc.pid)
 
-        accepted = call("receive", declined)
+        accepted = call("receive", declined, instance=other_port)
         expect(accepted[0], 200)
         expect(call("receive", declined), accepted)
         expect(state(charging), "COMPENSATING|2")
         send(f"{charging}:release:command")
         for saga in (charging, cancellation):
             expect(stock("SELECT releases FROM reservation WHERE saga_id=:'saga'", saga=saga), "1")
-        print("DC-18 checkout PASS: reserved recovery, fair draining, explicit full alarm and same-key retry")
+        print("DC-18 checkout PASS: two-instance admission, reserved recovery, draining, explicit full alarm and same-key retry")
 
 
 if __name__ == "__main__":
