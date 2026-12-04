@@ -51,9 +51,10 @@ private data class OutboxInput(
     val key: String, val payload: String = "", val deadline: Long = 0,
     val destination: String = "notifications", val target: String = "ledger",
     val subscriptionVersion: Int = 1, val schemaVersion: Int = 1,
+    val retentionDeadline: Long? = null,
 ) {
     fun submission() = Submission(key, destination, target, subscriptionVersion, "order-created",
-        schemaVersion, payload, deadline, deadline, deadline)
+        schemaVersion, payload, deadline, deadline, retentionDeadline ?: deadline)
 }
 
 @Serializable

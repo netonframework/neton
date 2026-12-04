@@ -5,13 +5,14 @@ import json
 import secrets
 import sys
 import threading
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from durable_dc03 import database, expect, request, start
+from durable_dc03 import database, expect, request, start, stop
 
 
 def migrate_recovery_history(stack, binary, token, send_uri, send_sql, sender, receipts):
@@ -239,9 +240,129 @@ def run_case(binary, manual_first):
                                      [(command, applied), (missing, conflict)])
 
 
+def expired_delivery_window(binary):
+    with ExitStack() as stack:
+        uri, sql = stack.enter_context(database("outbox"))
+        receiver_uri, ledger = stack.enter_context(database("receiver"))
+        auth = secrets.token_hex(32)
+        _, receiver = start(stack, binary, "receiver", receiver_uri, auth)
+        lock = threading.Lock()
+        delayed, release = threading.Event(), threading.Event()
+        original_wires = {}
+        sent = []
+        confirmed = {}
+
+        class Peer(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_POST(self):
+                expect(self.headers["Authorization"], "Bearer " + auth)
+                raw = self.rfile.read(int(self.headers["Content-Length"]))
+                event = json.loads(raw)
+                payload = event["payload"]
+                with lock:
+                    expect(original_wires.setdefault(payload, raw), raw)
+                    if self.path == "/outbox/receive":
+                        sent.append(payload)
+                if self.path == "/outbox/receive":
+                    if payload != "13":
+                        status, receipt = request(receiver, self.path, raw, auth)
+                        expect(status, 200)
+                        with lock:
+                            expect(confirmed.setdefault(payload, receipt), receipt)
+                    return  # Simulate loss before receiver (13) or loss of the committed ACK (7, 11).
+                expect(self.path, "/outbox/lookup")
+                status, reply = request(receiver, self.path, raw, auth)
+                if status == 200 and payload == "11":
+                    delayed.set()
+                    expect(release.wait(8), True)
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(reply)))
+                self.end_headers()
+                self.wfile.write(reply)
+
+        peer = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), Peer))
+        thread = threading.Thread(target=peer.serve_forever, daemon=True)
+        thread.start()
+        stack.callback(thread.join, 5)
+        stack.callback(peer.shutdown)
+        stack.callback(release.set)
+
+        def boot(send):
+            return start(stack, binary, "outbox", uri, auth, peer.server_port if send else None,
+                         outbox_lookup_port=peer.server_port)
+
+        def expire_count():
+            return sql("SELECT count(*) FROM nd_outbox WHERE delivery_state='QUARANTINED' AND receipt_id IS NULL;")
+
+        _, submission = boot(False)
+        expires = int(sql("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint+6;"))
+        bodies = {p: json.dumps(dict(key=f"expiry-{p}", payload=p, deadline=expires, retentionDeadline=expires+3600))
+                  for p in ("7", "11", "13")}
+        ids = {}
+        for payload, body in bodies.items():
+            status, operation = request(submission, "/outbox/submit", body, auth)
+            expect(status, 200)
+            ids[payload] = operation.decode()
+
+        def query(port, payload):
+            return request(port, "/outbox/reconcile", json.dumps({"operationId": ids[payload]}), auth)
+
+        expect(query(submission, "7"), (200, b"UNKNOWN"))
+        expect(ledger("SELECT balance,applies FROM ledger;"), "0|0")
+        expect(sent, [])
+        original, _ = boot(True)
+        deadline = time.monotonic() + 12
+        while expire_count() != "3":
+            if time.monotonic() >= deadline:
+                raise AssertionError("three deliveries did not reach expiry without confirmation")
+            time.sleep(.025)
+        expect(ledger("SELECT balance,applies FROM ledger;"), "18|2")
+        expect(sql("SELECT count(*) FROM nd_outbox WHERE attempts>0;"), "3")
+        attempts = sql("SELECT operation_id,attempts FROM nd_outbox ORDER BY operation_id;")
+        observed = len(sent)
+        stop(original)
+        _, restarted = boot(True)
+
+        expect(query(restarted, "13"), (200, b"UNKNOWN"))
+        expect(query(restarted, "7"), (200, b"APPLIED"))
+        expect(query(restarted, "7"), (200, b"ALREADY_APPLIED"))
+        expect(sql("SELECT receipt_id FROM nd_outbox WHERE operation_id=:'id';", id=ids["7"]),
+               json.loads(confirmed["7"])["receiptId"])
+        expect(request(restarted, "/outbox/submit", bodies["7"], auth), (200, ids["7"].encode()))
+        expect(request(restarted, "/outbox/submit", bodies["13"].replace("expiry-13", "fresh-key"), auth),
+               (409, b"ADMISSION_REJECTED"))
+        attempt = int(sql("SELECT attempts FROM nd_outbox WHERE operation_id=:'id';", id=ids["13"]))
+        status, audit = request(restarted, "/outbox/recover",
+            json.dumps(dict(operationId=ids["13"], commandId="expired-no-retry", expectedAttempts=attempt)), auth)
+        expect(status, 200)
+        expect(json.loads(audit)["decision"], "CONFLICT")
+
+        # Retention can end while the peer is returning an otherwise matching proof.
+        with ThreadPoolExecutor(1) as workers:
+            pending = workers.submit(query, restarted, "11")
+            try:
+                expect(delayed.wait(6), True)
+                sql("UPDATE nd_submission SET retention_until=floor(extract(epoch FROM clock_timestamp()))::bigint WHERE operation_id=:'id';",
+                    id=ids["11"])
+            finally:
+                release.set()
+            expect(pending.result(timeout=8), (200, b"UNKNOWN"))
+        expect(request(restarted, "/outbox/submit", bodies["11"], auth), (409, b"EXPIRED"))
+        renewed = json.dumps(dict(json.loads(bodies["11"]), deadline=expires+300))
+        expect(request(restarted, "/outbox/submit", renewed, auth), (409, b"CONFLICT"))
+        expect(sql("SELECT count(*) FROM nd_outbox WHERE delivery_state='QUARANTINED' AND receipt_id IS NULL;"), "2")
+        expect(sql("SELECT operation_id,attempts FROM nd_outbox ORDER BY operation_id;"), attempts)
+        expect(len(sent), observed)
+        expect(ledger("SELECT balance,applies FROM ledger;"), "18|2")
+        print("DC-17 Outbox PASS: expired sends stay fenced, retained outcome reconciles, proof racing retention expiry is ignored")
+
+
 def run(binary):
     run_case(binary, manual_first=True)
     run_case(binary, manual_first=False)
+    expired_delivery_window(binary)
     print("Outbox audit PASS: both recovery/evidence orders, one effect, and original recovery receipts after cutover")
 
 
