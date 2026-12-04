@@ -256,14 +256,19 @@ def main():
         mode = (["-Pnetonstream.local=true", "-Pnetonstream.local.openssl=true",
                  f"-Pnetonstream.sourcesDir={sources}", "-PnativeTargets=all"]
                 if args.dependencies == "sources" else ["-Pnetonstream.local=false"])
-        command = [wrapper, "--no-daemon", "--warning-mode=fail", *mode, "-Pneton.database.driver=postgres", task]
+        command = [wrapper, "--no-daemon", "--console=plain", "--warning-mode=fail", *mode,
+                   "-Pneton.database.driver=postgres", task]
         evidence["buildCommand"] = command
         evidence["smokeCommand"] = ["python3", "tools/ci/reference_gate.py", "--target", args.target,
                                     "--pg-bin", str(args.pg_bin), "--output", str(output), "--dependencies", args.dependencies]
         # A fresh CI checkout supplies clean output; the second build must succeed without clean.
         for attempt in (1, 2):
             print(f"Building reference release binary (pass {attempt})", flush=True)
-            run_logged(command, output / f"build-{attempt}.log", cwd=root, timeout=2400)
+            invocation = command
+            if args.target == "linuxX64" and args.dependencies == "published":
+                invocation = ["bash", "tools/ci/retry-gradle-central.sh",
+                              str(output / f"build-{attempt}-dependency"), *command]
+            run_logged(invocation, output / f"build-{attempt}.log", cwd=root, timeout=2400)
         binary = root / f"examples/release-gate/build/bin/{args.target}/releaseExecutable" / (
             "release-gate.exe" if os.name == "nt" else "release-gate.kexe")
         require(binary.is_file(), "Release binary missing")

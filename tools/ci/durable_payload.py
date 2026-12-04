@@ -456,6 +456,90 @@ def interrupted_schema_upgrade(binary):
         print("DC-27 payload subset PASS: interrupted and rolled-back V023 never enables readers; forward retry preserves key, reference and bytes")
 
 
+def reader_admission_budgets(binary):
+    with ExitStack() as stack:
+        config, _, seed_object = minio(stack, fault_writer=True)
+        uri, sql = stack.enter_context(database("payload"))
+        auth = secrets.token_hex(32)
+        _, first = start(stack, binary, "payload", uri, auth, payload=config)
+        _, second = start(stack, binary, "payload", uri, auth, payload=config)
+
+        def prepare(port, key, token):
+            return request(port, "/payload/prepare-read", f"{key}|owner|{token}", auth)
+
+        active, other = str(uuid.uuid4()), str(uuid.uuid4())
+        sql("""INSERT INTO nd_payload(tenant,object_key,upload_until,retain_until,state,digest)
+               SELECT 'local', k, clock_timestamp(), clock_timestamp()+interval '1 hour','LIVE',
+                      encode(sha256(convert_to('still-valid','UTF8')),'hex')
+               FROM unnest(ARRAY[:'a'::uuid,:'b'::uuid]) k;
+               INSERT INTO nd_payload_ref SELECT tenant,object_key,'owner' FROM nd_payload;""", a=active, b=other)
+        seed_object(active, b"still-valid")
+
+        def live_count():
+            return int(sql("SELECT count(*) FROM nd_payload_reader WHERE expires_at>clock_timestamp();"))
+
+        def race(a, b):
+            with ThreadPoolExecutor(2) as workers:
+                results = [workers.submit(prepare, port, key, str(uuid.uuid4()))
+                           for port, key in ((first, a), (second, b))]
+                expect(sorted(result.result() for result in results), [(200, b"PREPARED"), (409, b"REFUSED")])
+
+        sql("""INSERT INTO nd_payload_reader(tenant,object_key,token,expires_at,hard_until)
+               SELECT 'local',:'key',gen_random_uuid(),now()+interval '1 minute',now()+interval '1 minute'
+               FROM generate_series(1,15);""", key=active)
+        race(active, active)
+        expect(live_count(), 16)
+        expect(prepare(first, other, str(uuid.uuid4())), (200, b"PREPARED"))
+        sql("DELETE FROM nd_payload_reader;")
+
+        def seed(tenant_only):
+            rows = 4 if tenant_only else 16
+            sql("""WITH objects AS (
+                       INSERT INTO nd_payload(tenant,upload_until,retain_until,state,digest)
+                       SELECT CASE WHEN :local=1 THEN 'local' ELSE 'budget-' || (i/4)::text END,
+                              now(),now()+interval '1 hour','LIVE',repeat('a',64)
+                       FROM generate_series(0,:rows-1) i RETURNING tenant,object_key
+                   ), numbered AS (SELECT *,row_number() OVER () AS n FROM objects)
+                   INSERT INTO nd_payload_reader(tenant,object_key,token,expires_at,hard_until)
+                   SELECT tenant,object_key,gen_random_uuid(),now()+interval '1 minute',now()+interval '1 minute'
+                   FROM numbered CROSS JOIN generate_series(1,16) i WHERE n>1 OR i<16;""",
+                local=int(tenant_only), rows=rows)
+
+        seed(tenant_only=True)
+        expect(live_count(), 63)
+        race(active, other)
+        expect(live_count(), 64)
+        expect(prepare(first, active, str(uuid.uuid4())), (409, b"REFUSED"))
+        sql("DELETE FROM nd_payload_reader;")
+
+        seed(tenant_only=False)
+        expect(live_count(), 255)
+        race(active, other)
+        expect(live_count(), 256)
+        refused = str(uuid.uuid4())
+        with hold_table(sql, "payload_read_gate"):
+            expect(request(first, "/payload/read", f"{active}|owner|{refused}", auth), (409, b"REFUSED"))
+        expect(sql("SELECT count(*) FROM nd_payload_reader WHERE token=:'token';", token=refused), "0")
+        sql("""UPDATE nd_payload_reader SET expires_at=now()-interval '1 second' WHERE token=(
+                   SELECT token FROM nd_payload_reader WHERE tenant<>'local' ORDER BY token LIMIT 1);""")
+        expect(request(first, "/payload/read", f"{active}|owner|{uuid.uuid4()}", auth), (200, b"still-valid"))
+        expect(live_count(), 255)
+
+        sql("""DELETE FROM nd_payload_reader;
+               CREATE FUNCTION fixture_block_reader_renewal() RETURNS trigger LANGUAGE plpgsql AS $$
+               BEGIN PERFORM 1 FROM payload_attach_gate WHERE id=1 FOR UPDATE; RETURN NEW; END; $$;
+               CREATE TRIGGER fixture_block_reader_renewal AFTER UPDATE ON nd_payload_reader
+                   FOR EACH ROW EXECUTE FUNCTION fixture_block_reader_renewal();""")
+        with ThreadPoolExecutor(1) as workers:
+            with hold_table(sql, "payload_attach_gate") as blocked:
+                renewal = workers.submit(request, first, "/payload/renew-read", f"{active}|owner|{uuid.uuid4()}", auth)
+                blocked(1)
+                expect(prepare(second, other, str(uuid.uuid4())), (409, b"REFUSED"))
+            expect(renewal.result(), (200, b"still-valid"))
+        expect(prepare(second, other, str(uuid.uuid4())), (200, b"PREPARED"))
+        print("DC-38 reader budget PASS: object/tenant/database caps across two Neton processes; concurrent renewal fences new admission")
+
+
 def legacy_payload_writer_fence(binary):
     with ExitStack() as stack:
         legacy = "dc27_" + uuid.uuid4().hex
@@ -668,3 +752,4 @@ if __name__ == "__main__":
     legacy_payload_writer_fence(binary)
     reclaim_dead_readers(binary)
     upload_admission_recovers_only_proven_space(binary)
+    reader_admission_budgets(binary)

@@ -127,20 +127,12 @@ class PayloadCatalog(private val db: DbContext, internal val tenant: String) {
         val started = TimeSource.Monotonic.markNow()
         val params = key(objectKey) + ("token" to readerToken)
         val digest = db.transaction {
+            execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
             val row = lock(objectKey) ?: return@transaction null
             if (row.string("state") != "LIVE") return@transaction null
-            val params = key(objectKey)
-            if (fetchAll("SELECT 1 FROM nd_payload_ref WHERE $predicate AND owner=:owner",
-                    params + ("owner" to owner)).isEmpty()) return@transaction null
+            if (!hasReference(objectKey, owner)) return@transaction null
             row.requireHealthy()
-            if (execute("""
-                WITH now AS (SELECT clock_timestamp() AS ts)
-                INSERT INTO nd_payload_reader(tenant,object_key,token,expires_at,hard_until)
-                SELECT :tenant,CAST(:key AS uuid),CAST(:token AS uuid),ts+CAST(:lease AS bigint)*interval '1 millisecond',
-                    ts+CAST(:hard AS bigint)*interval '1 millisecond' FROM now
-                WHERE (SELECT count(*) FROM nd_payload_reader WHERE $predicate AND expires_at>ts) < 16
-                ON CONFLICT DO NOTHING
-            """.trimIndent(), params + mapOf("token" to readerToken, "lease" to leaseMillis, "hard" to hardMillis)) != 1L) return@transaction null
+            if (!reserveReader(params, leaseMillis, hardMillis, null)) return@transaction null
             row.string("digest")
         } ?: return null
         return readWithLease(objectKey, params, digest, leaseMillis, started, leaseMillis, 0, getVerified)
@@ -151,20 +143,34 @@ class PayloadCatalog(private val db: DbContext, internal val tenant: String) {
         outsideTransaction()
         require(leaseMillis in 1..30_000 && hardMillis in leaseMillis..120_000)
         return db.transaction {
+            execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
             val row = lock(objectKey) ?: return@transaction false
             if (row.string("state") != "LIVE" || !hasReference(objectKey, owner)) return@transaction false
             row.requireHealthy()
-            execute("""
-                WITH now AS (SELECT clock_timestamp() AS ts)
-                INSERT INTO nd_payload_reader(tenant,object_key,token,expires_at,hard_until,reserved_owner,available)
-                SELECT :tenant,CAST(:key AS uuid),CAST(:token AS uuid),ts+CAST(:lease AS bigint)*interval '1 millisecond',
-                    ts+CAST(:hard AS bigint)*interval '1 millisecond',:owner,true FROM now
-                WHERE (SELECT count(*) FROM nd_payload_reader WHERE $predicate AND expires_at>ts) < 16
-                ON CONFLICT DO NOTHING
-            """.trimIndent(), key(objectKey) + mapOf("token" to readerToken, "lease" to leaseMillis,
-                "hard" to hardMillis, "owner" to owner)) == 1L
+            reserveReader(key(objectKey) + ("token" to readerToken), leaseMillis, hardMillis, owner)
         }
     }
+
+    private suspend fun DbContext.reserveReader(params: Map<String, String>, leaseMillis: Long, hardMillis: Long,
+        reservedOwner: String?): Boolean {
+        if (!readerBudgetGate()) return false
+        return execute("""
+            WITH now AS (SELECT clock_timestamp() AS ts)
+            INSERT INTO nd_payload_reader(tenant,object_key,token,expires_at,hard_until,reserved_owner,available)
+            SELECT :tenant,CAST(:key AS uuid),CAST(:token AS uuid),ts+CAST(:lease AS bigint)*interval '1 millisecond',
+                ts+CAST(:hard AS bigint)*interval '1 millisecond',CAST(:owner AS text),CAST(:owner AS text) IS NOT NULL FROM now
+            WHERE NOT EXISTS (SELECT 1 FROM nd_payload_reader WHERE $predicate AND expires_at>ts OFFSET 15 LIMIT 1)
+              AND NOT EXISTS (SELECT 1 FROM nd_payload_reader WHERE tenant=:tenant AND expires_at>ts OFFSET 63 LIMIT 1)
+              AND NOT EXISTS (SELECT 1 FROM nd_payload_reader WHERE expires_at>ts OFFSET 255 LIMIT 1)
+            ON CONFLICT DO NOTHING
+        """.trimIndent(), params + mapOf("lease" to leaseMillis, "hard" to hardMillis, "owner" to reservedOwner)) == 1L
+    }
+
+    // Admission and renewal both fence the active count: an uncommitted renewal could otherwise
+    // be invisible while admission counts its previous expiry. Never wait while holding a payload row.
+    private suspend fun DbContext.readerBudgetGate(): Boolean =
+        fetchAll("SELECT pg_try_advisory_xact_lock(hashtextextended('neton-payload-reader-budget',0)) AS held")
+            .single().boolean("held")
 
     /** Check and claim the reserved token before any I/O, including after an unknown prepare commit. */
     suspend fun <T : Any> readPrepared(objectKey: String, owner: String, readerToken: String, leaseMillis: Long,
@@ -213,6 +219,7 @@ class PayloadCatalog(private val db: DbContext, internal val tenant: String) {
                 budget = 0 // Unknown or rejected renewal cannot authorize delivery, even if the callback catches the failure.
                 budget = db.transaction {
                     (lock(objectKey) ?: error("Missing payload")).requireHealthy()
+                    if (!readerBudgetGate()) throw PayloadLeaseExpired()
                     fetchAll("""
                         WITH now AS (SELECT clock_timestamp() AS ts)
                         UPDATE nd_payload_reader SET version=version+1,
