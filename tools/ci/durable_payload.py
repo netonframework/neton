@@ -12,7 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
 
-from durable_dc03 import ROOT, database, expect, hold_table, request, start, stop
+from durable_dc03 import ROOT, database, expect, hold_payload_row, hold_table, request, start, stop
 
 
 def minio(stack, fault_writer=False):
@@ -181,6 +181,34 @@ def recovery(binary):
 
         def phase(key):
             return sql("SELECT state,upload_phase,cleanup_final FROM nd_payload WHERE object_key=:'key';", key=key)
+
+        def expire_while_blocked(key, op, body):
+            sql("UPDATE nd_payload SET upload_until=clock_timestamp()+interval '2 seconds' WHERE object_key=:'key';", key=key)
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                with hold_payload_row(sql, key) as blocked:
+                    pending = pool.submit(call, op, body)
+                    blocked(1)
+                    check = "SELECT upload_until>clock_timestamp() FROM nd_payload WHERE object_key=:'key';"
+                    expect(sql(check, key=key), "t")
+                    deadline = time.monotonic() + 6
+                    while sql(check, key=key) == "t":
+                        assert time.monotonic() < deadline, "database deadline did not advance"
+                        time.sleep(.025)
+                expect(pending.result(timeout=8), (409, b"REFUSED"))
+
+        unissued, permit = begin()
+        expire_while_blocked(unissued, "managed-put", f"{unissued}|{permit}|too-late")
+        expect(phase(unissued), "UPLOADING|UNCLAIMED|f")
+        expect(exists(unissued), False)
+
+        unstaged, permit = begin()
+        expect(call("managed-put", f"{unstaged}|{permit}|unstaged"), (200, b"STORED"))
+        expire_while_blocked(unstaged, "stage", f"{unstaged}|{permit}")
+        expect(phase(unstaged), "UPLOADING|SETTLED|f")
+        for abandoned in (unissued, unstaged):
+            expire(abandoned)
+            expect(call("collect", abandoned), (200, b"DELETED"))
+            expect(exists(abandoned), False)
 
         key, token = begin()
         expect(call("managed-put", f"{key}|{token}|renewed"), (200, b"STORED"))

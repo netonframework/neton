@@ -67,10 +67,10 @@ class PayloadCatalog(private val db: DbContext, internal val tenant: String) {
     suspend fun uploadOnce(upload: PayloadUpload, put: suspend (String) -> Unit): Boolean {
         outsideTransaction()
         val params = key(upload.key) + ("token" to upload.token)
-        if (db.execute("""
+        if (!updateCurrentUpload(params, """
             UPDATE nd_payload SET upload_phase='IN_FLIGHT' WHERE $predicate AND upload_token=CAST(:token AS uuid)
               AND upload_phase='UNCLAIMED' AND state='UPLOADING' AND upload_until>clock_timestamp()
-        """.trimIndent(), params) != 1L) return false
+        """.trimIndent())) return false
         // A thrown/unknown result deliberately leaves IN_FLIGHT, including after process death.
         put(upload.key)
         check(db.execute("""
@@ -84,12 +84,22 @@ class PayloadCatalog(private val db: DbContext, internal val tenant: String) {
     suspend fun stage(upload: PayloadUpload, digest: String): Boolean {
         outsideTransaction()
         require(digest.length == 64 && digest.all { it in '0'..'9' || it in 'a'..'f' })
-        return db.execute("""
+        return updateCurrentUpload(key(upload.key) + mapOf("token" to upload.token, "digest" to digest), """
             UPDATE nd_payload SET state='STAGED',digest=:digest WHERE $predicate
               AND upload_token=CAST(:token AS uuid) AND state='UPLOADING' AND upload_until>clock_timestamp()
               AND upload_phase IN ('LEGACY','SETTLED')
-        """.trimIndent(), key(upload.key) + mapOf("token" to upload.token, "digest" to digest)) == 1L
+        """.trimIndent())
     }
+
+    private suspend fun updateCurrentUpload(params: Map<String, String>, update: String): Boolean =
+        db.transaction {
+            // A lock-only blocker need not make UPDATE re-evaluate a predicate
+            // it checked before waiting. Compare the deadline after acquiring the row.
+            if (fetchAll("""
+                SELECT 1 FROM nd_payload WHERE $predicate AND upload_token=CAST(:token AS uuid) FOR UPDATE
+            """.trimIndent(), params - "digest").isEmpty()) return@transaction false
+            execute(update, params) == 1L
+        }
 
     /** Join the owner transaction. The caller must lock the authorized owner before touching the payload. */
     suspend fun attach(objectKey: String, owner: String): Boolean {

@@ -110,16 +110,25 @@ def database(role, *, payload_quarantine=True):
         subprocess.run(["dropdb", "--force", name], env=env, check=True)
 
 
-@contextmanager
 def hold_table(sql, table):
     if table not in {"outbox", "nd_outbox", "saga_queue", "nd_dc03_inbox", "ns_compensation", "receipt_gate", "result_gate",
                      "payload_attach_gate", "payload_read_gate", "payload_delete_gate", "payload_put_gate", "payload_renew_gate",
                      "migration_commit_gate", "timer_fire_gate", "command_commit_gate", "payload_prepare_gate"}:
         raise ValueError("not a fixture lock target")
+    return _hold_fixture_lock(sql, f"LOCK TABLE {table} IN EXCLUSIVE MODE; SELECT pg_backend_pid();", table)
+
+
+def hold_payload_row(sql, key):
+    return _hold_fixture_lock(sql, f"SELECT pg_backend_pid() FROM nd_payload WHERE object_key='{uuid.UUID(key)}' FOR UPDATE;",
+                              "payload row")
+
+
+@contextmanager
+def _hold_fixture_lock(sql, query, label):
     locker = subprocess.Popen(["psql", "-XqAtw", "-h", "127.0.0.1", "-d", sql("SELECT current_database();")],
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
     try:
-        locker.stdin.write(f"BEGIN; LOCK TABLE {table} IN EXCLUSIVE MODE; SELECT pg_backend_pid();\n")
+        locker.stdin.write(f"BEGIN; {query}\n")
         locker.stdin.flush()
         pid = int(locker.stdout.readline())
         def wait_for(n):
@@ -131,7 +140,7 @@ def hold_table(sql, table):
                 ) SELECT count(*)-1 FROM waiting;
             """) != str(n):
                 if time.monotonic() >= deadline:
-                    raise AssertionError(f"{n} writers did not reach the {table} lock")
+                    raise AssertionError(f"{n} writers did not reach the {label} lock")
                 time.sleep(.02)
         yield wait_for
     finally:
