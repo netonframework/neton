@@ -379,17 +379,20 @@ fun main(args: Array<String>) {
                             }
                         }
                     }
-                    if (role == "coordinator") post("/saga/recover") { ctx ->
+                    if (role == "coordinator") for (op in listOf("recover", "recover-status")) post("/saga/$op") { ctx ->
                         if (operator == null || ctx.request.headers["Authorization"] != operator) {
                             ctx.response.status = HttpStatus.FORBIDDEN
                             ctx.response.text("FORBIDDEN")
                         } else try {
                             val fields = ctx.request.text().split('|', limit = 5)
                             require(fields.size == 5)
-                            val result = saga.recover(fields[0], fields[1], fields[2].toInt(), fields[3].toInt(), fields[4])
-                            if (result.name == "CONFLICT") ctx.response.status = HttpStatus.CONFLICT
-                            if (result.name == "FORBIDDEN") ctx.response.status = HttpStatus.FORBIDDEN
-                            ctx.response.text(result.name)
+                            val result = if (op == "recover-status")
+                                saga.findRecovery(fields[0], fields[1], fields[2].toInt(), fields[3].toInt(), fields[4])
+                            else saga.recover(fields[0], fields[1], fields[2].toInt(), fields[3].toInt(), fields[4])
+                            if (result == null) ctx.response.status = HttpStatus.NOT_FOUND
+                            if (result?.name == "CONFLICT") ctx.response.status = HttpStatus.CONFLICT
+                            if (result?.name == "FORBIDDEN") ctx.response.status = HttpStatus.FORBIDDEN
+                            ctx.response.text(result?.name ?: "UNKNOWN")
                         } catch (_: CheckoutHandlerUnavailable) {
                             ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
                             ctx.response.text("HANDLER_UNAVAILABLE")

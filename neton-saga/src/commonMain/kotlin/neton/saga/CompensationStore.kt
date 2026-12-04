@@ -99,13 +99,8 @@ class CompensationStore(private val db: DbContext) {
         return db.transaction {
             val row = lockOrNull(id) ?: return@transaction CompensationRecovery.CONFLICT
             val key = mapOf("id" to id, "request" to requestId)
-            val prior = fetchAll("""
-                SELECT generation,workflow_version,actor,evidence FROM ns_compensation_recovery
-                WHERE id=:id AND request_id=:request
-            """.trimIndent(), key).singleOrNull()
-            if (prior != null) return@transaction if (prior.int("generation") == generation &&
-                prior.int("workflow_version") == version && prior.string("actor") == actor && prior.string("evidence") == evidence
-            ) CompensationRecovery.REPLAYED else CompensationRecovery.CONFLICT
+            val prior = recordedRecovery(key, generation, version, actor, evidence)
+            if (prior != null) return@transaction if (prior == CompensationRecovery.RESUMED) CompensationRecovery.REPLAYED else prior
             if (row.retired || draining(id) || row.state != "NEEDS_ATTENTION" || row.generation != generation || row.max == Int.MAX_VALUE ||
                 !restoreCheckpoint()) return@transaction CompensationRecovery.CONFLICT
             check(execute("UPDATE ns_compensation SET max_attempts=max_attempts+1,state='READY',next_attempt_at=clock_timestamp() WHERE id=:id",
@@ -116,6 +111,30 @@ class CompensationStore(private val db: DbContext) {
             """.trimIndent(), key + mapOf("gen" to generation, "version" to version, "actor" to actor, "evidence" to evidence)) == 1L)
             CompensationRecovery.RESUMED
         }
+    }
+
+    /**
+     * Look up an already accepted recovery by the original command inputs on this store.
+     * Null means no matching key was recorded here, not proof that recovery can be started.
+     * Route to the authoritative writer separately; this call never evaluates the workflow CAS.
+     */
+    suspend fun findRecovery(id: String, requestId: String, generation: Int, version: Int, actor: String, evidence: String,
+        authorize: suspend (String, String, String) -> Boolean): CompensationRecovery? {
+        check(!db.inTransaction()) { "Recovery lookup must not observe uncommitted caller writes" }
+        if (!authorize(actor, id, evidence)) return CompensationRecovery.FORBIDDEN
+        require(requestId.length in 1..128 && actor.length in 1..128 && evidence.length in 1..1024)
+        return db.recordedRecovery(mapOf("id" to id, "request" to requestId), generation, version, actor, evidence)
+    }
+
+    private suspend fun DbContext.recordedRecovery(key: Map<String, String>, generation: Int, version: Int,
+        actor: String, evidence: String): CompensationRecovery? {
+        val prior = fetchAll("""
+            SELECT generation,workflow_version,actor,evidence FROM ns_compensation_recovery
+            WHERE id=:id AND request_id=:request
+        """.trimIndent(), key).singleOrNull() ?: return null
+        return if (prior.int("generation") == generation && prior.int("workflow_version") == version &&
+            prior.string("actor") == actor && prior.string("evidence") == evidence
+        ) CompensationRecovery.RESUMED else CompensationRecovery.CONFLICT
     }
 
     /** Record a matched durable receipt, or report uncertainty without inventing a business result. */

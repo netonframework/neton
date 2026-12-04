@@ -194,7 +194,17 @@ def run(binary, scenario):
                 dispatch("coordinator", "release:command", "NEEDS_ATTENTION")
                 expect(stock(), "f|1")
                 recovery = f"{saga}|recovery-01|1|3|receiver-idempotency-verified:migration"
-                expect(request(source_port, "/saga/recover", recovery, operator), (200, b"RESUMED"))
+                raw = recovery.encode()
+                with socket.create_connection(("127.0.0.1", source_port), timeout=5) as conn:
+                    head = (f"POST /saga/recover HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {operator}\r\n"
+                            f"Content-Length: {len(raw)}\r\nConnection: close\r\n\r\n").encode()
+                    conn.sendall(head + raw)
+                    until = time.monotonic() + 5
+                    while coordinator_sql("SELECT count(*) FROM ns_compensation_recovery WHERE request_id='recovery-01';") != "1":
+                        assert time.monotonic() < until, "recovery did not commit before the reply was abandoned"
+                        time.sleep(.025)
+                expect(request(source_port, "/saga/recover-status", recovery, operator), (200, b"RESUMED"))
+                expect(request(target_port, "/saga/recover-status", recovery, operator), (404, b"UNKNOWN"))
                 with ThreadPoolExecutor(1) as pool:
                     pending = pool.submit(request, source_port, "/saga/dispatch", cid, token)
                     try:
@@ -245,6 +255,7 @@ def run(binary, scenario):
                 _, target_port = boot_target(auto=True)
                 expect(request(target_port, "/saga/activate", activation, operator), (200, discarded[0]))
                 expect(request(target_port, "/saga/activate", f"{saga}|wrong", operator), (409, b"CONFLICT"))
+                expect(request(target_port, "/saga/recover-status", recovery, operator), (200, b"RESUMED"))
                 expect(request(target_port, "/saga/recover", recovery, operator), (200, b"REPLAYED"))
                 expect(target_sql("SELECT state,version FROM saga_state;"), "COMPENSATED|5")
                 for table in ("ns_compensation_audit", "ns_compensation_recovery", "nd_dc03_inbox", "saga_queue"):
@@ -359,6 +370,9 @@ def run(binary, scenario):
             port = services["coordinator"][1]
             base = f"{saga}|recovery-01|1|3|receiver-idempotency-verified:incident-17"
             restore = "/saga/recover"
+            lookup = "/saga/recover-status"
+            expect(request(port, lookup, base, token), (403, b"FORBIDDEN"))
+            expect(request(port, lookup, base, operator), (404, b"UNKNOWN"))
             expect(request(port, restore, base, token), (403, b"FORBIDDEN"))
             expect(request(port, restore, base.replace("|3|", "|2|"), operator), (409, b"CONFLICT"))
             expect(request(port, restore, base.replace("|1|", "|0|"), operator), (409, b"CONFLICT"))
@@ -372,6 +386,10 @@ def run(binary, scenario):
                     wait_for(2)
                 expect(sorted(job.result() for job in jobs), [(200, b"REPLAYED"), (200, b"RESUMED")])
             expect(request(port, restore, base + "-mismatch", operator), (409, b"CONFLICT"))
+            expect(request(port, lookup, base + "-mismatch", operator), (409, b"CONFLICT"))
+            expect(request(port, lookup, base.replace("receiver-idempotency-verified:", "invalid:"), operator),
+                   (403, b"FORBIDDEN"))
+            expect(request(port, lookup, base, operator), (200, b"RESUMED"))
             expect(state(), "COMPENSATING|4")
             expect(coordinator_sql("SELECT state,generation,max_attempts FROM ns_compensation;"), "READY|1|2")
             crash_and_restart(auto=True)
@@ -389,6 +407,7 @@ def run(binary, scenario):
                 SELECT request_id,actor,generation,workflow_version,evidence FROM ns_compensation_recovery;
             """), "recovery-01|checkout-operator|1|3|receiver-idempotency-verified:incident-17")
             expect(request(services["coordinator"][1], restore, base, operator), (200, b"REPLAYED"))
+            expect(request(services["coordinator"][1], lookup, base, operator), (200, b"RESUMED"))
             expect(state(), "COMPENSATED|5")
             print("Saga recovery PASS: authorization and CAS enforced; concurrent replay audited once; automatic restart reconciled original command")
             return

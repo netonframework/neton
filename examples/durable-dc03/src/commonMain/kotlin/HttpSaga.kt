@@ -134,12 +134,20 @@ internal class HttpSaga(private val db: DbContext, private val role: String, pri
     suspend fun recover(saga: String, request: String, generation: Int, version: Int, evidence: String): CompensationRecovery {
         if (db.flowVersion(saga) !in handlerVersions) throw CheckoutHandlerUnavailable()
         return compensation.recover("$saga:release:command", request, generation, version, "checkout-operator", evidence,
-            authorize = { _, _, proof -> proof.startsWith("receiver-idempotency-verified:") && proof.substringAfter(':').isNotBlank() },
+            authorize = ::allowRecovery,
             restoreCheckpoint = {
                 execute("UPDATE saga_state SET state='COMPENSATING',version=version+1 WHERE id=:id AND state='NEEDS_ATTENTION' AND version=:version",
                     mapOf("id" to saga, "version" to version)) == 1L
             })
     }
+
+    suspend fun findRecovery(saga: String, request: String, generation: Int, version: Int, evidence: String): CompensationRecovery? =
+        compensation.findRecovery("$saga:release:command", request, generation, version, "checkout-operator", evidence,
+            authorize = ::allowRecovery)
+
+    private fun allowRecovery(actor: String, id: String, proof: String): Boolean =
+        actor == "checkout-operator" && id.endsWith(":release:command") &&
+            proof.startsWith("receiver-idempotency-verified:") && proof.substringAfter(':').isNotBlank()
 
     suspend fun runDispatcher(): Unit {
         while (true) {

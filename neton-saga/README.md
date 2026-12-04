@@ -15,6 +15,11 @@ It grants one additional attempt for the existing identity; the audit also serve
 as the idempotency record for an identical management request. `renew` and takeover
 serialize on the same row, using database time after acquiring its lock.
 
+`findRecovery` reads that accepted audit outcome by the exact original command
+inputs, with authorization and no checkpoint change. Use the bound authoritative
+store after a cutover. A missing row is not proof that retrying is safe, and a
+conflict rejected before recovery is not persisted as an accepted audit.
+
 A handoff receipt is not the asynchronous business result, and
 local fencing does not stop HTTP already sent by the old worker. The receiving
 service still needs durable idempotency.
