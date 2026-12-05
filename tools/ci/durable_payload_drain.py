@@ -39,6 +39,9 @@ def run(binary, config, exists, timeout, reader_first):
         unused, unused_token = begin()
         read_token = str(uuid.uuid4())
         prepared = str(uuid.uuid4())
+        expired = str(uuid.uuid4())
+        expect(call("prepare-read", f"{key}|owner|{expired}"), (200, b"PREPARED"))
+        sql("UPDATE nd_payload_reader SET expires_at=clock_timestamp()-interval '1 second' WHERE token=:'token';", token=expired)
         read_args = f"{key}|owner|{read_token}"
         plan = "cutover"
         duration = 750 if timeout else 30_000
@@ -87,7 +90,7 @@ def run(binary, config, exists, timeout, reader_first):
                 read_gate.close()
                 upload_gate.close()
                 expect(reader.result(), (409, b"REFUSED") if timeout else (200, b"original"))
-                expect(sql("SELECT count(*) FROM nd_payload_reader;"), "0")
+                expect(sql("SELECT token::text FROM nd_payload_reader;"), expired)
                 expect(upload.result(), (200, b"STORED"))
 
         outcome = (200, b"DEADLINE_EXCEEDED" if timeout else b"QUIESCENT")
@@ -107,6 +110,9 @@ def run(binary, config, exists, timeout, reader_first):
         expect(call("stage", f"{pending}|{pending_token}"), (409, b"REFUSED"))
         sql("UPDATE nd_payload SET retain_until=clock_timestamp(),upload_until=clock_timestamp() WHERE object_key=:'key';",
             key=pending)
+        scheduled = sql("SELECT next_cleanup_at FROM nd_payload WHERE object_key=:'key';", key=pending)
+        expect(call("sweep"), (200, b"0"))
+        expect(sql("SELECT next_cleanup_at FROM nd_payload WHERE object_key=:'key';", key=pending), scheduled)
         expect(call("collect", pending), (409, b"REFUSED"))
         expect(call("attach", f"{key}|after-restart"), (409, b"REFUSED"))
         expect(call("detach", f"{key}|owner"), (409, b"REFUSED"))
@@ -115,8 +121,8 @@ def run(binary, config, exists, timeout, reader_first):
         expect(call("read", f"{key}|owner|{uuid.uuid4()}"), (409, b"REFUSED"))
         expect(call("prepare-read", f"{key}|owner|{prepared}"), (409, b"REFUSED"))
         expect(exists(unused), False)
-        expect(sql("SELECT count(*) FROM nd_payload_reader;"), "0")
-        print(f"DC-41 payload PASS: {outcome[1].decode()} survives restart; no new references, reads or PUTs")
+        expect(sql("SELECT token::text FROM nd_payload_reader;"), expired)
+        print(f"DC-41 payload PASS: {outcome[1].decode()} survives restart; no new references, reads, PUTs or sweep writes")
 
 
 if __name__ == "__main__":

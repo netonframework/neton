@@ -128,7 +128,7 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
                         }
                     }
                 for (op in listOf("begin", "put", "managed-put", "stage", "attach", "detach", "read", "renew-read",
-                    "read-in-transaction", "prepare-read", "prepare-read-short", "read-prepared", "collect")) post("/payload/$op") { ctx ->
+                    "read-in-transaction", "prepare-read", "prepare-read-short", "read-prepared", "collect", "sweep")) post("/payload/$op") { ctx ->
                     if (ctx.request.headers["Authorization"] != auth) {
                         ctx.response.status = HttpStatus.UNAUTHORIZED
                         ctx.response.text("unauthorized")
@@ -193,6 +193,7 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
                                 lease.checkLive()
                                 readVerified(objectKey, expected)
                             }
+                            "sweep" -> catalog.cleanupBatch(10, 500, ::delete).toString()
                             else -> if (catalog.collect(key, ::delete)) "DELETED" else null
                         } } catch (_: PayloadLeaseExpired) { null }
                         catch (_: PayloadUploadUnavailable) {

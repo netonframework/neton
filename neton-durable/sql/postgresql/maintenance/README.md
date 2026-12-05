@@ -21,9 +21,11 @@ the same gate inside the READ COMMITTED owner transaction. A drain attempt
 while that transaction is active fails without allocating a drain ID; retry the
 original plan after the admitted transaction finishes. If a reference change
 returns false, do not commit business state that depends on it. Existing buffered
-reads may deliver before the deadline, while previous PUTs may record their result for cleanup; an unknown
-PUT keeps the drain from reporting quiescence. Once the deadline passes, the
-source stays closed even if later local cleanup completes.
+reads may deliver before the deadline, while previous PUTs may record their result
+for cleanup; an unknown PUT keeps the drain from reporting quiescence. New sweep
+passes cannot remove expired readers or move cleanup deadlines after the gate
+closes. Once the deadline passes, the source stays closed even if later local
+cleanup completes.
 
 Quiescence covers live reader leases and tracked PUTs, not other business
 writers, already-issued DELETEs or transport operations outside the catalog.

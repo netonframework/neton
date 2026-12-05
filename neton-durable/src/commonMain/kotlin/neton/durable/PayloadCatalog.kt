@@ -346,16 +346,16 @@ class PayloadCatalog(private val db: DbContext, internal val tenant: String, ioD
     suspend fun cleanupBatch(limit: Int, retryMillis: Long, delete: suspend (String) -> Unit): Int {
         outsideTransaction()
         require(limit in 1..100 && retryMillis in 100..60_000)
-        // Separate committed statement: never take a payload lock while holding a reader lock.
-        db.execute("""
+        // Separate committed steps: never take a payload lock while holding a reader lock.
+        sweepWhenOpen { execute("""
             WITH expired AS (
                 SELECT object_key,token FROM nd_payload_reader WHERE tenant=:tenant AND expires_at<=statement_timestamp()
                 ORDER BY expires_at,object_key,token LIMIT :limit FOR UPDATE SKIP LOCKED
             ) DELETE FROM nd_payload_reader r USING expired e
             WHERE r.tenant=:tenant AND r.object_key=e.object_key AND r.token=e.token
               AND r.expires_at<=statement_timestamp()
-        """.trimIndent(), mapOf("tenant" to tenant, "limit" to limit))
-        val batch = db.fetchAll("""
+        """.trimIndent(), mapOf("tenant" to tenant, "limit" to limit)) } ?: return 0
+        val batch = sweepWhenOpen { fetchAll("""
             WITH due AS (
                 SELECT object_key FROM nd_payload WHERE tenant=:tenant AND NOT cleanup_final AND integrity_problem IS NULL
                   AND next_cleanup_at<=clock_timestamp() AND retain_until<=clock_timestamp() AND upload_until<=clock_timestamp()
@@ -364,8 +364,16 @@ class PayloadCatalog(private val db: DbContext, internal val tenant: String, ioD
             ) UPDATE nd_payload SET next_cleanup_at=clock_timestamp()+CAST(:retry AS bigint)*interval '1 millisecond'
             FROM due WHERE nd_payload.tenant=:tenant AND nd_payload.object_key=due.object_key
               RETURNING nd_payload.object_key::text AS key
-        """.trimIndent(), mapOf("tenant" to tenant, "limit" to limit, "retry" to retryMillis))
+        """.trimIndent(), mapOf("tenant" to tenant, "limit" to limit, "retry" to retryMillis)) } ?: return 0
         return batch.count { collect(it.string("key"), delete) }
+    }
+
+    private suspend fun <T : Any> sweepWhenOpen(work: suspend DbContext.() -> T): T? {
+        val drain = ioDrain ?: return work(db)
+        return db.transaction {
+            execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            if (drain.admit(this)) work(this) else null
+        }
     }
 
     private fun key(objectKey: String) = mapOf("tenant" to tenant, "key" to objectKey)
