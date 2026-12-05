@@ -296,8 +296,11 @@ class PayloadCatalog(private val db: DbContext, internal val tenant: String, ioD
             // On cancellation or an unknown release the lease stops protecting the object at its fixed expiry.
             quarantined = db.transaction {
                 if (ioDrain != null) execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+                // A late failure still rejects the read, but cannot change the catalog after the cut.
+                // Acquire the write admission before the payload/reader locks only on the failure path.
+                val recordIntegrity = observed != null && ioDrain?.admit(this) != false
                 val row = lock(objectKey)
-                observed?.let { failure ->
+                observed?.takeIf { recordIntegrity }?.let { failure ->
                     execute("UPDATE nd_payload SET integrity_problem=:problem WHERE $predicate AND state='LIVE' AND digest=:digest AND integrity_problem IS NULL",
                         key(objectKey) + mapOf("problem" to failure.problem.name, "digest" to digest))
                 }

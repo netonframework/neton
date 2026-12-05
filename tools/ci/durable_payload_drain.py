@@ -183,12 +183,51 @@ def delete_drain(binary, config, exists, crashed):
         print(f"DC-41 managed DELETE PASS: {'no quiescence after worker crash' if crashed else 'waits for durable settlement'}")
 
 
+def late_integrity_result(binary, config, overwrite):
+    with ExitStack() as stack:
+        uri, sql = stack.enter_context(database("payload"))
+        sql((ROOT / "neton-durable/sql/postgresql/V027__payload_io_drain.sql").read_text())
+        auth = secrets.token_hex(32)
+        _, port = start(stack, binary, "payload", uri, auth, payload=dict(config, IO_DRAIN="1"))
+
+        def call(op, body):
+            return request(port, f"/payload/{op}", body, auth)
+
+        def corrupt_staged_payload():
+            status, body = call("begin", "managed")
+            expect(status, 200)
+            key, token = body.decode().split("|")
+            expect(call("managed-put", f"{key}|{token}|original"), (200, b"STORED"))
+            expect(call("stage", f"{key}|{token}"), (200, b"STAGED"))
+            expect(call("attach", f"{key}|owner"), (200, b"ATTACHED"))
+            overwrite(key, b"corrupt contents after staged digest")
+            return key
+
+        open_key = corrupt_staged_payload()
+        expect(call("read", f"{open_key}|owner|{uuid.uuid4()}"), (503, b"PAYLOAD_UNAVAILABLE:DIGEST_MISMATCH"))
+        expect(sql("SELECT integrity_problem FROM nd_payload WHERE object_key=:'key';", key=open_key), "DIGEST_MISMATCH")
+        key = corrupt_staged_payload()
+        reader = str(uuid.uuid4())
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with hold_table(sql, "payload_read_gate") as reading:
+                pending = pool.submit(call, "read", f"{key}|owner|{reader}")
+                reading(1)
+                sql("UPDATE nd_payload_reader SET expires_at=clock_timestamp() WHERE token=:'token';", token=reader)
+                expect(call("io-drain/start", "late-verification|30000"), (200, b"QUIESCENT"))
+            expect(pending.result(), (503, b"PAYLOAD_UNAVAILABLE:DIGEST_MISMATCH"))
+        expect(sql("SELECT coalesce(integrity_problem,'unchanged') FROM nd_payload WHERE object_key=:'key';", key=key),
+               "unchanged")
+        expect(call("io-drain/status", "late-verification"), (200, b"QUIESCENT"))
+        print("DC-41 late integrity result PASS: corrupt bytes rejected without mutating the drained catalog")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     binary = parser.parse_args().binary.resolve(strict=True)
     with ExitStack() as stack:
-        config, exists = minio(stack)
+        config, exists, overwrite = minio(stack, fault_writer=True)
+        late_integrity_result(binary, config, overwrite)
         for timeout, reader_first in ((False, True), (False, False), (True, True)):
             run(binary, config, exists, timeout, reader_first)
         for crashed in (False, True):
