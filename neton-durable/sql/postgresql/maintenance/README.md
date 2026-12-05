@@ -10,8 +10,8 @@ Use this procedure for the PostgreSQL payload catalog in the `public` schema whe
 ## Draining managed payload I/O
 
 This V027 profile is opt-in and one-way. Use a dedicated managed-only tenant.
-Stop legacy ingress, external upload grants and existing delete workers before
-starting the drain. Enable `ioDrainEnabled` on every surviving catalog instance
+Stop legacy ingress, external upload grants and legacy delete workers before
+enabling this profile. Enable `ioDrainEnabled` on every surviving catalog instance
 for the tenant; clients without that option do not participate in the gate.
 
 Start with a fixed drain ID and duration. An exact retry observes the original
@@ -27,6 +27,11 @@ passes cannot remove expired readers or move cleanup deadlines after the gate
 closes. Once the deadline passes, the source stays closed even if later local
 cleanup completes.
 
-Quiescence covers live reader leases and tracked PUTs, not other business
-writers, already-issued DELETEs or transport operations outside the catalog.
+Quiescence covers live reader leases and tracked PUTs and DELETEs, not other
+business writers or transport operations outside the catalog. A managed DELETE
+claims `RETIRING` before I/O and records `DELETED` only after success. Another
+worker cannot take the same claim, and a crash or uncertain failure leaves it
+unsettled. Do not reset `RETIRING` based on object absence: first establish that
+the previous DELETE cannot still execute using independent operational evidence.
+The default, non-draining catalog retains its original same-key cleanup retries.
 Do not use this status as a proof of migration authority or to open a target.

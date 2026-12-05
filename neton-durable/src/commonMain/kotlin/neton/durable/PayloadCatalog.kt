@@ -36,8 +36,8 @@ class PayloadCatalog(private val db: DbContext, internal val tenant: String, ioD
     private val ioDrain = if (ioDrainEnabled) PayloadIoDrain(db, tenant) else null
 
     /** Requires V027 and a dedicated managed-only tenant with all catalog actors opted in.
-     * Reference changes are fenced in the owner transaction. Stop existing delete workers first;
-     * this drain is not a proof about already-issued DELETEs.
+     * Reference changes are fenced in the owner transaction. Unknown managed PUTs and DELETEs
+     * prevent quiescence. Legacy delete workers must be stopped before opting in.
      * Null means busy or a different plan; replay never extends the deadline. No automatic reopening.
      */
     suspend fun startIoDrain(id: String, timeoutMillis: Long): PayloadIoDrainStatus? {
@@ -313,7 +313,7 @@ class PayloadCatalog(private val db: DbContext, internal val tenant: String, ioD
         return result
     }
 
-    /** Mark before external I/O. A failed or unknown collection is safe to retry using the original key. */
+    /** Mark before external I/O. In the drain profile an unresolved DELETE must not be retried. */
     suspend fun collect(objectKey: String, delete: suspend (String) -> Unit): Boolean {
         outsideTransaction()
         val proof = db.transaction {
@@ -325,8 +325,9 @@ class PayloadCatalog(private val db: DbContext, internal val tenant: String, ioD
             if (row.integrityProblem() != null) return@transaction null
             if (row.long("finalized") == 1L) return@transaction "FINAL"
             val state = row.string("state")
+            if (ioDrain != null && state == "RETIRING") return@transaction null
             val params = key(objectKey)
-            if (state !in setOf("RETIRING", "DELETED") && execute("""
+            if ((ioDrain != null || state !in setOf("RETIRING", "DELETED")) && execute("""
                 UPDATE nd_payload SET state='RETIRING' WHERE $predicate
                   AND retain_until<=clock_timestamp() AND upload_until<=clock_timestamp()
                   AND NOT EXISTS (SELECT 1 FROM nd_payload_ref WHERE $predicate)
@@ -337,8 +338,9 @@ class PayloadCatalog(private val db: DbContext, internal val tenant: String, ioD
         if (proof == "FINAL") return true
         delete(objectKey)
         // Keep the tombstone: DELETE does not prove a previously issued PUT cannot complete later.
-        db.execute("UPDATE nd_payload SET state='DELETED',cleanup_final=cleanup_final OR :final WHERE $predicate",
+        val settled = db.execute("UPDATE nd_payload SET state='DELETED',cleanup_final=cleanup_final OR :final WHERE $predicate",
             key(objectKey) + ("final" to (proof in setOf("UNCLAIMED", "SETTLED"))))
+        if (ioDrain != null) check(settled == 1L)
         return true
     }
 
@@ -355,10 +357,12 @@ class PayloadCatalog(private val db: DbContext, internal val tenant: String, ioD
             WHERE r.tenant=:tenant AND r.object_key=e.object_key AND r.token=e.token
               AND r.expires_at<=statement_timestamp()
         """.trimIndent(), mapOf("tenant" to tenant, "limit" to limit)) } ?: return 0
+        val readyToDelete = if (ioDrain == null) "" else "AND state<>'RETIRING'"
         val batch = sweepWhenOpen { fetchAll("""
             WITH due AS (
                 SELECT object_key FROM nd_payload WHERE tenant=:tenant AND NOT cleanup_final AND integrity_problem IS NULL
                   AND next_cleanup_at<=clock_timestamp() AND retain_until<=clock_timestamp() AND upload_until<=clock_timestamp()
+                  $readyToDelete
                   AND NOT EXISTS (SELECT 1 FROM nd_payload_ref r WHERE r.tenant=:tenant AND r.object_key=nd_payload.object_key)
                 ORDER BY next_cleanup_at, object_key LIMIT :limit FOR UPDATE SKIP LOCKED
             ) UPDATE nd_payload SET next_cleanup_at=clock_timestamp()+CAST(:retry AS bigint)*interval '1 millisecond'

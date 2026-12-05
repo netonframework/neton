@@ -125,6 +125,64 @@ def run(binary, config, exists, timeout, reader_first):
         print(f"DC-41 payload PASS: {outcome[1].decode()} survives restart; no new references, reads, PUTs or sweep writes")
 
 
+def delete_drain(binary, config, exists, crashed):
+    with ExitStack() as stack:
+        uri, sql = stack.enter_context(database("payload"))
+        sql((ROOT / "neton-durable/sql/postgresql/V027__payload_io_drain.sql").read_text())
+        auth = secrets.token_hex(32)
+        def service():
+            return start(stack, binary, "payload", uri, auth, payload=dict(config, IO_DRAIN="1"))
+
+        process, port = service()
+        def call(op, body=""):
+            return request(port, f"/payload/{op}", body, auth)
+
+        status, body = call("begin", "managed")
+        expect(status, 200)
+        key, token = body.decode().split("|")
+        expect(call("managed-put", f"{key}|{token}|to-delete"), (200, b"STORED"))
+        sql("UPDATE nd_payload SET upload_until=clock_timestamp(),retain_until=clock_timestamp() WHERE object_key=:'key';", key=key)
+        plan = f"delete|{3000 if crashed else 30000}"
+        with ThreadPoolExecutor(1) as pool:
+            with hold_table(sql, "payload_delete_gate") as blocked:
+                pending = pool.submit(call, "collect", key)
+                blocked(1)
+                expect(exists(key), False)
+                expect(sql("SELECT state FROM nd_payload WHERE object_key=:'key';", key=key), "RETIRING")
+                expect(call("collect", key), (409, b"REFUSED"))
+                expect(call("io-drain/start", plan), (200, b"WAITING"))
+                expect(call("collect", key), (409, b"REFUSED"))
+                if crashed:
+                    process.kill()
+                    process.wait(timeout=5)
+            if crashed:
+                try:
+                    pending.result(timeout=5)
+                except OSError:
+                    pass
+                else:
+                    raise AssertionError("killed worker unexpectedly confirmed DELETE")
+            else:
+                expect(pending.result(), (200, b"DELETED"))
+                expect(call("io-drain/status", "delete"), (200, b"QUIESCENT"))
+                expect(sql("SELECT state,cleanup_final FROM nd_payload WHERE object_key=:'key';", key=key), "DELETED|t")
+                stop(process)
+
+        _, port = service()
+        if crashed:
+            end = time.monotonic() + 6
+            while (outcome := call("io-drain/start", plan)) == (200, b"WAITING"):
+                if time.monotonic() >= end:
+                    raise AssertionError("DELETE drain deadline did not elapse")
+                time.sleep(.025)
+            expect(outcome, (200, b"DEADLINE_EXCEEDED"))
+            expect(sql("SELECT state,cleanup_final FROM nd_payload WHERE object_key=:'key';", key=key), "RETIRING|f")
+        else:
+            expect(call("io-drain/start", plan), (200, b"QUIESCENT"))
+        expect(call("collect", key), (409, b"REFUSED"))
+        print(f"DC-41 managed DELETE PASS: {'no quiescence after worker crash' if crashed else 'waits for durable settlement'}")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
@@ -133,3 +191,5 @@ if __name__ == "__main__":
         config, exists = minio(stack)
         for timeout, reader_first in ((False, True), (False, False), (True, True)):
             run(binary, config, exists, timeout, reader_first)
+        for crashed in (False, True):
+            delete_drain(binary, config, exists, crashed)
