@@ -34,18 +34,25 @@ class OutboxRetention(private val db: DbContext, writer: OutboxWriter) {
     /** Redact expired, confirmed payloads without deleting their stable identities, receipts or audit. */
     suspend fun compactAcknowledged(limit: Int): Int {
         require(limit in 1..64)
-        return bridge.standalone(write = true) {
+        return bridge.retain {
+            // Match reconciliation's Outbox-first lock order and recheck from a fresh statement.
+            val ids = fetchAll("""
+                SELECT o.operation_id::text AS id FROM nd_submission s JOIN nd_outbox o USING (operation_id)
+                WHERE NOT s.details_compacted AND s.retention_until<=extract(epoch FROM clock_timestamp())
+                  AND o.delivery_state='HANDED_OFF' AND o.receipt_id IS NOT NULL AND o.evidence_conflict IS NULL
+                ORDER BY s.retention_until,s.operation_id LIMIT :limit FOR UPDATE OF o SKIP LOCKED
+            """.trimIndent(), mapOf("limit" to limit)).joinToString(",") { it.string("id") }
+            if (ids.isEmpty()) return@retain 0
             execute("""
-                WITH due AS (
-                    SELECT s.operation_id FROM nd_submission s JOIN nd_outbox o USING (operation_id)
-                    WHERE NOT s.details_compacted AND s.retention_until<=extract(epoch FROM clock_timestamp())
-                      AND o.delivery_state='HANDED_OFF' AND o.receipt_id IS NOT NULL AND o.evidence_conflict IS NULL
-                    ORDER BY s.retention_until,s.operation_id LIMIT :limit
-                ), guarded AS (
-                    UPDATE nd_submission s SET details_compacted=true FROM due WHERE s.operation_id=due.operation_id
+                WITH guarded AS (
+                    UPDATE nd_submission s SET details_compacted=true
+                    FROM nd_outbox current WHERE s.operation_id=current.operation_id
+                      AND s.operation_id=ANY(string_to_array(CAST(:ids AS text), ',')::uuid[])
+                      AND NOT s.details_compacted AND s.retention_until<=extract(epoch FROM clock_timestamp())
+                      AND current.delivery_state='HANDED_OFF' AND current.receipt_id IS NOT NULL AND current.evidence_conflict IS NULL
                     RETURNING s.operation_id
                 ) UPDATE nd_outbox o SET payload='' FROM guarded WHERE o.operation_id=guarded.operation_id
-            """.trimIndent(), mapOf("limit" to limit)).toInt()
+            """.trimIndent(), mapOf("ids" to ids)).toInt()
         }
     }
 }

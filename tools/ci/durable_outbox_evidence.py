@@ -423,6 +423,8 @@ def expired_delivery_window(binary):
                 pending = workers.submit(compact, compactor)
                 blocked(1)
                 expect(detail(), intact)
+                expect(compact(restarted), (200, b"0"))
+                expect(detail(), intact)
                 old.kill()
                 old.wait(timeout=5)
                 try:

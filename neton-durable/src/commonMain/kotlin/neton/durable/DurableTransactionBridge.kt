@@ -36,6 +36,12 @@ internal class DurableTransactionBridge(private val db: DbContext, private val w
         return open(write, block)
     }
 
+    /** Retention takes its own row locks and must not authorize submissions or continue during drain. */
+    suspend fun <R> retain(block: suspend DbContext.() -> R): R {
+        check(db.transactionIdentity() == null) { "Durable retention requires its own transaction boundary" }
+        return open(write = false, block = block, rejectDrain = true)
+    }
+
     /** Evidence may settle an existing delivery under the shared writer fence, including during drain. */
     suspend fun <R> settleEvidence(block: suspend DbContext.() -> R): R = standalone(write = false, block)
 
@@ -75,11 +81,11 @@ internal class DurableTransactionBridge(private val db: DbContext, private val w
         }
     }
 
-    private suspend fun <R> open(write: Boolean, block: suspend DbContext.() -> R): R {
+    private suspend fun <R> open(write: Boolean, block: suspend DbContext.() -> R, rejectDrain: Boolean = write): R {
         check(currentCoroutineContext()[Enlistment] == null) { "Unexpected Outbox transaction scope" }
         return db.transaction {
             val identity = checkNotNull(db.transactionIdentity()) { "Database did not provide an active transaction" }
-            lockWriter(write)
+            lockWriter(write, rejectDrain)
             val proof = Enlistment(db, writer, identity, write)
             withContext(proof) {
                 proof.owner = checkNotNull(currentCoroutineContext()[Job])
@@ -106,13 +112,13 @@ internal class DurableTransactionBridge(private val db: DbContext, private val w
         check(settings.all { it.string("isolation") == "read committed" }) { "Outbox requires READ COMMITTED" }
     }
 
-    private suspend fun DbContext.lockWriter(write: Boolean) {
+    private suspend fun DbContext.lockWriter(write: Boolean, rejectDrain: Boolean = write) {
         transactionLimits()
         val binding = fetchAll("""
             SELECT resource_id, generation, writable, drain_deadline IS NOT NULL AS draining FROM nd_outbox_writer
             WHERE singleton FOR ${if (write) "UPDATE" else "SHARE"}
         """.trimIndent()).singleOrNull()
-        if (binding == null || !binding.boolean("writable") || (write && binding.boolean("draining")) ||
+        if (binding == null || !binding.boolean("writable") || (rejectDrain && binding.boolean("draining")) ||
             binding.string("resource_id") != writer.resourceId || binding.long("generation") != writer.generation) {
             throw OutboxWriterUnavailable()
         }
