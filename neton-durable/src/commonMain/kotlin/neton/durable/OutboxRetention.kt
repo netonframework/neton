@@ -25,7 +25,7 @@ class OutboxRetention(private val db: DbContext, writer: OutboxWriter) {
             } catch (_: OutboxWriterUnavailable) {
                 // Standby, drain and retirement are not worker failures.
             } catch (_: Exception) {
-                onFailure()
+                reportWorkerFailure(onFailure)
             }
             delay(intervalMillis)
         }

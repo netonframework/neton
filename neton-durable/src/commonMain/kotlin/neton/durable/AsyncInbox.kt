@@ -55,13 +55,7 @@ class AsyncInbox(private val db: DbContext, private val scope: InboxScope) {
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
-                try {
-                    onWorkerFailure()
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (_: Exception) {
-                    // A failed observer must not strand a persisted receipt.
-                }
+                reportWorkerFailure(onWorkerFailure)
                 delay(backoff)
                 backoff = (backoff * 2).coerceAtMost(5_000L)
             }

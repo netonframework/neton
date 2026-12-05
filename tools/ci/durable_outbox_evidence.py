@@ -451,14 +451,15 @@ def expired_delivery_window(binary):
                CREATE TRIGGER fail_first_compaction AFTER UPDATE OF payload ON nd_outbox
                    FOR EACH ROW EXECUTE FUNCTION fail_first_compaction();""")
         redacted = "|t|" + intact.split("|", 2)[2]
-        for _ in range(2):
-            start(stack, binary, "outbox", uri, auth, outbox_retention_millis=100)
+        sweeper, _ = start(stack, binary, "outbox", uri, auth, outbox_retention_millis=100,
+                           outbox_retention_observer_failure=True)
         deadline = time.monotonic() + 8
         while detail() != redacted:
-            if time.monotonic() >= deadline:
+            if sweeper.poll() is not None or time.monotonic() >= deadline:
                 raise AssertionError("background compaction did not recover after a failed write")
             time.sleep(.02)
         expect(sql("SELECT last_value FROM fixture_compaction_attempts;"), "2")
+        expect(sweeper.poll(), None)
         expect(compact(restarted), (200, b"0"))
         expect(detail(), redacted)
         expect(sql("SELECT payload FROM nd_outbox WHERE delivery_state='QUARANTINED' ORDER BY payload;"), "11\n13")

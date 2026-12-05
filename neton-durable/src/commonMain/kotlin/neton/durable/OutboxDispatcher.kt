@@ -108,13 +108,7 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
                             throw cancelled
                         } catch (_: Exception) {
                             // A failed commit is ambiguous; wait, then recover via the persisted claim.
-                            try {
-                                onWorkerFailure()
-                            } catch (cancelled: CancellationException) {
-                                throw cancelled
-                            } catch (_: Exception) {
-                                // Diagnostics must not prevent recovery of a persisted claim.
-                            }
+                            reportWorkerFailure(onWorkerFailure)
                             delay(recoveryDelay)
                             recoveryDelay = (recoveryDelay * 2).coerceAtMost(5_000)
                         }
