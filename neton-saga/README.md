@@ -110,5 +110,8 @@ Conflicting configuration is refused rather than weakening a recovery reserve.
 Call `PostgresRecoveryQueueGate.enter` before counting or inserting pending rows
 in the same READ COMMITTED transaction. `RecoveryQueueProfile` implements lane
 admission; the application still owns its queue table and takes no external I/O
-under the admission gate. There is no live profile resize. Changing bounds
+under the admission gate. The PostgreSQL gate waits for at most two seconds
+(or the transaction's existing shorter lock timeout). `RecoveryQueueGateBusy`
+requires rolling back the owner transaction; retry with the original key.
+There is no live profile resize. Changing bounds
 requires all producers to be stopped and pending capacity reconciled first.

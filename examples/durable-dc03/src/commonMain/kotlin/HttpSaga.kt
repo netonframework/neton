@@ -48,6 +48,7 @@ import neton.saga.RecoveryQueuePause
 import neton.saga.RecoveryQueueProfile
 import neton.saga.RecoveryQueueTurn
 import neton.saga.PostgresRecoveryQueueGate
+import neton.saga.RecoveryQueueGateBusy
 
 @Serializable
 private data class SagaWire(val saga: String, val action: String, val result: String,
@@ -101,7 +102,12 @@ internal class HttpSaga(private val db: DbContext, private val role: String, pri
 
     private suspend fun DbContext.reserveQueueSlots(lanes: List<RecoveryQueueLane>) {
         if (lanes.isEmpty()) return
-        if (!queueGate.enter(this)) throw CheckoutRecoveryQueueUnavailable(RecoveryQueuePause.PROFILE_MISMATCH, lanes.first())
+        val compatible = try {
+            queueGate.enter(this)
+        } catch (_: RecoveryQueueGateBusy) {
+            throw CheckoutRecoveryQueueUnavailable(RecoveryQueuePause.GATE_BUSY, lanes.first())
+        }
+        if (!compatible) throw CheckoutRecoveryQueueUnavailable(RecoveryQueuePause.PROFILE_MISMATCH, lanes.first())
         val counts = IntArray(RecoveryQueueLane.entries.size)
         fetchAll("""
             SELECT lane,CAST(count(*) AS integer) AS used

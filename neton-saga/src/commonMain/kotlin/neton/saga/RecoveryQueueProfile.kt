@@ -2,12 +2,17 @@ package neton.saga
 
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import neton.core.annotations.InternalNetonApi
+import neton.database.adapter.sqlx.isPostgresLockUnavailable
 import neton.database.api.DbContext
 import neton.database.sql.PostgresDialect
 
 enum class RecoveryQueueLane { NORMAL, COMPENSATION, RESULT }
 
-enum class RecoveryQueuePause { NORMAL_LIMIT, LANE_RESERVATION, PHYSICAL_BOUND, PROFILE_MISMATCH }
+enum class RecoveryQueuePause { NORMAL_LIMIT, LANE_RESERVATION, PHYSICAL_BOUND, PROFILE_MISMATCH, GATE_BUSY }
+
+/** PostgreSQL has aborted the transaction. Roll it back before retrying admission. */
+class RecoveryQueueGateBusy(cause: Throwable) : IllegalStateException("Recovery queue gate is busy", cause)
 
 /**
  * Pending durable rows, not bytes or available disk space. Each recovery lane can
@@ -52,15 +57,26 @@ class PostgresRecoveryQueueGate(private val scope: String, private val physical:
         require(compensationReserve > 0 && resultReserve > 0 && physical.toLong() > compensationReserve.toLong() + resultReserve)
     }
 
-    /** Binds on first committed use. An incompatible producer cannot read or claim queue capacity. */
+    /** Binds on first committed use. Propagate [RecoveryQueueGateBusy] out of the owner transaction. */
+    @OptIn(InternalNetonApi::class)
     suspend fun enter(tx: DbContext): Boolean {
         check(tx.dialect is PostgresDialect && tx.inTransaction())
         val key = mapOf("scope" to scope)
-        val level = tx.fetchAll("""
-            SELECT pg_advisory_xact_lock(hashtextextended('neton-saga:recovery-queue:'||:scope,0))::text AS locked,
-                   current_setting('transaction_isolation') AS level
-        """.trimIndent(), key).single().string("level")
-        check(level == "read committed") { "Queue admission requires a fresh snapshot after the capacity lock" }
+        val timing = tx.fetchAll("""
+            SELECT setting AS previous, current_setting('transaction_isolation') AS level,
+                   CASE WHEN setting::integer NOT BETWEEN 1 AND 2000 THEN set_config('lock_timeout','2s',true) END AS capped
+            FROM pg_settings WHERE name='lock_timeout'
+        """.trimIndent()).single()
+        check(timing.string("level") == "read committed") { "Queue admission requires a fresh snapshot after the capacity lock" }
+        try {
+            tx.fetchAll("SELECT pg_advisory_xact_lock(hashtextextended('neton-saga:recovery-queue:'||:scope,0))::text AS locked", key)
+        } catch (failure: Exception) {
+            if (failure.isPostgresLockUnavailable()) throw RecoveryQueueGateBusy(failure)
+            throw failure
+        }
+        if (timing.stringOrNull("capped") != null) {
+            tx.fetchAll("SELECT set_config('lock_timeout',:previous,true)", mapOf("previous" to timing.string("previous")))
+        }
         val pinned = tx.fetchAll("""
             SELECT physical_limit,compensation_reserve,result_reserve FROM ns_recovery_queue_profile WHERE scope=:scope
         """.trimIndent(), key).singleOrNull()

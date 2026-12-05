@@ -8,7 +8,7 @@ import secrets
 import subprocess
 import time
 
-from durable_dc03 import database, expect, hold_table, request, start
+from durable_dc03 import _hold_fixture_lock, database, expect, hold_table, request, start
 
 
 def process_log(pid):
@@ -157,6 +157,16 @@ def run(binary):
                 send(f"{normal}:reserve:command")
             expect(pending(), "0")
         print("DC-18 checkout PASS: two-instance admission, reserved recovery, sustained normal-lane pressure and same-key retry")
+
+        with _hold_fixture_lock(coordinator, """
+            SELECT pg_backend_pid() FROM pg_advisory_xact_lock(hashtextextended('neton-saga:recovery-queue:dc03:checkout',0));
+        """.strip(), "recovery queue admission gate"):
+            expect(call("start", f"dc18-busy|1|{expiry}", instance=other_port),
+                   (503, b"RECOVERY_QUEUE_PAUSED:GATE_BUSY"))
+            expect(call("start-status", "dc18-busy")[0], 404)
+            expect(pending(), "0")
+        send(f"{begin('dc18-busy')}:reserve:command")
+        expect(pending(), "0")
 
         coordinator("""
             CREATE SEQUENCE fixture_dispatch_attempt;
