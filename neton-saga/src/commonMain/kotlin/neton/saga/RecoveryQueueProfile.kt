@@ -2,10 +2,12 @@ package neton.saga
 
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import neton.database.api.DbContext
+import neton.database.sql.PostgresDialect
 
 enum class RecoveryQueueLane { NORMAL, COMPENSATION, RESULT }
 
-enum class RecoveryQueuePause { NORMAL_LIMIT, LANE_RESERVATION, PHYSICAL_BOUND }
+enum class RecoveryQueuePause { NORMAL_LIMIT, LANE_RESERVATION, PHYSICAL_BOUND, PROFILE_MISMATCH }
 
 /**
  * Pending durable rows, not bytes or available disk space. Each recovery lane can
@@ -36,6 +38,39 @@ class RecoveryQueueProfile(
         }
         return if (free > reserved) null else if (lane == RecoveryQueueLane.NORMAL)
             RecoveryQueuePause.NORMAL_LIMIT else RecoveryQueuePause.LANE_RESERVATION
+    }
+}
+
+/**
+ * PostgreSQL V010 admission gate for one application queue. Every producer must enter it in
+ * its own write transaction before counting and inserting pending rows. Do not do I/O there.
+ */
+class PostgresRecoveryQueueGate(private val scope: String, private val physical: Int,
+    private val compensationReserve: Int, private val resultReserve: Int) {
+    init {
+        require(scope.length in 1..128 && '\u0000' !in scope)
+        require(compensationReserve > 0 && resultReserve > 0 && physical.toLong() > compensationReserve.toLong() + resultReserve)
+    }
+
+    /** Binds on first committed use. An incompatible producer cannot read or claim queue capacity. */
+    suspend fun enter(tx: DbContext): Boolean {
+        check(tx.dialect is PostgresDialect && tx.inTransaction())
+        val key = mapOf("scope" to scope)
+        val level = tx.fetchAll("""
+            SELECT pg_advisory_xact_lock(hashtextextended('neton-saga:recovery-queue:'||:scope,0))::text AS locked,
+                   current_setting('transaction_isolation') AS level
+        """.trimIndent(), key).single().string("level")
+        check(level == "read committed") { "Queue admission requires a fresh snapshot after the capacity lock" }
+        val pinned = tx.fetchAll("""
+            SELECT physical_limit,compensation_reserve,result_reserve FROM ns_recovery_queue_profile WHERE scope=:scope
+        """.trimIndent(), key).singleOrNull()
+        if (pinned != null) return pinned.int("physical_limit") == physical &&
+            pinned.int("compensation_reserve") == compensationReserve && pinned.int("result_reserve") == resultReserve
+        check(tx.execute("""
+            INSERT INTO ns_recovery_queue_profile(scope,physical_limit,compensation_reserve,result_reserve)
+            VALUES (:scope,:physical,:compensation,:result)
+        """.trimIndent(), key + mapOf("physical" to physical, "compensation" to compensationReserve, "result" to resultReserve)) == 1L)
+        return true
     }
 }
 

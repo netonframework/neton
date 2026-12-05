@@ -98,3 +98,17 @@ The destination resource name must identify a unique incarnation and proof must
 come from the configured source writer. There is no reopen, chained transfer,
 live timer portability, arbitrary application schema support, or automatic
 enrollment of pre-V008 checkout rows.
+
+## Shared recovery queue capacity
+
+PostgreSQL V010 adds a capacity profile per application queue. Apply it before
+starting updated producers, and replace all older producers together. Use the
+same stable scope and limits on every replica that writes to a queue. The first
+committed use pins the profile; it can also be provisioned before traffic.
+Conflicting configuration is refused rather than weakening a recovery reserve.
+
+Call `PostgresRecoveryQueueGate.enter` before counting or inserting pending rows
+in the same READ COMMITTED transaction. `RecoveryQueueProfile` implements lane
+admission; the application still owns its queue table and takes no external I/O
+under the admission gate. There is no live profile resize. Changing bounds
+requires all producers to be stopped and pending capacity reconciled first.

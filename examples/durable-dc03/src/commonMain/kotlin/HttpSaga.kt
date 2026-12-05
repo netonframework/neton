@@ -47,6 +47,7 @@ import neton.saga.RecoveryQueueLane
 import neton.saga.RecoveryQueuePause
 import neton.saga.RecoveryQueueProfile
 import neton.saga.RecoveryQueueTurn
+import neton.saga.PostgresRecoveryQueueGate
 
 @Serializable
 private data class SagaWire(val saga: String, val action: String, val result: String,
@@ -82,6 +83,7 @@ internal class HttpSaga(private val db: DbContext, private val role: String, pri
     private val queueBound = getEnv("DC03_SAGA_QUEUE_BOUND")?.toInt() ?: 4096
     private val reserve = getEnv("DC03_SAGA_RECOVERY_RESERVE")?.toInt() ?: 128
     private val queueProfile = RecoveryQueueProfile(queueBound, reserve, reserve)
+    private val queueGate = PostgresRecoveryQueueGate("dc03:checkout", queueBound, reserve, reserve)
     private val queueTurn = RecoveryQueueTurn()
     private val acceptPayment = role == "payment" && getEnv("DC03_SAGA_ACCEPT_PAYMENT") == "1"
 
@@ -99,14 +101,7 @@ internal class HttpSaga(private val db: DbContext, private val role: String, pri
 
     private suspend fun DbContext.reserveQueueSlots(lanes: List<RecoveryQueueLane>) {
         if (lanes.isEmpty()) return
-        check(inTransaction())
-        // Use a separate statement after taking the gate so READ COMMITTED sees
-        // the preceding writer's commit. No queue row lock or network I/O here.
-        val isolation = fetchAll("""
-            SELECT pg_advisory_xact_lock(hashtextextended('dc03:checkout:queue-capacity',0))::text AS locked,
-                   current_setting('transaction_isolation') AS level
-        """.trimIndent()).single().string("level")
-        check(isolation == "read committed") { "Queue admission requires a fresh snapshot after the capacity lock" }
+        if (!queueGate.enter(this)) throw CheckoutRecoveryQueueUnavailable(RecoveryQueuePause.PROFILE_MISMATCH, lanes.first())
         val counts = IntArray(RecoveryQueueLane.entries.size)
         fetchAll("""
             SELECT lane,CAST(count(*) AS integer) AS used

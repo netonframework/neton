@@ -64,6 +64,12 @@ def run(binary):
         charging = begin("dc18-payment")
         expect(call("start", f"dc18-blocked|1|{expiry}")[0], 503)
         expect(call("start-status", "dc18-blocked")[0], 404)
+        _, mismatched = start(stack, binary, "coordinator", uri, auth, operator=operator,
+                              saga_urls=peers, control={"QUEUE_BOUND": "30", "RECOVERY_RESERVE": "1"})
+        expect(call("start", f"dc18-mismatched|1|{expiry}", instance=mismatched),
+               (503, b"RECOVERY_QUEUE_PAUSED:PROFILE_MISMATCH"))
+        expect(call("start-status", "dc18-mismatched", instance=other_port)[0], 404)
+        expect(coordinator("SELECT physical_limit,compensation_reserve,result_reserve FROM ns_recovery_queue_profile;"), "3|1|1")
         expect(pending(), "1")
         send(f"{charging}:reserve:command")
         expect(call("receive", wire(stock, f"{charging}:reserve:result"))[0], 200)
