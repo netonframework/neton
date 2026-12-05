@@ -41,7 +41,7 @@ class OutboxRecovery(private val db: DbContext, private val scope: OutboxScope, 
     /** Read the original receipt of this exact command on the bound writer, without admitting a retry. */
     suspend fun lookup(command: OutboxRecoveryCommand, actor: String, authorize: suspend () -> Boolean): CommandReceipt? {
         val digest = authorizedDigest(command, actor, authorize)
-        return gate.standalone(write = false) {
+        val receipt = gate.standalone(write = false) {
             fetchAll("""
                 SELECT receipt_id::text AS receipt,outcome FROM nd_outbox_recovery_history
                 WHERE actor=:actor AND command_id=:key AND digest=:digest
@@ -50,6 +50,9 @@ class OutboxRecovery(private val db: DbContext, private val scope: OutboxScope, 
                 "ns" to scope.namespace, "tenant" to scope.tenant, "caller" to scope.caller))
                 .singleOrNull()?.let { CommandReceipt(it.string("receipt"), CommandDecision.valueOf(it.string("outcome"))) }
         }
+        // Reauthorize after storage waits and outside the transaction, even on a miss.
+        if (!authorize()) throw CommandDenied()
+        return receipt
     }
 
     private suspend fun authorizedDigest(command: OutboxRecoveryCommand, actor: String, authorize: suspend () -> Boolean): String {

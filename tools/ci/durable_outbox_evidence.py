@@ -146,7 +146,7 @@ def run_case(binary, manual_first):
         thread.start()
         stack.callback(thread.join, 5)
         stack.callback(peer.shutdown)
-        pool = stack.enter_context(ThreadPoolExecutor(max_workers=1))
+        pool = stack.enter_context(ThreadPoolExecutor(max_workers=2))
         stack.callback(resume.set)
         binding = ("recovery-source", 1) if manual_first else None
         if binding is not None:
@@ -170,6 +170,14 @@ def run_case(binary, manual_first):
             expect(json.loads(first)["decision"], expected)
             expect(request(sender, "/outbox/recover", command, token), (200, first))
             expect(request(sender, "/outbox/recover-denied", command, token), (403, b"DENIED"))
+            expect(request(sender, "/outbox/recover-status", command, token), (200, first))
+            revoked_lookup = json.dumps(dict(json.loads(command), hold=True))
+            with hold_table(send_sql, "nd_outbox_writer") as blocked:
+                pending_lookup = pool.submit(request, sender, "/outbox/recover-status", revoked_lookup, token)
+                blocked(1)
+                expect(request(sender, "/outbox/status-resume/recovery-read", "", token), (200, b"RESUMED"))
+            expect(pending_lookup.result(timeout=8), (403, b"DENIED"))
+            expect(request(sender, "/outbox/recover-status", command, token), (200, first))
             expect(send_sql("SELECT outcome,count(*) FROM nd_management_audit GROUP BY outcome;"), f"{expected}|1")
             expect(send_sql("SELECT operation_id,expected_attempts,reason_code FROM nd_outbox_recovery_audit;"),
                    f"{op_id}|3|OPERATOR_RETRY")

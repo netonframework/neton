@@ -112,7 +112,7 @@ def database(role, *, payload_quarantine=True):
 
 
 def hold_table(sql, table):
-    if table not in {"outbox", "nd_outbox", "saga_queue", "nd_dc03_inbox", "ns_compensation", "receipt_gate", "result_gate",
+    if table not in {"outbox", "nd_outbox", "nd_outbox_writer", "saga_queue", "nd_dc03_inbox", "ns_compensation", "receipt_gate", "result_gate",
                      "payload_attach_gate", "payload_read_gate", "payload_delete_gate", "payload_put_gate", "payload_renew_gate",
                      "migration_commit_gate", "timer_fire_gate", "command_commit_gate", "payload_prepare_gate"}:
         raise ValueError("not a fixture lock target")

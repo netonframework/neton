@@ -119,7 +119,7 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
     val alternateTenant = client(tenant = "other")
     val nextRoute = client(generation = nextGeneration)
     val statusCheckpoints = mapOf("handoff" to OutboxStatusCheckpoint(false), "revoked" to OutboxStatusCheckpoint(true),
-        "recovery" to OutboxStatusCheckpoint(false))
+        "recovery" to OutboxStatusCheckpoint(false), "recovery-read" to OutboxStatusCheckpoint(true))
     val peerUrl = getEnv("DC03_OUTBOX_PEER")
     val lookupUrl = getEnv("DC03_OUTBOX_LOOKUP")
     val drainFixture = getEnv("DC03_OUTBOX_DRAIN") == "1"
@@ -194,6 +194,27 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
                 } catch (_: CommandIdentityConflict) {
                     ctx.response.status = HttpStatus.CONFLICT
                     ctx.response.text("ID_CONFLICT")
+                } catch (_: OutboxWriterUnavailable) {
+                    ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                    ctx.response.text("UNKNOWN")
+                }
+            }
+            post("/outbox/recover-status") { ctx ->
+                if (ctx.request.headers["Authorization"] != auth) {
+                    ctx.response.status = HttpStatus.UNAUTHORIZED
+                    ctx.response.text("unauthorized")
+                } else try {
+                    val input = Json.decodeFromString<OutboxReplayRequest>(ctx.request.text())
+                    val receipt = OutboxRecovery(db, OutboxScope("dc03", "local", "orders"), writer).lookup(
+                        OutboxRecoveryCommand(input.operationId, input.commandId, input.expectedAttempts, "OPERATOR_RETRY"),
+                        "fixture-operator") {
+                        !input.hold || !statusCheckpoints.getValue("recovery-read").resume.isCompleted
+                    }
+                    if (receipt == null) ctx.response.status = HttpStatus.NOT_FOUND
+                    ctx.response.text(receipt?.let { Json.encodeToString(it) } ?: "UNKNOWN")
+                } catch (_: CommandDenied) {
+                    ctx.response.status = HttpStatus.FORBIDDEN
+                    ctx.response.text("DENIED")
                 } catch (_: OutboxWriterUnavailable) {
                     ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
                     ctx.response.text("UNKNOWN")
