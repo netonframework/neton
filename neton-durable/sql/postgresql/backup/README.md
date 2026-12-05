@@ -3,19 +3,23 @@
 A restored sender database does not prove which envelopes were already accepted by its peers.
 Keep the restore target unreachable by workers. Convert a trusted PostgreSQL archive to SQL
 without creating or reconnecting to a database, and execute that SQL and
-`quarantine_restored_outbox.sql` in the same `psql --single-transaction -v ON_ERROR_STOP=1`
+`quarantine_restored_outbox.sql` in the same
+`psql --single-transaction -v ON_ERROR_STOP=1 -v restored_generation=VALUE`
 invocation against the offline target. Do not use the quarantine script on a live primary.
 
-The script increments the writer generation, marks it not writable and prevents normal
-writer changes. Both old and new worker generations must refuse claims. The application
+Reserve `VALUE` from an authority outside the backup. It must be newer than every
+previously issued generation for this resource, not just newer than the archive.
+Record the reservation durably and never reuse it for another restore. The script
+requires a value greater than the archive generation, marks the writer not writable,
+and prevents normal writer changes. Both old and new worker generations must refuse claims. The application
 role must be a separate login that cannot assume the owner or maintenance role, alter
 the table or trigger function, or bypass the trigger. The restore transaction is
 all-or-nothing: a failed quarantine must roll back the restored data as well. If either
 step fails, keep the target offline even if it still contains its prior contents.
 
 An archive made from an already-quarantined database is also supported. The
-restore transaction replaces its seal under the writer table lock, advances
-the archived generation, and preserves the previously recorded evidence.
+restore transaction replaces its seal under the writer table lock, applies the
+reserved generation, and preserves the previously recorded evidence.
 This local generation is not proof that another database is fenced.
 
 For an authorized operator, `RestoredOutboxReconciliation` can record handoff evidence

@@ -60,7 +60,7 @@ def run(binary):
         # The scratch target has the same fixture schema, so replace it atomically.
         subprocess.run(["pg_restore", "--clean", "--if-exists", "--no-owner", "--no-privileges",
                         "--file", restore_sql, backup], check=True)
-        restore = ["psql", "-Xq", "-v", "ON_ERROR_STOP=1", "--single-transaction",
+        restore = ["psql", "-Xq", "-v", "ON_ERROR_STOP=1", "-v", "restored_generation=2", "--single-transaction",
                    "-d", restored_uri, "-f", restore_sql]
         restored("UPDATE nd_outbox_writer SET resource_id='before-restore',generation=90,writable=false;")
         failed = subprocess.run(restore + ["-c", "DELETE FROM public.nd_outbox_writer", "-f", QUARANTINE],
@@ -217,6 +217,14 @@ def run(binary):
         repeated_uri, repeated = stack.enter_context(database("outbox"))
         repeat_restore = ["psql", "-Xq", "-v", "ON_ERROR_STOP=1", "--single-transaction",
                           "-d", repeated_uri, "-f", sealed_sql]
+        stale = subprocess.run(repeat_restore + ["-v", "restored_generation=2", "-f", QUARANTINE],
+                               capture_output=True, text=True)
+        assert stale.returncode and "Restored generation must exceed the archive generation" in stale.stderr, stale.stderr
+        expect(repeated("SELECT count(*) FROM nd_outbox;"), "0")
+        absent = subprocess.run(repeat_restore + ["-f", QUARANTINE], capture_output=True, text=True)
+        assert absent.returncode and "Missing restored_generation psql variable" in absent.stderr, absent.stderr
+        expect(repeated("SELECT count(*) FROM nd_outbox;"), "0")
+        repeat_restore += ["-v", "restored_generation=11"]
         failed = subprocess.run(repeat_restore + ["-c", "ALTER TABLE public.nd_outbox_writer "
                                 "ADD CONSTRAINT fixture_generation_limit CHECK (generation <= 2)", "-f", QUARANTINE],
                                 capture_output=True, text=True)
@@ -224,7 +232,7 @@ def run(binary):
         expect(repeated("SELECT count(*) FROM nd_outbox;"), "0")
         expect(repeated("SELECT count(*) FROM pg_trigger WHERE tgrelid='nd_outbox_writer'::regclass AND tgname='nd_restored_outbox_quarantine';"), "0")
         subprocess.run(repeat_restore + ["-f", QUARANTINE], check=True)
-        expect(repeated("SELECT generation,writable FROM nd_outbox_writer;"), "3|f")
+        expect(repeated("SELECT generation,writable FROM nd_outbox_writer;"), "11|f")
         expect(repeated("SELECT tgenabled FROM pg_trigger WHERE tgrelid='nd_outbox_writer'::regclass AND tgname='nd_restored_outbox_quarantine';"), "A")
         expect(json.loads(repeated(ENVELOPE, id=operation)), snapshot)
         expect(repeated("SELECT delivery_state,attempts,receipt_id,evidence_applied FROM nd_outbox;"),
@@ -235,14 +243,14 @@ def run(binary):
             GRANT SELECT ON public.nd_submission TO :"role";
         """, role=role)
         repeated_login = urlsplit(repeated_uri)._replace(netloc=urlsplit(runtime_uri).netloc).geturl()
-        for generation in (2, 3):
+        for generation in (2, 3, 11):
             second_worker, second_port = start(stack, binary, "outbox", repeated_login, token, empty_port,
                 outbox_drain=True, outbox_binding=("outbox-fixture", generation), outbox_lookup_port=peer.server_port)
             expect(request(second_port, "/outbox/await-poll", "", token), (200, b"POLLED"))
-            expect(reconcile(second_port), (200, b"ALREADY_APPLIED" if generation == 3 else b"UNKNOWN"))
+            expect(reconcile(second_port), (200, b"ALREADY_APPLIED" if generation == 11 else b"UNKNOWN"))
             expect(request(second_port, "/outbox/submit", submission, token), (503, b"UNKNOWN"))
             stop(second_worker)
-            expect(len(lookups), 5 if generation == 2 else 6)
+            expect(len(lookups), 6 if generation == 11 else 5)
         expect(len(set(lookups)), 1)
         expect(empty("SELECT balance,applies FROM ledger;"), "0|0")
         print("DC-21 sealed archive PASS: renewed fence, original evidence, no replay")
