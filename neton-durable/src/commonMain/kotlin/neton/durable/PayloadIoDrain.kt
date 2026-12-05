@@ -19,6 +19,13 @@ internal class PayloadIoDrain(private val db: DbContext, private val tenant: Str
         gate(shared = true) && fetchAll("SELECT 1 FROM nd_payload_io_drain WHERE tenant=:tenant", scoped).isEmpty()
     }
 
+    suspend fun admitReferenceChange(tx: DbContext): Boolean {
+        check(tx.fetchAll("SELECT current_setting('transaction_isolation') AS level").single().string("level") == "read committed") {
+            "Managed payload reference changes require READ COMMITTED for the drain fence"
+        }
+        return admit(tx)
+    }
+
     suspend fun mayDeliver(tx: DbContext): Boolean = with(tx) {
         gate(shared = true) && fetchAll("""
             SELECT 1 FROM nd_payload_io_drain WHERE tenant=:tenant AND deadline<=clock_timestamp()

@@ -36,7 +36,8 @@ class PayloadCatalog(private val db: DbContext, internal val tenant: String, ioD
     private val ioDrain = if (ioDrainEnabled) PayloadIoDrain(db, tenant) else null
 
     /** Requires V027 and a dedicated managed-only tenant with all catalog actors opted in.
-     * Stop existing delete workers first; this drain is not a proof about already-issued DELETEs.
+     * Reference changes are fenced in the owner transaction. Stop existing delete workers first;
+     * this drain is not a proof about already-issued DELETEs.
      * Null means busy or a different plan; replay never extends the deadline. No automatic reopening.
      */
     suspend fun startIoDrain(id: String, timeoutMillis: Long): PayloadIoDrainStatus? {
@@ -130,6 +131,7 @@ class PayloadCatalog(private val db: DbContext, internal val tenant: String, ioD
     /** Join the owner transaction. The caller must lock the authorized owner before touching the payload. */
     suspend fun attach(objectKey: String, owner: String): Boolean {
         check(db.inTransaction())
+        if (ioDrain?.admitReferenceChange(db) == false) return false
         val row = lock(objectKey) ?: return false
         if (row.string("state") !in setOf("STAGED", "LIVE") || row.integrityProblem() != null) return false
         db.execute("INSERT INTO nd_payload_ref(tenant,object_key,owner) VALUES (:tenant,CAST(:key AS uuid),:owner) ON CONFLICT DO NOTHING",
@@ -140,6 +142,7 @@ class PayloadCatalog(private val db: DbContext, internal val tenant: String, ioD
 
     suspend fun detach(objectKey: String, owner: String): Boolean {
         check(db.inTransaction())
+        if (ioDrain?.admitReferenceChange(db) == false) return false
         lock(objectKey) ?: return false
         return db.execute("DELETE FROM nd_payload_ref WHERE $predicate AND owner=:owner", key(objectKey) + ("owner" to owner)) == 1L
     }

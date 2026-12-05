@@ -15,6 +15,7 @@ def run(binary, config, exists, timeout, reader_first):
     with ExitStack() as stack:
         uri, sql = stack.enter_context(database("payload"))
         sql((ROOT / "neton-durable/sql/postgresql/V027__payload_io_drain.sql").read_text())
+        sql("INSERT INTO fixture_payload_owner VALUES ('precut'), ('late'), ('after-restart');")
         auth = secrets.token_hex(32)
 
         def service():
@@ -44,6 +45,12 @@ def run(binary, config, exists, timeout, reader_first):
         start_args = f"{plan}|{duration}"
 
         with ThreadPoolExecutor(max_workers=3) as pool:
+            with hold_table(sql, "payload_attach_gate") as attaching:
+                reference = pool.submit(call, "attach", f"{key}|precut")
+                attaching(1)
+                expect(call("io-drain/start", start_args), (409, b"REFUSED"))
+                expect(sql("SELECT count(*) FROM nd_payload_io_drain;"), "0")
+            expect(reference.result(), (200, b"ATTACHED"))
             with ExitStack() as upload_gate, ExitStack() as read_gate:
                 writing = upload_gate.enter_context(hold_table(sql, "payload_put_gate"))
                 upload = pool.submit(call, "managed-put", f"{pending}|{pending_token}|accepted-before-cutoff")
@@ -56,6 +63,9 @@ def run(binary, config, exists, timeout, reader_first):
                     renewing(1)
                     expect(call("io-drain/start", start_args, None), (401, b"unauthorized"))
                     expect(call("io-drain/start", start_args), (200, b"WAITING"))
+                    expect(call("attach", f"{key}|late"), (409, b"REFUSED"))
+                    expect(call("detach", f"{key}|precut"), (409, b"REFUSED"))
+                    expect(sql("SELECT string_agg(owner,',' ORDER BY owner) FROM nd_payload_ref;"), "owner,precut")
                     cutoff = sql("SELECT deadline FROM nd_payload_io_drain;")
                 expect(renewal.result(), (409, b"REFUSED"))
                 if timeout:
@@ -98,12 +108,15 @@ def run(binary, config, exists, timeout, reader_first):
         sql("UPDATE nd_payload SET retain_until=clock_timestamp(),upload_until=clock_timestamp() WHERE object_key=:'key';",
             key=pending)
         expect(call("collect", pending), (409, b"REFUSED"))
+        expect(call("attach", f"{key}|after-restart"), (409, b"REFUSED"))
+        expect(call("detach", f"{key}|owner"), (409, b"REFUSED"))
+        expect(sql("SELECT string_agg(owner,',' ORDER BY owner) FROM nd_payload_ref;"), "owner,precut")
         expect(exists(pending), True)
         expect(call("read", f"{key}|owner|{uuid.uuid4()}"), (409, b"REFUSED"))
         expect(call("prepare-read", f"{key}|owner|{prepared}"), (409, b"REFUSED"))
         expect(exists(unused), False)
         expect(sql("SELECT count(*) FROM nd_payload_reader;"), "0")
-        print(f"DC-41 payload PASS: {outcome[1].decode()} survives restart; no new reads or PUTs")
+        print(f"DC-41 payload PASS: {outcome[1].decode()} survives restart; no new references, reads or PUTs")
 
 
 if __name__ == "__main__":
