@@ -220,7 +220,8 @@ fun main(args: Array<String>) {
             if (async != null) onStart {
                 worker = CoroutineScope(Dispatchers.Default).launch {
                     // Fixture barrier; never used by the Inbox implementation.
-                    db.fetchAll("SELECT id FROM receipt_gate WHERE id=1 FOR UPDATE")
+                    val gate = getEnv("DC03_ASYNC_RECEIPT_GATE")?.toInt() ?: 1
+                    db.fetchAll("SELECT id FROM receipt_gate WHERE id=:gate FOR UPDATE", mapOf("gate" to gate))
                     val handler: suspend DbContext.(DeliveryIdentity, String) -> String = { _, payload ->
                         check(payload.startsWith(CREDIT_PREFIX))
                         val amount = payload.removePrefix(CREDIT_PREFIX).toInt()

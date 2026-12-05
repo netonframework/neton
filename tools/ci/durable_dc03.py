@@ -175,7 +175,8 @@ def start(stack, binary, role, uri, token, relay_port=None, target="ledger", sag
           operator=None, auto=False, renew=False, scheduled=False, control=None, async_inbox=False, payload=None,
           async_reject=False, cutover=None, outbox_drain=False, outbox_binding=None, outbox_lookup_port=None,
           receipt_foreign_db=None, trace=None, receipt_tenant=None, expected_start_failure=None,
-          outbox_concurrency=1, outbox_retention_millis=0, outbox_retention_observer_failure=False):
+          outbox_concurrency=1, outbox_retention_millis=0, outbox_retention_observer_failure=False,
+          async_receipt_gate=1):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -216,6 +217,7 @@ def start(stack, binary, role, uri, token, relay_port=None, target="ledger", sag
     env["DC03_SAGA_SCHEDULED"] = str(int(scheduled))
     env["DC03_ASYNC_INBOX"] = str(int(async_inbox))
     env["DC03_ASYNC_REJECT"] = str(int(async_reject))
+    env["DC03_ASYNC_RECEIPT_GATE"] = str(async_receipt_gate)
     env.pop("DC03_SAGA_OPERATOR", None)
     if operator is not None:
         env["DC03_SAGA_OPERATOR"] = operator

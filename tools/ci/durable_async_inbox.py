@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
 
-from durable_dc03 import database, expect, hold_table, request, start, stop
+from durable_dc03 import _hold_fixture_lock, database, expect, hold_table, request, start, stop
 
 
 def run(binary):
@@ -278,11 +278,80 @@ def worker_recovers_in_place(binary):
         print("DC-14 Inbox PASS: same worker recovered from transaction failure; canonical effect committed once")
 
 
+def fan_out_targets(binary):
+    with ExitStack() as stack:
+        uri, sql = stack.enter_context(database("receiver"))
+        sql("CREATE TABLE receipt_gate(id integer PRIMARY KEY); INSERT INTO receipt_gate VALUES (1),(2);")
+        token = secrets.token_hex(32)
+        expiry = int(sql("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint+120;"))
+
+        def boot(target, rejects, gate):
+            return start(stack, binary, "receiver", uri, token, target=target, async_inbox=True,
+                         async_reject=rejects, async_receipt_gate=gate)
+
+        def wire(target, message="fan-out-original", amount=13):
+            identity = dict(protocolVersion=1, namespace="dc03", tenant="local", source="orders", target=target,
+                            messageId=message, invocationId="fan-out-shared",
+                            requestDigest=hashlib.sha256(f"credit:v1:{amount}".encode()).hexdigest())
+            return json.dumps(dict(identity=identity, amount=amount, expiresAt=expiry))
+
+        def result(port, body):
+            return request(port, "/async/result", body, token)
+
+        def terminal(port, body):
+            end = time.monotonic() + 8
+            while True:
+                status, response = result(port, body)
+                if status == 200:
+                    return response
+                expect(status, 202)
+                assert time.monotonic() < end, "target never completed"
+                time.sleep(.025)
+
+        left, right = wire("ledger-a"), wire("ledger-b")
+        with _hold_fixture_lock(sql, "SELECT pg_backend_pid() FROM receipt_gate WHERE id=1 FOR UPDATE;", "target A startup") as waiting:
+            first, port_a = boot("ledger-a", False, 1)
+            waiting(1)
+            status, pending_a = request(port_a, "/async/accept", left, token)
+            expect(status, 202)
+            second, port_b = boot("ledger-b", True, 2)
+            expect(request(port_b, "/async/accept", right, token)[0], 202)
+            failed = terminal(port_b, right)
+            failed_view = json.loads(failed)
+            expect((failed_view["state"], failed_view["rejection"]), ("FAILED", "CREDIT_POLICY"))
+            expect(result(port_a, left), (202, pending_a))
+            assert failed_view["receiptId"] != json.loads(pending_a)["receiptId"]
+            expect(sql("SELECT balance,applies FROM ledger;"), "0|0")
+            expect(request(port_b, "/async/accept", right, token), (200, failed))
+            expect(request(port_b, "/async/accept", wire("ledger-b", amount=14), token), (409, b"ID_CONFLICT"))
+            expect(result(port_a, right)[0], 400)
+
+        success = terminal(port_a, left)
+        expect(json.loads(success), dict(json.loads(pending_a), state="SUCCEEDED", result="credited:13"))
+        stop(first)
+        stop(second)
+        _, port_a = boot("ledger-a", False, 1)
+        _, port_b = boot("ledger-b", True, 2)
+        for port, original, target, original_result in ((port_a, left, "ledger-a", success), (port_b, right, "ledger-b", failed)):
+            expect(request(port, "/async/accept", original, token), (200, original_result))
+            status, alias = request(port, "/async/accept", wire(target, "fan-out-alias"), token)
+            expect(status, 200)
+            expect(result(port, wire(target, "fan-out-alias")), (200, alias))
+            original_view, alias_view = json.loads(original_result), json.loads(alias)
+            for field in ("state", "result", "rejection"):
+                expect(alias_view.get(field), original_view.get(field))
+            expect(alias_view["identity"], dict(original_view["identity"], messageId="fan-out-alias"))
+        expect(sql("SELECT balance,applies FROM ledger;"), "13|1")
+        expect(sql("SELECT count(*) FROM nd_async_inbox WHERE canonical_message_id IS NULL;"), "2")
+        print("DC-30 Inbox PASS: distinct consumers share invocation, failed-first terminal, stable replay after restart")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     binary = parser.parse_args().binary.resolve(strict=True)
     worker_recovers_in_place(binary)
+    fan_out_targets(binary)
     run(binary)
     for async_profile in (False, True):
         deadline_on_insert(binary, async_profile)
