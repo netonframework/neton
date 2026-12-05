@@ -17,7 +17,10 @@ class CommandIdentityConflict : Exception()
 class DurableCommands(private val db: DbContext, private val scope: String) {
     init { require(db.dialect is PostgresDialect && scope.length in 1..128) }
 
-    /** Only return CONFLICT for a definitive business decision. Throw storage/transport failures instead. */
+    /**
+     * Only return CONFLICT for a definitive business decision. If authorization is lost during
+     * execution, withhold the response; this does not roll back an already committed decision.
+     */
     suspend fun execute(actor: String, commandId: String, digest: String, authorize: suspend () -> Boolean,
         decide: suspend DbContext.() -> CommandDecision): CommandReceipt =
         executeGuarded(actor, commandId, digest, authorize, {}) { decide() }
@@ -25,26 +28,42 @@ class DurableCommands(private val db: DbContext, private val scope: String) {
     internal suspend fun executeGuarded(actor: String, commandId: String, digest: String, authorize: suspend () -> Boolean,
         fence: suspend DbContext.() -> Unit, decide: suspend DbContext.(String) -> CommandDecision): CommandReceipt {
         val key = preflight(actor, commandId, digest, authorize)
-        return db.transaction {
-            execute("SET LOCAL lock_timeout='5s'")
-            fence()
-            val inserted = fetchAll("""
-                INSERT INTO nd_management_command(scope,actor,command_id,digest) VALUES (:scope,:actor,:id,:digest)
-                ON CONFLICT DO NOTHING RETURNING receipt_id::text AS receipt
-            """.trimIndent(), key + ("digest" to digest)).singleOrNull()
-            if (inserted == null) return@transaction checkNotNull(find(key, digest))
-            val receipt = inserted.string("receipt")
-            val decision = decide(receipt)
-            check(execute("UPDATE nd_management_command SET outcome=:outcome WHERE $where AND outcome IS NULL",
-                key + ("outcome" to decision.name)) == 1L)
-            check(execute("INSERT INTO nd_management_audit(receipt_id,outcome) VALUES (CAST(:receipt AS uuid),:outcome)",
-                mapOf("receipt" to receipt, "outcome" to decision.name)) == 1L)
-            CommandReceipt(receipt, decision)
-        }
+        return deliverAuthorized(authorize) { commit(key, digest, fence, decide) }
     }
 
-    suspend fun lookup(actor: String, commandId: String, digest: String, authorize: suspend () -> Boolean): CommandReceipt? =
-        find(preflight(actor, commandId, digest, authorize), digest)
+    private suspend fun commit(key: Map<String, String>, digest: String, fence: suspend DbContext.() -> Unit,
+        decide: suspend DbContext.(String) -> CommandDecision): CommandReceipt = db.transaction {
+        execute("SET LOCAL lock_timeout='5s'")
+        fence()
+        val inserted = fetchAll("""
+            INSERT INTO nd_management_command(scope,actor,command_id,digest) VALUES (:scope,:actor,:id,:digest)
+            ON CONFLICT DO NOTHING RETURNING receipt_id::text AS receipt
+        """.trimIndent(), key + ("digest" to digest)).singleOrNull()
+        if (inserted == null) return@transaction checkNotNull(find(key, digest))
+        val receipt = inserted.string("receipt")
+        val decision = decide(receipt)
+        check(execute("UPDATE nd_management_command SET outcome=:outcome WHERE $where AND outcome IS NULL",
+            key + ("outcome" to decision.name)) == 1L)
+        check(execute("INSERT INTO nd_management_audit(receipt_id,outcome) VALUES (CAST(:receipt AS uuid),:outcome)",
+            mapOf("receipt" to receipt, "outcome" to decision.name)) == 1L)
+        CommandReceipt(receipt, decision)
+    }
+
+    suspend fun lookup(actor: String, commandId: String, digest: String, authorize: suspend () -> Boolean): CommandReceipt? {
+        val key = preflight(actor, commandId, digest, authorize)
+        return deliverAuthorized(authorize) { find(key, digest) }
+    }
+
+    private suspend fun <T> deliverAuthorized(authorize: suspend () -> Boolean, observe: suspend () -> T): T {
+        val outcome = try {
+            observe()
+        } catch (conflict: CommandIdentityConflict) {
+            if (!authorize()) throw CommandDenied()
+            throw conflict
+        }
+        if (!authorize()) throw CommandDenied()
+        return outcome
+    }
 
     private suspend fun preflight(actor: String, id: String, digest: String, authorize: suspend () -> Boolean): Map<String, String> {
         check(!db.inTransaction()) { "An authoritative command receipt requires its own transaction boundary" }

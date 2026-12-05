@@ -9,7 +9,7 @@ import secrets
 import socket
 import time
 
-from durable_dc03 import database, expect, hold_table, request, start
+from durable_dc03 import _hold_fixture_lock, database, expect, hold_table, request, start
 
 
 def run(binary):
@@ -106,6 +106,24 @@ def run(binary):
         expect(json.loads(body)["decision"], "APPLIED")
         expect(call("fire", queued), (409, b"FENCED"))
         expect(timer_state(scheduled).split("|")[0], "CANCELLED")
+        expect(sql("SELECT count(*) FROM nd_management_audit;"), "1")
+
+        missing = dict(cancel, id="missing-revoked-query")
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            with _hold_fixture_lock(sql, "LOCK TABLE nd_management_command IN ACCESS EXCLUSIVE MODE; SELECT pg_backend_pid();",
+                                    "management receipt table") as blocked:
+                checks = [pool.submit(call, op, command, other) for op, command in (
+                    ("lookup", cancel), ("lookup", missing), ("command", cancel),
+                    ("command", dict(cancel, reason="changed after revocation")),
+                )]
+                blocked(4)
+                sql("UPDATE fixture_operator SET allowed=false WHERE id='operator';")
+            for check in checks:
+                expect(check.result(timeout=8), (403, b"FORBIDDEN"))
+        sql("UPDATE fixture_operator SET allowed=true WHERE id='operator';")
+        expect(call("lookup", cancel), (200, body))
+        expect(call("lookup", missing), (404, b"UNKNOWN"))
+        expect(call("command", dict(cancel, reason="changed after revocation")), (409, b"ID_CONFLICT"))
         expect(sql("SELECT count(*) FROM nd_management_audit;"), "1")
 
         # Persist a semantic conflict, lose its response, then recover the exact original outcome.
