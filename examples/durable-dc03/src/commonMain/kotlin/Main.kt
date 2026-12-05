@@ -5,7 +5,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancelAndJoin
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -230,10 +229,8 @@ fun main(args: Array<String>) {
                         if (rejectFixture && amount == 13) throw AsyncInboxRejected("CREDIT_POLICY")
                         "credited:$amount"
                     }
-                    while (true) {
-                        val processed = if (rejectFixture) async.processNextDeciding(30_000, handler) else async.processNext(handler)
-                        if (!processed) delay(50)
-                    }
+                    async.runWorker(rejectionLeaseMillis = if (rejectFixture) 30_000 else null,
+                        onWorkerFailure = { println("ASYNC_INBOX_WORKER_PAUSED") }, effect = handler)
                 }
             }
             routing {

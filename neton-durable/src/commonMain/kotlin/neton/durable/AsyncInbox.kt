@@ -1,5 +1,7 @@
 package neton.durable
 
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.serialization.Serializable
 import neton.database.api.DbContext
 import neton.database.api.Row
@@ -32,6 +34,39 @@ class AsyncInbox(private val db: DbContext, private val scope: InboxScope) {
     init { require(db.dialect is PostgresDialect) }
 
     private val where = "namespace=:ns AND tenant=:tenant AND source_id=:src AND target_id=:dst"
+
+    /**
+     * Run a lifecycle-owned worker, with bounded backoff on unexpected transaction failures.
+     * Re-enters through the durable Inbox; the effect must remain local and transactional.
+     * Supply [rejectionLeaseMillis] when the effect can throw [AsyncInboxRejected]. Cancel and join before closing the pool.
+     */
+    suspend fun runWorker(pollMillis: Long = 50, rejectionLeaseMillis: Long? = null,
+        onWorkerFailure: () -> Unit = {}, effect: suspend DbContext.(DeliveryIdentity, String) -> String) {
+        check(!db.inTransaction()) { "Async Inbox worker must not join a caller transaction" }
+        require(pollMillis in 10..5_000 && (rejectionLeaseMillis == null || rejectionLeaseMillis in 1..60_000))
+        db.fetchAll("SELECT result,rejection,owner_token FROM nd_async_inbox LIMIT 0")
+        var backoff = pollMillis
+        while (true) {
+            try {
+                val processed = if (rejectionLeaseMillis == null) processNext(effect)
+                    else processNextDeciding(rejectionLeaseMillis, effect)
+                backoff = pollMillis
+                if (!processed) delay(pollMillis)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                try {
+                    onWorkerFailure()
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    // A failed observer must not strand a persisted receipt.
+                }
+                delay(backoff)
+                backoff = (backoff * 2).coerceAtMost(5_000L)
+            }
+        }
+    }
 
     suspend fun accept(id: DeliveryIdentity, acceptUntil: Long, canonicalPayload: String): AsyncInboxReceipt {
         validate(id)

@@ -227,10 +227,62 @@ def deadline_on_insert(binary, async_profile):
         print(f"DC-17 Inbox PASS ({table}): blocked inserts expired without new messages or aliases; stable original receipt")
 
 
+def worker_recovers_in_place(binary):
+    with ExitStack() as stack:
+        uri, sql = stack.enter_context(database("receiver"))
+        token = secrets.token_hex(32)
+        sql("""
+            CREATE TABLE receipt_gate(id int PRIMARY KEY);
+            INSERT INTO receipt_gate VALUES (1);
+            CREATE TABLE result_gate(id int PRIMARY KEY);
+            INSERT INTO result_gate VALUES (1);
+            CREATE SEQUENCE fixture_inbox_result_attempt;
+            CREATE FUNCTION fixture_fail_first_inbox_result() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                IF nextval('fixture_inbox_result_attempt') = 1 THEN
+                    RAISE EXCEPTION 'fixture rolls back first Inbox result';
+                END IF;
+                PERFORM id FROM result_gate WHERE id=1 FOR UPDATE;
+                RETURN NEW;
+            END;
+            $$;
+            CREATE TRIGGER fixture_first_inbox_result BEFORE UPDATE OF result ON nd_async_inbox
+                FOR EACH ROW EXECUTE FUNCTION fixture_fail_first_inbox_result();
+        """)
+        expiry = int(sql("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint+120;"))
+        identity = dict(protocolVersion=1, namespace="dc03", tenant="local", source="orders", target="ledger",
+                        messageId="in-place", invocationId="in-place",
+                        requestDigest=hashlib.sha256(b"credit:v1:7").hexdigest())
+        wire = json.dumps(dict(identity=identity, amount=7, expiresAt=expiry))
+        worker, port = start(stack, binary, "receiver", uri, token, async_inbox=True)
+        with hold_table(sql, "result_gate") as retry:
+            status, accepted = request(port, "/async/accept", wire, token)
+            expect(status, 202)
+            retry(1)
+            expect(sql("SELECT last_value FROM fixture_inbox_result_attempt;"), "2")
+            expect(sql("SELECT balance,applies FROM ledger;"), "0|0")
+            expect(request(port, "/async/result", wire, token), (202, accepted))
+        end = time.monotonic() + 8
+        while True:
+            status, result = request(port, "/async/result", wire, token)
+            if status == 200:
+                break
+            expect((status, result), (202, accepted))
+            assert time.monotonic() < end, "Inbox worker did not commit the original message"
+            time.sleep(.025)
+        expect(json.loads(result), dict(json.loads(accepted), state="SUCCEEDED", result="credited:7"))
+        expect(request(port, "/async/accept", wire, token), (200, result))
+        expect(worker.poll(), None)
+        expect(sql("SELECT balance,applies FROM ledger;"), "7|1")
+        expect(sql("SELECT last_value FROM fixture_inbox_result_attempt;"), "2")
+        print("DC-14 Inbox PASS: same worker recovered from transaction failure; canonical effect committed once")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     binary = parser.parse_args().binary.resolve(strict=True)
+    worker_recovers_in_place(binary)
     run(binary)
     for async_profile in (False, True):
         deadline_on_insert(binary, async_profile)
