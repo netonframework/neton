@@ -295,6 +295,31 @@ class ServiceCallsTest {
         assertEquals(1, client.recorded.size)
     }
 
+    @Test fun callerDeadlineClampsSubsequentAttemptsAgainstTheOriginalBudget() = runTest {
+        val clock = testScheduler.timeSource
+        val start = clock.markNow()
+        val timeline = mutableListOf<Pair<String, Duration>>()
+        val client = ScriptedHttpClient()
+            .on(HttpClientMethod.Get, "$URL/blocked") {
+                timeline.add("start" to start.elapsedNow())
+                try {
+                    awaitCancellation()
+                } finally {
+                    timeline.add("cleanup" to start.elapsedNow())
+                }
+            }
+            .on(HttpClientMethod.Get, URL) { response(200) }
+        val calls = ReliableHttpCalls(client, 1_000, 100, 1, 3, 0, 1, clock)
+        val blocked = HttpClientRequest(HttpClientMethod.Get, "$URL/blocked", timeout = HttpClientTimeouts(requestMillis = 125))
+        assertIs<HttpClientError.Timeout>(assertFailsWith<HttpClientException> { calls.request(blocked) }.error)
+        assertEquals(listOf(
+            "start" to Duration.ZERO, "cleanup" to 100.milliseconds,
+            "start" to 100.milliseconds, "cleanup" to 125.milliseconds,
+        ), timeline)
+        assertEquals(200, calls.request(HttpClientRequest(HttpClientMethod.Get, URL)).statusCode)
+        assertEquals(3, client.recorded.size)
+    }
+
     private fun atFirstHandoff(elapsed: () -> Duration): TimeSource = object : TimeSource {
         private var marks = 0
         override fun markNow(): TimeMark {
