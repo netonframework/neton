@@ -565,6 +565,10 @@ final class neton.http.client/GuardedHttpClientProvider { // neton.http.client/G
     final fun create(kotlin/Function1<neton.http.client/HttpClientConfig, kotlin/Unit> = ...): neton.http.client/HttpClient // neton.http.client/GuardedHttpClientProvider.create|create(kotlin.Function1<neton.http.client.HttpClientConfig,kotlin.Unit>){}[0]
 }
 
+final class neton.http.client/HttpAttemptOverloaded : kotlin/IllegalStateException { // neton.http.client/HttpAttemptOverloaded|null[0]
+    constructor <init>() // neton.http.client/HttpAttemptOverloaded.<init>|<init>(){}[0]
+}
+
 final class neton.http.client/HttpCallOverloaded : kotlin/IllegalStateException { // neton.http.client/HttpCallOverloaded|null[0]
     constructor <init>() // neton.http.client/HttpCallOverloaded.<init>|<init>(){}[0]
 }
@@ -755,6 +759,7 @@ final class neton.http.client/RedactionPolicy { // neton.http.client/RedactionPo
 
 final class neton.http.client/ReliableHttpCalls { // neton.http.client/ReliableHttpCalls|null[0]
     constructor <init>(neton.http.client/HttpClient, kotlin/Long, kotlin/Long, kotlin/Int, kotlin/Int = ..., kotlin/Long = ...) // neton.http.client/ReliableHttpCalls.<init>|<init>(neton.http.client.HttpClient;kotlin.Long;kotlin.Long;kotlin.Int;kotlin.Int;kotlin.Long){}[0]
+    constructor <init>(neton.http.client/HttpClient, kotlin/Long, kotlin/Long, kotlin/Int, kotlin/Int = ..., kotlin/Long = ..., kotlin/Int?) // neton.http.client/ReliableHttpCalls.<init>|<init>(neton.http.client.HttpClient;kotlin.Long;kotlin.Long;kotlin.Int;kotlin.Int;kotlin.Long;kotlin.Int?){}[0]
 
     final suspend fun request(neton.http.client/HttpClientRequest): neton.http.client/HttpClientResponse // neton.http.client/ReliableHttpCalls.request|request(neton.http.client.HttpClientRequest){}[0]
 }

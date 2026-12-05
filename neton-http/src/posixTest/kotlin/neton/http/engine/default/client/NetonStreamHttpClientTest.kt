@@ -10,6 +10,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import neton.core.http.HttpHeaders
 import neton.http.client.HttpClient
+import neton.http.client.HttpAttemptOverloaded
 import neton.http.client.DiscoveredHttpClient
 import neton.http.client.HttpClientConfig
 import neton.http.client.HttpClientError
@@ -31,6 +32,7 @@ import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 import kotlin.test.fail
 import kotlin.time.Duration.Companion.seconds
@@ -46,6 +48,37 @@ class NetonStreamHttpClientTest {
 
     private fun get(url: String, headers: HttpHeaders = HttpHeaders.EMPTY) =
         HttpClientRequest(method = HttpClientMethod.Get, url = url, headers = headers)
+
+    @Test
+    fun attemptRejectionDoesNotSendAnHttpRequest() = runBlocking {
+        val release = CompletableDeferred<Unit>()
+        val origin = TestOrigin.start(identity, alpn = listOf("http/1.1")) {
+            release.await()
+            200 to ByteArray(0)
+        }
+        val client = client(alpn = listOf("http/1.1"))
+        try {
+            withTimeout(20_000) {
+                val calls = ReliableHttpCalls(client, 10_000, 8_000, 2, maxAttempts = 3, maxInFlightAttempts = 1)
+                val base = "https://localhost:${origin.port}"
+                val first = async { calls.request(get("$base/held")) }
+                try {
+                    assertEquals("/held", origin.seen.receive().path)
+                    assertFailsWith<HttpAttemptOverloaded> { calls.request(get("$base/rejected")) }
+                } finally {
+                    release.complete(Unit)
+                }
+                assertEquals(200, first.await().statusCode)
+                assertEquals(200, calls.request(get("$base/after")).statusCode)
+                assertEquals("/after", origin.seen.receive().path)
+                assertTrue(origin.seen.tryReceive().isFailure)
+            }
+        } finally {
+            release.complete(Unit)
+            client.close()
+            origin.stop()
+        }
+    }
 
     @Test
     fun discoveredServiceRetriesOverRealTlsWithoutChangingItsAuthority() = runBlocking {

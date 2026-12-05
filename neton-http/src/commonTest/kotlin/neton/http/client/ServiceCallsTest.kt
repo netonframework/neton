@@ -1,12 +1,14 @@
 package neton.http.client
 
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import neton.core.http.HttpHeaders
 import neton.http.testkit.ScriptedHttpClient
@@ -187,6 +189,72 @@ class ServiceCallsTest {
             calls.request(HttpClientRequest(HttpClientMethod.Get, URL))
         }
         assertIs<HttpClientError.Timeout>(failure.error)
+        assertEquals(2, client.recorded.size)
+    }
+
+    @Test fun attemptCapacityRemainsHeldUntilTransportCancellationFinishes() = runTest {
+        val entered = CompletableDeferred<Unit>()
+        val cleaning = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val client = ScriptedHttpClient()
+            .on(HttpClientMethod.Get, "$URL/held") {
+                entered.complete(Unit)
+                try {
+                    awaitCancellation()
+                } finally {
+                    withContext(NonCancellable) {
+                        cleaning.complete(Unit)
+                        release.await()
+                    }
+                }
+            }
+            .on(HttpClientMethod.Get, URL) { response(200) }
+        val calls = ReliableHttpCalls(client, 10_000, 8_000, 2, maxAttempts = 3, maxInFlightAttempts = 1)
+        val job = launch { calls.request(HttpClientRequest(HttpClientMethod.Get, "$URL/held")) }
+        val request = HttpClientRequest(HttpClientMethod.Get, URL)
+        try {
+            entered.await()
+            assertFailsWith<HttpAttemptOverloaded> { calls.request(request) }
+            job.cancel()
+            cleaning.await()
+            assertFailsWith<HttpAttemptOverloaded> { calls.request(request) }
+            assertEquals(1, client.recorded.size)
+        } finally {
+            release.complete(Unit)
+            job.cancelAndJoin()
+        }
+        assertEquals(200, calls.request(request).statusCode)
+        assertEquals(2, client.recorded.size)
+    }
+
+    @Test fun backoffHoldsTheLogicalSlotButNotTheNetworkSlot() = runTest {
+        val firstAttempt = CompletableDeferred<Unit>()
+        val normal = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val client = ScriptedHttpClient()
+            .on(HttpClientMethod.Get, "$URL/retry") {
+                firstAttempt.complete(Unit)
+                response(503)
+            }
+            .on(HttpClientMethod.Get, URL) {
+                normal.complete(Unit)
+                release.await()
+                response(200)
+            }
+        val calls = ReliableHttpCalls(client, 10_000, 5_000, 2, maxAttempts = 3, backoffMillis = 1_000, maxInFlightAttempts = 1)
+        val retry = launch { calls.request(HttpClientRequest(HttpClientMethod.Get, "$URL/retry")) }
+        firstAttempt.await()
+        val request = HttpClientRequest(HttpClientMethod.Get, URL)
+        val second = async { calls.request(request) }
+        try {
+            normal.await()
+            assertFailsWith<HttpCallOverloaded> { calls.request(request) }
+            retry.cancelAndJoin()
+        } finally {
+            release.complete(Unit)
+            retry.cancelAndJoin()
+        }
+        assertEquals(200, second.await().statusCode)
         assertEquals(2, client.recorded.size)
     }
 
