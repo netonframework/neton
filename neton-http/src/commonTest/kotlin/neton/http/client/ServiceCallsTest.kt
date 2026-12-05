@@ -1,10 +1,12 @@
 package neton.http.client
 
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
@@ -18,8 +20,12 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TestTimeSource
+import kotlin.time.TimeMark
+import kotlin.time.TimeSource
 
 class ServiceCallsTest {
     @Test fun removalStopsNewAdmissionBeforeTheOldPoolDrains() = runBlocking<Unit> {
@@ -256,6 +262,49 @@ class ServiceCallsTest {
         }
         assertEquals(200, second.await().statusCode)
         assertEquals(2, client.recorded.size)
+    }
+
+    @Test fun expiryAfterAttemptAdmissionDoesNotSendOrRetryAndReleasesBothSlots() = runTest {
+        val client = ScriptedHttpClient().on(HttpClientMethod.Get, URL) { response(200) }
+        val clock = atFirstHandoff { 50.milliseconds }
+        val calls = ReliableHttpCalls(client, 1_000, 50, 1, 3, 0, 1, clock)
+        val request = HttpClientRequest(HttpClientMethod.Get, URL)
+        assertIs<HttpClientError.Timeout>(assertFailsWith<HttpClientException> { calls.request(request) }.error)
+        assertTrue(client.recorded.isEmpty())
+        assertEquals(200, calls.request(request).statusCode)
+        assertEquals(1, client.recorded.size)
+    }
+
+    @Test fun cancellationAfterAttemptAdmissionDoesNotSendAndReleasesBothSlots() = runTest {
+        val client = ScriptedHttpClient().on(HttpClientMethod.Get, URL) { response(200) }
+        lateinit var caller: Job
+        val clock = atFirstHandoff {
+            caller.cancel()
+            Duration.ZERO
+        }
+        val calls = ReliableHttpCalls(client, 1_000, 50, 1, 3, 0, 1, clock)
+        val request = HttpClientRequest(HttpClientMethod.Get, URL)
+        val canceled = launch {
+            caller = currentCoroutineContext()[Job]!!
+            calls.request(request)
+        }
+        canceled.join()
+        assertTrue(canceled.isCancelled)
+        assertTrue(client.recorded.isEmpty())
+        assertEquals(200, calls.request(request).statusCode)
+        assertEquals(1, client.recorded.size)
+    }
+
+    private fun atFirstHandoff(elapsed: () -> Duration): TimeSource = object : TimeSource {
+        private var marks = 0
+        override fun markNow(): TimeMark {
+            // The second mark is the first attempt; its second read is after attempt admission.
+            val firstAttempt = ++marks == 2
+            return object : TimeMark {
+                private var reads = 0
+                override fun elapsedNow() = if (firstAttempt && ++reads == 2) elapsed() else Duration.ZERO
+            }
+        }
     }
 
     private fun response(status: Int) = HttpClientResponse(status, HttpHeaders.EMPTY, "")

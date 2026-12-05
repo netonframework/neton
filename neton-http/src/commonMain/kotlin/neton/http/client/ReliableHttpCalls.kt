@@ -21,15 +21,20 @@ class HttpAttemptOverloaded : IllegalStateException("Outbound network attempt li
  * without internal retries or redirects, and finish local cleanup before returning on cancel.
  * Streaming calls are intentionally not wrapped.
  */
-class ReliableHttpCalls(
+class ReliableHttpCalls internal constructor(
     private val client: HttpClient,
     private val totalMillis: Long,
     private val attemptMillis: Long,
     maxInFlight: Int,
-    private val maxAttempts: Int = 1,
-    private val backoffMillis: Long = 50,
+    private val maxAttempts: Int,
+    private val backoffMillis: Long,
     maxInFlightAttempts: Int?,
+    private val clock: TimeSource,
 ) {
+    constructor(client: HttpClient, totalMillis: Long, attemptMillis: Long, maxInFlight: Int,
+        maxAttempts: Int = 1, backoffMillis: Long = 50, maxInFlightAttempts: Int?) :
+        this(client, totalMillis, attemptMillis, maxInFlight, maxAttempts, backoffMillis, maxInFlightAttempts, TimeSource.Monotonic)
+
     constructor(client: HttpClient, totalMillis: Long, attemptMillis: Long, maxInFlight: Int,
         maxAttempts: Int = 1, backoffMillis: Long = 50) :
         this(client, totalMillis, attemptMillis, maxInFlight, maxAttempts, backoffMillis, null)
@@ -45,7 +50,7 @@ class ReliableHttpCalls(
     private val networkAttempts = maxInFlightAttempts?.let { Semaphore(it) }
 
     suspend fun request(request: HttpClientRequest): HttpClientResponse {
-        val started = TimeSource.Monotonic.markNow()
+        val started = clock.markNow()
         if (!operations.tryAcquire()) throw HttpCallOverloaded()
         try {
             val total = request.timeout?.requestMillis?.also { require(it > 0) }?.let { minOf(it, totalMillis) }
@@ -60,7 +65,7 @@ class ReliableHttpCalls(
                     val remaining = -totalDeadline.elapsedNow()
                     if (remaining <= Duration.ZERO) throw timeout("Outbound operation deadline exceeded")
                     val perAttempt = minOf(attemptMillis.milliseconds, remaining)
-                    val attemptDeadline = TimeSource.Monotonic.markNow() + perAttempt
+                    val attemptDeadline = clock.markNow() + perAttempt
                     var handedOff = false
                     val response = try {
                         withTimeoutOrNull(perAttempt) {
@@ -99,10 +104,10 @@ class ReliableHttpCalls(
         val slots = networkAttempts
         if (slots != null && !slots.tryAcquire()) throw HttpAttemptOverloaded()
         try {
-            currentCoroutineContext().ensureActive()
             if (totalDeadline.hasPassedNow() || attemptDeadline.hasPassedNow()) {
                 throw timeout("Outbound deadline exceeded before transport handoff")
             }
+            currentCoroutineContext().ensureActive()
             onHandoff()
             return client.request(request)
         } finally {
