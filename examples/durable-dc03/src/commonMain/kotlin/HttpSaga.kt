@@ -152,19 +152,27 @@ internal class HttpSaga(private val db: DbContext, private val role: String, pri
             proof.startsWith("receiver-idempotency-verified:") && proof.substringAfter(':').isNotBlank()
 
     suspend fun runDispatcher(): Unit {
+        var delayMillis = 200L
         while (true) {
-            if (role == "coordinator") try {
-                reconcile()
-            } catch (_: CheckoutRecoveryQueueUnavailable) {
-                // A blocked result must not prevent dispatch from freeing queue capacity.
-            }
-            try {
-                dispatch("")
-            } catch (_: CheckoutRecoveryQueueUnavailable) {
-                // Local completion rolled back. Keep polling other eligible work instead of losing the worker.
-            }
-            delay(200)
+            val report = delayMillis == 200L
+            val reconciled = role != "coordinator" || pollStep("reconcile", report) { reconcile() }
+            val dispatched = pollStep("dispatch", report) { dispatch("") }
+            delayMillis = if (reconciled && dispatched) 200L else (delayMillis * 2).coerceAtMost(5_000L)
+            delay(delayMillis)
         }
+    }
+
+    private suspend fun pollStep(stage: String, report: Boolean, work: suspend () -> Unit): Boolean = try {
+        work()
+        true
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: CheckoutRecoveryQueueUnavailable) {
+        // A blocked result must not prevent dispatch from freeing capacity.
+        true
+    } catch (failure: Exception) {
+        if (report) println("SAGA_WORKER_PAUSED role=$role stage=$stage error=${failure::class.simpleName}")
+        false
     }
 
     suspend fun cancel(saga: String, id: String, version: Int, reason: String, lookup: Boolean): CommandReceipt? {

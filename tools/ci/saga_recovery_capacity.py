@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import secrets
 import subprocess
+import time
 
 from durable_dc03 import database, expect, hold_table, request, start
 
@@ -150,6 +151,38 @@ def run(binary):
                 send(f"{normal}:reserve:command")
             expect(pending(), "0")
         print("DC-18 checkout PASS: two-instance admission, reserved recovery, sustained normal-lane pressure and same-key retry")
+
+        coordinator("""
+            CREATE SEQUENCE fixture_dispatch_attempt;
+            CREATE FUNCTION fixture_fail_first_dispatch() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                IF nextval('fixture_dispatch_attempt') = 1 THEN
+                    RAISE EXCEPTION 'transient dispatch fixture';
+                END IF;
+                RETURN NEW;
+            END;
+            $$;
+            CREATE TRIGGER fixture_dispatch_before_write BEFORE UPDATE OF attempted ON saga_queue
+              FOR EACH ROW WHEN (NOT OLD.attempted AND NEW.attempted)
+              EXECUTE FUNCTION fixture_fail_first_dispatch();
+        """)
+        recovered = begin("dc18-worker-recovery")
+        message = f"{recovered}:reserve:command"
+        original_wire = wire(coordinator, message)
+        worker, _ = start(stack, binary, "coordinator", uri, auth, operator=operator,
+                          saga_urls=peers, control=capacity, auto=True)
+        end = time.monotonic() + 8
+        while handed_off(message) != "t":
+            if worker.poll() is not None or time.monotonic() >= end:
+                raise AssertionError("automatic worker stopped after the failed dispatch transaction")
+            time.sleep(.025)
+        expect(coordinator("SELECT last_value FROM fixture_dispatch_attempt;"), "2")
+        expect(process_log(worker.pid).count("SAGA_WORKER_PAUSED role=coordinator stage=dispatch error="), 1)
+        expect(wire(coordinator, message), original_wire)
+        expect(stock("SELECT count(*) FROM reservation WHERE saga_id=:'id';", id=recovered), "1")
+        expect(stock("SELECT count(*) FROM nd_dc03_inbox WHERE message_id=:'id';", id=message), "1")
+        expect(pending(), "0")
+        print("DC-18 checkout PASS: automatic worker survives a failed transaction and dispatches the original intent once")
 
 
 if __name__ == "__main__":
