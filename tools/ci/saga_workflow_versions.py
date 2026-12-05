@@ -10,7 +10,7 @@ from durable_dc03 import database, expect, request, start
 
 def run(binary):
     with ExitStack() as stack:
-        auth = secrets.token_hex(32)
+        auth, operator = secrets.token_hex(32), secrets.token_hex(32)
         uri, coordinator = stack.enter_context(database("coordinator"))
         stock_uri, stock = stack.enter_context(database("stock"))
         payment_uri, payment = stack.enter_context(database("payment"))
@@ -22,11 +22,14 @@ def run(binary):
                 (("stock", stock_port), ("payment", payment_port))}
 
         def boot(versions):
-            return start(stack, binary, "coordinator", uri, auth, saga_urls=urls,
+            return start(stack, binary, "coordinator", uri, auth, saga_urls=urls, operator=operator,
                          control={"HANDLER_VERSIONS": versions})
 
         def call(port, operation, body=""):
             return request(port, f"/saga/{operation}", body, auth)
+
+        def manage(port, operation, body=""):
+            return request(port, f"/saga/{operation}", body, operator)
 
         def start_checkout(port, key, version):
             status, body = call(port, "start", f"{key}|{version}|{expiry}")
@@ -48,6 +51,18 @@ def run(binary):
             process.kill()
             process.wait(timeout=5)
 
+        def prepare_timer(port, version):
+            saga, _ = start_checkout(port, f"dc10-timer-v{version}", version)
+            expect(call(port, "dispatch", f"{saga}:reserve:command"), (200, b"HANDED_OFF"))
+            cancel = f"{saga}|dc10-timer-cancel-v{version}|0|reconcile original reserve"
+            expect(manage(port, "cancel", cancel)[0], 200)
+            expect(coordinator("UPDATE nd_timer SET due_ms=:'due' WHERE slot=:'id'||':reserve' RETURNING state;",
+                               due=version, id=saga), "SCHEDULED")
+            return saga
+
+        def timer(saga):
+            return coordinator("SELECT state,token IS NULL FROM nd_timer WHERE slot=:'id'||':reserve';", id=saga)
+
         original, port = boot("1")
         pending, original_receipt = start_checkout(port, "dc10-original", 1)
         waiting, waiting_receipt = start_checkout(port, "dc10-result-in-flight", 1)
@@ -55,6 +70,7 @@ def run(binary):
         original_wire = wire(coordinator, pending_key)
         expect(call(port, "dispatch", f"{waiting}:reserve:command"), (200, b"HANDED_OFF"))
         old_result = wire(stock, f"{waiting}:reserve:result")
+        v1_timer = prepare_timer(port, 1)
         stop(original)
 
         replacement, port = boot("2")
@@ -79,9 +95,17 @@ def run(binary):
         expect(json.loads(v2_result)["flowVersion"], 2)
         expect(call(port, "receive", v2_result)[0], 200)
         expect(state(current), "CHARGING|1")
+        v2_timer = prepare_timer(port, 2)
+        expect(manage(port, "reconcile"), (200, b"RECONCILED"))
+        expect(timer(v1_timer), "SCHEDULED|t")
+        expect(timer(v2_timer), "FIRED|t")
+        expect(state(v2_timer), "COMPENSATING|2")
         stop(replacement)
 
         _, port = boot("1,2")
+        expect(manage(port, "reconcile"), (200, b"RECONCILED"))
+        expect(timer(v1_timer), "FIRED|t")
+        expect(state(v1_timer), "COMPENSATING|2")
         expect(call(port, "start-status", "dc10-original"), (200, original_receipt))
         expect(call(port, "start-status", "dc10-result-in-flight"), (200, waiting_receipt))
         expect(call(port, "dispatch", pending_key), (200, b"HANDED_OFF"))

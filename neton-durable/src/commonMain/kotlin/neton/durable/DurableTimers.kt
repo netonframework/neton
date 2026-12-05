@@ -80,14 +80,25 @@ class DurableTimers(private val db: DbContext, private val scope: String) {
     }
 
     /** Claim only timer rows; never attempt to acquire an owner lock from this transaction. */
-    suspend fun claim(leaseMillis: Long): TimerClaim? {
+    suspend fun claim(leaseMillis: Long): TimerClaim? = claimInternal(leaseMillis, null)
+
+    /** Claim a selected application slot without leasing work for an incompatible handler. */
+    suspend fun claimSlot(slot: String, leaseMillis: Long): TimerClaim? {
+        validate(slot)
+        return claimInternal(leaseMillis, slot)
+    }
+
+    private suspend fun claimInternal(leaseMillis: Long, slot: String?): TimerClaim? {
         check(!db.inTransaction())
         require(leaseMillis in 1..60_000)
+        val slotFilter = if (slot == null) "" else "AND slot=:slot"
+        val args = mapOf("scope" to scope, "lease" to leaseMillis) + if (slot == null) emptyMap() else mapOf("slot" to slot)
         return db.transaction {
             if (!timerAuthority(scope)) return@transaction null
             fetchAll("""
             WITH candidate AS (
                 SELECT scope,slot,incarnation,generation FROM nd_timer WHERE scope=:scope
+                  $slotFilter
                   AND due_ms<=floor(extract(epoch FROM clock_timestamp())*1000)
                   AND (state='SCHEDULED' OR (state='LEASED' AND lease_until<=clock_timestamp()))
                 ORDER BY due_ms,slot,incarnation,generation LIMIT 1 FOR UPDATE SKIP LOCKED
@@ -95,7 +106,7 @@ class DurableTimers(private val db: DbContext, private val scope: String) {
                 lease_until=clock_timestamp()+CAST(:lease AS bigint)*interval '1 millisecond'
               FROM candidate c WHERE (t.scope,t.slot,t.incarnation,t.generation)=(c.scope,c.slot,c.incarnation,c.generation)
               RETURNING t.slot,t.incarnation::text AS incarnation,t.generation,t.token::text AS token,t.version
-            """.trimIndent(), mapOf("scope" to scope, "lease" to leaseMillis)).singleOrNull()?.let(::readClaim)
+            """.trimIndent(), args).singleOrNull()?.let(::readClaim)
         }
     }
 

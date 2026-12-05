@@ -21,6 +21,7 @@ import neton.durable.DeliveryExpired
 import neton.durable.DeliveryIdentity
 import neton.durable.DeliveryReceipt
 import neton.durable.DurableTimers
+import neton.durable.TimerClaim
 import neton.durable.CommandDecision
 import neton.durable.CommandIdentityConflict
 import neton.durable.CommandReceipt
@@ -72,7 +73,8 @@ internal class HttpSaga(private val db: DbContext, private val role: String, pri
     private val compensation = CompensationStore(db)
     private val handoff = WholeSagaSnapshotHandoff(db, CheckoutSnapshot.serializer(), schemaVersion = 4)
     private val cancellation = SagaCancellation(db, CheckoutCancellationSnapshot.SCOPE)
-    private val timers = DurableTimers(db, "checkout-reconcile")
+    private val timerScope = "checkout-reconcile"
+    private val timers = DurableTimers(db, timerScope)
     private val starts = SagaStarts(db, SagaStartScope("checkout", "local", startCaller))
     private val leases = mutableMapOf<String, CompensationClaim.Acquired>()
     private val leaseLock = Mutex()
@@ -201,7 +203,7 @@ internal class HttpSaga(private val db: DbContext, private val role: String, pri
     /** A timeout creates query intent only. No probe can resend an unconfirmed side effect. */
     suspend fun reconcile(): String {
         check(role == "coordinator")
-        timers.claim(30_000)?.let { claim ->
+        claimReconcileTimer()?.let { claim ->
             val (saga, action) = claim.owner.slot.split(':', limit = 2)
             timers.fireWhen(claim, { lockWritableCheckout(saga) && flowVersion(saga) in handlerVersions }) {
                 execute("""
@@ -243,6 +245,19 @@ internal class HttpSaga(private val db: DbContext, private val role: String, pri
         catch (_: CheckoutHandlerUnavailable) { "UNKNOWN" }
         catch (_: DeliveryConflict) { "UNKNOWN" }
         catch (_: DeliveryExpired) { "UNKNOWN" }
+    }
+
+    private suspend fun claimReconcileTimer(): TimerClaim? {
+        val candidates = db.fetchAll("""
+            SELECT t.slot FROM nd_timer t JOIN saga_state s ON s.id=split_part(t.slot,':',1)
+            WHERE t.scope=:scope AND t.due_ms<=floor(extract(epoch FROM clock_timestamp())*1000)
+              AND (t.state='SCHEDULED' OR (t.state='LEASED' AND t.lease_until<=clock_timestamp()))
+              AND NOT EXISTS (SELECT 1 FROM ns_saga_snapshot h WHERE h.saga_id=s.id AND h.phase='RETIRED')
+              AND $supportedCheckout
+            ORDER BY t.due_ms,t.slot,t.incarnation,t.generation LIMIT 8
+        """.trimIndent(), handlerParameters + ("scope" to timerScope))
+        for (candidate in candidates) timers.claimSlot(candidate.string("slot"), 30_000)?.let { return it }
+        return null
     }
 
     private suspend fun DbContext.wire(saga: String, action: String, result: String, expiry: Long,
