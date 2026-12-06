@@ -12,6 +12,7 @@ on:
       - 'tools/ci/consul_neton_contract.py'
       - 'tools/ci/external_config_contract.py'
       - 'tools/ci/require-published-dependencies.init.gradle'
+      - 'tools/ci/retry-gradle-central.sh'
       - 'gradle/**'
       - '*.gradle.kts'
       - 'gradle.properties'
@@ -26,6 +27,7 @@ on:
       - 'tools/ci/consul_neton_contract.py'
       - 'tools/ci/external_config_contract.py'
       - 'tools/ci/require-published-dependencies.init.gradle'
+      - 'tools/ci/retry-gradle-central.sh'
       - 'gradle/**'
       - '*.gradle.kts'
       - 'gradle.properties'
@@ -56,8 +58,10 @@ jobs:
           unzip -q "$RUNNER_TEMP/$archive" consul -d "$RUNNER_TEMP/consul-fixture"
           echo "$RUNNER_TEMP/consul-fixture" >> "$GITHUB_PATH"
       - name: Link Linux x64 fixture against published dependencies
+        shell: bash
         run: |
-          ./gradlew --no-daemon -I tools/ci/require-published-dependencies.init.gradle \
+          bash tools/ci/retry-gradle-central.sh "$RUNNER_TEMP/external-config-gradle" \
+            ./gradlew --no-daemon -I tools/ci/require-published-dependencies.init.gradle \
             -Pnetonstream.local=false :examples:external-config-contract:linkDebugExecutableLinuxX64
       - name: Run CFG-01 through CFG-05
         run: |
@@ -67,3 +71,10 @@ jobs:
         run: |
           python3 -B -u tools/ci/consul_neton_contract.py \
             examples/external-config-contract/build/bin/linuxX64/debugExecutable/external-config-contract.kexe
+      - name: Retain Gradle dependency and build logs
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: external-config-gradle-${{ github.sha }}
+          path: ${{ runner.temp }}/external-config-gradle-*.log
+          if-no-files-found: ignore
