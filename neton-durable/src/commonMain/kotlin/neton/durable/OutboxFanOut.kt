@@ -1,0 +1,102 @@
+package neton.durable
+
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonPrimitive
+import neton.database.api.DbContext
+import neton.database.sql.PostgresDialect
+import neton.http.diagnostics.currentHttpTrace
+
+data class OutboxFanOutTarget(val targetId: String, val destination: String, val subscriptionVersion: Int = 1)
+
+/** [operationId] addresses this target's handoff, recovery and retention. */
+data class OutboxFanOutMember(val targetId: String, val operationId: String, val messageId: String)
+
+data class OutboxFanOutReceipt(val invocationId: String, val members: List<OutboxFanOutMember>)
+
+/**
+ * PostgreSQL EVENT/NONE fan-out. Resolve trusted destinations before calling this API.
+ * There is no business-result wait: each member has independent durable handoff.
+ * The original scope/key identifies the entire fixed set. Retry unchanged input after
+ * an ambiguous submit; a change to any target, body or deadline is a conflict.
+ */
+class OutboxFanOut(private val db: DbContext, private val scope: OutboxScope, writer: OutboxWriter) {
+    init { require(db.dialect is PostgresDialect) }
+    private val bridge = DurableTransactionBridge(db, writer)
+
+    suspend fun submit(key: String, targets: List<OutboxFanOutTarget>, operationType: String, schemaVersion: Int,
+        payload: String, acceptUntil: Long, executeUntil: Long, retentionUntil: Long): OutboxFanOutReceipt {
+        require(targets.size in 2..16)
+        val ordered = targets.sortedBy { it.targetId }
+        require(ordered.zipWithNext().none { (first, second) -> first.targetId == second.targetId })
+        for (target in ordered) Submission(key, target.destination, target.targetId, target.subscriptionVersion,
+            operationType, schemaVersion, payload, acceptUntil, executeUntil, retentionUntil)
+        val rows = JsonArray(ordered.mapIndexed { index, target ->
+            JsonArray(listOf(JsonPrimitive(index), JsonPrimitive(target.targetId), JsonPrimitive(target.destination),
+                JsonPrimitive(target.subscriptionVersion)))
+        })
+        val input = JsonArray(listOf(JsonPrimitive("neton-outbox-fanout-v1"), rows, JsonPrimitive(operationType),
+            JsonPrimitive(schemaVersion), JsonPrimitive(payload), JsonPrimitive(acceptUntil), JsonPrimitive(executeUntil),
+            JsonPrimitive(retentionUntil))).toString()
+        val lookup = mapOf("ns" to scope.namespace, "tenant" to scope.tenant, "caller" to scope.caller,
+            "key" to key, "input" to input)
+        return bridge.standalone(write = true) {
+            val prior = fetchAll("""
+                SELECT operation_id::text AS id, request_digest=$FANOUT_DIGEST AS matches,
+                    retention_until<=extract(epoch FROM clock_timestamp()) AS expired
+                FROM nd_submission WHERE namespace=:ns AND tenant=:tenant AND caller_scope=:caller AND submission_key=:key
+            """.trimIndent(), lookup).singleOrNull()
+            val invocation = if (prior != null) {
+                if (!prior.boolean("matches")) throw SubmissionConflict()
+                if (prior.boolean("expired")) throw SubmissionExpired()
+                prior.string("id")
+            } else {
+                val trace = currentHttpTrace()
+                // One statement and one writer transaction: neither workers nor a failed
+                // admission can see a subset of the target set.
+                fetchAll("""
+                    WITH gate AS MATERIALIZED (
+                        SELECT gen_random_uuid() AS invocation
+                        FROM (SELECT extract(epoch FROM clock_timestamp()) AS now) t
+                        WHERE :accept>t.now AND :retain<=t.now+2592000
+                          AND (SELECT count(*) FROM nd_submission)+CAST(:size AS bigint)<=4096
+                    ), members AS MATERIALIZED (
+                        SELECT invocation, CASE WHEN value->>0='0' THEN invocation ELSE gen_random_uuid() END AS operation,
+                            CASE WHEN value->>0='0' THEN CAST(:key AS text)
+                                 ELSE 'fanout:v1:' || encode(sha256(convert_to(invocation::text || ':' || (value->>1),'UTF8')),'hex')
+                            END AS member_key,
+                            value->>1 AS target, value->>2 AS destination, (value->>3)::integer AS subscription
+                        FROM gate CROSS JOIN jsonb_array_elements(CAST(CAST(:targets AS text) AS jsonb))
+                    ), reserved AS (
+                        INSERT INTO nd_submission(namespace,tenant,caller_scope,submission_key,operation_id,request_digest,retention_until)
+                        SELECT :ns,:tenant,:caller,member_key,operation,$FANOUT_DIGEST,:retain FROM members
+                        RETURNING operation_id
+                    ), queued AS (
+                        INSERT INTO nd_outbox(namespace,tenant,caller_scope,operation_id,destination,target_id,
+                            subscription_version,operation_type,schema_version,kind,reply_mode,payload,accept_until,execute_until,
+                            delivery_trace_id,delivery_parent_span_id,fanout_invocation_id)
+                        SELECT :ns,:tenant,:caller,operation,destination,target,subscription,:operation,:schema,'EVENT','NONE',
+                            :payload,:accept,:execute,CAST(:trace AS text),CAST(:parent AS text),invocation
+                        FROM members JOIN reserved ON reserved.operation_id=members.operation
+                        RETURNING operation_id
+                    )
+                    SELECT invocation::text AS id FROM gate JOIN queued ON queued.operation_id=gate.invocation
+                """.trimIndent(), lookup + mapOf("targets" to rows.toString(), "size" to ordered.size, "accept" to acceptUntil,
+                    "retain" to retentionUntil, "execute" to executeUntil, "operation" to operationType,
+                    "schema" to schemaVersion, "payload" to payload, "trace" to trace?.traceId, "parent" to trace?.spanId))
+                    .singleOrNull()?.string("id") ?: throw OutboxAdmissionRejected()
+            }
+            val members = fetchAll("""
+                SELECT target_id,operation_id::text AS operation,message_id::text AS message FROM nd_outbox
+                WHERE namespace=:ns AND tenant=:tenant AND caller_scope=:caller
+                    AND fanout_invocation_id=CAST(CAST(:invocation AS text) AS uuid)
+            """.trimIndent(), mapOf("ns" to scope.namespace, "tenant" to scope.tenant, "caller" to scope.caller,
+                "invocation" to invocation)).map {
+                OutboxFanOutMember(it.string("target_id"), it.string("operation"), it.string("message"))
+            }.sortedBy { it.targetId }
+            check(members.map { it.targetId } == ordered.map { it.targetId }) { "Incomplete durable fan-out" }
+            OutboxFanOutReceipt(invocation, members)
+        }
+    }
+}
+
+private const val FANOUT_DIGEST = "'v1:sha256:' || encode(sha256(convert_to(:input,'UTF8')),'hex')"

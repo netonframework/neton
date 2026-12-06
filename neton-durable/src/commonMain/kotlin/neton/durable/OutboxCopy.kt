@@ -29,7 +29,8 @@ internal object OutboxCopy {
           'next_attempt_at',to_char(o.next_attempt_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"')) ||
           jsonb_strip_nulls(jsonb_build_object('replay_limit',nullif(o.replay_limit,0),
              'evidence_applied',nullif(o.evidence_applied,false),'evidence_conflict',o.evidence_conflict,
-             'delivery_trace_id',o.delivery_trace_id,'delivery_parent_span_id',o.delivery_parent_span_id)))
+             'delivery_trace_id',o.delivery_trace_id,'delivery_parent_span_id',o.delivery_parent_span_id,
+             'fanout_invocation_id',o.fanout_invocation_id)))
     """.trimIndent()
     private const val joined = "FROM nd_outbox o JOIN nd_submission s USING (operation_id,namespace,tenant,caller_scope)"
     private const val recoveryCommands = "FROM nd_management_command WHERE scope='$outboxRecoveryCommandScope'"
@@ -64,6 +65,13 @@ internal object OutboxCopy {
             total - history != row.long("outbox_count") || history != row.long("command_count") ||
             history != row.long("recovery_audit_count") ||
             row.long("leased_count") != 0L) throw MigrationBatchConflict()
+        if (db.fetchAll("""
+            SELECT 1 $joined WHERE o.fanout_invocation_id IS NOT NULL
+            GROUP BY o.fanout_invocation_id HAVING count(*) NOT BETWEEN 2 AND 16
+              OR count(*) FILTER (WHERE o.operation_id=o.fanout_invocation_id)<>1
+              OR count(DISTINCT (o.namespace,o.tenant,o.caller_scope,s.request_digest,s.retention_until))<>1
+            LIMIT 1
+        """.trimIndent()).isNotEmpty()) throw MigrationBatchConflict()
         return row.string("digest")
     }
 

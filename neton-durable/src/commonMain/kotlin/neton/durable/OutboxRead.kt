@@ -156,7 +156,8 @@ internal class OutboxReader(private val db: DbContext, private val bridge: Durab
 
     private suspend fun DbContext.delivery(operationId: String): Row? = fetchAll("""
         SELECT o.namespace,o.tenant,o.caller_scope,o.target_id,o.message_id::text AS message_id,
-          o.operation_id::text AS operation_id,o.destination,o.subscription_version,o.operation_type,o.schema_version,
+          coalesce(o.fanout_invocation_id,o.operation_id)::text AS wire_invocation_id,
+          o.destination,o.subscription_version,o.operation_type,o.schema_version,
           o.payload,o.accept_until,o.execute_until,o.receipt_id
         FROM nd_outbox o JOIN nd_submission s USING(namespace,tenant,caller_scope,operation_id)
         WHERE o.namespace=:namespace AND o.tenant=:tenant AND o.caller_scope=:caller

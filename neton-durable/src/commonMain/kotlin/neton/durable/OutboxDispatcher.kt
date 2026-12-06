@@ -45,7 +45,7 @@ internal fun DeliveryReceipt.confirmsHandoff(expected: DeliveryIdentity): Boolea
 
 internal suspend fun Row.outboxEvent(db: DbContext): OutboxEvent {
     val event = OutboxEvent(DeliveryIdentity(1, string("namespace"), string("tenant"), string("caller_scope"),
-        string("target_id"), string("message_id"), string("operation_id"), ""), string("destination"),
+        string("target_id"), string("message_id"), string("wire_invocation_id"), ""), string("destination"),
         int("subscription_version"), string("operation_type"), int("schema_version"), string("payload"),
         long("accept_until"), long("execute_until"))
     return event.copy(identity = event.identity.copy(requestDigest = event.digest(db)))
@@ -95,7 +95,10 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
     suspend fun run() {
         check(!db.inTransaction()) { "Outbox dispatch must not join a caller transaction" }
         // Fail early for a missing or incorrectly installed schema, before accepting worker traffic.
-        db.fetchAll("SELECT o.lease_until,w.dispatch_limit,w.drain_deadline FROM nd_outbox o CROSS JOIN nd_outbox_writer w LIMIT 0")
+        db.fetchAll("""
+            SELECT o.lease_until,o.fanout_invocation_id,w.dispatch_limit,w.drain_deadline
+            FROM nd_outbox o CROSS JOIN nd_outbox_writer w LIMIT 0
+        """.trimIndent())
         coroutineScope {
             repeat(concurrency) {
                 launch {
@@ -152,7 +155,7 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
         if (fetchAll("SELECT count(*) AS n FROM nd_outbox WHERE delivery_state='LEASED' AND lease_until>clock_timestamp()")
             .single().long("n") >= limit) return@transaction null
         val row = fetchAll("""
-            WITH due AS (
+            WITH dispatcher AS MATERIALIZED (SELECT set_config('neton.outbox_fanout_dispatch','1',true)), due AS (
                 SELECT message_id FROM nd_outbox WHERE attempts < CASE WHEN replay_limit>0 THEN replay_limit ELSE :attempts END
                   AND accept_until > extract(epoch FROM clock_timestamp())
                   AND ((delivery_state IN ('READY','RETRY_WAIT') AND next_attempt_at <= clock_timestamp())
@@ -160,8 +163,9 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
                 ORDER BY next_attempt_at,message_id LIMIT 1 FOR UPDATE SKIP LOCKED
             ) UPDATE nd_outbox o SET delivery_state='LEASED', lease_token=gen_random_uuid(),
                 lease_until=clock_timestamp()+CAST(:lease AS bigint)*interval '1 millisecond', attempts=o.attempts+1
-            FROM due WHERE o.message_id=due.message_id RETURNING o.namespace,o.tenant,o.caller_scope,o.target_id,
-              o.message_id::text AS message_id,o.operation_id::text AS operation_id,o.destination,o.subscription_version,
+            FROM due CROSS JOIN dispatcher WHERE o.message_id=due.message_id RETURNING o.namespace,o.tenant,o.caller_scope,o.target_id,
+              o.message_id::text AS message_id,coalesce(o.fanout_invocation_id,o.operation_id)::text AS wire_invocation_id,
+              o.destination,o.subscription_version,
               o.operation_type,o.schema_version,o.payload,o.accept_until,o.execute_until,o.lease_token::text AS lease_token,o.attempts,
               o.delivery_trace_id,o.delivery_parent_span_id
         """.trimIndent(), limits).singleOrNull() ?: return@transaction null

@@ -90,6 +90,7 @@ def database(role, *, payload_quarantine=True):
             sql((ROOT / "neton-durable/sql/postgresql/V019__outbox_recovery_copy.sql").read_text())
             sql((ROOT / "neton-durable/sql/postgresql/V022__outbox_delivery_trace.sql").read_text())
             sql((ROOT / "neton-durable/sql/postgresql/V026__outbox_compaction.sql").read_text())
+            sql((ROOT / "neton-durable/sql/postgresql/V029__outbox_fanout.sql").read_text())
         if saga:
             sql((ROOT / "neton-saga/sql/postgresql/V001__compensation.sql").read_text())
             sql((ROOT / "neton-saga/sql/postgresql/V002__recovery.sql").read_text())
