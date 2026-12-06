@@ -256,7 +256,7 @@ class PayloadCatalog(private val db: DbContext, internal val tenant: String, ioD
         var callbackActive = true
         var observed: PayloadIntegrityFailure? = null
         var quarantined: PayloadIntegrityProblem?
-        var deliveryAllowed = true
+        var drainDeliveryDeadline: TimeMark? = null
         fun requireTime() { if (started.elapsedNow() >= budget.milliseconds) throw PayloadLeaseExpired() }
         fun requireLive() {
             if (!callbackActive) throw PayloadLeaseExpired()
@@ -306,12 +306,16 @@ class PayloadCatalog(private val db: DbContext, internal val tenant: String, ioD
                 }
                 execute("DELETE FROM nd_payload_reader WHERE $predicate AND token=CAST(:token AS uuid) AND version=:version",
                     params + ("version" to version))
-                if (ioDrain != null) deliveryAllowed = ioDrain.mayDeliver(this)
+                if (ioDrain != null) {
+                    // Start before reading the DB clock so query and commit latency cannot extend the cutoff.
+                    val checked = TimeSource.Monotonic.markNow()
+                    drainDeliveryDeadline = ioDrain.remainingDeliveryMillis(this)?.let { checked + it.milliseconds }
+                }
                 row?.integrityProblem()
             }
         }
         quarantined?.let { throw PayloadIntegrityFailure(it) }
-        if (!deliveryAllowed) throw PayloadLeaseExpired()
+        if (drainDeliveryDeadline?.hasPassedNow() == true) throw PayloadLeaseExpired()
         requireTime()
         return result
     }

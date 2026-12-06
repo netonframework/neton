@@ -26,10 +26,13 @@ internal class PayloadIoDrain(private val db: DbContext, private val tenant: Str
         return admit(tx)
     }
 
-    suspend fun mayDeliver(tx: DbContext): Boolean = with(tx) {
-        gate(shared = true) && fetchAll("""
-            SELECT 1 FROM nd_payload_io_drain WHERE tenant=:tenant AND deadline<=clock_timestamp()
-        """.trimIndent(), scoped).isEmpty()
+    // A missing drain has no delivery cutoff; a failed gate permits no delivery.
+    suspend fun remainingDeliveryMillis(tx: DbContext): Long? = with(tx) {
+        if (!gate(shared = true)) return@with 0L
+        fetchAll("""
+            SELECT GREATEST(0, floor(extract(epoch FROM deadline-clock_timestamp())*1000)::bigint) AS remaining
+            FROM nd_payload_io_drain WHERE tenant=:tenant
+        """.trimIndent(), scoped).singleOrNull()?.long("remaining")
     }
 
     suspend fun start(id: String, timeoutMillis: Long): PayloadIoDrainStatus? {

@@ -221,12 +221,53 @@ def late_integrity_result(binary, config, overwrite):
         print("DC-41 late integrity result PASS: corrupt bytes rejected without mutating the drained catalog")
 
 
+def read_commit_crosses_cutoff(binary, config):
+    with ExitStack() as stack:
+        uri, sql = stack.enter_context(database("payload"))
+        sql((ROOT / "neton-durable/sql/postgresql/V027__payload_io_drain.sql").read_text())
+        sql("""
+            CREATE FUNCTION delay_reader_release_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN PERFORM id FROM payload_attach_gate WHERE id=1 FOR UPDATE; RETURN OLD; END $$;
+            CREATE CONSTRAINT TRIGGER delay_reader_release_commit AFTER DELETE ON nd_payload_reader
+                DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION delay_reader_release_commit();
+        """)
+        auth = secrets.token_hex(32)
+        _, port = start(stack, binary, "payload", uri, auth, payload=dict(config, IO_DRAIN="1"))
+
+        def call(op, body):
+            return request(port, f"/payload/{op}", body, auth)
+
+        status, body = call("begin", "managed")
+        expect(status, 200)
+        key, token = body.decode().split("|")
+        expect(call("managed-put", f"{key}|{token}|original"), (200, b"STORED"))
+        expect(call("stage", f"{key}|{token}"), (200, b"STAGED"))
+        expect(call("attach", f"{key}|owner"), (200, b"ATTACHED"))
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with hold_table(sql, "payload_attach_gate") as committing:
+                with hold_table(sql, "payload_read_gate") as reading:
+                    pending = pool.submit(call, "read", f"{key}|owner|{uuid.uuid4()}")
+                    reading(1)
+                    expect(call("io-drain/start", "commit-cutoff|2000"), (200, b"WAITING"))
+                committing(1)
+                expect(call("io-drain/status", "commit-cutoff"), (200, b"WAITING"))
+                end = time.monotonic() + 5
+                while call("io-drain/status", "commit-cutoff") != (200, b"DEADLINE_EXCEEDED"):
+                    if time.monotonic() >= end:
+                        raise AssertionError("The drain deadline did not expire during reader release commit")
+                    time.sleep(.02)
+            expect(pending.result(), (409, b"REFUSED"))
+        expect(sql("SELECT count(*) FROM nd_payload_reader;"), "0")
+        print("DC-41 read commit PASS: expired delivery rejected after successful reader release")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     binary = parser.parse_args().binary.resolve(strict=True)
     with ExitStack() as stack:
         config, exists, overwrite = minio(stack, fault_writer=True)
+        read_commit_crosses_cutoff(binary, config)
         late_integrity_result(binary, config, overwrite)
         for timeout, reader_first in ((False, True), (False, False), (True, True)):
             run(binary, config, exists, timeout, reader_first)
