@@ -479,6 +479,8 @@ jobs:
           python3 -B tools/ci/durable_invocation_alias.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
           python3 -B tools/ci/durable_keyed_outbox.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
           python3 -B tools/ci/durable_outbox_dispatch.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
+          python3 -B tools/ci/durable_dc30_http_fanout.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe \
+            --native-tests neton-saga/build/bin/linuxX64/debugTest/test.kexe
           python3 -B tools/ci/durable_outbox_drain.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
           python3 -B tools/ci/durable_outbox_copy.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
           python3 -B tools/ci/durable_outbox_backup.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe

@@ -2,8 +2,10 @@
 
 import argparse
 import json
+import os
 import queue
 import secrets
+import subprocess
 import threading
 import time
 from contextlib import ExitStack
@@ -163,7 +165,25 @@ def run(binary):
         print("DC-30 HTTP PASS: distinct targets committed once; killed sender retried only the missing receipt")
 
 
+def run_native(binary):
+    with ExitStack() as stack:
+        fixtures = (("DELIVERY", "outbox"), ("DELIVERY_RECEIVER", "receiver"),
+                    ("COPY_SOURCE", "outbox_migration"), ("COPY_TARGET", "outbox_migration"))
+        env = dict(os.environ, NETON_DC30_REQUIRED="true")
+        for key, role in fixtures:
+            env[f"NETON_DC30_{key}_URI"] = stack.enter_context(database(role))[0]
+        result = subprocess.run([str(binary), "--ktest_filter=*.Dc30OutboxDeliveryContractTest.*", "--ktest_logger=GTEST"],
+                                env=env, text=True, stdout=subprocess.PIPE)
+        print(result.stdout, end="")
+        result.check_returncode()
+        expect("[  PASSED  ] 2 tests." in result.stdout.splitlines(), True)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
-    run(parser.parse_args().binary.resolve(strict=True))
+    parser.add_argument("--native-tests", type=Path)
+    args = parser.parse_args()
+    run(args.binary.resolve(strict=True))
+    if args.native_tests is not None:
+        run_native(args.native_tests.resolve(strict=True))
