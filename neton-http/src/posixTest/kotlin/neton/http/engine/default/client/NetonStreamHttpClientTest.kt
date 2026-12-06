@@ -102,6 +102,59 @@ class NetonStreamHttpClientTest {
     }
 
     @Test
+    fun oneRetryOwnerBoundsUpstreamRequestsAcrossTwoTlsHops() = runBlocking {
+        val protocols = listOf("http/1.1")
+        val first = TestOrigin.start(identity, protocols) { 503 to ByteArray(0) }
+        try {
+            val second = TestOrigin.startBound("::1", first.port, identity, protocols) { 503 to ByteArray(0) }
+            try {
+                val upstreamOrigin = "https://localhost:${first.port}"
+                val policy = OutboundAddressPolicy(allowedHosts = setOf("localhost"))
+                val downstream = client(protocols)
+                try {
+                    withTimeout(25_000) {
+                        for ((clientAttempts, gatewayAttempts) in listOf(3 to 1, 1 to 3, 1 to 1)) {
+                            val directory = ServiceAddressDirectory(staticServiceAddresses(
+                                IpAddress.parse("127.0.0.1")!!, IpAddress.parse("::1")!!), 30.seconds)
+                            val upstream = DiscoveredHttpClient(upstreamOrigin, directory,
+                                HttpClientProvider { client(protocols, it) }, policy)
+                            try {
+                                val gatewayCalls = ReliableHttpCalls(upstream, 8_000, 2_000, 2,
+                                    maxAttempts = gatewayAttempts, backoffMillis = 0, maxInFlightAttempts = 1)
+                                val gateway = TestOrigin.start(identity, protocols) { req ->
+                                    val response = gatewayCalls.request(get("$upstreamOrigin${req.path}"))
+                                    response.statusCode to ByteArray(0)
+                                }
+                                try {
+                                    val calls = ReliableHttpCalls(downstream, 10_000, 6_000, 2,
+                                        maxAttempts = clientAttempts, backoffMillis = 0, maxInFlightAttempts = 1)
+                                    val path = "/owner-$clientAttempts-$gatewayAttempts"
+                                    assertEquals(503, calls.request(get("https://localhost:${gateway.port}$path")).statusCode)
+                                    repeat(clientAttempts) { assertEquals(path, gateway.seen.receive().path) }
+                                    val expected = maxOf(clientAttempts, gatewayAttempts)
+                                    repeat((expected + 1) / 2) {
+                                        val req = first.seen.receive()
+                                        assertEquals(path, req.path)
+                                        assertEquals(listOf("localhost:${first.port}"), req.all("host"))
+                                    }
+                                    repeat(expected / 2) {
+                                        val req = second.seen.receive()
+                                        assertEquals(path, req.path)
+                                        assertEquals(listOf("localhost:${first.port}"), req.all("host"))
+                                    }
+                                    assertTrue(gateway.seen.tryReceive().isFailure)
+                                    assertTrue(first.seen.tryReceive().isFailure)
+                                    assertTrue(second.seen.tryReceive().isFailure)
+                                } finally { gateway.stop() }
+                            } finally { upstream.close() }
+                        }
+                    }
+                } finally { downstream.close() }
+            } finally { second.stop() }
+        } finally { first.stop() }
+    }
+
+    @Test
     fun nodePoolDialsOnlyTheAssignedAddressAndKeepsTheTlsIdentity() = runBlocking {
         val origin = TestOrigin.start(identity, alpn = listOf("http/1.1"))
         val directory = ServiceAddressDirectory(staticServiceAddresses(IpAddress.parse("127.0.0.1")!!), 30.seconds)
