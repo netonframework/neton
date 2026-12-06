@@ -11,6 +11,10 @@ import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.add
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonArray
 import neton.core.Neton
 import neton.core.config.getEnv
 import neton.core.http.HttpStatus
@@ -19,6 +23,8 @@ import neton.durable.DurableClient
 import neton.durable.MigrationBatchConflict
 import neton.durable.NetonHttpOutboxTransport
 import neton.durable.OutboxDispatcher
+import neton.durable.OutboxFanOut
+import neton.durable.OutboxFanOutTarget
 import neton.durable.OutboxHttpPeer
 import neton.durable.OutboxHttpRoute
 import neton.durable.OutboxAdmissionRejected
@@ -61,6 +67,9 @@ private data class OutboxInput(
 
 @Serializable
 private data class OutboxExportRequest(val after: String? = null, val limit: Int)
+
+@Serializable
+private data class FanOutInput(val key: String, val payload: String, val deadline: Long)
 
 @Serializable
 private data class OutboxStatusRequest(
@@ -122,13 +131,19 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
         "recovery" to OutboxStatusCheckpoint(false), "recovery-read" to OutboxStatusCheckpoint(true))
     val peerUrl = getEnv("DC03_OUTBOX_PEER")
     val lookupUrl = getEnv("DC03_OUTBOX_LOOKUP")
+    val fanOut = if (getEnv("DC03_OUTBOX_FANOUT") == "1") OutboxFanOut(db, OutboxScope("dc03", "local", "orders"), writer)
+        else null
+    val targets = (if (fanOut == null) listOf("ledger") else listOf("ledger", "audit"))
+        .map { OutboxFanOutTarget(it, "notifications") }
     val drainFixture = getEnv("DC03_OUTBOX_DRAIN") == "1"
     val witness = if (drainFixture && peerUrl != null) OutboxRelayWitness(db) else null
     val httpClient = (peerUrl ?: lookupUrl)?.let { HttpClient.create {} }
     val httpTransport = httpClient?.let {
-        NetonHttpOutboxTransport(it, mapOf(OutboxHttpRoute("notifications", "ledger") to
-            OutboxHttpPeer(checkNotNull(peerUrl ?: lookupUrl), auth, lookupUrl,
-                propagateDeliveryTrace = getEnv("DC03_TRACE_PROPAGATE") == "1")))
+        NetonHttpOutboxTransport(it, targets.associate { target ->
+            OutboxHttpRoute(target.destination, target.targetId) to
+                OutboxHttpPeer(checkNotNull(peerUrl ?: lookupUrl), auth, lookupUrl,
+                    propagateDeliveryTrace = getEnv("DC03_TRACE_PROPAGATE") == "1")
+        })
     }
     var relay: Job? = null
     var sweeper: Job? = null
@@ -160,6 +175,29 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
         }
         routing {
             get("/ready") { it.response.text("outbox") }
+            if (fanOut != null) post("/outbox/submit-fanout") { ctx ->
+                if (ctx.request.headers["Authorization"] != auth) {
+                    ctx.response.status = HttpStatus.UNAUTHORIZED
+                    ctx.response.text("unauthorized")
+                } else try {
+                    val input = Json.decodeFromString<FanOutInput>(ctx.request.text())
+                    val receipt = fanOut.submit(input.key, targets, "order-created", 1, input.payload,
+                        input.deadline, input.deadline, input.deadline)
+                    ctx.response.text(buildJsonObject {
+                        put("invocationId", receipt.invocationId)
+                        putJsonArray("members") {
+                            for (member in receipt.members) add(buildJsonObject {
+                                put("targetId", member.targetId)
+                                put("operationId", member.operationId)
+                                put("messageId", member.messageId)
+                            })
+                        }
+                    }.toString(), "application/json")
+                } catch (_: SubmissionConflict) {
+                    ctx.response.status = HttpStatus.CONFLICT
+                    ctx.response.text("CONFLICT")
+                }
+            }
             post("/outbox/compact") { ctx ->
                 if (ctx.request.headers["Authorization"] != auth) {
                     ctx.response.status = HttpStatus.UNAUTHORIZED

@@ -243,7 +243,7 @@ fun main(args: Array<String>) {
                     } else try {
                         val event = Json.decodeFromString<OutboxEvent>(ctx.request.text())
                         val id = event.identity
-                        require(id.namespace == "dc03" && id.tenant == "local" && id.source == "orders" && id.target == "ledger")
+                        require(id.namespace == "dc03" && id.tenant == "local" && id.source == "orders" && id.target == env("TARGET"))
                         require(event.destination == "notifications" && event.operationType == "order-created" &&
                             event.schemaVersion == 1 && event.subscriptionVersion == 1)
                         val receiver = OutboxEventReceiver(db)

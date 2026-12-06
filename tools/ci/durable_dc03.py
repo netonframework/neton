@@ -177,7 +177,7 @@ def start(stack, binary, role, uri, token, relay_port=None, target="ledger", sag
           async_reject=False, cutover=None, outbox_drain=False, outbox_binding=None, outbox_lookup_port=None,
           receipt_foreign_db=None, trace=None, receipt_tenant=None, expected_start_failure=None,
           outbox_concurrency=1, outbox_retention_millis=0, outbox_retention_observer_failure=False,
-          async_receipt_gate=1):
+          async_receipt_gate=1, outbox_fanout=False):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -201,6 +201,7 @@ def start(stack, binary, role, uri, token, relay_port=None, target="ledger", sag
     if role == "outbox" and outbox_lookup_port is not None:
         env["DC03_OUTBOX_LOOKUP"] = f"http://127.0.0.1:{outbox_lookup_port}/outbox/lookup"
     env["DC03_OUTBOX_DRAIN"] = str(int(outbox_drain))
+    env["DC03_OUTBOX_FANOUT"] = str(int(outbox_fanout))
     env["DC03_OUTBOX_CONCURRENCY"] = str(outbox_concurrency)
     env["DC03_OUTBOX_RETENTION_MILLIS"] = str(outbox_retention_millis)
     env["DC03_OUTBOX_RETENTION_OBSERVER_FAILURE"] = str(int(outbox_retention_observer_failure))
