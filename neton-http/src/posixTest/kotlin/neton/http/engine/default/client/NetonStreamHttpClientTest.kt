@@ -226,6 +226,45 @@ class NetonStreamHttpClientTest {
     }
 
     @Test
+    fun switchingDiscoveredNodesDoesNotInheritTheFirstNodesTlsIdentity() = runBlocking {
+        val protocols = listOf("http/1.1")
+        val trusted = TestOrigin.start(identity, protocols) { 503 to ByteArray(0) }
+        try {
+            val otherIdentity = testIdentity()
+            val untrusted = TestOrigin.startBound("::1", trusted.port, otherIdentity, protocols) {
+                200 to "reachable".encodeToByteArray()
+            }
+            try {
+                val base = "https://localhost:${trusted.port}"
+                val alternate = IpAddress.parse("::1")!!
+                val directory = ServiceAddressDirectory(staticServiceAddresses(IpAddress.parse("127.0.0.1")!!, alternate), 30.seconds)
+                val upstream = DiscoveredHttpClient(base, directory, HttpClientProvider { client(protocols, it) },
+                    OutboundAddressPolicy(allowedHosts = setOf("localhost")))
+                try {
+                    val calls = ReliableHttpCalls(upstream, 10_000, 4_000, 1,
+                        maxAttempts = 3, backoffMillis = 0, maxInFlightAttempts = 1)
+                    val failure = assertFailsWith<HttpClientException> { calls.request(get("$base/retry")) }
+                    val network = assertIs<HttpClientError.Network>(failure.error)
+                    assertTrue(network.message.contains("certif", ignoreCase = true), network.message)
+                    assertEquals("/retry", trusted.seen.tryReceive().getOrThrow().path)
+                    assertTrue(trusted.seen.tryReceive().isFailure)
+                    assertTrue(untrusted.seen.tryReceive().isFailure)
+                } finally { upstream.close() }
+
+                // Both certificates have the correct hostname; explicit trust is what changes the outcome.
+                val probe = HttpClient.createWith({ NetonStreamHttpClient(it, clientTls(otherIdentity, protocols)) }) {
+                    addressPolicy = OutboundAddressPolicy(allowedHosts = setOf("localhost"))
+                    hostResolver = ServiceAddressDirectory(staticServiceAddresses(alternate), 30.seconds).resolverFor("localhost")
+                }
+                try {
+                    assertEquals("reachable", probe.request(get("$base/probe")).body)
+                    assertEquals("/probe", untrusted.seen.tryReceive().getOrThrow().path)
+                } finally { probe.close() }
+            } finally { untrusted.stop() }
+        } finally { trusted.stop() }
+    }
+
+    @Test
     fun oneRetryOwnerBoundsUpstreamRequestsAcrossTwoTlsHops() = runBlocking {
         val protocols = listOf("http/1.1")
         val first = TestOrigin.start(identity, protocols) { 503 to ByteArray(0) }
