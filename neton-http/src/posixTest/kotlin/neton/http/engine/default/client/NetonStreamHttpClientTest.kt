@@ -20,10 +20,12 @@ import neton.http.client.HttpClientMethod
 import neton.http.client.HttpClientRequest
 import neton.http.client.HttpClientProvider
 import neton.http.client.IpAddress
+import neton.http.client.IpNetwork
 import neton.http.client.HttpClientStreamChunk
 import neton.http.client.OutboundAddressPolicy
 import neton.http.client.ReliableHttpCalls
 import neton.http.client.ServiceAddressDirectory
+import neton.http.client.TargetRejection
 import neton.http.client.dnsServiceAddresses
 import neton.http.client.staticServiceAddresses
 import neton.http.engine.default.TestIdentity
@@ -156,6 +158,38 @@ class NetonStreamHttpClientTest {
             client.close()
             origin.stop()
         }
+    }
+
+    @Test
+    fun switchingDiscoveredNodesRechecksTheAddressPolicyAndStopsOnRejection() = runBlocking {
+        val protocols = listOf("http/1.1")
+        val allowed = TestOrigin.start(identity, protocols) { request ->
+            (if (request.path == "/retry") 503 else 200) to ByteArray(0)
+        }
+        try {
+            val denied = TestOrigin.startBound("::1", allowed.port, identity, protocols) { 200 to ByteArray(0) }
+            try {
+                val base = "https://localhost:${allowed.port}"
+                val directory = ServiceAddressDirectory(staticServiceAddresses(
+                    IpAddress.parse("127.0.0.1")!!, IpAddress.parse("::1")!!), 30.seconds)
+                val policy = OutboundAddressPolicy(allowedPorts = setOf(allowed.port),
+                    allowedNetworks = listOf(IpNetwork.parse("127.0.0.1/32")))
+                val upstream = DiscoveredHttpClient(base, directory, HttpClientProvider { client(protocols, it) }, policy)
+                try {
+                    val calls = ReliableHttpCalls(upstream, 10_000, 4_000, 1,
+                        maxAttempts = 3, backoffMillis = 0, maxInFlightAttempts = 1)
+                    val failure = assertFailsWith<HttpClientException> { calls.request(get("$base/retry")) }
+                    assertEquals(TargetRejection.ADDRESS, assertIs<HttpClientError.TargetRejected>(failure.error).reason)
+                    assertEquals("/retry", allowed.seen.tryReceive().getOrThrow().path)
+                    assertTrue(allowed.seen.tryReceive().isFailure)
+                    assertTrue(denied.seen.tryReceive().isFailure)
+
+                    assertEquals(200, calls.request(get("$base/probe")).statusCode)
+                    assertEquals("/probe", allowed.seen.tryReceive().getOrThrow().path)
+                    assertTrue(denied.seen.tryReceive().isFailure)
+                } finally { upstream.close() }
+            } finally { denied.stop() }
+        } finally { allowed.stop() }
     }
 
     @Test
