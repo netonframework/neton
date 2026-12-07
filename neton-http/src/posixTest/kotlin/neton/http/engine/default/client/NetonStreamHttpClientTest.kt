@@ -4,6 +4,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
@@ -190,6 +191,38 @@ class NetonStreamHttpClientTest {
                 } finally { upstream.close() }
             } finally { denied.stop() }
         } finally { allowed.stop() }
+    }
+
+    @Test
+    fun slowDiscoveredNodeTimesOutBeforeRetryingTheSecondTlsNode() = runBlocking {
+        val protocols = listOf("http/1.1")
+        val slow = TestOrigin.start(identity, protocols) { awaitCancellation() }
+        try {
+            val healthy = TestOrigin.startBound("::1", slow.port, identity, protocols) {
+                200 to "healthy".encodeToByteArray()
+            }
+            try {
+                val base = "https://localhost:${slow.port}"
+                val directory = ServiceAddressDirectory(staticServiceAddresses(
+                    IpAddress.parse("127.0.0.1")!!, IpAddress.parse("::1")!!), 30.seconds)
+                val upstream = DiscoveredHttpClient(base, directory,
+                    HttpClientProvider { client(protocols, it) }, OutboundAddressPolicy(allowedHosts = setOf("localhost")))
+                try {
+                    val path = "/slow-failover"
+                    val calls = ReliableHttpCalls(upstream, 8_000, 2_000, 1,
+                        maxAttempts = 2, backoffMillis = 0, maxInFlightAttempts = 1)
+                    val response = calls.request(get("$base$path"))
+                    assertEquals(200, response.statusCode)
+                    assertEquals("healthy", response.body)
+                    assertEquals(path, slow.seen.tryReceive().getOrThrow().path)
+                    val retried = healthy.seen.tryReceive().getOrThrow()
+                    assertEquals(path, retried.path)
+                    assertEquals(listOf("localhost:${slow.port}"), retried.all("host"))
+                    assertTrue(slow.seen.tryReceive().isFailure)
+                    assertTrue(healthy.seen.tryReceive().isFailure)
+                } finally { upstream.close() }
+            } finally { healthy.stop() }
+        } finally { slow.stop() }
     }
 
     @Test
