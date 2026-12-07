@@ -97,21 +97,29 @@ Apple Silicon, Linux or Windows.
 
 ### Dependency
 
+Use `1.1.2`, the current stable release on Maven Central. The `main` branch
+targets `1.2.0`; switch to that version once it is published.
+
 ```kotlin
-implementation("com.netonstream:neton:1.0.0-beta1")
+implementation("com.netonstream:neton:1.1.2")
 ```
 
-`neton` brings in `neton-core`, `neton-logging`, `neton-http` and `neton-routing` — enough for a
-running service — and pins every other module to the same release, so optional modules are added
-without a version:
+`neton` brings in `neton-core`, `neton-logging`, `neton-http` and `neton-routing`.
+It also brings in the matching `neton-bom`, so optional modules managed by the BOM
+do not need their own version:
 
 ```kotlin
 implementation("com.netonstream:neton-database")
 implementation("com.netonstream:neton-redis")
 ```
 
-Projects that only want the version constraints can use
-`implementation(platform("com.netonstream:neton-bom:1.0.0-beta1"))`.
+If you choose modules individually instead of using `neton`, import the BOM to
+set the version once:
+
+```kotlin
+implementation(platform("com.netonstream:neton-bom:1.1.2"))
+implementation("com.netonstream:neton-http")
+```
 
 ### Minimal Example
 
