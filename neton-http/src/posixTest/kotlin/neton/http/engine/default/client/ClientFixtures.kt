@@ -48,6 +48,7 @@ internal class TestOrigin private constructor(
     private val tls: TlsContext?,
     private val listenHost: String,
     private val listenPort: Int,
+    private val responseHeaders: List<Pair<String, String>>,
     private val respond: suspend (SeenRequest) -> Pair<Int, ByteArray>,
 ) {
     val seen = Channel<SeenRequest>(Channel.UNLIMITED)
@@ -111,6 +112,7 @@ internal class TestOrigin private constructor(
                         seen.trySend(seenRequest)
                         val (status, bytes) = respond(seenRequest)
                         StreamResponse.builder().status(status).header("content-type", "text/plain")
+                            .apply { responseHeaders.forEach { (name, value) -> header(name, value) } }
                             .body(StreamFullBody(Bytes.wrap(bytes)))
                     }
                     config.serveConnection(io, alpn, service).serve()
@@ -132,21 +134,23 @@ internal class TestOrigin private constructor(
         suspend fun start(
             identity: TestIdentity?,
             alpn: List<String> = listOf("h2", "http/1.1"),
+            responseHeaders: List<Pair<String, String>> = emptyList(),
             respond: suspend (SeenRequest) -> Pair<Int, ByteArray> = { 200 to "ok".encodeToByteArray() },
-        ): TestOrigin = startBound("127.0.0.1", 0, identity, alpn, respond)
+        ): TestOrigin = startBound("127.0.0.1", 0, identity, alpn, responseHeaders, respond)
 
         suspend fun startBound(
             host: String,
             port: Int,
             identity: TestIdentity?,
             alpn: List<String>,
+            responseHeaders: List<Pair<String, String>> = emptyList(),
             respond: suspend (SeenRequest) -> Pair<Int, ByteArray>,
         ): TestOrigin {
             ignoreSigpipe()
             val tls = identity?.let {
                 TlsContext(server = true, certificateChainPem = it.certificate, privateKeyPem = it.key, alpnProtocols = alpn)
             }
-            val origin = TestOrigin(tls, host, port, respond)
+            val origin = TestOrigin(tls, host, port, responseHeaders, respond)
             origin.worker.execute(TransferMode.SAFE, { origin }) { it.runOnThisThread() }
             origin.port = withTimeout(10_000) { origin.bound.await() }
             return origin

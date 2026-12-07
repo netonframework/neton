@@ -12,6 +12,7 @@ import neton.core.http.HttpHeaders
 import neton.http.client.HttpClient
 import neton.http.client.HttpAttemptOverloaded
 import neton.http.client.DiscoveredHttpClient
+import neton.http.client.HttpClientBody
 import neton.http.client.HttpClientConfig
 import neton.http.client.HttpClientError
 import neton.http.client.HttpClientException
@@ -33,6 +34,7 @@ import kotlin.io.encoding.ExperimentalEncodingApi
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertIs
 import kotlin.test.assertTrue
 import kotlin.test.fail
 import kotlin.time.Duration.Companion.seconds
@@ -78,6 +80,61 @@ class NetonStreamHttpClientTest {
             client.close()
             origin.stop()
         }
+    }
+
+    @Test
+    fun reliableGetReturnsRedirectWithoutContactingItsLocation() = runBlocking {
+        val protocols = listOf("http/1.1")
+        val target = TestOrigin.start(identity, protocols)
+        try {
+            val location = "https://localhost:${target.port}/destination"
+            val origin = TestOrigin.start(identity, protocols, responseHeaders = listOf("location" to location)) {
+                307 to ByteArray(0)
+            }
+            try {
+                val http = client(protocols)
+                try {
+                    val calls = ReliableHttpCalls(http, 10_000, 4_000, 1, maxAttempts = 3, backoffMillis = 0)
+                    val response = calls.request(get("https://localhost:${origin.port}/redirect"))
+                    assertEquals(307, response.statusCode)
+                    assertEquals(location, response.headers["location"])
+                    assertEquals("/redirect", origin.seen.tryReceive().getOrThrow().path)
+                    assertTrue(origin.seen.tryReceive().isFailure)
+                    assertTrue(target.seen.tryReceive().isFailure)
+                } finally { http.close() }
+            } finally { origin.stop() }
+        } finally { target.stop() }
+    }
+
+    @Test
+    fun processedPostWithLostResponseIsNotReplayedAndReleasesAdmission() = runBlocking {
+        val protocols = listOf("http/1.1")
+        val applied = CompletableDeferred<String>()
+        val origin = TestOrigin.start(identity, protocols) { request ->
+            if (request.path == "/write") {
+                applied.complete(request.body.decodeToString())
+                error("Close the origin connection after applying the write and before replying")
+            }
+            200 to ByteArray(0)
+        }
+        try {
+            val http = client(protocols)
+            try {
+                val base = "https://localhost:${origin.port}"
+                val calls = ReliableHttpCalls(http, 10_000, 4_000, 1,
+                    maxAttempts = 3, backoffMillis = 0, maxInFlightAttempts = 1)
+                val failure = assertFailsWith<HttpClientException> {
+                    calls.request(HttpClientRequest(HttpClientMethod.Post, "$base/write",
+                        body = HttpClientBody.Text("value", "text/plain")))
+                }
+                assertIs<HttpClientError.Network>(failure.error)
+                assertEquals("value", withTimeout(5_000) { applied.await() })
+                assertEquals(200, calls.request(get("$base/probe")).statusCode)
+                assertEquals("/write", origin.seen.tryReceive().getOrThrow().path)
+                assertEquals("/probe", origin.seen.tryReceive().getOrThrow().path)
+                assertTrue(origin.seen.tryReceive().isFailure)
+            } finally { http.close() }
+        } finally { origin.stop() }
     }
 
     @Test
