@@ -117,7 +117,7 @@ If you choose modules individually instead of using `neton`, import the BOM to
 set the version once:
 
 ```kotlin
-implementation(platform("com.netonstream:neton-bom:1.1.2"))
+implementation(project.dependencies.platform("com.netonstream:neton-bom:1.1.2"))
 implementation("com.netonstream:neton-http")
 ```
 
