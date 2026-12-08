@@ -1,5 +1,7 @@
 package neton.durable
 
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import neton.core.http.HttpHeaders
@@ -8,6 +10,8 @@ import neton.http.client.HttpClient
 import neton.http.client.HttpClientBody
 import neton.http.client.HttpClientMethod
 import neton.http.client.HttpClientRequest
+import kotlin.uuid.ExperimentalUuidApi
+import kotlin.uuid.Uuid
 
 /** QUERY never schedules a callback; CALLBACK names a pre-registered sender operation, not a URL. */
 @Serializable
@@ -128,11 +132,23 @@ class NetonHttpCommandTransport(private val client: HttpClient, peers: Map<Inbox
 
     suspend fun query(command: DurableQueryCommand): AsyncInboxReceipt? = exchange(command, query = true)
 
+    @OptIn(ExperimentalUuidApi::class)
     private suspend fun exchange(command: DurableQueryCommand, query: Boolean): AsyncInboxReceipt? {
         val peer = peers[command.scope()] ?: return null
         val url = if (query) peer.lookupUrl ?: return null else peer.url
-        val request = HttpClientRequest(HttpClientMethod.Post, url, HttpHeaders.of("Authorization" to peer.authorization),
+        val trace = currentCoroutineContext()[OutboxDeliveryTrace]
+        val attempt = trace?.let { OutboxHttpAttempt(it.traceId, Uuid.random().toHexString().take(16), it.parentSpanId) }
+        var headers = HttpHeaders.of("Authorization" to peer.authorization)
+        if (attempt != null && peer.propagateDeliveryTrace) {
+            headers = headers.set("traceparent", "00-${attempt.traceId}-${attempt.spanId}-00")
+        }
+        val request = HttpClientRequest(HttpClientMethod.Post, url, headers,
             HttpClientBody.Json(Json.encodeToString(command)))
+        return if (attempt == null) readReceipt(request, command)
+        else withContext(OutboxAttemptContext(attempt)) { readReceipt(request, command) }
+    }
+
+    private suspend fun readReceipt(request: HttpClientRequest, command: DurableCommand): AsyncInboxReceipt? {
         val response = client.readDurableHttpBody(request, 64 * 1024) { it == 200 || it == 202 } ?: return null
         return try {
             Json.decodeFromString<AsyncInboxReceipt>(response.text).takeIf {

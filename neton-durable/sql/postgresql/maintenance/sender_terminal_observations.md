@@ -95,7 +95,12 @@ only on first acceptance, and does not accept retries through the no-effect
 overload. Scope the key to the full trusted business operation; effects must
 use the provided database context and never perform external I/O.
 
-V035 adds opt-in `PostgresQueryCommandDispatcher`. Give it an owned coroutine
+V035 adds opt-in `PostgresQueryCommandDispatcher`. Apply V036 before starting
+the current worker. When trusted inbound trace context exists, enqueue stores
+only the trace ID and producer span ID; it does not alter the command wire or
+idempotency digest. Each attempt has a fresh span, and headers are propagated
+only to peers that opt in. Apply V036 on both sides before moving traced plans.
+Give the worker an owned coroutine
 and a pinned transport; cancel and join before closing the client or pool.
 It keeps at most one live lease per configured scope across processes, retries
 only the original command within the acceptance window, and records handoff

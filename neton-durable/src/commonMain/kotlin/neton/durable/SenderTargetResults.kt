@@ -10,6 +10,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import neton.database.api.DbContext
 import neton.database.api.Row
 import neton.database.sql.PostgresDialect
+import neton.http.diagnostics.currentHttpTrace
 import kotlin.coroutines.cancellation.CancellationException
 
 @Serializable
@@ -88,12 +89,15 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
                 if (ordered.indices.any { current[ordered[it].identity.target] != wires[it] }) throw SubmissionConflict()
                 return@standalone SubmissionReceipt(operationId)
             }
+            val trace = currentHttpTrace()
+            val traceUpdate = if (trace == null) "" else ",command_trace_id=:trace,command_parent_span_id=:parent"
+            val traceArgs = if (trace == null) emptyMap() else mapOf("trace" to trace.traceId, "parent" to trace.spanId)
             for ((index, command) in ordered.withIndex()) {
                 require(command.identity.requestDigest == callbackCommandDigest(command))
                 if (execute("""
-                    UPDATE nd_result_target SET query_wire=:wire WHERE operation_id=$OP AND target_id=:target
+                    UPDATE nd_result_target SET query_wire=:wire$traceUpdate WHERE operation_id=$OP AND target_id=:target
                         AND query_wire IS NULL AND accept_until>extract(epoch FROM clock_timestamp())
-                """.trimIndent(), id + mapOf("wire" to wires[index], "target" to command.identity.target)) != 1L)
+                """.trimIndent(), id + traceArgs + mapOf("wire" to wires[index], "target" to command.identity.target)) != 1L)
                     throw SubmissionExpired()
             }
             SubmissionReceipt(operationId)
@@ -180,15 +184,20 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
                 INSERT INTO nd_result_plan(operation_id,namespace,tenant,caller_scope,invocation_id)
                 VALUES ($OP,:ns,:tenant,:caller,:inv)
             """.trimIndent(), args + mapOf("id" to id, "inv" to invocation)) == 1L)
+            val trace = if (wires.isEmpty()) null else currentHttpTrace()
+            val traceColumns = if (trace == null) "" else ",command_trace_id,command_parent_span_id"
+            val traceValues = if (trace == null) "" else ",:trace,:parent"
+            val traceArgs = if (trace == null) emptyMap() else mapOf("trace" to trace.traceId, "parent" to trace.spanId)
             for ((target, deadline) in fixed) {
                 val wire = wires[target.target]
                 val wireColumn = if (wire == null) "" else ",query_wire"
                 val wireValue = if (wire == null) "" else ",:wire"
                 check(execute("""
-                    INSERT INTO nd_result_target(operation_id,target_id,message_id,request_digest,accept_until$wireColumn)
-                    VALUES ($OP,:target,:message,:digest,:accept$wireValue)
+                    INSERT INTO nd_result_target(operation_id,target_id,message_id,request_digest,accept_until$wireColumn$traceColumns)
+                    VALUES ($OP,:target,:message,:digest,:accept$wireValue$traceValues)
                 """.trimIndent(), mapOf<String, Any>("id" to id, "target" to target.target, "message" to target.messageId,
-                    "digest" to target.requestDigest, "accept" to deadline) + if (wire == null) emptyMap() else mapOf("wire" to wire)) == 1L)
+                    "digest" to target.requestDigest, "accept" to deadline) + traceArgs +
+                    if (wire == null) emptyMap() else mapOf("wire" to wire)) == 1L)
             }
             effect?.invoke(this, id)
             SubmissionReceipt(id)

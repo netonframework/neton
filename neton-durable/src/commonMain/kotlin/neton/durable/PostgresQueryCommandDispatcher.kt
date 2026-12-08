@@ -3,8 +3,10 @@ package neton.durable
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import neton.database.api.DbContext
+import neton.database.api.Row
 import neton.database.sql.PostgresDialect
 import kotlin.random.Random
 import kotlin.time.TimeSource
@@ -22,7 +24,7 @@ class PostgresQueryCommandDispatcher(private val db: DbContext, private val scop
     /** Own this coroutine and cancel/join it before closing the transport or database. */
     suspend fun run(onWorkerFailure: () -> Unit = {}) {
         check(!db.inTransaction())
-        db.fetchAll("SELECT query_dispatch FROM nd_result_target LIMIT 0")
+        db.fetchAll("SELECT query_dispatch,command_trace_id,command_parent_span_id FROM nd_result_target LIMIT 0")
         var backoff = 50L
         while (true) {
             try {
@@ -72,7 +74,7 @@ class PostgresQueryCommandDispatcher(private val db: DbContext, private val scop
                     'attempts',coalesce((t.query_dispatch->>'attempts')::integer,0)+1,
                     'token',gen_random_uuid(),'leaseUntil',$now+10000)
                 FROM due WHERE t.operation_id=due.operation_id AND t.target_id=due.target_id
-                RETURNING t.operation_id::text AS id,t.target_id,t.query_wire,t.accept_until,
+                RETURNING t.operation_id::text AS id,t.target_id,t.query_wire,t.accept_until,t.command_trace_id,t.command_parent_span_id,
                     t.query_dispatch->>'token' AS token,(t.query_dispatch->>'attempts')::integer AS attempts,
                     due.message_id,due.request_digest,due.invocation_id
             """.trimIndent(), args).singleOrNull()
@@ -93,7 +95,7 @@ class PostgresQueryCommandDispatcher(private val db: DbContext, private val scop
             """.trimIndent(), key).singleOrNull()?.long("millis")
         } ?: return true
         val remaining = (budget - mark.elapsedNow().inWholeMilliseconds).coerceAtMost(5_000)
-        val receipt = if (remaining > 0) withTimeoutOrNull(remaining) { transport.deliver(command) } else null
+        val receipt = if (remaining > 0) withTimeoutOrNull(remaining) { row.withTrace { transport.deliver(command) } } else null
         val attempts = row.int("attempts")
         val cap = (250L shl (attempts - 1)).coerceAtMost(5_000)
         bridge.settleEvidence {
@@ -134,7 +136,7 @@ class PostgresQueryCommandDispatcher(private val db: DbContext, private val scop
                 ) UPDATE nd_result_target t SET query_dispatch=t.query_dispatch||jsonb_build_object(
                     'token',gen_random_uuid(),'leaseUntil',$now+10000,'nextPollAt',$now+10000)
                 FROM due WHERE t.operation_id=due.operation_id AND t.target_id=due.target_id
-                RETURNING t.operation_id::text AS id,t.target_id,t.query_wire,t.accept_until,
+                RETURNING t.operation_id::text AS id,t.target_id,t.query_wire,t.accept_until,t.command_trace_id,t.command_parent_span_id,
                     t.query_dispatch->>'token' AS token,t.query_dispatch->>'receiptId' AS receipt_id,
                     due.message_id,due.request_digest,due.invocation_id
             """.trimIndent(), args + ("lookups" to lookups)).singleOrNull()
@@ -155,7 +157,7 @@ class PostgresQueryCommandDispatcher(private val db: DbContext, private val scop
             """.trimIndent(), key).singleOrNull()?.long("millis")
         } ?: return true
         val remaining = (budget - mark.elapsedNow().inWholeMilliseconds).coerceAtMost(5_000)
-        val receipt = if (remaining > 0) withTimeoutOrNull(remaining) { transport.query(command) } else null
+        val receipt = if (remaining > 0) withTimeoutOrNull(remaining) { row.withTrace { transport.query(command) } } else null
         if (receipt != null && receipt.receiptId == row.string("receipt_id") && receipt.state != AsyncInboxState.RECEIVED) {
             results.settlePolled(row.string("id"), InboxResultTarget(command.identity, command.acceptUntil), receipt, row.string("token"))
         }
@@ -169,6 +171,11 @@ class PostgresQueryCommandDispatcher(private val db: DbContext, private val scop
             """.trimIndent(), key + ("delay" to Random.nextLong(500, 1001)))
         }
         return true
+    }
+
+    private suspend fun <T> Row.withTrace(work: suspend () -> T): T {
+        val trace = stringOrNull("command_trace_id") ?: return work()
+        return withContext(OutboxDeliveryTrace(trace, string("command_parent_span_id"))) { work() }
     }
 
     private companion object {

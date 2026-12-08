@@ -206,7 +206,8 @@ def verify_dispatch(binary, migrate=False):
         receiver_db, dst = stack.enter_context(database("receiver"))
         target_uri, target_sql = stack.enter_context(database("outbox_migration")) if migrate else (None, None)
         target_binding = ("query-standby", 2)
-        for migration in ("V034__sender_query_command_intent.sql", "V035__sender_query_dispatch.sql"):
+        for migration in ("V034__sender_query_command_intent.sql", "V035__sender_query_dispatch.sql",
+                          "V036__sender_command_trace.sql"):
             schema = (ROOT / "neton-durable/sql/postgresql" / migration).read_text()
             src(schema)
             if migrate:

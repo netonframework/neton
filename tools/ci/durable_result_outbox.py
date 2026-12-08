@@ -21,7 +21,8 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
     with ExitStack() as stack:
         sender_db, sender_sql = stack.enter_context(database("outbox"))
         if callback:
-            for migration in ("V034__sender_query_command_intent.sql", "V035__sender_query_dispatch.sql"):
+            for migration in ("V034__sender_query_command_intent.sql", "V035__sender_query_dispatch.sql",
+                              "V036__sender_command_trace.sql"):
                 sender_sql((ROOT / "neton-durable/sql/postgresql" / migration).read_text())
         receiver_db, receiver_sql = stack.enter_context(database("receiver"))
         target_db, target_sql = stack.enter_context(database("receiver")) if migrate else (receiver_db, receiver_sql)

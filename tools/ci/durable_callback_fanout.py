@@ -1,11 +1,12 @@
 """DC-30: independent CALLBACK targets, definitive rejection, out-of-order reports and lost ACK."""
 import hashlib
+import http.client
 import json
 import queue
 import secrets
 import sys
 import threading
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
@@ -19,7 +20,8 @@ def run(binary):
     with ExitStack() as stack:
         sender_db, sender_sql = stack.enter_context(database("outbox"))
         receivers = {name: stack.enter_context(database("receiver")) for name in ("audit", "ledger")}
-        for migration in ("V034__sender_query_command_intent.sql", "V035__sender_query_dispatch.sql"):
+        for migration in ("V034__sender_query_command_intent.sql", "V035__sender_query_dispatch.sql",
+                          "V036__sender_command_trace.sql"):
             sender_sql((ROOT / "neton-durable/sql/postgresql" / migration).read_text())
         for _, sql in receivers.values():
             for migration in ("V032__async_result_outbox.sql", "V033__async_result_failure.sql"):
@@ -140,7 +142,8 @@ def verify_sender_cutover(binary):
         target, tgt = stack.enter_context(database("outbox_migration"))
         receiver_db, dst = stack.enter_context(database("receiver"))
         for sql in (src, tgt):
-            for migration in ("V034__sender_query_command_intent.sql", "V035__sender_query_dispatch.sql"):
+            for migration in ("V034__sender_query_command_intent.sql", "V035__sender_query_dispatch.sql",
+                              "V036__sender_command_trace.sql"):
                 sql((ROOT / "neton-durable/sql/postgresql" / migration).read_text())
         for migration in ("V032__async_result_outbox.sql", "V033__async_result_failure.sql"):
             dst((ROOT / "neton-durable/sql/postgresql" / migration).read_text())
@@ -165,7 +168,7 @@ def verify_sender_cutover(binary):
 
         first, replay = queue.Queue(), queue.Queue()
         release_old, allow_result = threading.Event(), threading.Event()
-        command_wires, command_receipts = [], []
+        command_wires, command_receipts, command_headers = [], [], []
         active_sender = None
 
         class Relay(BaseHTTPRequestHandler):
@@ -176,6 +179,7 @@ def verify_sender_cutover(binary):
                 raw = self.rfile.read(int(self.headers["Content-Length"]))
                 if self.path == "/command":
                     expect(self.headers["Authorization"], f"Bearer {auth}")
+                    command_headers.append(dict((name.lower(), value) for name, value in self.headers.items()))
                     status, body = request(receiver, "/command/accept", raw, auth)
                     command_wires.append(raw)
                     command_receipts.append(json.loads(body)["receiptId"])
@@ -215,12 +219,30 @@ def verify_sender_cutover(binary):
             with patch.dict("os.environ", base_env | {
                 "DC03_QUERY_COMMAND_TOKEN": auth, "DC03_QUERY_DISPATCH_URL": base_url + "/command",
             }):
-                return start(stack, binary, "outbox", uri, auth, outbox_drain=True, outbox_binding=binding)[1]
+                return start(stack, binary, "outbox", uri, auth, outbox_drain=True, outbox_binding=binding,
+                             trace={"PROPAGATE": "1"})[1]
 
         origin = start_writer(source)
         attach = json.dumps(dict(operationId=operation.decode(), commands=[wire]))
-        expect(request(origin, "/outbox/callback-commands", attach, auth), (200, operation))
+        trace_id, upstream_span = "1" * 32, "2" * 16
+
+        def traced_attach(port, trace):
+            with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=10)) as client:
+                client.request("POST", "/outbox/callback-commands", attach, {
+                    "Content-Type": "application/json", "Authorization": f"Bearer {auth}",
+                    "traceparent": f"00-{trace}-{upstream_span}-01",
+                    "tracestate": "private=do-not-forward", "baggage": "user=do-not-forward",
+                })
+                response = client.getresponse()
+                return response.status, response.read()
+
+        expect(traced_attach(origin, trace_id), (200, operation))
         receipt = first.get(timeout=12)
+        original_trace = src("SELECT command_trace_id,command_parent_span_id FROM nd_result_target;")
+        stored_trace, stored_span = original_trace.split("|")
+        expect(stored_trace, trace_id)
+        if len(stored_span) != 16 or stored_span == upstream_span:
+            raise AssertionError("Expected the server operation span, not the inbound parent")
         expect(request(origin, "/outbox/drain", "10000", auth)[0], 200)
         expect(request(origin, "/outbox/freeze", "", auth), (200, b"false"))
         src("UPDATE nd_outbox_writer SET drain_deadline=clock_timestamp()-interval '1 second';")
@@ -233,7 +255,8 @@ def verify_sender_cutover(binary):
         expect(replay.get(timeout=12), receipt)
         wait_for(lambda: tgt("SELECT query_dispatch->>'state',query_dispatch->>'receiptId' FROM nd_result_target;"),
                  lambda value: value == f"HANDED_OFF|{receipt}", "target obtains original handoff")
-        expect(request(active_sender, "/outbox/callback-commands", attach, auth), (200, operation))
+        expect(traced_attach(active_sender, "3" * 32), (200, operation))
+        expect(tgt("SELECT command_trace_id,command_parent_span_id FROM nd_result_target;"), original_trace)
         allow_result.set()
         dst("UPDATE nd_async_result_outbox SET next_attempt_at=clock_timestamp() WHERE state='PENDING';")
         wait_for(lambda: tgt("SELECT receipt_id::text,state FROM nd_remote_result;"),
@@ -241,8 +264,14 @@ def verify_sender_cutover(binary):
         expect(src("SELECT count(*) FROM nd_remote_result;"), "0")
         expect(src("SELECT writable FROM nd_outbox_writer;"), "f")
         expect(command_wires, [command_wires[0], command_wires[0]])
+        traces = [headers["traceparent"].split("-") for headers in command_headers]
+        expect([(parts[0], parts[1], parts[3]) for parts in traces], [("00", trace_id, "00")] * 2)
+        if len({parts[2] for parts in traces} | {stored_span}) != 3:
+            raise AssertionError("Each network attempt must have its own span")
+        for headers in command_headers:
+            expect({"tracestate", "baggage"} & headers.keys(), set())
         expect(dst("SELECT balance,applies FROM ledger;"), "7|1")
-        print("DC-41 CALLBACK sender cutover PASS: expired send lease transfers the original command and result binding")
+        print("DC-41 CALLBACK sender cutover PASS: original command, result binding and trace survive cutover")
 
 
 if __name__ == "__main__":

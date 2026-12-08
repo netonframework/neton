@@ -231,7 +231,8 @@ internal object OutboxCopy {
         if (plans > 0) {
             if (fetchAll("""
                 SELECT 1 $intake $targetIntake
-                CROSS JOIN (VALUES ('query_wire'), ('query_dispatch')) AS schema_column(name)
+                CROSS JOIN (VALUES ('query_wire'), ('query_dispatch'), ('command_trace_id'), ('command_parent_span_id'))
+                    AS schema_column(name)
                 WHERE jsonb_exists(member->'target',schema_column.name)
                   AND NOT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('nd_result_target')
                     AND attname=schema_column.name AND NOT attisdropped)

@@ -33,7 +33,7 @@ internal class OutboxDeliveryTrace(val traceId: String, val parentSpanId: String
 /** Local correlation for one streamed delivery attempt; never used as authorization or message identity. */
 class OutboxHttpAttempt internal constructor(val traceId: String, val spanId: String, val parentSpanId: String)
 
-private class OutboxAttemptContext(val attempt: OutboxHttpAttempt) : AbstractCoroutineContextElement(Key) {
+internal class OutboxAttemptContext(val attempt: OutboxHttpAttempt) : AbstractCoroutineContextElement(Key) {
     companion object Key : CoroutineContext.Key<OutboxAttemptContext>
 }
 

@@ -174,7 +174,7 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
 
     try { Neton.run(args) {
         http { this.port = port }
-        if (fanOut != null && propagateTrace) httpTraceContext { it == "127.0.0.1" }
+        if (propagateTrace) httpTraceContext { it == "127.0.0.1" }
         if (sweepMillis > 0) onStart {
             sweeper = CoroutineScope(Dispatchers.Default).launch {
                 retention.run(sweepMillis, limit = 1) {
@@ -202,7 +202,8 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
             val token = "Bearer " + requireNotNull(getEnv("DC03_QUERY_COMMAND_TOKEN"))
             val peers = commandPeers.map { (target, url) ->
                 val lookup = if (target == "ledger") getEnv("DC03_QUERY_DISPATCH_LOOKUP") else null
-                InboxScope(commandNamespace, "local", "orders", target) to OutboxHttpPeer(url, token, lookup)
+                InboxScope(commandNamespace, "local", "orders", target) to
+                    OutboxHttpPeer(url, token, lookup, propagateDeliveryTrace = propagateTrace)
             }.toMap()
             val transport = NetonHttpQueryCommandTransport(checkNotNull(httpClient), peers)
             commandWorker = CoroutineScope(Dispatchers.Default).launch {
