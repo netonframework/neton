@@ -95,6 +95,7 @@ def run(binary):
                 'FROZEN',0,repeat('c',64));
         """)
         source_sql(cutover, resource="origin", profile="")
+        source_sql("INSERT INTO fixture_payload_owner VALUES ('before-cutover'), ('after-cutover');")
 
         key, upload = ok("payload/begin", "managed").split("|")
         value = "joint-proof"
@@ -122,22 +123,44 @@ def run(binary):
             """)
 
         refused("activate")  # no source retirement
+        pending_key, pending_token = ok("payload/begin", "managed").split("|")
         reader = str(uuid.uuid4())
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            with hold_table(source_sql, "payload_read_gate") as waiting:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            with hold_table(source_sql, "payload_attach_gate") as attaching:
+                attachment = pool.submit(call, "payload/attach", f"{key}|before-cutover")
+                attaching(1)
+                expect(call("payload/io-drain/start", "plan|45000"), (409, b"REFUSED"))
+                expect(source_sql("SELECT count(*) FROM nd_payload_io_drain;"), "0")
+            expect(attachment.result(), (200, b"ATTACHED"))
+
+            with ExitStack() as upload_gate, hold_table(source_sql, "payload_read_gate") as waiting:
+                writing = upload_gate.enter_context(hold_table(source_sql, "payload_put_gate"))
+                pending_put = pool.submit(call, "payload/managed-put", f"{pending_key}|{pending_token}|in-flight")
+                writing(1)
                 read = pool.submit(call, "payload/read", f"{key}|owner|{reader}")
                 waiting(1)
                 expect(ok("payload/io-drain/start", "plan|45000"), "WAITING")
+                expect(call("payload/attach", f"{key}|after-cutover"), (409, b"REFUSED"))
+                expect(call("payload/detach", f"{key}|before-cutover"), (409, b"REFUSED"))
                 retirement = ok(endpoint("retire"), "origin-controller")
                 refused("activate")
                 expect(sealed(), "")
                 source_sql("UPDATE nd_payload_reader SET expires_at=clock_timestamp() WHERE token=CAST(:'token' AS uuid);",
                            token=reader)
+                source_sql("UPDATE nd_payload SET upload_until=clock_timestamp() WHERE object_key=CAST(:'key' AS uuid);",
+                           key=pending_key)
+                expect(ok("payload/io-drain/status", "plan"), "WAITING")
+                refused("activate")
+                expect(sealed(), "")  # an expired upload token does not stop an in-flight PUT
+                upload_gate.close()
+                expect(pending_put.result(), (200, b"STORED"))
                 expect(ok("payload/io-drain/status", "plan"), "QUIESCENT")
                 refused("activate")
                 expect(sealed(), "")  # status is not proof; the reader has not released
                 refused("generic")
             expect(read.result(), (200, value.encode()))
+        expect(source_exists(pending_key), True)
+        expect(source_sql("SELECT string_agg(owner,',' ORDER BY owner) FROM nd_payload_ref;"), "before-cutover,owner")
 
         refused("activate")  # DB seal now exists, independent external isolation still absent
         proof = sealed()
