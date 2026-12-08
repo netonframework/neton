@@ -42,7 +42,7 @@ class OutboxMigrationGate(private val db: DbContext, writer: OutboxWriter) {
         if (queryDispatch) {
             val queryWaiting = fetchAll("""
                 SELECT 1 FROM nd_result_target t CROSS JOIN nd_outbox_writer w
-                WHERE w.singleton AND t.query_dispatch->>'state'='LEASED' AND LEAST(
+                WHERE w.singleton AND t.query_dispatch->>'token' IS NOT NULL AND LEAST(
                     (t.query_dispatch->>'leaseUntil')::bigint,
                     floor(extract(epoch FROM w.drain_deadline)*1000)::bigint
                 )>floor(extract(epoch FROM clock_timestamp())*1000)::bigint LIMIT 1
@@ -52,6 +52,10 @@ class OutboxMigrationGate(private val db: DbContext, writer: OutboxWriter) {
                 UPDATE nd_result_target SET query_dispatch=jsonb_build_object('state','RETRY',
                     'attempts',(query_dispatch->>'attempts')::integer,'lastFailure','UNCONFIRMED')
                 WHERE query_dispatch->>'state'='LEASED'
+            """.trimIndent())
+            execute("""
+                UPDATE nd_result_target SET query_dispatch=query_dispatch-'token'-'leaseUntil'-'nextPollAt'
+                WHERE query_dispatch->>'state'='HANDED_OFF' AND query_dispatch->>'token' IS NOT NULL
             """.trimIndent())
         }
         // Any network side effect is still unknown, including one with a late receipt.

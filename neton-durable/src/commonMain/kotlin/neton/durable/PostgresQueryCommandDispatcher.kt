@@ -9,12 +9,13 @@ import neton.database.sql.PostgresDialect
 import kotlin.random.Random
 import kotlin.time.TimeSource
 
-/** Sends queued QUERY intents; business results are read separately through authoritative reconciliation. */
+/** Sends queued QUERY intents and separately polls their pinned authoritative result endpoints. */
 class PostgresQueryCommandDispatcher(private val db: DbContext, private val scope: OutboxScope,
     writer: OutboxWriter, private val transport: NetonHttpQueryCommandTransport) {
     init { require(db.dialect is PostgresDialect) }
 
     private val bridge = DurableTransactionBridge(db, writer)
+    private val results = SenderTargetResults(db, scope, writer)
     private val args = mapOf("ns" to scope.namespace, "tenant" to scope.tenant, "caller" to scope.caller)
 
     /** Own this coroutine and cancel/join it before closing the transport or database. */
@@ -24,7 +25,9 @@ class PostgresQueryCommandDispatcher(private val db: DbContext, private val scop
         var backoff = 50L
         while (true) {
             try {
-                if (!dispatch()) delay(100)
+                val sent = dispatch()
+                val polled = pollResult()
+                if (!sent && !polled) delay(100)
                 backoff = 50
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -104,6 +107,59 @@ class PostgresQueryCommandDispatcher(private val db: DbContext, private val scop
                     AND (w.drain_deadline IS NULL OR w.drain_deadline>clock_timestamp())
             """.trimIndent(), key + mapOf("receipt" to receipt?.receiptId, "attempts" to attempts,
                 "delay" to Random.nextLong(cap / 2, cap + 1)))
+        }
+        return true
+    }
+
+    private suspend fun pollResult(): Boolean {
+        val row = bridge.standalone(write = true) {
+            fetchAll("""
+                WITH due AS (
+                    SELECT t.operation_id,t.target_id,s.retention_until,t.message_id,t.request_digest,p.invocation_id
+                    FROM nd_result_target t JOIN nd_result_plan p USING (operation_id) JOIN nd_submission s USING (operation_id)
+                    WHERE $scopeSql AND t.query_dispatch->>'state'='HANDED_OFF' AND t.query_wire IS NOT NULL
+                      AND NOT s.details_compacted AND s.retention_until*1000>$now
+                      AND coalesce((t.query_dispatch->>'nextPollAt')::bigint,0)<=$now
+                      AND NOT EXISTS(SELECT 1 FROM nd_remote_result r WHERE r.operation_id=t.operation_id AND r.target_id=t.target_id)
+                      AND NOT EXISTS(SELECT 1 FROM nd_result_target live JOIN nd_result_plan p USING (operation_id)
+                        WHERE $scopeSql AND (live.query_dispatch->>'leaseUntil')::bigint>$now)
+                    ORDER BY coalesce((t.query_dispatch->>'nextPollAt')::bigint,0),t.operation_id,t.target_id
+                    LIMIT 1 FOR UPDATE OF t SKIP LOCKED
+                ) UPDATE nd_result_target t SET query_dispatch=t.query_dispatch||jsonb_build_object(
+                    'token',gen_random_uuid(),'leaseUntil',$now+10000,'nextPollAt',$now+10000)
+                FROM due WHERE t.operation_id=due.operation_id AND t.target_id=due.target_id
+                RETURNING t.operation_id::text AS id,t.target_id,t.query_wire,t.accept_until,
+                    t.query_dispatch->>'token' AS token,t.query_dispatch->>'receiptId' AS receipt_id,
+                    due.message_id,due.request_digest,due.invocation_id
+            """.trimIndent(), args).singleOrNull()
+        } ?: return false
+        val command = Json.decodeFromString<DurableQueryCommand>(row.string("query_wire"))
+        check(command.identity == DeliveryIdentity(1, scope.namespace, scope.tenant, scope.caller, row.string("target_id"),
+            row.string("message_id"), row.string("invocation_id"), row.string("request_digest")) &&
+            command.acceptUntil == row.long("accept_until"))
+        val key = mapOf<String, Any>("id" to row.string("id"), "target" to row.string("target_id"), "token" to row.string("token"))
+        val mark = TimeSource.Monotonic.markNow()
+        val budget = bridge.standalone(write = false) {
+            fetchAll("""
+                SELECT LEAST(s.retention_until*1000,(t.query_dispatch->>'leaseUntil')::bigint,
+                    floor(extract(epoch FROM w.drain_deadline)*1000)::bigint)-$now AS millis
+                FROM nd_result_target t JOIN nd_submission s USING (operation_id)
+                CROSS JOIN nd_outbox_writer w WHERE w.singleton AND $owned
+            """.trimIndent(), key).singleOrNull()?.long("millis")
+        } ?: return true
+        val remaining = (budget - mark.elapsedNow().inWholeMilliseconds).coerceAtMost(5_000)
+        val receipt = if (remaining > 0) withTimeoutOrNull(remaining) { transport.query(command) } else null
+        if (receipt != null && receipt.receiptId == row.string("receipt_id") && receipt.state != AsyncInboxState.RECEIVED) {
+            results.settlePolled(row.string("id"), InboxResultTarget(command.identity, command.acceptUntil), receipt, row.string("token"))
+        }
+        bridge.settleEvidence {
+            execute("""
+                UPDATE nd_result_target t SET query_dispatch=(t.query_dispatch-'token'-'leaseUntil')||jsonb_build_object(
+                    'nextPollAt',$now+CAST(:delay AS bigint))
+                FROM nd_outbox_writer w WHERE w.singleton AND $owned
+                  AND (t.query_dispatch->>'leaseUntil')::bigint>$now
+                  AND (w.drain_deadline IS NULL OR w.drain_deadline>clock_timestamp())
+            """.trimIndent(), key + ("delay" to Random.nextLong(500, 1001)))
         }
         return true
     }

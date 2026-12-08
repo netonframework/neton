@@ -162,6 +162,7 @@ def verify_dispatch(binary):
             src((ROOT / "neton-durable/sql/postgresql" / migration).read_text())
         send_token, receive_token = (secrets.token_hex(32) for _ in range(2))
         accepted, release = threading.Event(), threading.Event()
+        mismatch, allow_terminal = threading.Event(), threading.Event()
         wires, receipts = [], []
 
         def boot_receiver(worker):
@@ -175,18 +176,25 @@ def verify_dispatch(binary):
                 pass
 
             def do_POST(self):
-                expect(self.path, "/command/accept")
                 expect(self.headers["Authorization"], f"Bearer {receive_token}")
                 raw = self.rfile.read(int(self.headers["Content-Length"]))
                 status, payload = request(receiver_port, self.path, raw, receive_token)
-                expect(status, 202)
-                wires.append(raw)
-                receipts.append(json.loads(payload)["receiptId"])
-                if len(wires) == 1:
-                    accepted.set()
-                    release.wait(8)
-                    self.close_connection = True
-                    return
+                if self.path == "/command/accept":
+                    expect(status, 202)
+                    wires.append(raw)
+                    receipts.append(json.loads(payload)["receiptId"])
+                    if len(wires) == 1:
+                        accepted.set()
+                        release.wait(8)
+                        self.close_connection = True
+                        return
+                else:
+                    expect(self.path, "/command/query")
+                    if status == 200 and not allow_terminal.is_set():
+                        wrong = json.loads(payload)
+                        wrong["receiptId"] = "00000000-0000-4000-8000-000000000000"
+                        payload = json.dumps(wrong).encode()
+                        mismatch.set()
                 self.send_response(status)
                 self.send_header("Content-Length", str(len(payload)))
                 self.end_headers()
@@ -202,6 +210,7 @@ def verify_dispatch(binary):
         def boot_sender():
             with patch.dict("os.environ", {"DC03_QUERY_COMMAND_ENQUEUE": "1",
                                            "DC03_QUERY_DISPATCH_URL": f"http://127.0.0.1:{relay.server_port}/command/accept",
+                                           "DC03_QUERY_DISPATCH_LOOKUP": f"http://127.0.0.1:{relay.server_port}/command/query",
                                            "DC03_QUERY_COMMAND_TOKEN": receive_token}):
                 return start(stack, binary, "outbox", sender_db, send_token)
 
@@ -236,7 +245,16 @@ def verify_dispatch(binary):
         status, final = request(receiver_port, "/command/query", json.dumps(command), receive_token)
         expect(status, 200)
         expect(json.loads(final), dict(identity=identity, receiptId=receipts[0], state="SUCCEEDED", result="credited:7"))
-        print("DC-30 QUERY worker PASS: lost ACK after durable receipt; restart hands off original bytes without marking a terminal")
+        expect(mismatch.wait(8), True)
+        wait_for(lambda: src("SELECT query_dispatch->>'token' IS NULL FROM nd_result_target;"),
+                 lambda value: value == "t", "mismatched poll discarded")
+        expect(src("SELECT count(*) FROM nd_remote_result;"), "0")
+        allow_terminal.set()
+        wait_for(lambda: src("SELECT receipt_id::text,state FROM nd_remote_result;"),
+                 lambda value: value == f"{receipts[0]}|SUCCEEDED", "automatic authoritative result settlement")
+        expect(wires, [wires[0], wires[0]])
+        expect(dst("SELECT balance,applies FROM ledger;"), "7|1")
+        print("DC-30 QUERY worker PASS: lost ACK restart, matched handoff, then one automatic settlement without resend")
 
 
 if __name__ == "__main__":

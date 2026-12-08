@@ -206,8 +206,11 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
         return settle(operationId, expected, receipt)
     }
 
+    internal suspend fun settlePolled(operationId: String, expected: InboxResultTarget,
+        receipt: AsyncInboxReceipt, token: String): SenderResultReconciliation = settle(operationId, expected, receipt, token)
+
     private suspend fun settle(operationId: String, expected: InboxResultTarget,
-        receipt: AsyncInboxReceipt): SenderResultReconciliation {
+        receipt: AsyncInboxReceipt, pollToken: String? = null): SenderResultReconciliation {
         if (!receipt.matchesAsyncInboxResult(expected.identity)) return SenderResultReconciliation.CONFLICT
         if (receipt.state == AsyncInboxState.RECEIVED) return SenderResultReconciliation.NON_TERMINAL
 
@@ -230,6 +233,14 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
                     }
                     else -> return@settleEvidence SenderResultReconciliation.UNKNOWN
                 }
+                val pollGuard = if (pollToken == null) "" else """
+                      AND EXISTS (SELECT 1 FROM nd_result_target WHERE operation_id=$OP AND target_id=:target
+                        AND query_dispatch->>'state'='HANDED_OFF' AND query_dispatch->>'token'=:poll
+                        AND query_dispatch->>'receiptId'=:receipt
+                        AND (query_dispatch->>'leaseUntil')::bigint>floor(extract(epoch FROM clock_timestamp())*1000)::bigint)
+                """.trimIndent()
+                val outcome = id + mapOf("receipt" to receipt.receiptId, "state" to receipt.state.name,
+                    "result" to receipt.result, "rejection" to receipt.rejection)
                 val inserted = execute("""
                     INSERT INTO nd_remote_result(operation_id,target_id,receipt_id,result_version,state,result,rejection)
                     SELECT $OP,:target,CAST(CAST(:receipt AS text) AS uuid),1,:state,CAST(:result AS text),CAST(:rejection AS text)
@@ -237,9 +248,9 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
                         AND retention_until>extract(epoch FROM clock_timestamp()) AND NOT details_compacted)
                       AND EXISTS (SELECT 1 FROM nd_outbox_writer WHERE singleton AND writable
                         AND (drain_deadline IS NULL OR drain_deadline>clock_timestamp()))
+                      $pollGuard
                     ON CONFLICT (operation_id,target_id) DO NOTHING
-                """.trimIndent(), id + mapOf("receipt" to receipt.receiptId, "state" to receipt.state.name,
-                    "result" to receipt.result, "rejection" to receipt.rejection))
+                """.trimIndent(), if (pollToken == null) outcome else outcome + ("poll" to pollToken))
                 if (inserted == 1L) SenderResultReconciliation.APPLIED
                 else SenderResultReconciliation.UNKNOWN
             }

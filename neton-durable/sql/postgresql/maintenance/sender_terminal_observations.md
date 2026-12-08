@@ -87,8 +87,11 @@ V035 adds opt-in `PostgresQueryCommandDispatcher`. Give it an owned coroutine
 and a pinned transport; cancel and join before closing the client or pool.
 It keeps at most one live lease per configured scope across processes, retries
 only the original command within the acceptance window, and records handoff
-only from a matching durable receipt. Handoff is not a business terminal;
-query and settle the business result separately. Use V035 and the upgraded
+only from a matching durable receipt. Handoff is not a business terminal.
+Configure the pinned lookup endpoints as well: the dispatcher polls after
+handoff until the retention deadline, with a durable schedule and lease.
+It settles only an exact terminal for the original receipt. Missing or
+mismatched query responses never trigger a resend. Use V035 and the upgraded
 controller on both sides before moving a dispatched plan. The shared drain
 stops new claims and fences old settlements; expired leases migrate without
 their tokens. Do not use older freeze/copy controllers with active V035 writers.

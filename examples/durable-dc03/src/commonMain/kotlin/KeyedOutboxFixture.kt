@@ -193,7 +193,8 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
         if (queryPeer != null) onStart {
             val token = "Bearer " + requireNotNull(getEnv("DC03_QUERY_COMMAND_TOKEN"))
             val transport = NetonHttpQueryCommandTransport(checkNotNull(httpClient),
-                mapOf(InboxScope("dc03-command", "local", "orders", "ledger") to OutboxHttpPeer(queryPeer, token)))
+                mapOf(InboxScope("dc03-command", "local", "orders", "ledger") to
+                    OutboxHttpPeer(queryPeer, token, getEnv("DC03_QUERY_DISPATCH_LOOKUP"))))
             commandWorker = CoroutineScope(Dispatchers.Default).launch {
                 PostgresQueryCommandDispatcher(db, OutboxScope("dc03-command", "local", "orders"), writer, transport)
                     .run { println("QUERY_COMMAND_WORKER_PAUSED") }

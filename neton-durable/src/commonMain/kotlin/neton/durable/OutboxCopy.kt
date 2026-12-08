@@ -178,6 +178,7 @@ internal object OutboxCopy {
                   WHERE ((member->'target'->>'operation_id')=$resultPlan->>'operation_id'
                     AND (member->'target'->>'accept_until')::bigint<=($submission->>'retention_until')::bigint
                     AND coalesce(member->'target'->'query_dispatch'->>'state','')<>'LEASED'
+                    AND NOT coalesce(jsonb_exists(member->'target'->'query_dispatch','token'),false)
                     AND (member->'terminal'='null'::jsonb OR
                         (member->'terminal'->>'operation_id')=$resultPlan->>'operation_id'
                         AND (member->'terminal'->>'target_id')=(member->'target'->>'target_id'))) IS NOT TRUE
