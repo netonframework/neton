@@ -1,6 +1,6 @@
 # Sender terminal observations
 
-V030 adds a bounded, query-only sender profile for commands managed by the
+V030 adds a bounded sender observation profile for commands managed by the
 application. Register the exact original Async Inbox v1 identities **before**
 the application dispatches them. The same submission scope, key, target set,
 and deadlines return the same local operation ID. Each target is resolved to
@@ -16,12 +16,20 @@ terminal is idempotent and a changed receipt, state, result, or rejection
 does not overwrite it. The current accepted proof profile is immutable
 Async Inbox v1; it does not implement a result-version upgrade protocol.
 
+For a push endpoint, authenticate the receiver independently. Use
+`observePushedResult` with an access check binding the authenticated peer to
+the original scope, operation and receiver identity. Do not derive authorization
+from the receipt body or accept credentials intended for another receiver.
+Push and query observations use the same terminal write. Acknowledge a push
+only on `APPLIED` or `ALREADY_APPLIED`; `UNKNOWN` does not confirm a write or
+authorize resending the command. The framework does not schedule receiver pushes.
+
 The PostgreSQL profile allows up to 64 reserved plans per writer and at most
 16 targets per plan, with result bodies up to 8192 UTF-8 bytes. Reads respect
 the registered retention deadline. This slice does not compact result
 bodies or recycle keys; reaching the cap rejects admission rather than
 forgetting identity. It also does not add a result-requesting wire, automatic
-dispatch, a push callback endpoint, or an aggregate wait policy. Existing
+dispatch or an aggregate wait policy. Existing
 `EVENT/NONE` continues to return `ResultNotRequested`.
 
 Apply V030 before using this profile or the updated copy controller. Both

@@ -38,8 +38,13 @@ sealed interface SenderResultPlanStatus {
 
 enum class SenderResultReconciliation { APPLIED, ALREADY_APPLIED, CONFLICT, NON_TERMINAL, UNKNOWN, EXPIRED, FORBIDDEN }
 
+/** Bind the authenticated peer to the original scope, operation and receiver identity before accepting a push. */
+fun interface SenderResultPushAccess {
+    suspend fun allowed(scope: OutboxScope, operationId: String, identity: DeliveryIdentity): Boolean
+}
+
 /**
- * Query-only result observation for externally managed commands on the authoritative Outbox writer.
+ * Result observation for externally managed commands on the authoritative Outbox writer.
  * Register trusted original identities before any external send. This does not enqueue, send, wait
  * for delivery, or guarantee recovery of an external send. Use the same scope and key to recover
  * registration after an ambiguous commit. Only the Async Inbox v1 immutable terminal profile is supported.
@@ -149,11 +154,36 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
         if (!access.allowed(scope, operationId)) return SenderResultReconciliation.FORBIDDEN
         if (proof == InboxTargetResult.Conflict) return SenderResultReconciliation.CONFLICT
         val receipt = (proof as? InboxTargetResult.Observed)?.receipt ?: return SenderResultReconciliation.UNKNOWN
+        return settle(operationId, expected, receipt)
+    }
+
+    /**
+     * Record trusted push evidence without querying or sending to a peer. The host must
+     * authenticate the caller and scope [access] to that receiver; the receipt is not a
+     * credential. Only APPLIED and ALREADY_APPLIED confirm a durable terminal.
+     */
+    suspend fun observePushedResult(operationId: String, receipt: AsyncInboxReceipt,
+        access: SenderResultPushAccess): SenderResultReconciliation {
+        val identity = receipt.identity
+        require(boundedKey(identity.target))
+        val expected = when (val plan = status(operationId) { scope, id -> access.allowed(scope, id, identity) }) {
+            is SenderResultPlanStatus.Found -> plan.targets.firstOrNull { it.target.identity.target == identity.target }
+                ?.target ?: return SenderResultReconciliation.CONFLICT
+            SenderResultPlanStatus.Expired -> return SenderResultReconciliation.EXPIRED
+            SenderResultPlanStatus.Forbidden -> return SenderResultReconciliation.FORBIDDEN
+            else -> return SenderResultReconciliation.UNKNOWN
+        }
+        return settle(operationId, expected, receipt)
+    }
+
+    private suspend fun settle(operationId: String, expected: InboxResultTarget,
+        receipt: AsyncInboxReceipt): SenderResultReconciliation {
         if (!receipt.validFor(expected.identity)) return SenderResultReconciliation.CONFLICT
         if (receipt.state == AsyncInboxState.RECEIVED) return SenderResultReconciliation.NON_TERMINAL
 
         return uncertain(SenderResultReconciliation.UNKNOWN) {
             bridge.settleEvidence {
+                val targetId = expected.identity.target
                 val id = mapOf("id" to operationId, "target" to targetId)
                 val locked = fetchAll("""
                     SELECT 1 FROM nd_result_target WHERE operation_id=$OP AND target_id=:target FOR UPDATE

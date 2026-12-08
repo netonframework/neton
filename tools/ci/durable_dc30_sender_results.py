@@ -12,7 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
-from durable_dc03 import database, expect, hold_table, request, start, stop
+from durable_dc03 import _hold_fixture_lock, database, expect, hold_table, request, start, stop
 from durable_outbox_copy import wait_for
 
 
@@ -25,6 +25,7 @@ def run(binary):
         peers = {}
         overrides = {}
         token = secrets.token_hex(32)
+        push_tokens = {name: secrets.token_hex(32) for name in ("ledger", "audit")}
         bindings = (("results-origin", 1), ("results-standby", 2))
         for sql, binding, opened in ((src, bindings[0], "true"), (dst, bindings[1], "false")):
             sql("UPDATE nd_outbox_writer SET resource_id=:'resource', generation=:'epoch', writable=:'opened';",
@@ -55,8 +56,9 @@ def run(binary):
         stack.callback(relay.shutdown)
 
         def observer(uri, binding):
-            with patch.dict("os.environ", {f"DC03_RESULT_PEER_{name}": f"http://127.0.0.1:{relay.server_port}"
-                                          for name in ("LEDGER", "AUDIT")}):
+            with patch.dict("os.environ", {
+                f"DC03_RESULT_PEER_{name.upper()}": f"http://127.0.0.1:{relay.server_port}" for name in push_tokens
+            } | {f"DC03_RESULT_PUSH_TOKEN_{name.upper()}": proof for name, proof in push_tokens.items()}):
                 return start(stack, binary, "outbox", uri, token, outbox_drain=True, outbox_binding=binding)
 
         def call(port, route, value):
@@ -96,6 +98,10 @@ def run(binary):
         def reconcile(port, name, outcome):
             expect(result(port, "reconcile", dict(q, target=name)), (200, outcome.encode()))
 
+        def push(port, name, receipt):
+            return request(port, "/outbox/results/observe", json.dumps(dict(q, receipt=json.loads(receipt))),
+                           push_tokens.get(name, token))
+
         def read_remote(name, code):
             _, body = wait_for(lambda: call(peers[name], "/async/result", envelopes[name]),
                                lambda pair: pair[0] == code, f"{name} receipt")
@@ -109,13 +115,23 @@ def run(binary):
             expect(call(peers["ledger"], "/async/accept", envelopes["ledger"])[0], 202)
             pending = read_remote("ledger", 202)
             reconcile(origin, "ledger", "NON_TERMINAL")
+            expect(push(origin, "ledger", pending), (409, b"NON_TERMINAL"))
             expect(src("SELECT count(*) FROM nd_remote_result;"), "0")
             expect(call(peers["audit"], "/async/accept", envelopes["audit"])[0], 202)
             failure = read_remote("audit", 200)
             expect(json.loads(failure)["state"], "FAILED")
+            expect(push(origin, "ledger", failure), (403, b"FORBIDDEN"))
+            expect(push(origin, "admin", failure), (401, b"unauthorized"))
+            expect(src("SELECT count(*) FROM nd_remote_result;"), "0")
             with ThreadPoolExecutor(max_workers=2) as pool:
                 audit_query = dict(q, target="audit")
-                attempts = [pool.submit(result, origin, "reconcile", audit_query) for _ in range(2)]
+                with _hold_fixture_lock(src, f"""
+                    SELECT pg_backend_pid() FROM nd_result_target
+                    WHERE operation_id='{uuid.UUID(operation)}' AND target_id='audit' FOR UPDATE;
+                """.strip(), "sender target result") as waiting:
+                    attempts = [pool.submit(result, origin, "reconcile", audit_query),
+                                pool.submit(push, origin, "audit", failure)]
+                    waiting(2)
                 expect(sorted(attempt.result() for attempt in attempts), [(200, b"ALREADY_APPLIED"), (200, b"APPLIED")])
             reconcile(origin, "audit", "ALREADY_APPLIED")
             overrides["ledger"] = (200, failure)
@@ -137,6 +153,7 @@ def run(binary):
         expect(request(origin, "/outbox/drain", "1000", token)[0], 200)
         expect(request(origin, "/outbox/freeze", "", token), (200, b"true"))
         reconcile(origin, "ledger", "UNKNOWN")
+        expect(push(origin, "ledger", success), (503, b"UNKNOWN"))
         expect(src("SELECT count(*) FROM nd_remote_result;"), "1")
 
         result_code, frozen = request(origin, "/outbox/manifest", "", token)
@@ -201,19 +218,23 @@ def run(binary):
         worker, destination = observer(target, bindings[1])
         expect(view(destination), before)
         expect(result(destination, "register", register), (200, raw))
-        reconcile(destination, "ledger", "APPLIED")
+        expect(push(destination, "ledger", success), (200, b"APPLIED"))
         stop(worker)
         _, destination = observer(target, bindings[1])
+        expect(push(destination, "ledger", success), (200, b"ALREADY_APPLIED"))
+        expect(push(destination, "ledger", pending), (409, b"NON_TERMINAL"))
         reconcile(destination, "ledger", "ALREADY_APPLIED")
         overrides["ledger"] = (202, pending)
         reconcile(destination, "ledger", "NON_TERMINAL")
         overrides["ledger"] = (200, json.dumps(dict(json.loads(success), result="different")).encode())
         reconcile(destination, "ledger", "CONFLICT")
+        expect(push(destination, "ledger", overrides["ledger"][1]), (409, b"CONFLICT"))
         after = view(destination)["targets"]
         expect(after[0], before["targets"][0])
         expect(after[1]["terminal"], json.loads(success))
         expect(src("SELECT count(*) FROM nd_remote_result;"), "1")
         expect(dst("SELECT count(*) FROM nd_remote_result;"), "2")
+        print("DC-30 push result PASS: receiver-bound auth, shared settlement with queries, frozen source and restart replay")
         print("DC-30 sender results PASS: terminal-only matching, original key, ordered independent facts, resumable cutover")
 
 

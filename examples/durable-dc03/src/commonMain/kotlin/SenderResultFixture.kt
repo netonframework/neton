@@ -9,6 +9,7 @@ import neton.durable.InboxResultTarget
 import neton.durable.InboxTargetResult
 import neton.durable.OutboxWriterUnavailable
 import neton.durable.SenderResultPlanStatus
+import neton.durable.SenderResultReconciliation
 import neton.durable.SenderTargetResults
 import neton.durable.SubmissionConflict
 import neton.http.client.HttpClient
@@ -22,12 +23,40 @@ private data class FixtureResultRegistration(val key: String, val targets: List<
 @Serializable
 private data class FixtureResultQuery(val operationId: String, val target: String = "")
 @Serializable
+private data class FixtureResultPush(val operationId: String, val receipt: AsyncInboxReceipt)
+@Serializable
 private data class FixtureResultEnvelope(val identity: DeliveryIdentity, val amount: Int, val expiresAt: Long)
 
-/** Observe only the existing remote Async Inbox endpoint, using trusted fixture routes. */
+/** Observe existing Async Inbox receipts through trusted query routes or receiver-bound push credentials. */
 internal fun RequestEngine.senderResultFixture(store: SenderTargetResults, client: HttpClient, auth: String,
-    peers: Map<String, String>) {
+    peers: Map<String, String>, pushAuth: Map<String, String>) {
     require(peers.keys == setOf("ledger", "audit"))
+    require(pushAuth.values.toSet().size == pushAuth.size && auth !in pushAuth.values)
+    if (pushAuth.isNotEmpty()) post("/outbox/results/observe") { ctx ->
+        val authorization = ctx.request.headers["Authorization"]
+        if (authorization !in pushAuth.values) {
+            ctx.response.status = HttpStatus.UNAUTHORIZED
+            return@post ctx.response.text("unauthorized")
+        }
+        try {
+            val cmd = Json.decodeFromString<FixtureResultPush>(ctx.request.text())
+            val result = store.observePushedResult(cmd.operationId, cmd.receipt) { scope, _, identity ->
+                identity.namespace == scope.namespace && identity.tenant == scope.tenant &&
+                    identity.source == scope.caller && pushAuth[identity.target] == authorization
+            }
+            ctx.response.status = when (result) {
+                SenderResultReconciliation.APPLIED, SenderResultReconciliation.ALREADY_APPLIED -> HttpStatus.OK
+                SenderResultReconciliation.FORBIDDEN -> HttpStatus.FORBIDDEN
+                SenderResultReconciliation.UNKNOWN -> HttpStatus.SERVICE_UNAVAILABLE
+                SenderResultReconciliation.EXPIRED -> HttpStatus.GONE
+                else -> HttpStatus.CONFLICT
+            }
+            ctx.response.text(result.name)
+        } catch (_: IllegalArgumentException) {
+            ctx.response.status = HttpStatus.BAD_REQUEST
+            ctx.response.text("INVALID")
+        }
+    }
     for (op in listOf("register", "status", "reconcile")) post("/outbox/results/$op") { ctx ->
         if (ctx.request.headers["Authorization"] != auth) {
             ctx.response.status = HttpStatus.UNAUTHORIZED
