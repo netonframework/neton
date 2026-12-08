@@ -72,6 +72,13 @@ The HTTP transport sends one request to a deployment-pinned endpoint, accepts
 only a matching durable receipt, and does not enqueue, retry or send callbacks.
 Configure the borrowed HTTP client without redirect forwarding or implicit replays.
 
+Apply V034 before using `SenderTargetResults.enqueueQueryCommands`. It saves
+the original wires and result plan in one transaction, including for multiple
+fixed targets, but does not start a delivery worker. It cannot turn a prior
+registration-only key into a queued submission. Use the same V034 migration
+and upgraded copy controller on both sides before moving these plans. Do not
+start mixed-version cutovers after enabling queued submissions.
+
 Apply V030 before using this profile or the updated copy controller. Both
 ends must use the updated controller when a writer contains result plans.
 A plan, all its fixed targets and the saved immutable terminals form one

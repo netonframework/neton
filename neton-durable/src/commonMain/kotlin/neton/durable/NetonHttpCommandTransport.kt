@@ -47,14 +47,16 @@ class PostgresQueryCommandInbox(private val db: DbContext, private val scope: In
     private suspend fun verify(command: DurableQueryCommand) {
         require(command.scope() == scope && command.operationType == operationType && command.schemaVersion == schemaVersion)
         check(!db.inTransaction()) { "Command ingress requires its own transactions" }
-        val digest = db.fetchAll("""
-            SELECT encode(sha256(convert_to(jsonb_build_array('neton-command-query-v1',
-                CAST(:operation AS text),CAST(:schema AS integer),CAST(:payload AS text))::text,'UTF8')),'hex') AS digest
-        """.trimIndent(), mapOf("operation" to operationType, "schema" to schemaVersion, "payload" to command.payload))
-            .single().string("digest")
-        require(command.identity.requestDigest == digest)
+        require(command.identity.requestDigest == db.queryCommandDigest(command))
     }
 }
+
+internal suspend fun DbContext.queryCommandDigest(command: DurableQueryCommand): String =
+    fetchAll("""
+            SELECT encode(sha256(convert_to(jsonb_build_array('neton-command-query-v1',
+                CAST(:operation AS text),CAST(:schema AS integer),CAST(:payload AS text))::text,'UTF8')),'hex') AS digest
+    """.trimIndent(), mapOf("operation" to command.operationType, "schema" to command.schemaVersion, "payload" to command.payload))
+        .single().string("digest")
 
 /** A single transport attempt to a pinned peer. Null is unknown, never permission to use a new message ID. */
 class NetonHttpQueryCommandTransport(private val client: HttpClient, peers: Map<InboxScope, OutboxHttpPeer>) {

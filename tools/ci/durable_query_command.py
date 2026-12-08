@@ -9,7 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
-from durable_dc03 import database, expect, request, start
+from durable_dc03 import ROOT, database, expect, request, start
 from durable_outbox_copy import wait_for
 
 
@@ -96,5 +96,58 @@ def run(binary):
         print("DC-30 QUERY COMMAND PASS: durable 202, lost/mismatched receipt stays unknown, original result after restart")
 
 
+def verify_intent(binary):
+    with ExitStack() as stack:
+        uri, sql = stack.enter_context(database("outbox"))
+        sql((ROOT / "neton-durable/sql/postgresql/V034__sender_query_command_intent.sql").read_text())
+        token = secrets.token_hex(32)
+
+        def boot():
+            with patch.dict("os.environ", {"DC03_QUERY_COMMAND_ENQUEUE": "1"}):
+                return start(stack, binary, "outbox", uri, token)
+
+        process, port = boot()
+        deadline = int(sql("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint+600;"))
+        digest = hashlib.sha256(b'["neton-command-query-v1", "credit", 1, "7"]').hexdigest()
+        identity = dict(protocolVersion=1, namespace="dc03-command", tenant="local", source="orders", target="ledger",
+                        messageId="command-a", invocationId="command-intent", requestDigest=digest)
+        first = dict(identity=identity, operationType="credit", schemaVersion=1, acceptUntil=deadline,
+                     payload="7", kind="COMMAND", replyMode="QUERY")
+        second = dict(first, identity=dict(identity, target="other", messageId="command-b"))
+        commands = [first, second]
+
+        def enqueue(port, commands=commands):
+            body = json.dumps(dict(key="original", commands=commands, retentionUntil=deadline + 600))
+            return request(port, "/outbox/query-commands", body, token)
+
+        sql("""
+            CREATE FUNCTION fail_other() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                IF NEW.target_id='other' THEN RETURN NULL; END IF;
+                RETURN NEW;
+            END $$;
+            CREATE TRIGGER fail_other BEFORE INSERT ON nd_result_target FOR EACH ROW EXECUTE FUNCTION fail_other();
+        """)
+        expect(enqueue(port)[0], 500)
+        for table in ("nd_submission", "nd_result_plan", "nd_result_target"):
+            expect(sql(f"SELECT count(*) FROM {table};"), "0")
+        sql("DROP TRIGGER fail_other ON nd_result_target;")
+        status, original = enqueue(port)
+        expect(status, 200)
+        expect(sql("SELECT operation_id::text FROM nd_result_plan;"), original.decode())
+        saved = json.loads(sql("SELECT json_agg(query_wire::json ORDER BY target_id) FROM nd_result_target;"))
+        expect(saved, commands)
+        process.kill()
+        process.wait(timeout=5)
+        _, port = boot()
+        expect(enqueue(port, list(reversed(commands))), (200, original))
+        expect(enqueue(port, [dict(first, payload="8"), second])[0], 409)
+        expect(sql("SELECT count(*) FROM nd_result_target;"), "2")
+        expect(sql("SELECT count(*) FROM nd_outbox;"), "0")
+        print("DC-30 QUERY intent PASS: all wires and result plan commit together; original key survives restart")
+
+
 if __name__ == "__main__":
-    run(Path(sys.argv[1]).resolve(strict=True))
+    executable = Path(sys.argv[1]).resolve(strict=True)
+    run(executable)
+    verify_intent(executable)

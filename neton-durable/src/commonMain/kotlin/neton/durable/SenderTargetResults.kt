@@ -4,6 +4,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonPrimitive
 import neton.database.api.DbContext
@@ -57,7 +58,16 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
     private val args = mapOf("ns" to scope.namespace, "tenant" to scope.tenant, "caller" to scope.caller)
 
     /** Trusted application configuration only; never reserve targets from an untrusted callback. */
-    suspend fun register(key: String, targets: List<InboxResultTarget>, retentionUntil: Long): SubmissionReceipt {
+    suspend fun register(key: String, targets: List<InboxResultTarget>, retentionUntil: Long): SubmissionReceipt =
+        reserve(key, targets, retentionUntil, emptyMap())
+
+    /** Save every QUERY wire with its original identity and the result plan. Does not send or claim. */
+    suspend fun enqueueQueryCommands(key: String, commands: List<DurableQueryCommand>, retentionUntil: Long): SubmissionReceipt =
+        reserve(key, commands.map { InboxResultTarget(it.identity, it.acceptUntil) }, retentionUntil,
+            commands.associateBy { it.identity.target })
+
+    private suspend fun reserve(key: String, targets: List<InboxResultTarget>, retentionUntil: Long,
+        commands: Map<String, DurableQueryCommand>): SubmissionReceipt {
         require(boundedKey(key) && targets.size in 1..16 && retentionUntil in 1..253_402_300_799L)
         val fixed = targets.sortedBy { it.identity.target }
         val invocation = fixed.first().identity.invocationId
@@ -67,10 +77,11 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
                 id.source == scope.caller && id.invocationId == invocation && boundedKey(id.target) &&
                 boundedKey(id.messageId) && inboxHash(id.requestDigest) && deadline in 1..retentionUntil
         })
-        val input = JsonArray(listOf(JsonPrimitive("neton-sender-query-v1"), JsonPrimitive(invocation),
+        val wires = commands.mapValues { Json.encodeToString(it.value) }
+        val input = JsonArray(listOf(JsonPrimitive(if (wires.isEmpty()) "neton-sender-query-v1" else "neton-query-intent-v1"), JsonPrimitive(invocation),
             JsonPrimitive(retentionUntil)) + fixed.map { (id, deadline) ->
             JsonArray(listOf(JsonPrimitive(id.target), JsonPrimitive(id.messageId), JsonPrimitive(id.requestDigest),
-                JsonPrimitive(deadline)))
+                JsonPrimitive(deadline)) + listOfNotNull(wires[id.target]?.let(::JsonPrimitive)))
         }).toString()
         return bridge.standalone(write = true) {
             val keyArgs = args + mapOf("key" to key, "input" to input)
@@ -86,6 +97,7 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
                 if (existing.boolean("expired")) throw SubmissionExpired()
                 return@standalone SubmissionReceipt(id)
             }
+            for (command in commands.values) require(command.identity.requestDigest == queryCommandDigest(command))
             if (fetchAll("SELECT 1 FROM nd_result_plan WHERE $SCOPE AND invocation_id=:inv",
                     args + ("inv" to invocation)).isNotEmpty())
                 throw SubmissionConflict()
@@ -111,11 +123,14 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
                 VALUES ($OP,:ns,:tenant,:caller,:inv)
             """.trimIndent(), args + mapOf("id" to id, "inv" to invocation)) == 1L)
             for ((target, deadline) in fixed) {
+                val wire = wires[target.target]
+                val wireColumn = if (wire == null) "" else ",query_wire"
+                val wireValue = if (wire == null) "" else ",:wire"
                 check(execute("""
-                    INSERT INTO nd_result_target(operation_id,target_id,message_id,request_digest,accept_until)
-                    VALUES ($OP,:target,:message,:digest,:accept)
-                """.trimIndent(), mapOf("id" to id, "target" to target.target, "message" to target.messageId,
-                    "digest" to target.requestDigest, "accept" to deadline)) == 1L)
+                    INSERT INTO nd_result_target(operation_id,target_id,message_id,request_digest,accept_until$wireColumn)
+                    VALUES ($OP,:target,:message,:digest,:accept$wireValue)
+                """.trimIndent(), mapOf<String, Any>("id" to id, "target" to target.target, "message" to target.messageId,
+                    "digest" to target.requestDigest, "accept" to deadline) + if (wire == null) emptyMap() else mapOf("wire" to wire)) == 1L)
             }
             SubmissionReceipt(id)
         }

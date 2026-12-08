@@ -46,7 +46,9 @@ internal object OutboxCopy {
         UNION ALL
         SELECT ('s:' || p.operation_id::text) COLLATE "C",jsonb_build_object(
           'submission',to_jsonb(s), 'result_plan',to_jsonb(p), 'targets',
-          (SELECT coalesce(jsonb_agg(jsonb_build_object('target',to_jsonb(t),'terminal',
+          (SELECT coalesce(jsonb_agg(jsonb_build_object('target',to_jsonb(t) - 'query_wire' ||
+               CASE WHEN to_jsonb(t)->>'query_wire' IS NULL THEN '{}'::jsonb
+                    ELSE jsonb_build_object('query_wire',to_jsonb(t)->'query_wire') END,'terminal',
                CASE WHEN a.receipt_id IS NOT NULL THEN to_jsonb(a) || jsonb_build_object(
                  'observed_at',to_char(a.observed_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"')) END)
                ORDER BY t.target_id COLLATE "C"),'[]'::jsonb)
@@ -227,6 +229,12 @@ internal object OutboxCopy {
             """.trimIndent(), args) == messages)
         }
         if (plans > 0) {
+            if (fetchAll("""
+                SELECT 1 $intake $targetIntake WHERE jsonb_exists(member->'target','query_wire') LIMIT 1
+            """.trimIndent(), args).isNotEmpty() && !fetchAll("""
+                SELECT EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('nd_result_target')
+                    AND attname='query_wire' AND NOT attisdropped) AS installed
+            """.trimIndent()).single().boolean("installed")) throw MigrationBatchConflict()
             check(execute("""
                 INSERT INTO nd_result_plan SELECT (jsonb_populate_record(NULL::nd_result_plan,$resultPlan)).*
                 $intake WHERE jsonb_exists(item,'result_plan')

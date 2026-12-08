@@ -20,6 +20,7 @@ import neton.core.config.getEnv
 import neton.core.http.HttpStatus
 import neton.database.api.DbContext
 import neton.durable.DurableClient
+import neton.durable.DurableQueryCommand
 import neton.durable.MigrationBatchConflict
 import neton.durable.NetonHttpOutboxTransport
 import neton.durable.OutboxDispatcher
@@ -55,6 +56,9 @@ import neton.http.client.create
 import neton.routing.get
 import neton.routing.post
 import neton.routing.routing
+
+@Serializable
+private data class QueryCommandInput(val key: String, val commands: List<DurableQueryCommand>, val retentionUntil: Long)
 
 @Serializable
 private data class OutboxInput(
@@ -182,6 +186,25 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
         }
         routing {
             get("/ready") { it.response.text("outbox") }
+            if (getEnv("DC03_QUERY_COMMAND_ENQUEUE") == "1") {
+                val queryCommands = SenderTargetResults(db, OutboxScope("dc03-command", "local", "orders"), writer)
+                post("/outbox/query-commands") { ctx ->
+                    if (ctx.request.headers["Authorization"] != auth) {
+                        ctx.response.status = HttpStatus.UNAUTHORIZED
+                        ctx.response.text("unauthorized")
+                    } else try {
+                        val input = Json.decodeFromString<QueryCommandInput>(ctx.request.text())
+                        val receipt = queryCommands.enqueueQueryCommands(input.key, input.commands, input.retentionUntil)
+                        ctx.response.text(receipt.operationId)
+                    } catch (_: SubmissionConflict) {
+                        ctx.response.status = HttpStatus.CONFLICT
+                        ctx.response.text("ID_CONFLICT")
+                    } catch (_: IllegalArgumentException) {
+                        ctx.response.status = HttpStatus.BAD_REQUEST
+                        ctx.response.text("INVALID")
+                    }
+                }
+            }
             if (resultPeers.isNotEmpty()) senderResultFixture(
                 SenderTargetResults(db, OutboxScope("dc03", "local", "orders"), writer), checkNotNull(httpClient), auth, resultPeers,
                 resultPeers.keys.mapNotNull { name ->
