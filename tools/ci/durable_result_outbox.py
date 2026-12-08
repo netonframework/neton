@@ -49,6 +49,8 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
         def exported_result_spans():
             return re.findall(r"^RESULT_ROUTE_EXPORT ([0-9a-f]{32}) ([0-9a-f]{16})$",
                               process_log(sender_process.pid), re.MULTILINE)
+        def completed_attempts(process):
+            return re.findall(r"^RESULT_ATTEMPT_END (\w+) (\d+) (\S+) (\S+)$", process_log(process.pid), re.MULTILINE)
         expiry = int(receiver_sql("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint+600;"))
         canonical = b'["neton-command-callback-v1", "credit", 1, "7"]' if callback else b"credit:v1:7"
         identity = dict(protocolVersion=1, namespace="dc03", tenant="local", source="orders", target="ledger",
@@ -59,6 +61,7 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
         expect(status, 200)
         operation = body.decode()
         wake = threading.Event()
+        timeout_reply = threading.Event()
         observations = queue.Queue()
         lock = threading.Lock()
         wires = []
@@ -89,9 +92,19 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                         self.close_connection = True
                         return
                     if exhaust:
-                        wrong = json.loads(acknowledgment)
-                        wrong["result"]["operationId"] = "wrong-operation"
-                        acknowledgment = json.dumps(wrong).encode()
+                        if attempt == 2:
+                            timeout_reply.wait(12)
+                            self.close_connection = True
+                            return
+                        if attempt == 3:
+                            self.close_connection = True
+                            return
+                        if attempt == 4:
+                            acknowledgment = b"not a valid ACK"
+                        else:
+                            wrong = json.loads(acknowledgment)
+                            wrong["result"]["operationId"] = "wrong-operation"
+                            acknowledgment = json.dumps(wrong).encode()
                     self.send_response(status)
                     self.send_header("Content-Length", str(len(acknowledgment)))
                     self.end_headers()
@@ -105,6 +118,7 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
         stack.callback(thread.join, 5)
         stack.callback(relay.shutdown)
         stack.callback(wake.set)
+        stack.callback(timeout_reply.set)
 
         def boot(uri=receiver_db):
             with patch.dict("os.environ", {
@@ -113,6 +127,7 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                 "DC03_ASYNC_RESULT_DEADLINE": str(expiry + 600),
                 "DC03_ASYNC_RESULT_STATUS_TOKEN": status_token,
                 "DC03_CALLBACK_TRACE": "1" if trace else "0",
+                "DC03_RESULT_ATTEMPT_DIAGNOSTICS": "1" if trace or exhaust else "0",
             } | ({"DC03_CALLBACK_COMMAND": "1", "DC03_CALLBACK_COMMAND_INVOCATION": identity["invocationId"]} if callback else {})):
                 return start(stack, binary, "receiver", uri, token, async_inbox=not callback)
 
@@ -339,6 +354,11 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
             alarm = "ASYNC_RESULT_WORKER_ATTENTION"
             wait_for(lambda: process_log(restarted_process.pid).count(alarm),
                      lambda value: value == 1, "RESULT attention observer")
+            if exhaust:
+                ends = completed_attempts(restarted_process)
+                expect([row[0] for row in ends], ["TIMEOUT", "NO_VALID_RESPONSE", "MALFORMED"] + ["MISMATCHED"] * 4)
+                expect([(row[2], row[3]) for row in ends], [("-", "-")] * 7)
+                print("RESULT attempt diagnostics PASS: timeout, disconnect, malformed/mismatched ACKs and failing logger do not confirm")
             restarted_process.kill()
             restarted_process.wait(timeout=5)
             after_restart, restarted = boot()
@@ -387,6 +407,8 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
             second_log = re.findall(r"^RESULT_ATTEMPT_LOG (.+)$", process_log(restarted_process.pid), re.MULTILINE)
             expect(first_log, [f"{root} {spans[0]}"])
             expect(second_log, [f"{root} {spans[1]}"])
+            ends = completed_attempts(restarted_process)
+            expect([(row[0], row[2], row[3]) for row in ends], [("MATCHED", root, spans[1])])
             wait_for(exported_result_spans, lambda rows: len(rows) == 2, "second RESULT route export")
             exports = exported_result_spans()
             expect([row[0] for row in exports], [root, root])

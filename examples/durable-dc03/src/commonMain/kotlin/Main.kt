@@ -24,6 +24,10 @@ import neton.http.client.*
 import neton.http.http
 import neton.http.diagnostics.httpTraceContext
 import neton.logging.LogContext
+import neton.logging.Fields
+import neton.logging.LogLevel
+import neton.logging.Logger
+import neton.logging.defaultLoggerFactory
 import neton.routing.*
 import neton.saga.SagaStartConflict
 import neton.storage.SourceConfig
@@ -219,9 +223,21 @@ fun main(args: Array<String>) {
                 resultClient.stream(request).collect { emit(it) }
             }
         }
+        val attemptLogger = if (getEnv("DC03_RESULT_ATTEMPT_DIAGNOSTICS") != "1") null else
+            object : Logger by defaultLoggerFactory().get("dc03.result.fixture") {
+                override fun isEnabled(level: LogLevel) = level == LogLevel.DEBUG
+
+                override fun debug(msg: String, fields: Fields) {
+                    check(msg == "durable.result.http.attempt")
+                    check(fields.keys.all { it in setOf("outcome", "durationMillis", "traceId", "spanId") })
+                    println("RESULT_ATTEMPT_END ${fields["outcome"]} ${fields["durationMillis"]} " +
+                        "${fields["traceId"] ?: "-"} ${fields["spanId"] ?: "-"}")
+                    if (fields["outcome"] == "MISMATCHED") error("fixture logger failed")
+                }
+            }
         NetonHttpResultTransport(instrumented,
             mapOf(it to OutboxHttpPeer(checkNotNull(resultUrl), "Bearer " + env("ASYNC_RESULT_TOKEN"),
-                propagateDeliveryTrace = traceCallback)))
+                propagateDeliveryTrace = traceCallback)), attemptLogger)
     }
     val async = if (role == "receiver" && getEnv("DC03_ASYNC_INBOX") == "1") {
         val sink = if (resultQueue != null) {

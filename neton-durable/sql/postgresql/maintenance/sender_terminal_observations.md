@@ -61,6 +61,14 @@ migrating a traced Inbox. Only explicitly configured result peers receive a new
 attempt span under that trace; no baggage or tracestate is stored or forwarded.
 An old or untraced receipt remains untraced, including after retry or migration.
 
+The default RESULT transport does not emit attempt logs. To opt in, pass a
+nonblocking Neton `Logger` as `attemptLogger` to `NetonHttpResultTransport`.
+Debug events contain elapsed milliseconds and a response outcome, plus the
+current attempt trace/span when available. A matching response is not proof
+that the local `CONFIRMED` update committed. Logs are best effort; a worker
+crash can leave an attempt without an end event. Never use logs as recovery
+evidence or as a source of message identity.
+
 The PostgreSQL profile allows up to 64 reserved plans per writer and at most
 16 targets per plan, with result bodies up to 8192 UTF-8 bytes. Reads respect
 the registered retention deadline. This slice does not compact result

@@ -1,5 +1,7 @@
 package neton.durable
 
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -8,6 +10,10 @@ import neton.http.client.HttpClient
 import neton.http.client.HttpClientBody
 import neton.http.client.HttpClientMethod
 import neton.http.client.HttpClientRequest
+import neton.logging.LogLevel
+import neton.logging.Logger
+import neton.logging.withCurrentContext
+import kotlin.time.TimeSource
 import kotlin.uuid.ExperimentalUuidApi
 import kotlin.uuid.Uuid
 
@@ -19,8 +25,11 @@ data class SenderResultPush(val operationId: String, val receipt: AsyncInboxRece
 @Serializable
 data class SenderResultPushAck(val protocolVersion: Int, val result: SenderResultPush)
 
-/** One attempt, using only an application-pinned route; the owner retains the original intent on an unknown response. */
-class NetonHttpResultTransport(private val client: HttpClient, routes: Map<InboxScope, OutboxHttpPeer>) {
+/** One attempt to a pinned route. An optional nonblocking logger reports the exchange, never durable settlement. */
+class NetonHttpResultTransport(private val client: HttpClient, routes: Map<InboxScope, OutboxHttpPeer>,
+    private val attemptLogger: Logger?) {
+    constructor(client: HttpClient, routes: Map<InboxScope, OutboxHttpPeer>) : this(client, routes, null)
+
     private val routes = routes.toMap()
 
     @OptIn(ExperimentalUuidApi::class)
@@ -39,15 +48,42 @@ class NetonHttpResultTransport(private val client: HttpClient, routes: Map<Inbox
         }
         val request = HttpClientRequest(HttpClientMethod.Post, peer.url, headers,
             HttpClientBody.Json(Json.encodeToString(result)))
-        return withOutboxHttpAttempt(attempt) { readAck(request, result) }
+        return withOutboxHttpAttempt(attempt) {
+            val logger = attemptLogger?.takeIf { runCatching { it.isEnabled(LogLevel.DEBUG) }.getOrDefault(false) }
+            if (logger == null) readAck(request, result) == Ack.MATCHED else observedAck(logger, request, result)
+        }
     }
 
-    private suspend fun readAck(request: HttpClientRequest, result: SenderResultPush): Boolean {
-        val response = client.readDurableHttpBody(request, 64 * 1024) { it == 200 } ?: return false
+    private enum class Ack { MATCHED, MISMATCHED, MALFORMED, NO_VALID_RESPONSE, TIMEOUT, CANCELLED, ERROR }
+
+    private suspend fun observedAck(logger: Logger, request: HttpClientRequest, result: SenderResultPush): Boolean {
+        val started = TimeSource.Monotonic.markNow()
+        var outcome = Ack.ERROR
+        try {
+            outcome = readAck(request, result)
+            return outcome == Ack.MATCHED
+        } catch (failure: TimeoutCancellationException) {
+            outcome = Ack.TIMEOUT
+            throw failure
+        } catch (failure: CancellationException) {
+            outcome = Ack.CANCELLED
+            throw failure
+        } finally {
+            runCatching {
+                logger.withCurrentContext().debug("durable.result.http.attempt", mapOf(
+                    "outcome" to outcome.name, "durationMillis" to started.elapsedNow().inWholeMilliseconds,
+                ))
+            }
+        }
+    }
+
+    private suspend fun readAck(request: HttpClientRequest, result: SenderResultPush): Ack {
+        val response = client.readDurableHttpBody(request, 64 * 1024) { it == 200 } ?: return Ack.NO_VALID_RESPONSE
         return try {
-            Json.decodeFromString<SenderResultPushAck>(response.text) == SenderResultPushAck(1, result)
+            if (Json.decodeFromString<SenderResultPushAck>(response.text) == SenderResultPushAck(1, result)) Ack.MATCHED
+            else Ack.MISMATCHED
         } catch (_: IllegalArgumentException) {
-            false
+            Ack.MALFORMED
         }
     }
 }

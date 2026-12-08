@@ -13,7 +13,7 @@ kotlin {
     sourceSets.commonMain.dependencies {
         api(project(":neton-database"))
         api(project(":neton-http"))
-        implementation(project(":neton-logging"))
+        api(project(":neton-logging"))
         implementation(libs.kotlinx.serialization.json)
     }
 }
