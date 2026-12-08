@@ -178,7 +178,7 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
 
     private suspend fun settle(operationId: String, expected: InboxResultTarget,
         receipt: AsyncInboxReceipt): SenderResultReconciliation {
-        if (!receipt.validFor(expected.identity)) return SenderResultReconciliation.CONFLICT
+        if (!receipt.matchesAsyncInboxResult(expected.identity)) return SenderResultReconciliation.CONFLICT
         if (receipt.state == AsyncInboxState.RECEIVED) return SenderResultReconciliation.NON_TERMINAL
 
         return uncertain(SenderResultReconciliation.UNKNOWN) {
@@ -248,16 +248,6 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
         check(!db.inTransaction()) { "Sender result observation cannot join an outer transaction" }
     }
 
-    private fun AsyncInboxReceipt.validFor(expected: DeliveryIdentity): Boolean =
-        identity == expected && outboxUuid.matches(receiptId) && when (state) {
-            AsyncInboxState.RECEIVED -> result == null && rejection == null
-            AsyncInboxState.SUCCEEDED -> rejection == null && result?.let { value ->
-                value.length <= 8_192 && '\u0000' !in value &&
-                    runCatching { value.encodeToByteArray(throwOnInvalidSequence = true).size <= 8_192 }.getOrDefault(false)
-            } == true
-            AsyncInboxState.FAILED -> result == null && rejection?.matches(rejectionCode) == true
-        }
-
     private fun boundedKey(value: String) = value.isNotBlank() && value.length <= 128 && '\u0000' !in value &&
         value.encodeToByteArray(throwOnInvalidSequence = true).size <= 128
 
@@ -274,6 +264,17 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
         const val SCOPE = "namespace=:ns AND tenant=:tenant AND caller_scope=:caller"
         const val OP = "CAST(CAST(:id AS text) AS uuid)"
         const val DIGEST = "'v1:sha256:' || encode(sha256(convert_to(:input,'UTF8')),'hex')"
-        val rejectionCode = Regex("[A-Z][A-Z0-9_]{0,63}")
     }
 }
+
+private val rejectionCode = Regex("[A-Z][A-Z0-9_]{0,63}")
+
+internal fun AsyncInboxReceipt.matchesAsyncInboxResult(expected: DeliveryIdentity): Boolean =
+    identity == expected && outboxUuid.matches(receiptId) && when (state) {
+        AsyncInboxState.RECEIVED -> result == null && rejection == null
+        AsyncInboxState.SUCCEEDED -> rejection == null && result?.let { value ->
+            value.length <= 8_192 && '\u0000' !in value &&
+                runCatching { value.encodeToByteArray(throwOnInvalidSequence = true).size <= 8_192 }.getOrDefault(false)
+        } == true
+        AsyncInboxState.FAILED -> result == null && rejection?.matches(rejectionCode) == true
+    }

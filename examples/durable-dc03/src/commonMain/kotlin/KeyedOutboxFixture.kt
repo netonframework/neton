@@ -186,6 +186,8 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
                 SenderTargetResults(db, OutboxScope("dc03", "local", "orders"), writer), checkNotNull(httpClient), auth, resultPeers,
                 resultPeers.keys.mapNotNull { name ->
                     getEnv("DC03_RESULT_PUSH_TOKEN_${name.uppercase()}")?.let { name to "Bearer $it" }
+                }.toMap(), resultPeers.keys.mapNotNull { name ->
+                    getEnv("DC03_RESULT_PUSH_URL_${name.uppercase()}")?.let { name to it }
                 }.toMap())
             if (fanOut != null) post("/outbox/submit-fanout") { ctx ->
                 if (ctx.request.headers["Authorization"] != auth) {

@@ -65,41 +65,56 @@ class NetonHttpOutboxTransport(private val client: HttpClient, peers: Map<Outbox
     }
 
     private suspend fun readReceipt(request: HttpClientRequest): DeliveryReceipt? {
-        val body = ByteArray(8192)
-        var size = 0
-        var status = 0
-        var ended = false
-        fun append(bytes: ByteArray) {
-            if (bytes.size > body.size - size) throw BadReceipt()
-            bytes.copyInto(body, size)
-            size += bytes.size
-        }
+        val response = client.readDurableHttpBody(request, 8192) { it == 200 || it == 202 } ?: return null
         return try {
-            client.stream(request).collect { chunk ->
-                when (chunk) {
-                    is HttpClientStreamChunk.Start -> {
-                        status = chunk.statusCode
-                        if (status != 200 && status != 202) throw BadReceipt()
-                    }
-                    is HttpClientStreamChunk.Bytes -> append(chunk.bytes)
-                    is HttpClientStreamChunk.Text -> {
-                        if (chunk.text.length > body.size - size) throw BadReceipt()
-                        append(chunk.text.encodeToByteArray())
-                    }
-                    is HttpClientStreamChunk.End -> ended = true
-                }
-            }
-            if (!ended || status == 0) return null
-            val receipt = Json.decodeFromString<DeliveryReceipt>(body.decodeToString(endIndex = size, throwOnInvalidSequence = true))
-            receipt.takeIf { (status == 202) == (it.state == "RECEIVED") }
-        } catch (_: HttpClientException) {
-            null
-        } catch (_: BadReceipt) {
-            null
+            Json.decodeFromString<DeliveryReceipt>(response.text).takeIf { (response.status == 202) == (it.state == "RECEIVED") }
         } catch (_: IllegalArgumentException) {
             null
         }
     }
+}
 
-    private class BadReceipt : Exception()
+internal data class DurableHttpBody(val status: Int, val text: String)
+private class BadReceipt : Exception()
+
+/** Accept one complete bounded response; cancellation continues to belong to the caller. */
+internal suspend fun HttpClient.readDurableHttpBody(request: HttpClientRequest, limit: Int,
+    accepts: (Int) -> Boolean): DurableHttpBody? {
+    val body = ByteArray(limit)
+    var size = 0
+    var status: Int? = null
+    var ended = false
+    fun append(bytes: ByteArray) {
+        if (status == null || ended || bytes.size > body.size - size) throw BadReceipt()
+        bytes.copyInto(body, size)
+        size += bytes.size
+    }
+    return try {
+        stream(request).collect { chunk ->
+            when (chunk) {
+                is HttpClientStreamChunk.Start -> {
+                    if (status != null || !accepts(chunk.statusCode)) throw BadReceipt()
+                    status = chunk.statusCode
+                }
+                is HttpClientStreamChunk.Bytes -> append(chunk.bytes)
+                is HttpClientStreamChunk.Text -> {
+                    if (chunk.text.length > body.size - size) throw BadReceipt()
+                    append(chunk.text.encodeToByteArray(throwOnInvalidSequence = true))
+                }
+                is HttpClientStreamChunk.End -> {
+                    if (status == null || ended) throw BadReceipt()
+                    ended = true
+                }
+            }
+        }
+        val code = status ?: return null
+        if (!ended) return null
+        DurableHttpBody(code, body.decodeToString(endIndex = size, throwOnInvalidSequence = true))
+    } catch (_: HttpClientException) {
+        null
+    } catch (_: BadReceipt) {
+        null
+    } catch (_: IllegalArgumentException) {
+        null
+    }
 }

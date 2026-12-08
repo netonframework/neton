@@ -6,9 +6,14 @@ import neton.core.interfaces.RequestEngine
 import neton.durable.AsyncInboxReceipt
 import neton.durable.DeliveryIdentity
 import neton.durable.InboxResultTarget
+import neton.durable.InboxScope
 import neton.durable.InboxTargetResult
+import neton.durable.NetonHttpResultTransport
+import neton.durable.OutboxHttpPeer
 import neton.durable.OutboxWriterUnavailable
 import neton.durable.SenderResultPlanStatus
+import neton.durable.SenderResultPush
+import neton.durable.SenderResultPushAck
 import neton.durable.SenderResultReconciliation
 import neton.durable.SenderTargetResults
 import neton.durable.SubmissionConflict
@@ -23,13 +28,11 @@ private data class FixtureResultRegistration(val key: String, val targets: List<
 @Serializable
 private data class FixtureResultQuery(val operationId: String, val target: String = "")
 @Serializable
-private data class FixtureResultPush(val operationId: String, val receipt: AsyncInboxReceipt)
-@Serializable
 private data class FixtureResultEnvelope(val identity: DeliveryIdentity, val amount: Int, val expiresAt: Long)
 
 /** Observe existing Async Inbox receipts through trusted query routes or receiver-bound push credentials. */
 internal fun RequestEngine.senderResultFixture(store: SenderTargetResults, client: HttpClient, auth: String,
-    peers: Map<String, String>, pushAuth: Map<String, String>) {
+    peers: Map<String, String>, pushAuth: Map<String, String>, pushUrls: Map<String, String>) {
     require(peers.keys == setOf("ledger", "audit"))
     require(pushAuth.values.toSet().size == pushAuth.size && auth !in pushAuth.values)
     if (pushAuth.isNotEmpty()) post("/outbox/results/observe") { ctx ->
@@ -39,7 +42,7 @@ internal fun RequestEngine.senderResultFixture(store: SenderTargetResults, clien
             return@post ctx.response.text("unauthorized")
         }
         try {
-            val cmd = Json.decodeFromString<FixtureResultPush>(ctx.request.text())
+            val cmd = Json.decodeFromString<SenderResultPush>(ctx.request.text())
             val result = store.observePushedResult(cmd.operationId, cmd.receipt) { scope, _, identity ->
                 identity.namespace == scope.namespace && identity.tenant == scope.tenant &&
                     identity.source == scope.caller && pushAuth[identity.target] == authorization
@@ -51,10 +54,29 @@ internal fun RequestEngine.senderResultFixture(store: SenderTargetResults, clien
                 SenderResultReconciliation.EXPIRED -> HttpStatus.GONE
                 else -> HttpStatus.CONFLICT
             }
-            ctx.response.text(result.name)
+            if (result == SenderResultReconciliation.APPLIED || result == SenderResultReconciliation.ALREADY_APPLIED)
+                ctx.response.text(Json.encodeToString(SenderResultPushAck(1, cmd)), "application/json")
+            else ctx.response.text(result.name)
         } catch (_: IllegalArgumentException) {
             ctx.response.status = HttpStatus.BAD_REQUEST
             ctx.response.text("INVALID")
+        }
+    }
+    if (pushUrls.isNotEmpty()) {
+        val transport = NetonHttpResultTransport(client, pushUrls.map { (target, url) ->
+            InboxScope("dc03", "local", "orders", target) to OutboxHttpPeer(url, checkNotNull(pushAuth[target]))
+        }.toMap())
+        post("/outbox/results/transmit") { ctx ->
+            if (ctx.request.headers["Authorization"] != auth) {
+                ctx.response.status = HttpStatus.UNAUTHORIZED
+                return@post ctx.response.text("unauthorized")
+            }
+            val result = Json.decodeFromString<SenderResultPush>(ctx.request.text())
+            if (transport.deliver(result)) ctx.response.text("CONFIRMED")
+            else {
+                ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                ctx.response.text("UNKNOWN")
+            }
         }
     }
     for (op in listOf("register", "status", "reconcile")) post("/outbox/results/$op") { ctx ->

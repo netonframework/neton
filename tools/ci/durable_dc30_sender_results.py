@@ -55,10 +55,13 @@ def run(binary):
         stack.callback(thread.join, 5)
         stack.callback(relay.shutdown)
 
-        def observer(uri, binding):
+        def observer(uri, binding, push_port=None):
+            outbound = {} if push_port is None else {
+                "DC03_RESULT_PUSH_URL_LEDGER": f"http://127.0.0.1:{push_port}/send"
+            }
             with patch.dict("os.environ", {
                 f"DC03_RESULT_PEER_{name.upper()}": f"http://127.0.0.1:{relay.server_port}" for name in push_tokens
-            } | {f"DC03_RESULT_PUSH_TOKEN_{name.upper()}": proof for name, proof in push_tokens.items()}):
+            } | {f"DC03_RESULT_PUSH_TOKEN_{name.upper()}": proof for name, proof in push_tokens.items()} | outbound):
                 return start(stack, binary, "outbox", uri, token, outbox_drain=True, outbox_binding=binding)
 
         def call(port, route, value):
@@ -102,6 +105,9 @@ def run(binary):
             return request(port, "/outbox/results/observe", json.dumps(dict(q, receipt=json.loads(receipt))),
                            push_tokens.get(name, token))
 
+        def ack(receipt):
+            return dict(protocolVersion=1, result=dict(q, receipt=json.loads(receipt)))
+
         def read_remote(name, code):
             _, body = wait_for(lambda: call(peers[name], "/async/result", envelopes[name]),
                                lambda pair: pair[0] == code, f"{name} receipt")
@@ -132,7 +138,11 @@ def run(binary):
                     attempts = [pool.submit(result, origin, "reconcile", audit_query),
                                 pool.submit(push, origin, "audit", failure)]
                     waiting(2)
-                expect(sorted(attempt.result() for attempt in attempts), [(200, b"ALREADY_APPLIED"), (200, b"APPLIED")])
+                queried, pushed = [attempt.result() for attempt in attempts]
+                expect(queried[0], 200)
+                assert queried[1] in (b"APPLIED", b"ALREADY_APPLIED"), queried
+                expect(pushed[0], 200)
+                expect(json.loads(pushed[1]), ack(failure))
             reconcile(origin, "audit", "ALREADY_APPLIED")
             overrides["ledger"] = (200, failure)
             reconcile(origin, "ledger", "CONFLICT")
@@ -218,10 +228,52 @@ def run(binary):
         worker, destination = observer(target, bindings[1])
         expect(view(destination), before)
         expect(result(destination, "register", register), (200, raw))
-        expect(push(destination, "ledger", success), (200, b"APPLIED"))
+        mode = "drop"
+        wires = []
+
+        class AckRelay(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_POST(self):
+                expect(self.path, "/send")
+                expect(self.headers["Authorization"], "Bearer " + push_tokens["ledger"])
+                body = self.rfile.read(int(self.headers["Content-Length"]))
+                wires.append(body)
+                status, response = request(destination, "/outbox/results/observe", body, push_tokens["ledger"])
+                expect(status, 200)
+                expect(json.loads(response), ack(success))
+                if mode == "drop":
+                    self.close_connection = True
+                    return
+                if mode == "bare":
+                    response = b"APPLIED"
+                elif mode == "wrong":
+                    wrong = json.loads(response)
+                    wrong["result"]["receipt"]["result"] = "wrong result"
+                    response = json.dumps(wrong).encode()
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(response) + (mode == "truncated")))
+                self.end_headers()
+                self.wfile.write(response)
+
+        ack_relay = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), AckRelay))
+        ack_thread = threading.Thread(target=ack_relay.serve_forever, daemon=True)
+        ack_thread.start()
+        stack.callback(ack_thread.join, 5)
+        stack.callback(ack_relay.shutdown)
+        _, publisher = observer(source, bindings[0], ack_relay.server_port)
+        for mode in ("drop", "bare", "wrong", "truncated", "matching"):
+            transmitted = result(publisher, "transmit", dict(q, receipt=json.loads(success)))
+            expect(transmitted, (200, b"CONFIRMED") if mode == "matching" else (503, b"UNKNOWN"))
+            expect(dst("SELECT count(*) FROM nd_remote_result;"), "2")
+        expect(len(wires), 5)
+        expect(len(set(wires)), 1)
         stop(worker)
         _, destination = observer(target, bindings[1])
-        expect(push(destination, "ledger", success), (200, b"ALREADY_APPLIED"))
+        pushed = push(destination, "ledger", success)
+        expect(pushed[0], 200)
+        expect(json.loads(pushed[1]), ack(success))
         expect(push(destination, "ledger", pending), (409, b"NON_TERMINAL"))
         reconcile(destination, "ledger", "ALREADY_APPLIED")
         overrides["ledger"] = (202, pending)
@@ -234,6 +286,7 @@ def run(binary):
         expect(after[1]["terminal"], json.loads(success))
         expect(src("SELECT count(*) FROM nd_remote_result;"), "1")
         expect(dst("SELECT count(*) FROM nd_remote_result;"), "2")
+        print("DC-23 RESULT HTTP PASS: lost and mismatched ACK stay unknown; only exact committed reply confirms")
         print("DC-30 push result PASS: receiver-bound auth, shared settlement with queries, frozen source and restart replay")
         print("DC-30 sender results PASS: terminal-only matching, original key, ordered independent facts, resumable cutover")
 

@@ -23,6 +23,10 @@ from the receipt body or accept credentials intended for another receiver.
 Push and query observations use the same terminal write. Acknowledge a push
 only on `APPLIED` or `ALREADY_APPLIED`; `UNKNOWN` does not confirm a write or
 authorize resending the command. The framework does not schedule receiver pushes.
+For Neton HTTP, return `SenderResultPushAck(1, originalPush)` only after
+committed settlement. `NetonHttpResultTransport` accepts one complete, bounded
+HTTP 200 response matching the operation and immutable receipt exactly. An
+ACK is transport evidence, not another RESULT or a trigger for another push.
 
 On the receiver, an optional `AsyncInboxTerminalSink` can enqueue the canonical
 receipt in a bounded local store using the Inbox's owner transaction. A success
