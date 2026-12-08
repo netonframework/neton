@@ -29,7 +29,10 @@ for an envelope still within its evidence retention window. Use the restored wri
 resource and generation, and query only the original, independently authenticated
 recipient using the original scope, message and invocation identities and request
 digest. The operation checks quarantine before querying the recipient and again before
-recording evidence. A missing, mismatched or expired receipt does not authorize replay.
+recording evidence. Each local check holds a shared writer-table lock until its
+transaction ends, so writer changes and trigger maintenance cannot interleave with
+settlement. No database lock is held during the HTTP lookup. A missing, mismatched
+or expired receipt does not authorize replay.
 This profile intentionally offers no automatic unlock or replay command. Quarantine does
 not isolate an old primary or protect a raw clone made outside this restore procedure.
 

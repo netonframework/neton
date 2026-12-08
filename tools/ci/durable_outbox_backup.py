@@ -12,7 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from durable_dc03 import ROOT, database, expect, request, start, stop
+from durable_dc03 import ROOT, database, expect, hold_outbox_row, request, start, stop
 
 
 QUARANTINE = ROOT / "neton-durable/sql/postgresql/backup/quarantine_restored_outbox.sql"
@@ -200,9 +200,20 @@ def run(binary):
         competing_worker, competing_port = restored_worker()
         mode = "race"
         with ThreadPoolExecutor(2) as pool:
-            pending = [pool.submit(reconcile, at) for at in (port, competing_port)]
+            with hold_outbox_row(restored, operation) as waiting:
+                pending = [pool.submit(reconcile, at) for at in (port, competing_port)]
+                waiting(2)
+                # Both writers have checked the seal and are about to settle evidence.
+                # Maintenance must not remove that seal until those transactions finish.
+                ddl = subprocess.run(["psql", "-Xqw", "-v", "ON_ERROR_STOP=1", "-v", "VERBOSITY=verbose",
+                                      "-d", restored_uri, "-c",
+                                      "SET lock_timeout='250ms'; "
+                                      "ALTER TABLE public.nd_outbox_writer DISABLE TRIGGER nd_restored_outbox_quarantine"],
+                                     capture_output=True, text=True, timeout=3)
+                assert ddl.returncode and "55P03" in ddl.stderr, (ddl.returncode, ddl.stderr)
             expect(sorted(result.result(timeout=8) for result in pending),
                    [(200, b"ALREADY_APPLIED"), (200, b"APPLIED")])
+        print("DC-21 seal maintenance PASS: trigger DDL cannot interleave with evidence settlement")
         mode = "normal"
         stop(competing_worker)
         stop(worker)
