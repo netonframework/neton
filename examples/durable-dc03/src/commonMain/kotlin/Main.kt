@@ -188,6 +188,7 @@ fun main(args: Array<String>) {
     val auto = getEnv("DC03_SAGA_AUTO") == "1"
     val resultScope = resultUrl?.let { InboxScope("dc03", "local", "orders", env("TARGET")) }
     val resultQueue = resultScope?.let { PostgresResultOutbox(db, it) }
+    val resultStatusAuth = getEnv("DC03_ASYNC_RESULT_STATUS_TOKEN")?.let { "Bearer $it" }
     val resultTransport = resultScope?.let {
         NetonHttpResultTransport(checkNotNull(client),
             mapOf(it to OutboxHttpPeer(checkNotNull(resultUrl), "Bearer " + env("ASYNC_RESULT_TOKEN"))))
@@ -320,6 +321,24 @@ fun main(args: Array<String>) {
                     } catch (_: DeliveryExpired) {
                         ctx.response.status = HttpStatus.GONE
                         ctx.response.text("EXPIRED")
+                    } catch (_: IllegalArgumentException) {
+                        ctx.response.status = HttpStatus.BAD_REQUEST
+                        ctx.response.text("INVALID")
+                    }
+                }
+                if (resultQueue != null && resultStatusAuth != null) post("/async/delivery-status") { ctx ->
+                    if (ctx.request.headers["Authorization"] != resultStatusAuth) {
+                        ctx.response.status = HttpStatus.UNAUTHORIZED
+                        ctx.response.text("unauthorized")
+                    } else try {
+                        val status = resultQueue.status(Json.decodeFromString<String>(ctx.request.text()))
+                        if (status == null) {
+                            ctx.response.status = HttpStatus.NOT_FOUND
+                            ctx.response.text("UNKNOWN")
+                        } else ctx.response.text(Json.encodeToString(status), "application/json")
+                    } catch (_: InboxUnavailable) {
+                        ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                        ctx.response.text("UNKNOWN")
                     } catch (_: IllegalArgumentException) {
                         ctx.response.status = HttpStatus.BAD_REQUEST
                         ctx.response.text("INVALID")

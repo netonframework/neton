@@ -3,6 +3,7 @@ package neton.durable
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import neton.database.api.DbContext
 import neton.database.sql.PostgresDialect
@@ -11,6 +12,13 @@ import kotlin.time.TimeSource
 
 /** Admission is paused. Roll back the owner transaction; do not acknowledge a terminal. */
 class ResultOutboxUnavailable : IllegalStateException("Durable RESULT queue unavailable")
+
+@Serializable
+enum class ResultDeliveryState { PENDING, LEASED, CONFIRMED, NEEDS_ATTENTION }
+
+/** Delivery metadata only: no payload, credentials, or worker ownership. */
+@Serializable
+data class ResultDeliveryStatus(val state: ResultDeliveryState, val attempts: Int, val sendUntil: Long)
 
 /**
  * Opt-in bounded local RESULT queue. Resolve the sender operation ID and send window from trusted,
@@ -40,6 +48,24 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
               AND (SELECT count(*) FROM nd_async_result_outbox WHERE $inboxWhere AND state<>'CONFIRMED') < 256
         """.trimIndent(), args + mapOf("receipt" to receipt.receiptId, "wire" to Json.encodeToString(push), "deadline" to sendUntil))
         if (inserted != 1L) throw ResultOutboxUnavailable()
+    }
+
+    /**
+     * Read a receipt on this authorized scope's selected writer. The host must authorize the
+     * operator and select the writer before calling. A fenced writer throws [InboxUnavailable].
+     */
+    suspend fun status(receiptId: String): ResultDeliveryStatus? {
+        require(outboxUuid.matches(receiptId))
+        check(!db.inTransaction()) { "RESULT status requires a fresh reader transaction" }
+        return db.transaction {
+            inboxAdmission(scope, InboxProfile.ASYNC)
+            fetchAll("""
+                SELECT state,attempts,send_until FROM nd_async_result_outbox
+                WHERE $inboxWhere AND receipt_id=CAST(:receipt AS uuid)
+            """.trimIndent(), args + ("receipt" to receiptId)).singleOrNull()?.let {
+                ResultDeliveryStatus(ResultDeliveryState.valueOf(it.string("state")), it.int("attempts"), it.long("send_until"))
+            }
+        }
     }
 
     /**

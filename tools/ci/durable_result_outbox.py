@@ -25,7 +25,7 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False):
         for sql in ((receiver_sql, target_sql) if migrate else (receiver_sql,)):
             sql((ROOT / "neton-durable/sql/postgresql/V032__async_result_outbox.sql").read_text())
             sql("CREATE TABLE receipt_gate(id integer PRIMARY KEY); INSERT INTO receipt_gate VALUES (1);")
-        token, push_token = secrets.token_hex(32), secrets.token_hex(32)
+        token, push_token, status_token = (secrets.token_hex(32) for _ in range(3))
         with patch.dict("os.environ", {
             "DC03_RESULT_PEER_LEDGER": "http://127.0.0.1:1",
             "DC03_RESULT_PEER_AUDIT": "http://127.0.0.1:1",
@@ -88,6 +88,7 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False):
                 "DC03_ASYNC_RESULT_URL": f"http://127.0.0.1:{relay.server_port}/result",
                 "DC03_ASYNC_RESULT_TOKEN": push_token, "DC03_ASYNC_RESULT_OPERATION": operation,
                 "DC03_ASYNC_RESULT_DEADLINE": str(expiry + 600),
+                "DC03_ASYNC_RESULT_STATUS_TOKEN": status_token,
             }):
                 return start(stack, binary, "receiver", uri, token, async_inbox=True)
 
@@ -141,6 +142,13 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False):
                                json.dumps(dict(identity=identity, amount=7, expiresAt=expiry)), token)
         expect(status, 202)
         receipt = json.loads(body)["receiptId"]
+
+        def delivery_status(port, auth=status_token):
+            return request(port, "/async/delivery-status", json.dumps(receipt), auth)
+
+        expect(delivery_status(port, token)[0], 401)
+        expect(request(port, "/async/delivery-status",
+                       json.dumps("00000000-0000-4000-8000-000000000000"), status_token)[0], 404)
         if capacity:
             wait_for(lambda: receiver_sql("SELECT is_called FROM capacity_business_attempt;"),
                      lambda value: value == "t", "worker executed business SQL against a full RESULT queue")
@@ -195,6 +203,8 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False):
             envelope = json.dumps(dict(identity=identity, amount=7, expiresAt=expiry))
             expect(request(reopened_source, "/async/accept", envelope, token)[0], 503)
             expect(request(standby, "/async/result", envelope, token)[0], 503)
+            expect(delivery_status(reopened_source)[0], 503)
+            expect(delivery_status(standby)[0], 503)
             expect(len(wires), 1)
             # The migration controller deliberately fails fast on a shared Inbox gate.
             # Quiesce both probe workers before retrying the plan in a new controller.
@@ -229,6 +239,9 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False):
             expect(status, 200)
             expect(json.loads(replay)["receiptId"], receipt)
             expect(receiver_sql("SELECT state,attempts FROM nd_async_result_outbox;"), f"NEEDS_ATTENTION|{attempts}")
+            status, view = delivery_status(restarted)
+            expect(status, 200)
+            expect(json.loads(view), dict(state="NEEDS_ATTENTION", attempts=attempts, sendUntil=1 if expired else expiry + 600))
             expect(receiver_sql("SELECT balance,applies FROM ledger;"), "7|1")
             expect(sender_sql("SELECT receipt_id,state FROM nd_remote_result;"), f"{receipt}|SUCCEEDED")
             expect(len(wires), attempts)
@@ -240,6 +253,9 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False):
             return
         wait_for(lambda: target_sql("SELECT state,attempts FROM nd_async_result_outbox;"),
                  lambda value: value == "CONFIRMED|2", "matching RESULT acknowledgment")
+        status, view = delivery_status(restarted)
+        expect(status, 200)
+        expect(json.loads(view), dict(state="CONFIRMED", attempts=2, sendUntil=expiry + 600))
         expect(request(restarted, "/async/accept", json.dumps(dict(identity=identity, amount=7, expiresAt=expiry)), token)[0], 200)
         expect(receiver_sql("SELECT balance,applies FROM ledger;"), "7|1")
         expect(receiver_sql("SELECT count(*) FROM nd_async_result_outbox;"), "1")
@@ -248,6 +264,7 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False):
         expect(len(wires), 2)
         if migrate:
             expect(request(reopened_source, "/async/accept", envelope, token)[0], 503)
+            expect(delivery_status(reopened_source)[0], 503)
             expect(receiver_sql("SELECT state,attempts FROM nd_async_result_outbox;"), "LEASED|1")
             expect(receiver_sql("SELECT phase FROM nd_migration_control;"), "RETIRED")
             expect(target_sql("SELECT balance,applies FROM ledger;"), "0|0")
