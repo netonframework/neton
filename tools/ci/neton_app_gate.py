@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
-import time
+from time import sleep as retry_sleep
 from zipfile import ZipFile
 
 from openapi_bundle import digest, verify
@@ -38,7 +38,7 @@ def run_candidate_build(command, log, **kwargs):
             log.rename(log.with_stem(f"{log.stem}-throttled-{attempt + 1}"))
             delay = (attempt + 1) * 30
             print(f"Maven Central throttled candidate configuration; retrying in {delay}s", flush=True)
-            time.sleep(delay)
+            retry_sleep(delay)
 
 
 def main():

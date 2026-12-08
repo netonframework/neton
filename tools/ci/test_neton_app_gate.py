@@ -37,7 +37,7 @@ if n <= int(sys.argv[2]):
 print('BUILD SUCCESSFUL')
 """
             command = [sys.executable, "-c", code, str(counter), str(fail_count), failed_output]
-            with patch("neton_app_gate.time.sleep") as sleep:
+            with patch("neton_app_gate.retry_sleep") as sleep:
                 try:
                     run_candidate_build(command, log, cwd=scratch, timeout=5)
                     status = 0
