@@ -155,7 +155,7 @@ def verify_intent(binary):
         print("DC-30 QUERY intent PASS: local effect, original wires and result plan commit once with the original key")
 
 
-def cutover_query(stack, binary, source, target, src, target_sql, origin, token, target_binding):
+def cutover_single_plan(stack, binary, source, target, src, target_sql, origin, token, target_binding):
     status, digest = request(origin, "/outbox/manifest", "", token)
     expect(status, 200)
     plan = dict(migration="query-result-worker", sourceResource="outbox-fixture", sourceEpoch=1,
@@ -326,7 +326,7 @@ def verify_dispatch(binary, migrate=False):
             expect(src("SELECT query_dispatch->>'state',query_dispatch->>'receiptId',query_dispatch->>'token' IS NULL "
                        "FROM nd_result_target;"), f"HANDED_OFF|{receipts[0]}|t")
             release_terminal.set()
-            cutover_query(stack, binary, sender_db, target_uri, src, target_sql, source_port, send_token, target_binding)
+            cutover_single_plan(stack, binary, sender_db, target_uri, src, target_sql, source_port, send_token, target_binding)
             boot_sender(target_uri, target_binding)
         authoritative = target_sql if migrate else src
         wait_for(lambda: authoritative("SELECT receipt_id::text,state FROM nd_remote_result;"),

@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 from durable_dc03 import ROOT, database, expect, request, start
 from durable_outbox_copy import wait_for
+from durable_query_command import cutover_single_plan
 
 
 def run(binary):
@@ -133,5 +134,118 @@ def run(binary):
         print("DC-30 CALLBACK fanout PASS: independent targets, ordered settlement and rejected effect rollback")
 
 
+def verify_sender_cutover(binary):
+    with ExitStack() as stack:
+        source, src = stack.enter_context(database("outbox_migration"))
+        target, tgt = stack.enter_context(database("outbox_migration"))
+        receiver_db, dst = stack.enter_context(database("receiver"))
+        for sql in (src, tgt):
+            for migration in ("V034__sender_query_command_intent.sql", "V035__sender_query_dispatch.sql"):
+                sql((ROOT / "neton-durable/sql/postgresql" / migration).read_text())
+        for migration in ("V032__async_result_outbox.sql", "V033__async_result_failure.sql"):
+            dst((ROOT / "neton-durable/sql/postgresql" / migration).read_text())
+        target_binding = ("callback-standby", 2)
+        tgt("UPDATE nd_outbox_writer SET resource_id=:'id',generation=2,writable=false;", id=target_binding[0])
+        auth, push_auth = secrets.token_hex(32), secrets.token_hex(32)
+        base_env = {"DC03_CALLBACK_COMMAND_ENQUEUE": "1", "DC03_COMMAND_SCOPE": "dc03",
+                    "DC03_RESULT_PEER_LEDGER": "http://127.0.0.1:1", "DC03_RESULT_PEER_AUDIT": "http://127.0.0.1:1",
+                    "DC03_RESULT_PUSH_TOKEN_LEDGER": push_auth}
+        with patch.dict("os.environ", base_env):
+            _, registrar = start(stack, binary, "outbox", source, auth, outbox_drain=True)
+        expiry = int(src("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint+600;"))
+        invocation = "callback-sender-cutover"
+        digest = hashlib.sha256(b'["neton-command-callback-v1", "credit", 1, "7"]').hexdigest()
+        identity = dict(protocolVersion=1, namespace="dc03", tenant="local", source="orders", target="ledger",
+                        messageId=invocation, invocationId=invocation, requestDigest=digest)
+        status, operation = request(registrar, "/outbox/results/register", json.dumps(dict(
+            key=invocation, retentionUntil=expiry + 600, targets=[dict(identity=identity, acceptUntil=expiry)])), auth)
+        expect(status, 200)
+        wire = dict(identity=identity, operationType="credit", schemaVersion=1, acceptUntil=expiry, payload="7",
+                    kind="COMMAND", replyMode="CALLBACK", callbackOperationId=operation.decode())
+
+        first, replay = queue.Queue(), queue.Queue()
+        release_old, allow_result = threading.Event(), threading.Event()
+        command_wires, command_receipts = [], []
+        active_sender = None
+
+        class Relay(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_POST(self):
+                raw = self.rfile.read(int(self.headers["Content-Length"]))
+                if self.path == "/command":
+                    expect(self.headers["Authorization"], f"Bearer {auth}")
+                    status, body = request(receiver, "/command/accept", raw, auth)
+                    command_wires.append(raw)
+                    command_receipts.append(json.loads(body)["receiptId"])
+                    if len(command_wires) == 1:
+                        expect(status, 202)
+                        first.put(command_receipts[0])
+                        release_old.wait(8)
+                    else:
+                        replay.put(command_receipts[-1])
+                else:
+                    expect(self.path, "/result")
+                    expect(self.headers["Authorization"], f"Bearer {push_auth}")
+                    if allow_result.is_set():
+                        status, body = request(active_sender, "/outbox/results/observe", raw, push_auth)
+                    else:
+                        status, body = 503, b"UNKNOWN"
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        relay = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), Relay))
+        thread = threading.Thread(target=relay.serve_forever, daemon=True)
+        thread.start()
+        stack.callback(thread.join, 5)
+        stack.callback(relay.shutdown)
+        stack.callback(release_old.set)
+        base_url = f"http://127.0.0.1:{relay.server_port}"
+        with patch.dict("os.environ", {
+            "DC03_CALLBACK_COMMAND": "1", "DC03_CALLBACK_COMMAND_INVOCATION": invocation,
+            "DC03_ASYNC_RESULT_URL": base_url + "/result", "DC03_ASYNC_RESULT_TOKEN": push_auth,
+            "DC03_ASYNC_RESULT_OPERATION": operation.decode(), "DC03_ASYNC_RESULT_DEADLINE": str(expiry + 600),
+        }):
+            _, receiver = start(stack, binary, "receiver", receiver_db, auth)
+
+        def start_writer(uri, binding=None):
+            with patch.dict("os.environ", base_env | {
+                "DC03_QUERY_COMMAND_TOKEN": auth, "DC03_QUERY_DISPATCH_URL": base_url + "/command",
+            }):
+                return start(stack, binary, "outbox", uri, auth, outbox_drain=True, outbox_binding=binding)[1]
+
+        origin = start_writer(source)
+        attach = json.dumps(dict(operationId=operation.decode(), commands=[wire]))
+        expect(request(origin, "/outbox/callback-commands", attach, auth), (200, operation))
+        receipt = first.get(timeout=12)
+        expect(request(origin, "/outbox/drain", "10000", auth)[0], 200)
+        expect(request(origin, "/outbox/freeze", "", auth), (200, b"false"))
+        src("UPDATE nd_outbox_writer SET drain_deadline=clock_timestamp()-interval '1 second';")
+        expect(request(origin, "/outbox/freeze", "", auth), (200, b"true"))
+        expect(src("SELECT query_dispatch->>'state',query_dispatch->>'attempts',query_dispatch->>'token' IS NULL "
+                   "FROM nd_result_target;"), "RETRY|1|t")
+        release_old.set()
+        cutover_single_plan(stack, binary, source, target, src, tgt, origin, auth, target_binding)
+        active_sender = start_writer(target, target_binding)
+        expect(replay.get(timeout=12), receipt)
+        wait_for(lambda: tgt("SELECT query_dispatch->>'state',query_dispatch->>'receiptId' FROM nd_result_target;"),
+                 lambda value: value == f"HANDED_OFF|{receipt}", "target obtains original handoff")
+        expect(request(active_sender, "/outbox/callback-commands", attach, auth), (200, operation))
+        allow_result.set()
+        dst("UPDATE nd_async_result_outbox SET next_attempt_at=clock_timestamp() WHERE state='PENDING';")
+        wait_for(lambda: tgt("SELECT receipt_id::text,state FROM nd_remote_result;"),
+                 lambda value: value == f"{receipt}|SUCCEEDED", "target settles original callback")
+        expect(src("SELECT count(*) FROM nd_remote_result;"), "0")
+        expect(src("SELECT writable FROM nd_outbox_writer;"), "f")
+        expect(command_wires, [command_wires[0], command_wires[0]])
+        expect(dst("SELECT balance,applies FROM ledger;"), "7|1")
+        print("DC-41 CALLBACK sender cutover PASS: expired send lease transfers the original command and result binding")
+
+
 if __name__ == "__main__":
-    run(Path(sys.argv[1]).resolve(strict=True))
+    executable = Path(sys.argv[1]).resolve(strict=True)
+    run(executable)
+    verify_sender_cutover(executable)
