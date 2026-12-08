@@ -61,6 +61,45 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
     suspend fun register(key: String, targets: List<InboxResultTarget>, retentionUntil: Long): SubmissionReceipt =
         reserve(key, targets, retentionUntil, emptyMap())
 
+    /**
+     * Queue all CALLBACK wires for an existing plan after the host provisions the receiver binding.
+     * A retry can only prove the same stored wires; it never edits or reopens a queued plan.
+     */
+    suspend fun enqueueCallbackCommands(operationId: String, commands: List<DurableCommand>): SubmissionReceipt {
+        boundary(operationId)
+        require(commands.size in 1..16 && commands.all { it.replyMode == "CALLBACK" && it.callbackOperationId == operationId })
+        val ordered = commands.sortedBy { it.identity.target }
+        require(ordered.zipWithNext().none { (a, b) -> a.identity.target == b.identity.target })
+        val wires = ordered.map { Json.encodeToString(it) }
+        return bridge.standalone(write = true) {
+            val plan = when (val status = readPlan(operationId)) {
+                is SenderResultPlanStatus.Found -> status
+                SenderResultPlanStatus.Expired -> throw SubmissionExpired()
+                else -> throw SubmissionConflict()
+            }
+            if (plan.targets.associate { it.target.identity.target to it.target } !=
+                ordered.associate { it.identity.target to InboxResultTarget(it.identity, it.acceptUntil) })
+                throw SubmissionConflict()
+            val id = mapOf("id" to operationId)
+            val current = fetchAll("""
+                SELECT target_id,query_wire FROM nd_result_target WHERE operation_id=$OP ORDER BY target_id COLLATE "C"
+            """.trimIndent(), id).associate { it.string("target_id") to it.stringOrNull("query_wire") }
+            if (current.values.any { it != null }) {
+                if (ordered.indices.any { current[ordered[it].identity.target] != wires[it] }) throw SubmissionConflict()
+                return@standalone SubmissionReceipt(operationId)
+            }
+            for ((index, command) in ordered.withIndex()) {
+                require(command.identity.requestDigest == callbackCommandDigest(command))
+                if (execute("""
+                    UPDATE nd_result_target SET query_wire=:wire WHERE operation_id=$OP AND target_id=:target
+                        AND query_wire IS NULL AND accept_until>extract(epoch FROM clock_timestamp())
+                """.trimIndent(), id + mapOf("wire" to wires[index], "target" to command.identity.target)) != 1L)
+                    throw SubmissionExpired()
+            }
+            SubmissionReceipt(operationId)
+        }
+    }
+
     /** Save every QUERY wire with its original identity and the result plan. Does not send or claim. */
     suspend fun enqueueQueryCommands(key: String, commands: List<DurableQueryCommand>, retentionUntil: Long): SubmissionReceipt =
         enqueueQueryCommandsImpl(key, commands, retentionUntil, null)

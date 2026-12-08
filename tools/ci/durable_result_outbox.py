@@ -20,6 +20,9 @@ from saga_recovery_capacity import process_log
 def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callback=False):
     with ExitStack() as stack:
         sender_db, sender_sql = stack.enter_context(database("outbox"))
+        if callback:
+            for migration in ("V034__sender_query_command_intent.sql", "V035__sender_query_dispatch.sql"):
+                sender_sql((ROOT / "neton-durable/sql/postgresql" / migration).read_text())
         receiver_db, receiver_sql = stack.enter_context(database("receiver"))
         target_db, target_sql = stack.enter_context(database("receiver")) if migrate else (receiver_db, receiver_sql)
         failure_schema = (ROOT / "neton-durable/sql/postgresql/V033__async_result_failure.sql").read_text()
@@ -154,8 +157,26 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
             wrong = dict(wire, identity=dict(identity, invocationId="unregistered"))
             expect(request(port, accept_path, json.dumps(wrong), token)[0], 400)
             expect(receiver_sql("SELECT count(*) FROM nd_async_inbox;"), "0")
-        status, body = request(port, accept_path, json.dumps(wire), token)
-        expect(status, 202)
+            with patch.dict("os.environ", {
+                "DC03_CALLBACK_COMMAND_ENQUEUE": "1", "DC03_COMMAND_SCOPE": "dc03",
+                "DC03_QUERY_DISPATCH_URL": f"http://127.0.0.1:{port}/command/accept",
+                "DC03_QUERY_COMMAND_TOKEN": token,
+            }):
+                _, callback_sender = start(stack, binary, "outbox", sender_db, token)
+            attach = json.dumps(dict(operationId=operation, commands=[wire]))
+            expect(request(callback_sender, "/outbox/callback-commands", attach, token), (200, operation.encode()))
+            expect(request(callback_sender, "/outbox/callback-commands", attach, token), (200, operation.encode()))
+            wrong_wire = dict(wire, payload="8")
+            wrong_attach = json.dumps(dict(operationId=operation, commands=[wrong_wire]))
+            expect(request(callback_sender, "/outbox/callback-commands", wrong_attach, token), (409, b"ID_CONFLICT"))
+            wait_for(lambda: receiver_sql("SELECT count(*) FROM nd_async_inbox;"),
+                     lambda value: value == "1", "automatic CALLBACK command delivery")
+            status, body = request(port, "/command/query", json.dumps(wire), token)
+            if status not in (200, 202):
+                raise AssertionError(f"Expected accepted CALLBACK receipt, got {status}: {body!r}")
+        else:
+            status, body = request(port, accept_path, json.dumps(wire), token)
+            expect(status, 202)
         receipt = json.loads(body)["receiptId"]
 
         def delivery_status(port, auth=status_token):
@@ -325,7 +346,8 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
             print("DC-23/DC-30 cross-database RESULT PASS: target resumes original HTTP result, source fenced, no repeated effect")
             print("DC-27/DC-50 RESULT schema PASS: old target rolls back the batch; upgraded target resumes the original plan")
         elif callback:
-            print("DC-30 CALLBACK ingress PASS: registered operation only; lost callback ACK resumes without a repeated effect")
+            expect(json.loads(sender_sql("SELECT query_wire FROM nd_result_target;")), wire)
+            print("DC-30 CALLBACK worker PASS: registered wire dispatches automatically; lost RESULT ACK resumes exactly once")
         else:
             print("DC-23/DC-30 automatic RESULT PASS: durable intent, lost ACK restart, exact replay, no confirmation loop")
 

@@ -17,6 +17,7 @@ class PostgresQueryCommandDispatcher(private val db: DbContext, private val scop
     private val bridge = DurableTransactionBridge(db, writer)
     private val results = SenderTargetResults(db, scope, writer)
     private val args = mapOf("ns" to scope.namespace, "tenant" to scope.tenant, "caller" to scope.caller)
+    private val lookupTargets = transport.lookupTargets(scope).takeIf { it.isNotEmpty() }?.let { Json.encodeToString(it) }
 
     /** Own this coroutine and cancel/join it before closing the transport or database. */
     suspend fun run(onWorkerFailure: () -> Unit = {}) {
@@ -79,7 +80,8 @@ class PostgresQueryCommandDispatcher(private val db: DbContext, private val scop
         val command = Json.decodeFromString<DurableQueryCommand>(row.string("query_wire"))
         check(command.identity == DeliveryIdentity(1, scope.namespace, scope.tenant, scope.caller, row.string("target_id"),
             row.string("message_id"), row.string("invocation_id"), row.string("request_digest")) &&
-            command.acceptUntil == row.long("accept_until"))
+            command.acceptUntil == row.long("accept_until") &&
+            (command.callbackOperationId == null || command.callbackOperationId == row.string("id")))
         val key = mapOf<String, Any>("id" to row.string("id"), "target" to row.string("target_id"), "token" to row.string("token"))
         val mark = TimeSource.Monotonic.markNow()
         val budget = bridge.standalone(write = false) {
@@ -114,12 +116,14 @@ class PostgresQueryCommandDispatcher(private val db: DbContext, private val scop
     }
 
     private suspend fun pollResult(): Boolean {
+        val lookups = lookupTargets ?: return false
         val row = bridge.standalone(write = true) {
             fetchAll("""
                 WITH due AS (
                     SELECT t.operation_id,t.target_id,s.retention_until,t.message_id,t.request_digest,p.invocation_id
                     FROM nd_result_target t JOIN nd_result_plan p USING (operation_id) JOIN nd_submission s USING (operation_id)
                     WHERE $scopeSql AND t.query_dispatch->>'state'='HANDED_OFF' AND t.query_wire IS NOT NULL
+                      AND t.target_id IN (SELECT jsonb_array_elements_text(CAST(:lookups AS jsonb)))
                       AND NOT s.details_compacted AND s.retention_until*1000>$now
                       AND coalesce((t.query_dispatch->>'nextPollAt')::bigint,0)<=$now
                       AND NOT EXISTS(SELECT 1 FROM nd_remote_result r WHERE r.operation_id=t.operation_id AND r.target_id=t.target_id)
@@ -133,12 +137,13 @@ class PostgresQueryCommandDispatcher(private val db: DbContext, private val scop
                 RETURNING t.operation_id::text AS id,t.target_id,t.query_wire,t.accept_until,
                     t.query_dispatch->>'token' AS token,t.query_dispatch->>'receiptId' AS receipt_id,
                     due.message_id,due.request_digest,due.invocation_id
-            """.trimIndent(), args).singleOrNull()
+            """.trimIndent(), args + ("lookups" to lookups)).singleOrNull()
         } ?: return false
         val command = Json.decodeFromString<DurableQueryCommand>(row.string("query_wire"))
         check(command.identity == DeliveryIdentity(1, scope.namespace, scope.tenant, scope.caller, row.string("target_id"),
             row.string("message_id"), row.string("invocation_id"), row.string("request_digest")) &&
-            command.acceptUntil == row.long("accept_until"))
+            command.acceptUntil == row.long("accept_until") &&
+            (command.callbackOperationId == null || command.callbackOperationId == row.string("id")))
         val key = mapOf<String, Any>("id" to row.string("id"), "target" to row.string("target_id"), "token" to row.string("token"))
         val mark = TimeSource.Monotonic.markNow()
         val budget = bridge.standalone(write = false) {

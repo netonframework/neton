@@ -20,6 +20,7 @@ import neton.core.config.getEnv
 import neton.core.http.HttpStatus
 import neton.database.api.DbContext
 import neton.durable.DurableClient
+import neton.durable.DurableCommand
 import neton.durable.DurableQueryCommand
 import neton.durable.MigrationBatchConflict
 import neton.durable.NetonHttpOutboxTransport
@@ -63,6 +64,9 @@ import neton.routing.routing
 @Serializable
 private data class QueryCommandInput(val key: String, val commands: List<DurableQueryCommand>, val retentionUntil: Long,
     val localEffect: Boolean = false, val rollBack: Boolean = false)
+
+@Serializable
+private data class CallbackCommandInput(val operationId: String, val commands: List<DurableCommand>)
 
 @Serializable
 private data class OutboxInput(
@@ -152,6 +156,7 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
         getEnv("DC03_RESULT_PEER_${name.uppercase()}")?.let { name to it }
     }.toMap()
     val queryPeer = getEnv("DC03_QUERY_DISPATCH_URL")
+    val commandNamespace = getEnv("DC03_COMMAND_SCOPE") ?: "dc03-command"
     val httpClient = if (peerUrl != null || lookupUrl != null || resultPeers.isNotEmpty() || queryPeer != null) HttpClient.create {} else null
     val httpTransport = httpClient?.takeIf { peerUrl != null || lookupUrl != null }?.let {
         NetonHttpOutboxTransport(it, targets.associate { target ->
@@ -193,15 +198,33 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
         if (queryPeer != null) onStart {
             val token = "Bearer " + requireNotNull(getEnv("DC03_QUERY_COMMAND_TOKEN"))
             val transport = NetonHttpQueryCommandTransport(checkNotNull(httpClient),
-                mapOf(InboxScope("dc03-command", "local", "orders", "ledger") to
+                mapOf(InboxScope(commandNamespace, "local", "orders", "ledger") to
                     OutboxHttpPeer(queryPeer, token, getEnv("DC03_QUERY_DISPATCH_LOOKUP"))))
             commandWorker = CoroutineScope(Dispatchers.Default).launch {
-                PostgresQueryCommandDispatcher(db, OutboxScope("dc03-command", "local", "orders"), writer, transport)
+                PostgresQueryCommandDispatcher(db, OutboxScope(commandNamespace, "local", "orders"), writer, transport)
                     .run { println("QUERY_COMMAND_WORKER_PAUSED") }
             }
         }
         routing {
             get("/ready") { it.response.text("outbox") }
+            if (getEnv("DC03_CALLBACK_COMMAND_ENQUEUE") == "1") {
+                val callbackCommands = SenderTargetResults(db, OutboxScope(commandNamespace, "local", "orders"), writer)
+                post("/outbox/callback-commands") { ctx ->
+                    if (ctx.request.headers["Authorization"] != auth) {
+                        ctx.response.status = HttpStatus.UNAUTHORIZED
+                        ctx.response.text("unauthorized")
+                    } else try {
+                        val input = Json.decodeFromString<CallbackCommandInput>(ctx.request.text())
+                        ctx.response.text(callbackCommands.enqueueCallbackCommands(input.operationId, input.commands).operationId)
+                    } catch (_: SubmissionConflict) {
+                        ctx.response.status = HttpStatus.CONFLICT
+                        ctx.response.text("ID_CONFLICT")
+                    } catch (_: IllegalArgumentException) {
+                        ctx.response.status = HttpStatus.BAD_REQUEST
+                        ctx.response.text("INVALID")
+                    }
+                }
+            }
             if (getEnv("DC03_QUERY_COMMAND_ENQUEUE") == "1") {
                 val queryCommands = SenderTargetResults(db, OutboxScope("dc03-command", "local", "orders"), writer)
                 post("/outbox/query-commands") { ctx ->

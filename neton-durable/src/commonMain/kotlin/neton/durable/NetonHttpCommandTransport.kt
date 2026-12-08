@@ -101,7 +101,7 @@ class PostgresCallbackCommandInbox(private val db: DbContext, private val scope:
     }
 }
 
-private suspend fun DbContext.callbackCommandDigest(command: DurableCommand): String =
+internal suspend fun DbContext.callbackCommandDigest(command: DurableCommand): String =
     fetchAll("""
         SELECT encode(sha256(convert_to(jsonb_build_array('neton-command-callback-v1',CAST(:operation AS text),
             CAST(:schema AS integer),CAST(:payload AS text))::text,'UTF8')),'hex') AS digest
@@ -118,6 +118,10 @@ internal suspend fun DbContext.queryCommandDigest(command: DurableQueryCommand):
 /** A single transport attempt to a pinned peer. Null is unknown, never permission to use a new message ID. */
 class NetonHttpCommandTransport(private val client: HttpClient, peers: Map<InboxScope, OutboxHttpPeer>) {
     private val peers = peers.toMap()
+    internal fun lookupTargets(scope: OutboxScope): List<String> = peers.entries.mapNotNull { (id, peer) ->
+        id.target.takeIf { id.namespace == scope.namespace && id.tenant == scope.tenant &&
+            id.source == scope.caller && peer.lookupUrl != null }
+    }
 
     suspend fun deliver(command: DurableQueryCommand): AsyncInboxReceipt? = exchange(command, query = false)
 

@@ -79,7 +79,10 @@ the resulting operation ID and invocation in a dedicated authenticated
 checked against the pre-registration and pinned in the accepted payload.
 Never rebind an outstanding invocation. Run its local Inbox and V032/V033
 result dispatcher under application ownership. The command names an operation,
-never an address or credential. Automatic sender enqueue is still QUERY-only.
+never an address or credential. After provisioning the receiver binding, use
+`enqueueCallbackCommands` to save all fixed wires in a single update of the
+registered plan. Repeats must match exactly. The V035 dispatcher sends the
+commands; it only polls targets that have a configured lookup endpoint.
 
 Apply V034 before using `SenderTargetResults.enqueueQueryCommands`. It saves
 the original wires and result plan in one transaction, including for multiple
