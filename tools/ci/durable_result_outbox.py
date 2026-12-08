@@ -24,6 +24,7 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False):
         target_db, target_sql = stack.enter_context(database("receiver")) if migrate else (receiver_db, receiver_sql)
         for sql in ((receiver_sql, target_sql) if migrate else (receiver_sql,)):
             sql((ROOT / "neton-durable/sql/postgresql/V032__async_result_outbox.sql").read_text())
+            sql((ROOT / "neton-durable/sql/postgresql/V033__async_result_failure.sql").read_text())
             sql("CREATE TABLE receipt_gate(id integer PRIMARY KEY); INSERT INTO receipt_gate VALUES (1);")
         token, push_token, status_token = (secrets.token_hex(32) for _ in range(3))
         with patch.dict("os.environ", {
@@ -195,8 +196,10 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False):
         if expired:
             receiver_sql("UPDATE nd_async_result_outbox SET send_until=1;")
         if migrate:
+            receiver_sql("UPDATE nd_async_result_outbox SET last_failure='UNCONFIRMED';")
             cutover("prepare")
-            expect(target_sql("SELECT state,attempts,lease_token IS NULL FROM nd_async_result_outbox;"), "PENDING|1|t")
+            expect(target_sql("SELECT state,attempts,lease_token IS NULL,last_failure FROM nd_async_result_outbox;"),
+                   "PENDING|1|t|UNCONFIRMED")
             expect(target_sql("SELECT opened FROM nd_inbox_cutover;"), "f")
             source_probe, reopened_source = boot()
             target_probe, standby = boot(target_db)
@@ -241,7 +244,8 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False):
             expect(receiver_sql("SELECT state,attempts FROM nd_async_result_outbox;"), f"NEEDS_ATTENTION|{attempts}")
             status, view = delivery_status(restarted)
             expect(status, 200)
-            expect(json.loads(view), dict(state="NEEDS_ATTENTION", attempts=attempts, sendUntil=1 if expired else expiry + 600))
+            expect(json.loads(view), dict(state="NEEDS_ATTENTION", attempts=attempts, sendUntil=1 if expired else expiry + 600,
+                                          lastFailure="DEADLINE_ELAPSED" if expired else "ATTEMPTS_EXHAUSTED"))
             expect(receiver_sql("SELECT balance,applies FROM ledger;"), "7|1")
             expect(sender_sql("SELECT receipt_id,state FROM nd_remote_result;"), f"{receipt}|SUCCEEDED")
             expect(len(wires), attempts)

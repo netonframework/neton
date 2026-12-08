@@ -19,9 +19,11 @@ internal object InboxSnapshot {
             "to_char(received_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'))" else "") +
             if (returns) """
                 || coalesce((SELECT jsonb_build_object('result_delivery',
-                    to_jsonb(q) - 'lease_token' - 'lease_until' || jsonb_build_object(
+                    to_jsonb(q) - 'lease_token' - 'lease_until' - 'last_failure' || jsonb_build_object(
                         'state',CASE WHEN q.state='LEASED' THEN 'PENDING' ELSE q.state END,
-                        'next_attempt_at',to_char(q.next_attempt_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"')))
+                        'next_attempt_at',to_char(q.next_attempt_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"'))
+                        || CASE WHEN to_jsonb(q)->>'last_failure' IS NULL THEN '{}'::jsonb
+                                ELSE jsonb_build_object('last_failure',to_jsonb(q)->'last_failure') END)
                     FROM nd_async_result_outbox q WHERE q.receipt_id=i.receipt_id AND $resultScopeMatch), '{}'::jsonb)
             """.trimIndent() else ""
         val canonicalMatch = "c.namespace=i.namespace AND c.tenant=i.tenant AND c.source_id=i.source_id AND c.target_id=i.target_id" +
@@ -93,17 +95,26 @@ internal object InboxSnapshot {
             WHERE $inboxWhere
         """.trimIndent(), args)
         if (inserted != page.rowCount.toLong()) throw MigrationBatchConflict()
-        val declared = db.fetchAll("""
-            SELECT count(*) FILTER (WHERE jsonb_exists(doc,'result_delivery')) AS n
+        val delivery = db.fetchAll("""
+            SELECT count(*) FILTER (WHERE jsonb_exists(doc,'result_delivery')) AS n,
+                   count(*) FILTER (WHERE jsonb_exists(doc->'result_delivery','last_failure')) AS failures
             FROM jsonb_array_elements(CAST(CAST(:rows AS text) AS jsonb)) AS x(doc)
-        """.trimIndent(), mapOf("rows" to page.rows)).single().long("n")
+        """.trimIndent(), mapOf("rows" to page.rows)).single()
+        val declared = delivery.long("n")
         if (declared == 0L) return
         if (!shape.returns) throw MigrationBatchConflict()
+        val hasFailures = delivery.long("failures") != 0L
+        if (hasFailures && !db.fetchAll("""
+            SELECT EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('nd_async_result_outbox')
+                AND attname='last_failure' AND NOT attisdropped) AS installed
+        """.trimIndent()).single().boolean("installed")) throw MigrationBatchConflict()
+        val failureColumn = if (hasFailures) ",last_failure" else ""
+        val failureValue = if (hasFailures) ",q.last_failure" else ""
         val copied = db.execute("""
             INSERT INTO nd_async_result_outbox(receipt_id,namespace,tenant,source_id,target_id,wire,
-                send_until,state,attempts,next_attempt_at)
+                send_until,state,attempts,next_attempt_at$failureColumn)
             SELECT q.receipt_id,q.namespace,q.tenant,q.source_id,q.target_id,q.wire,
-                q.send_until,q.state,q.attempts,q.next_attempt_at
+                q.send_until,q.state,q.attempts,q.next_attempt_at$failureValue
             FROM jsonb_array_elements(CAST(CAST(:rows AS text) AS jsonb)) AS x(doc)
             CROSS JOIN LATERAL jsonb_populate_record(NULL::nd_async_result_outbox,doc->'result_delivery') AS q
             JOIN nd_async_inbox i ON i.receipt_id=q.receipt_id AND $resultScopeMatch

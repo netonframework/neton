@@ -35,17 +35,20 @@ rolls back the effect first, then commits the rejection and intent under its
 valid claim. Aliases never enqueue extra terminal receipts. The sink must not
 send HTTP.
 
-For automatic receiver delivery, apply V032 and enlist `PostgresResultOutbox`
+For automatic receiver delivery, apply V032 and V033 and enlist `PostgresResultOutbox`
 from the terminal sink. Its lifecycle-owned worker sends the original RESULT
 only to the configured peer, using one live lease per scope. Unknown replies
 retain the original wire identity; retries back off and stop at eight attempts
 or the configured absolute send deadline, leaving `NEEDS_ATTENTION`. A scope
 can keep 4096 rows, at most 256 unconfirmed; unavailable capacity rolls back the
 terminal transaction rather than dropping the intent. The host still owns
-admission, alerting and retention. For Inbox migration, apply V032 on both
-databases and use the upgraded controller on both sides. A live RESULT lease
+admission, alerting and retention. The latest failure classification is saved
+with the dispatch state and cleared on matching confirmation. Existing rows
+without evidence stay unclassified. Finish in-progress cutovers and stop old
+RESULT workers before enabling V033 writers. Apply both migrations and use the
+updated controllers on both sides for new Inbox migrations. A live RESULT lease
 blocks freezing; an expired lease is copied as pending with its original
-wire, attempts, schedule and deadline, never with the old token. The Inbox
+wire, attempts, schedule, deadline and known failure, never with the old token. The Inbox
 manifest binds these records and commits them with their canonical receipt.
 Scopes without a RESULT record keep the same snapshot format.
 

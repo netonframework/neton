@@ -16,9 +16,13 @@ class ResultOutboxUnavailable : IllegalStateException("Durable RESULT queue unav
 @Serializable
 enum class ResultDeliveryState { PENDING, LEASED, CONFIRMED, NEEDS_ATTENTION }
 
+@Serializable
+enum class ResultDeliveryFailure { UNCONFIRMED, ATTEMPTS_EXHAUSTED, DEADLINE_ELAPSED }
+
 /** Delivery metadata only: no payload, credentials, or worker ownership. */
 @Serializable
-data class ResultDeliveryStatus(val state: ResultDeliveryState, val attempts: Int, val sendUntil: Long)
+data class ResultDeliveryStatus(val state: ResultDeliveryState, val attempts: Int, val sendUntil: Long,
+    val lastFailure: ResultDeliveryFailure? = null)
 
 /**
  * Opt-in bounded local RESULT queue. Resolve the sender operation ID and send window from trusted,
@@ -63,10 +67,11 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
             if (proof == null) inboxAdmission(scope, InboxProfile.ASYNC)
             else inboxAuthorityAdmission(scope, InboxProfile.ASYNC, proof)
             fetchAll("""
-                SELECT state,attempts,send_until FROM nd_async_result_outbox
+                SELECT state,attempts,send_until,last_failure FROM nd_async_result_outbox
                 WHERE $inboxWhere AND receipt_id=CAST(:receipt AS uuid)
             """.trimIndent(), args + ("receipt" to receiptId)).singleOrNull()?.let {
-                ResultDeliveryStatus(ResultDeliveryState.valueOf(it.string("state")), it.int("attempts"), it.long("send_until"))
+                ResultDeliveryStatus(ResultDeliveryState.valueOf(it.string("state")), it.int("attempts"), it.long("send_until"),
+                    it.stringOrNull("last_failure")?.let(ResultDeliveryFailure::valueOf))
             }
         }
     }
@@ -78,7 +83,7 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
      */
     suspend fun run(transport: NetonHttpResultTransport, onWorkerFailure: () -> Unit = {}) {
         check(!db.inTransaction()) { "RESULT worker cannot join a caller transaction" }
-        db.fetchAll("SELECT state,lease_until FROM nd_async_result_outbox LIMIT 0")
+        db.fetchAll("SELECT state,lease_until,last_failure FROM nd_async_result_outbox LIMIT 0")
         var idle = 50L
         while (true) {
             try {
@@ -112,7 +117,9 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
                       AND (state='PENDING' OR (state='LEASED' AND lease_until<=clock_timestamp()))
                       AND (attempts>=8 OR send_until<=extract(epoch FROM clock_timestamp()))
                     ORDER BY next_attempt_at,receipt_id LIMIT 32 FOR UPDATE SKIP LOCKED
-                ) UPDATE nd_async_result_outbox SET state='NEEDS_ATTENTION',lease_token=NULL,lease_until=NULL
+                ) UPDATE nd_async_result_outbox SET state='NEEDS_ATTENTION',lease_token=NULL,lease_until=NULL,
+                    last_failure=CASE WHEN send_until<=extract(epoch FROM clock_timestamp()) THEN 'DEADLINE_ELAPSED'
+                                      ELSE 'ATTEMPTS_EXHAUSTED' END
                 FROM exhausted WHERE nd_async_result_outbox.receipt_id=exhausted.receipt_id
             """.trimIndent(), args)
             if (fetchAll("""
@@ -151,8 +158,11 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
             fetchAll("""
                 UPDATE nd_async_result_outbox SET lease_token=NULL,lease_until=NULL,
                     state=CASE WHEN :confirmed THEN 'CONFIRMED'
-                               WHEN attempts>=8 OR send_until<=extract(epoch FROM clock_timestamp()) THEN 'NEEDS_ATTENTION'
+                               WHEN attempts>=8 OR send_until<=extract(epoch FROM statement_timestamp()) THEN 'NEEDS_ATTENTION'
                                ELSE 'PENDING' END,
+                    last_failure=CASE WHEN :confirmed THEN NULL
+                                      WHEN send_until<=extract(epoch FROM statement_timestamp()) THEN 'DEADLINE_ELAPSED'
+                                      WHEN attempts>=8 THEN 'ATTEMPTS_EXHAUSTED' ELSE 'UNCONFIRMED' END,
                     next_attempt_at=clock_timestamp()+CAST(:retry AS bigint)*interval '1 millisecond'
                 WHERE $owned AND lease_until>clock_timestamp()
                 RETURNING state
