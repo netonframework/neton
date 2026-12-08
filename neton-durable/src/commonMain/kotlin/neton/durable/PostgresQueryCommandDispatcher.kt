@@ -61,6 +61,7 @@ class PostgresQueryCommandDispatcher(private val db: DbContext, private val scop
                       AND coalesce(t.query_dispatch->>'state','RETRY') IN ('RETRY','LEASED')
                       AND coalesce((t.query_dispatch->>'nextAt')::bigint,0)<=$now
                       AND coalesce((t.query_dispatch->>'leaseUntil')::bigint,0)<=$now
+                      AND NOT EXISTS(SELECT 1 FROM nd_remote_result r WHERE r.operation_id=t.operation_id AND r.target_id=t.target_id)
                       AND NOT EXISTS (
                           SELECT 1 FROM nd_result_target live JOIN nd_result_plan p USING (operation_id)
                           WHERE $scopeSql AND (live.query_dispatch->>'leaseUntil')::bigint>$now)
@@ -86,6 +87,7 @@ class PostgresQueryCommandDispatcher(private val db: DbContext, private val scop
                 SELECT LEAST(t.accept_until*1000,(t.query_dispatch->>'leaseUntil')::bigint,
                     floor(extract(epoch FROM w.drain_deadline)*1000)::bigint)-$now AS millis
                 FROM nd_result_target t CROSS JOIN nd_outbox_writer w WHERE w.singleton AND $owned
+                  AND NOT EXISTS(SELECT 1 FROM nd_remote_result r WHERE r.operation_id=t.operation_id AND r.target_id=t.target_id)
             """.trimIndent(), key).singleOrNull()?.long("millis")
         } ?: return true
         val remaining = (budget - mark.elapsedNow().inWholeMilliseconds).coerceAtMost(5_000)

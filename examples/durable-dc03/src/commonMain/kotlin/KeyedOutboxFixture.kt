@@ -230,7 +230,8 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
                 }
             }
             if (resultPeers.isNotEmpty()) senderResultFixture(
-                SenderTargetResults(db, OutboxScope("dc03", "local", "orders"), writer), checkNotNull(httpClient), auth, resultPeers,
+                SenderTargetResults(db, OutboxScope(getEnv("DC03_RESULT_NAMESPACE") ?: "dc03", "local", "orders"), writer),
+                checkNotNull(httpClient), auth, resultPeers,
                 resultPeers.keys.mapNotNull { name ->
                     getEnv("DC03_RESULT_PUSH_TOKEN_${name.uppercase()}")?.let { name to "Bearer $it" }
                 }.toMap(), resultPeers.keys.mapNotNull { name ->

@@ -219,9 +219,12 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
                 val targetId = expected.identity.target
                 val id = mapOf("id" to operationId, "target" to targetId)
                 val locked = fetchAll("""
-                    SELECT 1 FROM nd_result_target WHERE operation_id=$OP AND target_id=:target FOR UPDATE
-                """.trimIndent(), id).isNotEmpty()
-                if (!locked) return@settleEvidence SenderResultReconciliation.UNKNOWN
+                    SELECT to_jsonb(t)->'query_dispatch'->>'receiptId' AS handoff_receipt
+                    FROM nd_result_target t WHERE operation_id=$OP AND target_id=:target FOR UPDATE
+                """.trimIndent(), id).singleOrNull() ?: return@settleEvidence SenderResultReconciliation.UNKNOWN
+                val knownReceipt = locked.stringOrNull("handoff_receipt")
+                if (knownReceipt != null && receipt.receiptId != knownReceipt)
+                    return@settleEvidence SenderResultReconciliation.CONFLICT
                 // Take a fresh snapshot after any lock wait; no candidate may win past retention.
                 when (val plan = readPlan(operationId)) {
                     SenderResultPlanStatus.Expired -> return@settleEvidence SenderResultReconciliation.EXPIRED

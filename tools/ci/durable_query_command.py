@@ -214,7 +214,7 @@ def verify_dispatch(binary, migrate=False):
         if migrate:
             target_sql("UPDATE nd_outbox_writer SET resource_id=:'id',generation=2,writable=false;",
                        id=target_binding[0])
-        send_token, receive_token = (secrets.token_hex(32) for _ in range(2))
+        send_token, receive_token, evidence_token = (secrets.token_hex(32) for _ in range(3))
         accepted, release = threading.Event(), threading.Event()
         mismatch, allow_terminal = threading.Event(), threading.Event()
         held_terminal, release_terminal = threading.Event(), threading.Event()
@@ -266,11 +266,15 @@ def verify_dispatch(binary, migrate=False):
         stack.callback(release.set)
         stack.callback(release_terminal.set)
 
-        def boot_sender(uri=sender_db, binding=None):
+        def boot_sender(uri=sender_db, binding=None, dispatch=True):
             with patch.dict("os.environ", {"DC03_QUERY_COMMAND_ENQUEUE": "1",
-                                           "DC03_QUERY_DISPATCH_URL": f"http://127.0.0.1:{relay.server_port}/command/accept",
                                            "DC03_QUERY_DISPATCH_LOOKUP": f"http://127.0.0.1:{relay.server_port}/command/query",
-                                           "DC03_QUERY_COMMAND_TOKEN": receive_token}):
+                                           "DC03_QUERY_COMMAND_TOKEN": receive_token,
+                                           "DC03_RESULT_NAMESPACE": "dc03-command",
+                                           "DC03_RESULT_PEER_LEDGER": f"http://127.0.0.1:{relay.server_port}",
+                                           "DC03_RESULT_PEER_AUDIT": f"http://127.0.0.1:{relay.server_port}",
+                                           "DC03_RESULT_PUSH_TOKEN_LEDGER": evidence_token}
+                            | ({"DC03_QUERY_DISPATCH_URL": f"http://127.0.0.1:{relay.server_port}/command/accept"} if dispatch else {})):
                 return start(stack, binary, "outbox", uri, send_token, outbox_drain=migrate, outbox_binding=binding)
 
         sender, sender_port = boot_sender()
@@ -281,7 +285,8 @@ def verify_dispatch(binary, migrate=False):
         command = dict(identity=identity, operationType="credit", schemaVersion=1, acceptUntil=deadline,
                        payload="7", kind="COMMAND", replyMode="QUERY")
         submission = json.dumps(dict(key="dispatch", commands=[command], retentionUntil=deadline + 600))
-        expect(request(sender_port, "/outbox/query-commands", submission, send_token)[0], 200)
+        status, operation = request(sender_port, "/outbox/query-commands", submission, send_token)
+        expect(status, 200)
         if not accepted.wait(8):
             raise AssertionError(f"No durable receipt; dispatch={src('SELECT query_dispatch FROM nd_result_target;')!r}")
         expect(src("SELECT query_dispatch->>'state',query_dispatch->>'attempts' FROM nd_result_target;"), "LEASED|1")
@@ -290,7 +295,7 @@ def verify_dispatch(binary, migrate=False):
         sender.wait(timeout=5)
         release.set()
         src("UPDATE nd_result_target SET query_dispatch=jsonb_set(query_dispatch,'{leaseUntil}','0');")
-        _, source_port = boot_sender()
+        source_worker, source_port = boot_sender()
         wait_for(lambda: src("SELECT query_dispatch->>'state',query_dispatch->>'attempts',query_dispatch->>'receiptId' "
                              "FROM nd_result_target;"), lambda value: value == f"HANDED_OFF|2|{receipts[0]}",
                  "same receipt acquired by restarted sender")
@@ -307,6 +312,9 @@ def verify_dispatch(binary, migrate=False):
         expect(mismatch.wait(8), True)
         wait_for(lambda: src("SELECT query_dispatch->>'token' IS NULL FROM nd_result_target;"),
                  lambda value: value == "t", "mismatched poll discarded")
+        wrong_receipt = dict(json.loads(final), receiptId="00000000-0000-4000-8000-000000000000")
+        evidence = json.dumps(dict(operationId=operation.decode(), receipt=wrong_receipt))
+        expect(request(source_port, "/outbox/results/observe", evidence, evidence_token), (409, b"CONFLICT"))
         expect(src("SELECT count(*) FROM nd_remote_result;"), "0")
         allow_terminal.set()
         if migrate:
@@ -331,6 +339,33 @@ def verify_dispatch(binary, migrate=False):
             print("DC-41 QUERY lease PASS: active lookup blocks freeze; only the activated writer settles without resend")
         else:
             print("DC-30 QUERY worker PASS: lost ACK restart, matched handoff, then one automatic settlement without resend")
+            source_worker.kill()
+            source_worker.wait(timeout=5)
+            _, quiet_port = boot_sender(dispatch=False)
+            early = dict(command, identity=dict(identity, invocationId="early-result", messageId="early-result"))
+            control = dict(command, identity=dict(identity, invocationId="control-query", messageId="control-query"))
+
+            def enqueue(key, wire):
+                body = json.dumps(dict(key=key, commands=[wire], retentionUntil=deadline + 600))
+                status, op_id = request(quiet_port, "/outbox/query-commands", body, send_token)
+                expect(status, 200)
+                return op_id.decode()
+
+            early_op = enqueue("early", early)
+            control_op = enqueue("control", control)
+            expect(request(receiver_port, "/command/accept", json.dumps(early), receive_token)[0], 202)
+            wait_for(lambda: dst("SELECT balance,applies FROM ledger;"), lambda value: value == "14|2", "early receiver terminal")
+            status, terminal = request(receiver_port, "/command/query", json.dumps(early), receive_token)
+            expect(status, 200)
+            evidence = json.dumps(dict(operationId=early_op, receipt=json.loads(terminal)))
+            expect(request(quiet_port, "/outbox/results/observe", evidence, evidence_token)[0], 200)
+            boot_sender()
+            wait_for(lambda: src("SELECT state FROM nd_remote_result WHERE operation_id=:'id';", id=control_op),
+                     lambda value: value == "SUCCEEDED", "control command dispatched and settled")
+            expect([json.loads(wire)["identity"]["messageId"] for wire in wires],
+                   ["command-dispatch", "command-dispatch", "control-query"])
+            expect(src("SELECT query_dispatch IS NULL FROM nd_result_target WHERE operation_id=:'id';", id=early_op), "t")
+            print("DC-30 QUERY evidence PASS: wrong receipt is rejected across ingress; prior terminal suppresses delivery")
 
 
 if __name__ == "__main__":
