@@ -22,7 +22,7 @@ the original scope, operation and receiver identity. Do not derive authorization
 from the receipt body or accept credentials intended for another receiver.
 Push and query observations use the same terminal write. Acknowledge a push
 only on `APPLIED` or `ALREADY_APPLIED`; `UNKNOWN` does not confirm a write or
-authorize resending the command. The framework does not schedule receiver pushes.
+authorize resending the command.
 For Neton HTTP, return `SenderResultPushAck(1, originalPush)` only after
 committed settlement. `NetonHttpResultTransport` accepts one complete, bounded
 HTTP 200 response matching the operation and immutable receipt exactly. An
@@ -33,7 +33,17 @@ receipt in a bounded local store using the Inbox's owner transaction. A success
 commits the business effect, terminal and intent together. A definitive rejection
 rolls back the effect first, then commits the rejection and intent under its
 valid claim. Aliases never enqueue extra terminal receipts. The sink must not
-send HTTP; the host owns capacity admission and a separate delivery worker.
+send HTTP.
+
+For automatic receiver delivery, apply V032 and enlist `PostgresResultOutbox`
+from the terminal sink. Its lifecycle-owned worker sends the original RESULT
+only to the configured peer, using one live lease per scope. Unknown replies
+retain the original wire identity; retries back off and stop at eight attempts
+or the configured absolute send deadline, leaving `NEEDS_ATTENTION`. A scope
+can keep 4096 rows, at most 256 unconfirmed; unavailable capacity rolls back the
+terminal transaction rather than dropping the intent. The host still owns
+admission, alerting and retention. The Inbox migration refuses scopes containing
+V032 rows until the migration format can carry that history safely.
 
 The PostgreSQL profile allows up to 64 reserved plans per writer and at most
 16 targets per plan, with result bodies up to 8192 UTF-8 bytes. Reads respect

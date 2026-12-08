@@ -179,16 +179,30 @@ fun main(args: Array<String>) {
         finally { runBlocking { SqlxDatabase.close() } }
         return
     }
-    val client = if (role != "receiver") HttpClient.create { } else null
+    val resultUrl = getEnv("DC03_ASYNC_RESULT_URL")
+    val client = if (role != "receiver" || resultUrl != null) HttpClient.create { } else null
     val auto = getEnv("DC03_SAGA_AUTO") == "1"
+    val resultScope = resultUrl?.let { InboxScope("dc03", "local", "orders", env("TARGET")) }
+    val resultQueue = resultScope?.let { PostgresResultOutbox(db, it) }
+    val resultTransport = resultScope?.let {
+        NetonHttpResultTransport(checkNotNull(client),
+            mapOf(it to OutboxHttpPeer(checkNotNull(resultUrl), "Bearer " + env("ASYNC_RESULT_TOKEN"))))
+    }
     val async = if (role == "receiver" && getEnv("DC03_ASYNC_INBOX") == "1") {
-        val sink = if (getEnv("DC03_ASYNC_TERMINAL_INTENT") == "1") AsyncInboxTerminalSink { transaction, receipt ->
+        val sink = if (resultQueue != null) {
+            val operation = env("ASYNC_RESULT_OPERATION")
+            val deadline = env("ASYNC_RESULT_DEADLINE").toLong()
+            AsyncInboxTerminalSink { transaction, receipt ->
+                resultQueue.enqueue(transaction, SenderResultPush(operation, receipt), deadline)
+            }
+        } else if (getEnv("DC03_ASYNC_TERMINAL_INTENT") == "1") AsyncInboxTerminalSink { transaction, receipt ->
             check(transaction.execute("""
                 INSERT INTO fixture_result_intent(receipt_id,receipt) VALUES (CAST(:id AS uuid),CAST(:receipt AS jsonb))
             """.trimIndent(), mapOf("id" to receipt.receiptId, "receipt" to Json.encodeToString(receipt))) == 1L)
         } else null
         AsyncInbox(db, InboxScope("dc03", "local", "orders", env("TARGET")), sink)
     } else null
+    require(resultQueue == null || async != null)
     val receiptTenant = getEnv("DC03_RECEIPT_TENANT")
     require(receiptTenant == null || (role == "receiver" && async == null && receiptTenant.matches(Regex("[a-z]{1,32}"))))
     val rejectFixture = getEnv("DC03_ASYNC_REJECT") == "1"
@@ -207,6 +221,7 @@ fun main(args: Array<String>) {
         CheckoutSamePlanMigration(checkNotNull(client), config, checkNotNull(groupAuth))
     }
     var worker: Job? = null
+    var returnWorker: Job? = null
     val saga = if (role in setOf("coordinator", "stock", "payment")) {
         val handlerVersions = (getEnv("DC03_SAGA_HANDLER_VERSIONS") ?: "1").split(',')
             .map { it.toInt().also { version -> require(version in 1..2) } }.toSet()
@@ -238,6 +253,11 @@ fun main(args: Array<String>) {
                     }
                     async.runWorker(rejectionLeaseMillis = if (rejectFixture) 30_000 else null,
                         onWorkerFailure = { println("ASYNC_INBOX_WORKER_PAUSED") }, effect = handler)
+                }
+                if (resultQueue != null && resultTransport != null) {
+                    returnWorker = CoroutineScope(Dispatchers.Default).launch {
+                        resultQueue.run(resultTransport) { println("ASYNC_RESULT_WORKER_PAUSED") }
+                    }
                 }
             }
             routing {
@@ -594,6 +614,7 @@ fun main(args: Array<String>) {
         }
     } finally { runBlocking {
         worker?.cancelAndJoin()
+        returnWorker?.cancelAndJoin()
         try { client?.close() } finally { SqlxDatabase.close() }
     } }
 }

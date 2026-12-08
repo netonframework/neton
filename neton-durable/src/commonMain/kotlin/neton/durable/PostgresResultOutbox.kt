@@ -1,0 +1,126 @@
+package neton.durable
+
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.Json
+import neton.database.api.DbContext
+import neton.database.sql.PostgresDialect
+import kotlin.random.Random
+import kotlin.time.TimeSource
+
+/** Admission is paused. Roll back the owner transaction; do not acknowledge a terminal. */
+class ResultOutboxUnavailable : IllegalStateException("Durable RESULT queue unavailable")
+
+/**
+ * Opt-in bounded local RESULT queue. Resolve the sender operation ID and send window from trusted,
+ * durable command routing, not an arbitrary URL. Pending and unresolved records are never dropped
+ * to regain space. The host owns the worker lifecycle and operational handling of exhausted rows.
+ */
+class PostgresResultOutbox(private val db: DbContext, private val scope: InboxScope) {
+    init { require(db.dialect is PostgresDialect) }
+
+    private val args = scope.params()
+
+    /** Enlist from the Async Inbox terminal sink, before its outer transaction commits. */
+    suspend fun enqueue(transaction: DbContext, push: SenderResultPush, sendUntil: Long) {
+        check(transaction === db && db.inTransaction()) { "RESULT needs its bound owner transaction" }
+        val receipt = push.receipt
+        val id = receipt.identity
+        require(outboxUuid.matches(push.operationId) && id.protocolVersion == 1 &&
+            InboxScope(id.namespace, id.tenant, id.source, id.target) == scope &&
+            receipt.state != AsyncInboxState.RECEIVED && receipt.matchesAsyncInboxResult(id) &&
+            sendUntil in 1..253_402_300_799L)
+        db.inboxAdmission(scope, InboxProfile.ASYNC)
+        if (!db.queueGate()) throw ResultOutboxUnavailable()
+        val inserted = db.execute("""
+            INSERT INTO nd_async_result_outbox(receipt_id,namespace,tenant,source_id,target_id,wire,send_until)
+            SELECT CAST(:receipt AS uuid),:ns,:tenant,:src,:dst,:wire,:deadline
+            WHERE (SELECT count(*) FROM nd_async_result_outbox WHERE $inboxWhere) < 4096
+              AND (SELECT count(*) FROM nd_async_result_outbox WHERE $inboxWhere AND state<>'CONFIRMED') < 256
+        """.trimIndent(), args + mapOf("receipt" to receipt.receiptId, "wire" to Json.encodeToString(push), "deadline" to sendUntil))
+        if (inserted != 1L) throw ResultOutboxUnavailable()
+    }
+
+    /** Run in an owned coroutine; cancel and join before closing the transport or database. */
+    suspend fun run(transport: NetonHttpResultTransport, onWorkerFailure: () -> Unit = {}) {
+        check(!db.inTransaction()) { "RESULT worker cannot join a caller transaction" }
+        db.fetchAll("SELECT state,lease_until FROM nd_async_result_outbox LIMIT 0")
+        var idle = 50L
+        while (true) {
+            try {
+                if (!dispatch(transport)) delay(50)
+                idle = 50
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: InboxUnavailable) {
+                delay(250)
+            } catch (_: Exception) {
+                reportWorkerFailure(onWorkerFailure)
+                delay(idle)
+                idle = (idle * 2).coerceAtMost(5_000)
+            }
+        }
+    }
+
+    private suspend fun DbContext.queueGate(): Boolean = fetchAll("""
+        SELECT pg_try_advisory_xact_lock(hashtextextended(jsonb_build_array('neton-result-outbox-v1',
+            CAST(:ns AS text),CAST(:tenant AS text),CAST(:src AS text),CAST(:dst AS text))::text,0)) AS acquired
+    """.trimIndent(), args).single().boolean("acquired")
+
+    private suspend fun dispatch(transport: NetonHttpResultTransport): Boolean {
+        val row = db.transaction {
+            inboxAdmission(scope, InboxProfile.ASYNC)
+            if (!queueGate()) return@transaction null
+            execute("""
+                WITH exhausted AS (
+                    SELECT receipt_id FROM nd_async_result_outbox WHERE $inboxWhere
+                      AND (state='PENDING' OR (state='LEASED' AND lease_until<=clock_timestamp()))
+                      AND (attempts>=8 OR send_until<=extract(epoch FROM clock_timestamp()))
+                    ORDER BY next_attempt_at,receipt_id LIMIT 32 FOR UPDATE SKIP LOCKED
+                ) UPDATE nd_async_result_outbox SET state='NEEDS_ATTENTION',lease_token=NULL,lease_until=NULL
+                FROM exhausted WHERE nd_async_result_outbox.receipt_id=exhausted.receipt_id
+            """.trimIndent(), args)
+            if (fetchAll("""
+                SELECT 1 FROM nd_async_result_outbox WHERE $inboxWhere AND state='LEASED'
+                  AND lease_until>clock_timestamp() LIMIT 1
+            """.trimIndent(), args).isNotEmpty()) return@transaction null
+            fetchAll("""
+                WITH due AS (
+                    SELECT receipt_id FROM nd_async_result_outbox WHERE $inboxWhere AND attempts<8
+                      AND send_until>extract(epoch FROM clock_timestamp())
+                      AND ((state='PENDING' AND next_attempt_at<=clock_timestamp())
+                        OR (state='LEASED' AND lease_until<=clock_timestamp()))
+                    ORDER BY next_attempt_at,receipt_id LIMIT 1 FOR UPDATE SKIP LOCKED
+                ) UPDATE nd_async_result_outbox o SET state='LEASED',lease_token=gen_random_uuid(),
+                    lease_until=clock_timestamp()+interval '10 seconds',attempts=o.attempts+1
+                FROM due WHERE o.receipt_id=due.receipt_id
+                RETURNING o.receipt_id::text AS id,o.lease_token::text AS token,o.wire,o.attempts
+            """.trimIndent(), args).singleOrNull()
+        } ?: return false
+        val key = mapOf("receipt" to row.string("id"), "token" to row.string("token"))
+        val owned = "receipt_id=CAST(:receipt AS uuid) AND lease_token=CAST(:token AS uuid)"
+        val clock = TimeSource.Monotonic.markNow()
+        val budget = db.fetchAll("""
+            SELECT floor(extract(epoch FROM LEAST(lease_until,to_timestamp(send_until))-clock_timestamp())*1000)::bigint AS millis
+            FROM nd_async_result_outbox WHERE $owned
+        """.trimIndent(), key).singleOrNull()?.long("millis") ?: return true
+        val remaining = (budget - clock.elapsedNow().inWholeMilliseconds).coerceAtMost(5_000)
+        val confirmed = remaining > 0 && withTimeoutOrNull(remaining) {
+            transport.deliver(Json.decodeFromString<SenderResultPush>(row.string("wire")))
+        } == true
+        val ceiling = (250L shl (row.int("attempts") - 1)).coerceAtMost(5_000)
+        db.transaction {
+            inboxAdmission(scope, InboxProfile.ASYNC)
+            execute("""
+                UPDATE nd_async_result_outbox SET lease_token=NULL,lease_until=NULL,
+                    state=CASE WHEN :confirmed THEN 'CONFIRMED'
+                               WHEN attempts>=8 OR send_until<=extract(epoch FROM clock_timestamp()) THEN 'NEEDS_ATTENTION'
+                               ELSE 'PENDING' END,
+                    next_attempt_at=clock_timestamp()+CAST(:retry AS bigint)*interval '1 millisecond'
+                WHERE $owned AND lease_until>clock_timestamp()
+            """.trimIndent(), key + mapOf("confirmed" to confirmed, "retry" to Random.nextLong(ceiling / 2, ceiling + 1)))
+        }
+        return true
+    }
+}

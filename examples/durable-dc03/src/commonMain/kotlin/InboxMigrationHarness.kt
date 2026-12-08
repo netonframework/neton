@@ -5,6 +5,7 @@ import neton.database.api.DbContext
 import neton.durable.AsyncInbox
 import neton.durable.AsyncInboxRejected
 import neton.durable.AsyncInboxState
+import neton.durable.AsyncInboxTerminalSink
 import neton.durable.CommittedDelivery
 import neton.durable.DeliveryIdentity
 import neton.durable.InboxMigration
@@ -15,11 +16,32 @@ import neton.durable.InboxUnavailable
 import neton.durable.MigrationAuthority
 import neton.durable.MigrationBatch
 import neton.durable.MigrationBatchConflict
+import neton.durable.PostgresResultOutbox
+import neton.durable.SenderResultPush
 
 /** Run against two fresh PostgreSQL databases with both Inbox schemas and V018 installed. */
 internal suspend fun inboxMigrationHarness(source: DbContext, target: DbContext) {
     val incarnation = "bba77e48-701b-46b4-a039-923a06594785"
     val deadline = 4_000_000_000L
+    if (source.fetchAll("SELECT to_regclass('nd_async_result_outbox') IS NOT NULL AS installed").single().boolean("installed")) {
+        val scope = InboxScope("fixture-result-freeze", "tenant", "sender", "receiver")
+        val queue = PostgresResultOutbox(source, scope)
+        val inbox = AsyncInbox(source, scope, AsyncInboxTerminalSink { tx, receipt ->
+            queue.enqueue(tx, SenderResultPush("bba77e48-701b-46b4-a039-923a06594786", receipt), deadline)
+        })
+        val identity = DeliveryIdentity(1, scope.namespace, scope.tenant, scope.source, scope.target,
+            "message", "invocation", "a".repeat(64))
+        inbox.accept(identity, deadline, "original")
+        check(inbox.processNext { _, _ -> "result" })
+        val move = InboxMove(scope, InboxProfile.ASYNC, "with-return-queue", "source-with-result", 1,
+            "target-with-result", 2, incarnation)
+        expectInboxFailure<MigrationBatchConflict> {
+            InboxMigration(source, move.sourceResource, move.sourceEpoch).freeze(move, "source-token", 120_000)
+        }
+        check(inbox.lookup(identity, deadline)?.state == AsyncInboxState.SUCCEEDED)
+        check(source.fetchAll("SELECT state FROM nd_async_result_outbox").single().string("state") == "PENDING")
+        println("RESULT queue migration PASS: unsupported copy refused without freezing the source or losing the intent")
+    }
     for (profile in InboxProfile.entries) {
         val scope = InboxScope("fixture-inbox-${profile.name}", "tenant", "sender", "receiver")
         val move = InboxMove(scope, profile, "fixture-inbox", "source-${profile.name}", 1,
