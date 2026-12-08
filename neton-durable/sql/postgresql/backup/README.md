@@ -6,6 +6,8 @@ without creating or reconnecting to a database, and execute that SQL and
 `quarantine_restored_outbox.sql` in the same
 `psql --single-transaction -v ON_ERROR_STOP=1 -v restored_generation=VALUE`
 invocation against the offline target. Do not use the quarantine script on a live primary.
+The script stops on errors, including a missing transaction, but the command-line
+flag is still required to stop on errors in the preceding archive SQL.
 
 Reserve `VALUE` from an authority outside the backup. It must be newer than every
 previously issued generation for this resource, not just newer than the archive.

@@ -246,6 +246,19 @@ def run(binary):
         subprocess.run(repeat_restore + ["-f", QUARANTINE], check=True)
         expect(repeated("SELECT generation,writable FROM nd_outbox_writer;"), "11|f")
         expect(repeated("SELECT tgenabled FROM pg_trigger WHERE tgrelid='nd_outbox_writer'::regclass AND tgname='nd_restored_outbox_quarantine';"), "A")
+        seal_query = """
+            SELECT oid,tgenabled FROM pg_trigger WHERE tgrelid='public.nd_outbox_writer'::regclass
+              AND tgname='nd_restored_outbox_quarantine';
+        """
+        original_seal = repeated(seal_query)
+        # An accidental standalone invocation must stop at LOCK TABLE. With
+        # psql's default error handling it would drop and recreate the live seal.
+        standalone = subprocess.run(["psql", "-Xq", "-v", "restored_generation=12",
+                                     "-d", repeated_uri, "-f", QUARANTINE], capture_output=True, text=True)
+        expect(repeated(seal_query), original_seal)
+        assert standalone.returncode and "can only be used in transaction blocks" in standalone.stderr, standalone.stderr
+        expect(repeated("SELECT generation,writable FROM nd_outbox_writer;"), "11|f")
+        print("DC-21 standalone restore guard PASS: failed LOCK TABLE does not replace the existing seal")
         expect(json.loads(repeated(ENVELOPE, id=operation)), snapshot)
         expect(repeated("SELECT delivery_state,attempts,receipt_id,evidence_applied FROM nd_outbox;"),
                f"HANDED_OFF|0|{receipt.decode()}|t")
