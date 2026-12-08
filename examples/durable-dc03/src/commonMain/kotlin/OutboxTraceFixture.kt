@@ -27,6 +27,8 @@ import neton.http.client.HttpClientRequest
 import neton.http.client.create
 import neton.http.diagnostics.currentHttpTrace
 import neton.http.diagnostics.httpTraceContext
+import neton.logging.LogContext
+import kotlinx.coroutines.currentCoroutineContext
 import neton.http.http
 import neton.routing.get
 import neton.routing.post
@@ -51,6 +53,8 @@ internal fun outboxTraceFixture(args: Array<String>, role: String, port: Int, au
                 val instrumented = object : HttpClient by client {
                     override fun stream(request: HttpClientRequest) = flow {
                         val attempt = checkNotNull(currentOutboxHttpAttempt())
+                        val log = checkNotNull(currentCoroutineContext()[LogContext])
+                        check(log.traceId == attempt.traceId && log.spanId == attempt.spanId && log.userId == null)
                         db.execute("""
                             INSERT INTO trace_fixture_sender_attempt(trace_id,span_id,parent_span_id)
                             VALUES (:trace,:span,:parent)

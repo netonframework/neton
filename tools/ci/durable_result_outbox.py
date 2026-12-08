@@ -276,6 +276,7 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
             expect(root, sender_sql("SELECT command_trace_id FROM nd_result_target;"))
             expect(root, original_trace_id)
             wait_for(exported_result_spans, lambda rows: len(rows) == 1, "first RESULT route export")
+            first_log = re.findall(r"^RESULT_ATTEMPT_LOG (.+)$", process_log(receiver.pid), re.MULTILINE)
         receiver.kill()
         receiver.wait(timeout=5)
         wake.set()
@@ -323,7 +324,7 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                          lambda value: value == "0", "probe database connections drained")
             cutover("activate")
             _, reopened_source = boot()
-            _, restarted = boot(target_db)
+            restarted_process, restarted = boot(target_db)
         else:
             restarted_process, restarted = boot()
         if not expired:
@@ -383,6 +384,9 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                 assert match, f"RESULT attempt did not propagate its persisted trace: {header!r}"
                 spans.append(match[1])
             assert len(set(spans)) == 2 and parent not in spans and all(int(span, 16) for span in spans)
+            second_log = re.findall(r"^RESULT_ATTEMPT_LOG (.+)$", process_log(restarted_process.pid), re.MULTILINE)
+            expect(first_log, [f"{root} {spans[0]}"])
+            expect(second_log, [f"{root} {spans[1]}"])
             wait_for(exported_result_spans, lambda rows: len(rows) == 2, "second RESULT route export")
             exports = exported_result_spans()
             expect([row[0] for row in exports], [root, root])

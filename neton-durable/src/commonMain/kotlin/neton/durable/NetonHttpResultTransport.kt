@@ -1,7 +1,6 @@
 package neton.durable
 
 import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import neton.core.http.HttpHeaders
@@ -40,8 +39,7 @@ class NetonHttpResultTransport(private val client: HttpClient, routes: Map<Inbox
         }
         val request = HttpClientRequest(HttpClientMethod.Post, peer.url, headers,
             HttpClientBody.Json(Json.encodeToString(result)))
-        return if (attempt == null) readAck(request, result)
-        else withContext(OutboxAttemptContext(attempt)) { readAck(request, result) }
+        return withOutboxHttpAttempt(attempt) { readAck(request, result) }
     }
 
     private suspend fun readAck(request: HttpClientRequest, result: SenderResultPush): Boolean {

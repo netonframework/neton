@@ -1,7 +1,6 @@
 package neton.durable
 
 import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import neton.core.http.HttpHeaders
@@ -146,8 +145,7 @@ class NetonHttpCommandTransport(private val client: HttpClient, peers: Map<Inbox
         }
         val request = HttpClientRequest(HttpClientMethod.Post, url, headers,
             HttpClientBody.Json(Json.encodeToString(command)))
-        return if (attempt == null) readReceipt(request, command)
-        else withContext(OutboxAttemptContext(attempt)) { readReceipt(request, command) }
+        return withOutboxHttpAttempt(attempt) { readReceipt(request, command) }
     }
 
     private suspend fun readReceipt(request: HttpClientRequest, command: DurableCommand): AsyncInboxReceipt? {

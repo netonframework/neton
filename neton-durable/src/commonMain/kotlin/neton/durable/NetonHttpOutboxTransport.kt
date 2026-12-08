@@ -10,6 +10,7 @@ import neton.http.client.HttpClientException
 import neton.http.client.HttpClientMethod
 import neton.http.client.HttpClientRequest
 import neton.http.client.HttpClientStreamChunk
+import neton.logging.LogContext
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
 import kotlin.uuid.ExperimentalUuidApi
@@ -40,6 +41,11 @@ internal class OutboxAttemptContext(val attempt: OutboxHttpAttempt) : AbstractCo
 /** Available to client instrumentation during the attempt, regardless of peer propagation opt-in. */
 suspend fun currentOutboxHttpAttempt(): OutboxHttpAttempt? = currentCoroutineContext()[OutboxAttemptContext]?.attempt
 
+internal suspend inline fun <T> withOutboxHttpAttempt(attempt: OutboxHttpAttempt?, crossinline exchange: suspend () -> T): T =
+    if (attempt == null) exchange() else withContext(
+        OutboxAttemptContext(attempt) + LogContext(traceId = attempt.traceId, spanId = attempt.spanId),
+    ) { exchange() }
+
 /** Borrows the application-owned client. No route, credential, or redirect can be supplied by a message. */
 class NetonHttpOutboxTransport(private val client: HttpClient, peers: Map<OutboxHttpRoute, OutboxHttpPeer>) : OutboxTransport {
     private val peers = peers.toMap()
@@ -60,8 +66,7 @@ class NetonHttpOutboxTransport(private val client: HttpClient, peers: Map<Outbox
             headers = headers.set("traceparent", "00-${attempt.traceId}-${attempt.spanId}-00")
         }
         val request = HttpClientRequest(HttpClientMethod.Post, url, headers, HttpClientBody.Json(Json.encodeToString(event)))
-        return if (attempt == null) readReceipt(request)
-        else withContext(OutboxAttemptContext(attempt)) { readReceipt(request) }
+        return withOutboxHttpAttempt(attempt) { readReceipt(request) }
     }
 
     private suspend fun readReceipt(request: HttpClientRequest): DeliveryReceipt? {

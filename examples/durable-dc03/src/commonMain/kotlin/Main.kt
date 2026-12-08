@@ -5,6 +5,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.launch
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -21,6 +23,7 @@ import neton.database.config.DatabaseDriver
 import neton.http.client.*
 import neton.http.http
 import neton.http.diagnostics.httpTraceContext
+import neton.logging.LogContext
 import neton.routing.*
 import neton.saga.SagaStartConflict
 import neton.storage.SourceConfig
@@ -206,7 +209,17 @@ fun main(args: Array<String>) {
             "$it/accept", "Bearer " + env("QUERY_COMMAND_TOKEN"), "$it/query")))
     }
     val resultTransport = resultScope?.let {
-        NetonHttpResultTransport(checkNotNull(client),
+        val resultClient = checkNotNull(client)
+        val instrumented = if (!traceCallback) resultClient else object : HttpClient by resultClient {
+            override fun stream(request: HttpClientRequest) = flow {
+                val attempt = checkNotNull(currentOutboxHttpAttempt())
+                val log = checkNotNull(currentCoroutineContext()[LogContext])
+                check(log.traceId == attempt.traceId && log.spanId == attempt.spanId && log.userId == null)
+                println("RESULT_ATTEMPT_LOG ${log.traceId} ${log.spanId}")
+                resultClient.stream(request).collect { emit(it) }
+            }
+        }
+        NetonHttpResultTransport(instrumented,
             mapOf(it to OutboxHttpPeer(checkNotNull(resultUrl), "Bearer " + env("ASYNC_RESULT_TOKEN"),
                 propagateDeliveryTrace = traceCallback)))
     }
