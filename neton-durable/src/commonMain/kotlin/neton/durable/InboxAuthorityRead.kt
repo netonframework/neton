@@ -46,6 +46,13 @@ class InboxAuthorityRead(
         return lookup { AsyncInbox(targetDb, plan.move.scope).lookupAt(id, acceptUntil, it) }
     }
 
+    /** Look up delivery separately from the business receipt; absence requires proven target authority. */
+    suspend fun lookupResultDelivery(receiptId: String): AuthorityLookup<ResultDeliveryStatus> {
+        require(plan.move.profile == InboxProfile.ASYNC && outboxUuid.matches(receiptId))
+        check(!targetDb.inTransaction()) { "An authority lookup must not join a caller transaction" }
+        return lookup { PostgresResultOutbox(targetDb, plan.move.scope).statusAt(receiptId, it) }
+    }
+
     private suspend fun validateLookup(id: DeliveryIdentity, profile: InboxProfile) {
         val scope = plan.move.scope
         require(profile == plan.move.profile && id.protocolVersion == 1 &&

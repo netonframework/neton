@@ -54,11 +54,14 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
      * Read a receipt on this authorized scope's selected writer. The host must authorize the
      * operator and select the writer before calling. A fenced writer throws [InboxUnavailable].
      */
-    suspend fun status(receiptId: String): ResultDeliveryStatus? {
+    suspend fun status(receiptId: String): ResultDeliveryStatus? = statusAt(receiptId, null)
+
+    internal suspend fun statusAt(receiptId: String, proof: MigrationActivationReceipt?): ResultDeliveryStatus? {
         require(outboxUuid.matches(receiptId))
         check(!db.inTransaction()) { "RESULT status requires a fresh reader transaction" }
         return db.transaction {
-            inboxAdmission(scope, InboxProfile.ASYNC)
+            if (proof == null) inboxAdmission(scope, InboxProfile.ASYNC)
+            else inboxAuthorityAdmission(scope, InboxProfile.ASYNC, proof)
             fetchAll("""
                 SELECT state,attempts,send_until FROM nd_async_result_outbox
                 WHERE $inboxWhere AND receipt_id=CAST(:receipt AS uuid)

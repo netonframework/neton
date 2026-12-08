@@ -6,9 +6,11 @@ import neton.durable.AsyncInbox
 import neton.durable.AsyncInboxRejected
 import neton.durable.AsyncInboxState
 import neton.durable.AsyncInboxTerminalSink
+import neton.durable.AuthorityLookup
 import neton.durable.CommittedDelivery
 import neton.durable.DeliveryIdentity
 import neton.durable.InboxMigration
+import neton.durable.InboxAuthorityRead
 import neton.durable.InboxMove
 import neton.durable.InboxProfile
 import neton.durable.InboxScope
@@ -17,6 +19,7 @@ import neton.durable.MigrationAuthority
 import neton.durable.MigrationBatch
 import neton.durable.MigrationBatchConflict
 import neton.durable.PostgresResultOutbox
+import neton.durable.ResultDeliveryState
 import neton.durable.SenderResultPush
 
 /** Control the real HTTP fixture's existing Inbox and queue; never rewrite its business data. */
@@ -37,9 +40,20 @@ internal suspend fun resultInboxCutover(source: DbContext, target: DbContext, ac
     val copied = to.copy(targetOwner, plan, batch, page)
     check(copied.manifestVersion == 1L && copied.cursor == 1L && to.verify(targetOwner, plan, 1))
     if (activate) {
+        val original = source.fetchAll("SELECT receipt_id::text AS receipt_id FROM nd_async_result_outbox")
+            .single().string("receipt_id")
+        val missing = "00000000-0000-4000-8000-000000000000"
+        val routed = InboxAuthorityRead(target, plan, 1, from::retirement)
+        check(routed.lookupResultDelivery(original) == AuthorityLookup.Unknown)
         val retirement = from.retire(sourceOwner, plan, to::reservation)
+        check(routed.lookupResultDelivery(missing) == AuthorityLookup.Unknown)
         val receipt = to.activate(targetOwner, plan, 1, from::retirement)
         check(receipt.retirementId == retirement.receiptId && to.activate(targetOwner, plan, 1, from::retirement) == receipt)
+        val result = routed.lookupResultDelivery(original)
+        check(result is AuthorityLookup.Found && result.value.state == ResultDeliveryState.PENDING && result.value.attempts == 1)
+        check(routed.lookupResultDelivery(missing) == AuthorityLookup.NotFound)
+        val unavailable = InboxAuthorityRead(target, plan, 1) { null }
+        check(unavailable.lookupResultDelivery(original) == AuthorityLookup.Unknown)
     }
 }
 
