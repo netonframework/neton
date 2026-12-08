@@ -46,9 +46,7 @@ internal object OutboxCopy {
         UNION ALL
         SELECT ('s:' || p.operation_id::text) COLLATE "C",jsonb_build_object(
           'submission',to_jsonb(s), 'result_plan',to_jsonb(p), 'targets',
-          (SELECT coalesce(jsonb_agg(jsonb_build_object('target',to_jsonb(t) - 'query_wire' ||
-               CASE WHEN to_jsonb(t)->>'query_wire' IS NULL THEN '{}'::jsonb
-                    ELSE jsonb_build_object('query_wire',to_jsonb(t)->'query_wire') END,'terminal',
+          (SELECT coalesce(jsonb_agg(jsonb_build_object('target',jsonb_strip_nulls(to_jsonb(t)),'terminal',
                CASE WHEN a.receipt_id IS NOT NULL THEN to_jsonb(a) || jsonb_build_object(
                  'observed_at',to_char(a.observed_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"')) END)
                ORDER BY t.target_id COLLATE "C"),'[]'::jsonb)
@@ -179,6 +177,7 @@ internal object OutboxCopy {
                   SELECT 1 FROM jsonb_array_elements($targets) AS members(member)
                   WHERE ((member->'target'->>'operation_id')=$resultPlan->>'operation_id'
                     AND (member->'target'->>'accept_until')::bigint<=($submission->>'retention_until')::bigint
+                    AND coalesce(member->'target'->'query_dispatch'->>'state','')<>'LEASED'
                     AND (member->'terminal'='null'::jsonb OR
                         (member->'terminal'->>'operation_id')=$resultPlan->>'operation_id'
                         AND (member->'terminal'->>'target_id')=(member->'target'->>'target_id'))) IS NOT TRUE
@@ -230,11 +229,13 @@ internal object OutboxCopy {
         }
         if (plans > 0) {
             if (fetchAll("""
-                SELECT 1 $intake $targetIntake WHERE jsonb_exists(member->'target','query_wire') LIMIT 1
-            """.trimIndent(), args).isNotEmpty() && !fetchAll("""
-                SELECT EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('nd_result_target')
-                    AND attname='query_wire' AND NOT attisdropped) AS installed
-            """.trimIndent()).single().boolean("installed")) throw MigrationBatchConflict()
+                SELECT 1 $intake $targetIntake
+                CROSS JOIN (VALUES ('query_wire'), ('query_dispatch')) AS schema_column(name)
+                WHERE jsonb_exists(member->'target',schema_column.name)
+                  AND NOT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('nd_result_target')
+                    AND attname=schema_column.name AND NOT attisdropped)
+                LIMIT 1
+            """.trimIndent(), args).isNotEmpty()) throw MigrationBatchConflict()
             check(execute("""
                 INSERT INTO nd_result_plan SELECT (jsonb_populate_record(NULL::nd_result_plan,$resultPlan)).*
                 $intake WHERE jsonb_exists(item,'result_plan')

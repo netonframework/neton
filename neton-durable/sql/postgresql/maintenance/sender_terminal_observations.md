@@ -83,6 +83,16 @@ only on first acceptance, and does not accept retries through the no-effect
 overload. Scope the key to the full trusted business operation; effects must
 use the provided database context and never perform external I/O.
 
+V035 adds opt-in `PostgresQueryCommandDispatcher`. Give it an owned coroutine
+and a pinned transport; cancel and join before closing the client or pool.
+It keeps at most one live lease per configured scope across processes, retries
+only the original command within the acceptance window, and records handoff
+only from a matching durable receipt. Handoff is not a business terminal;
+query and settle the business result separately. Use V035 and the upgraded
+controller on both sides before moving a dispatched plan. The shared drain
+stops new claims and fences old settlements; expired leases migrate without
+their tokens. Do not use older freeze/copy controllers with active V035 writers.
+
 Apply V030 before using this profile or the updated copy controller. Both
 ends must use the updated controller when a writer contains result plans.
 A plan, all its fixed targets and the saved immutable terminals form one

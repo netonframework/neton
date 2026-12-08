@@ -35,6 +35,25 @@ class OutboxMigrationGate(private val db: DbContext, writer: OutboxWriter) {
                   AND LEAST(o.lease_until,w.drain_deadline)>clock_timestamp()) AS waiting
         """.trimIndent()).single().boolean("waiting")
         if (waiting) return@underGate false
+        val queryDispatch = fetchAll("""
+            SELECT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('nd_result_target')
+                AND attname='query_dispatch' AND NOT attisdropped) AS installed
+        """.trimIndent()).single().boolean("installed")
+        if (queryDispatch) {
+            val queryWaiting = fetchAll("""
+                SELECT 1 FROM nd_result_target t CROSS JOIN nd_outbox_writer w
+                WHERE w.singleton AND t.query_dispatch->>'state'='LEASED' AND LEAST(
+                    (t.query_dispatch->>'leaseUntil')::bigint,
+                    floor(extract(epoch FROM w.drain_deadline)*1000)::bigint
+                )>floor(extract(epoch FROM clock_timestamp())*1000)::bigint LIMIT 1
+            """.trimIndent()).isNotEmpty()
+            if (queryWaiting) return@underGate false
+            execute("""
+                UPDATE nd_result_target SET query_dispatch=jsonb_build_object('state','RETRY',
+                    'attempts',(query_dispatch->>'attempts')::integer,'lastFailure','UNCONFIRMED')
+                WHERE query_dispatch->>'state'='LEASED'
+            """.trimIndent())
+        }
         // Any network side effect is still unknown, including one with a late receipt.
         execute("""
             UPDATE nd_outbox SET delivery_state='RETRY_WAIT',lease_token=NULL,lease_until=NULL,

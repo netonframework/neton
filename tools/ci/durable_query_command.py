@@ -154,7 +154,93 @@ def verify_intent(binary):
         print("DC-30 QUERY intent PASS: local effect, original wires and result plan commit once with the original key")
 
 
+def verify_dispatch(binary):
+    with ExitStack() as stack:
+        sender_db, src = stack.enter_context(database("outbox"))
+        receiver_db, dst = stack.enter_context(database("receiver"))
+        for migration in ("V034__sender_query_command_intent.sql", "V035__sender_query_dispatch.sql"):
+            src((ROOT / "neton-durable/sql/postgresql" / migration).read_text())
+        send_token, receive_token = (secrets.token_hex(32) for _ in range(2))
+        accepted, release = threading.Event(), threading.Event()
+        wires, receipts = [], []
+
+        def boot_receiver(worker):
+            with patch.dict("os.environ", {"DC03_QUERY_COMMAND": "1", "DC03_QUERY_COMMAND_WORKER": str(int(worker))}):
+                return start(stack, binary, "receiver", receiver_db, receive_token)
+
+        receiver, receiver_port = boot_receiver(worker=False)
+
+        class Relay(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_POST(self):
+                expect(self.path, "/command/accept")
+                expect(self.headers["Authorization"], f"Bearer {receive_token}")
+                raw = self.rfile.read(int(self.headers["Content-Length"]))
+                status, payload = request(receiver_port, self.path, raw, receive_token)
+                expect(status, 202)
+                wires.append(raw)
+                receipts.append(json.loads(payload)["receiptId"])
+                if len(wires) == 1:
+                    accepted.set()
+                    release.wait(8)
+                    self.close_connection = True
+                    return
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+        relay = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), Relay))
+        thread = threading.Thread(target=relay.serve_forever, daemon=True)
+        thread.start()
+        stack.callback(thread.join, 5)
+        stack.callback(relay.shutdown)
+        stack.callback(release.set)
+
+        def boot_sender():
+            with patch.dict("os.environ", {"DC03_QUERY_COMMAND_ENQUEUE": "1",
+                                           "DC03_QUERY_DISPATCH_URL": f"http://127.0.0.1:{relay.server_port}/command/accept",
+                                           "DC03_QUERY_COMMAND_TOKEN": receive_token}):
+                return start(stack, binary, "outbox", sender_db, send_token)
+
+        sender, sender_port = boot_sender()
+        deadline = int(src("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint+600;"))
+        digest = hashlib.sha256(b'["neton-command-query-v1", "credit", 1, "7"]').hexdigest()
+        identity = dict(protocolVersion=1, namespace="dc03-command", tenant="local", source="orders", target="ledger",
+                        messageId="command-dispatch", invocationId="command-dispatch", requestDigest=digest)
+        command = dict(identity=identity, operationType="credit", schemaVersion=1, acceptUntil=deadline,
+                       payload="7", kind="COMMAND", replyMode="QUERY")
+        submission = json.dumps(dict(key="dispatch", commands=[command], retentionUntil=deadline + 600))
+        expect(request(sender_port, "/outbox/query-commands", submission, send_token)[0], 200)
+        if not accepted.wait(8):
+            raise AssertionError(f"No durable receipt; dispatch={src('SELECT query_dispatch FROM nd_result_target;')!r}")
+        expect(src("SELECT query_dispatch->>'state',query_dispatch->>'attempts' FROM nd_result_target;"), "LEASED|1")
+        expect(dst("SELECT balance,applies FROM ledger;"), "0|0")
+        sender.kill()
+        sender.wait(timeout=5)
+        release.set()
+        src("UPDATE nd_result_target SET query_dispatch=jsonb_set(query_dispatch,'{leaseUntil}','0');")
+        boot_sender()
+        wait_for(lambda: src("SELECT query_dispatch->>'state',query_dispatch->>'attempts',query_dispatch->>'receiptId' "
+                             "FROM nd_result_target;"), lambda value: value == f"HANDED_OFF|2|{receipts[0]}",
+                 "same receipt acquired by restarted sender")
+        expect(wires, [wires[0], wires[0]])
+        expect(receipts, [receipts[0], receipts[0]])
+        expect(src("SELECT count(*) FROM nd_remote_result;"), "0")
+        receiver.kill()
+        receiver.wait(timeout=5)
+        _, receiver_port = boot_receiver(worker=True)
+        wait_for(lambda: dst("SELECT balance,applies FROM ledger;"), lambda value: value == "7|1", "exactly one command effect")
+        status, final = request(receiver_port, "/command/query", json.dumps(command), receive_token)
+        expect(status, 200)
+        expect(json.loads(final), dict(identity=identity, receiptId=receipts[0], state="SUCCEEDED", result="credited:7"))
+        print("DC-30 QUERY worker PASS: lost ACK after durable receipt; restart hands off original bytes without marking a terminal")
+
+
 if __name__ == "__main__":
     executable = Path(sys.argv[1]).resolve(strict=True)
     run(executable)
     verify_intent(executable)
+    verify_dispatch(executable)

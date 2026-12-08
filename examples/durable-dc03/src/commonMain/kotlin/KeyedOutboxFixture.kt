@@ -23,6 +23,7 @@ import neton.durable.DurableClient
 import neton.durable.DurableQueryCommand
 import neton.durable.MigrationBatchConflict
 import neton.durable.NetonHttpOutboxTransport
+import neton.durable.NetonHttpQueryCommandTransport
 import neton.durable.OutboxDispatcher
 import neton.durable.OutboxFanOut
 import neton.durable.OutboxFanOutTarget
@@ -45,6 +46,8 @@ import neton.durable.OutboxWriter
 import neton.durable.OutboxWriterUnavailable
 import neton.durable.RestoredOutboxReconciliation
 import neton.durable.SenderTargetResults
+import neton.durable.InboxScope
+import neton.durable.PostgresQueryCommandDispatcher
 import neton.durable.Submission
 import neton.durable.SubmissionConflict
 import neton.durable.SubmissionExpired
@@ -148,7 +151,8 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
     val resultPeers = listOf("ledger", "audit").mapNotNull { name ->
         getEnv("DC03_RESULT_PEER_${name.uppercase()}")?.let { name to it }
     }.toMap()
-    val httpClient = if (peerUrl != null || lookupUrl != null || resultPeers.isNotEmpty()) HttpClient.create {} else null
+    val queryPeer = getEnv("DC03_QUERY_DISPATCH_URL")
+    val httpClient = if (peerUrl != null || lookupUrl != null || resultPeers.isNotEmpty() || queryPeer != null) HttpClient.create {} else null
     val httpTransport = httpClient?.takeIf { peerUrl != null || lookupUrl != null }?.let {
         NetonHttpOutboxTransport(it, targets.associate { target ->
             OutboxHttpRoute(target.destination, target.targetId) to
@@ -158,6 +162,7 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
     }
     var relay: Job? = null
     var sweeper: Job? = null
+    var commandWorker: Job? = null
 
     try { Neton.run(args) {
         http { this.port = port }
@@ -183,6 +188,15 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
                         witness?.firstTurn?.complete(false)
                         witness?.nextTurn?.complete("WORKER_FAILED")
                     }).run()
+            }
+        }
+        if (queryPeer != null) onStart {
+            val token = "Bearer " + requireNotNull(getEnv("DC03_QUERY_COMMAND_TOKEN"))
+            val transport = NetonHttpQueryCommandTransport(checkNotNull(httpClient),
+                mapOf(InboxScope("dc03-command", "local", "orders", "ledger") to OutboxHttpPeer(queryPeer, token)))
+            commandWorker = CoroutineScope(Dispatchers.Default).launch {
+                PostgresQueryCommandDispatcher(db, OutboxScope("dc03-command", "local", "orders"), writer, transport)
+                    .run { println("QUERY_COMMAND_WORKER_PAUSED") }
             }
         }
         routing {
@@ -484,5 +498,5 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
                 }
             }
         }
-    } } finally { runBlocking { sweeper?.cancelAndJoin(); relay?.cancelAndJoin(); httpClient?.close() } }
+    } } finally { runBlocking { commandWorker?.cancelAndJoin(); sweeper?.cancelAndJoin(); relay?.cancelAndJoin(); httpClient?.close() } }
 }

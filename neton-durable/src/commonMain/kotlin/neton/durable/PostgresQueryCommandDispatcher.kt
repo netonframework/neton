@@ -1,0 +1,116 @@
+package neton.durable
+
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.Json
+import neton.database.api.DbContext
+import neton.database.sql.PostgresDialect
+import kotlin.random.Random
+import kotlin.time.TimeSource
+
+/** Sends queued QUERY intents; business results are read separately through authoritative reconciliation. */
+class PostgresQueryCommandDispatcher(private val db: DbContext, private val scope: OutboxScope,
+    writer: OutboxWriter, private val transport: NetonHttpQueryCommandTransport) {
+    init { require(db.dialect is PostgresDialect) }
+
+    private val bridge = DurableTransactionBridge(db, writer)
+    private val args = mapOf("ns" to scope.namespace, "tenant" to scope.tenant, "caller" to scope.caller)
+
+    /** Own this coroutine and cancel/join it before closing the transport or database. */
+    suspend fun run(onWorkerFailure: () -> Unit = {}) {
+        check(!db.inTransaction())
+        db.fetchAll("SELECT query_dispatch FROM nd_result_target LIMIT 0")
+        var backoff = 50L
+        while (true) {
+            try {
+                if (!dispatch()) delay(100)
+                backoff = 50
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: OutboxWriterUnavailable) {
+                delay(250)
+            } catch (_: Exception) {
+                reportWorkerFailure(onWorkerFailure)
+                delay(backoff)
+                backoff = (backoff * 2).coerceAtMost(5_000)
+            }
+        }
+    }
+
+    private suspend fun dispatch(): Boolean {
+        val row = bridge.standalone(write = true) {
+            execute("""
+                UPDATE nd_result_target t SET query_dispatch=jsonb_build_object('state','NEEDS_ATTENTION',
+                    'attempts',coalesce((t.query_dispatch->>'attempts')::integer,0),
+                    'lastFailure',CASE WHEN t.accept_until*1000<=$now THEN 'DEADLINE_ELAPSED' ELSE 'ATTEMPTS_EXHAUSTED' END)
+                FROM nd_result_plan p WHERE t.operation_id=p.operation_id AND $scopeSql AND t.query_wire IS NOT NULL
+                    AND coalesce(t.query_dispatch->>'state','RETRY') IN ('RETRY','LEASED')
+                    AND coalesce((t.query_dispatch->>'leaseUntil')::bigint,0)<=$now
+                    AND (t.accept_until*1000<=$now OR coalesce((t.query_dispatch->>'attempts')::integer,0)>=8)
+            """.trimIndent(), args)
+            fetchAll("""
+                WITH due AS (
+                    SELECT t.operation_id,t.target_id,t.message_id,t.request_digest,p.invocation_id
+                    FROM nd_result_target t JOIN nd_result_plan p USING (operation_id)
+                    WHERE $scopeSql AND t.query_wire IS NOT NULL AND t.accept_until*1000>$now
+                      AND coalesce((t.query_dispatch->>'attempts')::integer,0)<8
+                      AND coalesce(t.query_dispatch->>'state','RETRY') IN ('RETRY','LEASED')
+                      AND coalesce((t.query_dispatch->>'nextAt')::bigint,0)<=$now
+                      AND coalesce((t.query_dispatch->>'leaseUntil')::bigint,0)<=$now
+                      AND NOT EXISTS (
+                          SELECT 1 FROM nd_result_target live JOIN nd_result_plan p USING (operation_id)
+                          WHERE $scopeSql AND (live.query_dispatch->>'leaseUntil')::bigint>$now)
+                    ORDER BY coalesce((t.query_dispatch->>'nextAt')::bigint,0),t.operation_id,t.target_id
+                    LIMIT 1 FOR UPDATE OF t SKIP LOCKED
+                ) UPDATE nd_result_target t SET query_dispatch=jsonb_build_object('state','LEASED',
+                    'attempts',coalesce((t.query_dispatch->>'attempts')::integer,0)+1,
+                    'token',gen_random_uuid(),'leaseUntil',$now+10000)
+                FROM due WHERE t.operation_id=due.operation_id AND t.target_id=due.target_id
+                RETURNING t.operation_id::text AS id,t.target_id,t.query_wire,t.accept_until,
+                    t.query_dispatch->>'token' AS token,(t.query_dispatch->>'attempts')::integer AS attempts,
+                    due.message_id,due.request_digest,due.invocation_id
+            """.trimIndent(), args).singleOrNull()
+        } ?: return false
+        val command = Json.decodeFromString<DurableQueryCommand>(row.string("query_wire"))
+        check(command.identity == DeliveryIdentity(1, scope.namespace, scope.tenant, scope.caller, row.string("target_id"),
+            row.string("message_id"), row.string("invocation_id"), row.string("request_digest")) &&
+            command.acceptUntil == row.long("accept_until"))
+        val key = mapOf<String, Any>("id" to row.string("id"), "target" to row.string("target_id"), "token" to row.string("token"))
+        val mark = TimeSource.Monotonic.markNow()
+        val budget = bridge.standalone(write = false) {
+            fetchAll("""
+                SELECT LEAST(t.accept_until*1000,(t.query_dispatch->>'leaseUntil')::bigint,
+                    floor(extract(epoch FROM w.drain_deadline)*1000)::bigint)-$now AS millis
+                FROM nd_result_target t CROSS JOIN nd_outbox_writer w WHERE w.singleton AND $owned
+            """.trimIndent(), key).singleOrNull()?.long("millis")
+        } ?: return true
+        val remaining = (budget - mark.elapsedNow().inWholeMilliseconds).coerceAtMost(5_000)
+        val receipt = if (remaining > 0) withTimeoutOrNull(remaining) { transport.deliver(command) } else null
+        val attempts = row.int("attempts")
+        val cap = (250L shl (attempts - 1)).coerceAtMost(5_000)
+        bridge.settleEvidence {
+            execute("""
+                UPDATE nd_result_target t SET query_dispatch=jsonb_strip_nulls(jsonb_build_object(
+                    'state',CASE WHEN CAST(:receipt AS text) IS NOT NULL THEN 'HANDED_OFF'
+                          WHEN :attempts>=8 OR t.accept_until*1000<=$now THEN 'NEEDS_ATTENTION' ELSE 'RETRY' END,
+                    'attempts',CAST(:attempts AS integer),'receiptId',CAST(:receipt AS text),
+                    'lastFailure',CASE WHEN CAST(:receipt AS text) IS NOT NULL THEN NULL
+                          WHEN t.accept_until*1000<=$now THEN 'DEADLINE_ELAPSED'
+                          WHEN :attempts>=8 THEN 'ATTEMPTS_EXHAUSTED' ELSE 'UNCONFIRMED' END,
+                    'nextAt',CASE WHEN CAST(:receipt AS text) IS NULL THEN $now+CAST(:delay AS bigint) END))
+                FROM nd_outbox_writer w WHERE w.singleton AND $owned
+                    AND (t.query_dispatch->>'leaseUntil')::bigint>$now
+                    AND (w.drain_deadline IS NULL OR w.drain_deadline>clock_timestamp())
+            """.trimIndent(), key + mapOf("receipt" to receipt?.receiptId, "attempts" to attempts,
+                "delay" to Random.nextLong(cap / 2, cap + 1)))
+        }
+        return true
+    }
+
+    private companion object {
+        const val scopeSql = "p.namespace=:ns AND p.tenant=:tenant AND p.caller_scope=:caller"
+        const val now = "floor(extract(epoch FROM clock_timestamp())*1000)::bigint"
+        const val owned = "t.operation_id=CAST(:id AS uuid) AND t.target_id=:target AND t.query_dispatch->>'token'=:token"
+    }
+}
