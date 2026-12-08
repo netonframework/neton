@@ -26,6 +26,7 @@ import neton.durable.OutboxDispatcher
 import neton.durable.OutboxFanOut
 import neton.durable.OutboxFanOutTarget
 import neton.durable.OutboxHttpPeer
+import neton.http.diagnostics.httpTraceContext
 import neton.durable.OutboxHttpRoute
 import neton.durable.OutboxAdmissionRejected
 import neton.durable.OutboxMigrationGate
@@ -131,6 +132,7 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
         "recovery" to OutboxStatusCheckpoint(false), "recovery-read" to OutboxStatusCheckpoint(true))
     val peerUrl = getEnv("DC03_OUTBOX_PEER")
     val lookupUrl = getEnv("DC03_OUTBOX_LOOKUP")
+    val propagateTrace = getEnv("DC03_TRACE_PROPAGATE") == "1"
     val fanOut = if (getEnv("DC03_OUTBOX_FANOUT") == "1") OutboxFanOut(db, OutboxScope("dc03", "local", "orders"), writer)
         else null
     val targets = (if (fanOut == null) listOf("ledger") else listOf("ledger", "audit"))
@@ -142,7 +144,7 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
         NetonHttpOutboxTransport(it, targets.associate { target ->
             OutboxHttpRoute(target.destination, target.targetId) to
                 OutboxHttpPeer(checkNotNull(peerUrl ?: lookupUrl), auth, lookupUrl,
-                    propagateDeliveryTrace = getEnv("DC03_TRACE_PROPAGATE") == "1")
+                    propagateDeliveryTrace = propagateTrace)
         })
     }
     var relay: Job? = null
@@ -150,6 +152,7 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
 
     try { Neton.run(args) {
         http { this.port = port }
+        if (fanOut != null && propagateTrace) httpTraceContext { it == "127.0.0.1" }
         if (sweepMillis > 0) onStart {
             sweeper = CoroutineScope(Dispatchers.Default).launch {
                 retention.run(sweepMillis, limit = 1) {

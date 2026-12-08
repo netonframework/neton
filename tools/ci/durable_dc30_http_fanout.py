@@ -13,6 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from durable_dc03 import database, expect, request, start
+from durable_outbox_trace import OTHER, PARENT, TRACE, WIRE, post
 
 
 def wait_for(read, expected):
@@ -39,6 +40,7 @@ def run(binary):
         observations = queue.Queue()
         release = threading.Event()
         attempts = {"ledger": 0, "audit": 0}
+        spans = []
         lock = threading.Lock()
 
         class Relay(BaseHTTPRequestHandler):
@@ -52,9 +54,18 @@ def run(binary):
                     wire = self.rfile.read(int(self.headers["Content-Length"]))
                     identity = json.loads(wire)["identity"]
                     target = identity["target"]
+                    trace = WIRE.fullmatch(self.headers.get("traceparent", ""))
+                    if trace is None:
+                        raise AssertionError("missing or invalid fan-out delivery traceparent")
+                    expect(trace[1], TRACE)
+                    if trace[2] in (PARENT, "0" * 16):
+                        raise AssertionError("fan-out delivery reused the inbound parent span")
+                    expect(self.headers.get("baggage"), None)
+                    expect(self.headers.get("tracestate"), None)
                     with lock:
                         attempts[target] += 1
                         attempt = attempts[target]
+                        spans.append(trace[2])
                     port, sql = peers[target]
                     status, reply = request(port, self.path, wire, token)
                     expect(status, 200)
@@ -88,7 +99,7 @@ def run(binary):
 
         def launch_sender():
             return start(stack, binary, "outbox", source, token, relay.server_port,
-                         outbox_drain=True, outbox_concurrency=2, outbox_fanout=True)
+                         outbox_drain=True, outbox_concurrency=2, outbox_fanout=True, trace={"PROPAGATE": "1"})
 
         def observation():
             got = observations.get(timeout=12)
@@ -101,7 +112,9 @@ def run(binary):
         submission = json.dumps({"key": "fanout-through-http", "payload": "7", "deadline": expires})
         endpoint = "/outbox/submit-fanout"
         expect(request(sender_port, endpoint, submission), (401, b"unauthorized"))
-        status, enrollment = request(sender_port, endpoint, submission, token)
+        status, enrollment = post(sender_port, endpoint, submission, token, {
+            "traceparent": f"00-{TRACE}-{PARENT}-01", "baggage": "test=discard", "tracestate": "test=discard",
+        })
         expect(status, 200)
         initial = json.loads(enrollment)
         members = {m["targetId"]: m for m in initial["members"]}
@@ -130,6 +143,18 @@ def run(binary):
 
         unacked = f"audit|LEASED|1|-\nledger|HANDED_OFF|1|{receipt_ids['ledger']}"
         wait_for(deliveries, unacked)
+        def stored_trace():
+            return sender_sql("""
+                SELECT target_id, delivery_trace_id, delivery_parent_span_id FROM nd_outbox ORDER BY target_id;
+            """)
+
+        lineage = stored_trace()
+        trace_rows = [line.split("|") for line in lineage.splitlines()]
+        expect([row[:2] for row in trace_rows], [["audit", TRACE], ["ledger", TRACE]])
+        # Both rows originated in one handler span, not the remote caller's span.
+        expect(trace_rows[0][2], trace_rows[1][2])
+        if trace_rows[0][2] in ("", PARENT, "0" * 16):
+            raise AssertionError("invalid persisted fan-out parent span")
         expect(sender.poll(), None)
         sender.kill()
         sender.wait(timeout=5)
@@ -149,7 +174,9 @@ def run(binary):
         acknowledged = (f"audit|HANDED_OFF|2|{receipt_ids['audit']}\n"
                         f"ledger|HANDED_OFF|1|{receipt_ids['ledger']}")
         wait_for(deliveries, acknowledged)
-        expect(request(sender_port, endpoint, submission, token), (200, enrollment))
+        expect(post(sender_port, endpoint, submission, token, {"traceparent": f"00-{OTHER}-{PARENT}-01"}),
+               (200, enrollment))
+        expect(stored_trace(), lineage)
         expect(request(sender_port, "/outbox/find", '{"key":"fanout-through-http"}', token),
                (200, initial["invocationId"].encode()))
         for target, (port, sql) in peers.items():
@@ -162,7 +189,9 @@ def run(binary):
                    (200, b'{"type":"neton.durable.OutboxResultStatus.ResultNotRequested"}'))
         expect(deliveries(), acknowledged)
         expect(attempts, {"ledger": 1, "audit": 2})
+        expect(len(set(spans)), 3)
         print("DC-30 HTTP PASS: distinct targets committed once; killed sender retried only the missing receipt")
+        print("N12-05 fan-out trace PASS: both targets keep original lineage; restart creates a fresh retry span")
 
 
 def run_native(binary):
