@@ -24,6 +24,13 @@ Push and query observations use the same terminal write. Acknowledge a push
 only on `APPLIED` or `ALREADY_APPLIED`; `UNKNOWN` does not confirm a write or
 authorize resending the command. The framework does not schedule receiver pushes.
 
+On the receiver, an optional `AsyncInboxTerminalSink` can enqueue the canonical
+receipt in a bounded local store using the Inbox's owner transaction. A success
+commits the business effect, terminal and intent together. A definitive rejection
+rolls back the effect first, then commits the rejection and intent under its
+valid claim. Aliases never enqueue extra terminal receipts. The sink must not
+send HTTP; the host owns capacity admission and a separate delivery worker.
+
 The PostgreSQL profile allows up to 64 reserved plans per writer and at most
 16 targets per plan, with result bodies up to 8192 UTF-8 bytes. Reads respect
 the registered retention deadline. This slice does not compact result

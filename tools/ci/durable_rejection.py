@@ -19,6 +19,7 @@ def run(binary):
             INSERT INTO receipt_gate VALUES (1);
             CREATE TABLE result_gate(id int PRIMARY KEY);
             INSERT INTO result_gate VALUES (1);
+            CREATE TABLE fixture_result_intent(receipt_id uuid PRIMARY KEY,receipt jsonb NOT NULL);
             CREATE SEQUENCE observed_business_write;
             CREATE FUNCTION witness_business_write() RETURNS trigger LANGUAGE plpgsql AS $$
             BEGIN
@@ -39,13 +40,13 @@ def run(binary):
                 FOR EACH STATEMENT EXECUTE FUNCTION witness_claim_scan();
             CREATE FUNCTION hold_failure_commit() RETURNS trigger LANGUAGE plpgsql AS $$
             BEGIN
-                IF NEW.rejection IS NOT NULL THEN
+                IF NEW.receipt->>'state' = 'FAILED' THEN
                     PERFORM id FROM result_gate WHERE id=1 FOR UPDATE;
                 END IF;
                 RETURN NEW;
             END;
             $$;
-            CREATE TRIGGER hold_failure_commit BEFORE UPDATE OF rejection ON nd_async_inbox
+            CREATE TRIGGER hold_failure_commit BEFORE INSERT ON fixture_result_intent
                 FOR EACH ROW EXECUTE FUNCTION hold_failure_commit();
         """)
         expiry = int(sql("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint+3600;"))
@@ -60,7 +61,8 @@ def run(binary):
         wire = body(13)
 
         def boot():
-            return start(stack, binary, "receiver", uri, auth, async_inbox=True, async_reject=True)
+            return start(stack, binary, "receiver", uri, auth, async_inbox=True, async_reject=True,
+                         async_terminal_intent=True)
 
         worker, port = boot()
 
@@ -73,6 +75,7 @@ def run(binary):
             blocked(1)
             expect(sql("SELECT is_called,last_value FROM observed_business_write;"), "t|1")
             expect(sql("SELECT balance,applies FROM ledger;"), "0|0")
+            expect(sql("SELECT count(*) FROM fixture_result_intent;"), "0")
             expect(call("result"), (202, ack))
             token = sql("SELECT owner_token::text FROM nd_async_inbox;")
             if not token:
@@ -93,6 +96,7 @@ def run(binary):
             worker.kill()
             worker.wait(timeout=5)
         expect(sql("SELECT rejection IS NULL,owner_token::text FROM nd_async_inbox;"), f"t|{token}")
+        expect(sql("SELECT count(*) FROM fixture_result_intent;"), "0")
         expect(sql("SELECT balance,applies FROM ledger;"), "0|0")
         _, port = boot()
         expect(call("accept"), (202, ack))
@@ -123,6 +127,8 @@ def run(binary):
         expect(call("result", alias), alias_reply)
         expect(sql("SELECT last_value FROM observed_business_write;"), "2")
         expect(sql("SELECT balance,applies FROM ledger;"), "0|0")
+        expect(json.loads(sql("SELECT receipt FROM fixture_result_intent;")), json.loads(response))
+        print("DC-23/DC-30 terminal intent PASS: FAILED and its single canonical intent commit after effect rollback")
         print("DC-24 PASS: competing process sees RECEIVED, killed failure commit recovers one stable FAILED receipt")
 
 

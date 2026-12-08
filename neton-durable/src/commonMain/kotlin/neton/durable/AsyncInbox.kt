@@ -21,6 +21,15 @@ enum class AsyncInboxState { RECEIVED, SUCCEEDED, FAILED }
 data class AsyncInboxReceipt(val identity: DeliveryIdentity, val receiptId: String, val state: AsyncInboxState,
     val result: String?, val rejection: String? = null)
 
+/**
+ * Enqueue the canonical terminal receipt using the supplied owner transaction. Only bounded
+ * local durable writes are allowed; never send, start independent work, or open another database
+ * transaction here. Failure rolls back the terminal and any successful effect in that transaction.
+ */
+fun interface AsyncInboxTerminalSink {
+    suspend fun enqueue(transaction: DbContext, receipt: AsyncInboxReceipt)
+}
+
 /** A safe, stable domain code; do not include arbitrary exception text or customer data in durable receipts. */
 class AsyncInboxRejected(val code: String) : Exception("Async Inbox effect rejected") {
     init { require(code.matches(Regex("[A-Z][A-Z0-9_]{0,63}"))) }
@@ -30,10 +39,13 @@ class AsyncInboxRejected(val code: String) : Exception("Async Inbox effect rejec
  * Inline-payload, local database effects only. Authenticate scope and verify the canonical payload digest before entry.
  * A consumer must select one inbox profile for a scope; this is not a second entry point for a synchronous consumer.
  */
-class AsyncInbox(private val db: DbContext, private val scope: InboxScope) {
+class AsyncInbox(private val db: DbContext, private val scope: InboxScope,
+    private val terminalSink: AsyncInboxTerminalSink? = null) {
     init { require(db.dialect is PostgresDialect) }
 
     private val where = "namespace=:ns AND tenant=:tenant AND source_id=:src AND target_id=:dst"
+    private class HandlerRejection(val rejection: AsyncInboxRejected) : Exception()
+    private class RejectionClaimExpired : Exception()
 
     /**
      * Run a lifecycle-owned worker, with bounded backoff on unexpected transaction failures.
@@ -121,10 +133,14 @@ class AsyncInbox(private val db: DbContext, private val scope: InboxScope) {
                     AND (owner_until IS NULL OR owner_until<=clock_timestamp())
                 ORDER BY received_at,message_id LIMIT 1 FOR NO KEY UPDATE SKIP LOCKED
             """.trimIndent(), scope.params()).singleOrNull() ?: return@transaction false
-            val result = effect(identity(row), row.string("payload"))
+            val identity = identity(row)
+            val result = effect(identity, row.string("payload"))
             requireInline(result)
+            val receiptId = row.string("rid")
+            // Do not extend the terminal index-update window in which alias inserts may wait.
+            terminalSink?.enqueue(this, AsyncInboxReceipt(identity, receiptId, AsyncInboxState.SUCCEEDED, result))
             check(execute("UPDATE nd_async_inbox SET result=:result,owner_token=NULL,owner_until=NULL WHERE receipt_id=CAST(:rid AS uuid) AND result IS NULL",
-                mapOf("result" to result, "rid" to row.string("rid"))) == 1L)
+                mapOf("result" to result, "rid" to receiptId)) == 1L)
             true
         }
     }
@@ -154,20 +170,35 @@ class AsyncInbox(private val db: DbContext, private val scope: InboxScope) {
                 if (fetchAll("SELECT 1 FROM nd_async_inbox WHERE $owns FOR NO KEY UPDATE", key).isEmpty()) return@transaction false
                 val row = fetchAll("SELECT message_id,invocation_id,digest,payload FROM nd_async_inbox WHERE $owns AND owner_until>clock_timestamp()",
                     key).singleOrNull() ?: return@transaction false
-                val result = effect(identity(row), row.string("payload"))
+                val identity = identity(row)
+                val result = try {
+                    effect(identity, row.string("payload"))
+                } catch (rejected: AsyncInboxRejected) {
+                    throw HandlerRejection(rejected)
+                }
                 requireInline(result)
+                terminalSink?.enqueue(this, AsyncInboxReceipt(identity, claim.string("rid"), AsyncInboxState.SUCCEEDED, result))
                 check(execute("UPDATE nd_async_inbox SET result=:result,owner_token=NULL,owner_until=NULL WHERE $owns",
                     key + ("result" to result)) == 1L)
                 true
             }
-        } catch (rejected: AsyncInboxRejected) {
+        } catch (failed: HandlerRejection) {
             // The effect transaction has unwound; never persist FAILED in that transaction.
-            db.transaction {
+            try { db.transaction {
                 inboxAdmission(scope, InboxProfile.ASYNC)
                 if (fetchAll("SELECT 1 FROM nd_async_inbox WHERE $owns FOR NO KEY UPDATE", key).isEmpty()) return@transaction false
-                execute("UPDATE nd_async_inbox SET rejection=:code,owner_token=NULL,owner_until=NULL WHERE $owns AND owner_until>clock_timestamp()",
-                    key + ("code" to rejected.code)) == 1L
-            }
+                val live = "$owns AND owner_until>clock_timestamp()"
+                if (terminalSink != null) {
+                    val row = fetchAll("SELECT message_id,invocation_id,digest FROM nd_async_inbox WHERE $live", key)
+                        .singleOrNull() ?: return@transaction false
+                    terminalSink.enqueue(this,
+                        AsyncInboxReceipt(identity(row), claim.string("rid"), AsyncInboxState.FAILED, null, failed.rejection.code))
+                }
+                val updated = execute("UPDATE nd_async_inbox SET rejection=:code,owner_token=NULL,owner_until=NULL WHERE $live",
+                    key + ("code" to failed.rejection.code))
+                if (updated != 1L) throw RejectionClaimExpired()
+                true
+            } } catch (_: RejectionClaimExpired) { false }
         }
     }
 

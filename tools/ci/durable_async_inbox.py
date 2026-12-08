@@ -15,7 +15,11 @@ def run(binary):
     with ExitStack() as stack:
         token = secrets.token_hex(32)
         uri, sql = stack.enter_context(database("receiver"))
-        sql("CREATE TABLE receipt_gate(id integer PRIMARY KEY); INSERT INTO receipt_gate VALUES (1);")
+        sql("""
+            CREATE TABLE receipt_gate(id integer PRIMARY KEY);
+            INSERT INTO receipt_gate VALUES (1);
+            CREATE TABLE fixture_result_intent(receipt_id uuid PRIMARY KEY,receipt jsonb NOT NULL);
+        """)
         identity = {
             "protocolVersion": 1, "namespace": "dc03", "tenant": "local", "source": "orders", "target": "ledger",
             "messageId": "async-order-14", "invocationId": "credit-14",
@@ -29,12 +33,15 @@ def run(binary):
 
         wire = envelope(7)
 
+        def boot():
+            return start(stack, binary, "receiver", uri, token, async_inbox=True, async_terminal_intent=True)
+
         def untouched():
             expect(sql("SELECT balance,applies FROM ledger;"), "0|0")
             expect(sql("SELECT receipt_id,payload,result IS NULL FROM nd_async_inbox;"), f"{receipt_id}|credit:v1:7|t")
 
         with hold_table(sql, "receipt_gate") as blocked:
-            first, port = start(stack, binary, "receiver", uri, token, async_inbox=True)
+            first, port = boot()
             blocked(1)
             expect(request(port, "/async/result", wire, token), (404, b"UNKNOWN"))
             expect(request(port, "/async/accept", wire), (401, b"unauthorized"))
@@ -50,8 +57,8 @@ def run(binary):
         untouched()
 
         with hold_table(sql, "receipt_gate") as blocked:
-            left, port_a = start(stack, binary, "receiver", uri, token, async_inbox=True)
-            right, port_b = start(stack, binary, "receiver", uri, token, async_inbox=True)
+            left, port_a = boot()
+            right, port_b = boot()
             blocked(2)
             with ThreadPoolExecutor(max_workers=2) as pool:
                 replies = list(pool.map(lambda port: request(port, "/async/accept", wire, token), (port_a, port_b)))
@@ -79,16 +86,17 @@ def run(binary):
         expect(json.loads(body), completed)
         expect(sql("SELECT balance,applies FROM ledger;"), "7|1")
         expect(sql("SELECT receipt_id,payload,result FROM nd_async_inbox;"), f"{receipt_id}|credit:v1:7|credited:7")
+        expect(json.loads(sql("SELECT receipt FROM fixture_result_intent;")), completed)
         stop(left)
         stop(right)
-        final_worker, port = start(stack, binary, "receiver", uri, token, async_inbox=True)
+        final_worker, port = boot()
         for path in ("/async/accept", "/async/result"):
             status, body = request(port, path, wire, token)
             expect(status, 200)
             expect(json.loads(body), completed)
         expect(sql("SELECT balance,applies FROM ledger;"), "7|1")
 
-        # The trigger blocks only after the handler has made its business write in the worker transaction.
+        # Block the intent after the business write, before its common commit with the terminal.
         sql("""
             CREATE TABLE result_gate(id integer PRIMARY KEY);
             INSERT INTO result_gate VALUES (1);
@@ -98,7 +106,7 @@ def run(binary):
                 RETURN NEW;
             END;
             $$;
-            CREATE TRIGGER result_barrier BEFORE UPDATE OF result ON nd_async_inbox
+            CREATE TRIGGER result_barrier BEFORE INSERT ON fixture_result_intent
             FOR EACH ROW EXECUTE FUNCTION wait_before_result();
         """)
         next_wire = envelope(5, messageId="commit-14", invocationId="credit-commit-14")
@@ -109,6 +117,7 @@ def run(binary):
             pending_result = json.loads(body)
             blocked(1)
             expect(sql("SELECT balance,applies FROM ledger;"), "7|1")
+            expect(sql("SELECT count(*) FROM fixture_result_intent;"), "1")
             status, body = request(port, "/async/result", next_wire, token)
             expect(status, 202)
             expect(json.loads(body), pending_result)
@@ -125,7 +134,8 @@ def run(binary):
             final_worker.wait(timeout=5)
         expect(sql("SELECT balance,applies FROM ledger;"), "7|1")
         expect(sql("SELECT result IS NULL FROM nd_async_inbox WHERE message_id='commit-14';"), "t")
-        _, port = start(stack, binary, "receiver", uri, token, async_inbox=True)
+        expect(sql("SELECT count(*) FROM fixture_result_intent;"), "1")
+        _, port = boot()
         deadline = time.monotonic() + 7
         while time.monotonic() < deadline:
             status, body = request(port, "/async/result", next_wire, token)
@@ -143,6 +153,10 @@ def run(binary):
             expect(json.loads(body), dict(alias_pending, state="SUCCEEDED", result="credited:5"))
         expect(sql("SELECT count(*) FROM nd_async_inbox WHERE canonical_message_id='commit-14' AND result IS NULL;"), "1")
         expect(sql("SELECT balance,applies FROM ledger;"), "12|2")
+        expect(sql("SELECT count(*) FROM fixture_result_intent;"), "2")
+        expect(json.loads(sql("SELECT receipt FROM fixture_result_intent WHERE receipt_id=:'id';",
+                              id=pending_result["receiptId"])), dict(pending_result, state="SUCCEEDED", result="credited:5"))
+        print("DC-23/DC-30 terminal intent PASS: successful effect and result intent share commit and crash recovery")
         print("DC-14/DC-25 PASS: worker crash, stable 202, message alias shares canonical result, one effect")
 
 

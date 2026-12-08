@@ -181,8 +181,14 @@ fun main(args: Array<String>) {
     }
     val client = if (role != "receiver") HttpClient.create { } else null
     val auto = getEnv("DC03_SAGA_AUTO") == "1"
-    val async = if (role == "receiver" && getEnv("DC03_ASYNC_INBOX") == "1")
-        AsyncInbox(db, InboxScope("dc03", "local", "orders", env("TARGET"))) else null
+    val async = if (role == "receiver" && getEnv("DC03_ASYNC_INBOX") == "1") {
+        val sink = if (getEnv("DC03_ASYNC_TERMINAL_INTENT") == "1") AsyncInboxTerminalSink { transaction, receipt ->
+            check(transaction.execute("""
+                INSERT INTO fixture_result_intent(receipt_id,receipt) VALUES (CAST(:id AS uuid),CAST(:receipt AS jsonb))
+            """.trimIndent(), mapOf("id" to receipt.receiptId, "receipt" to Json.encodeToString(receipt))) == 1L)
+        } else null
+        AsyncInbox(db, InboxScope("dc03", "local", "orders", env("TARGET")), sink)
+    } else null
     val receiptTenant = getEnv("DC03_RECEIPT_TENANT")
     require(receiptTenant == null || (role == "receiver" && async == null && receiptTenant.matches(Regex("[a-z]{1,32}"))))
     val rejectFixture = getEnv("DC03_ASYNC_REJECT") == "1"
