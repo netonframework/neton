@@ -446,7 +446,8 @@ class NetonStreamServerTest {
             assertEquals(503, envelopeCode(rejected.text).second)
             release.complete(Unit)
             assertEquals("slow", withContext(Dispatchers.Default) { first.readResponse() }.text)
-            // The slot is free again.
+            // Reading the response can race the server's final permit release.
+            withTimeout(5_000) { while (server.adapter.inFlightRequests != 0) delay(10) }
             second.send(getRequest("/hello"))
             assertEquals("hello", second.readResponse().text)
         } finally {
