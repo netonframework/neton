@@ -46,8 +46,8 @@ fun interface SenderResultPushAccess {
 
 /**
  * Result observation for externally managed commands on the authoritative Outbox writer.
- * Register trusted original identities before any external send. This does not enqueue, send, wait
- * for delivery, or guarantee recovery of an external send. Use the same scope and key to recover
+ * Register trusted original identities before any external send, or enqueue QUERY commands locally.
+ * This does not send or wait for delivery. Use the same scope and key to recover
  * registration after an ambiguous commit. Only the Async Inbox v1 immutable terminal profile is supported.
  * This bounded profile reserves at most 64 plans per writer database. Expiry hides results but
  * keeps the original identities reserved. This profile does not compact observed result bodies.
@@ -66,8 +66,17 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
         reserve(key, commands.map { InboxResultTarget(it.identity, it.acceptUntil) }, retentionUntil,
             commands.associateBy { it.identity.target })
 
+    /**
+     * Enqueue and apply a bounded local database effect in one owned transaction. The effect runs only
+     * on first acceptance and must not perform network I/O or escape the supplied [DbContext].
+     */
+    suspend fun enqueueQueryCommands(key: String, commands: List<DurableQueryCommand>, retentionUntil: Long,
+        effect: suspend DbContext.(operationId: String) -> Unit): SubmissionReceipt =
+        reserve(key, commands.map { InboxResultTarget(it.identity, it.acceptUntil) }, retentionUntil,
+            commands.associateBy { it.identity.target }, effect)
+
     private suspend fun reserve(key: String, targets: List<InboxResultTarget>, retentionUntil: Long,
-        commands: Map<String, DurableQueryCommand>): SubmissionReceipt {
+        commands: Map<String, DurableQueryCommand>, effect: (suspend DbContext.(String) -> Unit)? = null): SubmissionReceipt {
         require(boundedKey(key) && targets.size in 1..16 && retentionUntil in 1..253_402_300_799L)
         val fixed = targets.sortedBy { it.identity.target }
         val invocation = fixed.first().identity.invocationId
@@ -78,7 +87,12 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
                 boundedKey(id.messageId) && inboxHash(id.requestDigest) && deadline in 1..retentionUntil
         })
         val wires = commands.mapValues { Json.encodeToString(it.value) }
-        val input = JsonArray(listOf(JsonPrimitive(if (wires.isEmpty()) "neton-sender-query-v1" else "neton-query-intent-v1"), JsonPrimitive(invocation),
+        val profile = when {
+            wires.isEmpty() -> "neton-sender-query-v1"
+            effect != null -> "neton-query-intent-local-v1"
+            else -> "neton-query-intent-v1"
+        }
+        val input = JsonArray(listOf(JsonPrimitive(profile), JsonPrimitive(invocation),
             JsonPrimitive(retentionUntil)) + fixed.map { (id, deadline) ->
             JsonArray(listOf(JsonPrimitive(id.target), JsonPrimitive(id.messageId), JsonPrimitive(id.requestDigest),
                 JsonPrimitive(deadline)) + listOfNotNull(wires[id.target]?.let(::JsonPrimitive)))
@@ -132,6 +146,7 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
                 """.trimIndent(), mapOf<String, Any>("id" to id, "target" to target.target, "message" to target.messageId,
                     "digest" to target.requestDigest, "accept" to deadline) + if (wire == null) emptyMap() else mapOf("wire" to wire)) == 1L)
             }
+            effect?.invoke(this, id)
             SubmissionReceipt(id)
         }
     }

@@ -78,6 +78,10 @@ fixed targets, but does not start a delivery worker. It cannot turn a prior
 registration-only key into a queued submission. Use the same V034 migration
 and upgraded copy controller on both sides before moving these plans. Do not
 start mixed-version cutovers after enabling queued submissions.
+The overload accepting a local effect owns the transaction, runs the effect
+only on first acceptance, and does not accept retries through the no-effect
+overload. Scope the key to the full trusted business operation; effects must
+use the provided database context and never perform external I/O.
 
 Apply V030 before using this profile or the updated copy controller. Both
 ends must use the updated controller when a writer contains result plans.

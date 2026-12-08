@@ -58,7 +58,8 @@ import neton.routing.post
 import neton.routing.routing
 
 @Serializable
-private data class QueryCommandInput(val key: String, val commands: List<DurableQueryCommand>, val retentionUntil: Long)
+private data class QueryCommandInput(val key: String, val commands: List<DurableQueryCommand>, val retentionUntil: Long,
+    val localEffect: Boolean = false, val rollBack: Boolean = false)
 
 @Serializable
 private data class OutboxInput(
@@ -194,8 +195,16 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
                         ctx.response.text("unauthorized")
                     } else try {
                         val input = Json.decodeFromString<QueryCommandInput>(ctx.request.text())
-                        val receipt = queryCommands.enqueueQueryCommands(input.key, input.commands, input.retentionUntil)
+                        val receipt = if (input.localEffect) {
+                            queryCommands.enqueueQueryCommands(input.key, input.commands, input.retentionUntil) { id ->
+                                check(execute("INSERT INTO fixture_query_effect VALUES (CAST(:id AS uuid))", mapOf("id" to id)) == 1L)
+                                if (input.rollBack) throw FixtureOutboxRollback()
+                            }
+                        } else queryCommands.enqueueQueryCommands(input.key, input.commands, input.retentionUntil)
                         ctx.response.text(receipt.operationId)
+                    } catch (_: FixtureOutboxRollback) {
+                        ctx.response.status = HttpStatus.CONFLICT
+                        ctx.response.text("ROLLED_BACK")
                     } catch (_: SubmissionConflict) {
                         ctx.response.status = HttpStatus.CONFLICT
                         ctx.response.text("ID_CONFLICT")

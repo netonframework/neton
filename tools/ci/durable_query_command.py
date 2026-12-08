@@ -100,6 +100,7 @@ def verify_intent(binary):
     with ExitStack() as stack:
         uri, sql = stack.enter_context(database("outbox"))
         sql((ROOT / "neton-durable/sql/postgresql/V034__sender_query_command_intent.sql").read_text())
+        sql("CREATE TABLE fixture_query_effect(operation_id uuid PRIMARY KEY);")
         token = secrets.token_hex(32)
 
         def boot():
@@ -116,8 +117,9 @@ def verify_intent(binary):
         second = dict(first, identity=dict(identity, target="other", messageId="command-b"))
         commands = [first, second]
 
-        def enqueue(port, commands=commands):
-            body = json.dumps(dict(key="original", commands=commands, retentionUntil=deadline + 600))
+        def enqueue(port, commands=commands, roll_back=False, local_effect=True):
+            body = json.dumps(dict(key="original", commands=commands, retentionUntil=deadline + 600,
+                                   localEffect=local_effect, rollBack=roll_back))
             return request(port, "/outbox/query-commands", body, token)
 
         sql("""
@@ -132,6 +134,9 @@ def verify_intent(binary):
         for table in ("nd_submission", "nd_result_plan", "nd_result_target"):
             expect(sql(f"SELECT count(*) FROM {table};"), "0")
         sql("DROP TRIGGER fail_other ON nd_result_target;")
+        expect(enqueue(port, roll_back=True), (409, b"ROLLED_BACK"))
+        for table in ("fixture_query_effect", "nd_submission", "nd_result_plan", "nd_result_target"):
+            expect(sql(f"SELECT count(*) FROM {table};"), "0")
         status, original = enqueue(port)
         expect(status, 200)
         expect(sql("SELECT operation_id::text FROM nd_result_plan;"), original.decode())
@@ -142,9 +147,11 @@ def verify_intent(binary):
         _, port = boot()
         expect(enqueue(port, list(reversed(commands))), (200, original))
         expect(enqueue(port, [dict(first, payload="8"), second])[0], 409)
+        expect(enqueue(port, local_effect=False)[0], 409)
+        expect(sql("SELECT operation_id::text FROM fixture_query_effect;"), original.decode())
         expect(sql("SELECT count(*) FROM nd_result_target;"), "2")
         expect(sql("SELECT count(*) FROM nd_outbox;"), "0")
-        print("DC-30 QUERY intent PASS: all wires and result plan commit together; original key survives restart")
+        print("DC-30 QUERY intent PASS: local effect, original wires and result plan commit once with the original key")
 
 
 if __name__ == "__main__":
