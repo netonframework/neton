@@ -20,6 +20,9 @@ from saga_recovery_capacity import process_log
 
 def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callback=False):
     trace = callback and migrate
+    original_trace_id = "1" * 32
+    original_trace = f"00-{original_trace_id}-{'2' * 16}-00" if trace else None
+    other_trace = f"00-{'a' * 32}-{'b' * 16}-00" if trace else None
     with ExitStack() as stack:
         sender_db, sender_sql = stack.enter_context(database("outbox"))
         if callback:
@@ -162,6 +165,8 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                      kind="COMMAND", replyMode="CALLBACK", callbackOperationId=operation)
                 if callback else dict(identity=identity, amount=7, expiresAt=expiry))
         if callback:
+            if trace:
+                expect(request(port, accept_path, json.dumps(wire), traceparent=other_trace)[0], 401)
             wrong = dict(wire, callbackOperationId="00000000-0000-4000-8000-000000000000")
             expect(request(port, accept_path, json.dumps(wrong), token)[0], 400)
             wrong = dict(wire, identity=dict(identity, invocationId="unregistered"))
@@ -175,8 +180,10 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                 _, callback_sender = start(stack, binary, "outbox", sender_db, token,
                                            trace={"PROPAGATE": "1"} if trace else None)
             attach = json.dumps(dict(operationId=operation, commands=[wire]))
-            expect(request(callback_sender, "/outbox/callback-commands", attach, token), (200, operation.encode()))
-            expect(request(callback_sender, "/outbox/callback-commands", attach, token), (200, operation.encode()))
+            expect(request(callback_sender, "/outbox/callback-commands", attach, token, traceparent=original_trace),
+                   (200, operation.encode()))
+            expect(request(callback_sender, "/outbox/callback-commands", attach, token, traceparent=other_trace),
+                   (200, operation.encode()))
             wrong_wire = dict(wire, payload="8")
             wrong_attach = json.dumps(dict(operationId=operation, commands=[wrong_wire]))
             expect(request(callback_sender, "/outbox/callback-commands", wrong_attach, token), (409, b"ID_CONFLICT"))
@@ -262,6 +269,7 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
             assert re.fullmatch(r"[0-9a-f]{32}", root) and int(root, 16) != 0
             assert re.fullmatch(r"[0-9a-f]{16}", parent) and int(parent, 16) != 0
             expect(root, sender_sql("SELECT command_trace_id FROM nd_result_target;"))
+            expect(root, original_trace_id)
         receiver.kill()
         receiver.wait(timeout=5)
         wake.set()
@@ -353,7 +361,7 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
             expect(status, 200)
             expect(json.loads(view), dict(state="CONFIRMED", attempts=2, sendUntil=expiry + 600))
             expect_summary(restarted, confirmed=1)
-        status, replay = request(restarted, accept_path, json.dumps(wire), token)
+        status, replay = request(restarted, accept_path, json.dumps(wire), token, traceparent=other_trace)
         expect(status, 200)
         expect(json.loads(replay)["receiptId"], receipt)
         expect(receiver_sql("SELECT balance,applies FROM ledger;"), "7|1")

@@ -26,12 +26,13 @@ def expect(actual, wanted):
         raise AssertionError(f"expected {wanted!r}, got {actual!r}")
 
 
-def request(port, path, body=None, token=None):
+def request(port, path, body=None, token=None, *, traceparent=None):
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
     try:
         conn.request("GET" if body is None else "POST", path, body, {
             "Content-Type": "application/json", "Connection": "close",
             **({"Authorization": "Bearer " + token} if token else {}),
+            **({"traceparent": traceparent} if traceparent is not None else {}),
         })
         response = conn.getresponse()
         return response.status, response.read()
