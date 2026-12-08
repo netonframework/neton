@@ -7,8 +7,10 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.serialization.json.Json
 import neton.core.Neton
 import neton.core.config.getEnv
+import neton.core.http.HttpHeaders
 import neton.core.http.HttpStatus
 import neton.database.api.DbContext
 import neton.durable.MigrationBatchConflict
@@ -20,6 +22,10 @@ import neton.durable.PayloadLeaseExpired
 import neton.durable.PayloadUpload
 import neton.durable.PayloadUploadUnavailable
 import neton.http.client.HttpClient
+import neton.http.client.HttpClientBody
+import neton.http.client.HttpClientException
+import neton.http.client.HttpClientMethod
+import neton.http.client.HttpClientRequest
 import neton.http.client.create
 import neton.http.http
 import neton.routing.get
@@ -73,7 +79,14 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
             val target = StorageOperatorFactory.create(SourceConfig(type = "s3", endpoint = endpoint,
                 region = "us-east-1", bucket = bucket, accessKey = env("TARGET_ACCESS"),
                 secretKey = env("TARGET_SECRET"), pathStyle = true), client)
-            ExternalPayloadMigrationFixture(migrationDb, db, catalog, storage, target, drainEnabled)
+            val verifier = getEnv("DC03_PAYLOAD_ISOLATION_VERIFIER")
+            ExternalPayloadMigrationFixture(migrationDb, db, catalog, storage, target, drainEnabled) { member, tenant ->
+                if (verifier == null) false else try {
+                    val response = client.request(HttpClientRequest(HttpClientMethod.Post, verifier,
+                        HttpHeaders.of("Authorization" to auth), HttpClientBody.Json(Json.encodeToString(tenant to member))))
+                    response.statusCode == 200 && response.body == "ISOLATED"
+                } catch (_: HttpClientException) { false }
+            }
         }
         Neton.run(args) {
             http { this.port = port }
@@ -104,7 +117,8 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
                         ctx.response.text(status?.name ?: "REFUSED")
                     }
                 }
-                val jointOps = if (drainEnabled) listOf("joint-profile", "joint-retire", "joint-activate", "joint-generic") else emptyList()
+                val jointOps = if (drainEnabled) listOf("joint-profile", "joint-retire", "joint-activate",
+                    "joint-activate-rollback", "joint-generic") else emptyList()
                 if (migration != null) for (op in listOf("prepare", "copy", "rollback", "takeover", "collect") + jointOps)
                     post("/external-payload/$op") { ctx ->
                         if (ctx.request.headers["Authorization"] != auth) {

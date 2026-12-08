@@ -14,14 +14,14 @@ import neton.storage.StorageOperator
 import neton.storage.WriteOptions
 
 internal class ExternalPayloadMigrationFixture(private val db: DbContext, sourceDb: DbContext, source: PayloadCatalog,
-    sourceStore: StorageOperator, private val targetStore: StorageOperator, jointDrain: Boolean) {
+    sourceStore: StorageOperator, private val targetStore: StorageOperator, jointDrain: Boolean,
+    verifyExternalIsolation: suspend (MigrationGroupMember, String) -> Boolean) {
     private val target = PayloadCatalog(db, "migration-target")
     private val batches = MigrationBatches(db, "target")
     private val origin = MigrationBatches(sourceDb, "origin")
     private val member = MigrationGroupMember(MigrationCutoverPlan("plan", "a".repeat(64), "origin", 1,
         "target", "8ccaab66-2096-4d8b-9e70-e4116257b588", 2, "c".repeat(64)), 1, "d".repeat(64))
-    // The fixture has no independent storage-admin authority. It must never authorize opening a target.
-    private val cutover = if (jointDrain) PayloadMigrationCutover(sourceDb, db, member, "local") { _, _ -> false } else null
+    private val cutover = if (jointDrain) PayloadMigrationCutover(sourceDb, db, member, "local", verifyExternalIsolation) else null
     private val migration = ExternalPayloadMigration(source, "origin", db, "target", "migration-target",
         readSource = { key, limit, lease ->
             sourceDb.fetchAll("SELECT id FROM payload_read_gate WHERE id=1 FOR UPDATE")
@@ -48,7 +48,10 @@ internal class ExternalPayloadMigrationFixture(private val db: DbContext, source
             return when (operation) {
                 "joint-profile" -> joint.profileDigest()
                 "joint-retire" -> origin.retire(authority, member.plan, batches::reservation).receiptId
-                "joint-activate" -> joint.activate(authority) { error("Missing external verifier must not open the target") }.receiptId
+                "joint-activate", "joint-activate-rollback" -> joint.activate(authority) {
+                    check(execute("INSERT INTO fixture_import(source_id,value) VALUES (0,'activated')") == 1L)
+                    if (operation == "joint-activate-rollback") throw MigrationPayloadCopyRejectedForFixture()
+                }.receiptId
                 "joint-generic" -> batches.activate(authority, member.plan, member.manifestVersion, member.manifestDigest,
                     origin::retirement) { error("Generic activation bypassed the payload profile") }.receiptId
                 else -> error("Unknown joint drain operation")

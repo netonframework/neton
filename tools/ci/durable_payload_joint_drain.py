@@ -3,9 +3,11 @@ import argparse
 import hashlib
 import json
 import secrets
+import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from durable_dc03 import ROOT, database, expect, hold_table, request, start, stop
@@ -14,7 +16,7 @@ from durable_payload import minio
 
 def run(binary):
     with ExitStack() as stack:
-        source, source_exists = minio(stack)
+        source, source_exists, rotate = minio(stack, credential_rotation=True)
         target, target_exists = minio(stack)
         source_uri, source_sql = stack.enter_context(database("payload"))
         target_uri, target_sql = stack.enter_context(database("migration"))
@@ -24,10 +26,43 @@ def run(binary):
                          "V027__payload_io_drain.sql", "V031__payload_migration_quiescence.sql"):
             source_sql((migrations / filename).read_text())
         target_sql((ROOT / "examples/durable-dc03/sql/payload.sql").read_text())
+        token = secrets.token_hex(32)
+        verify_store = None
+        verified = []
+
+        class IsolationVerifier(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                expected = {
+                    "first": "local",
+                    "second": {"manifestVersion": 1, "manifestDigest": "d" * 64, "plan": {
+                        "migration": "plan", "planDigest": "a" * 64, "sourceResource": "origin", "sourceEpoch": 1,
+                        "targetResource": "target", "targetEpoch": 2, "sourceSnapshotDigest": "c" * 64,
+                        "targetIncarnation": "8ccaab66-2096-4d8b-9e70-e4116257b588",
+                    }},
+                }
+                ok = (self.path == "/proof" and self.headers["Authorization"] == "Bearer " + token
+                      and body == expected and verify_store is not None and verify_store(key))
+                if ok:
+                    verified.append(body)
+                response = b"ISOLATED" if ok else b"UNVERIFIED"
+                self.send_response(200 if ok else 409)
+                self.send_header("Content-Length", str(len(response)))
+                self.end_headers()
+                self.wfile.write(response)
+
+        verifier = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), IsolationVerifier))
+        thread = threading.Thread(target=verifier.serve_forever, daemon=True)
+        thread.start()
+        stack.callback(thread.join, 5)
+        stack.callback(verifier.shutdown)
         config = source | {"TARGET_" + key: value for key, value in target.items()} | {
             "TARGET_DB": target_uri, "IO_DRAIN": "1",
+            "ISOLATION_VERIFIER": f"http://127.0.0.1:{verifier.server_port}/proof",
         }
-        token = secrets.token_hex(32)
 
         def service():
             return start(stack, binary, "payload", source_uri, token, payload=config)
@@ -108,13 +143,33 @@ def run(binary):
         proof = sealed()
         expect(proof.split("|")[:3], [retirement, "local", "plan"])
         stop(proc)
-        _, port = service()
+        proc, port = service()
         refused("activate")
         refused("generic")
         expect(sealed(), proof)
         expect(source_sql("SELECT phase FROM nd_migration_control;"), "RETIRED")
         expect(target_exists(target_key), True)
         print("DC-41 joint payload guard PASS: restart recovers source seal; missing external proof never opens target")
+
+        verify_store = rotate()
+        expect(verify_store(key), True)
+        refused("activate-rollback")
+        expect(len(verified), 1)
+        expect(target_sql("SELECT count(*) FROM fixture_import WHERE source_id=0;"), "0")
+        activation = ok(endpoint("activate"), "controller")
+        expect(len(verified), 2)
+        expect(target_sql("SELECT receipt_id,retirement_id FROM nd_migration_activation;"), f"{activation}|{retirement}")
+        expect(target_sql("SELECT phase FROM nd_migration_control;"), "ACTIVATED")
+        stop(proc)
+        _, port = service()
+        verify_store = None
+        expect(ok(endpoint("activate"), "controller"), activation)
+        expect(len(verified), 2)
+        expect(target_sql("SELECT count(*) FROM fixture_import WHERE source_id=0 AND value='activated';"), "1")
+        expect(source_sql("SELECT phase FROM nd_migration_control;"), "RETIRED")
+        expect(sealed(), proof)
+        expect(target_exists(target_key), True)
+        print("DC-41 joint activation PASS: old MinIO credentials rejected; rollback and restart retain one target activation")
 
 
 if __name__ == "__main__":

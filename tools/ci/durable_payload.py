@@ -15,7 +15,7 @@ from pathlib import Path
 from durable_dc03 import ROOT, database, expect, hold_payload_reader, hold_payload_row, hold_table, request, start, stop
 
 
-def minio(stack, fault_writer=False):
+def minio(stack, fault_writer=False, credential_rotation=False):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -23,25 +23,28 @@ def minio(stack, fault_writer=False):
     access, secret = secrets.token_hex(12), secrets.token_hex(24)
     root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
     log = stack.enter_context((root / "minio.log").open("wb"))
-    proc = subprocess.Popen(["minio", "server", "--address", f"127.0.0.1:{port}", "--console-address", "127.0.0.1:0",
-                             str(root / "objects")],
-                            env=dict(os.environ, MINIO_ROOT_USER=access, MINIO_ROOT_PASSWORD=secret), stdout=log, stderr=log)
-    stack.callback(stop, proc)
-    deadline = time.monotonic() + 15
-    while proc.poll() is None and time.monotonic() < deadline:
-        try:
-            if request(port, "/minio/health/ready")[0] == 200:
-                break
-        except OSError:
-            pass
-        time.sleep(.05)
-    else:
+    def launch(user, password):
+        proc = subprocess.Popen(["minio", "server", "--address", f"127.0.0.1:{port}", "--console-address", "127.0.0.1:0",
+                                 str(root / "objects")],
+                                env=dict(os.environ, MINIO_ROOT_USER=user, MINIO_ROOT_PASSWORD=password),
+                                stdout=log, stderr=log)
+        stack.callback(stop, proc)
+        deadline = time.monotonic() + 15
+        while proc.poll() is None and time.monotonic() < deadline:
+            try:
+                if request(port, "/minio/health/ready")[0] == 200:
+                    return proc
+            except OSError:
+                pass
+            time.sleep(.05)
         raise RuntimeError("MinIO did not become ready")
+
+    proc = launch(access, secret)
     bucket = "neton-payload"
 
-    def aws(*args):
+    def aws(*args, credentials=(access, secret)):
         return subprocess.run(["aws", "--endpoint-url", endpoint, "s3api", *args], capture_output=True, text=True,
-                              env=dict(os.environ, AWS_ACCESS_KEY_ID=access, AWS_SECRET_ACCESS_KEY=secret,
+                              env=dict(os.environ, AWS_ACCESS_KEY_ID=credentials[0], AWS_SECRET_ACCESS_KEY=credentials[1],
                                        AWS_DEFAULT_REGION="us-east-1", AWS_PAGER=""), timeout=10)
 
     created = aws("create-bucket", "--bucket", bucket)
@@ -55,6 +58,25 @@ def minio(stack, fault_writer=False):
         return result.returncode == 0
 
     config = dict(ENDPOINT=endpoint, BUCKET=bucket, ACCESS=access, SECRET=secret)
+    if credential_rotation:
+        assert not fault_writer
+
+        def rotate():
+            proc.terminate()
+            expect(proc.wait(timeout=10), 0)
+            credentials = (secrets.token_hex(12), secrets.token_hex(24))
+            launch(*credentials)
+            probe = root / "old-credential-probe"
+            probe.write_bytes(b"must not be stored")
+
+            def verify(key):
+                old = aws("put-object", "--bucket", bucket, "--key", probe.name, "--body", str(probe))
+                current = aws("head-object", "--bucket", bucket, "--key", key, credentials=credentials)
+                return old.returncode != 0 and "InvalidAccessKeyId" in old.stderr and current.returncode == 0
+
+            return verify
+
+        return config, exists, rotate
     if not fault_writer:
         return config, exists
 
