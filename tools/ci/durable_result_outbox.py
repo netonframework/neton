@@ -1,4 +1,4 @@
-"""DC-23/DC-30: automatic RESULT survives receiver restart after committed ACK loss."""
+"""Automatic RESULT replay, cutover, and bounded delivery without a matching ACK."""
 import hashlib
 import json
 import os
@@ -16,7 +16,7 @@ from durable_dc03 import ROOT, database, expect, request, start
 from durable_outbox_copy import wait_for
 
 
-def run(binary, migrate=False):
+def run(binary, migrate=False, exhaust=False):
     with ExitStack() as stack:
         sender_db, sender_sql = stack.enter_context(database("outbox"))
         receiver_db, receiver_sql = stack.enter_context(database("receiver"))
@@ -64,6 +64,10 @@ def run(binary, migrate=False):
                         wake.wait(8)
                         self.close_connection = True
                         return
+                    if exhaust:
+                        wrong = json.loads(acknowledgment)
+                        wrong["result"]["operationId"] = "wrong-operation"
+                        acknowledgment = json.dumps(wrong).encode()
                     self.send_response(status)
                     self.send_header("Content-Length", str(len(acknowledgment)))
                     self.end_headers()
@@ -127,8 +131,27 @@ def run(binary, migrate=False):
             expect(len(wires), 1)
             cutover("activate")
         else:
-            _, restarted = boot()
+            restarted_process, restarted = boot()
         expect(next_wire(), original)
+        if exhaust:
+            for _ in range(3, 9):
+                expect(next_wire(), original)
+            wait_for(lambda: receiver_sql("SELECT state,attempts,lease_token IS NULL,lease_until IS NULL "
+                                          "FROM nd_async_result_outbox;"),
+                     lambda value: value == "NEEDS_ATTENTION|8|t|t", "bounded RESULT retry exhaustion")
+            restarted_process.kill()
+            restarted_process.wait(timeout=5)
+            _, restarted = boot()
+            status, replay = request(restarted, "/async/accept",
+                                     json.dumps(dict(identity=identity, amount=7, expiresAt=expiry)), token)
+            expect(status, 200)
+            expect(json.loads(replay)["receiptId"], receipt)
+            expect(receiver_sql("SELECT state,attempts FROM nd_async_result_outbox;"), "NEEDS_ATTENTION|8")
+            expect(receiver_sql("SELECT balance,applies FROM ledger;"), "7|1")
+            expect(sender_sql("SELECT receipt_id,state FROM nd_remote_result;"), f"{receipt}|SUCCEEDED")
+            expect(len(wires), 8)
+            print("Automatic RESULT retry bound PASS: mismatched HTTP ACKs never confirm, exact replay exhausts durably")
+            return
         wait_for(lambda: target_sql("SELECT state,attempts FROM nd_async_result_outbox;"),
                  lambda value: value == "CONFIRMED|2", "matching RESULT acknowledgment")
         expect(request(restarted, "/async/accept", json.dumps(dict(identity=identity, amount=7, expiresAt=expiry)), token)[0], 200)
@@ -152,3 +175,4 @@ if __name__ == "__main__":
     binary = Path(sys.argv[1]).resolve(strict=True)
     run(binary)
     run(binary, migrate=True)
+    run(binary, exhaust=True)
