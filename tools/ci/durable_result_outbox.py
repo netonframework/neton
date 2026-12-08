@@ -266,13 +266,15 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
             expect(target_sql("SELECT opened FROM nd_inbox_cutover;"), "f")
             source_probe, reopened_source = boot()
             target_probe, standby = boot(target_db)
-            envelope = json.dumps(dict(identity=identity, amount=7, expiresAt=expiry))
-            expect(request(reopened_source, "/async/accept", envelope, token)[0], 503)
-            expect(request(standby, "/async/result", envelope, token)[0], 503)
-            expect(delivery_status(reopened_source)[0], 503)
-            expect(delivery_status(standby)[0], 503)
-            expect(summary(reopened_source)[0], 503)
-            expect(summary(standby)[0], 503)
+            envelope = json.dumps(wire)
+            lookup_path = "/command/query" if callback else "/async/result"
+            expect(request(reopened_source, accept_path, envelope, token)[0], 503)
+            expect(request(standby, lookup_path, envelope, token)[0], 503)
+            if not callback:
+                expect(delivery_status(reopened_source)[0], 503)
+                expect(delivery_status(standby)[0], 503)
+                expect(summary(reopened_source)[0], 503)
+                expect(summary(standby)[0], 503)
             expect(len(wires), 1)
             # The migration controller deliberately fails fast on a shared Inbox gate.
             # Quiesce both probe workers before retrying the plan in a new controller.
@@ -337,14 +339,21 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
         expect(sender_sql("SELECT count(*) FROM nd_outbox;"), "0")
         expect(len(wires), 2)
         if migrate:
-            expect(request(reopened_source, "/async/accept", envelope, token)[0], 503)
-            expect(delivery_status(reopened_source)[0], 503)
+            expect(request(reopened_source, accept_path, envelope, token)[0], 503)
+            if not callback:
+                expect(delivery_status(reopened_source)[0], 503)
             expect(receiver_sql("SELECT state,attempts FROM nd_async_result_outbox;"), "LEASED|1")
             expect(receiver_sql("SELECT phase FROM nd_migration_control;"), "RETIRED")
             expect(target_sql("SELECT balance,applies FROM ledger;"), "0|0")
             expect(target_sql("SELECT count(*) FROM nd_async_result_outbox;"), "1")
             print("DC-23/DC-30 cross-database RESULT PASS: target resumes original HTTP result, source fenced, no repeated effect")
             print("DC-27/DC-50 RESULT schema PASS: old target rolls back the batch; upgraded target resumes the original plan")
+            if callback:
+                expect(json.loads(sender_sql("SELECT query_wire FROM nd_result_target;")), wire)
+                expect(target_sql("SELECT split_part(payload,':',1) FROM nd_async_inbox;"), operation)
+                wrong = dict(wire, callbackOperationId="00000000-0000-4000-8000-000000000000")
+                expect(request(restarted, lookup_path, json.dumps(wrong), token)[0], 400)
+                print("DC-30/DC-41 CALLBACK cutover PASS: original operation binding and lost RESULT ACK survive receiver migration")
         elif callback:
             expect(json.loads(sender_sql("SELECT query_wire FROM nd_result_target;")), wire)
             print("DC-30 CALLBACK worker PASS: registered wire dispatches automatically; lost RESULT ACK resumes exactly once")
@@ -361,3 +370,4 @@ if __name__ == "__main__":
     run(binary, capacity=256)
     run(binary, capacity=4096)
     run(binary, callback=True)
+    run(binary, migrate=True, callback=True)
