@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 import queue
+import re
 import secrets
 import subprocess
 import sys
@@ -18,6 +19,7 @@ from saga_recovery_capacity import process_log
 
 
 def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callback=False):
+    trace = callback and migrate
     with ExitStack() as stack:
         sender_db, sender_sql = stack.enter_context(database("outbox"))
         if callback:
@@ -27,10 +29,12 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
         receiver_db, receiver_sql = stack.enter_context(database("receiver"))
         target_db, target_sql = stack.enter_context(database("receiver")) if migrate else (receiver_db, receiver_sql)
         failure_schema = (ROOT / "neton-durable/sql/postgresql/V033__async_result_failure.sql").read_text()
+        trace_schema = (ROOT / "neton-durable/sql/postgresql/V037__callback_inbox_trace.sql").read_text()
         for sql in ((receiver_sql, target_sql) if migrate else (receiver_sql,)):
             sql((ROOT / "neton-durable/sql/postgresql/V032__async_result_outbox.sql").read_text())
             sql("CREATE TABLE receipt_gate(id integer PRIMARY KEY); INSERT INTO receipt_gate VALUES (1);")
         receiver_sql(failure_schema)
+        receiver_sql(trace_schema)
         token, push_token, status_token = (secrets.token_hex(32) for _ in range(3))
         with patch.dict("os.environ", {
             "DC03_RESULT_PEER_LEDGER": "http://127.0.0.1:1",
@@ -51,6 +55,7 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
         observations = queue.Queue()
         lock = threading.Lock()
         wires = []
+        trace_headers = []
 
         class Relay(BaseHTTPRequestHandler):
             def log_message(self, *_):
@@ -63,7 +68,10 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                     raw = self.rfile.read(int(self.headers["Content-Length"]))
                     with lock:
                         wires.append(raw)
+                        trace_headers.append(self.headers["traceparent"])
                         attempt = len(wires)
+                    expect(self.headers["tracestate"], None)
+                    expect(self.headers["baggage"], None)
                     status, acknowledgment = request(sender, "/outbox/results/observe", raw, push_token)
                     expect(status, 200)
                     expect(json.loads(acknowledgment), dict(protocolVersion=1, result=json.loads(raw)))
@@ -96,6 +104,7 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                 "DC03_ASYNC_RESULT_TOKEN": push_token, "DC03_ASYNC_RESULT_OPERATION": operation,
                 "DC03_ASYNC_RESULT_DEADLINE": str(expiry + 600),
                 "DC03_ASYNC_RESULT_STATUS_TOKEN": status_token,
+                "DC03_CALLBACK_TRACE": "1" if trace else "0",
             } | ({"DC03_CALLBACK_COMMAND": "1", "DC03_CALLBACK_COMMAND_INVOCATION": identity["invocationId"]} if callback else {})):
                 return start(stack, binary, "receiver", uri, token, async_inbox=not callback)
 
@@ -163,7 +172,8 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                 "DC03_QUERY_DISPATCH_URL": f"http://127.0.0.1:{port}/command/accept",
                 "DC03_QUERY_COMMAND_TOKEN": token,
             }):
-                _, callback_sender = start(stack, binary, "outbox", sender_db, token)
+                _, callback_sender = start(stack, binary, "outbox", sender_db, token,
+                                           trace={"PROPAGATE": "1"} if trace else None)
             attach = json.dumps(dict(operationId=operation, commands=[wire]))
             expect(request(callback_sender, "/outbox/callback-commands", attach, token), (200, operation.encode()))
             expect(request(callback_sender, "/outbox/callback-commands", attach, token), (200, operation.encode()))
@@ -245,6 +255,13 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
         if not callback:
             expect_summary(port, leased=1)
         expect(sender_sql("SELECT receipt_id,state FROM nd_remote_result;"), f"{receipt}|SUCCEEDED")
+        trace_select = "SELECT receiver_trace_id,receiver_parent_span_id FROM nd_async_inbox;"
+        if trace:
+            receiver_trace = receiver_sql(trace_select)
+            root, parent = receiver_trace.split("|")
+            assert re.fullmatch(r"[0-9a-f]{32}", root) and int(root, 16) != 0
+            assert re.fullmatch(r"[0-9a-f]{16}", parent) and int(parent, 16) != 0
+            expect(root, sender_sql("SELECT command_trace_id FROM nd_result_target;"))
         receiver.kill()
         receiver.wait(timeout=5)
         wake.set()
@@ -261,6 +278,11 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
             expect(target_sql("SELECT opened FROM nd_inbox_cutover;"), "f")
             expect(receiver_sql("SELECT opened FROM nd_inbox_cutover;"), "f")
             target_sql(failure_schema)
+            if trace:
+                cutover("prepare", schema_conflict=True)
+                expect(target_sql("SELECT count(*) FROM nd_async_inbox;"), "0")
+                expect(target_sql("SELECT count(*) FROM nd_migration_batch;"), "0")
+            target_sql(trace_schema)
             cutover("prepare")
             expect(target_sql("SELECT state,attempts,lease_token IS NULL,last_failure FROM nd_async_result_outbox;"),
                    "PENDING|1|t|UNCONFIRMED")
@@ -339,6 +361,17 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
         expect(sender_sql("SELECT receipt_id,state FROM nd_remote_result;"), f"{receipt}|SUCCEEDED")
         expect(sender_sql("SELECT count(*) FROM nd_outbox;"), "0")
         expect(len(wires), 2)
+        if trace:
+            expect(target_sql(trace_select), receiver_trace)
+            spans = []
+            for header in trace_headers:
+                match = re.fullmatch(rf"00-{root}-([0-9a-f]{{16}})-00", header or "")
+                assert match, f"RESULT attempt did not propagate its persisted trace: {header!r}"
+                spans.append(match[1])
+            assert len(set(spans)) == 2 and parent not in spans and all(int(span, 16) for span in spans)
+            print("CALLBACK RESULT trace PASS: immutable Inbox trace survives cutover and lost ACK; attempts use distinct spans")
+        else:
+            expect(trace_headers, [None, None])
         if migrate:
             expect(request(reopened_source, accept_path, envelope, token)[0], 503)
             if not callback:

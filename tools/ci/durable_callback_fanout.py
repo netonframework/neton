@@ -24,7 +24,8 @@ def run(binary):
                           "V036__sender_command_trace.sql"):
             sender_sql((ROOT / "neton-durable/sql/postgresql" / migration).read_text())
         for _, sql in receivers.values():
-            for migration in ("V032__async_result_outbox.sql", "V033__async_result_failure.sql"):
+            for migration in ("V032__async_result_outbox.sql", "V033__async_result_failure.sql",
+                              "V037__callback_inbox_trace.sql"):
                 sql((ROOT / "neton-durable/sql/postgresql" / migration).read_text())
 
         auth = secrets.token_hex(32)
@@ -145,7 +146,8 @@ def verify_sender_cutover(binary):
             for migration in ("V034__sender_query_command_intent.sql", "V035__sender_query_dispatch.sql",
                               "V036__sender_command_trace.sql"):
                 sql((ROOT / "neton-durable/sql/postgresql" / migration).read_text())
-        for migration in ("V032__async_result_outbox.sql", "V033__async_result_failure.sql"):
+        for migration in ("V032__async_result_outbox.sql", "V033__async_result_failure.sql",
+                          "V037__callback_inbox_trace.sql"):
             dst((ROOT / "neton-durable/sql/postgresql" / migration).read_text())
         target_binding = ("callback-standby", 2)
         tgt("UPDATE nd_outbox_writer SET resource_id=:'id',generation=2,writable=false;", id=target_binding[0])

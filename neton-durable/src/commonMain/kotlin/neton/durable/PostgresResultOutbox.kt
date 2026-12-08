@@ -3,6 +3,7 @@ package neton.durable
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import neton.database.api.DbContext
@@ -104,6 +105,7 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
     suspend fun run(transport: NetonHttpResultTransport, onWorkerFailure: () -> Unit = {}) {
         check(!db.inTransaction()) { "RESULT worker cannot join a caller transaction" }
         db.fetchAll("SELECT state,lease_until,last_failure FROM nd_async_result_outbox LIMIT 0")
+        db.fetchAll("SELECT receiver_trace_id,receiver_parent_span_id FROM nd_async_inbox LIMIT 0")
         var idle = 50L
         while (true) {
             try {
@@ -155,8 +157,9 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
                     ORDER BY next_attempt_at,receipt_id LIMIT 1 FOR UPDATE SKIP LOCKED
                 ) UPDATE nd_async_result_outbox o SET state='LEASED',lease_token=gen_random_uuid(),
                     lease_until=clock_timestamp()+interval '10 seconds',attempts=o.attempts+1
-                FROM due WHERE o.receipt_id=due.receipt_id
-                RETURNING o.receipt_id::text AS id,o.lease_token::text AS token,o.wire,o.attempts
+                FROM due JOIN nd_async_inbox i USING (receipt_id) WHERE o.receipt_id=due.receipt_id
+                RETURNING o.receipt_id::text AS id,o.lease_token::text AS token,o.wire,o.attempts,
+                    i.receiver_trace_id,i.receiver_parent_span_id
             """.trimIndent(), args).singleOrNull()
         }
         if (swept > 0) reportWorkerFailure(onAttention)
@@ -170,7 +173,10 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
         """.trimIndent(), key).singleOrNull()?.long("millis") ?: return true
         val remaining = (budget - clock.elapsedNow().inWholeMilliseconds).coerceAtMost(5_000)
         val confirmed = remaining > 0 && withTimeoutOrNull(remaining) {
-            transport.deliver(Json.decodeFromString<SenderResultPush>(row.string("wire")))
+            val push = Json.decodeFromString<SenderResultPush>(row.string("wire"))
+            val trace = row.stringOrNull("receiver_trace_id")
+            if (trace == null) transport.deliver(push)
+            else withContext(OutboxDeliveryTrace(trace, row.string("receiver_parent_span_id"))) { transport.deliver(push) }
         } == true
         val ceiling = (250L shl (row.int("attempts") - 1)).coerceAtMost(5_000)
         val state = db.transaction {

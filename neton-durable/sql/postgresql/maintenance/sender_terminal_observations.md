@@ -35,7 +35,7 @@ rolls back the effect first, then commits the rejection and intent under its
 valid claim. Aliases never enqueue extra terminal receipts. The sink must not
 send HTTP.
 
-For automatic receiver delivery, apply V032 and V033 and enlist `PostgresResultOutbox`
+For automatic receiver delivery, apply V032, V033 and V037 and enlist `PostgresResultOutbox`
 from the terminal sink. Its lifecycle-owned worker sends the original RESULT
 only to the configured peer, using one live lease per scope. Unknown replies
 retain the original wire identity; retries back off and stop at eight attempts
@@ -48,12 +48,18 @@ without evidence stay unclassified. An authorized operator can read the
 per-scope state counts via `summary()` on its chosen writer. These are stored
 states, not lease liveness; a fenced writer is unavailable, not an empty queue.
 Finish in-progress cutovers and stop old
-RESULT workers before enabling V033 writers. Apply both migrations and use the
+RESULT workers before enabling upgraded writers. Apply the migrations and use the
 updated controllers on both sides for new Inbox migrations. A live RESULT lease
 blocks freezing; an expired lease is copied as pending with its original
 wire, attempts, schedule, deadline and known failure, never with the old token. The Inbox
 manifest binds these records and commits them with their canonical receipt.
 Scopes without a RESULT record keep the same snapshot format.
+
+V037 also lets the CALLBACK Inbox retain the HTTP trace ID and receiver span ID
+on first acceptance of the canonical message. Deploy V037 on both writers before
+migrating a traced Inbox. Only explicitly configured result peers receive a new
+attempt span under that trace; no baggage or tracestate is stored or forwarded.
+An old or untraced receipt remains untraced, including after retry or migration.
 
 The PostgreSQL profile allows up to 64 reserved plans per writer and at most
 16 targets per plan, with result bodies up to 8192 UTF-8 bytes. Reads respect

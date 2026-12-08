@@ -20,6 +20,7 @@ import neton.database.config.DatabaseConfig
 import neton.database.config.DatabaseDriver
 import neton.http.client.*
 import neton.http.http
+import neton.http.diagnostics.httpTraceContext
 import neton.routing.*
 import neton.saga.SagaStartConflict
 import neton.storage.SourceConfig
@@ -185,6 +186,7 @@ fun main(args: Array<String>) {
     }
     val resultUrl = getEnv("DC03_ASYNC_RESULT_URL")
     val callbackCommand = getEnv("DC03_CALLBACK_COMMAND") == "1"
+    val traceCallback = callbackCommand && getEnv("DC03_CALLBACK_TRACE") == "1"
     val client = if (role != "receiver" || resultUrl != null) HttpClient.create { } else null
     val auto = getEnv("DC03_SAGA_AUTO") == "1"
     val resultScope = resultUrl?.let { InboxScope("dc03", "local", "orders", env("TARGET")) }
@@ -205,7 +207,8 @@ fun main(args: Array<String>) {
     }
     val resultTransport = resultScope?.let {
         NetonHttpResultTransport(checkNotNull(client),
-            mapOf(it to OutboxHttpPeer(checkNotNull(resultUrl), "Bearer " + env("ASYNC_RESULT_TOKEN"))))
+            mapOf(it to OutboxHttpPeer(checkNotNull(resultUrl), "Bearer " + env("ASYNC_RESULT_TOKEN"),
+                propagateDeliveryTrace = traceCallback)))
     }
     val async = if (role == "receiver" && getEnv("DC03_ASYNC_INBOX") == "1") {
         val sink = if (resultQueue != null) {
@@ -254,6 +257,7 @@ fun main(args: Array<String>) {
     try {
         Neton.run(args) {
             http { port = env("PORT").toInt() }
+            if (traceCallback) httpTraceContext { it == "127.0.0.1" }
             if (saga != null && auto) onStart {
                 worker = CoroutineScope(Dispatchers.Default).launch { saga.runDispatcher() }
             }

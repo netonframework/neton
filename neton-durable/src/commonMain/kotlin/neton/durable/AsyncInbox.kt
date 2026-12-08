@@ -74,20 +74,27 @@ class AsyncInbox(private val db: DbContext, private val scope: InboxScope,
         }
     }
 
-    suspend fun accept(id: DeliveryIdentity, acceptUntil: Long, canonicalPayload: String): AsyncInboxReceipt {
+    suspend fun accept(id: DeliveryIdentity, acceptUntil: Long, canonicalPayload: String): AsyncInboxReceipt =
+        acceptAt(id, acceptUntil, canonicalPayload, null)
+
+    internal suspend fun acceptAt(id: DeliveryIdentity, acceptUntil: Long, canonicalPayload: String,
+        trace: OutboxDeliveryTrace?): AsyncInboxReceipt {
         validate(id)
         check(!db.inTransaction()) { "An async receipt must not escape an outer transaction" }
         requireInline(canonicalPayload)
         val params = scope.params() + mapOf("msg" to id.messageId, "inv" to id.invocationId,
             "digest" to id.requestDigest, "deadline" to acceptUntil, "payload" to canonicalPayload)
+        val traceColumns = if (trace == null) "" else ",receiver_trace_id,receiver_parent_span_id"
+        val traceValues = if (trace == null) "" else ",:trace,:parent"
+        val traceArgs = if (trace == null) emptyMap() else mapOf("trace" to trace.traceId, "parent" to trace.parentSpanId)
         return db.transaction {
             inboxAdmission(scope, InboxProfile.ASYNC)
             val inserted = fetchAll("""
-                INSERT INTO nd_async_inbox(namespace,tenant,source_id,target_id,message_id,invocation_id,digest,accept_until,payload)
-                SELECT :ns,:tenant,:src,:dst,:msg,:inv,:digest,:deadline,:payload
+                INSERT INTO nd_async_inbox(namespace,tenant,source_id,target_id,message_id,invocation_id,digest,accept_until,payload$traceColumns)
+                SELECT :ns,:tenant,:src,:dst,:msg,:inv,:digest,:deadline,:payload$traceValues
                 WHERE :deadline > extract(epoch FROM clock_timestamp()) ON CONFLICT DO NOTHING
                 RETURNING accept_until>extract(epoch FROM clock_timestamp()) AS in_window
-            """.trimIndent(), params).singleOrNull()
+            """.trimIndent(), params + traceArgs).singleOrNull()
             // The row can wait in INSERT after the input filter has already passed.
             if (inserted?.boolean("in_window") == false) throw DeliveryExpired()
             val row = find(id) ?: run {

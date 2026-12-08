@@ -10,6 +10,7 @@ import neton.http.client.HttpClient
 import neton.http.client.HttpClientBody
 import neton.http.client.HttpClientMethod
 import neton.http.client.HttpClientRequest
+import neton.http.diagnostics.currentHttpTrace
 import kotlin.uuid.ExperimentalUuidApi
 import kotlin.uuid.Uuid
 
@@ -80,7 +81,8 @@ class PostgresCallbackCommandInbox(private val db: DbContext, private val scope:
     suspend fun accept(command: DurableCommand): AsyncInboxReceipt {
         verify(command)
         require(validatePayload(command.payload))
-        return inbox.accept(command.identity, command.acceptUntil, payloadPrefix + command.payload)
+        val trace = currentHttpTrace()?.let { OutboxDeliveryTrace(it.traceId, it.spanId) }
+        return inbox.acceptAt(command.identity, command.acceptUntil, payloadPrefix + command.payload, trace)
     }
 
     suspend fun query(command: DurableCommand): AsyncInboxReceipt? {

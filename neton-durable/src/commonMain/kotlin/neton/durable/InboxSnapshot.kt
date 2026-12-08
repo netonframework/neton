@@ -7,16 +7,23 @@ internal object InboxSnapshot {
     private const val maxPage = 4
     private const val maxBytes = 3_200_000
 
-    private class Shape(profile: InboxProfile, val returns: Boolean) {
+    private class Shape(profile: InboxProfile, val returns: Boolean, val traced: Boolean) {
         private val async = profile == InboxProfile.ASYNC
         val table = if (async) "nd_async_inbox" else "nd_dc03_inbox"
         val other = if (async) "nd_dc03_inbox" else "nd_async_inbox"
         val alias = if (async) "canonical_message_id" else "is_alias"
         private val deadline = if (async) "accept_until" else "expires_at"
         val columns = "namespace,tenant,source_id,target_id,message_id,invocation_id,digest,receipt_id,$deadline,$alias" +
-            if (async) ",received_at,payload,result,rejection" else ""
-        val json = "to_jsonb(i)" + (if (async) " - 'owner_token' - 'owner_until' || jsonb_build_object('received_at'," +
+            (if (async) ",received_at,payload,result,rejection" else "") +
+            (if (traced) ",receiver_trace_id,receiver_parent_span_id" else "")
+        val json = "to_jsonb(i)" + (if (traced) " - 'receiver_trace_id' - 'receiver_parent_span_id'" else "") +
+            (if (async) " - 'owner_token' - 'owner_until' || jsonb_build_object('received_at'," +
             "to_char(received_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'))" else "") +
+            (if (traced) """
+                ||
+                CASE WHEN i.receiver_trace_id IS NULL THEN '{}'::jsonb ELSE jsonb_build_object(
+                    'receiver_trace_id',i.receiver_trace_id,'receiver_parent_span_id',i.receiver_parent_span_id) END
+            """.trimIndent().let { " $it" } else "") +
             if (returns) """
                 || coalesce((SELECT jsonb_build_object('result_delivery',
                     to_jsonb(q) - 'lease_token' - 'lease_until' - 'last_failure' || jsonb_build_object(
@@ -88,6 +95,10 @@ internal object InboxSnapshot {
         val shape = shape(db, move)
         if (count(db, move, shape.table) != page.cursor) throw MigrationBatchConflict()
         val args = move.scope.params() + ("rows" to page.rows)
+        if (!shape.traced && db.fetchAll("""
+            SELECT 1 FROM jsonb_array_elements(CAST(CAST(:rows AS text) AS jsonb)) AS x(doc)
+            WHERE jsonb_exists(doc,'receiver_trace_id') OR jsonb_exists(doc,'receiver_parent_span_id') LIMIT 1
+        """.trimIndent(), mapOf("rows" to page.rows)).isNotEmpty()) throw MigrationBatchConflict()
         // Scoped explicit columns exclude worker ownership, while foreign keys preserve async alias references.
         val inserted = db.execute("""
             INSERT INTO ${shape.table}(${shape.columns}) SELECT ${shape.columns}
@@ -127,9 +138,15 @@ internal object InboxSnapshot {
         if (copied != declared) throw MigrationBatchConflict()
     }
 
-    private suspend fun shape(db: DbContext, move: InboxMove) = Shape(move.profile,
-        move.profile == InboxProfile.ASYNC &&
-            db.fetchAll("SELECT to_regclass('nd_async_result_outbox') IS NOT NULL AS installed").single().boolean("installed"))
+    private suspend fun shape(db: DbContext, move: InboxMove): Shape {
+        if (move.profile != InboxProfile.ASYNC) return Shape(move.profile, returns = false, traced = false)
+        val schema = db.fetchAll("""
+            SELECT to_regclass('nd_async_result_outbox') IS NOT NULL AS delivery,
+                   EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('nd_async_inbox')
+                       AND attname='receiver_trace_id' AND NOT attisdropped) AS traced
+        """.trimIndent()).single()
+        return Shape(move.profile, schema.boolean("delivery"), schema.boolean("traced"))
+    }
 
     private const val resultScopeMatch = "q.namespace=i.namespace AND q.tenant=i.tenant AND q.source_id=i.source_id AND q.target_id=i.target_id"
 
