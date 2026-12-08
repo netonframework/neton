@@ -151,7 +151,16 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False):
         def delivery_status(port, auth=status_token):
             return request(port, "/async/delivery-status", json.dumps(receipt), auth)
 
+        def summary(port, auth=status_token):
+            return request(port, "/async/delivery-summary", token=auth)
+
+        def expect_summary(port, pending=0, leased=0, confirmed=0, attention=0):
+            status, payload = summary(port)
+            expect(status, 200)
+            expect(json.loads(payload), dict(pending=pending, leased=leased, confirmed=confirmed, needsAttention=attention))
+
         expect(delivery_status(port, token)[0], 401)
+        expect(summary(port, token)[0], 401)
         expect(request(port, "/async/delivery-status",
                        json.dumps("00000000-0000-4000-8000-000000000000"), status_token)[0], 404)
         if capacity:
@@ -166,6 +175,10 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False):
             if capacity == 4096:
                 expect(receiver_sql("SELECT count(*) FROM nd_async_result_outbox WHERE state<>'CONFIRMED';"), "0")
             expect(sender_sql("SELECT count(*) FROM nd_remote_result;"), "0")
+            if capacity == 4096:
+                expect_summary(port, confirmed=4096)
+            else:
+                expect_summary(port, pending=256)
             fixture = "WHERE receipt_id=(SELECT receipt_id FROM nd_async_inbox WHERE message_id='fixture-1')"
             if capacity == 4096:
                 # Remove only a synthetic fixture row; this is not a production retention operation.
@@ -185,6 +198,10 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False):
                    "0" if capacity == 4096 else "255")
             expect(receiver_sql("SELECT count(*) FROM nd_async_result_outbox;"),
                    "4096" if capacity == 4096 else "257")
+            if capacity == 4096:
+                expect_summary(port, confirmed=4096)
+            else:
+                expect_summary(port, pending=255, confirmed=2)
             expect(len(wires), 1)
             print(f"Automatic RESULT capacity PASS ({capacity} rows): full queue rolls back effect, original receipt resumes once")
             return
@@ -192,6 +209,7 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False):
         expect(json.loads(original), dict(operationId=operation, receipt=dict(
             identity=identity, receiptId=receipt, state="SUCCEEDED", result="credited:7")))
         expect(receiver_sql("SELECT state,attempts FROM nd_async_result_outbox;"), "LEASED|1")
+        expect_summary(port, leased=1)
         expect(sender_sql("SELECT receipt_id,state FROM nd_remote_result;"), f"{receipt}|SUCCEEDED")
         receiver.kill()
         receiver.wait(timeout=5)
@@ -220,6 +238,8 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False):
             expect(request(standby, "/async/result", envelope, token)[0], 503)
             expect(delivery_status(reopened_source)[0], 503)
             expect(delivery_status(standby)[0], 503)
+            expect(summary(reopened_source)[0], 503)
+            expect(summary(standby)[0], 503)
             expect(len(wires), 1)
             # The migration controller deliberately fails fast on a shared Inbox gate.
             # Quiesce both probe workers before retrying the plan in a new controller.
@@ -258,6 +278,7 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False):
             expect(status, 200)
             expect(json.loads(view), dict(state="NEEDS_ATTENTION", attempts=attempts, sendUntil=1 if expired else expiry + 600,
                                           lastFailure="DEADLINE_ELAPSED" if expired else "ATTEMPTS_EXHAUSTED"))
+            expect_summary(restarted, attention=1)
             expect(receiver_sql("SELECT balance,applies FROM ledger;"), "7|1")
             expect(sender_sql("SELECT receipt_id,state FROM nd_remote_result;"), f"{receipt}|SUCCEEDED")
             expect(len(wires), attempts)
@@ -272,6 +293,7 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False):
         status, view = delivery_status(restarted)
         expect(status, 200)
         expect(json.loads(view), dict(state="CONFIRMED", attempts=2, sendUntil=expiry + 600))
+        expect_summary(restarted, confirmed=1)
         expect(request(restarted, "/async/accept", json.dumps(dict(identity=identity, amount=7, expiresAt=expiry)), token)[0], 200)
         expect(receiver_sql("SELECT balance,applies FROM ledger;"), "7|1")
         expect(receiver_sql("SELECT count(*) FROM nd_async_result_outbox;"), "1")

@@ -44,7 +44,10 @@ can keep 4096 rows, at most 256 unconfirmed; unavailable capacity rolls back the
 terminal transaction rather than dropping the intent. The host still owns
 admission, alerting and retention. The latest failure classification is saved
 with the dispatch state and cleared on matching confirmation. Existing rows
-without evidence stay unclassified. Finish in-progress cutovers and stop old
+without evidence stay unclassified. An authorized operator can read the
+per-scope state counts via `summary()` on its chosen writer. These are stored
+states, not lease liveness; a fenced writer is unavailable, not an empty queue.
+Finish in-progress cutovers and stop old
 RESULT workers before enabling V033 writers. Apply both migrations and use the
 updated controllers on both sides for new Inbox migrations. A live RESULT lease
 blocks freezing; an expired lease is copied as pending with its original

@@ -24,6 +24,10 @@ enum class ResultDeliveryFailure { UNCONFIRMED, ATTEMPTS_EXHAUSTED, DEADLINE_ELA
 data class ResultDeliveryStatus(val state: ResultDeliveryState, val attempts: Int, val sendUntil: Long,
     val lastFailure: ResultDeliveryFailure? = null)
 
+/** A single committed snapshot of the bounded scope; lease counts describe stored states. */
+@Serializable
+data class ResultDeliverySummary(val pending: Long, val leased: Long, val confirmed: Long, val needsAttention: Long)
+
 /**
  * Opt-in bounded local RESULT queue. Resolve the sender operation ID and send window from trusted,
  * durable command routing, not an arbitrary URL. Pending and unresolved records are never dropped
@@ -73,6 +77,22 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
                 ResultDeliveryStatus(ResultDeliveryState.valueOf(it.string("state")), it.int("attempts"), it.long("send_until"),
                     it.stringOrNull("last_failure")?.let(ResultDeliveryFailure::valueOf))
             }
+        }
+    }
+
+    /** The host must authorize the scope and select its writer. Fenced writers never report zero backlog. */
+    suspend fun summary(): ResultDeliverySummary {
+        check(!db.inTransaction()) { "RESULT summary requires a fresh reader transaction" }
+        return db.transaction {
+            inboxAdmission(scope, InboxProfile.ASYNC)
+            val row = fetchAll("""
+                SELECT count(*) FILTER (WHERE state='PENDING') AS pending,
+                       count(*) FILTER (WHERE state='LEASED') AS leased,
+                       count(*) FILTER (WHERE state='CONFIRMED') AS confirmed,
+                       count(*) FILTER (WHERE state='NEEDS_ATTENTION') AS attention
+                FROM nd_async_result_outbox WHERE $inboxWhere
+            """.trimIndent(), args).single()
+            ResultDeliverySummary(row.long("pending"), row.long("leased"), row.long("confirmed"), row.long("attention"))
         }
     }
 

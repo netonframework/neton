@@ -344,6 +344,17 @@ fun main(args: Array<String>) {
                         ctx.response.text("INVALID")
                     }
                 }
+                if (resultQueue != null && resultStatusAuth != null) get("/async/delivery-summary") { ctx ->
+                    if (ctx.request.headers["Authorization"] != resultStatusAuth) {
+                        ctx.response.status = HttpStatus.UNAUTHORIZED
+                        ctx.response.text("unauthorized")
+                    } else try {
+                        ctx.response.text(Json.encodeToString(resultQueue.summary()), "application/json")
+                    } catch (_: InboxUnavailable) {
+                        ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                        ctx.response.text("UNKNOWN")
+                    }
+                }
                 if (saga != null) {
                     if (participantPeer != null) {
                         val controlAuth = groupAuth ?: checkNotNull(operator)
