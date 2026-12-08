@@ -16,7 +16,7 @@ from durable_dc03 import ROOT, database, expect, request, start
 from durable_outbox_copy import wait_for
 
 
-def run(binary, migrate=False, exhaust=False):
+def run(binary, migrate=False, exhaust=False, capacity=False):
     with ExitStack() as stack:
         sender_db, sender_sql = stack.enter_context(database("outbox"))
         receiver_db, receiver_sql = stack.enter_context(database("receiver"))
@@ -60,7 +60,7 @@ def run(binary, migrate=False, exhaust=False):
                     expect(status, 200)
                     expect(json.loads(acknowledgment), dict(protocolVersion=1, result=json.loads(raw)))
                     observations.put(raw)
-                    if attempt == 1:
+                    if attempt == 1 and not capacity:
                         wake.wait(8)
                         self.close_connection = True
                         return
@@ -105,11 +105,63 @@ def run(binary, migrate=False, exhaust=False):
                 raise value
             return value
 
+        if capacity:
+            # Seed occupancy without making the filler records eligible for dispatch.
+            receiver_sql("""
+                WITH slots AS (
+                    INSERT INTO nd_async_inbox(namespace,tenant,source_id,target_id,message_id,
+                        invocation_id,digest,accept_until,payload,result)
+                    SELECT 'dc03','local','orders','ledger','fixture-'||n,'fixture-'||n,
+                           repeat('f',64),floor(extract(epoch FROM clock_timestamp()))::bigint+3600,
+                           'fixture','fixture'
+                    FROM generate_series(1,256) AS n
+                    RETURNING receipt_id,namespace,tenant,source_id,target_id,accept_until
+                )
+                INSERT INTO nd_async_result_outbox(receipt_id,namespace,tenant,source_id,target_id,
+                    wire,send_until,next_attempt_at)
+                SELECT receipt_id,namespace,tenant,source_id,target_id,'{}',accept_until,
+                       to_timestamp(accept_until) FROM slots;
+                CREATE SEQUENCE capacity_business_attempt;
+                CREATE FUNCTION witness_capacity_attempt() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    PERFORM nextval('capacity_business_attempt');
+                    RETURN NEW;
+                END $$;
+                CREATE TRIGGER witness_capacity_attempt BEFORE UPDATE ON ledger
+                    FOR EACH ROW EXECUTE FUNCTION witness_capacity_attempt();
+            """)
         receiver, port = boot()
         status, body = request(port, "/async/accept",
                                json.dumps(dict(identity=identity, amount=7, expiresAt=expiry)), token)
         expect(status, 202)
         receipt = json.loads(body)["receiptId"]
+        if capacity:
+            wait_for(lambda: receiver_sql("SELECT is_called FROM capacity_business_attempt;"),
+                     lambda value: value == "t", "worker executed business SQL against a full RESULT queue")
+            envelope = json.dumps(dict(identity=identity, amount=7, expiresAt=expiry))
+            status, replay = request(port, "/async/accept", envelope, token)
+            expect(status, 202)
+            expect(json.loads(replay)["receiptId"], receipt)
+            expect(receiver_sql("SELECT balance,applies FROM ledger;"), "0|0")
+            expect(receiver_sql("SELECT count(*) FROM nd_async_result_outbox;"), "256")
+            expect(sender_sql("SELECT count(*) FROM nd_remote_result;"), "0")
+            receiver_sql("""
+                UPDATE nd_async_result_outbox SET state='CONFIRMED'
+                WHERE receipt_id=(SELECT receipt_id FROM nd_async_inbox WHERE message_id='fixture-1');
+            """)
+            expect(json.loads(next_wire()), dict(operationId=operation, receipt=dict(
+                identity=identity, receiptId=receipt, state="SUCCEEDED", result="credited:7")))
+            wait_for(lambda: receiver_sql("SELECT state FROM nd_async_result_outbox "
+                                          "WHERE receipt_id=:'receipt';", receipt=receipt),
+                     lambda value: value == "CONFIRMED", "RESULT after a slot becomes available")
+            status, replay = request(port, "/async/accept", envelope, token)
+            expect(status, 200)
+            expect(json.loads(replay)["receiptId"], receipt)
+            expect(receiver_sql("SELECT balance,applies FROM ledger;"), "7|1")
+            expect(receiver_sql("SELECT count(*) FROM nd_async_result_outbox WHERE state<>'CONFIRMED';"), "255")
+            expect(len(wires), 1)
+            print("Automatic RESULT capacity PASS: full queue rolls back effect, original receipt resumes once")
+            return
         original = next_wire()
         expect(json.loads(original), dict(operationId=operation, receipt=dict(
             identity=identity, receiptId=receipt, state="SUCCEEDED", result="credited:7")))
@@ -176,3 +228,4 @@ if __name__ == "__main__":
     run(binary)
     run(binary, migrate=True)
     run(binary, exhaust=True)
+    run(binary, capacity=True)
