@@ -174,7 +174,9 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
 
     try { Neton.run(args) {
         http { this.port = port }
-        if (propagateTrace) httpTraceContext { it == "127.0.0.1" }
+        if (propagateTrace && (fanOut != null || commandPeers.isNotEmpty())) {
+            httpTraceContext { it == "127.0.0.1" }
+        }
         if (sweepMillis > 0) onStart {
             sweeper = CoroutineScope(Dispatchers.Default).launch {
                 retention.run(sweepMillis, limit = 1) {
