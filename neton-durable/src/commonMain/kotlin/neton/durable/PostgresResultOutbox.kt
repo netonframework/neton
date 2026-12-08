@@ -42,14 +42,18 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
         if (inserted != 1L) throw ResultOutboxUnavailable()
     }
 
-    /** Run in an owned coroutine; cancel and join before closing the transport or database. */
+    /**
+     * Run in an owned coroutine; cancel and join before closing the transport or database.
+     * The observer also signals committed transitions to NEEDS_ATTENTION (once per sweep or settlement).
+     * The durable state, not this best-effort signal, is authoritative after a crash.
+     */
     suspend fun run(transport: NetonHttpResultTransport, onWorkerFailure: () -> Unit = {}) {
         check(!db.inTransaction()) { "RESULT worker cannot join a caller transaction" }
         db.fetchAll("SELECT state,lease_until FROM nd_async_result_outbox LIMIT 0")
         var idle = 50L
         while (true) {
             try {
-                if (!dispatch(transport)) delay(50)
+                if (!dispatch(transport, onWorkerFailure)) delay(50)
                 idle = 50
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -68,11 +72,12 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
             CAST(:ns AS text),CAST(:tenant AS text),CAST(:src AS text),CAST(:dst AS text))::text,0)) AS acquired
     """.trimIndent(), args).single().boolean("acquired")
 
-    private suspend fun dispatch(transport: NetonHttpResultTransport): Boolean {
+    private suspend fun dispatch(transport: NetonHttpResultTransport, onAttention: () -> Unit): Boolean {
+        var swept = 0L
         val row = db.transaction {
             inboxAdmission(scope, InboxProfile.ASYNC)
             if (!queueGate()) return@transaction null
-            execute("""
+            swept = execute("""
                 WITH exhausted AS (
                     SELECT receipt_id FROM nd_async_result_outbox WHERE $inboxWhere
                       AND (state='PENDING' OR (state='LEASED' AND lease_until<=clock_timestamp()))
@@ -97,7 +102,9 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
                 FROM due WHERE o.receipt_id=due.receipt_id
                 RETURNING o.receipt_id::text AS id,o.lease_token::text AS token,o.wire,o.attempts
             """.trimIndent(), args).singleOrNull()
-        } ?: return false
+        }
+        if (swept > 0) reportWorkerFailure(onAttention)
+        if (row == null) return false
         val key = mapOf("receipt" to row.string("id"), "token" to row.string("token"))
         val owned = "receipt_id=CAST(:receipt AS uuid) AND lease_token=CAST(:token AS uuid)"
         val clock = TimeSource.Monotonic.markNow()
@@ -110,17 +117,20 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
             transport.deliver(Json.decodeFromString<SenderResultPush>(row.string("wire")))
         } == true
         val ceiling = (250L shl (row.int("attempts") - 1)).coerceAtMost(5_000)
-        db.transaction {
+        val state = db.transaction {
             inboxAdmission(scope, InboxProfile.ASYNC)
-            execute("""
+            fetchAll("""
                 UPDATE nd_async_result_outbox SET lease_token=NULL,lease_until=NULL,
                     state=CASE WHEN :confirmed THEN 'CONFIRMED'
                                WHEN attempts>=8 OR send_until<=extract(epoch FROM clock_timestamp()) THEN 'NEEDS_ATTENTION'
                                ELSE 'PENDING' END,
                     next_attempt_at=clock_timestamp()+CAST(:retry AS bigint)*interval '1 millisecond'
                 WHERE $owned AND lease_until>clock_timestamp()
+                RETURNING state
             """.trimIndent(), key + mapOf("confirmed" to confirmed, "retry" to Random.nextLong(ceiling / 2, ceiling + 1)))
+                .singleOrNull()?.string("state")
         }
+        if (state == "NEEDS_ATTENTION") reportWorkerFailure(onAttention)
         return true
     }
 }

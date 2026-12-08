@@ -260,7 +260,7 @@ fun main(args: Array<String>) {
                 }
                 if (resultQueue != null && resultTransport != null) {
                     returnWorker = CoroutineScope(Dispatchers.Default).launch {
-                        resultQueue.run(resultTransport) { println("ASYNC_RESULT_WORKER_PAUSED") }
+                        resultQueue.run(resultTransport) { println("ASYNC_RESULT_WORKER_ATTENTION") }
                     }
                 }
             }

@@ -14,9 +14,10 @@ from unittest.mock import patch
 
 from durable_dc03 import ROOT, database, expect, request, start
 from durable_outbox_copy import wait_for
+from saga_recovery_capacity import process_log
 
 
-def run(binary, migrate=False, exhaust=False, capacity=0):
+def run(binary, migrate=False, exhaust=False, capacity=0, expired=False):
     with ExitStack() as stack:
         sender_db, sender_sql = stack.enter_context(database("outbox"))
         receiver_db, receiver_sql = stack.enter_context(database("receiver"))
@@ -183,6 +184,8 @@ def run(binary, migrate=False, exhaust=False, capacity=0):
         receiver.wait(timeout=5)
         wake.set()
         receiver_sql("UPDATE nd_async_result_outbox SET lease_until=clock_timestamp()-interval '1 second';")
+        if expired:
+            receiver_sql("UPDATE nd_async_result_outbox SET send_until=1;")
         if migrate:
             cutover("prepare")
             expect(target_sql("SELECT state,attempts,lease_token IS NULL FROM nd_async_result_outbox;"), "PENDING|1|t")
@@ -206,25 +209,34 @@ def run(binary, migrate=False, exhaust=False, capacity=0):
             _, restarted = boot(target_db)
         else:
             restarted_process, restarted = boot()
-        expect(next_wire(), original)
-        if exhaust:
-            for _ in range(3, 9):
+        if not expired:
+            expect(next_wire(), original)
+        if exhaust or expired:
+            attempts = 1 if expired else 8
+            for _ in range(3, attempts + 1):
                 expect(next_wire(), original)
             wait_for(lambda: receiver_sql("SELECT state,attempts,lease_token IS NULL,lease_until IS NULL "
                                           "FROM nd_async_result_outbox;"),
-                     lambda value: value == "NEEDS_ATTENTION|8|t|t", "bounded RESULT retry exhaustion")
+                     lambda value: value == f"NEEDS_ATTENTION|{attempts}|t|t", "durable RESULT attention state")
+            alarm = "ASYNC_RESULT_WORKER_ATTENTION"
+            wait_for(lambda: process_log(restarted_process.pid).count(alarm),
+                     lambda value: value == 1, "RESULT attention observer")
             restarted_process.kill()
             restarted_process.wait(timeout=5)
-            _, restarted = boot()
+            after_restart, restarted = boot()
             status, replay = request(restarted, "/async/accept",
                                      json.dumps(dict(identity=identity, amount=7, expiresAt=expiry)), token)
             expect(status, 200)
             expect(json.loads(replay)["receiptId"], receipt)
-            expect(receiver_sql("SELECT state,attempts FROM nd_async_result_outbox;"), "NEEDS_ATTENTION|8")
+            expect(receiver_sql("SELECT state,attempts FROM nd_async_result_outbox;"), f"NEEDS_ATTENTION|{attempts}")
             expect(receiver_sql("SELECT balance,applies FROM ledger;"), "7|1")
             expect(sender_sql("SELECT receipt_id,state FROM nd_remote_result;"), f"{receipt}|SUCCEEDED")
-            expect(len(wires), 8)
-            print("Automatic RESULT retry bound PASS: mismatched HTTP ACKs never confirm, exact replay exhausts durably")
+            expect(len(wires), attempts)
+            expect(process_log(after_restart.pid).count(alarm), 0)
+            if expired:
+                print("Automatic RESULT deadline PASS: expired lease is reported once without sending again")
+            else:
+                print("Automatic RESULT retry bound PASS: mismatched HTTP ACKs never confirm, exact replay exhausts durably")
             return
         wait_for(lambda: target_sql("SELECT state,attempts FROM nd_async_result_outbox;"),
                  lambda value: value == "CONFIRMED|2", "matching RESULT acknowledgment")
@@ -250,5 +262,6 @@ if __name__ == "__main__":
     run(binary)
     run(binary, migrate=True)
     run(binary, exhaust=True)
+    run(binary, expired=True)
     run(binary, capacity=256)
     run(binary, capacity=4096)
