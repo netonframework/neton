@@ -4,6 +4,7 @@ import json
 import secrets
 import sys
 import threading
+import uuid
 from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -154,15 +155,69 @@ def verify_intent(binary):
         print("DC-30 QUERY intent PASS: local effect, original wires and result plan commit once with the original key")
 
 
-def verify_dispatch(binary):
+def cutover_query(stack, binary, source, target, src, target_sql, origin, token, target_binding):
+    status, digest = request(origin, "/outbox/manifest", "", token)
+    expect(status, 200)
+    plan = dict(migration="query-result-worker", sourceResource="outbox-fixture", sourceEpoch=1,
+                targetResource=target_binding[0], targetEpoch=target_binding[1], targetIncarnation=str(uuid.uuid4()),
+                sourceSnapshotDigest=digest.decode(), outboxManaged=True)
+    plan["planDigest"] = hashlib.sha256(json.dumps(plan, sort_keys=True).encode()).hexdigest()
+    controller = "query-controller"
+    for sql, resource in ((src, plan["sourceResource"]), (target_sql, plan["targetResource"])):
+        sql("""
+            INSERT INTO nd_migration_control(resource_id,migration_id,plan_digest,controller_token,controller_until,phase)
+            VALUES (:'local',:'migration',:'planDigest',:'token',clock_timestamp()+interval '1 hour','FROZEN');
+            INSERT INTO nd_migration_cutover(resource_id,migration_id,source_resource,source_epoch,target_resource,
+                target_incarnation,target_epoch,source_snapshot_digest,outbox_managed)
+            VALUES (:'local',:'migration',:'sourceResource',:'sourceEpoch',:'targetResource',
+                :'targetIncarnation',:'targetEpoch',:'sourceSnapshotDigest',true);
+        """, local=resource, token=controller, **plan)
+
+    def migration(uri, resource, peer=None):
+        cfg = {"RESOURCE": resource}
+        if peer is not None:
+            cfg["PEER"] = f"http://127.0.0.1:{peer}"
+        return start(stack, binary, "migration", uri, token, cutover=cfg)[1]
+
+    reserve = migration(target, plan["targetResource"])
+    retire = migration(source, plan["sourceResource"], reserve)
+    importer = migration(target, plan["targetResource"], retire)
+
+    def control(port, action, version):
+        envelope = dict(plan=plan, token=controller, version=version, digest=digest.decode())
+        return request(port, f"/migration/cutover/{action}", json.dumps(envelope), token)
+
+    status, page = request(origin, "/outbox/export", json.dumps(dict(after=None, limit=1)), token)
+    expect(status, 200)
+    batch = dict(plan=plan, token=controller, id="query-page", expectedVersion=0, cursor=0, nextCursor=1,
+                 page=json.loads(page))
+    expect(request(importer, "/migration/cutover/copy-outbox", json.dumps(batch), token)[0], 200)
+    expect(control(retire, "verify", 0), (200, b"VERIFIED"))
+    expect(control(retire, "retire-outbox", 0)[0], 200)
+    expect(control(importer, "verify", 1), (200, b"VERIFIED"))
+    status, receipt = control(importer, "activate-outbox", 1)
+    expect(status, 200)
+    expect(control(importer, "activate-outbox", 1), (200, receipt))
+
+
+def verify_dispatch(binary, migrate=False):
     with ExitStack() as stack:
-        sender_db, src = stack.enter_context(database("outbox"))
+        sender_db, src = stack.enter_context(database("outbox_migration" if migrate else "outbox"))
         receiver_db, dst = stack.enter_context(database("receiver"))
+        target_uri, target_sql = stack.enter_context(database("outbox_migration")) if migrate else (None, None)
+        target_binding = ("query-standby", 2)
         for migration in ("V034__sender_query_command_intent.sql", "V035__sender_query_dispatch.sql"):
-            src((ROOT / "neton-durable/sql/postgresql" / migration).read_text())
+            schema = (ROOT / "neton-durable/sql/postgresql" / migration).read_text()
+            src(schema)
+            if migrate:
+                target_sql(schema)
+        if migrate:
+            target_sql("UPDATE nd_outbox_writer SET resource_id=:'id',generation=2,writable=false;",
+                       id=target_binding[0])
         send_token, receive_token = (secrets.token_hex(32) for _ in range(2))
         accepted, release = threading.Event(), threading.Event()
         mismatch, allow_terminal = threading.Event(), threading.Event()
+        held_terminal, release_terminal = threading.Event(), threading.Event()
         wires, receipts = [], []
 
         def boot_receiver(worker):
@@ -190,6 +245,9 @@ def verify_dispatch(binary):
                         return
                 else:
                     expect(self.path, "/command/query")
+                    if status == 200 and migrate and allow_terminal.is_set() and not held_terminal.is_set():
+                        held_terminal.set()
+                        release_terminal.wait(8)
                     if status == 200 and not allow_terminal.is_set():
                         wrong = json.loads(payload)
                         wrong["receiptId"] = "00000000-0000-4000-8000-000000000000"
@@ -206,13 +264,14 @@ def verify_dispatch(binary):
         stack.callback(thread.join, 5)
         stack.callback(relay.shutdown)
         stack.callback(release.set)
+        stack.callback(release_terminal.set)
 
-        def boot_sender():
+        def boot_sender(uri=sender_db, binding=None):
             with patch.dict("os.environ", {"DC03_QUERY_COMMAND_ENQUEUE": "1",
                                            "DC03_QUERY_DISPATCH_URL": f"http://127.0.0.1:{relay.server_port}/command/accept",
                                            "DC03_QUERY_DISPATCH_LOOKUP": f"http://127.0.0.1:{relay.server_port}/command/query",
                                            "DC03_QUERY_COMMAND_TOKEN": receive_token}):
-                return start(stack, binary, "outbox", sender_db, send_token)
+                return start(stack, binary, "outbox", uri, send_token, outbox_drain=migrate, outbox_binding=binding)
 
         sender, sender_port = boot_sender()
         deadline = int(src("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint+600;"))
@@ -231,7 +290,7 @@ def verify_dispatch(binary):
         sender.wait(timeout=5)
         release.set()
         src("UPDATE nd_result_target SET query_dispatch=jsonb_set(query_dispatch,'{leaseUntil}','0');")
-        boot_sender()
+        _, source_port = boot_sender()
         wait_for(lambda: src("SELECT query_dispatch->>'state',query_dispatch->>'attempts',query_dispatch->>'receiptId' "
                              "FROM nd_result_target;"), lambda value: value == f"HANDED_OFF|2|{receipts[0]}",
                  "same receipt acquired by restarted sender")
@@ -250,11 +309,28 @@ def verify_dispatch(binary):
                  lambda value: value == "t", "mismatched poll discarded")
         expect(src("SELECT count(*) FROM nd_remote_result;"), "0")
         allow_terminal.set()
-        wait_for(lambda: src("SELECT receipt_id::text,state FROM nd_remote_result;"),
+        if migrate:
+            expect(held_terminal.wait(8), True)
+            expect(request(source_port, "/outbox/drain", "10000", send_token)[0], 200)
+            expect(request(source_port, "/outbox/freeze", "", send_token), (200, b"false"))
+            src("UPDATE nd_outbox_writer SET drain_deadline=clock_timestamp()-interval '1 second';")
+            expect(request(source_port, "/outbox/freeze", "", send_token), (200, b"true"))
+            expect(src("SELECT query_dispatch->>'state',query_dispatch->>'receiptId',query_dispatch->>'token' IS NULL "
+                       "FROM nd_result_target;"), f"HANDED_OFF|{receipts[0]}|t")
+            release_terminal.set()
+            cutover_query(stack, binary, sender_db, target_uri, src, target_sql, source_port, send_token, target_binding)
+            boot_sender(target_uri, target_binding)
+        authoritative = target_sql if migrate else src
+        wait_for(lambda: authoritative("SELECT receipt_id::text,state FROM nd_remote_result;"),
                  lambda value: value == f"{receipts[0]}|SUCCEEDED", "automatic authoritative result settlement")
         expect(wires, [wires[0], wires[0]])
         expect(dst("SELECT balance,applies FROM ledger;"), "7|1")
-        print("DC-30 QUERY worker PASS: lost ACK restart, matched handoff, then one automatic settlement without resend")
+        if migrate:
+            expect(src("SELECT count(*) FROM nd_remote_result;"), "0")
+            expect(src("SELECT writable FROM nd_outbox_writer;"), "f")
+            print("DC-41 QUERY lease PASS: active lookup blocks freeze; only the activated writer settles without resend")
+        else:
+            print("DC-30 QUERY worker PASS: lost ACK restart, matched handoff, then one automatic settlement without resend")
 
 
 if __name__ == "__main__":
@@ -262,3 +338,4 @@ if __name__ == "__main__":
     run(executable)
     verify_intent(executable)
     verify_dispatch(executable)
+    verify_dispatch(executable, migrate=True)
