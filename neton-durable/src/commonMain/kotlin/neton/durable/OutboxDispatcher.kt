@@ -186,8 +186,8 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
               AND o.message_id=CAST(:message AS uuid) AND o.lease_token=CAST(:token AS uuid)
         """.trimIndent(), binding + key).singleOrNull()?.long("millis") ?: return true
         val permitted = (budget - beforeAuthorization.elapsedNow().inWholeMilliseconds).coerceAtMost(sendMillis)
-        if (permitted <= 0) return true
-        val ack = withTimeoutOrNull(permitted) {
+        // A claim can cross the send cutoff before I/O starts. Still settle the owned lease below.
+        val ack = if (permitted <= 0) null else withTimeoutOrNull(permitted) {
             val trace = claim.trace
             if (trace == null) transport.deliver(claim.event)
             else withContext(trace) { transport.deliver(claim.event) }

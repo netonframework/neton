@@ -249,6 +249,44 @@ def run_case(binary, manual_first):
                                      [(command, applied), (missing, conflict)])
 
 
+def expiry_between_claim_and_send(binary):
+    with ExitStack() as stack:
+        uri, sql = stack.enter_context(database("outbox"))
+        receiver_uri, ledger = stack.enter_context(database("receiver"))
+        auth = secrets.token_hex(32)
+        _, receiver = start(stack, binary, "receiver", receiver_uri, auth)
+        _, submission = start(stack, binary, "outbox", uri, auth)
+        sql("""
+            CREATE FUNCTION hold_claim_through_expiry() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                PERFORM pg_sleep(GREATEST(0, extract(epoch FROM to_timestamp(NEW.accept_until)-clock_timestamp())));
+                RETURN NEW;
+            END; $$;
+            CREATE TRIGGER hold_claim_through_expiry AFTER UPDATE ON nd_outbox
+                FOR EACH ROW WHEN (OLD.delivery_state = 'READY' AND NEW.delivery_state = 'LEASED')
+                EXECUTE FUNCTION hold_claim_through_expiry();
+        """)
+        expires = int(sql("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint+6;"))
+        body = json.dumps(dict(key="expiry-before-send", payload="7", deadline=expires, retentionDeadline=expires+3600))
+        status, operation = request(submission, "/outbox/submit", body, auth)
+        expect(status, 200)
+        start(stack, binary, "outbox", uri, auth, receiver, outbox_drain=True)
+        deadline = time.monotonic() + 12
+        while True:
+            row = sql("""
+                SELECT delivery_state, attempts, receipt_id IS NULL, lease_token IS NULL,
+                       lease_until IS NULL, COALESCE(last_outcome,'-')
+                FROM nd_outbox WHERE operation_id=:'id';
+            """, id=operation.decode())
+            if row == "QUARANTINED|1|t|t|t|UNCONFIRMED":
+                break
+            if time.monotonic() >= deadline:
+                raise AssertionError(f"claim crossing dispatch deadline was not settled: {row}")
+            time.sleep(.025)
+        expect(ledger("SELECT balance,applies FROM ledger;"), "0|0")
+        print("DC-17 Outbox PASS: a claim crossing the send deadline clears its owned lease without confirming delivery")
+
+
 def expired_delivery_window(binary):
     with ExitStack() as stack:
         uri, sql = stack.enter_context(database("outbox"))
@@ -511,6 +549,7 @@ def expired_delivery_window(binary):
 
 
 def run(binary):
+    expiry_between_claim_and_send(binary)
     run_case(binary, manual_first=True)
     run_case(binary, manual_first=False)
     expired_delivery_window(binary)
