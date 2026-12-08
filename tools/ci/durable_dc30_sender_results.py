@@ -12,7 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
-from durable_dc03 import _hold_fixture_lock, database, expect, hold_table, request, start, stop
+from durable_dc03 import ROOT, _hold_fixture_lock, database, expect, hold_table, request, start, stop
 from durable_outbox_copy import wait_for
 
 
@@ -27,6 +27,8 @@ def run(binary):
         token = secrets.token_hex(32)
         push_tokens = {name: secrets.token_hex(32) for name in ("ledger", "audit")}
         bindings = (("results-origin", 1), ("results-standby", 2))
+        intent_schema = (ROOT / "neton-durable/sql/postgresql/V034__sender_query_command_intent.sql").read_text()
+        src(intent_schema)
         for sql, binding, opened in ((src, bindings[0], "true"), (dst, bindings[1], "false")):
             sql("UPDATE nd_outbox_writer SET resource_id=:'resource', generation=:'epoch', writable=:'opened';",
                 resource=binding[0], epoch=binding[1], opened=opened)
@@ -61,7 +63,8 @@ def run(binary):
             }
             with patch.dict("os.environ", {
                 f"DC03_RESULT_PEER_{name.upper()}": f"http://127.0.0.1:{relay.server_port}" for name in push_tokens
-            } | {f"DC03_RESULT_PUSH_TOKEN_{name.upper()}": proof for name, proof in push_tokens.items()} | outbound):
+            } | {f"DC03_RESULT_PUSH_TOKEN_{name.upper()}": proof for name, proof in push_tokens.items()}
+                | {"DC03_QUERY_COMMAND_ENQUEUE": "1"} | outbound):
                 return start(stack, binary, "outbox", uri, token, outbox_drain=True, outbox_binding=binding)
 
         def call(port, route, value):
@@ -160,6 +163,18 @@ def run(binary):
         status, payload = call(origin, "/outbox/await-result", dict(operationId=none.decode()))
         expect(status, 200)
         expect(json.loads(payload)["type"].rsplit(".", 1)[-1], "ResultNotRequested")
+        command_digest = hashlib.sha256(b'["neton-command-query-v1", "credit", 1, "7"]').hexdigest()
+        intents = [
+            dict(identity=dict(protocolVersion=1, namespace="dc03-command", tenant="local", source="orders",
+                               target=name, messageId=f"migrate-{name}", invocationId="migrate-query", requestDigest=command_digest),
+                 operationType="credit", schemaVersion=1, acceptUntil=expiry, payload="7", kind="COMMAND", replyMode="QUERY")
+            for name in ("audit", "ledger")
+        ]
+        intent_input = dict(key="migrating-query", commands=intents, retentionUntil=expiry + 600)
+        status, intent_id = call(origin, "/outbox/query-commands", intent_input)
+        expect(status, 200)
+        saved_wires = src("SELECT json_agg(query_wire ORDER BY target_id) FROM nd_result_target WHERE query_wire IS NOT NULL;")
+        expect([json.loads(wire) for wire in json.loads(saved_wires)], intents)
         expect(request(origin, "/outbox/drain", "1000", token)[0], 200)
         expect(request(origin, "/outbox/freeze", "", token), (200, b"true"))
         reconcile(origin, "ledger", "UNKNOWN")
@@ -200,7 +215,9 @@ def run(binary):
 
         first = export(None)
         second = export(first["last"])
-        expect(second["last"], "s:" + operation)
+        third = export(second["last"])
+        intent_cursor = "s:" + intent_id.decode()
+        expect({second["last"], third["last"]}, {"s:" + operation, intent_cursor})
 
         def copy(port, index, page):
             return call(port, "/migration/cutover/copy-outbox", dict(plan=plan, token=controller, id=f"page-{index}",
@@ -219,15 +236,25 @@ def run(binary):
         expect(control(dest_control, "verify", 1), (200, b"VERIFIED"))
         expect(control(dest_control, "activate-outbox", 1), (409, b"CONFLICT"))
         expect(dst("SELECT writable FROM nd_outbox_writer;"), "f")
-        expect(copy(dest_control, 1, second)[0], 200)
-        expect(control(dest_control, "verify", 2), (200, b"VERIFIED"))
-        status, activation = control(dest_control, "activate-outbox", 2)
+        for index, page in enumerate((second, third), start=1):
+            if page["last"] == intent_cursor:
+                before_fail = dst("SELECT cursor_pos,manifest_version FROM nd_migration_control;")
+                expect(copy(dest_control, index, page), (409, b"CONFLICT"))
+                expect(dst("SELECT cursor_pos,manifest_version FROM nd_migration_control;"), before_fail)
+                expect(dst("SELECT count(*) FROM nd_submission WHERE submission_key='migrating-query';"), "0")
+                expect(dst("SELECT count(*) FROM nd_migration_batch WHERE batch_id=:'id';", id=f"page-{index}"), "0")
+                dst(intent_schema)
+            expect(copy(dest_control, index, page)[0], 200)
+        expect(control(dest_control, "verify", 3), (200, b"VERIFIED"))
+        status, activation = control(dest_control, "activate-outbox", 3)
         expect(status, 200)
-        expect(control(dest_control, "activate-outbox", 2), (200, activation))
+        expect(control(dest_control, "activate-outbox", 3), (200, activation))
 
         worker, destination = observer(target, bindings[1])
         expect(view(destination), before)
         expect(result(destination, "register", register), (200, raw))
+        expect(call(destination, "/outbox/query-commands", intent_input), (200, intent_id))
+        expect(dst("SELECT json_agg(query_wire ORDER BY target_id) FROM nd_result_target WHERE query_wire IS NOT NULL;"), saved_wires)
         mode = "drop"
         wires = []
 
