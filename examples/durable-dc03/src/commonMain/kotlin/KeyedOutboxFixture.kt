@@ -43,6 +43,7 @@ import neton.durable.OutboxTransport
 import neton.durable.OutboxWriter
 import neton.durable.OutboxWriterUnavailable
 import neton.durable.RestoredOutboxReconciliation
+import neton.durable.SenderTargetResults
 import neton.durable.Submission
 import neton.durable.SubmissionConflict
 import neton.durable.SubmissionExpired
@@ -139,8 +140,11 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
         .map { OutboxFanOutTarget(it, "notifications") }
     val drainFixture = getEnv("DC03_OUTBOX_DRAIN") == "1"
     val witness = if (drainFixture && peerUrl != null) OutboxRelayWitness(db) else null
-    val httpClient = (peerUrl ?: lookupUrl)?.let { HttpClient.create {} }
-    val httpTransport = httpClient?.let {
+    val resultPeers = listOf("ledger", "audit").mapNotNull { name ->
+        getEnv("DC03_RESULT_PEER_${name.uppercase()}")?.let { name to it }
+    }.toMap()
+    val httpClient = if (peerUrl != null || lookupUrl != null || resultPeers.isNotEmpty()) HttpClient.create {} else null
+    val httpTransport = httpClient?.takeIf { peerUrl != null || lookupUrl != null }?.let {
         NetonHttpOutboxTransport(it, targets.associate { target ->
             OutboxHttpRoute(target.destination, target.targetId) to
                 OutboxHttpPeer(checkNotNull(peerUrl ?: lookupUrl), auth, lookupUrl,
@@ -178,6 +182,8 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
         }
         routing {
             get("/ready") { it.response.text("outbox") }
+            if (resultPeers.isNotEmpty()) senderResultFixture(
+                SenderTargetResults(db, OutboxScope("dc03", "local", "orders"), writer), checkNotNull(httpClient), auth, resultPeers)
             if (fanOut != null) post("/outbox/submit-fanout") { ctx ->
                 if (ctx.request.headers["Authorization"] != auth) {
                     ctx.response.status = HttpStatus.UNAUTHORIZED

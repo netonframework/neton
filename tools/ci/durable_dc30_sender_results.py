@@ -1,0 +1,223 @@
+"""DC-30 sender observations against real Neton HTTP peers and PostgreSQL cutover."""
+
+import argparse
+import hashlib
+import json
+import secrets
+import threading
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from unittest.mock import patch
+
+from durable_dc03 import database, expect, hold_table, request, start, stop
+from durable_outbox_copy import wait_for
+
+
+def run(binary):
+    with ExitStack() as stack:
+        source, src = stack.enter_context(database("outbox_migration"))
+        target, dst = stack.enter_context(database("outbox_migration"))
+        ledger, ledger_sql = stack.enter_context(database("receiver"))
+        audit, audit_sql = stack.enter_context(database("receiver"))
+        peers = {}
+        overrides = {}
+        token = secrets.token_hex(32)
+        bindings = (("results-origin", 1), ("results-standby", 2))
+        for sql, binding, opened in ((src, bindings[0], "true"), (dst, bindings[1], "false")):
+            sql("UPDATE nd_outbox_writer SET resource_id=:'resource', generation=:'epoch', writable=:'opened';",
+                resource=binding[0], epoch=binding[1], opened=opened)
+        for sql in (ledger_sql, audit_sql):
+            sql("CREATE TABLE receipt_gate(id integer PRIMARY KEY); INSERT INTO receipt_gate VALUES (1);")
+
+        class ResultRelay(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_POST(self):
+                expect(self.path, "/async/result")
+                expect(self.headers["Authorization"], "Bearer " + token)
+                body = self.rfile.read(int(self.headers["Content-Length"]))
+                receiver = json.loads(body)["identity"]["target"]
+                actual = request(peers[receiver], self.path, body, token)
+                status, reply = overrides.get(receiver, actual)
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(reply)))
+                self.end_headers()
+                self.wfile.write(reply)
+
+        relay = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), ResultRelay))
+        thread = threading.Thread(target=relay.serve_forever, daemon=True)
+        thread.start()
+        stack.callback(thread.join, 5)
+        stack.callback(relay.shutdown)
+
+        def observer(uri, binding):
+            with patch.dict("os.environ", {f"DC03_RESULT_PEER_{name}": f"http://127.0.0.1:{relay.server_port}"
+                                          for name in ("LEDGER", "AUDIT")}):
+                return start(stack, binary, "outbox", uri, token, outbox_drain=True, outbox_binding=binding)
+
+        def call(port, route, value):
+            return request(port, route, json.dumps(value), token)
+
+        def result(port, op, value):
+            return call(port, "/outbox/results/" + op, value)
+
+        def view(port, kind="Found"):
+            status, body = result(port, "status", q)
+            expect(status, 200)
+            decoded = json.loads(body)
+            expect(decoded.pop("type").rsplit(".", 1)[-1], kind)
+            return decoded
+
+        _, origin = observer(source, bindings[0])
+        expiry = int(src("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint+600;"))
+        invocation = "same-command-for-two-targets"
+        envelopes = {}
+        for name, amount in (("ledger", 7), ("audit", 13)):
+            identity = dict(protocolVersion=1, namespace="dc03", tenant="local", source="orders",
+                            target=name, messageId="externally-dispatched", invocationId=invocation,
+                            requestDigest=hashlib.sha256(f"credit:v1:{amount}".encode()).hexdigest())
+            envelopes[name] = dict(identity=identity, amount=amount, expiresAt=expiry)
+        register = dict(key="original", retentionUntil=expiry + 600,
+                        targets=[dict(identity=e["identity"], acceptUntil=expiry) for e in envelopes.values()])
+        expect(request(origin, "/outbox/results/register", json.dumps(register))[0], 401)
+        status, raw = result(origin, "register", register)
+        expect(status, 200)
+        operation = raw.decode()
+        q = dict(operationId=operation)
+        expect(result(origin, "register", dict(register, targets=register["targets"][::-1])), (200, raw))
+        expect(result(origin, "register", dict(register, targets=register["targets"][:1]))[0], 409)
+        expect(src("SELECT count(*) FROM nd_outbox;"), "0")
+        expect([item.get("terminal") for item in view(origin)["targets"]], [None, None])
+
+        def reconcile(port, name, outcome):
+            expect(result(port, "reconcile", dict(q, target=name)), (200, outcome.encode()))
+
+        def read_remote(name, code):
+            _, body = wait_for(lambda: call(peers[name], "/async/result", envelopes[name]),
+                               lambda pair: pair[0] == code, f"{name} receipt")
+            return body
+
+        with hold_table(ledger_sql, "receipt_gate") as reached:
+            _, peers["ledger"] = start(stack, binary, "receiver", ledger, token, target="ledger", async_inbox=True)
+            reached(1)
+            _, peers["audit"] = start(stack, binary, "receiver", audit, token, target="audit",
+                                      async_inbox=True, async_reject=True)
+            expect(call(peers["ledger"], "/async/accept", envelopes["ledger"])[0], 202)
+            pending = read_remote("ledger", 202)
+            reconcile(origin, "ledger", "NON_TERMINAL")
+            expect(src("SELECT count(*) FROM nd_remote_result;"), "0")
+            expect(call(peers["audit"], "/async/accept", envelopes["audit"])[0], 202)
+            failure = read_remote("audit", 200)
+            expect(json.loads(failure)["state"], "FAILED")
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                audit_query = dict(q, target="audit")
+                attempts = [pool.submit(result, origin, "reconcile", audit_query) for _ in range(2)]
+                expect(sorted(attempt.result() for attempt in attempts), [(200, b"ALREADY_APPLIED"), (200, b"APPLIED")])
+            reconcile(origin, "audit", "ALREADY_APPLIED")
+            overrides["ledger"] = (200, failure)
+            reconcile(origin, "ledger", "CONFLICT")
+            del overrides["ledger"]
+            before = view(origin)
+            expect([item["terminal"]["state"] if item.get("terminal") else None for item in before["targets"]],
+                   ["FAILED", None])
+        success = read_remote("ledger", 200)
+        expect(json.loads(success)["state"], "SUCCEEDED")
+        expect(ledger_sql("SELECT balance,applies FROM ledger;"), "7|1")
+        expect(audit_sql("SELECT balance,applies FROM ledger;"), "0|0")
+
+        status, none = call(origin, "/outbox/submit", dict(key="event-none", payload="9", deadline=expiry))
+        expect(status, 200)
+        status, payload = call(origin, "/outbox/await-result", dict(operationId=none.decode()))
+        expect(status, 200)
+        expect(json.loads(payload)["type"].rsplit(".", 1)[-1], "ResultNotRequested")
+        expect(request(origin, "/outbox/drain", "1000", token)[0], 200)
+        expect(request(origin, "/outbox/freeze", "", token), (200, b"true"))
+        reconcile(origin, "ledger", "UNKNOWN")
+        expect(src("SELECT count(*) FROM nd_remote_result;"), "1")
+
+        result_code, frozen = request(origin, "/outbox/manifest", "", token)
+        expect(result_code, 200)
+        digest = frozen.decode()
+        plan = dict(migration="sender-results-copy", sourceResource=bindings[0][0], sourceEpoch=bindings[0][1],
+                    targetResource=bindings[1][0], targetIncarnation=str(uuid.uuid4()), targetEpoch=bindings[1][1],
+                    sourceSnapshotDigest=digest, outboxManaged=True)
+        plan["planDigest"] = hashlib.sha256(json.dumps(plan, sort_keys=True).encode()).hexdigest()
+        controller = "controller"
+        for sql, binding in ((src, bindings[0]), (dst, bindings[1])):
+            sql("""
+                INSERT INTO nd_migration_control(resource_id,migration_id,plan_digest,controller_token,controller_until,phase)
+                VALUES (:'local',:'migration',:'planDigest',:'token',clock_timestamp()+interval '1 hour','FROZEN');
+                INSERT INTO nd_migration_cutover(resource_id,migration_id,source_resource,source_epoch,target_resource,
+                    target_incarnation,target_epoch,source_snapshot_digest,outbox_managed)
+                VALUES (:'local',:'migration',:'sourceResource',:'sourceEpoch',:'targetResource',
+                    :'targetIncarnation',:'targetEpoch',:'sourceSnapshotDigest',true);
+            """, local=binding[0], token=controller, **plan)
+
+        def migration(uri, binding, peer=None):
+            config = {"RESOURCE": binding[0]}
+            if peer is not None:
+                config["PEER"] = f"http://127.0.0.1:{peer}"
+            return start(stack, binary, "migration", uri, token, cutover=config)
+
+        def control(port, op, version):
+            return call(port, "/migration/cutover/" + op, dict(plan=plan, token=controller, version=version, digest=digest))
+
+        def export(after):
+            status, page = call(origin, "/outbox/export", dict(after=after, limit=1))
+            expect(status, 200)
+            return json.loads(page)
+
+        first = export(None)
+        second = export(first["last"])
+        expect(second["last"], "s:" + operation)
+
+        def copy(port, index, page):
+            return call(port, "/migration/cutover/copy-outbox", dict(plan=plan, token=controller, id=f"page-{index}",
+                        expectedVersion=index, cursor=index, nextCursor=index + 1, page=page))
+
+        _, reserve = migration(target, bindings[1])
+        _, source_control = migration(source, bindings[0], reserve)
+        importer, dest_control = migration(target, bindings[1], source_control)
+        status, checkpoint = copy(dest_control, 0, first)
+        expect(status, 200)
+        stop(importer)
+        _, dest_control = migration(target, bindings[1], source_control)
+        expect(copy(dest_control, 0, first), (200, checkpoint))
+        expect(control(source_control, "verify", 0), (200, b"VERIFIED"))
+        expect(control(source_control, "retire-outbox", 0)[0], 200)
+        expect(control(dest_control, "verify", 1), (200, b"VERIFIED"))
+        expect(control(dest_control, "activate-outbox", 1), (409, b"CONFLICT"))
+        expect(dst("SELECT writable FROM nd_outbox_writer;"), "f")
+        expect(copy(dest_control, 1, second)[0], 200)
+        expect(control(dest_control, "verify", 2), (200, b"VERIFIED"))
+        status, activation = control(dest_control, "activate-outbox", 2)
+        expect(status, 200)
+        expect(control(dest_control, "activate-outbox", 2), (200, activation))
+
+        worker, destination = observer(target, bindings[1])
+        expect(view(destination), before)
+        expect(result(destination, "register", register), (200, raw))
+        reconcile(destination, "ledger", "APPLIED")
+        stop(worker)
+        _, destination = observer(target, bindings[1])
+        reconcile(destination, "ledger", "ALREADY_APPLIED")
+        overrides["ledger"] = (202, pending)
+        reconcile(destination, "ledger", "NON_TERMINAL")
+        overrides["ledger"] = (200, json.dumps(dict(json.loads(success), result="different")).encode())
+        reconcile(destination, "ledger", "CONFLICT")
+        after = view(destination)["targets"]
+        expect(after[0], before["targets"][0])
+        expect(after[1]["terminal"], json.loads(success))
+        expect(src("SELECT count(*) FROM nd_remote_result;"), "1")
+        expect(dst("SELECT count(*) FROM nd_remote_result;"), "2")
+        print("DC-30 sender results PASS: terminal-only matching, original key, ordered independent facts, resumable cutover")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    run(parser.parse_args().binary.resolve(strict=True))

@@ -1,0 +1,249 @@
+package neton.durable
+
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonPrimitive
+import neton.database.api.DbContext
+import neton.database.api.Row
+import neton.database.sql.PostgresDialect
+import kotlin.coroutines.cancellation.CancellationException
+
+@Serializable
+data class InboxResultTarget(val identity: DeliveryIdentity, val acceptUntil: Long)
+
+sealed interface InboxTargetResult {
+    data class Observed(val receipt: AsyncInboxReceipt) : InboxTargetResult
+    data object Conflict : InboxTargetResult
+    data object Unknown : InboxTargetResult
+}
+
+@Serializable
+data class SenderTargetObservation(
+    val target: InboxResultTarget,
+    val terminal: AsyncInboxReceipt?,
+    val observedAtEpochMillis: Long?,
+)
+
+@Serializable
+sealed interface SenderResultPlanStatus {
+    @Serializable data class Found(val targets: List<SenderTargetObservation>) : SenderResultPlanStatus
+    @Serializable data object NotFound : SenderResultPlanStatus
+    @Serializable data object Expired : SenderResultPlanStatus
+    @Serializable data object Unknown : SenderResultPlanStatus
+    @Serializable data object Forbidden : SenderResultPlanStatus
+}
+
+enum class SenderResultReconciliation { APPLIED, ALREADY_APPLIED, CONFLICT, NON_TERMINAL, UNKNOWN, EXPIRED, FORBIDDEN }
+
+/**
+ * Query-only result observation for externally managed commands on the authoritative Outbox writer.
+ * Register trusted original identities before any external send. This does not enqueue, send, wait
+ * for delivery, or guarantee recovery of an external send. Use the same scope and key to recover
+ * registration after an ambiguous commit. Only the Async Inbox v1 immutable terminal profile is supported.
+ * This bounded profile reserves at most 64 plans per writer database. Expiry hides results but
+ * keeps the original identities reserved. This profile does not compact observed result bodies.
+ */
+class SenderTargetResults(private val db: DbContext, private val scope: OutboxScope, writer: OutboxWriter) {
+    init { require(db.dialect is PostgresDialect) }
+    private val bridge = DurableTransactionBridge(db, writer)
+    private val args = mapOf("ns" to scope.namespace, "tenant" to scope.tenant, "caller" to scope.caller)
+
+    /** Trusted application configuration only; never reserve targets from an untrusted callback. */
+    suspend fun register(key: String, targets: List<InboxResultTarget>, retentionUntil: Long): SubmissionReceipt {
+        require(boundedKey(key) && targets.size in 1..16 && retentionUntil in 1..253_402_300_799L)
+        val fixed = targets.sortedBy { it.identity.target }
+        val invocation = fixed.first().identity.invocationId
+        require(fixed.zipWithNext().none { (a, b) -> a.identity.target == b.identity.target })
+        require(boundedKey(invocation) && fixed.all { (id, deadline) ->
+            id.protocolVersion == 1 && id.namespace == scope.namespace && id.tenant == scope.tenant &&
+                id.source == scope.caller && id.invocationId == invocation && boundedKey(id.target) &&
+                boundedKey(id.messageId) && inboxHash(id.requestDigest) && deadline in 1..retentionUntil
+        })
+        val input = JsonArray(listOf(JsonPrimitive("neton-sender-query-v1"), JsonPrimitive(invocation),
+            JsonPrimitive(retentionUntil)) + fixed.map { (id, deadline) ->
+            JsonArray(listOf(JsonPrimitive(id.target), JsonPrimitive(id.messageId), JsonPrimitive(id.requestDigest),
+                JsonPrimitive(deadline)))
+        }).toString()
+        return bridge.standalone(write = true) {
+            val keyArgs = args + mapOf("key" to key, "input" to input)
+            val existing = fetchAll("""
+                SELECT operation_id::text AS id,request_digest=$DIGEST AS matches,
+                    retention_until<=extract(epoch FROM clock_timestamp()) AS expired,
+                    EXISTS (SELECT 1 FROM nd_result_plan p WHERE p.operation_id=nd_submission.operation_id) AS planned
+                FROM nd_submission WHERE $SCOPE AND submission_key=:key
+            """.trimIndent(), keyArgs).singleOrNull()
+            if (existing != null) {
+                val id = existing.string("id")
+                if (!existing.boolean("matches") || !existing.boolean("planned")) throw SubmissionConflict()
+                if (existing.boolean("expired")) throw SubmissionExpired()
+                return@standalone SubmissionReceipt(id)
+            }
+            if (fetchAll("SELECT 1 FROM nd_result_plan WHERE $SCOPE AND invocation_id=:inv",
+                    args + ("inv" to invocation)).isNotEmpty())
+                throw SubmissionConflict()
+            // The receiver's message key does not include invocation. Another plan cannot reuse it.
+            for ((target, _) in fixed) {
+                if (fetchAll("""
+                    SELECT 1 FROM nd_result_plan JOIN nd_result_target USING (operation_id)
+                    WHERE $SCOPE AND target_id=:target AND message_id=:message
+                """.trimIndent(), args + mapOf("target" to target.target, "message" to target.messageId)).isNotEmpty())
+                    throw SubmissionConflict()
+            }
+            val id = fetchAll("""
+                INSERT INTO nd_submission(namespace,tenant,caller_scope,submission_key,request_digest,retention_until)
+                SELECT :ns,:tenant,:caller,:key,$DIGEST,:retain
+                FROM (SELECT extract(epoch FROM clock_timestamp()) AS now) t
+                WHERE :accept>now AND :retain<=now+2592000
+                  AND (SELECT count(*) FROM nd_submission)<4096 AND (SELECT count(*) FROM nd_result_plan)<64
+                RETURNING operation_id::text AS id
+            """.trimIndent(), keyArgs + mapOf("retain" to retentionUntil, "accept" to fixed.minOf { it.acceptUntil }))
+                .singleOrNull()?.string("id") ?: throw OutboxAdmissionRejected()
+            check(execute("""
+                INSERT INTO nd_result_plan(operation_id,namespace,tenant,caller_scope,invocation_id)
+                VALUES ($OP,:ns,:tenant,:caller,:inv)
+            """.trimIndent(), args + mapOf("id" to id, "inv" to invocation)) == 1L)
+            for ((target, deadline) in fixed) {
+                check(execute("""
+                    INSERT INTO nd_result_target(operation_id,target_id,message_id,request_digest,accept_until)
+                    VALUES ($OP,:target,:message,:digest,:accept)
+                """.trimIndent(), mapOf("id" to id, "target" to target.target, "message" to target.messageId,
+                    "digest" to target.requestDigest, "accept" to deadline)) == 1L)
+            }
+            SubmissionReceipt(id)
+        }
+    }
+
+    /** One SQL snapshot of the fixed local plan and all previously recorded terminals. */
+    suspend fun status(operationId: String, access: OutboxReadAccess): SenderResultPlanStatus {
+        boundary(operationId)
+        if (!access.allowed(scope, operationId)) return SenderResultPlanStatus.Forbidden
+        val value = uncertain(SenderResultPlanStatus.Unknown) {
+            bridge.standalone(write = false) { readPlan(operationId) }
+        }
+        return if (access.allowed(scope, operationId)) value else SenderResultPlanStatus.Forbidden
+    }
+
+    /**
+     * [readTrusted] must use the authenticated, preconfigured peer for the original target and query
+     * its authoritative Async Inbox with the supplied identity and deadline. It must never deliver.
+     * Transport and authorization run outside the transaction. Missing or pending evidence never
+     * establishes a terminal or authorizes a resend; storage failure is ambiguous.
+     */
+    suspend fun reconcile(operationId: String, targetId: String, access: OutboxReadAccess,
+        readTrusted: suspend (InboxResultTarget) -> InboxTargetResult): SenderResultReconciliation {
+        require(boundedKey(targetId))
+        val expected = when (val plan = status(operationId, access)) {
+            is SenderResultPlanStatus.Found -> requireNotNull(plan.targets.firstOrNull {
+                it.target.identity.target == targetId
+            }) { "Target was not selected for this operation" }.target
+            SenderResultPlanStatus.Expired -> return SenderResultReconciliation.EXPIRED
+            SenderResultPlanStatus.Forbidden -> return SenderResultReconciliation.FORBIDDEN
+            else -> return SenderResultReconciliation.UNKNOWN
+        }
+        val proof = uncertain(InboxTargetResult.Unknown) {
+            withTimeoutOrNull(5_000) { readTrusted(expected) } ?: InboxTargetResult.Unknown
+        }
+        if (!access.allowed(scope, operationId)) return SenderResultReconciliation.FORBIDDEN
+        if (proof == InboxTargetResult.Conflict) return SenderResultReconciliation.CONFLICT
+        val receipt = (proof as? InboxTargetResult.Observed)?.receipt ?: return SenderResultReconciliation.UNKNOWN
+        if (!receipt.validFor(expected.identity)) return SenderResultReconciliation.CONFLICT
+        if (receipt.state == AsyncInboxState.RECEIVED) return SenderResultReconciliation.NON_TERMINAL
+
+        return uncertain(SenderResultReconciliation.UNKNOWN) {
+            bridge.settleEvidence {
+                val id = mapOf("id" to operationId, "target" to targetId)
+                val locked = fetchAll("""
+                    SELECT 1 FROM nd_result_target WHERE operation_id=$OP AND target_id=:target FOR UPDATE
+                """.trimIndent(), id).isNotEmpty()
+                if (!locked) return@settleEvidence SenderResultReconciliation.UNKNOWN
+                // Take a fresh snapshot after any lock wait; no candidate may win past retention.
+                when (val plan = readPlan(operationId)) {
+                    SenderResultPlanStatus.Expired -> return@settleEvidence SenderResultReconciliation.EXPIRED
+                    is SenderResultPlanStatus.Found -> {
+                        val saved = plan.targets.firstOrNull { it.target.identity.target == targetId }
+                        if (saved?.target != expected) return@settleEvidence SenderResultReconciliation.CONFLICT
+                        if (saved.terminal != null) return@settleEvidence if (saved.terminal == receipt)
+                            SenderResultReconciliation.ALREADY_APPLIED else SenderResultReconciliation.CONFLICT
+                    }
+                    else -> return@settleEvidence SenderResultReconciliation.UNKNOWN
+                }
+                val inserted = execute("""
+                    INSERT INTO nd_remote_result(operation_id,target_id,receipt_id,result_version,state,result,rejection)
+                    SELECT $OP,:target,CAST(CAST(:receipt AS text) AS uuid),1,:state,CAST(:result AS text),CAST(:rejection AS text)
+                    WHERE EXISTS (SELECT 1 FROM nd_submission WHERE operation_id=$OP
+                        AND retention_until>extract(epoch FROM clock_timestamp()) AND NOT details_compacted)
+                      AND EXISTS (SELECT 1 FROM nd_outbox_writer WHERE singleton AND writable
+                        AND (drain_deadline IS NULL OR drain_deadline>clock_timestamp()))
+                    ON CONFLICT (operation_id,target_id) DO NOTHING
+                """.trimIndent(), id + mapOf("receipt" to receipt.receiptId, "state" to receipt.state.name,
+                    "result" to receipt.result, "rejection" to receipt.rejection))
+                if (inserted == 1L) SenderResultReconciliation.APPLIED
+                else SenderResultReconciliation.UNKNOWN
+            }
+        }
+    }
+
+    private suspend fun DbContext.readPlan(id: String): SenderResultPlanStatus {
+        val rows = fetchAll("""
+            SELECT p.invocation_id,t.target_id,t.message_id,t.request_digest,t.accept_until,
+              (s.details_compacted OR s.retention_until<=extract(epoch FROM statement_timestamp())) AS expired,
+              r.receipt_id::text AS receipt_id,r.state,r.result,r.rejection,
+              (extract(epoch FROM r.observed_at)*1000)::bigint AS observed
+            FROM nd_submission s JOIN nd_result_plan p USING (operation_id,namespace,tenant,caller_scope)
+            JOIN nd_result_target t USING (operation_id)
+            LEFT JOIN nd_remote_result r USING (operation_id,target_id)
+            WHERE s.namespace=:ns AND s.tenant=:tenant AND s.caller_scope=:caller AND s.operation_id=$OP
+            ORDER BY t.target_id
+        """.trimIndent(), args + ("id" to id))
+        if (rows.isEmpty()) return SenderResultPlanStatus.NotFound
+        if (rows.first().boolean("expired")) return SenderResultPlanStatus.Expired
+        return SenderResultPlanStatus.Found(rows.map { it.observation() })
+    }
+
+    private fun Row.observation(): SenderTargetObservation {
+        val identity = DeliveryIdentity(1, scope.namespace, scope.tenant, scope.caller, string("target_id"),
+            string("message_id"), string("invocation_id"), string("request_digest"))
+        val terminal = stringOrNull("receipt_id")?.let {
+            AsyncInboxReceipt(identity, it, AsyncInboxState.valueOf(string("state")),
+                stringOrNull("result"), stringOrNull("rejection"))
+        }
+        return SenderTargetObservation(InboxResultTarget(identity, long("accept_until")), terminal, longOrNull("observed"))
+    }
+
+    private suspend fun boundary(id: String) {
+        require(outboxUuid.matches(id))
+        check(!db.inTransaction()) { "Sender result observation cannot join an outer transaction" }
+    }
+
+    private fun AsyncInboxReceipt.validFor(expected: DeliveryIdentity): Boolean =
+        identity == expected && outboxUuid.matches(receiptId) && when (state) {
+            AsyncInboxState.RECEIVED -> result == null && rejection == null
+            AsyncInboxState.SUCCEEDED -> rejection == null && result?.let { value ->
+                value.length <= 8_192 && '\u0000' !in value &&
+                    runCatching { value.encodeToByteArray(throwOnInvalidSequence = true).size <= 8_192 }.getOrDefault(false)
+            } == true
+            AsyncInboxState.FAILED -> result == null && rejection?.matches(rejectionCode) == true
+        }
+
+    private fun boundedKey(value: String) = value.isNotBlank() && value.length <= 128 && '\u0000' !in value &&
+        value.encodeToByteArray(throwOnInvalidSequence = true).size <= 128
+
+    private suspend fun <T> uncertain(fallback: T, block: suspend () -> T): T = try {
+        block()
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: Exception) {
+        currentCoroutineContext().ensureActive()
+        fallback
+    }
+
+    private companion object {
+        const val SCOPE = "namespace=:ns AND tenant=:tenant AND caller_scope=:caller"
+        const val OP = "CAST(CAST(:id AS text) AS uuid)"
+        const val DIGEST = "'v1:sha256:' || encode(sha256(convert_to(:input,'UTF8')),'hex')"
+        val rejectionCode = Regex("[A-Z][A-Z0-9_]{0,63}")
+    }
+}

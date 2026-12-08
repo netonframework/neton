@@ -13,7 +13,9 @@ internal object OutboxCopy {
     private const val MAX_BYTES = 2_000_000
     private val uuid = Regex("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
-    fun validateCursor(value: String?) = require(value == null || uuid.matches(value.removePrefix("r:")))
+    fun validateCursor(value: String?) = require(value == null || validId(value))
+    private fun validId(value: String) = uuid.matches(value) ||
+        (value.startsWith("r:") || value.startsWith("s:")) && uuid.matches(value.substring(2))
 
     // Never export lease tokens or depend on the session time zone.
     private val record = """
@@ -41,17 +43,34 @@ internal object OutboxCopy {
           'recovery',to_jsonb(h) || jsonb_build_object(
             'decided_at',to_char(h.decided_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"')))
         FROM nd_outbox_recovery_history h
+        UNION ALL
+        SELECT ('s:' || p.operation_id::text) COLLATE "C",jsonb_build_object(
+          'submission',to_jsonb(s), 'result_plan',to_jsonb(p), 'targets',
+          (SELECT coalesce(jsonb_agg(jsonb_build_object('target',to_jsonb(t),'terminal',
+               CASE WHEN a.receipt_id IS NOT NULL THEN to_jsonb(a) || jsonb_build_object(
+                 'observed_at',to_char(a.observed_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"')) END)
+               ORDER BY t.target_id COLLATE "C"),'[]'::jsonb)
+           FROM nd_result_target t LEFT JOIN nd_remote_result a USING (operation_id,target_id)
+           WHERE t.operation_id=p.operation_id))
+        FROM nd_result_plan p JOIN nd_submission s USING (operation_id,namespace,tenant,caller_scope)
     """.trimIndent()
     private const val intake = "FROM jsonb_array_elements(CAST(CAST(:rows AS text) AS jsonb)) WITH ORDINALITY AS x(item,ord)"
     private const val message = "item->'message'"
     private const val submission = "item->'submission'"
     private const val recovery = "item->'recovery'"
+    private const val resultPlan = "item->'result_plan'"
+    private const val targets = "item->'targets'"
+    private const val targetIntake = "CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof($targets)='array' THEN $targets ELSE '[]'::jsonb END) AS m(member)"
 
     suspend fun manifest(db: DbContext): String {
         val row = db.fetchAll("""
             SELECT count(*) AS total,count(*) FILTER (WHERE cursor LIKE 'r:%') AS history_count,
+                count(*) FILTER (WHERE cursor LIKE 's:%') AS plan_count,
                 (SELECT count(*) FROM nd_submission) AS submitted_count,
                 (SELECT count(*) FROM nd_outbox) AS outbox_count,
+                (SELECT count(*) FROM nd_result_plan) AS result_plan_count,
+                count(*) FILTER (WHERE cursor LIKE 's:%' AND
+                    coalesce(jsonb_array_length(item->'targets') BETWEEN 1 AND 16,false)=false) AS invalid_plans,
                 (SELECT count(*) $recoveryCommands) AS command_count,
                 (SELECT count(*) FROM nd_outbox_recovery_audit) AS recovery_audit_count,
                 count(*) FILTER (WHERE item->'message'->>'delivery_state'='LEASED') AS leased_count,
@@ -61,8 +80,10 @@ internal object OutboxCopy {
         """.trimIndent()).single()
         val total = row.long("total")
         val history = row.long("history_count")
+        val plans = row.long("plan_count")
         if (total > MAX_RECORDS || total - history != row.long("submitted_count") ||
-            total - history != row.long("outbox_count") || history != row.long("command_count") ||
+            total - history - plans != row.long("outbox_count") || history != row.long("command_count") ||
+            plans > 64 || plans != row.long("result_plan_count") || row.long("invalid_plans") != 0L ||
             history != row.long("recovery_audit_count") ||
             row.long("leased_count") != 0L) throw MigrationBatchConflict()
         if (db.fetchAll("""
@@ -72,6 +93,13 @@ internal object OutboxCopy {
               OR count(DISTINCT (o.namespace,o.tenant,o.caller_scope,s.request_digest,s.retention_until))<>1
             LIMIT 1
         """.trimIndent()).isNotEmpty()) throw MigrationBatchConflict()
+        if (plans > 0 && db.fetchAll("""
+            SELECT 1 FROM nd_result_plan p JOIN nd_result_target t USING (operation_id)
+            JOIN nd_submission s USING (operation_id)
+            GROUP BY p.namespace,p.tenant,p.caller_scope,t.target_id,t.message_id
+            HAVING count(*)<>1 OR bool_or(t.accept_until>s.retention_until OR s.details_compacted)
+            LIMIT 1
+        """.trimIndent()).isNotEmpty()) throw MigrationBatchConflict()
         return row.string("digest")
     }
 
@@ -79,11 +107,13 @@ internal object OutboxCopy {
         validateCursor(after)
         require(limit in 1..MAX_PAGE)
         val row = db.fetchAll("""
-            SELECT CASE WHEN octet_length(jsonb_agg(item ORDER BY cursor)::text)<=${MAX_BYTES}
-                     THEN jsonb_agg(item ORDER BY cursor)::text END AS rows,max(cursor) AS last FROM (
+            SELECT (jsonb_agg(item ORDER BY cursor) FILTER (WHERE bytes<=${MAX_BYTES}))::text AS rows,
+                max(cursor) FILTER (WHERE bytes<=${MAX_BYTES}) AS last FROM (
+              SELECT cursor,item,sum(octet_length(item::text)+2) OVER (ORDER BY cursor) AS bytes FROM (
               SELECT cursor,item FROM ($stream) records
               WHERE CAST(:after AS text) IS NULL OR cursor>CAST(:after AS text)
               ORDER BY cursor LIMIT :limit
+              ) bounded
             ) page HAVING count(*) > 0
         """.trimIndent(), mapOf("after" to after, "limit" to limit)).singleOrNull() ?: return null
         val last = row.string("last")
@@ -122,27 +152,43 @@ internal object OutboxCopy {
 
     suspend fun applyPage(db: DbContext, batch: MigrationBatch, page: OutboxCopyPage) = with(db) {
         val checkpoint = fetchAll("""
-            SELECT coalesce((SELECT 'r:' || receipt_id::text $recoveryCommands ORDER BY receipt_id DESC LIMIT 1),
+            SELECT coalesce((SELECT 's:' || operation_id::text FROM nd_result_plan ORDER BY operation_id DESC LIMIT 1),
+                (SELECT 'r:' || receipt_id::text $recoveryCommands ORDER BY receipt_id DESC LIMIT 1),
                 (SELECT message_id::text FROM nd_outbox ORDER BY message_id DESC LIMIT 1),'') AS last,
               (SELECT count(*) FROM nd_outbox) AS copied,(SELECT count(*) FROM nd_submission) AS submitted,
+              (SELECT count(*) FROM nd_result_plan) AS plans,
               (SELECT count(*) $recoveryCommands) AS history_count
         """.trimIndent()).single()
         if (checkpoint.string("last") != page.after.orEmpty() ||
-            checkpoint.long("copied") + checkpoint.long("history_count") != batch.cursor ||
-            checkpoint.long("submitted") != checkpoint.long("copied") || batch.nextCursor > MAX_RECORDS)
+            checkpoint.long("copied") + checkpoint.long("history_count") + checkpoint.long("plans") != batch.cursor ||
+            checkpoint.long("submitted") != checkpoint.long("copied") + checkpoint.long("plans") || batch.nextCursor > MAX_RECORDS)
             throw MigrationBatchConflict()
         val args = mapOf("rows" to page.rows)
         val rows = fetchAll("""
-            SELECT coalesce('r:' || ($recovery->>'receipt_id'),$message->>'message_id','') AS id,
+            SELECT coalesce('s:' || ($resultPlan->>'operation_id'),'r:' || ($recovery->>'receipt_id'),$message->>'message_id','') AS id,
               jsonb_exists(item,'recovery') AS history,
-              coalesce(CASE WHEN jsonb_exists(item,'recovery') THEN
-                NOT jsonb_exists(item,'message') AND NOT jsonb_exists(item,'submission')
+              jsonb_exists(item,'result_plan') AS planned,
+              coalesce(CASE WHEN jsonb_exists(item,'result_plan') THEN
+                NOT jsonb_exists(item,'message') AND NOT jsonb_exists(item,'recovery')
+                AND jsonb_typeof($submission)='object' AND $submission->>'operation_id'=$resultPlan->>'operation_id'
+                AND NOT ($submission->>'details_compacted')::boolean
+                AND jsonb_array_length($targets) BETWEEN 1 AND 16
+                AND NOT EXISTS (
+                  SELECT 1 FROM jsonb_array_elements($targets) AS members(member)
+                  WHERE ((member->'target'->>'operation_id')=$resultPlan->>'operation_id'
+                    AND (member->'target'->>'accept_until')::bigint<=($submission->>'retention_until')::bigint
+                    AND (member->'terminal'='null'::jsonb OR
+                        (member->'terminal'->>'operation_id')=$resultPlan->>'operation_id'
+                        AND (member->'terminal'->>'target_id')=(member->'target'->>'target_id'))) IS NOT TRUE
+                )
+              WHEN jsonb_exists(item,'recovery') THEN
+                NOT jsonb_exists(item,'message') AND NOT jsonb_exists(item,'submission') AND NOT jsonb_exists(item,'targets')
                 AND $recovery->>'scope'='$outboxRecoveryCommandScope'
                 AND $recovery->>'outcome' IN ('APPLIED','CONFLICT')
                 AND $recovery->>'digest' ~ '^[0-9a-f]{64}$'
                 AND length($recovery->>'actor') BETWEEN 1 AND 128
                 AND length($recovery->>'command_id') BETWEEN 1 AND 128
-              ELSE jsonb_typeof($submission)='object'
+              ELSE jsonb_typeof($submission)='object' AND NOT jsonb_exists(item,'targets')
                 AND NOT jsonb_exists($message,'lease_token') AND NOT jsonb_exists($message,'lease_until')
                 AND $message->>'delivery_state' IN ('READY','RETRY_WAIT','HANDED_OFF','QUARANTINED')
                 AND (NOT coalesce(($submission->>'details_compacted')::boolean,false) OR
@@ -154,24 +200,46 @@ internal object OutboxCopy {
             rows.any { !it.boolean("valid") })
             throw MigrationBatchConflict()
         val ids = rows.map { it.string("id") }
-        if (ids.last() != page.last || rows.zip(ids).any { (row, id) ->
-                if (row.boolean("history")) !id.startsWith("r:") || !uuid.matches(id.removePrefix("r:"))
-                else !uuid.matches(id)
+        if (ids.last() != page.last || rows.zip(ids).any { (row,id) ->
+                when {
+                    row.boolean("planned") -> !id.startsWith("s:") || !validId(id)
+                    row.boolean("history") -> !id.startsWith("r:") || !validId(id)
+                    else -> !uuid.matches(id)
+                }
             } || !ids.zipWithNext().all { (a,b) -> a < b } ||
             (page.after != null && ids.first() <= page.after)) throw MigrationBatchConflict()
         val history = rows.count { it.boolean("history") }.toLong()
-        val messages = rows.size - history
-        if (messages > 0) {
+        val plans = rows.count { it.boolean("planned") }.toLong()
+        val submissions = rows.size - history
+        val messages = submissions - plans
+        if (submissions > 0) {
             check(execute("""
                 INSERT INTO nd_submission SELECT (jsonb_populate_record(NULL::nd_submission,
                   '{"details_compacted":false}'::jsonb || ($submission))).*
                 $intake WHERE NOT jsonb_exists(item,'recovery')
-            """.trimIndent(), args) == messages)
+            """.trimIndent(), args) == submissions)
+        }
+        if (messages > 0) {
             check(execute("""
                 INSERT INTO nd_outbox SELECT (jsonb_populate_record(NULL::nd_outbox,
                   '{"replay_limit":0,"evidence_applied":false}'::jsonb || ($message))).*
-                $intake WHERE NOT jsonb_exists(item,'recovery')
+                $intake WHERE jsonb_exists(item,'message')
             """.trimIndent(), args) == messages)
+        }
+        if (plans > 0) {
+            check(execute("""
+                INSERT INTO nd_result_plan SELECT (jsonb_populate_record(NULL::nd_result_plan,$resultPlan)).*
+                $intake WHERE jsonb_exists(item,'result_plan')
+            """.trimIndent(), args) == plans)
+            execute("""
+                INSERT INTO nd_result_target SELECT (jsonb_populate_record(NULL::nd_result_target,member->'target')).*
+                $intake $targetIntake
+            """.trimIndent(), args)
+            execute("""
+                INSERT INTO nd_remote_result SELECT (jsonb_populate_record(NULL::nd_remote_result,
+                    nullif(member->'terminal','null'::jsonb))).*
+                $intake $targetIntake WHERE jsonb_typeof(member->'terminal')='object'
+            """.trimIndent(), args)
         }
         if (history > 0) {
             for (table in listOf("nd_management_command", "nd_management_audit", "nd_outbox_recovery_audit")) {
