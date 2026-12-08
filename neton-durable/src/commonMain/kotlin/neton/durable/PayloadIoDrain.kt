@@ -51,6 +51,32 @@ internal class PayloadIoDrain(private val db: DbContext, private val tenant: Str
 
     suspend fun status(id: String): PayloadIoDrainStatus? = status(db, id, null)
 
+    // A seal is a durable source fact, not a status-poll result. Expired reader rows
+    // still block sealing: expiry alone does not prove the reader released its lease.
+    suspend fun seal(retirement: MigrationRetirementReceipt): Boolean = db.transaction {
+        execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+        execute("SET LOCAL statement_timeout='5s'")
+        val args = scoped + mapOf("id" to retirement.plan.migration, "receipt" to retirement.receiptId)
+        if (hasSeal(this, args)) return@transaction true
+        if (!gate(shared = false)) return@transaction false
+        execute("""
+            WITH now AS MATERIALIZED (SELECT clock_timestamp() AS ts)
+            INSERT INTO nd_payload_migration_quiescence(retirement_id,tenant,drain_id,proved_at,deadline)
+            SELECT CAST(:receipt AS uuid),d.tenant,d.drain_id,now.ts,d.deadline
+            FROM nd_payload_io_drain d CROSS JOIN now
+            WHERE d.tenant=:tenant AND d.drain_id=:id AND now.ts<d.deadline
+              AND NOT EXISTS (SELECT 1 FROM nd_payload_reader WHERE tenant=:tenant)
+              AND NOT EXISTS (SELECT 1 FROM nd_payload WHERE tenant=:tenant
+                AND (upload_phase IN ('LEGACY','IN_FLIGHT') OR (NOT cleanup_final AND state='RETIRING')))
+            ON CONFLICT DO NOTHING
+        """.trimIndent(), args) == 1L || hasSeal(this, args)
+    }
+
+    private suspend fun hasSeal(context: DbContext, args: Map<String, String>): Boolean = context.fetchAll("""
+        SELECT 1 FROM nd_payload_migration_quiescence
+        WHERE retirement_id=CAST(:receipt AS uuid) AND tenant=:tenant AND drain_id=:id
+    """.trimIndent(), args).isNotEmpty()
+
     private suspend fun status(context: DbContext, id: String, timeoutMillis: Long?): PayloadIoDrainStatus? {
         val row = context.fetchAll("""
             SELECT timeout_ms, CASE WHEN deadline<=statement_timestamp() THEN 'DEADLINE_EXCEEDED'

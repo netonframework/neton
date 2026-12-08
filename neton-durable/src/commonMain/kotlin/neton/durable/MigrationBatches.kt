@@ -274,19 +274,29 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
         admit: suspend DbContext.() -> Unit,
     ): MigrationActivationReceipt {
         if (plan.outboxManaged) throw MigrationBatchConflict()
-        return activatePlan(authority, plan, version, digest, readTrustedRetirement, null, admit)
+        return activatePlan(authority, plan, version, digest, readTrustedRetirement, null, admit = admit)
     }
 
     suspend fun activateGrouped(authority: MigrationAuthority, member: MigrationGroupMember,
         barrier: MigrationActivationBarrier, admit: suspend DbContext.() -> Unit): MigrationActivationReceipt {
         if (member.plan.outboxManaged) throw MigrationBatchConflict()
         return activatePlan(authority, member.plan, member.manifestVersion, member.manifestDigest,
-            { barrier.retirement(member) }, barrier, admit)
+            { barrier.retirement(member) }, barrier, admit = admit)
+    }
+
+    internal suspend fun activatePayload(authority: MigrationAuthority, member: MigrationGroupMember,
+        profile: String, readTrustedRetirement: suspend (MigrationCutoverPlan) -> MigrationRetirementReceipt?,
+        admit: suspend DbContext.() -> Unit): MigrationActivationReceipt {
+        if (member.plan.outboxManaged || db.cutover(member.plan).stringOrNull("activation_group") != profile)
+            throw MigrationBatchConflict()
+        return activatePlan(authority, member.plan, member.manifestVersion, member.manifestDigest,
+            readTrustedRetirement, null, payloadProfile = profile, admit = admit)
     }
 
     private suspend fun activatePlan(authority: MigrationAuthority, plan: MigrationCutoverPlan, version: Long, digest: String,
         readTrustedRetirement: suspend (MigrationCutoverPlan) -> MigrationRetirementReceipt?,
         barrier: MigrationActivationBarrier?,
+        payloadProfile: String? = null,
         admit: suspend DbContext.() -> Unit,
     ): MigrationActivationReceipt {
         requireAuthorityPlan(authority, plan)
@@ -302,7 +312,9 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
             }
             if (!verified(control, version, digest)) throw MigrationBatchConflict()
             val expectedGroup = row.stringOrNull("activation_group")
-            if (expectedGroup != null) {
+            if (payloadProfile != null) {
+                if (expectedGroup != payloadProfile || barrier != null) throw MigrationBatchConflict()
+            } else if (expectedGroup != null) {
                 if (barrier?.matches(expectedGroup, MigrationGroupMember(plan, version, digest), proof) != true)
                     throw MigrationBatchConflict()
             } else if (barrier != null) throw MigrationBatchConflict()

@@ -68,13 +68,12 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
 
     try {
         val migration = getEnv("DC03_PAYLOAD_TARGET_ENDPOINT")?.let { endpoint ->
-            require(!drainEnabled) { "The payload drain fixture does not drive migration activation" }
             val bucket = env("TARGET_BUCKET")
             require(endpoint != env("ENDPOINT") || bucket != env("BUCKET"))
             val target = StorageOperatorFactory.create(SourceConfig(type = "s3", endpoint = endpoint,
                 region = "us-east-1", bucket = bucket, accessKey = env("TARGET_ACCESS"),
                 secretKey = env("TARGET_SECRET"), pathStyle = true), client)
-            ExternalPayloadMigrationFixture(migrationDb, db, catalog, storage, target)
+            ExternalPayloadMigrationFixture(migrationDb, db, catalog, storage, target, drainEnabled)
         }
         Neton.run(args) {
             http { this.port = port }
@@ -105,7 +104,8 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
                         ctx.response.text(status?.name ?: "REFUSED")
                     }
                 }
-                if (migration != null) for (op in listOf("prepare", "copy", "rollback", "takeover", "collect"))
+                val jointOps = if (drainEnabled) listOf("joint-profile", "joint-retire", "joint-activate", "joint-generic") else emptyList()
+                if (migration != null) for (op in listOf("prepare", "copy", "rollback", "takeover", "collect") + jointOps)
                     post("/external-payload/$op") { ctx ->
                         if (ctx.request.headers["Authorization"] != auth) {
                             ctx.response.status = HttpStatus.UNAUTHORIZED

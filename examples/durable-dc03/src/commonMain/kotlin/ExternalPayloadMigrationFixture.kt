@@ -4,16 +4,24 @@ import neton.durable.ExternalPayloadMigration
 import neton.durable.MigrationAuthority
 import neton.durable.MigrationBatch
 import neton.durable.MigrationBatches
+import neton.durable.MigrationCutoverPlan
+import neton.durable.MigrationGroupMember
 import neton.durable.MigrationPayloadCopyRejected
 import neton.durable.MigrationPayloadSource
 import neton.durable.PayloadCatalog
+import neton.durable.PayloadMigrationCutover
 import neton.storage.StorageOperator
 import neton.storage.WriteOptions
 
 internal class ExternalPayloadMigrationFixture(private val db: DbContext, sourceDb: DbContext, source: PayloadCatalog,
-    sourceStore: StorageOperator, private val targetStore: StorageOperator) {
+    sourceStore: StorageOperator, private val targetStore: StorageOperator, jointDrain: Boolean) {
     private val target = PayloadCatalog(db, "migration-target")
     private val batches = MigrationBatches(db, "target")
+    private val origin = MigrationBatches(sourceDb, "origin")
+    private val member = MigrationGroupMember(MigrationCutoverPlan("plan", "a".repeat(64), "origin", 1,
+        "target", "8ccaab66-2096-4d8b-9e70-e4116257b588", 2, "c".repeat(64)), 1, "d".repeat(64))
+    // The fixture has no independent storage-admin authority. It must never authorize opening a target.
+    private val cutover = if (jointDrain) PayloadMigrationCutover(sourceDb, db, member, "local") { _, _ -> false } else null
     private val migration = ExternalPayloadMigration(source, "origin", db, "target", "migration-target",
         readSource = { key, limit, lease ->
             sourceDb.fetchAll("SELECT id FROM payload_read_gate WHERE id=1 FOR UPDATE")
@@ -34,6 +42,18 @@ internal class ExternalPayloadMigrationFixture(private val db: DbContext, source
 
     suspend fun call(operation: String, input: String): String {
         if (operation == "collect") return target.cleanupBatch(10, 500) { key -> targetStore.delete(key) }.toString()
+        if (operation.startsWith("joint-")) {
+            val joint = requireNotNull(cutover)
+            val authority = MigrationAuthority("plan", "a".repeat(64), input)
+            return when (operation) {
+                "joint-profile" -> joint.profileDigest()
+                "joint-retire" -> origin.retire(authority, member.plan, batches::reservation).receiptId
+                "joint-activate" -> joint.activate(authority) { error("Missing external verifier must not open the target") }.receiptId
+                "joint-generic" -> batches.activate(authority, member.plan, member.manifestVersion, member.manifestDigest,
+                    origin::retirement) { error("Generic activation bypassed the payload profile") }.receiptId
+                else -> error("Unknown joint drain operation")
+            }
+        }
         val fields = input.split('|')
         val authority = MigrationAuthority("plan", "a".repeat(64), fields[0])
         if (operation == "takeover") return batches.takeover(authority, 60_000).controllerToken
