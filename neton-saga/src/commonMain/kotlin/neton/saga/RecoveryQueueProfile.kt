@@ -68,25 +68,30 @@ class PostgresRecoveryQueueGate(private val scope: String, private val physical:
             FROM pg_settings WHERE name='lock_timeout'
         """.trimIndent()).single()
         check(timing.string("level") == "read committed") { "Queue admission requires a fresh snapshot after the capacity lock" }
-        try {
+        val matches = try {
             tx.fetchAll("SELECT pg_advisory_xact_lock(hashtextextended('neton-saga:recovery-queue:'||:scope,0))::text AS locked", key)
+            val pinned = tx.fetchAll("""
+                SELECT physical_limit,compensation_reserve,result_reserve FROM ns_recovery_queue_profile WHERE scope=:scope
+            """.trimIndent(), key).singleOrNull()
+            if (pinned != null) {
+                pinned.int("physical_limit") == physical && pinned.int("compensation_reserve") == compensationReserve &&
+                    pinned.int("result_reserve") == resultReserve
+            } else {
+                check(tx.execute("""
+                    INSERT INTO ns_recovery_queue_profile(scope,physical_limit,compensation_reserve,result_reserve)
+                    VALUES (:scope,:physical,:compensation,:result)
+                """.trimIndent(), key + mapOf("physical" to physical, "compensation" to compensationReserve, "result" to resultReserve)) == 1L)
+                true
+            }
         } catch (failure: Exception) {
             if (failure.isPostgresLockUnavailable()) throw RecoveryQueueGateBusy(failure)
             throw failure
         }
+        // Keep capacity-profile lock waits bounded, but do not change the subsequent business SQL's timeout.
         if (timing.stringOrNull("capped") != null) {
             tx.fetchAll("SELECT set_config('lock_timeout',:previous,true)", mapOf("previous" to timing.string("previous")))
         }
-        val pinned = tx.fetchAll("""
-            SELECT physical_limit,compensation_reserve,result_reserve FROM ns_recovery_queue_profile WHERE scope=:scope
-        """.trimIndent(), key).singleOrNull()
-        if (pinned != null) return pinned.int("physical_limit") == physical &&
-            pinned.int("compensation_reserve") == compensationReserve && pinned.int("result_reserve") == resultReserve
-        check(tx.execute("""
-            INSERT INTO ns_recovery_queue_profile(scope,physical_limit,compensation_reserve,result_reserve)
-            VALUES (:scope,:physical,:compensation,:result)
-        """.trimIndent(), key + mapOf("physical" to physical, "compensation" to compensationReserve, "result" to resultReserve)) == 1L)
-        return true
+        return matches
     }
 }
 

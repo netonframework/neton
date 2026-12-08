@@ -60,7 +60,19 @@ def run(binary):
         def handed_off(key):
             return coordinator("SELECT receipt IS NOT NULL FROM saga_queue WHERE message_id=:'key'", key=key)
 
-        # Prepare three in-flight workflows using actual participant decisions.
+        # SHARE permits the initial profile read but blocks its first INSERT.
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            with _hold_fixture_lock(coordinator, """
+                LOCK TABLE ns_recovery_queue_profile IN SHARE MODE; SELECT pg_backend_pid();
+            """.strip(), "initial recovery capacity profile insert") as blocked:
+                starting = executor.submit(call, "start", f"dc18-payment|1|{expiry}", instance=other_port)
+                blocked(1)
+                expect(starting.result(timeout=6), (503, b"RECOVERY_QUEUE_PAUSED:GATE_BUSY"))
+                expect(coordinator("SELECT count(*) FROM ns_recovery_queue_profile"), "0")
+                expect(call("start-status", "dc18-payment")[0], 404)
+                expect(pending(), "0")
+
+        # Retry the original key and prepare three in-flight workflows using actual participant decisions.
         charging = begin("dc18-payment")
         expect(call("start", f"dc18-blocked|1|{expiry}")[0], 503)
         expect(call("start-status", "dc18-blocked")[0], 404)
@@ -167,6 +179,20 @@ def run(binary):
             expect(pending(), "0")
         send(f"{begin('dc18-busy')}:reserve:command")
         expect(pending(), "0")
+
+        blocked_key = "dc18-profile-lock"
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            with _hold_fixture_lock(coordinator, """
+                LOCK TABLE ns_recovery_queue_profile IN ACCESS EXCLUSIVE MODE; SELECT pg_backend_pid();
+            """.strip(), "recovery capacity profile") as blocked:
+                pending_start = executor.submit(call, "start", f"{blocked_key}|1|{expiry}", instance=other_port)
+                blocked(1)
+                expect(pending_start.result(timeout=6), (503, b"RECOVERY_QUEUE_PAUSED:GATE_BUSY"))
+                expect(call("start-status", blocked_key)[0], 404)
+                expect(pending(), "0")
+        send(f"{begin(blocked_key)}:reserve:command")
+        expect(pending(), "0")
+        print("DC-18 profile lock PASS: admission pauses without recording the key; original key recovers")
 
         coordinator("""
             CREATE SEQUENCE fixture_dispatch_attempt;
