@@ -122,6 +122,7 @@ def run(binary):
         mode = "empty"
         lookups = []
         reached, release = threading.Event(), threading.Event()
+        concurrent_proof = threading.Barrier(2, timeout=4)
 
         class EvidencePeer(BaseHTTPRequestHandler):
             def log_message(self, *_):
@@ -145,6 +146,9 @@ def run(binary):
                     expect(status, 200)
                     reached.set()
                     expect(release.wait(8), True)
+                if mode == "race":
+                    expect(status, 200)
+                    concurrent_proof.wait()
                 self.send_response(status)
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
@@ -191,8 +195,16 @@ def run(binary):
         restored("ALTER TABLE nd_outbox_writer ENABLE ALWAYS TRIGGER nd_restored_outbox_quarantine;")
         expect(restored("SELECT delivery_state, attempts, receipt_id IS NULL FROM nd_outbox;"), "READY|0|t")
 
+        # Both instances have read the same unrestored outcome before either
+        # can receive the trusted proof and try to persist it.
+        competing_worker, competing_port = restored_worker()
+        mode = "race"
+        with ThreadPoolExecutor(2) as pool:
+            pending = [pool.submit(reconcile, at) for at in (port, competing_port)]
+            expect(sorted(result.result(timeout=8) for result in pending),
+                   [(200, b"ALREADY_APPLIED"), (200, b"APPLIED")])
         mode = "normal"
-        expect(reconcile(port), (200, b"APPLIED"))
+        stop(competing_worker)
         stop(worker)
         worker, port = restored_worker()
         expect(reconcile(port), (200, b"ALREADY_APPLIED"))
@@ -203,9 +215,9 @@ def run(binary):
         expect(restored("SELECT generation,writable FROM nd_outbox_writer;"), "2|f")
         expect(empty("SELECT balance,applies FROM ledger;"), "0|0")
         expect(receiver("SELECT balance,applies FROM ledger;"), "7|1")
-        expect(len(lookups), 5)
+        expect(len(lookups), 6)
         expect(len(set(lookups)), 1)
-        print("DC-21 restore evidence PASS: independent proof durable after restart, seal rechecked, no replay or automatic unlock")
+        print("DC-21 restore evidence PASS: concurrent proofs settle once, durable after restart, no replay or automatic unlock")
 
         # An archive from the already-quarantined recovery contains the seal itself.
         # Restore it into another disposable database, never reopen it in the old one.
@@ -250,7 +262,7 @@ def run(binary):
             expect(reconcile(second_port), (200, b"ALREADY_APPLIED" if generation == 11 else b"UNKNOWN"))
             expect(request(second_port, "/outbox/submit", submission, token), (503, b"UNKNOWN"))
             stop(second_worker)
-            expect(len(lookups), 6 if generation == 11 else 5)
+            expect(len(lookups), 7 if generation == 11 else 6)
         expect(len(set(lookups)), 1)
         expect(empty("SELECT balance,applies FROM ledger;"), "0|0")
         print("DC-21 sealed archive PASS: renewed fence, original evidence, no replay")
