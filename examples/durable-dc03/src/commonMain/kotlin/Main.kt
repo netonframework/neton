@@ -189,6 +189,14 @@ fun main(args: Array<String>) {
     val resultScope = resultUrl?.let { InboxScope("dc03", "local", "orders", env("TARGET")) }
     val resultQueue = resultScope?.let { PostgresResultOutbox(db, it) }
     val resultStatusAuth = getEnv("DC03_ASYNC_RESULT_STATUS_TOKEN")?.let { "Bearer $it" }
+    val commandScope = InboxScope("dc03-command", "local", "orders", env("TARGET"))
+    val queryCommandInbox = if (role == "receiver" && getEnv("DC03_QUERY_COMMAND") == "1")
+        PostgresQueryCommandInbox(db, commandScope, "credit", 1) { it.toIntOrNull()?.let { amount -> amount in 1..1000 } == true }
+    else null
+    val queryCommandTransport = getEnv("DC03_QUERY_COMMAND_URL")?.let {
+        NetonHttpQueryCommandTransport(checkNotNull(client), mapOf(commandScope to OutboxHttpPeer(
+            "$it/accept", "Bearer " + env("QUERY_COMMAND_TOKEN"), "$it/query")))
+    }
     val resultTransport = resultScope?.let {
         NetonHttpResultTransport(checkNotNull(client),
             mapOf(it to OutboxHttpPeer(checkNotNull(resultUrl), "Bearer " + env("ASYNC_RESULT_TOKEN"))))
@@ -265,6 +273,17 @@ fun main(args: Array<String>) {
                     }
                 }
             }
+            if (queryCommandInbox != null && getEnv("DC03_QUERY_COMMAND_WORKER") == "1") onStart {
+                check(worker == null)
+                worker = CoroutineScope(Dispatchers.Default).launch {
+                    queryCommandInbox.run { _, payload ->
+                        val amount = payload.toInt()
+                        check(amount in 1..1000)
+                        applyCredit(amount)
+                        "credited:$amount"
+                    }
+                }
+            }
             routing {
                 get("/ready") { ctx -> ctx.response.text(role) }
                 if (role == "receiver" && async == null && receiptTenant == null) for (op in listOf("receive", "lookup")) post("/outbox/$op") { ctx ->
@@ -324,6 +343,41 @@ fun main(args: Array<String>) {
                     } catch (_: IllegalArgumentException) {
                         ctx.response.status = HttpStatus.BAD_REQUEST
                         ctx.response.text("INVALID")
+                    }
+                }
+                if (queryCommandInbox != null || queryCommandTransport != null) for (op in listOf("accept", "query")) {
+                    post("/command/$op") { ctx ->
+                        if (ctx.request.headers["Authorization"] != auth) {
+                            ctx.response.status = HttpStatus.UNAUTHORIZED
+                            ctx.response.text("unauthorized")
+                        } else try {
+                            val command = Json.decodeFromString<DurableQueryCommand>(ctx.request.text())
+                            val receipt = if (queryCommandInbox != null) {
+                                if (op == "accept") queryCommandInbox.accept(command) else queryCommandInbox.query(command)
+                            } else {
+                                val transport = checkNotNull(queryCommandTransport)
+                                if (op == "accept") transport.deliver(command) else transport.query(command)
+                            }
+                            if (receipt == null) {
+                                ctx.response.status = if (queryCommandInbox == null) HttpStatus.SERVICE_UNAVAILABLE else HttpStatus.NOT_FOUND
+                                ctx.response.text("UNKNOWN")
+                            } else {
+                                if (receipt.state == AsyncInboxState.RECEIVED) ctx.response.status = HttpStatus.ACCEPTED
+                                ctx.response.text(Json.encodeToString(receipt), "application/json")
+                            }
+                        } catch (_: DeliveryConflict) {
+                            ctx.response.status = HttpStatus.CONFLICT
+                            ctx.response.text("ID_CONFLICT")
+                        } catch (_: DeliveryExpired) {
+                            ctx.response.status = HttpStatus.GONE
+                            ctx.response.text("EXPIRED")
+                        } catch (_: InboxUnavailable) {
+                            ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                            ctx.response.text("UNKNOWN")
+                        } catch (_: IllegalArgumentException) {
+                            ctx.response.status = HttpStatus.BAD_REQUEST
+                            ctx.response.text("INVALID")
+                        }
                     }
                 }
                 if (resultQueue != null && resultStatusAuth != null) post("/async/delivery-status") { ctx ->

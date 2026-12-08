@@ -1,0 +1,100 @@
+"""DC-30 QUERY command wire: real Neton sender/receiver and independent PostgreSQL."""
+import hashlib
+import json
+import secrets
+import sys
+import threading
+from contextlib import ExitStack
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from unittest.mock import patch
+
+from durable_dc03 import database, expect, request, start
+from durable_outbox_copy import wait_for
+
+
+def run(binary):
+    with ExitStack() as stack:
+        sender_db, _ = stack.enter_context(database("sender"))
+        receiver_db, sql = stack.enter_context(database("receiver"))
+        send_token, receive_token = secrets.token_hex(32), secrets.token_hex(32)
+        readback = []
+
+        def receiver(worker):
+            with patch.dict("os.environ", {"DC03_QUERY_COMMAND": "1", "DC03_QUERY_COMMAND_WORKER": str(int(worker))}):
+                return start(stack, binary, "receiver", receiver_db, receive_token)
+
+        process, target = receiver(worker=False)
+
+        class Relay(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_POST(self):
+                expect(self.headers["Authorization"], f"Bearer {receive_token}")
+                body = self.rfile.read(int(self.headers["Content-Length"]))
+                status, response = request(target, self.path, body, receive_token)
+                if self.path == "/command/accept":
+                    readback.append(body)
+                    if len(readback) == 1:
+                        expect(status, 202)
+                        self.close_connection = True
+                        return
+                    if len(readback) == 2:
+                        wrong = json.loads(response)
+                        wrong["identity"]["requestDigest"] = "0" * 64
+                        response = json.dumps(wrong).encode()
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(response)))
+                self.end_headers()
+                self.wfile.write(response)
+
+        relay = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), Relay))
+        thread = threading.Thread(target=relay.serve_forever, daemon=True)
+        thread.start()
+        stack.callback(thread.join, 5)
+        stack.callback(relay.shutdown)
+        with patch.dict("os.environ", {"DC03_QUERY_COMMAND_URL": f"http://127.0.0.1:{relay.server_port}/command",
+                                       "DC03_QUERY_COMMAND_TOKEN": receive_token}):
+            _, sender = start(stack, binary, "sender", sender_db, send_token)
+
+        deadline = int(sql("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint+600;"))
+        digest = hashlib.sha256(b'["neton-command-query-v1", "credit", 1, "7"]').hexdigest()
+        identity = dict(protocolVersion=1, namespace="dc03-command", tenant="local", source="orders", target="ledger",
+                        messageId="command-original", invocationId="command-invocation", requestDigest=digest)
+        command = dict(identity=identity, operationType="credit", schemaVersion=1, acceptUntil=deadline,
+                       payload="7", kind="COMMAND", replyMode="QUERY")
+        raw = json.dumps(command)
+        expect(request(target, "/command/accept", raw, send_token)[0], 401)
+        invalid_digest = hashlib.sha256(b'["neton-command-query-v1", "credit", 1, "not-a-credit"]').hexdigest()
+        invalid_payload = dict(command, payload="not-a-credit", identity=dict(identity, requestDigest=invalid_digest))
+        for wrong in (dict(command, replyMode="CALLBACK"), dict(command, operationType="refund"),
+                      dict(command, payload="8"), invalid_payload):
+            expect(request(target, "/command/accept", json.dumps(wrong), receive_token)[0], 400)
+        expect(request(sender, "/command/query", raw, send_token), (503, b"UNKNOWN"))
+        expect(sql("SELECT count(*) FROM nd_async_inbox;"), "0")
+        expect(request(sender, "/command/accept", raw, send_token), (503, b"UNKNOWN"))
+        expect(request(sender, "/command/accept", raw, send_token), (503, b"UNKNOWN"))
+        status, value = request(sender, "/command/query", raw, send_token)
+        expect(status, 202)
+        received = json.loads(value)
+        expect(received["state"], "RECEIVED")
+        expect(sql("SELECT count(*) FROM nd_async_inbox;"), "1")
+        expect(sql("SELECT balance,applies FROM ledger;"), "0|0")
+
+        process.kill()
+        process.wait(timeout=5)
+        _, target = receiver(worker=True)
+        wait_for(lambda: sql("SELECT balance,applies FROM ledger;"), lambda value: value == "7|1", "one command effect")
+        status, value = request(sender, "/command/query", raw, send_token)
+        expect(status, 200)
+        terminal = json.loads(value)
+        expect(terminal, dict(identity=identity, receiptId=received["receiptId"], state="SUCCEEDED", result="credited:7"))
+        expect(request(sender, "/command/accept", raw, send_token), (200, value))
+        expect(readback, [readback[0]] * 3)
+        expect(sql("SELECT balance,applies FROM ledger;"), "7|1")
+        print("DC-30 QUERY COMMAND PASS: durable 202, lost/mismatched receipt stays unknown, original result after restart")
+
+
+if __name__ == "__main__":
+    run(Path(sys.argv[1]).resolve(strict=True))

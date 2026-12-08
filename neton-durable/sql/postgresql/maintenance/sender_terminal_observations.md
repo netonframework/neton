@@ -63,6 +63,15 @@ forgetting identity. It also does not add a result-requesting wire, automatic
 dispatch or an aggregate wait policy. Existing
 `EVENT/NONE` continues to return `ResultNotRequested`.
 
+The separate `COMMAND/QUERY` profile uses `DurableQueryCommand` on a dedicated
+authenticated Inbox scope. The v1 digest is SHA-256 of the UTF-8 PostgreSQL
+`jsonb_build_array('neton-command-query-v1', operationType, schemaVersion, payload)::text`.
+Use the same operation, schema and payload on retries and lookups. The receiver
+validates the digest and the application's payload contract before admission.
+The HTTP transport sends one request to a deployment-pinned endpoint, accepts
+only a matching durable receipt, and does not enqueue, retry or send callbacks.
+Configure the borrowed HTTP client without redirect forwarding or implicit replays.
+
 Apply V030 before using this profile or the updated copy controller. Both
 ends must use the updated controller when a writer contains result plans.
 A plan, all its fixed targets and the saved immutable terminals form one
