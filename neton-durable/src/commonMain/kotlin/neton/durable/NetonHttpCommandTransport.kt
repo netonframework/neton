@@ -84,10 +84,11 @@ class PostgresCallbackCommandInbox(private val db: DbContext, private val scope:
         return inbox.lookup(command.identity, command.acceptUntil)
     }
 
-    suspend fun run(effect: suspend DbContext.(DeliveryIdentity, String) -> String) = inbox.runWorker { identity, payload ->
-        check(payload.startsWith(payloadPrefix)) { "Callback operation no longer matches the accepted command" }
-        effect(identity, payload.removePrefix(payloadPrefix))
-    }
+    suspend fun run(rejectionLeaseMillis: Long? = null, effect: suspend DbContext.(DeliveryIdentity, String) -> String) =
+        inbox.runWorker(rejectionLeaseMillis = rejectionLeaseMillis) { identity, payload ->
+            check(payload.startsWith(payloadPrefix)) { "Callback operation no longer matches the accepted command" }
+            effect(identity, payload.removePrefix(payloadPrefix))
+        }
 
     suspend fun dispatchResults(transport: NetonHttpResultTransport, onWorkerFailure: () -> Unit = {}) =
         queue.run(transport, onWorkerFailure)

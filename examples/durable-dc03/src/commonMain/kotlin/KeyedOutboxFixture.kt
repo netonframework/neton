@@ -155,9 +155,12 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
     val resultPeers = listOf("ledger", "audit").mapNotNull { name ->
         getEnv("DC03_RESULT_PEER_${name.uppercase()}")?.let { name to it }
     }.toMap()
-    val queryPeer = getEnv("DC03_QUERY_DISPATCH_URL")
+    val commandPeers = mapOf("ledger" to getEnv("DC03_QUERY_DISPATCH_URL"),
+        "audit" to getEnv("DC03_QUERY_DISPATCH_URL_AUDIT")).mapNotNull { (target, url) ->
+        url?.let { target to it }
+    }.toMap()
     val commandNamespace = getEnv("DC03_COMMAND_SCOPE") ?: "dc03-command"
-    val httpClient = if (peerUrl != null || lookupUrl != null || resultPeers.isNotEmpty() || queryPeer != null) HttpClient.create {} else null
+    val httpClient = if (peerUrl != null || lookupUrl != null || resultPeers.isNotEmpty() || commandPeers.isNotEmpty()) HttpClient.create {} else null
     val httpTransport = httpClient?.takeIf { peerUrl != null || lookupUrl != null }?.let {
         NetonHttpOutboxTransport(it, targets.associate { target ->
             OutboxHttpRoute(target.destination, target.targetId) to
@@ -195,11 +198,13 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
                     }).run()
             }
         }
-        if (queryPeer != null) onStart {
+        if (commandPeers.isNotEmpty()) onStart {
             val token = "Bearer " + requireNotNull(getEnv("DC03_QUERY_COMMAND_TOKEN"))
-            val transport = NetonHttpQueryCommandTransport(checkNotNull(httpClient),
-                mapOf(InboxScope(commandNamespace, "local", "orders", "ledger") to
-                    OutboxHttpPeer(queryPeer, token, getEnv("DC03_QUERY_DISPATCH_LOOKUP"))))
+            val peers = commandPeers.map { (target, url) ->
+                val lookup = if (target == "ledger") getEnv("DC03_QUERY_DISPATCH_LOOKUP") else null
+                InboxScope(commandNamespace, "local", "orders", target) to OutboxHttpPeer(url, token, lookup)
+            }.toMap()
+            val transport = NetonHttpQueryCommandTransport(checkNotNull(httpClient), peers)
             commandWorker = CoroutineScope(Dispatchers.Default).launch {
                 PostgresQueryCommandDispatcher(db, OutboxScope(commandNamespace, "local", "orders"), writer, transport)
                     .run { println("QUERY_COMMAND_WORKER_PAUSED") }

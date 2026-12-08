@@ -293,9 +293,10 @@ fun main(args: Array<String>) {
             if (callbackInbox != null) onStart {
                 check(worker == null)
                 worker = CoroutineScope(Dispatchers.Default).launch {
-                    callbackInbox.run { _, payload ->
+                    callbackInbox.run(rejectionLeaseMillis = if (rejectFixture) 30_000 else null) { _, payload ->
                         val amount = payload.toInt()
                         applyCredit(amount)
+                        if (rejectFixture && amount == 13) throw AsyncInboxRejected("CREDIT_POLICY")
                         "credited:$amount"
                     }
                 }
