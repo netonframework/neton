@@ -7,7 +7,7 @@ internal object InboxSnapshot {
     private const val maxPage = 4
     private const val maxBytes = 3_200_000
 
-    private class Shape(profile: InboxProfile) {
+    private class Shape(profile: InboxProfile, val returns: Boolean) {
         private val async = profile == InboxProfile.ASYNC
         val table = if (async) "nd_async_inbox" else "nd_dc03_inbox"
         val other = if (async) "nd_dc03_inbox" else "nd_async_inbox"
@@ -15,21 +15,37 @@ internal object InboxSnapshot {
         private val deadline = if (async) "accept_until" else "expires_at"
         val columns = "namespace,tenant,source_id,target_id,message_id,invocation_id,digest,receipt_id,$deadline,$alias" +
             if (async) ",received_at,payload,result,rejection" else ""
-        val json = "to_jsonb(i)" + if (async) " - 'owner_token' - 'owner_until' || jsonb_build_object('received_at'," +
-            "to_char(received_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'))" else ""
+        val json = "to_jsonb(i)" + (if (async) " - 'owner_token' - 'owner_until' || jsonb_build_object('received_at'," +
+            "to_char(received_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'))" else "") +
+            if (returns) """
+                || coalesce((SELECT jsonb_build_object('result_delivery',
+                    to_jsonb(q) - 'lease_token' - 'lease_until' || jsonb_build_object(
+                        'state',CASE WHEN q.state='LEASED' THEN 'PENDING' ELSE q.state END,
+                        'next_attempt_at',to_char(q.next_attempt_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"')))
+                    FROM nd_async_result_outbox q WHERE q.receipt_id=i.receipt_id AND $resultScopeMatch), '{}'::jsonb)
+            """.trimIndent() else ""
         val canonicalMatch = "c.namespace=i.namespace AND c.tenant=i.tenant AND c.source_id=i.source_id AND c.target_id=i.target_id" +
             " AND c.$alias IS NULL AND c.invocation_id=i.invocation_id AND c.digest=i.digest AND c.$deadline=i.$deadline" +
             if (async) " AND c.message_id=i.canonical_message_id" else ""
     }
 
     suspend fun requireEmpty(db: DbContext, move: InboxMove) {
-        val shape = Shape(move.profile)
+        val shape = shape(db, move)
         if (count(db, move, shape.table) != 0L || count(db, move, shape.other) != 0L) throw MigrationBatchConflict()
+        if (shape.returns && count(db, move, "nd_async_result_outbox") != 0L) throw MigrationBatchConflict()
     }
 
     suspend fun manifest(db: DbContext, move: InboxMove): String {
-        val shape = Shape(move.profile)
+        val shape = shape(db, move)
         if (count(db, move, shape.table) > maxRows || count(db, move, shape.other) != 0L) throw MigrationBatchConflict()
+        if (shape.returns && db.fetchAll("""
+            SELECT 1 FROM nd_async_result_outbox q WHERE $inboxWhere AND
+                (q.lease_until>clock_timestamp() OR NOT EXISTS(
+                    SELECT 1 FROM nd_async_inbox i WHERE i.receipt_id=q.receipt_id
+                      AND $resultScopeMatch AND i.canonical_message_id IS NULL
+                      AND (i.result IS NOT NULL OR i.rejection IS NOT NULL)))
+            LIMIT 1
+        """.trimIndent(), move.scope.params()).isNotEmpty()) throw MigrationBatchConflict()
         val row = db.fetchAll("""
             SELECT count(*) FILTER (WHERE i.${shape.alias} IS NOT NULL AND NOT EXISTS(
                 SELECT 1 FROM ${shape.table} c WHERE ${shape.canonicalMatch})) AS broken,
@@ -44,7 +60,7 @@ internal object InboxSnapshot {
 
     suspend fun export(db: DbContext, move: InboxMove, cursor: Long, limit: Int): InboxCopyPage? {
         require(cursor in 0..maxRows && limit in 1..maxPage)
-        val shape = Shape(move.profile)
+        val shape = shape(db, move)
         val row = db.fetchAll("""
             SELECT jsonb_agg(doc ORDER BY alias,message_id COLLATE "C")::text AS rows,count(*) AS n FROM (
                 SELECT ${shape.json} AS doc,message_id,${shape.alias} IS NOT NULL AS alias
@@ -67,7 +83,7 @@ internal object InboxSnapshot {
     }
 
     suspend fun applyPage(db: DbContext, move: InboxMove, page: InboxCopyPage) {
-        val shape = Shape(move.profile)
+        val shape = shape(db, move)
         if (count(db, move, shape.table) != page.cursor) throw MigrationBatchConflict()
         val args = move.scope.params() + ("rows" to page.rows)
         // Scoped explicit columns exclude worker ownership, while foreign keys preserve async alias references.
@@ -77,7 +93,34 @@ internal object InboxSnapshot {
             WHERE $inboxWhere
         """.trimIndent(), args)
         if (inserted != page.rowCount.toLong()) throw MigrationBatchConflict()
+        val declared = db.fetchAll("""
+            SELECT count(*) FILTER (WHERE jsonb_exists(doc,'result_delivery')) AS n
+            FROM jsonb_array_elements(CAST(CAST(:rows AS text) AS jsonb)) AS x(doc)
+        """.trimIndent(), mapOf("rows" to page.rows)).single().long("n")
+        if (declared == 0L) return
+        if (!shape.returns) throw MigrationBatchConflict()
+        val copied = db.execute("""
+            INSERT INTO nd_async_result_outbox(receipt_id,namespace,tenant,source_id,target_id,wire,
+                send_until,state,attempts,next_attempt_at)
+            SELECT q.receipt_id,q.namespace,q.tenant,q.source_id,q.target_id,q.wire,
+                q.send_until,q.state,q.attempts,q.next_attempt_at
+            FROM jsonb_array_elements(CAST(CAST(:rows AS text) AS jsonb)) AS x(doc)
+            CROSS JOIN LATERAL jsonb_populate_record(NULL::nd_async_result_outbox,doc->'result_delivery') AS q
+            JOIN nd_async_inbox i ON i.receipt_id=q.receipt_id AND $resultScopeMatch
+            WHERE jsonb_typeof(doc->'result_delivery')='object'
+              AND q.receipt_id::text=doc->>'receipt_id' AND i.canonical_message_id IS NULL
+              AND (i.result IS NOT NULL OR i.rejection IS NOT NULL)
+              AND q.namespace=:ns AND q.tenant=:tenant AND q.source_id=:src AND q.target_id=:dst
+              AND q.lease_token IS NULL AND q.lease_until IS NULL AND q.state<>'LEASED'
+        """.trimIndent(), args)
+        if (copied != declared) throw MigrationBatchConflict()
     }
+
+    private suspend fun shape(db: DbContext, move: InboxMove) = Shape(move.profile,
+        move.profile == InboxProfile.ASYNC &&
+            db.fetchAll("SELECT to_regclass('nd_async_result_outbox') IS NOT NULL AS installed").single().boolean("installed"))
+
+    private const val resultScopeMatch = "q.namespace=i.namespace AND q.tenant=i.tenant AND q.source_id=i.source_id AND q.target_id=i.target_id"
 
     private suspend fun count(db: DbContext, move: InboxMove, table: String) = db.fetchAll("""
         SELECT count(*) AS n FROM (SELECT 1 FROM $table WHERE $inboxWhere LIMIT ${maxRows + 1}) bounded

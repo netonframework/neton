@@ -23,25 +23,6 @@ import neton.durable.SenderResultPush
 internal suspend fun inboxMigrationHarness(source: DbContext, target: DbContext) {
     val incarnation = "bba77e48-701b-46b4-a039-923a06594785"
     val deadline = 4_000_000_000L
-    if (source.fetchAll("SELECT to_regclass('nd_async_result_outbox') IS NOT NULL AS installed").single().boolean("installed")) {
-        val scope = InboxScope("fixture-result-freeze", "tenant", "sender", "receiver")
-        val queue = PostgresResultOutbox(source, scope)
-        val inbox = AsyncInbox(source, scope, AsyncInboxTerminalSink { tx, receipt ->
-            queue.enqueue(tx, SenderResultPush("bba77e48-701b-46b4-a039-923a06594786", receipt), deadline)
-        })
-        val identity = DeliveryIdentity(1, scope.namespace, scope.tenant, scope.source, scope.target,
-            "message", "invocation", "a".repeat(64))
-        inbox.accept(identity, deadline, "original")
-        check(inbox.processNext { _, _ -> "result" })
-        val move = InboxMove(scope, InboxProfile.ASYNC, "with-return-queue", "source-with-result", 1,
-            "target-with-result", 2, incarnation)
-        expectInboxFailure<MigrationBatchConflict> {
-            InboxMigration(source, move.sourceResource, move.sourceEpoch).freeze(move, "source-token", 120_000)
-        }
-        check(inbox.lookup(identity, deadline)?.state == AsyncInboxState.SUCCEEDED)
-        check(source.fetchAll("SELECT state FROM nd_async_result_outbox").single().string("state") == "PENDING")
-        println("RESULT queue migration PASS: unsupported copy refused without freezing the source or losing the intent")
-    }
     for (profile in InboxProfile.entries) {
         val scope = InboxScope("fixture-inbox-${profile.name}", "tenant", "sender", "receiver")
         val move = InboxMove(scope, profile, "fixture-inbox", "source-${profile.name}", 1,
@@ -54,7 +35,14 @@ internal suspend fun inboxMigrationHarness(source: DbContext, target: DbContext)
         val alias = id("a-alias", "invocation")
         val pending = id("b-pending", "pending")
         val failed = id("c-failed", "failed")
-        val asyncFrom = AsyncInbox(source, scope)
+        val queue = if (profile == InboxProfile.ASYNC &&
+            source.fetchAll("SELECT to_regclass('nd_async_result_outbox') IS NOT NULL AS installed").single().boolean("installed"))
+            PostgresResultOutbox(source, scope) else null
+        val asyncFrom = AsyncInbox(source, scope, queue?.let {
+            AsyncInboxTerminalSink { tx, receipt ->
+                it.enqueue(tx, SenderResultPush("bba77e48-701b-46b4-a039-923a06594786", receipt), deadline)
+            }
+        })
         val asyncTo = AsyncInbox(target, scope)
         val syncFrom = CommittedDelivery(source)
         val syncTo = CommittedDelivery(target)
@@ -86,6 +74,18 @@ internal suspend fun inboxMigrationHarness(source: DbContext, target: DbContext)
         val identities = if (profile == InboxProfile.ASYNC) listOf(canonical, alias, failed, pending) else listOf(canonical, alias)
         val asyncReceipts = if (profile == InboxProfile.ASYNC) identities.map { asyncFrom.lookup(it, deadline) } else emptyList()
         val syncReceipts = if (profile == InboxProfile.COMMITTED) identities.map { syncFrom.lookup(it, deadline) } else emptyList()
+        val returnIdentity = if (queue != null) {
+            val receipt = checkNotNull(asyncReceipts.first()).receiptId
+            val args = mapOf("id" to receipt)
+            check(source.execute("""
+                UPDATE nd_async_result_outbox SET state='LEASED',attempts=1,lease_token=gen_random_uuid(),
+                  lease_until=clock_timestamp()+interval '1 minute' WHERE receipt_id=CAST(:id AS uuid)
+            """.trimIndent(), args) == 1L)
+            expectInboxFailure<MigrationBatchConflict> { from.freeze(move, "source-token", 120_000) }
+            check(asyncFrom.lookup(canonical, deadline) == asyncReceipts.first())
+            source.execute("UPDATE nd_async_result_outbox SET lease_until=clock_timestamp() WHERE receipt_id=CAST(:id AS uuid)", args)
+            args
+        } else null
         val plan = from.freeze(move, "source-token", 120_000)
         check(from.freeze(move, "source-token", 120_000) == plan)
         to.reserve(plan, "target-token", 120_000)
@@ -105,9 +105,29 @@ internal suspend fun inboxMigrationHarness(source: DbContext, target: DbContext)
         expectInboxFailure<MigrationBatchConflict> { to.verify(targetAuthority, plan, 0) }
         var cursor = 0L
         var version = 0L
+        var injected = false
         while (true) {
             val page = from.exportPage(plan, cursor, 1) ?: break
             val batch = MigrationBatch("page-$cursor", page.digest, version, cursor, cursor + page.rowCount)
+            if (returnIdentity != null && !injected && "\"result_delivery\"" in page.rows) {
+                val before = target.fetchAll("SELECT count(*) AS n FROM nd_async_result_outbox").single().long("n")
+                target.execute("""
+                    CREATE FUNCTION fail_result_copy() RETURNS trigger LANGUAGE plpgsql AS $$
+                    BEGIN RAISE EXCEPTION 'result copy fixture rollback'; END; $$
+                """.trimIndent())
+                target.execute("""
+                    CREATE TRIGGER fail_result_copy BEFORE INSERT ON nd_async_result_outbox
+                    FOR EACH ROW EXECUTE FUNCTION fail_result_copy()
+                """.trimIndent())
+                expectInboxFailure<Exception> { to.copy(targetAuthority, plan, batch, page) }
+                check(target.fetchAll("SELECT count(*) AS n FROM nd_async_inbox").single().long("n") == cursor)
+                check(target.fetchAll("SELECT cursor_pos FROM nd_migration_control").single().long("cursor_pos") == cursor)
+                check(target.fetchAll("SELECT count(*) AS n FROM nd_migration_batch").single().long("n") == version)
+                check(target.fetchAll("SELECT count(*) AS n FROM nd_async_result_outbox").single().long("n") == before)
+                target.execute("DROP TRIGGER fail_result_copy ON nd_async_result_outbox")
+                target.execute("DROP FUNCTION fail_result_copy()")
+                injected = true
+            }
             val receipt = to.copy(targetAuthority, plan, batch, page)
             check(to.copy(targetAuthority, plan, batch, page) == receipt)
             cursor = receipt.cursor
@@ -118,6 +138,21 @@ internal suspend fun inboxMigrationHarness(source: DbContext, target: DbContext)
         check(from.retire(sourceAuthority, plan, to::reservation) == from.retirement(plan))
         val activation = to.activate(targetAuthority, plan, version, from::retirement)
         check(to.activate(targetAuthority, plan, version, from::retirement) == activation)
+        if (returnIdentity != null) {
+            check(injected)
+            val projection = """
+                SELECT wire,send_until,next_attempt_at::text AS scheduled,state,attempts,
+                  lease_token IS NULL AND lease_until IS NULL AS no_lease
+                FROM nd_async_result_outbox WHERE receipt_id=CAST(:id AS uuid)
+            """.trimIndent()
+            val saved = source.fetchAll(projection, returnIdentity).single()
+            val copied = target.fetchAll(projection, returnIdentity).single()
+            check(saved.string("wire") == copied.string("wire") && saved.long("send_until") == copied.long("send_until") &&
+                saved.string("scheduled") == copied.string("scheduled") && copied.string("state") == "PENDING" &&
+                copied.int("attempts") == 1 && copied.boolean("no_lease"))
+            check(target.fetchAll("SELECT count(*) AS n FROM nd_async_result_outbox").single().long("n") == 2L)
+            println("RESULT queue migration PASS: live lease blocks freeze; expired lease loses ownership while original wire and schedule survive")
+        }
         if (profile == InboxProfile.ASYNC) {
             check(identities.map { asyncTo.lookup(it, deadline) } == asyncReceipts)
             check(asyncReceipts.map { it?.state } == listOf(AsyncInboxState.SUCCEEDED, AsyncInboxState.SUCCEEDED,

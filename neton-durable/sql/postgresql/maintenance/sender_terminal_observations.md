@@ -42,8 +42,12 @@ retain the original wire identity; retries back off and stop at eight attempts
 or the configured absolute send deadline, leaving `NEEDS_ATTENTION`. A scope
 can keep 4096 rows, at most 256 unconfirmed; unavailable capacity rolls back the
 terminal transaction rather than dropping the intent. The host still owns
-admission, alerting and retention. The Inbox migration refuses scopes containing
-V032 rows until the migration format can carry that history safely.
+admission, alerting and retention. For Inbox migration, apply V032 on both
+databases and use the upgraded controller on both sides. A live RESULT lease
+blocks freezing; an expired lease is copied as pending with its original
+wire, attempts, schedule and deadline, never with the old token. The Inbox
+manifest binds these records and commits them with their canonical receipt.
+Scopes without a RESULT record keep the same snapshot format.
 
 The PostgreSQL profile allows up to 64 reserved plans per writer and at most
 16 targets per plan, with result bodies up to 8192 UTF-8 bytes. Reads respect

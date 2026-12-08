@@ -77,10 +77,6 @@ class InboxMigration(private val db: DbContext, private val resource: String, pr
     suspend fun freeze(move: InboxMove, controller: String, leaseMillis: Long): InboxMigrationPlan = maintenance {
         validate(move, standby = false)
         inboxLock(move.scope, exclusive = true)
-        if (move.profile == InboxProfile.ASYNC &&
-            fetchAll("SELECT to_regclass('nd_async_result_outbox') IS NOT NULL AS installed").single().boolean("installed") &&
-            fetchAll("SELECT 1 FROM nd_async_result_outbox WHERE $inboxWhere LIMIT 1", move.scope.params()).isNotEmpty())
-            throw MigrationBatchConflict() // V032 delivery history is not part of the Inbox snapshot format.
         val existing = inboxFence(move.scope)
         val digest = existing?.string("source_snapshot_digest") ?: InboxSnapshot.manifest(this, move)
         val plan = plan(move, digest)
