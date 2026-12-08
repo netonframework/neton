@@ -7,10 +7,39 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import time
 from zipfile import ZipFile
 
 from openapi_bundle import digest, verify
 from reference_gate import require, run_logged
+
+
+CENTRAL_429 = re.compile(
+    r"Could not (?:GET|HEAD) 'https://repo\.maven\.apache\.org/maven2/[^']+'\. Received status code 429 from server"
+    r"|Failed to get resource: (?:GET|HEAD)\. \[HTTP HTTP/[\d.]+ 429 Too Many Requests: "
+    r"https://repo\.maven\.apache\.org/maven2/[^\]\s]+\]"
+)
+RESOLUTION_FAILURE = re.compile(r"Could not resolve (?:all |plugin )?(?:artifacts?|dependencies|files)|Repository MavenRepo is disabled", re.I)
+TASK_STARTED = re.compile(r"^(?:> Task\s|Task ':.*' started\.|Tasks to be executed:)", re.M)
+
+
+def run_candidate_build(command, log, **kwargs):
+    """Retry only a pre-task Maven Central throttle, retaining the diagnostic logs."""
+    for attempt in range(3):
+        try:
+            run_logged(command, log, **kwargs)
+            return
+        except subprocess.CalledProcessError:
+            if attempt == 2:
+                raise
+            output = log.read_text(encoding="utf-8", errors="replace")
+            if TASK_STARTED.search(output) or not (CENTRAL_429.search(output) and RESOLUTION_FAILURE.search(output)):
+                raise
+            log.rename(log.with_stem(f"{log.stem}-throttled-{attempt + 1}"))
+            delay = (attempt + 1) * 30
+            print(f"Maven Central throttled candidate configuration; retrying in {delay}s", flush=True)
+            time.sleep(delay)
+
 
 def main():
     parser = argparse.ArgumentParser()
@@ -42,10 +71,10 @@ def main():
     wrapper = app / ("gradlew.bat" if os.name == "nt" else "gradlew")
     # Retain repository-resolution diagnostics for the Linux candidate's isolated Gradle home.
     diagnostics = ["--info"] if args.target == "linuxX64" else []
-    command = [str(wrapper), "--no-daemon", "--max-workers=2", *diagnostics, f"-PnetonVersion={manifest['version']}",
+    command = [str(wrapper), "--no-daemon", "--console=plain", "--max-workers=2", *diagnostics, f"-PnetonVersion={manifest['version']}",
                f"-Pneton.repository={repository}", "linkReleaseExecutable" + args.target[0].upper() + args.target[1:]]
     for attempt in (1, 2):
-        run_logged(command, output / f"build-{attempt}.log", cwd=app, env=env, timeout=2400)
+        run_candidate_build(command, output / f"build-{attempt}.log", cwd=app, env=env, timeout=2400)
     binary = app / f"build/bin/{args.target}/releaseExecutable/neton-app.{'exe' if os.name == 'nt' else 'kexe'}"
     run_logged([os.sys.executable, str(app / "scripts/runtime_smoke.py"), "--binary", str(binary),
                 "--candidate", manifest["version"], "--output", str(output / "runtime")],
@@ -58,7 +87,7 @@ def main():
         *command[:-1], "-Pneton.openApi=true", "-Pneton.openapiEnvironment=production",
         f"-Pneton.contractTools={root}", "--warning-mode=fail", "stageOpenApiRelease",
     ]
-    run_logged(contract_command, contract_log, cwd=app, env=env, timeout=2400)
+    run_candidate_build(contract_command, contract_log, cwd=app, env=env, timeout=2400)
     release = output / "openapi"
     release.mkdir()
     archive_name = f"neton-app-openapi-{args.target}.zip"
