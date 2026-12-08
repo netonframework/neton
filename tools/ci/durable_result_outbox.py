@@ -175,13 +175,23 @@ def run(binary, migrate=False, exhaust=False, capacity=False):
             cutover("prepare")
             expect(target_sql("SELECT state,attempts,lease_token IS NULL FROM nd_async_result_outbox;"), "PENDING|1|t")
             expect(target_sql("SELECT opened FROM nd_inbox_cutover;"), "f")
-            _, reopened_source = boot()
-            _, restarted = boot(target_db)
+            source_probe, reopened_source = boot()
+            target_probe, standby = boot(target_db)
             envelope = json.dumps(dict(identity=identity, amount=7, expiresAt=expiry))
             expect(request(reopened_source, "/async/accept", envelope, token)[0], 503)
-            expect(request(restarted, "/async/result", envelope, token)[0], 503)
+            expect(request(standby, "/async/result", envelope, token)[0], 503)
             expect(len(wires), 1)
+            # The migration controller deliberately fails fast on a shared Inbox gate.
+            # Quiesce both probe workers before retrying the plan in a new controller.
+            for probe, sql in ((source_probe, receiver_sql), (target_probe, target_sql)):
+                probe.kill()
+                probe.wait(timeout=5)
+                wait_for(lambda: sql("SELECT count(*) FROM pg_stat_activity "
+                                     "WHERE datname=current_database() AND pid<>pg_backend_pid();"),
+                         lambda value: value == "0", "probe database connections drained")
             cutover("activate")
+            _, reopened_source = boot()
+            _, restarted = boot(target_db)
         else:
             restarted_process, restarted = boot()
         expect(next_wire(), original)
