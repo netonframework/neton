@@ -43,8 +43,12 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
             "DC03_RESULT_PEER_LEDGER": "http://127.0.0.1:1",
             "DC03_RESULT_PEER_AUDIT": "http://127.0.0.1:1",
             "DC03_RESULT_PUSH_TOKEN_LEDGER": push_token,
+            "DC03_EXPORT_RESULT_TRACE": "1" if trace else "0",
         }):
-            _, sender = start(stack, binary, "outbox", sender_db, token)
+            sender_process, sender = start(stack, binary, "outbox", sender_db, token)
+        def exported_result_spans():
+            return re.findall(r"^RESULT_ROUTE_EXPORT ([0-9a-f]{32}) ([0-9a-f]{16})$",
+                              process_log(sender_process.pid), re.MULTILINE)
         expiry = int(receiver_sql("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint+600;"))
         canonical = b'["neton-command-callback-v1", "credit", 1, "7"]' if callback else b"credit:v1:7"
         identity = dict(protocolVersion=1, namespace="dc03", tenant="local", source="orders", target="ledger",
@@ -75,7 +79,8 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                         attempt = len(wires)
                     expect(self.headers["tracestate"], None)
                     expect(self.headers["baggage"], None)
-                    status, acknowledgment = request(sender, "/outbox/results/observe", raw, push_token)
+                    status, acknowledgment = request(sender, "/outbox/results/observe", raw, push_token,
+                                                     traceparent=self.headers["traceparent"])
                     expect(status, 200)
                     expect(json.loads(acknowledgment), dict(protocolVersion=1, result=json.loads(raw)))
                     observations.put(raw)
@@ -270,6 +275,7 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
             assert re.fullmatch(r"[0-9a-f]{16}", parent) and int(parent, 16) != 0
             expect(root, sender_sql("SELECT command_trace_id FROM nd_result_target;"))
             expect(root, original_trace_id)
+            wait_for(exported_result_spans, lambda rows: len(rows) == 1, "first RESULT route export")
         receiver.kill()
         receiver.wait(timeout=5)
         wake.set()
@@ -377,7 +383,13 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                 assert match, f"RESULT attempt did not propagate its persisted trace: {header!r}"
                 spans.append(match[1])
             assert len(set(spans)) == 2 and parent not in spans and all(int(span, 16) for span in spans)
+            wait_for(exported_result_spans, lambda rows: len(rows) == 2, "second RESULT route export")
+            exports = exported_result_spans()
+            expect([row[0] for row in exports], [root, root])
+            exported_ids = {row[1] for row in exports}
+            assert len(exported_ids) == 2 and exported_ids.isdisjoint(spans) and parent not in exported_ids
             print("CALLBACK RESULT trace PASS: immutable Inbox trace survives cutover and lost ACK; attempts use distinct spans")
+            print("CALLBACK RESULT route export PASS: both committed observations correlate to the original trace")
         else:
             expect(trace_headers, [None, None])
         if migrate:
