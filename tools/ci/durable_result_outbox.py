@@ -22,10 +22,11 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False):
         sender_db, sender_sql = stack.enter_context(database("outbox"))
         receiver_db, receiver_sql = stack.enter_context(database("receiver"))
         target_db, target_sql = stack.enter_context(database("receiver")) if migrate else (receiver_db, receiver_sql)
+        failure_schema = (ROOT / "neton-durable/sql/postgresql/V033__async_result_failure.sql").read_text()
         for sql in ((receiver_sql, target_sql) if migrate else (receiver_sql,)):
             sql((ROOT / "neton-durable/sql/postgresql/V032__async_result_outbox.sql").read_text())
-            sql((ROOT / "neton-durable/sql/postgresql/V033__async_result_failure.sql").read_text())
             sql("CREATE TABLE receipt_gate(id integer PRIMARY KEY); INSERT INTO receipt_gate VALUES (1);")
+        receiver_sql(failure_schema)
         token, push_token, status_token = (secrets.token_hex(32) for _ in range(3))
         with patch.dict("os.environ", {
             "DC03_RESULT_PEER_LEDGER": "http://127.0.0.1:1",
@@ -93,9 +94,12 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False):
             }):
                 return start(stack, binary, "receiver", uri, token, async_inbox=True)
 
-        def cutover(stage):
-            subprocess.run([binary, f"--{stage}-result-cutover"], check=True, timeout=30,
-                           env=dict(os.environ, DC03_INBOX_SOURCE=receiver_db, DC03_INBOX_TARGET=target_db))
+        def cutover(stage, schema_conflict=False):
+            result = subprocess.run([binary, f"--{stage}-result-cutover"], check=not schema_conflict, timeout=30,
+                                    capture_output=schema_conflict, text=schema_conflict,
+                                    env=dict(os.environ, DC03_INBOX_SOURCE=receiver_db, DC03_INBOX_TARGET=target_db))
+            if schema_conflict and (result.returncode == 0 or "neton.durable.MigrationBatchConflict" not in result.stderr):
+                raise AssertionError(f"Expected migration to reject the older target schema: {result.stderr!r}")
 
         def next_wire():
             try:
@@ -197,6 +201,14 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False):
             receiver_sql("UPDATE nd_async_result_outbox SET send_until=1;")
         if migrate:
             receiver_sql("UPDATE nd_async_result_outbox SET last_failure='UNCONFIRMED';")
+            cutover("prepare", schema_conflict=True)
+            expect(target_sql("SELECT count(*) FROM nd_async_inbox;"), "0")
+            expect(target_sql("SELECT count(*) FROM nd_async_result_outbox;"), "0")
+            expect(target_sql("SELECT count(*) FROM nd_migration_batch;"), "0")
+            expect(target_sql("SELECT cursor_pos,manifest_version,verified_version IS NULL FROM nd_migration_control;"), "0|0|t")
+            expect(target_sql("SELECT opened FROM nd_inbox_cutover;"), "f")
+            expect(receiver_sql("SELECT opened FROM nd_inbox_cutover;"), "f")
+            target_sql(failure_schema)
             cutover("prepare")
             expect(target_sql("SELECT state,attempts,lease_token IS NULL,last_failure FROM nd_async_result_outbox;"),
                    "PENDING|1|t|UNCONFIRMED")
@@ -274,6 +286,7 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False):
             expect(target_sql("SELECT balance,applies FROM ledger;"), "0|0")
             expect(target_sql("SELECT count(*) FROM nd_async_result_outbox;"), "1")
             print("DC-23/DC-30 cross-database RESULT PASS: target resumes original HTTP result, source fenced, no repeated effect")
+            print("DC-27/DC-50 RESULT schema PASS: old target rolls back the batch; upgraded target resumes the original plan")
         else:
             print("DC-23/DC-30 automatic RESULT PASS: durable intent, lost ACK restart, exact replay, no confirmation loop")
 
