@@ -95,7 +95,8 @@ fun main(args: Array<String>) {
         return
     }
     if (args.singleOrNull() in setOf("--verify-inbox-migration", "--verify-migration-group", "--verify-saga-members",
-            "--verify-timer-migration", "--verify-inbox-authority", "--verify-payload-authority")) {
+            "--verify-timer-migration", "--verify-inbox-authority", "--verify-payload-authority",
+            "--prepare-result-cutover", "--activate-result-cutover")) {
         runBlocking {
             val source = DatabaseConfig(DatabaseDriver.POSTGRESQL, checkNotNull(getEnv("DC03_INBOX_SOURCE")))
             val target = DatabaseConfig(DatabaseDriver.POSTGRESQL, checkNotNull(getEnv("DC03_INBOX_TARGET")))
@@ -106,6 +107,8 @@ fun main(args: Array<String>) {
                         "--verify-saga-members" -> verifySagaMembers(from, to)
                         "--verify-timer-migration" -> verifyTimerMigration(from, to)
                         "--verify-inbox-authority" -> verifyInboxAuthority(from, to)
+                        "--prepare-result-cutover", "--activate-result-cutover" ->
+                            resultInboxCutover(from, to, activate = args[0] == "--activate-result-cutover")
                         "--verify-payload-authority" -> {
                             val storeClient = HttpClient.create { }
                             fun storage(prefix: String) = StorageOperatorFactory.create(
@@ -131,6 +134,7 @@ fun main(args: Array<String>) {
             "--verify-timer-migration" -> "Timer migration step complete"
             "--verify-inbox-authority" -> "Inbox authority PASS: original receipt, no source fallback, no repeat effect"
             "--verify-payload-authority" -> "Payload authority PASS: original batch slot, target proof and lease, no fallback"
+            "--prepare-result-cutover", "--activate-result-cutover" -> "RESULT Inbox cutover step complete"
             else -> "Inbox migration PASS: fenced profiles, stable aliases and receipts, pending work resumes once"
         })
         return
@@ -307,6 +311,9 @@ fun main(args: Array<String>) {
                             if (receipt.state == AsyncInboxState.RECEIVED) ctx.response.status = HttpStatus.ACCEPTED
                             ctx.response.text(Json.encodeToString(receipt), "application/json")
                         }
+                    } catch (_: InboxUnavailable) {
+                        ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                        ctx.response.text("UNKNOWN")
                     } catch (_: DeliveryConflict) {
                         ctx.response.status = HttpStatus.CONFLICT
                         ctx.response.text("ID_CONFLICT")

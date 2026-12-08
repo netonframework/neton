@@ -19,6 +19,30 @@ import neton.durable.MigrationBatchConflict
 import neton.durable.PostgresResultOutbox
 import neton.durable.SenderResultPush
 
+/** Control the real HTTP fixture's existing Inbox and queue; never rewrite its business data. */
+internal suspend fun resultInboxCutover(source: DbContext, target: DbContext, activate: Boolean) {
+    val scope = InboxScope("dc03", "local", "orders", "ledger")
+    val incarnation = "e213037c-4599-4f31-9dae-1a1ec4a26d0c"
+    val move = InboxMove(scope, InboxProfile.ASYNC, "result-http-cutover", "result-source", 1,
+        "result-target", 2, incarnation)
+    val from = InboxMigration(source, move.sourceResource, move.sourceEpoch)
+    val to = InboxMigration(target, move.targetResource, move.targetEpoch, incarnation)
+    val plan = from.freeze(move, "source-controller", 120_000)
+    to.reserve(plan, "target-controller", 120_000)
+    val sourceOwner = MigrationAuthority(move.migration, plan.cutover.planDigest, "source-controller")
+    val targetOwner = sourceOwner.copy(controllerToken = "target-controller")
+    val page = checkNotNull(from.exportPage(plan, 0, 1))
+    check(page.rowCount == 1 && "\"result_delivery\"" in page.rows && from.exportPage(plan, 1, 1) == null)
+    val batch = MigrationBatch("result-page", page.digest, 0, 0, 1)
+    val copied = to.copy(targetOwner, plan, batch, page)
+    check(copied.manifestVersion == 1L && copied.cursor == 1L && to.verify(targetOwner, plan, 1))
+    if (activate) {
+        val retirement = from.retire(sourceOwner, plan, to::reservation)
+        val receipt = to.activate(targetOwner, plan, 1, from::retirement)
+        check(receipt.retirementId == retirement.receiptId && to.activate(targetOwner, plan, 1, from::retirement) == receipt)
+    }
+}
+
 /** Run against two fresh PostgreSQL databases with both Inbox schemas and V018 installed. */
 internal suspend fun inboxMigrationHarness(source: DbContext, target: DbContext) {
     val incarnation = "bba77e48-701b-46b4-a039-923a06594785"

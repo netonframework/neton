@@ -1,8 +1,10 @@
 """DC-23/DC-30: automatic RESULT survives receiver restart after committed ACK loss."""
 import hashlib
 import json
+import os
 import queue
 import secrets
+import subprocess
 import sys
 import threading
 from contextlib import ExitStack
@@ -14,12 +16,14 @@ from durable_dc03 import ROOT, database, expect, request, start
 from durable_outbox_copy import wait_for
 
 
-def run(binary):
+def run(binary, migrate=False):
     with ExitStack() as stack:
         sender_db, sender_sql = stack.enter_context(database("outbox"))
         receiver_db, receiver_sql = stack.enter_context(database("receiver"))
-        receiver_sql((ROOT / "neton-durable/sql/postgresql/V032__async_result_outbox.sql").read_text())
-        receiver_sql("CREATE TABLE receipt_gate(id integer PRIMARY KEY); INSERT INTO receipt_gate VALUES (1);")
+        target_db, target_sql = stack.enter_context(database("receiver")) if migrate else (receiver_db, receiver_sql)
+        for sql in ((receiver_sql, target_sql) if migrate else (receiver_sql,)):
+            sql((ROOT / "neton-durable/sql/postgresql/V032__async_result_outbox.sql").read_text())
+            sql("CREATE TABLE receipt_gate(id integer PRIMARY KEY); INSERT INTO receipt_gate VALUES (1);")
         token, push_token = secrets.token_hex(32), secrets.token_hex(32)
         with patch.dict("os.environ", {
             "DC03_RESULT_PEER_LEDGER": "http://127.0.0.1:1",
@@ -74,13 +78,17 @@ def run(binary):
         stack.callback(relay.shutdown)
         stack.callback(wake.set)
 
-        def boot():
+        def boot(uri=receiver_db):
             with patch.dict("os.environ", {
                 "DC03_ASYNC_RESULT_URL": f"http://127.0.0.1:{relay.server_port}/result",
                 "DC03_ASYNC_RESULT_TOKEN": push_token, "DC03_ASYNC_RESULT_OPERATION": operation,
                 "DC03_ASYNC_RESULT_DEADLINE": str(expiry + 600),
             }):
-                return start(stack, binary, "receiver", receiver_db, token, async_inbox=True)
+                return start(stack, binary, "receiver", uri, token, async_inbox=True)
+
+        def cutover(stage):
+            subprocess.run([binary, f"--{stage}-result-cutover"], check=True, timeout=30,
+                           env=dict(os.environ, DC03_INBOX_SOURCE=receiver_db, DC03_INBOX_TARGET=target_db))
 
         def next_wire():
             try:
@@ -107,9 +115,21 @@ def run(binary):
         receiver.wait(timeout=5)
         wake.set()
         receiver_sql("UPDATE nd_async_result_outbox SET lease_until=clock_timestamp()-interval '1 second';")
-        _, restarted = boot()
+        if migrate:
+            cutover("prepare")
+            expect(target_sql("SELECT state,attempts,lease_token IS NULL FROM nd_async_result_outbox;"), "PENDING|1|t")
+            expect(target_sql("SELECT opened FROM nd_inbox_cutover;"), "f")
+            _, reopened_source = boot()
+            _, restarted = boot(target_db)
+            envelope = json.dumps(dict(identity=identity, amount=7, expiresAt=expiry))
+            expect(request(reopened_source, "/async/accept", envelope, token)[0], 503)
+            expect(request(restarted, "/async/result", envelope, token)[0], 503)
+            expect(len(wires), 1)
+            cutover("activate")
+        else:
+            _, restarted = boot()
         expect(next_wire(), original)
-        wait_for(lambda: receiver_sql("SELECT state,attempts FROM nd_async_result_outbox;"),
+        wait_for(lambda: target_sql("SELECT state,attempts FROM nd_async_result_outbox;"),
                  lambda value: value == "CONFIRMED|2", "matching RESULT acknowledgment")
         expect(request(restarted, "/async/accept", json.dumps(dict(identity=identity, amount=7, expiresAt=expiry)), token)[0], 200)
         expect(receiver_sql("SELECT balance,applies FROM ledger;"), "7|1")
@@ -117,8 +137,18 @@ def run(binary):
         expect(sender_sql("SELECT receipt_id,state FROM nd_remote_result;"), f"{receipt}|SUCCEEDED")
         expect(sender_sql("SELECT count(*) FROM nd_outbox;"), "0")
         expect(len(wires), 2)
-        print("DC-23/DC-30 automatic RESULT PASS: durable intent, lost ACK restart, exact replay, no confirmation loop")
+        if migrate:
+            expect(request(reopened_source, "/async/accept", envelope, token)[0], 503)
+            expect(receiver_sql("SELECT state,attempts FROM nd_async_result_outbox;"), "LEASED|1")
+            expect(receiver_sql("SELECT phase FROM nd_migration_control;"), "RETIRED")
+            expect(target_sql("SELECT balance,applies FROM ledger;"), "0|0")
+            expect(target_sql("SELECT count(*) FROM nd_async_result_outbox;"), "1")
+            print("DC-23/DC-30 cross-database RESULT PASS: target resumes original HTTP result, source fenced, no repeated effect")
+        else:
+            print("DC-23/DC-30 automatic RESULT PASS: durable intent, lost ACK restart, exact replay, no confirmation loop")
 
 
 if __name__ == "__main__":
-    run(Path(sys.argv[1]).resolve(strict=True))
+    binary = Path(sys.argv[1]).resolve(strict=True)
+    run(binary)
+    run(binary, migrate=True)
