@@ -51,8 +51,9 @@ interface HttpRouteDiagnostics {
 }
 
 /**
- * Opt in to local HTTP diagnostics. The application owns the exporter; this does not propagate
- * incoming request IDs or tracing headers. Sampled calls never wait for export capacity.
+ * Opt in to local HTTP diagnostics. The application owns the exporter; the event correlates with
+ * the trace selected by [httpTraceContext] when installed. No raw propagation headers are exported.
+ * Sampled calls never wait for export capacity.
  */
 fun Neton.LaunchBuilder.httpRouteDiagnostics(
     exporter: HttpRouteDiagnosticExporter,
@@ -87,7 +88,7 @@ internal class HttpRouteDiagnosticsComponent(
     private fun buffer(ctx: NetonContext) = ctx.get<HttpRouteDiagnostics>() as RouteDiagnosticBuffer
 }
 
-private class RouteDiagnosticBuffer(
+internal class RouteDiagnosticBuffer(
     exporter: HttpRouteDiagnosticExporter,
     capacity: Int,
     private val sampleEvery: Int,
@@ -95,12 +96,13 @@ private class RouteDiagnosticBuffer(
     private val exported = AtomicLong(0)
     private val dropped = AtomicLong(0)
     private val failed = AtomicLong(0)
-    private val queue = Channel<HttpRouteDiagnostic>(capacity, onUndeliveredElement = { dropped.incrementAndFetch() })
+    private data class Entry(val event: HttpRouteDiagnostic, val invocationId: String)
+    private val queue = Channel<Entry>(capacity, onUndeliveredElement = { dropped.incrementAndFetch() })
     // Independent of request and application teardown jobs: stop joins only up to its budget.
     private val worker = CoroutineScope(Dispatchers.IO).launch(start = CoroutineStart.LAZY) {
-        for (event in queue) {
+        for ((event, invocationId) in queue) {
             try {
-                withContext(LogContext(traceId = event.traceId, requestId = event.traceId)) {
+                withContext(LogContext(traceId = event.traceId, requestId = invocationId)) {
                     exporter.export(event)
                 }
                 exported.incrementAndFetch()
@@ -116,13 +118,15 @@ private class RouteDiagnosticBuffer(
         }
     }
 
-    override fun observe(completion: RouteCompletion) {
+    override fun observe(completion: RouteCompletion) = observe(completion, null)
+
+    fun observe(completion: RouteCompletion, trace: HttpTraceContext?) {
         if (sampleEvery != 1 && completion.invocationId.hashCode() % sampleEvery != 0) return
         val event = HttpRouteDiagnostic(
-            completion.invocationId, completion.endpoint.method, completion.endpoint.pattern, completion.phase,
+            trace?.traceId ?: completion.invocationId, completion.endpoint.method, completion.endpoint.pattern, completion.phase,
             completion.result, completion.httpStatus, completion.durationMillis, completion.handlerEntered,
         )
-        if (queue.trySend(event).isFailure) dropped.incrementAndFetch()
+        if (queue.trySend(Entry(event, completion.invocationId)).isFailure) dropped.incrementAndFetch()
     }
 
     fun start() { worker.start() }

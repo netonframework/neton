@@ -3,6 +3,7 @@ package neton.http.diagnostics
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -58,7 +59,14 @@ class HttpTraceContextTest {
             val client = HttpClient.create { }
             val frontReady = CompletableDeferred<Unit>()
             val backReady = CompletableDeferred<Unit>()
-            val backContext = context(true) { http ->
+            val frontEvents = Channel<Pair<HttpRouteDiagnostic, LogContext>>(2)
+            val backEvents = Channel<Pair<HttpRouteDiagnostic, LogContext>>(2)
+            fun exporter(events: Channel<Pair<HttpRouteDiagnostic, LogContext>>) = HttpRouteDiagnosticsComponent({ event ->
+                check(events.trySend(event to checkNotNull(currentCoroutineContext()[LogContext])).isSuccess)
+            }, capacity = 2, shutdownMillis = 1_000, sampleEvery = 1)
+            val frontDiagnostics = exporter(frontEvents)
+            val backDiagnostics = exporter(backEvents)
+            val backContext = context(true, backDiagnostics) { http ->
                 val trace = checkNotNull(currentHttpTrace())
                 assertEquals(trace.traceId, currentCoroutineContext()[LogContext]?.traceId)
                 assertNull(http.request.headers["tracestate"])
@@ -66,7 +74,7 @@ class HttpTraceContextTest {
                 check(http.request.headers["traceparent"]?.endsWith("-00") == true)
                 "${trace.traceId}|${trace.spanId}|${trace.parentSpanId}"
             }
-            val frontContext = context(false) {
+            val frontContext = context(false, frontDiagnostics) {
                 val own = checkNotNull(currentHttpTrace())
                 assertNull(own.parentSpanId)
                 var outboundSpan: String? = null
@@ -95,6 +103,8 @@ class HttpTraceContextTest {
             val upstream = launch(Dispatchers.Default) { back.second.start(backContext) { backReady.complete(Unit) } }
             val proxy = launch(Dispatchers.Default) { front.second.start(frontContext) { frontReady.complete(Unit) } }
             try {
+                frontDiagnostics.start(frontContext)
+                backDiagnostics.start(backContext)
                 frontReady.await()
                 backReady.await()
                 suspend fun hit() = client.request(HttpClientRequest(HttpClientMethod.Get, url(front.first),
@@ -106,6 +116,17 @@ class HttpTraceContextTest {
                 val right = async { hit() }
                 assertNotEquals(foreign, left.await())
                 assertNotEquals(left.await(), right.await())
+                val traceIds = setOf(left.await(), right.await())
+                suspend fun exported(events: Channel<Pair<HttpRouteDiagnostic, LogContext>>) = List(2) {
+                    val (event, log) = events.receive()
+                    assertEquals(200, event.httpStatus)
+                    assertEquals("/trace", event.routePattern)
+                    assertEquals(event.traceId, log.traceId)
+                    event.traceId to log.requestId
+                }.toMap().also { assertEquals(traceIds, it.keys) }
+                val frontIds = exported(frontEvents)
+                val backIds = exported(backEvents)
+                for (id in traceIds) assertNotEquals(frontIds[id], backIds[id])
                 assertNull(currentHttpTrace())
             } finally {
                 client.close()
@@ -113,6 +134,8 @@ class HttpTraceContextTest {
                 back.second.stop()
                 proxy.join()
                 upstream.join()
+                frontDiagnostics.stop(frontContext)
+                backDiagnostics.stop(backContext)
             }
         }
     }
@@ -181,7 +204,11 @@ class HttpTraceContextTest {
         }
     }
 
-    private fun context(trustLoopback: Boolean, handle: suspend (HttpContext) -> String) = NetonContext(emptyArray()).apply {
+    private suspend fun context(
+        trustLoopback: Boolean,
+        diagnostics: HttpRouteDiagnosticsComponent? = null,
+        handle: suspend (HttpContext) -> String,
+    ) = NetonContext(emptyArray()).apply {
         bind(HttpTraceIngress::class, HttpTraceIngress { trustLoopback && it == "127.0.0.1" })
         bind(RequestEngine::class, object : RequestEngine {
             override fun registerRoute(route: RouteDefinition) = error("Frozen fixture")
@@ -189,6 +216,7 @@ class HttpTraceContextTest {
                 override suspend fun invoke(context: HttpContext, args: HandlerArgs) { context.response.text(handle(context)) }
             }))
         })
+        diagnostics?.init(this, Unit)
         freeze()
     }
 

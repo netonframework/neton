@@ -3,6 +3,8 @@ package neton.http.adapter
 import neton.core.http.adapter.HttpServerConfig
 import neton.http.diagnostics.HttpRouteDiagnostics
 import neton.http.diagnostics.HttpTraceIngress
+import neton.http.diagnostics.RouteDiagnosticBuffer
+import neton.http.diagnostics.currentHttpTrace
 import neton.http.diagnostics.inboundTrace
 
 import kotlinx.coroutines.CancellationException
@@ -663,7 +665,7 @@ public class BufferedHttpDispatcher(
         var actorId: String? = null
     }
 
-    private fun notifyCompletion(route: CompiledRoute, context: BufferedHttpContext, call: ObservedCall, status: Int?) {
+    private suspend fun notifyCompletion(route: CompiledRoute, context: BufferedHttpContext, call: ObservedCall, status: Int?) {
         val completion = try {
             val finalStatus = status ?: context.response.takeIf { it.isCommitted }?.status?.code
             RouteCompletion(
@@ -684,7 +686,8 @@ public class BufferedHttpDispatcher(
         }
         for (observer in route.observers) {
             try {
-                observer.observe(completion)
+                if (observer is RouteDiagnosticBuffer) observer.observe(completion, currentHttpTrace())
+                else observer.observe(completion)
             } catch (_: Throwable) {
                 runCatching { logger()?.warn("http.route.completion.observer_failed") }
             }
