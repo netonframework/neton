@@ -9,13 +9,17 @@ import neton.http.client.HttpClientBody
 import neton.http.client.HttpClientMethod
 import neton.http.client.HttpClientRequest
 
-/** First request/result profile. QUERY never schedules a callback. */
+/** QUERY never schedules a callback; CALLBACK names a pre-registered sender operation, not a URL. */
 @Serializable
-data class DurableQueryCommand(val identity: DeliveryIdentity, val operationType: String,
+data class DurableCommand(val identity: DeliveryIdentity, val operationType: String,
     val schemaVersion: Int, val acceptUntil: Long, val payload: String,
-    val kind: String, val replyMode: String) {
+    val kind: String, val replyMode: String, val callbackOperationId: String? = null) {
     init {
-        require(kind == "COMMAND" && replyMode == "QUERY")
+        require(kind == "COMMAND" && when (replyMode) {
+            "QUERY" -> callbackOperationId == null
+            "CALLBACK" -> callbackOperationId?.let(outboxUuid::matches) == true
+            else -> false
+        })
         require(identity.protocolVersion == 1 && inboxHash(identity.requestDigest))
         require(listOf(identity.messageId, identity.invocationId).all { it.length in 1..128 && '\u0000' !in it })
         require(operationType.matches(Regex("[a-zA-Z0-9_.-]{1,128}")) && schemaVersion > 0)
@@ -25,6 +29,8 @@ data class DurableQueryCommand(val identity: DeliveryIdentity, val operationType
 
     internal fun scope(): InboxScope = InboxScope(identity.namespace, identity.tenant, identity.source, identity.target)
 }
+
+typealias DurableQueryCommand = DurableCommand
 
 /** A dedicated authenticated scope, with no terminal callback sink for this query-only profile. */
 class PostgresQueryCommandInbox(private val db: DbContext, private val scope: InboxScope,
@@ -45,11 +51,62 @@ class PostgresQueryCommandInbox(private val db: DbContext, private val scope: In
     suspend fun run(effect: suspend DbContext.(DeliveryIdentity, String) -> String) = inbox.runWorker(effect = effect)
 
     private suspend fun verify(command: DurableQueryCommand) {
+        require(command.replyMode == "QUERY")
         require(command.scope() == scope && command.operationType == operationType && command.schemaVersion == schemaVersion)
         check(!db.inTransaction()) { "Command ingress requires its own transactions" }
         require(command.identity.requestDigest == db.queryCommandDigest(command))
     }
 }
+
+/** Scope and invocation must be dedicated to this trusted, pre-registered callback operation. */
+class PostgresCallbackCommandInbox(private val db: DbContext, private val scope: InboxScope,
+    private val operationType: String, private val schemaVersion: Int, private val invocationId: String,
+    private val senderOperationId: String, private val sendUntil: Long, private val validatePayload: (String) -> Boolean) {
+    init {
+        require(outboxUuid.matches(senderOperationId) && sendUntil in 1..253_402_300_799L)
+        require(invocationId.length in 1..128 && '\u0000' !in invocationId)
+    }
+    private val queue = PostgresResultOutbox(db, scope)
+    private val payloadPrefix = "$senderOperationId:"
+    private val inbox = AsyncInbox(db, scope, AsyncInboxTerminalSink { tx, receipt ->
+        check(receipt.identity.invocationId == invocationId)
+        queue.enqueue(tx, SenderResultPush(senderOperationId, receipt), sendUntil)
+    })
+
+    suspend fun accept(command: DurableCommand): AsyncInboxReceipt {
+        verify(command)
+        require(validatePayload(command.payload))
+        return inbox.accept(command.identity, command.acceptUntil, payloadPrefix + command.payload)
+    }
+
+    suspend fun query(command: DurableCommand): AsyncInboxReceipt? {
+        verify(command)
+        return inbox.lookup(command.identity, command.acceptUntil)
+    }
+
+    suspend fun run(effect: suspend DbContext.(DeliveryIdentity, String) -> String) = inbox.runWorker { identity, payload ->
+        check(payload.startsWith(payloadPrefix)) { "Callback operation no longer matches the accepted command" }
+        effect(identity, payload.removePrefix(payloadPrefix))
+    }
+
+    suspend fun dispatchResults(transport: NetonHttpResultTransport, onWorkerFailure: () -> Unit = {}) =
+        queue.run(transport, onWorkerFailure)
+
+    private suspend fun verify(command: DurableCommand) {
+        check(!db.inTransaction()) { "Command ingress requires its own transactions" }
+        require(command.scope() == scope && command.operationType == operationType && command.schemaVersion == schemaVersion &&
+            command.replyMode == "CALLBACK" && command.identity.invocationId == invocationId &&
+            command.callbackOperationId == senderOperationId && command.acceptUntil <= sendUntil)
+        require(command.identity.requestDigest == db.callbackCommandDigest(command))
+    }
+}
+
+private suspend fun DbContext.callbackCommandDigest(command: DurableCommand): String =
+    fetchAll("""
+        SELECT encode(sha256(convert_to(jsonb_build_array('neton-command-callback-v1',CAST(:operation AS text),
+            CAST(:schema AS integer),CAST(:payload AS text))::text,'UTF8')),'hex') AS digest
+    """.trimIndent(), mapOf("operation" to command.operationType, "schema" to command.schemaVersion,
+        "payload" to command.payload)).single().string("digest")
 
 internal suspend fun DbContext.queryCommandDigest(command: DurableQueryCommand): String =
     fetchAll("""
@@ -59,7 +116,7 @@ internal suspend fun DbContext.queryCommandDigest(command: DurableQueryCommand):
         .single().string("digest")
 
 /** A single transport attempt to a pinned peer. Null is unknown, never permission to use a new message ID. */
-class NetonHttpQueryCommandTransport(private val client: HttpClient, peers: Map<InboxScope, OutboxHttpPeer>) {
+class NetonHttpCommandTransport(private val client: HttpClient, peers: Map<InboxScope, OutboxHttpPeer>) {
     private val peers = peers.toMap()
 
     suspend fun deliver(command: DurableQueryCommand): AsyncInboxReceipt? = exchange(command, query = false)
@@ -81,3 +138,5 @@ class NetonHttpQueryCommandTransport(private val client: HttpClient, peers: Map<
         }
     }
 }
+
+typealias NetonHttpQueryCommandTransport = NetonHttpCommandTransport

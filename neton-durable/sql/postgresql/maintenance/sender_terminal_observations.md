@@ -72,6 +72,15 @@ The HTTP transport sends one request to a deployment-pinned endpoint, accepts
 only a matching durable receipt, and does not enqueue, retry or send callbacks.
 Configure the borrowed HTTP client without redirect forwarding or implicit replays.
 
+For `COMMAND/CALLBACK`, reserve sender result identities first and provision
+the resulting operation ID and invocation in a dedicated authenticated
+`PostgresCallbackCommandInbox` scope. The callback command digest uses
+`neton-command-callback-v1` in place of the QUERY tag; the operation ID is
+checked against the pre-registration and pinned in the accepted payload.
+Never rebind an outstanding invocation. Run its local Inbox and V032/V033
+result dispatcher under application ownership. The command names an operation,
+never an address or credential. Automatic sender enqueue is still QUERY-only.
+
 Apply V034 before using `SenderTargetResults.enqueueQueryCommands`. It saves
 the original wires and result plan in one transaction, including for multiple
 fixed targets, but does not start a delivery worker. It cannot turn a prior

@@ -184,13 +184,19 @@ fun main(args: Array<String>) {
         return
     }
     val resultUrl = getEnv("DC03_ASYNC_RESULT_URL")
+    val callbackCommand = getEnv("DC03_CALLBACK_COMMAND") == "1"
     val client = if (role != "receiver" || resultUrl != null) HttpClient.create { } else null
     val auto = getEnv("DC03_SAGA_AUTO") == "1"
     val resultScope = resultUrl?.let { InboxScope("dc03", "local", "orders", env("TARGET")) }
-    val resultQueue = resultScope?.let { PostgresResultOutbox(db, it) }
+    val resultQueue = resultScope?.takeUnless { callbackCommand }?.let { PostgresResultOutbox(db, it) }
     val resultStatusAuth = getEnv("DC03_ASYNC_RESULT_STATUS_TOKEN")?.let { "Bearer $it" }
     val commandScope = InboxScope("dc03-command", "local", "orders", env("TARGET"))
-    val queryCommandInbox = if (role == "receiver" && getEnv("DC03_QUERY_COMMAND") == "1")
+    val callbackInbox = if (role == "receiver" && callbackCommand)
+        PostgresCallbackCommandInbox(db, checkNotNull(resultScope), "credit", 1, env("CALLBACK_COMMAND_INVOCATION"),
+            env("ASYNC_RESULT_OPERATION"), env("ASYNC_RESULT_DEADLINE").toLong()) {
+            it.toIntOrNull()?.let { amount -> amount in 1..1000 } == true
+        } else null
+    val queryCommandInbox = if (role == "receiver" && !callbackCommand && getEnv("DC03_QUERY_COMMAND") == "1")
         PostgresQueryCommandInbox(db, commandScope, "credit", 1) { it.toIntOrNull()?.let { amount -> amount in 1..1000 } == true }
     else null
     val queryCommandTransport = getEnv("DC03_QUERY_COMMAND_URL")?.let {
@@ -284,6 +290,19 @@ fun main(args: Array<String>) {
                     }
                 }
             }
+            if (callbackInbox != null) onStart {
+                check(worker == null)
+                worker = CoroutineScope(Dispatchers.Default).launch {
+                    callbackInbox.run { _, payload ->
+                        val amount = payload.toInt()
+                        applyCredit(amount)
+                        "credited:$amount"
+                    }
+                }
+                returnWorker = CoroutineScope(Dispatchers.Default).launch {
+                    callbackInbox.dispatchResults(checkNotNull(resultTransport))
+                }
+            }
             routing {
                 get("/ready") { ctx -> ctx.response.text(role) }
                 if (role == "receiver" && async == null && receiptTenant == null) for (op in listOf("receive", "lookup")) post("/outbox/$op") { ctx ->
@@ -345,21 +364,24 @@ fun main(args: Array<String>) {
                         ctx.response.text("INVALID")
                     }
                 }
-                if (queryCommandInbox != null || queryCommandTransport != null) for (op in listOf("accept", "query")) {
+                if (queryCommandInbox != null || callbackInbox != null || queryCommandTransport != null) for (op in listOf("accept", "query")) {
                     post("/command/$op") { ctx ->
                         if (ctx.request.headers["Authorization"] != auth) {
                             ctx.response.status = HttpStatus.UNAUTHORIZED
                             ctx.response.text("unauthorized")
                         } else try {
                             val command = Json.decodeFromString<DurableQueryCommand>(ctx.request.text())
-                            val receipt = if (queryCommandInbox != null) {
+                            val receipt = if (callbackInbox != null) {
+                                if (op == "accept") callbackInbox.accept(command) else callbackInbox.query(command)
+                            } else if (queryCommandInbox != null) {
                                 if (op == "accept") queryCommandInbox.accept(command) else queryCommandInbox.query(command)
                             } else {
                                 val transport = checkNotNull(queryCommandTransport)
                                 if (op == "accept") transport.deliver(command) else transport.query(command)
                             }
                             if (receipt == null) {
-                                ctx.response.status = if (queryCommandInbox == null) HttpStatus.SERVICE_UNAVAILABLE else HttpStatus.NOT_FOUND
+                                ctx.response.status = if (queryCommandInbox == null && callbackInbox == null)
+                                    HttpStatus.SERVICE_UNAVAILABLE else HttpStatus.NOT_FOUND
                                 ctx.response.text("UNKNOWN")
                             } else {
                                 if (receipt.state == AsyncInboxState.RECEIVED) ctx.response.status = HttpStatus.ACCEPTED

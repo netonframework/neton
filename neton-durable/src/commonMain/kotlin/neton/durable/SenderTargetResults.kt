@@ -63,8 +63,7 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
 
     /** Save every QUERY wire with its original identity and the result plan. Does not send or claim. */
     suspend fun enqueueQueryCommands(key: String, commands: List<DurableQueryCommand>, retentionUntil: Long): SubmissionReceipt =
-        reserve(key, commands.map { InboxResultTarget(it.identity, it.acceptUntil) }, retentionUntil,
-            commands.associateBy { it.identity.target })
+        enqueueQueryCommandsImpl(key, commands, retentionUntil, null)
 
     /**
      * Enqueue and apply a bounded local database effect in one owned transaction. The effect runs only
@@ -72,8 +71,14 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
      */
     suspend fun enqueueQueryCommands(key: String, commands: List<DurableQueryCommand>, retentionUntil: Long,
         effect: suspend DbContext.(operationId: String) -> Unit): SubmissionReceipt =
-        reserve(key, commands.map { InboxResultTarget(it.identity, it.acceptUntil) }, retentionUntil,
+        enqueueQueryCommandsImpl(key, commands, retentionUntil, effect)
+
+    private suspend fun enqueueQueryCommandsImpl(key: String, commands: List<DurableQueryCommand>, retentionUntil: Long,
+        effect: (suspend DbContext.(String) -> Unit)?): SubmissionReceipt {
+        require(commands.all { it.replyMode == "QUERY" })
+        return reserve(key, commands.map { InboxResultTarget(it.identity, it.acceptUntil) }, retentionUntil,
             commands.associateBy { it.identity.target }, effect)
+    }
 
     private suspend fun reserve(key: String, targets: List<InboxResultTarget>, retentionUntil: Long,
         commands: Map<String, DurableQueryCommand>, effect: (suspend DbContext.(String) -> Unit)? = null): SubmissionReceipt {

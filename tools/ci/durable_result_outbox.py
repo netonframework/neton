@@ -17,7 +17,7 @@ from durable_outbox_copy import wait_for
 from saga_recovery_capacity import process_log
 
 
-def run(binary, migrate=False, exhaust=False, capacity=0, expired=False):
+def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callback=False):
     with ExitStack() as stack:
         sender_db, sender_sql = stack.enter_context(database("outbox"))
         receiver_db, receiver_sql = stack.enter_context(database("receiver"))
@@ -35,9 +35,10 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False):
         }):
             _, sender = start(stack, binary, "outbox", sender_db, token)
         expiry = int(receiver_sql("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint+600;"))
+        canonical = b'["neton-command-callback-v1", "credit", 1, "7"]' if callback else b"credit:v1:7"
         identity = dict(protocolVersion=1, namespace="dc03", tenant="local", source="orders", target="ledger",
                         messageId="result-dispatch", invocationId="result-dispatch",
-                        requestDigest=hashlib.sha256(b"credit:v1:7").hexdigest())
+                        requestDigest=hashlib.sha256(canonical).hexdigest())
         status, body = request(sender, "/outbox/results/register", json.dumps(dict(
             key="auto-result", retentionUntil=expiry + 600, targets=[dict(identity=identity, acceptUntil=expiry)])), token)
         expect(status, 200)
@@ -91,8 +92,8 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False):
                 "DC03_ASYNC_RESULT_TOKEN": push_token, "DC03_ASYNC_RESULT_OPERATION": operation,
                 "DC03_ASYNC_RESULT_DEADLINE": str(expiry + 600),
                 "DC03_ASYNC_RESULT_STATUS_TOKEN": status_token,
-            }):
-                return start(stack, binary, "receiver", uri, token, async_inbox=True)
+            } | ({"DC03_CALLBACK_COMMAND": "1", "DC03_CALLBACK_COMMAND_INVOCATION": identity["invocationId"]} if callback else {})):
+                return start(stack, binary, "receiver", uri, token, async_inbox=not callback)
 
         def cutover(stage, schema_conflict=False):
             result = subprocess.run([binary, f"--{stage}-result-cutover"], check=not schema_conflict, timeout=30,
@@ -143,8 +144,17 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False):
                     FOR EACH ROW EXECUTE FUNCTION witness_capacity_attempt();
             """)
         receiver, port = boot()
-        status, body = request(port, "/async/accept",
-                               json.dumps(dict(identity=identity, amount=7, expiresAt=expiry)), token)
+        accept_path = "/command/accept" if callback else "/async/accept"
+        wire = (dict(identity=identity, operationType="credit", schemaVersion=1, acceptUntil=expiry, payload="7",
+                     kind="COMMAND", replyMode="CALLBACK", callbackOperationId=operation)
+                if callback else dict(identity=identity, amount=7, expiresAt=expiry))
+        if callback:
+            wrong = dict(wire, callbackOperationId="00000000-0000-4000-8000-000000000000")
+            expect(request(port, accept_path, json.dumps(wrong), token)[0], 400)
+            wrong = dict(wire, identity=dict(identity, invocationId="unregistered"))
+            expect(request(port, accept_path, json.dumps(wrong), token)[0], 400)
+            expect(receiver_sql("SELECT count(*) FROM nd_async_inbox;"), "0")
+        status, body = request(port, accept_path, json.dumps(wire), token)
         expect(status, 202)
         receipt = json.loads(body)["receiptId"]
 
@@ -159,10 +169,11 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False):
             expect(status, 200)
             expect(json.loads(payload), dict(pending=pending, leased=leased, confirmed=confirmed, needsAttention=attention))
 
-        expect(delivery_status(port, token)[0], 401)
-        expect(summary(port, token)[0], 401)
-        expect(request(port, "/async/delivery-status",
-                       json.dumps("00000000-0000-4000-8000-000000000000"), status_token)[0], 404)
+        if not callback:
+            expect(delivery_status(port, token)[0], 401)
+            expect(summary(port, token)[0], 401)
+            expect(request(port, "/async/delivery-status",
+                           json.dumps("00000000-0000-4000-8000-000000000000"), status_token)[0], 404)
         if capacity:
             wait_for(lambda: receiver_sql("SELECT is_called FROM capacity_business_attempt;"),
                      lambda value: value == "t", "worker executed business SQL against a full RESULT queue")
@@ -209,7 +220,8 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False):
         expect(json.loads(original), dict(operationId=operation, receipt=dict(
             identity=identity, receiptId=receipt, state="SUCCEEDED", result="credited:7")))
         expect(receiver_sql("SELECT state,attempts FROM nd_async_result_outbox;"), "LEASED|1")
-        expect_summary(port, leased=1)
+        if not callback:
+            expect_summary(port, leased=1)
         expect(sender_sql("SELECT receipt_id,state FROM nd_remote_result;"), f"{receipt}|SUCCEEDED")
         receiver.kill()
         receiver.wait(timeout=5)
@@ -290,11 +302,14 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False):
             return
         wait_for(lambda: target_sql("SELECT state,attempts FROM nd_async_result_outbox;"),
                  lambda value: value == "CONFIRMED|2", "matching RESULT acknowledgment")
-        status, view = delivery_status(restarted)
+        if not callback:
+            status, view = delivery_status(restarted)
+            expect(status, 200)
+            expect(json.loads(view), dict(state="CONFIRMED", attempts=2, sendUntil=expiry + 600))
+            expect_summary(restarted, confirmed=1)
+        status, replay = request(restarted, accept_path, json.dumps(wire), token)
         expect(status, 200)
-        expect(json.loads(view), dict(state="CONFIRMED", attempts=2, sendUntil=expiry + 600))
-        expect_summary(restarted, confirmed=1)
-        expect(request(restarted, "/async/accept", json.dumps(dict(identity=identity, amount=7, expiresAt=expiry)), token)[0], 200)
+        expect(json.loads(replay)["receiptId"], receipt)
         expect(receiver_sql("SELECT balance,applies FROM ledger;"), "7|1")
         expect(receiver_sql("SELECT count(*) FROM nd_async_result_outbox;"), "1")
         expect(sender_sql("SELECT receipt_id,state FROM nd_remote_result;"), f"{receipt}|SUCCEEDED")
@@ -309,6 +324,8 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False):
             expect(target_sql("SELECT count(*) FROM nd_async_result_outbox;"), "1")
             print("DC-23/DC-30 cross-database RESULT PASS: target resumes original HTTP result, source fenced, no repeated effect")
             print("DC-27/DC-50 RESULT schema PASS: old target rolls back the batch; upgraded target resumes the original plan")
+        elif callback:
+            print("DC-30 CALLBACK ingress PASS: registered operation only; lost callback ACK resumes without a repeated effect")
         else:
             print("DC-23/DC-30 automatic RESULT PASS: durable intent, lost ACK restart, exact replay, no confirmation loop")
 
@@ -321,3 +338,4 @@ if __name__ == "__main__":
     run(binary, expired=True)
     run(binary, capacity=256)
     run(binary, capacity=4096)
+    run(binary, callback=True)
