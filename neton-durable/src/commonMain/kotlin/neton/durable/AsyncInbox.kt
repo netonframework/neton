@@ -139,7 +139,8 @@ class AsyncInbox(private val db: DbContext, private val scope: InboxScope,
             requireInline(result)
             val receiptId = row.string("rid")
             // Do not extend the terminal index-update window in which alias inserts may wait.
-            terminalSink?.enqueue(this, AsyncInboxReceipt(identity, receiptId, AsyncInboxState.SUCCEEDED, result))
+            if (terminalSink != null) publishInboxTerminal(scope,
+                AsyncInboxReceipt(identity, receiptId, AsyncInboxState.SUCCEEDED, result), terminalSink)
             check(execute("UPDATE nd_async_inbox SET result=:result,owner_token=NULL,owner_until=NULL WHERE receipt_id=CAST(:rid AS uuid) AND result IS NULL",
                 mapOf("result" to result, "rid" to receiptId)) == 1L)
             true
@@ -176,7 +177,8 @@ class AsyncInbox(private val db: DbContext, private val scope: InboxScope,
                     throw HandlerRejection(rejected)
                 }
                 requireInline(result)
-                terminalSink?.enqueue(this, AsyncInboxReceipt(identity, claim.string("rid"), AsyncInboxState.SUCCEEDED, result))
+                if (terminalSink != null) publishInboxTerminal(scope,
+                    AsyncInboxReceipt(identity, claim.string("rid"), AsyncInboxState.SUCCEEDED, result), terminalSink)
                 val updated = execute("UPDATE nd_async_inbox SET result=:result,owner_token=NULL,owner_until=NULL WHERE $live",
                     key + ("result" to result))
                 if (updated != 1L) throw DecisionClaimExpired()
@@ -191,8 +193,8 @@ class AsyncInbox(private val db: DbContext, private val scope: InboxScope,
                 if (terminalSink != null) {
                     val row = fetchAll("SELECT message_id,invocation_id,digest FROM nd_async_inbox WHERE $live", key)
                         .singleOrNull() ?: return@inboxTransaction false
-                    terminalSink.enqueue(this,
-                        AsyncInboxReceipt(identity(row), claim.string("rid"), AsyncInboxState.FAILED, null, failed.rejection.code))
+                    publishInboxTerminal(scope,
+                        AsyncInboxReceipt(identity(row), claim.string("rid"), AsyncInboxState.FAILED, null, failed.rejection.code), terminalSink)
                 }
                 val updated = execute("UPDATE nd_async_inbox SET rejection=:code,owner_token=NULL,owner_until=NULL WHERE $live",
                     key + ("code" to failed.rejection.code))

@@ -100,11 +100,21 @@ class InboxTransactionPostgresTest {
         val id = identity("async")
         val scope = InboxScope(id.namespace, id.tenant, id.source, id.target)
         val read = AsyncInbox(observer, scope)
+        val resultQueue = PostgresResultOutbox(db, scope)
+        val operation = "bba77e48-701b-46b4-a039-923a06594786"
         val inSink = CompletableDeferred<Unit>()
         val releaseSink = CompletableDeferred<Unit>()
         val inbox = AsyncInbox(db, scope) { owner, receipt ->
             assertSame(db, owner)
             assertEquals(AsyncInboxState.SUCCEEDED, receipt.state)
+            val push = SenderResultPush(operation, receipt)
+            assertFailsWith<IllegalStateException> {
+                resultQueue.enqueue(owner, push.copy(receipt = receipt.copy(result = "forged")), deadline)
+            }
+            coroutineScope {
+                async { assertFailsWith<IllegalStateException> { resultQueue.enqueue(owner, push, deadline) } }.await()
+            }
+            resultQueue.enqueue(owner, push, deadline)
             owner.execute("UPDATE ledger SET balance=balance+1 WHERE id=1")
             inSink.complete(Unit)
             releaseSink.await()
@@ -121,6 +131,9 @@ class InboxTransactionPostgresTest {
         assertNull(read.lookup(id, deadline))
         val accepted = inbox.accept(id, deadline, "payload")
         assertEquals(AsyncInboxState.RECEIVED, accepted.state)
+        val forged = SenderResultPush(operation, accepted.copy(state = AsyncInboxState.SUCCEEDED, result = "forged"))
+        assertFailsWith<IllegalStateException> { resultQueue.enqueue(db, forged, deadline) }
+        db.transaction { assertFailsWith<IllegalStateException> { resultQueue.enqueue(db, forged, deadline) } }
         assertEquals(accepted, read.lookup(id, deadline))
         val before = observer.applies()
         val balance = observer.balance()
@@ -165,6 +178,7 @@ class InboxTransactionPostgresTest {
             assertTrue(processed.await())
         }
         assertEquals(accepted.copy(state = AsyncInboxState.SUCCEEDED, result = "result"), read.lookup(id, deadline))
+        assertEquals(ResultDeliveryState.PENDING, resultQueue.status(accepted.receiptId)?.state)
         assertEquals(before + 1, observer.applies())
         assertEquals(balance + 1, observer.balance())
 

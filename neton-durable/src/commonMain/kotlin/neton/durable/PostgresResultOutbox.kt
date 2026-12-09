@@ -43,14 +43,14 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
 
     /** Enlist from the Async Inbox terminal sink, before its outer transaction commits. */
     suspend fun enqueue(transaction: DbContext, push: SenderResultPush, sendUntil: Long) {
-        check(transaction === db && db.inTransaction()) { "RESULT needs its bound owner transaction" }
+        check(transaction === db) { "RESULT needs its bound owner transaction" }
         val receipt = push.receipt
+        db.requireInboxTerminal(scope, receipt)
         val id = receipt.identity
         require(outboxUuid.matches(push.operationId) && id.protocolVersion == 1 &&
             InboxScope(id.namespace, id.tenant, id.source, id.target) == scope &&
             receipt.state != AsyncInboxState.RECEIVED && receipt.matchesAsyncInboxResult(id) &&
             sendUntil in 1..253_402_300_799L)
-        db.inboxAdmission(scope, InboxProfile.ASYNC)
         db.awaitEnqueueGate()
         val inserted = db.execute("""
             INSERT INTO nd_async_result_outbox(receipt_id,namespace,tenant,source_id,target_id,wire,send_until)

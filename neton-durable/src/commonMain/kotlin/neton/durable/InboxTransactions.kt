@@ -30,7 +30,7 @@ internal suspend fun <R> DbContext.inboxTransaction(
     return transaction {
         check(this === bound) { "Inbox requires its exact bound DbContext" }
         val identity = checkNotNull(transactionIdentity()) { "Inbox requires an active database transaction" }
-        inInboxTransaction(identity) {
+        inInboxTransaction(identity, scope, profile) {
             if (proof == null) inboxAdmission(scope, profile) else inboxAuthorityAdmission(scope, profile, proof)
             block()
         }
@@ -53,8 +53,37 @@ internal suspend fun DbContext.joinCommittedInbox(scope: InboxScope, block: susp
     block()
 }
 
-private suspend fun <R> DbContext.inInboxTransaction(identity: Any, block: suspend DbContext.() -> R): R {
-    val boundary = InboxTransaction(this, identity)
+/** Bind an enqueue to the exact terminal sink, not merely any active transaction from this database. */
+internal suspend fun DbContext.publishInboxTerminal(scope: InboxScope, receipt: AsyncInboxReceipt, sink: AsyncInboxTerminalSink) {
+    val boundary = asyncInboxOwner(scope)
+    check(boundary.terminal == null) { "Nested Inbox terminal sink" }
+    boundary.terminal = receipt
+    try {
+        sink.enqueue(this, receipt)
+    } finally {
+        boundary.terminal = null
+    }
+}
+
+internal suspend fun DbContext.requireInboxTerminal(scope: InboxScope, receipt: AsyncInboxReceipt) {
+    check(asyncInboxOwner(scope).terminal == receipt) { "RESULT requires the current Inbox terminal receipt" }
+}
+
+@OptIn(DbTransactionBridgeApi::class)
+private suspend fun DbContext.asyncInboxOwner(scope: InboxScope): InboxTransaction {
+    val context = currentCoroutineContext()
+    context.ensureActive()
+    val boundary = context[InboxTransaction]
+    check(boundary != null && boundary.db === this && boundary.scope == scope && boundary.profile == InboxProfile.ASYNC &&
+        boundary.owner != null && boundary.owner === context[Job] && boundary.identity === transactionIdentity()) {
+        "Inbox terminal sink requires its exact owner transaction and coroutine"
+    }
+    return boundary
+}
+
+private suspend fun <R> DbContext.inInboxTransaction(identity: Any, scope: InboxScope, profile: InboxProfile,
+    block: suspend DbContext.() -> R): R {
+    val boundary = InboxTransaction(this, identity, scope, profile)
     return withContext(boundary) {
         boundary.owner = checkNotNull(currentCoroutineContext()[Job])
         try {
@@ -65,7 +94,9 @@ private suspend fun <R> DbContext.inInboxTransaction(identity: Any, block: suspe
     }
 }
 
-private class InboxTransaction(val db: DbContext, val identity: Any) : AbstractCoroutineContextElement(Key) {
+private class InboxTransaction(val db: DbContext, val identity: Any, val scope: InboxScope, val profile: InboxProfile) :
+    AbstractCoroutineContextElement(Key) {
     var owner: Job? = null
+    var terminal: AsyncInboxReceipt? = null
     companion object Key : CoroutineContext.Key<InboxTransaction>
 }

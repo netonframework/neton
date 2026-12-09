@@ -10,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
 
-from durable_dc03 import _hold_fixture_lock, database, expect, hold_table, request, start, stop
+from durable_dc03 import ROOT, _hold_fixture_lock, database, expect, hold_table, request, start, stop
 
 
 def run(binary):
@@ -363,7 +363,9 @@ def fan_out_targets(binary):
 
 
 def native(binary):
-    with database("receiver") as (uri, _):
+    with database("receiver") as (uri, sql):
+        for migration in ("V032__async_result_outbox.sql", "V033__async_result_failure.sql"):
+            sql((ROOT / "neton-durable/sql/postgresql" / migration).read_text())
         result = subprocess.run([str(binary), "--ktest_filter=*InboxTransactionPostgresTest*", "--ktest_logger=GTEST"],
                                 env=dict(os.environ, NETON_INBOX_TEST_URI=uri), text=True, capture_output=True, timeout=60)
         print(result.stdout, end="")
