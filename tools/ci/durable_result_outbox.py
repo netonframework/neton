@@ -13,12 +13,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
-from durable_dc03 import ROOT, database, expect, request, start
+from durable_dc03 import ROOT, _hold_fixture_lock, database, expect, request, start
 from durable_outbox_copy import wait_for
 from saga_recovery_capacity import process_log
 
 
-def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callback=False, cancel=False):
+def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callback=False, cancel=False, gate_timeout=False):
     trace = callback and (migrate or cancel)
     original_trace_id = "1" * 32
     original_trace = f"00-{original_trace_id}-{'2' * 16}-00" if trace else None
@@ -95,7 +95,7 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                     expect(status, 200)
                     expect(json.loads(acknowledgment), dict(protocolVersion=1, result=json.loads(raw)))
                     observations.put(raw)
-                    if attempt == 1 and not capacity:
+                    if attempt == 1 and not (capacity or gate_timeout):
                         wake.wait(8)
                         self.close_connection = True
                         return
@@ -221,6 +221,21 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
             status, body = request(port, "/command/query", json.dumps(wire), token)
             if status not in (200, 202):
                 raise AssertionError(f"Expected accepted CALLBACK receipt, got {status}: {body!r}")
+        elif gate_timeout:
+            with _hold_fixture_lock(receiver_sql, """
+                SELECT pg_backend_pid() FROM pg_advisory_xact_lock(hashtextextended(jsonb_build_array(
+                    'neton-result-outbox-v1','dc03','local','orders','ledger')::text,0));
+            """.strip(), "RESULT enqueue gate timeout") as blocked:
+                status, body = request(port, accept_path, json.dumps(wire), token)
+                expect(status, 202)
+                blocked(1)
+                wait_for(lambda: "ASYNC_INBOX_WORKER_PAUSED" in process_log(receiver.pid), bool,
+                         "worker observes the RESULT queue lock timeout while the lock remains held")
+                expect(receiver_sql("SELECT balance,applies FROM ledger;"), "0|0")
+                expect(receiver_sql("SELECT result IS NULL,rejection IS NULL FROM nd_async_inbox;"), "t|t")
+                expect(receiver_sql("SELECT count(*) FROM nd_async_result_outbox;"), "0")
+                expect(sender_sql("SELECT count(*) FROM nd_remote_result;"), "0")
+                expect(request(port, accept_path, json.dumps(wire), token), (202, body))
         else:
             status, body = request(port, accept_path, json.dumps(wire), token)
             expect(status, 202)
@@ -236,6 +251,18 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
             status, payload = summary(port)
             expect(status, 200)
             expect(json.loads(payload), dict(pending=pending, leased=leased, confirmed=confirmed, needsAttention=attention))
+
+        if gate_timeout:
+            expect(json.loads(next_wire()), dict(operationId=operation, receipt=dict(
+                identity=identity, receiptId=receipt, state="SUCCEEDED", result="credited:7")))
+            wait_for(lambda: receiver_sql("SELECT state,attempts FROM nd_async_result_outbox;"),
+                     lambda value: value == "CONFIRMED|1", "original RESULT confirms after release")
+            expect(receiver_sql("SELECT balance,applies FROM ledger;"), "7|1")
+            expect(sender_sql("SELECT receipt_id,state FROM nd_remote_result;"), f"{receipt}|SUCCEEDED")
+            expect_summary(port, confirmed=1)
+            expect(len(wires), 1)
+            print("RESULT enqueue gate timeout PASS: no partial commit, same receipt completes once after release")
+            return
 
         if not callback:
             expect(delivery_status(port, token)[0], 401)
@@ -469,6 +496,7 @@ if __name__ == "__main__":
     run(binary, expired=True)
     run(binary, capacity=256)
     run(binary, capacity=4096)
+    run(binary, gate_timeout=True)
     run(binary, callback=True)
     run(binary, callback=True, cancel=True)
     run(binary, migrate=True, callback=True)
