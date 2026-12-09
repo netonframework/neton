@@ -62,7 +62,7 @@ def committed_activation(sql, saga):
         time.sleep(.02)
 
 
-def run(binary, early=False):
+def run(binary, early=False, cancelled_unsent=False):
     with ExitStack() as stack:
         auth, operator, controller = (secrets.token_hex(32) for _ in range(3))
         source_uri, source = stack.enter_context(database("coordinator"))
@@ -221,6 +221,57 @@ def run(binary, early=False):
         expect(source(CHECKPOINT, id=saga), "CHARGING|1|f")
 
         charge_key = f"{saga}:charge:command"
+        if cancelled_unsent:
+            cancel_body = f"{saga}|unsent-charge|1|cancel before charge dispatch"
+            status, cancelled = call(src_port, "cancel", cancel_body, admin=True)
+            expect(status, 200)
+            expect(json.loads(cancelled)["decision"], "APPLIED")
+            expect(source(CHECKPOINT, id=saga), "COMPENSATING|2|t")
+            expect(call(src_port, "dispatch", charge_key), (200, b"RECONCILE_ONLY"))
+            history = source(HISTORY, id=saga)
+            assert history, "cancellation audit must be present before migration"
+            original_outbox = source(QUEUE)
+            plan = uuid.uuid4().hex
+            retirement, activation = f"{saga}|{plan}|target", f"{saga}|{plan}"
+            expect(call(src_port, "retire", retirement, admin=True)[0], 200)
+            target_ctl = {"RESOURCE": "target", "SOURCE": "source", "SOURCE_URL": f"http://127.0.0.1:{src_port}",
+                          "QUEUE_BOUND": "3", "RECOVERY_RESERVE": "1"}
+            dst_proc, dst_port = boot(target_uri, target_ctl)
+            # Occupy independent NORMAL and RESULT slots, leaving only compensation headroom.
+            target("""
+                INSERT INTO saga_queue(message_id,wire) VALUES
+                  ('capacity-fixture:reserve:command','{}'),('capacity-fixture:charge:command','{}');
+            """)
+            with unread_post(dst_port, "/saga/activate", activation, operator):
+                original_activation = committed_activation(target, saga)
+                kill(dst_proc)
+            _, dst_port = boot(target_uri, target_ctl)
+            expect(call(dst_port, "activate", activation, admin=True), (200, original_activation))
+            expect(call(dst_port, "start-status", start_key), (200, start_receipt))
+            expect(call(dst_port, "cancel-status", cancel_body, admin=True), (200, cancelled))
+            expect(target(HISTORY, id=saga), history)
+            expect(target(QUEUE.replace("FROM saga_queue q", "FROM saga_queue q WHERE message_id LIKE :'id'||':%'"), id=saga),
+                   original_outbox)
+            expect(target("SELECT attempted,receipt IS NULL FROM saga_queue WHERE message_id=:'key';", key=charge_key), "f|t")
+            expect(call(src_port, "dispatch", charge_key), (200, b"RETIRED"))
+            expect(call(dst_port, "dispatch", charge_key), (200, b"RECONCILE_ONLY"))
+            release_key = f"{saga}:release:command"
+            expect(call(dst_port, "dispatch", release_key), (200, b"HANDED_OFF"))
+            release_result = result(new_stock, "release")
+            received = call(dst_port, "receive", release_result)
+            expect(received[0], 200)
+            expect(call(dst_port, "receive", release_result), received)
+            expect(call(dst_port, "dispatch", release_key), (200, b"HANDED_OFF"))
+            expect(target(CHECKPOINT, id=saga), "COMPENSATED|3|t")
+            expect(source(QUEUE), original_outbox)
+            expect(target(HISTORY, id=saga), history)
+            expect(new_stock("SELECT reserved,releases FROM reservation WHERE saga_id=:'id';", id=saga), "f|1")
+            for sql in (payment, new_payment):
+                expect(sql("SELECT count(*) FROM payment_decision;"), "0")
+            with lock:
+                expect(dict(observed), {("/saga/receive", "reserve"): 1, ("/saga/receive", "release"): 1})
+            print("DC-18/DC-41 migration PASS: cancelled charge stays historical; restarted target uses the reserved compensation slot once")
+            return
         pool = stack.enter_context(ThreadPoolExecutor(1))
         stack.callback(release_charge_ack.set)
         unresolved = pool.submit(call, src_port, "dispatch", charge_key)
@@ -392,3 +443,4 @@ if __name__ == "__main__":
     binary = parser.parse_args().binary.resolve(strict=True)
     run(binary, early=True)
     run(binary)
+    run(binary, cancelled_unsent=True)
