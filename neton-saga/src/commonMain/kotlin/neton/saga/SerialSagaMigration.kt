@@ -19,11 +19,13 @@ data class SerialSagaMigrationPlan(
     val target: SerialSagaMigrationEndpoint,
     // Complete inventory of commandScope values used before V013; old cancellation digests are opaque.
     val legacyCommandScopes: List<String>,
+    val capacityPool: String? = null,
 ) {
     init {
         require(serialKey(migrationId) && source.resource != target.resource && source.epoch < target.epoch)
         require(legacyCommandScopes.size <= 64 && legacyCommandScopes.all(::serialKey) &&
             legacyCommandScopes == legacyCommandScopes.distinct().sorted())
+        require(capacityPool == null || serialKey(capacityPool))
     }
 }
 
@@ -53,13 +55,18 @@ data class SerialSagaActivation(
  * writers). Source and target lookups are trusted control-channel calls, not supplied proofs from
  * clients. Keep the original plan and the retired source available until activation commits.
  * Install V014 on both databases or neither before preparing the move; do not change that profile
- * during cutover. Pause host polling to let leases settle before trying to freeze a busy scope.
+ * during cutover. A freeze attempt publishes a fixed drain deadline and stops new claims before
+ * waiting for admitted work. Retries never reopen the source or move that deadline.
  *
  * Source rows remain as historical reads, not routing authority. In-flight sends cannot be revoked;
  * participant deadlines and durable idempotency still apply. A claimed intent is never resent by
  * the target, and authenticated late evidence can be routed to the target using the original ref.
  */
-class SerialSagaMigration(private val db: DbContext, private val endpoint: SerialSagaMigrationEndpoint) {
+class SerialSagaMigration(private val db: DbContext, private val endpoint: SerialSagaMigrationEndpoint,
+    private val capacity: SerialSagaCapacity?) {
+    constructor(db: DbContext, endpoint: SerialSagaMigrationEndpoint) : this(db, endpoint, null)
+
+    private val writeDb = if (capacity == null) db else SerialSagaCapacityDb(db, capacity)
     init { require(db.dialect is PostgresDialect) }
 
     suspend fun prepareSource(plan: SerialSagaMigrationPlan): Boolean = pin(plan, plan.source, "SOURCE", "RETIRED")
@@ -74,23 +81,30 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
     suspend fun freeze(plan: SerialSagaMigrationPlan,
         trustedReservation: suspend (SerialSagaMigrationPlan) -> SerialSagaReservation?): SerialSagaRetirement? {
         retirement(plan)?.let { return it }
-        if (!db.phase(plan, "SOURCE")) return retirement(plan)
+        if (!db.phase(plan, "SOURCE") && !db.phase(plan, "DRAINING")) return retirement(plan)
         val reservation = withTimeoutOrNull(8_000) { trustedReservation(plan) } ?: return retirement(plan)
         if (reservation.plan != plan) return null
         return maintenance(plan, plan.source) {
             readRetirement(plan)?.let { return@maintenance it }
-            if (!phase(plan, "SOURCE") || pinnedRetention(plan) != reservation.retentionEnabled ||
-                hasLiveLease(plan) || hasNonSerialStarts(plan) ||
-                (reservation.retentionEnabled && hasArchived(plan))) return@maintenance null
+            if (pinnedRetention(plan) != reservation.retentionEnabled || hasNonSerialStarts(plan)) return@maintenance null
+            if (phase(plan, "SOURCE")) check(execute("""
+                UPDATE ns_serial_saga_cutover SET phase='DRAINING',drain_deadline=clock_timestamp()+interval '60 seconds'
+                WHERE $SERIAL_SCOPE AND phase='SOURCE'
+            """.trimIndent(), plan.scope.serialArgs) == 1L)
+            if (!phase(plan, "DRAINING") || hasLiveLease(plan) || !capacityReady(plan)) return@maintenance null
             registerLegacyScopes(plan)
             check(completeManagement(plan)) { "Serial Saga transfer is missing management audit or evidence bindings" }
-            val snapshot = snapshot(plan, snapshotParts(reservation.retentionEnabled))
+            val snapshot = snapshot(plan, snapshotParts(plan, reservation.retentionEnabled))
             val receipt = fetchAll("SELECT gen_random_uuid()::text AS id").single().string("id")
             val digest = transferDigest(plan, receipt, snapshot)
             check(execute("""
                 UPDATE ns_serial_saga_cutover SET phase='RETIRED', receipt_id=CAST(:receipt AS uuid),
                     digest=:digest,snapshot=:snapshot WHERE $SERIAL_SCOPE
             """.trimIndent(), plan.scope.serialArgs + mapOf("receipt" to receipt, "digest" to digest, "snapshot" to snapshot)) == 1L)
+            serialCapacityGate?.let { gate ->
+                for (row in fetchAll(pending.rows, plan.scope.serialArgs))
+                    check(gate.releasePending(row.string("invocation_id")))
+            }
             SerialSagaRetirement(plan, receipt, digest, snapshot)
         }
     }
@@ -117,17 +131,27 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
         return maintenance(plan, plan.target) {
             readActivation(plan)?.let { return@maintenance it }
             if (reserved(plan) != standby || !emptyTarget(plan)) return@maintenance null
-            val parts = snapshotParts(standby.retentionEnabled)
+            val parts = snapshotParts(plan, standby.retentionEnabled)
             for (part in parts) {
                 val records = "jsonb_populate_recordset(NULL::${part.table},CAST(CAST(:snapshot AS text) AS jsonb)->'${part.key}')"
                 if (part == retention) {
                     // V014's checkpoint trigger may already have inserted a fresh terminal timestamp.
                     execute("""
-                        INSERT INTO ns_serial_saga_retention(saga_id,terminal_at)
-                        SELECT saga_id,terminal_at FROM $records
-                        ON CONFLICT (saga_id) DO UPDATE SET terminal_at=EXCLUDED.terminal_at
+                        INSERT INTO ns_serial_saga_retention(saga_id,terminal_at,archived_at,input_sha256,intent_payload_digests)
+                        SELECT saga_id,terminal_at,archived_at,input_sha256,intent_payload_digests FROM $records
+                        ON CONFLICT (saga_id) DO UPDATE SET terminal_at=EXCLUDED.terminal_at, archived_at=EXCLUDED.archived_at,
+                            input_sha256=EXCLUDED.input_sha256,intent_payload_digests=EXCLUDED.intent_payload_digests
                         WHERE ns_serial_saga_retention.archived_at IS NULL
                     """.trimIndent(), mapOf("snapshot" to proof.snapshot))
+                    continue
+                }
+                if (part == pending) {
+                    val gate = checkNotNull(serialCapacityGate)
+                    for (row in fetchAll("SELECT scope,invocation_id,lane FROM $records ORDER BY invocation_id COLLATE \"C\"",
+                            mapOf("snapshot" to proof.snapshot))) {
+                        check(row.string("scope") == plan.capacityPool)
+                        gate.reservePending(row.string("invocation_id"), RecoveryQueueLane.valueOf(row.string("lane")))
+                    }
                     continue
                 }
                 execute("""
@@ -135,7 +159,7 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
                 """.trimIndent(), mapOf("snapshot" to proof.snapshot))
             }
             // Every imported row must be visible in the scoped re-export; no extras or silent merges.
-            check((!standby.retentionEnabled || !hasArchived(plan)) && !hasNonSerialStarts(plan) &&
+            check(capacityReady(plan) && !hasNonSerialStarts(plan) &&
                 completeManagement(plan) && snapshot(plan, parts) == proof.snapshot) {
                 "Serial Saga transfer does not round-trip in the reserved scope"
             }
@@ -153,6 +177,7 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
         val row = serialSagaCutover(plan.scope)
         if (row != null) return@maintenance row.string("plan") == canonical(plan) &&
             row.long("writer_epoch") == endpoint.epoch && (row.string("phase") == committed ||
+                (initial == "SOURCE" && row.string("phase") == "DRAINING") ||
                 (row.string("phase") == initial && row.boolean("retention_enabled") == retentionInstalled()))
         if (initial == "STANDBY" && !emptyTarget(plan)) return@maintenance false
         execute("""
@@ -192,8 +217,9 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
     private suspend fun <T> maintenance(plan: SerialSagaMigrationPlan, expected: SerialSagaMigrationEndpoint,
         work: suspend DbContext.() -> T): T {
         boundary(expected)
-        return db.transaction {
-            execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+        require(plan.capacityPool == capacity?.poolKey) { "Serial Saga migration capacity configuration does not match the plan" }
+        return writeDb.transaction {
+            if (capacity == null) execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
             execute("SET LOCAL lock_timeout='5s'")
             execute("SET LOCAL statement_timeout='10s'")
             execute("SET LOCAL TIME ZONE 'UTC'")
@@ -221,8 +247,28 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
     private suspend fun DbContext.retentionInstalled(): Boolean =
         fetchAll("SELECT to_regclass('ns_serial_saga_retention') IS NOT NULL AS installed").single().boolean("installed")
 
-    private suspend fun DbContext.hasArchived(plan: SerialSagaMigrationPlan) =
-        hasRows("SELECT 1 FROM ns_serial_saga_retention r JOIN ($starts) b USING (saga_id) WHERE r.archived_at IS NOT NULL", plan)
+    private suspend fun DbContext.capacityReady(plan: SerialSagaMigrationPlan): Boolean {
+        val installed = fetchAll("SELECT to_regclass('ns_serial_saga_pending_capacity') IS NOT NULL AS installed")
+            .single().boolean("installed")
+        if (!installed) return capacity == null
+        if (hasRows("""
+            SELECT 1 FROM ns_serial_saga_worker_capacity w JOIN ns_serial_saga_intent i USING(invocation_id)
+            JOIN ($starts) b USING(saga_id) WHERE w.lease_until_ms>floor(extract(epoch FROM clock_timestamp())*1000)::bigint
+        """.trimIndent(), plan)) return false
+        if (capacity == null) return !hasRows(pending.rows, plan)
+        return fetchAll("""
+            WITH wanted AS (
+                SELECT i.invocation_id, CASE WHEN i.direction='COMPENSATION' THEN 'COMPENSATION'
+                    WHEN i.ordinal=0 THEN 'NORMAL' ELSE 'RESULT' END AS lane
+                FROM ns_serial_saga s JOIN ($starts) b USING(saga_id)
+                JOIN ns_serial_saga_intent i ON i.invocation_id=s.current_invocation
+                WHERE s.state IN ('WAITING','COMPENSATING') AND i.attempt=0 AND i.result_json IS NULL AND NOT i.abandoned
+            ), actual AS (${pending.rows})
+            SELECT 1 FROM wanted w FULL JOIN actual a USING(invocation_id)
+            WHERE w.invocation_id IS NULL OR a.invocation_id IS NULL OR a.scope<>:pool OR a.lane<>w.lane
+            LIMIT 1
+        """.trimIndent(), plan.scope.serialArgs + ("pool" to checkNotNull(plan.capacityPool))).isEmpty()
+    }
 
     private suspend fun DbContext.hasLiveLease(plan: SerialSagaMigrationPlan) = hasRows("""
         SELECT 1 FROM ns_serial_saga_intent i JOIN ($starts) b USING (saga_id)
@@ -235,7 +281,7 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
     private suspend fun DbContext.legacyScopes(plan: SerialSagaMigrationPlan): List<String> =
         plan.legacyCommandScopes.flatMap { name ->
             listOf(serialSagaCommandScope(plan.scope, "cancel", name), serialSagaCommandScope(plan.scope, "recovery", name))
-        }
+        } + serialSagaArchiveScope(plan.scope)
 
     private suspend fun DbContext.registerLegacyScopes(plan: SerialSagaMigrationPlan) {
         for (hash in legacyScopes(plan)) execute("""
@@ -273,7 +319,8 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
 
     private fun canonical(plan: SerialSagaMigrationPlan) = Json.encodeToString(plan)
 
-    private fun snapshotParts(retentionEnabled: Boolean) = if (retentionEnabled) parts + retention else parts
+    private fun snapshotParts(plan: SerialSagaMigrationPlan, retentionEnabled: Boolean) =
+        parts + listOfNotNull(retention.takeIf { retentionEnabled }, pending.takeIf { plan.capacityPool != null })
 
     private companion object {
         const val MAX_ROWS = 4096
@@ -295,7 +342,11 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
                 "SELECT e.* FROM ns_serial_saga_recovery_evidence e JOIN ($starts) b USING (saga_id)", "r.receipt_id"),
         )
         val retention = Part("retention", "ns_serial_saga_retention",
-            "SELECT r.saga_id,r.terminal_at FROM ns_serial_saga_retention r JOIN ($starts) b USING (saga_id)", "r.saga_id")
+            "SELECT r.* FROM ns_serial_saga_retention r JOIN ($starts) b USING (saga_id)", "r.saga_id")
+        val pending = Part("pending", "ns_serial_saga_pending_capacity", """
+            SELECT p.* FROM ns_serial_saga_pending_capacity p JOIN ns_serial_saga_intent i USING(invocation_id)
+            JOIN ($starts) b USING(saga_id)
+        """.trimIndent(), "r.invocation_id COLLATE \"C\",r.scope COLLATE \"C\"")
     }
 }
 

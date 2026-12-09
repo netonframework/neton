@@ -108,6 +108,7 @@ interface SagaStepTransport {
     suspend fun query(intent: SagaStepIntent): SagaStepResult?
 }
 
+@Serializable
 enum class SerialSagaState { WAITING, COMPENSATING, SUCCEEDED, COMPENSATED, NEEDS_ATTENTION }
 enum class SagaResultDisposition { APPLIED, DUPLICATE, CONFLICT, NOT_MATCHED, INVALID, DEFINITION_UNAVAILABLE }
 enum class SagaWorkerOutcome { IDLE, PROGRESSED }

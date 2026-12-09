@@ -116,7 +116,8 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
                 if (work.invocation.attempt == 1) transport.dispatch(intent) else transport.query(intent)
             }
             writeDb.transaction {
-                if (serialSagaWriterAuthorized(scope, writerEpoch)) finish(work, result)
+                if (serialSagaWriterAuthorized(scope, writerEpoch, settling = true)) finish(work, result)
+                else work.permit?.let { checkNotNull(serialCapacityGate).releaseWorker(it) }
             }
         }
         return SagaWorkerOutcome.PROGRESSED

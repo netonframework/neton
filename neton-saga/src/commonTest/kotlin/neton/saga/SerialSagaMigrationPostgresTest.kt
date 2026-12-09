@@ -1,7 +1,5 @@
 package neton.saga
 
-import kotlinx.cinterop.ExperimentalForeignApi
-import kotlinx.cinterop.toKString
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -10,23 +8,24 @@ import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonPrimitive
 import neton.core.annotations.InternalNetonApi
+import neton.core.config.getEnv
 import neton.database.adapter.sqlx.SqlxDatabase
 import neton.database.api.DbContext
 import neton.database.config.DatabaseConfig
 import neton.database.config.DatabaseDriver
 import neton.durable.CommandDecision
 import neton.durable.CommandIdentityConflict
-import platform.posix.getenv
 import kotlin.random.Random
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
-@OptIn(ExperimentalForeignApi::class, InternalNetonApi::class)
+@OptIn(InternalNetonApi::class)
 class SerialSagaMigrationPostgresTest {
     @Test
     fun copiesPinnedWorkflowScopedKeysAndOriginalManagementReceipts() = postgres { source, target, plan ->
@@ -157,6 +156,13 @@ class SerialSagaMigrationPostgresTest {
             }
             entered.await()
             assertNull(a.freeze(plan, b::reservation))
+            val cutoff = source.fetchAll("""
+                SELECT drain_deadline::text AS deadline FROM ns_serial_saga_cutover WHERE tenant=:tenant AND phase='DRAINING'
+            """.trimIndent(), mapOf("tenant" to plan.scope.tenant)).single().string("deadline")
+            assertNull(a.freeze(plan, b::reservation))
+            assertEquals(cutoff, source.fetchAll("SELECT drain_deadline::text AS deadline FROM ns_serial_saga_cutover WHERE tenant=:tenant",
+                mapOf("tenant" to plan.scope.tenant)).single().string("deadline"))
+            assertFailsWith<SerialSagaWriterFenced> { from.start("flow", "during-drain", 2, payload) }
             assertNull(a.retirement(plan))
             assertNull(b.activate(plan, a::retirement))
             assertEquals(SagaWorkerOutcome.IDLE, from.runOne(transport()))
@@ -189,7 +195,7 @@ class SerialSagaMigrationPostgresTest {
     }
 
     @Test
-    fun rejectsDirtyTargetAndRetainedSourceWithoutOpeningStandby() = postgres { source, target, plan ->
+    fun rejectsDirtyTargetAndPreservesArchivedSource() = postgres { source, target, plan ->
         val a = SerialSagaMigration(source, plan.source)
         val b = SerialSagaMigration(target, plan.target)
         val dirtyScope = plan.scope.copy(caller = "dirty")
@@ -208,17 +214,75 @@ class SerialSagaMigrationPostgresTest {
                     intent_payload_digests='{}'::jsonb WHERE saga_id=CAST(:id AS uuid)
             """.trimIndent(), mapOf("id" to id)) == 1L)
         }
-        assertNull(a.freeze(plan, b::reservation))
-        assertNull(a.retirement(plan))
-        assertNull(b.activate(plan, a::retirement))
-        assertEquals(plan, b.reservation(plan)?.plan)
+        assertNotNull(a.freeze(plan, b::reservation))
+        assertNotNull(b.activate(plan, a::retirement))
+        val query = "SELECT to_jsonb(r)::text AS doc FROM ns_serial_saga_retention r WHERE saga_id=CAST(:id AS uuid)"
+        val key = mapOf("id" to id)
+        assertEquals(source.fetchAll(query, key).single().string("doc"), target.fetchAll(query, key).single().string("doc"))
+    }
+
+    @Test
+    fun capacityAndArchiveFollowOnePlanWithoutReopeningSource() = postgres { source, target, original ->
+        if (!retentionInstalled(source) || !source.fetchAll("""
+            SELECT to_regclass('ns_serial_saga_capacity_profile') IS NOT NULL AS installed
+        """.trimIndent()).single().boolean("installed")) return@postgres
+        val pool = "pool-${original.scope.tenant}"
+        val plan = original.copy(capacityPool = pool)
+        val limits = SerialSagaCapacityLimits(3, 1, 1)
+        val capacity = SerialSagaCapacity(pool, limits, limits)
+        val definitions = listOf(definition(1, 1))
+        val from = SerialSagaRuntime(source, plan.scope, definitions, 0, capacity)
+        val to = SerialSagaRuntime(target, plan.scope, definitions, plan.target.epoch, capacity)
+        val old = from.start("flow", "archive", 1, payload).sagaId
+        from.cancel("ops", SagaCancelCommand(old, "cancel", 0, "archive fixture"), "operator") { true }
+        source.execute("UPDATE ns_serial_saga_intent SET deadline_ms=1,due_ms=0 WHERE saga_id=CAST(:id AS uuid)", mapOf("id" to old))
+        source.execute("UPDATE ns_serial_saga_retention SET terminal_at=clock_timestamp()-interval '1 second' WHERE saga_id=CAST(:id AS uuid)",
+            mapOf("id" to old))
+        val archive = SerialSagaArchiveCommand(old, "archive", assertNotNull(from.status(old)).revision)
+        val oldArchive = SerialSagaArchive(source, plan.scope, 1)
+        val receipt = oldArchive.archive(archive, "operator") { true }
+        assertEquals(CommandDecision.APPLIED, receipt.decision)
+        val next = from.start("flow", "pending", 1, payload)
+        val otherScope = plan.scope.copy(caller = "other")
+        val other = SerialSagaRuntime(target, otherScope, definitions, capacity)
+        val blocker = other.start("flow", "capacity", 1, payload)
+        val a = SerialSagaMigration(source, plan.source, capacity)
+        val b = SerialSagaMigration(target, plan.target, capacity)
+        assertTrue(a.prepareSource(plan))
+        assertTrue(b.reserve(plan))
+        assertNotNull(a.freeze(plan, b::reservation))
+        val reader = SerialSagaAuthorityRead(target, plan) { a.retirement(it)?.authorityProof() }
+        assertEquals(SerialSagaAuthorityStatus.Unknown, reader.findStart("flow", "pending") { true })
+        assertFailsWith<SerialSagaWriterFenced> { oldArchive.archive(archive, "operator") { true } }
+        assertFailsWith<SerialSagaPendingCapacityPaused> { b.activate(plan, a::retirement) }
+        assertNull(b.activation(plan))
+        assertNull(to.findStart("flow", "pending"))
+        other.cancel("ops", SagaCancelCommand(blocker.sagaId, "cancel", 0, "release capacity"), "operator") { true }
+        val activation = assertNotNull(b.activate(plan, a::retirement))
+        assertEquals(activation, b.activate(plan) { error("Activation already committed") })
+        val current = assertIs<SerialSagaAuthorityStatus.Found>(reader.findStart("flow", "pending") { true }).view
+        assertEquals(next.sagaId, current.sagaId)
+        assertEquals(plan.target.epoch, current.writerEpoch)
+        assertEquals(SerialSagaAuthorityStatus.NotFound, reader.findStart("flow", "missing") { true })
+        var grant = true
+        assertEquals(SerialSagaAuthorityStatus.Forbidden, reader.status(next.sagaId) { grant.also { grant = false } })
+        val wrongReader = SerialSagaAuthorityRead(target, plan) { a.retirement(it)?.authorityProof()?.copy(digest = "0".repeat(64)) }
+        assertEquals(SerialSagaAuthorityStatus.Unknown, wrongReader.status(next.sagaId) { true })
+        val newArchive = SerialSagaArchive(target, plan.scope, 1, plan.target.epoch)
+        assertEquals(receipt, newArchive.findArchive(archive, "operator") { true })
+        assertEquals(receipt, newArchive.archive(archive, "operator") { true })
+        assertEquals(next, to.start("flow", "pending", 1, payload))
+        val invocation = assertNotNull(to.status(next.sagaId)?.current)
+        assertEquals(SagaWorkerOutcome.PROGRESSED, to.runOne(transport(dispatch = { assertEquals(invocation, it); success })))
+        assertEquals("last", to.status(next.sagaId)?.current?.operation)
+        assertEquals(SagaWorkerOutcome.IDLE, from.runOne(transport()))
     }
 
     private suspend fun retentionInstalled(db: DbContext) =
         db.fetchAll("SELECT to_regclass('ns_serial_saga_retention') IS NOT NULL AS installed").single().boolean("installed")
 
     private fun postgres(block: suspend (DbContext, DbContext, SerialSagaMigrationPlan) -> Unit) = runBlocking {
-        val uri = getenv("NETON_SERIAL_SAGA_TEST_DB")?.toKString()?.takeIf { it.isNotBlank() } ?: return@runBlocking
+        val uri = getEnv("NETON_SERIAL_SAGA_TEST_DB")?.takeIf { it.isNotBlank() } ?: return@runBlocking
         require(Regex("postgresql://[^:/@]+:[^/@]+@127\\.0\\.0\\.1:[0-9]+/neton_serial_saga_test").matches(uri))
         val scope = SagaStartScope("serial-saga-migration-test", Random.nextLong().toString(), "caller")
         val plan = SerialSagaMigrationPlan("move", scope, SerialSagaMigrationEndpoint("source", "source-db", 0),

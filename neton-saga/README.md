@@ -64,11 +64,23 @@ retained. Once eligible, the original input and intent payloads are replaced by
 JSON null, with their digests and the original archive receipt still available.
 This is compaction, not deletion of Saga identity or of result evidence.
 
-The host owns authentication, transport, worker lifecycle and admission limits.
-This profile has no built-in HTTP adapter, global backlog/concurrency quota,
-migration, flow-wide deadline, parallel/DAG execution
-or arbitrary code replay. It is not the roadmap's full distributed acceptance
-gate and does not provide isolation or exactly-once external execution.
+The host owns authentication, transport and the worker loop. With V015, pass a
+`SerialSagaCapacity` using the same pool key and limits in every replica on one
+writer. Pending intents and worker permits have separate limits and reserved
+recovery lanes. Stop or drain old unmetered work before opting in.
+
+V013 supports moving a dedicated scope once between fenced writer epochs.
+Install the same retention schema on both databases, reserve the pinned
+target, then freeze the source. The first eligible freeze publishes the drain
+deadline. Use the original plan to retry activation, and route status through
+`SerialSagaAuthorityRead`. With V015, bind both migration instances to the
+same pool key from the plan; the target must reserve imported pending slots
+before it opens. The move admits up to 4,096 records and 2 MB per scope.
+
+There is no built-in application HTTP adapter, cross-writer global quota,
+flow-wide deadline, parallel/DAG execution or arbitrary code replay. This is
+not the roadmap's full distributed acceptance gate and does not provide
+isolation or exactly-once external execution.
 
 The macOS arm64 PostgreSQL tests require a disposable loopback database named
 `neton_serial_saga_test` with the three migrations above applied. Set

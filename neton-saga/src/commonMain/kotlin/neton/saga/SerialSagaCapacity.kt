@@ -35,6 +35,7 @@ class SerialSagaCapacity(
     init { require(scope.length in 1..128 && '\u0000' !in scope) }
 
     private val key = mapOf("scope" to scope)
+    internal val poolKey get() = scope
     private val limits = mapOf(
         "pl" to pending.physical, "pc" to pending.compensationReserve, "pr" to pending.resultReserve,
         "wl" to workers.physical, "wc" to workers.compensationReserve, "wr" to workers.resultReserve,

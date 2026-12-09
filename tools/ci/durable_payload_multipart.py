@@ -11,7 +11,7 @@ from durable_dc03 import ROOT, database
 from durable_payload_external_closure import Minio
 
 
-def run(task):
+def run(task, gradle_args):
     with ExitStack() as stack:
         uri, sql = stack.enter_context(database("payload"))
         migrations = ROOT / "neton-durable/sql/postgresql"
@@ -20,7 +20,7 @@ def run(task):
         minio = Minio(stack, Path(stack.enter_context(TemporaryDirectory())))
         access, secret = minio.credentials
         subprocess.run([str(ROOT / "gradlew"), f":neton-durable:{task}", "--console=plain",
-                        "--tests", "neton.durable.PayloadMultipartMinioTest"], cwd=ROOT, check=True, timeout=300,
+                        "--tests", "neton.durable.PayloadMultipartMinioTest", *gradle_args], cwd=ROOT, check=True, timeout=300,
                        env=dict(os.environ, NETON_MULTIPART_TEST_URI=uri,
                                 NETON_MULTIPART_TEST_ENDPOINT=f"http://127.0.0.1:{minio.port}",
                                 NETON_MULTIPART_TEST_ACCESS=access, NETON_MULTIPART_TEST_SECRET=secret))
@@ -29,4 +29,4 @@ def run(task):
 
 
 if __name__ == "__main__":
-    run(sys.argv[1] if len(sys.argv) == 2 else "macosArm64Test")
+    run(sys.argv[1] if len(sys.argv) > 1 else "macosArm64Test", sys.argv[2:])

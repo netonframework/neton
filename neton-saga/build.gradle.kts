@@ -19,11 +19,9 @@ kotlin {
 }
 
 tasks.withType<org.jetbrains.kotlin.gradle.targets.native.tasks.KotlinNativeTest>().configureEach {
-    if (name == "macosArm64Test") {
-        val uri = providers.environmentVariable("NETON_SERIAL_SAGA_TEST_DB").orNull
-        environment("NETON_SERIAL_SAGA_TEST_DB", uri.orEmpty())
-        inputs.property("serialSagaPostgresEnabled", uri != null)
-        outputs.upToDateWhen { uri == null }
-        outputs.doNotCacheIf("Real Saga PostgreSQL tests must run against the current database") { uri != null }
-    }
+    val uri = providers.environmentVariable("NETON_SERIAL_SAGA_TEST_DB").orNull
+    environment("NETON_SERIAL_SAGA_TEST_DB", uri.orEmpty())
+    inputs.property("serialSagaPostgresEnabled", uri != null)
+    outputs.upToDateWhen { uri == null }
+    outputs.doNotCacheIf("Real Saga PostgreSQL tests must run against the current database") { uri != null }
 }

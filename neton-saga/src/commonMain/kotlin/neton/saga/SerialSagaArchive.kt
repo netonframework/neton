@@ -18,14 +18,18 @@ data class SerialSagaArchiveCommand(val sagaId: String, val commandId: String, v
  * Bind to an authoritative PostgreSQL primary. Keep the retention policy identical on all writers;
  * [minimumRetentionMillis] is a deployment floor, not a request parameter.
  */
-class SerialSagaArchive(private val db: DbContext, private val scope: SagaStartScope, private val minimumRetentionMillis: Long) {
-    init { require(db.dialect is PostgresDialect && minimumRetentionMillis in 1..31_536_000_000L) }
+class SerialSagaArchive(private val db: DbContext, private val scope: SagaStartScope, private val minimumRetentionMillis: Long,
+    private val writerEpoch: Long) {
+    constructor(db: DbContext, scope: SagaStartScope, minimumRetentionMillis: Long) : this(db, scope, minimumRetentionMillis, 0)
+
+    init { require(db.dialect is PostgresDialect && minimumRetentionMillis in 1..31_536_000_000L && writerEpoch >= 0) }
 
     /** Authorization can be rechecked inside the transaction, so it must not perform external I/O. */
     suspend fun archive(command: SerialSagaArchiveCommand, actor: String,
         authorize: suspend () -> Boolean): CommandReceipt {
         val (domain, fingerprint) = binding(command, actor, authorize)
-        return DurableCommands(db, domain).execute(actor, command.commandId, fingerprint, authorize) decide@{
+        return DurableCommands(SerialSagaWriterDb(db, scope, writerEpoch, domain), domain)
+            .execute(actor, command.commandId, fingerprint, authorize) decide@{
             val key = mapOf("id" to command.sagaId)
             val saga = fetchAll("""
                 SELECT s.revision,s.state FROM ns_serial_saga s JOIN ns_saga_start b USING(saga_id)
@@ -70,10 +74,12 @@ class SerialSagaArchive(private val db: DbContext, private val scope: SagaStartS
         require(serialKey(actor) && serialKey(command.commandId) && command.expectedRevision >= 0 &&
             command.sagaId.matches(Regex("[0-9a-f]{32}")))
         if (!authorize()) throw CommandDenied()
-        val domain = JsonArray(listOf("neton-serial-saga-archive-v1", scope.namespace, scope.tenant, scope.caller).map(::JsonPrimitive))
-        return digest(domain.toString()) to digest(Json.encodeToString(command))
+        return db.serialSagaArchiveScope(scope) to digest(Json.encodeToString(command))
     }
 
     private suspend fun digest(value: String): String = db.fetchAll(
         "SELECT encode(sha256(convert_to(:value,'UTF8')),'hex') AS digest", mapOf("value" to value)).single().string("digest")
 }
+
+internal suspend fun DbContext.serialSagaArchiveScope(scope: SagaStartScope): String = serialSagaDigest(
+    JsonArray(listOf("neton-serial-saga-archive-v1", scope.namespace, scope.tenant, scope.caller).map(::JsonPrimitive)).toString())

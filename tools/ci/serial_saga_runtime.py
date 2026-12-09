@@ -2,7 +2,9 @@
 
 import argparse
 import json
+import os
 import secrets
+import subprocess
 import threading
 import time
 from collections import Counter
@@ -15,15 +17,47 @@ from durable_dc03 import ROOT, database, expect, request, start, stop
 from saga_forward_cutover import kill, unread_post
 
 
-def run(binary, manual=False):
+def install(sql):
+    for migration in ("V011__serial_saga_runtime.sql", "V012__serial_saga_evidence_recovery.sql",
+                      "V013__serial_saga_migration.sql", "V014__serial_saga_retention.sql",
+                      "V015__serial_saga_capacity.sql"):
+        sql((ROOT / "neton-saga/sql/postgresql" / migration).read_text())
+
+
+def run(binary, manual=False, migrate=False):
     with ExitStack() as stack:
         token = secrets.token_hex(32)
         operator = secrets.token_hex(32)
         uri, coordinator = stack.enter_context(database("coordinator"))
-        coordinator((ROOT / "neton-saga/sql/postgresql/V011__serial_saga_runtime.sql").read_text())
-        coordinator((ROOT / "neton-saga/sql/postgresql/V012__serial_saga_evidence_recovery.sql").read_text())
-        coordinator((ROOT / "neton-saga/sql/postgresql/V014__serial_saga_retention.sql").read_text())
-        coordinator((ROOT / "neton-saga/sql/postgresql/V015__serial_saga_capacity.sql").read_text())
+        install(coordinator)
+        ports = {}
+        source_endpoint = {"resource": "source", "incarnation": "source-db", "epoch": 0}
+        target_endpoint = {"resource": "target", "incarnation": "target-db", "epoch": 1}
+        control = {}
+        if migrate:
+            target_uri, target = stack.enter_context(database("coordinator"))
+            install(target)
+
+            class ControllerPeer(BaseHTTPRequestHandler):
+                def log_message(self, *args):
+                    pass
+
+                def do_POST(self):
+                    expect(self.headers["Authorization"], "Bearer " + operator)
+                    destination = {"/serial/move-reservation": "target", "/serial/move-retirement": "source"}[self.path]
+                    wire = self.rfile.read(int(self.headers["Content-Length"]))
+                    status, reply = request(ports[destination], self.path, wire, operator)
+                    self.send_response(status)
+                    self.send_header("Content-Length", str(len(reply)))
+                    self.end_headers()
+                    self.wfile.write(reply)
+
+            relay = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), ControllerPeer))
+            thread = threading.Thread(target=relay.serve_forever, daemon=True)
+            thread.start()
+            stack.callback(thread.join)
+            stack.callback(relay.shutdown)
+            control = {"MIGRATION_PEER": f"http://127.0.0.1:{relay.server_port}"}
         traffic, wires, evidence = Counter(), {}, {}
         order = []
         lock = threading.Lock()
@@ -74,10 +108,14 @@ def run(binary, manual=False):
         stock_url, stock = peer("stock")
         payment_url, payment = peer("payment")
 
-        def boot():
-            return start(stack, binary, "coordinator", uri, token, operator=operator, trace={
+        def boot(database_uri=uri, endpoint=source_endpoint):
+            proc, started_port = start(stack, binary, "coordinator", database_uri, token, operator=operator, trace={
                 "SERIAL_SAGA": "1", "STOCK": stock_url, "PAYMENT": payment_url,
+                **(dict(control, MIGRATION_ENDPOINT=json.dumps(endpoint)) if migrate else {}),
             })
+            if migrate:
+                ports[endpoint["resource"]] = started_port
+            return proc, started_port
 
         proc, port = boot()
 
@@ -105,6 +143,8 @@ def run(binary, manual=False):
         expect(coordinator("SELECT count(*) FROM ns_saga_start;"), "1")
         expect(coordinator("SELECT lane FROM ns_serial_saga_pending_capacity;"), "NORMAL")
         stop(other_process)
+        if migrate:
+            ports["source"] = port
         archived = {"sagaId": saga, "commandId": "pre-terminal", "expectedRevision": 0}
         expect(json.loads(call("archive", json.dumps(archived), operator)[1])["decision"], "CONFLICT")
         expect(call("status", saga), (200, b"WAITING|1|reserve"))
@@ -113,8 +153,32 @@ def run(binary, manual=False):
         expect(call("status", saga), (200, b"WAITING|1|capture"))
         expect(coordinator("SELECT count(*) FROM ns_serial_saga_pending_capacity;"), "0")
         expect(payment("SELECT count(*) FROM serial_fixture_effect WHERE operation='capture';"), "1")
-        stop(proc)
-        proc, port = boot()
+        if migrate:
+            plan = json.dumps({"migrationId": "serial-move", "scope": {"namespace": "serial-fixture", "tenant": "local", "caller": "checkout"},
+                               "source": source_endpoint, "target": target_endpoint, "legacyCommandScopes": ["checkout"],
+                               "capacityPool": "serial-fixture"})
+            target_proc, target_port = boot(target_uri, target_endpoint)
+            expect(call("move-prepare", plan, operator), (200, b"PREPARED"))
+            expect(request(target_port, "/serial/move-reserve", plan, operator), (200, b"RESERVED"))
+            expect(call("move-freeze", plan, operator)[0], 200)
+            expect(call("tick"), (200, b"IDLE"))
+            expect(call("start", start_wire), (409, b"FENCED"))
+            expect(call("result", json.dumps(evidence["capture"])), (200, b"NOT_MATCHED"))
+            with unread_post(target_port, "/serial/move-activate", plan, operator):
+                deadline = time.monotonic() + 8
+                while not (activation := target("SELECT receipt_id FROM ns_serial_saga_cutover WHERE phase='ACTIVE';")):
+                    assert time.monotonic() < deadline, "target activation did not commit"
+                    time.sleep(.025)
+                kill(target_proc)
+            proc, port = boot(target_uri, target_endpoint)
+            status, receipt = call("move-activate", plan, operator)
+            expect(status, 200)
+            expect(json.loads(receipt)["receiptId"], activation)
+            expect(call("start", start_wire), first)
+            coordinator = target
+        else:
+            stop(proc)
+            proc, port = boot()
         make_due()
         progress()
         expect(call("status", saga), (200, b"WAITING|1|reject-shipment"))
@@ -126,7 +190,7 @@ def run(binary, manual=False):
         expect(stock("SELECT count(*) FROM serial_fixture_effect WHERE operation='release';"), "0")
         expect(payment("SELECT count(*) FROM serial_fixture_effect WHERE operation='refund';"), "1")
         stop(proc)
-        proc, port = boot()
+        proc, port = boot(target_uri, target_endpoint) if migrate else boot()
         if manual:
             coordinator("""
                 UPDATE ns_serial_saga_intent SET due_ms=0,deadline_ms=1 WHERE operation='refund';
@@ -203,7 +267,7 @@ def run(binary, manual=False):
                 assert time.monotonic() < deadline, "archive did not commit"
                 time.sleep(.025)
             kill(proc)
-        _, port = boot()
+        _, port = boot(target_uri, target_endpoint) if migrate else boot()
         code, archived_receipt = call("archive-status", archive_wire, operator)
         expect(code, 200)
         expect(json.loads(archived_receipt)["decision"], "APPLIED")
@@ -220,15 +284,35 @@ def run(binary, manual=False):
         """, receipt=json.loads(archived_receipt)["receiptId"]), "null|5|5|1")
         print("Serial Saga archive PASS: terminal and replay windows enforced; original keys/results survive redaction and restart")
         print("Serial Saga capacity PASS: two processes share a strict normal bound and return reservations and worker permits")
-        if manual:
+        if migrate:
+            print("Serial Saga migration HTTP PASS: activation reply lost, old writer fenced, restarted target queries the original capture")
+        elif manual:
             print("Serial Saga evidence recovery PASS: unauthorized and stale denied; original receipt and audit survive lost reply and restart")
         else:
             print("Serial Saga HTTP PASS: stable start, restart query-only recovery, reverse refund order and late-result fencing")
 
 
+def native(binary):
+    with ExitStack() as stack:
+        uri, source = stack.enter_context(database("coordinator", fixed_name="neton_serial_saga_test"))
+        _, target = stack.enter_context(database("coordinator", fixed_name="neton_serial_saga_test_target"))
+        for sql in (source, target):
+            install(sql)
+        result = subprocess.run([str(binary), "--ktest_filter=*SerialSaga*", "--ktest_logger=GTEST"],
+                                env=dict(os.environ, NETON_SERIAL_SAGA_TEST_DB=uri), capture_output=True, text=True)
+        print(result.stdout, end="")
+        result.check_returncode()
+        expect("[  PASSED  ] 12 tests." in result.stdout.splitlines(), True)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
-    binary = parser.parse_args().binary.resolve(strict=True)
+    parser.add_argument("--native-tests", type=Path)
+    args = parser.parse_args()
+    binary = args.binary.resolve(strict=True)
     run(binary)
     run(binary, manual=True)
+    run(binary, migrate=True)
+    if args.native_tests:
+        native(args.native_tests.resolve(strict=True))

@@ -1,7 +1,5 @@
 package neton.saga
 
-import kotlinx.cinterop.ExperimentalForeignApi
-import kotlinx.cinterop.toKString
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -9,12 +7,12 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.JsonPrimitive
 import neton.core.annotations.InternalNetonApi
+import neton.core.config.getEnv
 import neton.database.adapter.sqlx.SqlxDatabase
 import neton.database.api.DbContext
 import neton.database.config.DatabaseConfig
 import neton.database.config.DatabaseDriver
 import neton.durable.CommandDecision
-import platform.posix.getenv
 import kotlin.random.Random
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -24,7 +22,7 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
-@OptIn(ExperimentalForeignApi::class, InternalNetonApi::class)
+@OptIn(InternalNetonApi::class)
 class SerialSagaPostgresTest {
     @Test
     fun keyedRollbackPinnedVersionAndReverseCompensation() = postgres { db, scope ->
@@ -155,7 +153,7 @@ class SerialSagaPostgresTest {
     }
 
     private fun postgres(block: suspend (DbContext, SagaStartScope) -> Unit) = runBlocking {
-        val uri = getenv("NETON_SERIAL_SAGA_TEST_DB")?.toKString()?.takeIf { it.isNotBlank() } ?: return@runBlocking
+        val uri = getEnv("NETON_SERIAL_SAGA_TEST_DB")?.takeIf { it.isNotBlank() } ?: return@runBlocking
         require(Regex("postgresql://[^:/@]+:[^/@]+@127\\.0\\.0\\.1:[0-9]+/neton_serial_saga_test").matches(uri)) {
             "Use the disposable loopback neton_serial_saga_test database with USER:PASSWORD credentials"
         }

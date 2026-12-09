@@ -31,6 +31,11 @@ import neton.saga.SagaStepTransport
 import neton.saga.SerialSagaAction
 import neton.saga.SerialSagaArchive
 import neton.saga.SerialSagaArchiveCommand
+import neton.saga.SerialSagaMigration
+import neton.saga.SerialSagaMigrationEndpoint
+import neton.saga.SerialSagaMigrationPlan
+import neton.saga.SerialSagaReservation
+import neton.saga.SerialSagaRetirement
 import neton.saga.SerialSagaCapacity
 import neton.saga.SerialSagaCapacityLimits
 import neton.saga.SerialSagaDefinition
@@ -38,6 +43,7 @@ import neton.saga.SerialSagaPendingCapacityPaused
 import neton.saga.SerialSagaRecoveryCommand
 import neton.saga.SerialSagaRuntime
 import neton.saga.SerialSagaStep
+import neton.saga.SerialSagaWriterFenced
 
 @Serializable
 private data class SerialStart(val key: String, val version: Int, val input: JsonElement)
@@ -59,11 +65,22 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
     )
     val client = if (role == "coordinator") HttpClient.create {} else null
     val scope = SagaStartScope("serial-fixture", "local", "checkout")
+    val endpoint = getEnv("DC03_TRACE_MIGRATION_ENDPOINT")?.let { json.decodeFromString<SerialSagaMigrationEndpoint>(it) }
+    val epoch = endpoint?.epoch ?: 0L
     val limits = SerialSagaCapacityLimits(3, 1, 1)
     val capacity = SerialSagaCapacity("serial-fixture", limits, limits)
     val saga = client?.let { SerialSagaRuntime(db, scope,
-        listOf(SerialSagaDefinition("checkout", 1, schema, steps)), capacity) }
-    val archive = client?.let { SerialSagaArchive(db, scope, 60_000) }
+        listOf(SerialSagaDefinition("checkout", 1, schema, steps)), epoch, capacity) }
+    val archive = client?.let { SerialSagaArchive(db, scope, 60_000, epoch) }
+    val migration = endpoint?.let { SerialSagaMigration(db, it, capacity) }
+    val controlOrigin = getEnv("DC03_TRACE_MIGRATION_PEER")
+
+    suspend fun proof(operation: String, plan: SerialSagaMigrationPlan): String? = try {
+        val response = checkNotNull(client).request(HttpClientRequest(HttpClientMethod.Post,
+            "${checkNotNull(controlOrigin)}/serial/$operation", HttpHeaders.of("Authorization" to checkNotNull(operator)),
+            HttpClientBody.Json(json.encodeToString(plan))))
+        response.body.takeIf { response.statusCode == 200 }
+    } catch (_: HttpClientException) { null }
     val transport = client?.let { httpClient -> object : SagaStepTransport {
         private val peers = mapOf("stock" to checkNotNull(getEnv("DC03_TRACE_STOCK")),
             "payment" to checkNotNull(getEnv("DC03_TRACE_PAYMENT")))
@@ -85,14 +102,33 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
             get("/ready") { it.response.text(role) }
             val routes = if (saga != null) listOf("start", "status", "tick", "result", "recover", "recover-status", "archive", "archive-status")
             else listOf("dispatch", "query")
-            for (operation in routes) post("/serial/$operation") { ctx ->
-                val managing = operation.startsWith("recover") || operation.startsWith("archive")
+            val cutoverRoutes = if (migration != null) listOf("move-prepare", "move-reserve", "move-reservation", "move-freeze",
+                "move-retirement", "move-activate", "move-activation") else emptyList()
+            for (operation in routes + cutoverRoutes) post("/serial/$operation") { ctx ->
+                val managing = operation.startsWith("recover") || operation.startsWith("archive") || operation.startsWith("move-")
                 val expected = if (managing) operator else auth
                 if (expected == null || ctx.request.headers["Authorization"] != expected) {
                     ctx.response.status = HttpStatus.UNAUTHORIZED
                     return@post ctx.response.text("UNAUTHORIZED")
                 }
                 val raw = ctx.request.text()
+                if (operation in cutoverRoutes) {
+                    val plan = json.decodeFromString<SerialSagaMigrationPlan>(raw)
+                    val move = checkNotNull(migration)
+                    val reply = when (operation) {
+                        "move-prepare" -> "PREPARED".takeIf { move.prepareSource(plan) }
+                        "move-reserve" -> "RESERVED".takeIf { move.reserve(plan) }
+                        "move-reservation" -> move.reservation(plan)?.let { json.encodeToString(it) }
+                        "move-freeze" -> move.freeze(plan) { proof("move-reservation", it)?.let { body -> json.decodeFromString<SerialSagaReservation>(body) } }
+                            ?.let { json.encodeToString(it) }
+                        "move-retirement" -> move.retirement(plan)?.let { json.encodeToString(it) }
+                        "move-activate" -> move.activate(plan) { proof("move-retirement", it)?.let { body -> json.decodeFromString<SerialSagaRetirement>(body) } }
+                            ?.let { json.encodeToString(it) }
+                        else -> move.activation(plan)?.let { json.encodeToString(it) }
+                    }
+                    if (reply == null) ctx.response.status = HttpStatus.CONFLICT
+                    return@post ctx.response.text(reply ?: "FENCED", "application/json")
+                }
                 val reply = try { when (operation) {
                     "start" -> {
                         val start = json.decodeFromString<SerialStart>(raw)
@@ -143,6 +179,9 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
                 } } catch (_: SerialSagaPendingCapacityPaused) {
                     ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
                     return@post ctx.response.text("CAPACITY")
+                } catch (_: SerialSagaWriterFenced) {
+                    ctx.response.status = HttpStatus.CONFLICT
+                    return@post ctx.response.text("FENCED")
                 } catch (_: CommandDenied) {
                     ctx.response.status = HttpStatus.FORBIDDEN
                     return@post ctx.response.text("FORBIDDEN")

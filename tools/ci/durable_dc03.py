@@ -41,8 +41,10 @@ def request(port, path, body=None, token=None, *, traceparent=None):
 
 
 @contextmanager
-def database(role, *, payload_quarantine=True):
-    name = "dc03_" + role + "_" + uuid.uuid4().hex
+def database(role, *, payload_quarantine=True, fixed_name=None):
+    if fixed_name not in (None, "neton_serial_saga_test", "neton_serial_saga_test_target"):
+        raise ValueError("not a reserved disposable fixture database name")
+    name = fixed_name or "dc03_" + role + "_" + uuid.uuid4().hex
     user = os.environ.get("PGUSER", getpass.getuser())
     port = int(os.environ.get("PGPORT", "5432"))
     env = dict(os.environ, PGHOST="127.0.0.1", PGUSER=user, PGPORT=str(port))

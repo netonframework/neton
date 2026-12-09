@@ -1,7 +1,7 @@
 # Serial Saga capacity integration (V015)
 
-This is the capacity component's handoff contract, not a claim that the runtime
-already uses it. Apply `sql/postgresql/V015__serial_saga_capacity.sql` explicitly.
+Apply `sql/postgresql/V015__serial_saga_capacity.sql` explicitly for the runtime
+and migration integration below.
 Construct `SerialSagaCapacity(poolKey, pendingLimits, workerLimits)` with the
 same trusted pool key and both sets of limits on every replica. The pool key
 must not vary by tenant, caller, workflow, or instance if they share a bound.

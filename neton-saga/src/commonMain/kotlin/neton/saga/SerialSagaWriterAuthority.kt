@@ -26,22 +26,29 @@ internal suspend fun DbContext.serialSagaScopeLock(scope: SagaStartScope, exclus
 }
 
 internal suspend fun DbContext.serialSagaCutover(scope: SagaStartScope) = fetchAll("""
-    SELECT plan,phase,writer_epoch,retention_enabled,receipt_id::text AS receipt,source_receipt_id::text AS source_receipt,digest
+    SELECT plan,phase,writer_epoch,retention_enabled,receipt_id::text AS receipt,source_receipt_id::text AS source_receipt,
+           digest,coalesce(drain_deadline>clock_timestamp(),false) AS drain_live
     FROM ns_serial_saga_cutover WHERE $SERIAL_SCOPE
 """.trimIndent(), scope.serialArgs).singleOrNull()
 
 /** Archive and runtime writers must take this lock before acquiring any checkpoint or intent locks. */
-internal suspend fun DbContext.serialSagaWriterAuthorized(scope: SagaStartScope, writerEpoch: Long): Boolean {
+internal suspend fun DbContext.serialSagaWriterAuthorized(scope: SagaStartScope, writerEpoch: Long,
+    settling: Boolean = false): Boolean {
     val installed = serialSagaScopeLock(scope, exclusive = false)
-    return serialSagaWriterAuthorizedUnderLock(scope, writerEpoch, installed)
+    return serialSagaWriterAuthorizedUnderLock(scope, writerEpoch, installed, settling)
 }
 
 private suspend fun DbContext.serialSagaWriterAuthorizedUnderLock(
-    scope: SagaStartScope, writerEpoch: Long, installed: Boolean,
+    scope: SagaStartScope, writerEpoch: Long, installed: Boolean, settling: Boolean = false,
 ): Boolean {
     val authority = if (installed) serialSagaCutover(scope) else null
     if (authority == null) return writerEpoch == 0L
-    return authority.long("writer_epoch") == writerEpoch && authority.string("phase") in setOf("SOURCE", "ACTIVE")
+    if (authority.long("writer_epoch") != writerEpoch) return false
+    return when (authority.string("phase")) {
+        "SOURCE", "ACTIVE" -> true
+        "DRAINING" -> settling && authority.boolean("drain_live")
+        else -> false
+    }
 }
 
 internal suspend fun DbContext.serialSagaDigest(text: String): String = fetchAll(
