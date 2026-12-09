@@ -143,6 +143,8 @@ class SerialSagaMigrationPostgresTest {
         assertTrue(b.reserve(plan))
         val id = from.start("flow", "in-flight", 2, payload).sagaId
         val original = assertNotNull(from.status(id)?.current)
+        val args = mapOf("inv" to original.ref.invocationId)
+        val schedule = "SELECT lease_until_ms,due_ms FROM ns_serial_saga_intent WHERE invocation_id=:inv"
         val entered = CompletableDeferred<Unit>()
         val release = CompletableDeferred<Unit>()
         coroutineScope {
@@ -167,15 +169,22 @@ class SerialSagaMigrationPostgresTest {
             assertNull(b.activate(plan, a::retirement))
             assertEquals(SagaWorkerOutcome.IDLE, from.runOne(transport()))
             // Simulate an expired database lease while the original transport still has a reply.
-            source.execute("UPDATE ns_serial_saga_intent SET lease_until_ms=0 WHERE invocation_id=:inv",
-                mapOf("inv" to original.ref.invocationId))
-            assertNotNull(a.freeze(plan, b::reservation))
+            source.execute("UPDATE ns_serial_saga_intent SET lease_until_ms=1,due_ms=2 WHERE invocation_id=:inv", args)
+            val history = from.history(id)
+            val proof = assertNotNull(a.freeze(plan, b::reservation))
             assertNotNull(b.activate(plan, a::retirement))
+            val retired = source.fetchAll(schedule, args).single()
+            val imported = target.fetchAll(schedule, args).single()
+            assertEquals(1L, retired.long("lease_until_ms"))
+            assertNull(imported.longOrNull("lease_until_ms"))
+            assertEquals(retired.long("due_ms"), imported.long("due_ms"))
+            assertEquals(proof, a.retirement(plan))
+            assertEquals(history, to.history(id))
+            assertEquals(id, to.findStart("flow", "in-flight")?.sagaId)
             assertEquals(SagaResultDisposition.NOT_MATCHED, from.recordResult(original.ref, success))
             assertEquals(SagaResultDisposition.NOT_MATCHED, to.recordResult(original.ref, success, plan.source.epoch))
             assertEquals(SagaResultDisposition.NOT_MATCHED, to.recordResult(original.ref.copy(flowVersion = 1), success))
             assertEquals(SagaWorkerOutcome.IDLE, from.runOne(transport()))
-            assertEquals(SagaWorkerOutcome.IDLE, to.runOne(transport()))
             release.complete(Unit)
             assertEquals(SagaWorkerOutcome.PROGRESSED, worker.await())
         }
@@ -183,10 +192,6 @@ class SerialSagaMigrationPostgresTest {
         assertEquals(1, to.history(id)?.single()?.attempts)
         assertFalse(source.transaction { serialSagaWriterAuthorized(plan.scope, plan.source.epoch) })
         assertTrue(target.transaction { serialSagaWriterAuthorized(plan.scope, plan.target.epoch) })
-        // Simulate the clock reaching the original lease expiry without waiting in the test.
-        target.execute("""
-            UPDATE ns_serial_saga_intent SET due_ms=0,lease_until_ms=0 WHERE invocation_id=:inv
-        """.trimIndent(), mapOf("inv" to original.ref.invocationId))
         assertEquals(SagaWorkerOutcome.PROGRESSED, to.runOne(transport(query = { assertEquals(original, it); null })))
         assertEquals(2, to.history(id)?.single()?.attempts)
         assertEquals(SagaResultDisposition.APPLIED, to.recordResult(original.ref, success, plan.target.epoch))

@@ -163,6 +163,12 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
                 completeManagement(plan) && snapshot(plan, parts) == proof.snapshot) {
                 "Serial Saga transfer does not round-trip in the reserved scope"
             }
+            // Verify the original snapshot, but never activate a lease issued on the source clock.
+            // Keep attempt and due time intact so a claimed invocation remains query-only.
+            execute("""
+                UPDATE ns_serial_saga_intent i SET lease_until_ms=NULL
+                FROM ($starts) b WHERE i.saga_id=b.saga_id AND i.lease_until_ms IS NOT NULL
+            """.trimIndent(), plan.scope.serialArgs)
             val row = fetchAll("""
                 UPDATE ns_serial_saga_cutover SET phase='ACTIVE',receipt_id=gen_random_uuid(),
                     source_receipt_id=CAST(:retirement AS uuid),digest=:digest
