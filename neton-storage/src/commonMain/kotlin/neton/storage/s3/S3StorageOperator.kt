@@ -36,7 +36,7 @@ internal class S3StorageOperator(
     private val httpClient: HttpClient,
     private val logger: Logger?,
     override val baseUrl: String = "",
-) : StorageOperator, ManagedStorageOperator {
+) : S3MultipartStorage, ManagedStorageOperator {
 
     override val scheme: String = "s3"
 
@@ -72,7 +72,9 @@ internal class S3StorageOperator(
         }
     }
 
-    override suspend fun read(path: String): ByteArray {
+    override suspend fun read(path: String): ByteArray = readBytes(path, Int.MAX_VALUE)
+
+    private suspend fun readBytes(path: String, maxBytes: Int): ByteArray {
         val url = S3Utils.buildS3Url(endpoint, bucket, path, pathStyle)
         val host = S3Utils.buildHostHeader(endpoint, bucket, pathStyle)
 
@@ -87,13 +89,19 @@ internal class S3StorageOperator(
             url = url,
             headers = toHeaders(reqHeaders + signedHeaders),
         )
-        var bytes = ByteArray(0)
+        val chunks = mutableListOf<ByteArray>()
+        var size = 0
         try {
             httpClient.stream(request).collect { chunk ->
-                when (chunk) {
-                    is HttpClientStreamChunk.Bytes -> bytes += chunk.bytes
-                    is HttpClientStreamChunk.Text -> bytes += chunk.text.encodeToByteArray()
-                    is HttpClientStreamChunk.Start, is HttpClientStreamChunk.End -> Unit
+                val bytes = when (chunk) {
+                    is HttpClientStreamChunk.Bytes -> chunk.bytes
+                    is HttpClientStreamChunk.Text -> chunk.text.encodeToByteArray()
+                    is HttpClientStreamChunk.Start, is HttpClientStreamChunk.End -> null
+                }
+                if (bytes != null) {
+                    if (bytes.size > maxBytes - size) throw StorageException("S3 read exceeds byte limit")
+                    if (bytes.isNotEmpty()) chunks.add(bytes)
+                    size += bytes.size
                 }
             }
         } catch (e: HttpClientException) {
@@ -104,8 +112,97 @@ internal class S3StorageOperator(
                 else -> throw StorageException("S3 GET failed: ${http.statusCode} for $path")
             }
         }
-        return bytes
+        return ByteArray(size).also { bytes ->
+            var offset = 0
+            for (chunk in chunks) {
+                chunk.copyInto(bytes, offset)
+                offset += chunk.size
+            }
+        }
     }
+
+    override val multipartNamespace: String get() = "${endpoint.trimEnd('/')}/$bucket/$pathStyle"
+
+    override suspend fun createMultipart(path: String): String {
+        val response = multipartRequest(HttpClientMethod.Post, path, "uploads=", ByteArray(0))
+        val result = multipartResult(response, "InitiateMultipartUploadResult", path)
+        return xmlField(result, "UploadId").takeIf(MINIO_UPLOAD_ID::matches)
+            ?: throw StorageException("Unsupported MinIO multipart upload ID")
+    }
+
+    override suspend fun putMultipartPart(path: String, uploadId: String, number: Int, bytes: ByteArray): S3CompletedPart {
+        require(number in 1..4 && bytes.size in 1..8 * 1024 * 1024)
+        val response = multipartRequest(HttpClientMethod.Put, path, "partNumber=$number&${uploadQuery(uploadId)}", bytes)
+        val etag = response.headers.get("ETag")
+        if (response.statusCode != 200 || etag == null) throw StorageException("No successful MinIO part receipt")
+        return S3CompletedPart(number, etag)
+    }
+
+    override suspend fun completeMultipart(path: String, uploadId: String, parts: List<S3CompletedPart>) {
+        require(parts.size in 1..4 && parts.zipWithNext().all { (left, right) -> left.number < right.number })
+        val body = parts.joinToString("", "<CompleteMultipartUpload>", "</CompleteMultipartUpload>") {
+            "<Part><PartNumber>${it.number}</PartNumber><ETag>${it.etag}</ETag></Part>"
+        }.encodeToByteArray()
+        val response = multipartRequest(HttpClientMethod.Post, path, uploadQuery(uploadId), body, complete = true)
+        val result = multipartResult(response, "CompleteMultipartUploadResult", path)
+        val etag = xmlField(result, "ETag").replace("&#34;", "\"").replace("&quot;", "\"")
+        if (!Regex("\"[0-9a-fA-F-]{1,128}\"").matches(etag))
+            throw StorageException("No successful MinIO completion receipt")
+    }
+
+    override suspend fun abortMultipart(path: String, uploadId: String) {
+        val response = multipartRequest(HttpClientMethod.Delete, path, uploadQuery(uploadId), ByteArray(0))
+        if (response.statusCode != 204) throw StorageException("No successful MinIO abort receipt")
+    }
+
+    override suspend fun multipartSha256(path: String): String =
+        AwsV4Signer.hexEncode(AwsV4Signer.sha256(readBytes(path, 32 * 1024 * 1024)))
+
+    override suspend fun deleteMultipartObject(path: String) {
+        val response = multipartRequest(HttpClientMethod.Delete, path, "", ByteArray(0))
+        if (response.statusCode != 204) throw StorageException("No successful MinIO object delete receipt")
+    }
+
+    private fun uploadQuery(id: String): String {
+        require(MINIO_UPLOAD_ID.matches(id))
+        return "uploadId=$id"
+    }
+
+    private suspend fun multipartRequest(
+        method: HttpClientMethod, path: String, query: String, bytes: ByteArray, complete: Boolean = false,
+    ): HttpClientResponse {
+        require(MULTIPART_KEY.matches(path)) { "Multipart requires a catalog UUID key" }
+        val base = S3Utils.buildS3Url(endpoint, bucket, path, pathStyle)
+        val url = if (query.isEmpty()) base else "$base?$query"
+        val headers = mutableMapOf("Host" to S3Utils.buildHostHeader(endpoint, bucket, pathStyle))
+        val contentType = if (complete) "application/xml" else "application/octet-stream"
+        if (complete) headers["If-None-Match"] = "*"
+        if (bytes.isNotEmpty()) headers["Content-Type"] = contentType
+        val signed = AwsV4Signer.sign(method.name.uppercase(), url, headers, bytes, accessKey, secretKey, region)
+        // Don't include the request URL (and multipart ID) in failures.
+        return try {
+            httpClient.request(HttpClientRequest(method, url, toHeaders(headers + signed),
+                body = if (bytes.isEmpty()) null else HttpClientBody.Bytes(bytes, contentType)))
+        } catch (_: HttpClientException) {
+            throw StorageException("MinIO multipart request failed or has an unknown outcome")
+        }
+    }
+
+    private fun multipartResult(response: HttpClientResponse, tag: String, path: String): String {
+        // A completion response can contain an Error even with HTTP 200. Accept only the MinIO receipt.
+        val xml = response.body.trim().replaceFirst(Regex("""^<\?xml[^?]*\?>\s*"""), "")
+        val match = Regex("""<$tag(?: xmlns="http://s3\.amazonaws\.com/doc/2006-03-01/")?>([\s\S]*)</$tag>""")
+            .matchEntire(xml)
+        val result = match?.groupValues?.get(1)
+        if (response.statusCode != 200 || result == null || "<Error" in result ||
+            xmlField(result, "Bucket") != bucket || xmlField(result, "Key") != path) {
+            throw StorageException("No successful MinIO multipart receipt")
+        }
+        return result
+    }
+
+    private fun xmlField(xml: String, name: String): String =
+        Regex("""<$name>([^<]+)</$name>""").findAll(xml).singleOrNull()?.groupValues?.get(1).orEmpty()
 
     override suspend fun delete(path: String) {
         val url = S3Utils.buildS3Url(endpoint, bucket, path, pathStyle)
@@ -324,6 +421,8 @@ internal class S3StorageOperator(
     }
 
     companion object {
+        private val MULTIPART_KEY = Regex("[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+        private val MINIO_UPLOAD_ID = Regex("[A-Za-z0-9_.-]{1,512}")
         private val MONTH_MAP = mapOf(
             "jan" to 1, "feb" to 2, "mar" to 3, "apr" to 4,
             "may" to 5, "jun" to 6, "jul" to 7, "aug" to 8,

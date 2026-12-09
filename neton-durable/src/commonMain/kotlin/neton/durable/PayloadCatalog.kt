@@ -4,6 +4,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import neton.database.api.DbContext
 import neton.database.api.Row
 import neton.database.sql.PostgresDialect
+import neton.storage.s3.S3MultipartStorage
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.TimeMark
 import kotlin.time.TimeSource
@@ -52,6 +53,14 @@ class PayloadCatalog private constructor(
 
     private val predicate = "tenant=:tenant AND object_key=CAST(:key AS uuid)"
     private val ioDrain = if (ioDrainEnabled) PayloadIoDrain(db, tenant) else null
+    // Old catalog profiles do not require V040.
+    private val unboundUpload = "(to_jsonb(nd_payload)->>'multipart_owner') IS NULL"
+
+    /** V040; the application authenticates the owner before calling the broker. */
+    fun multipart(storage: S3MultipartStorage): ExternalMultipartPayloads {
+        check(ioDrain == null) { "I/O drain does not support external multipart" }
+        return ExternalMultipartPayloads(this, storage)
+    }
 
     /** Requires V027 and a dedicated managed-only tenant with all catalog actors opted in.
      * Reference changes are fenced in the owner transaction. Unknown managed PUTs and DELETEs
@@ -136,7 +145,7 @@ class PayloadCatalog private constructor(
         val verifier = externalClosureVerifier ?: return false
         val params = key(upload.key) + ("token" to upload.token)
         suspend fun phase(): String? = db.fetchAll("""
-            SELECT upload_phase FROM nd_payload WHERE $predicate AND upload_token=CAST(:token AS uuid)
+            SELECT upload_phase FROM nd_payload WHERE $predicate AND upload_token=CAST(:token AS uuid) AND $unboundUpload
         """.trimIndent(), params).singleOrNull()?.string("upload_phase")
         when (phase()) {
             "EXTERNAL_CLOSED" -> return true
@@ -146,7 +155,7 @@ class PayloadCatalog private constructor(
         if (withTimeoutOrNull(10_000) { verifier.verifyClosed(tenant, upload) } != true) return false
         return updateCurrentUpload(params, """
             UPDATE nd_payload SET upload_phase='EXTERNAL_CLOSED',next_cleanup_at=clock_timestamp()
-            WHERE $predicate AND upload_token=CAST(:token AS uuid) AND upload_phase='EXTERNAL_CLAIMED'
+            WHERE $predicate AND upload_token=CAST(:token AS uuid) AND upload_phase='EXTERNAL_CLAIMED' AND $unboundUpload
         """.trimIndent()) || phase() == "EXTERNAL_CLOSED"
     }
 
@@ -175,10 +184,12 @@ class PayloadCatalog private constructor(
             UPDATE nd_payload SET state='STAGED',digest=:digest WHERE $predicate
               AND upload_token=CAST(:token AS uuid) AND state='UPLOADING' AND upload_until>clock_timestamp()
               AND upload_phase IN ('LEGACY','SETTLED','EXTERNAL_CLOSED')
+              AND $unboundUpload
         """.trimIndent())
     }
 
-    private suspend fun updateCurrentUpload(params: Map<String, String>, update: String): Boolean =
+    private suspend fun updateCurrentUpload(params: Map<String, String>, update: String,
+        lockPredicate: String = "$predicate AND upload_token=CAST(:token AS uuid)"): Boolean =
         db.transaction {
             execute("SET LOCAL statement_timeout='5s'")
             if (ioDrain != null) {
@@ -188,7 +199,7 @@ class PayloadCatalog private constructor(
             // A lock-only blocker need not make UPDATE re-evaluate a predicate
             // it checked before waiting. Compare the deadline after acquiring the row.
             if (fetchAll("""
-                SELECT 1 FROM nd_payload WHERE $predicate AND upload_token=CAST(:token AS uuid) FOR UPDATE
+                SELECT 1 FROM nd_payload WHERE $lockPredicate FOR UPDATE
             """.trimIndent(), params - "digest").isEmpty()) return@transaction false
             execute(update, params) == 1L
         }
@@ -198,11 +209,90 @@ class PayloadCatalog private constructor(
         check(db.inTransaction())
         if (ioDrain?.admitReferenceChange(db) == false) return false
         val row = lock(objectKey) ?: return false
+        if (row.stringOrNull("multipart_owner") != null) return false
         if (row.string("state") !in setOf("STAGED", "LIVE") || row.integrityProblem() != null) return false
+        return attachLocked(objectKey, owner)
+    }
+
+    private suspend fun attachLocked(objectKey: String, owner: String): Boolean {
         db.execute("INSERT INTO nd_payload_ref(tenant,object_key,owner) VALUES (:tenant,CAST(:key AS uuid),:owner) ON CONFLICT DO NOTHING",
             key(objectKey) + ("owner" to owner))
         db.execute("UPDATE nd_payload SET state='LIVE' WHERE $predicate AND state='STAGED'", key(objectKey))
         return true
+    }
+
+    internal suspend fun reserveMultipart(owner: String, store: String, uploadMillis: Long, retainMillis: Long): PayloadUpload {
+        outsideTransaction()
+        require(uploadMillis in 1..86_400_000 && retainMillis in uploadMillis..2_592_000_000)
+        return db.transaction {
+            execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            execute("SET LOCAL statement_timeout='5s'")
+            if (!reserveCleanupCapacity()) return@transaction null
+            fetchAll("""
+                INSERT INTO nd_payload(tenant,upload_until,retain_until,upload_phase,multipart_owner,multipart_store,multipart_step)
+                VALUES (:tenant,clock_timestamp()+CAST(:upload AS bigint)*interval '1 millisecond',
+                    clock_timestamp()+CAST(:retain AS bigint)*interval '1 millisecond','EXTERNAL_CLAIMED',:owner,:store,'CREATING')
+                RETURNING object_key::text AS key,upload_token::text AS token
+            """.trimIndent(), mapOf("tenant" to tenant, "upload" to uploadMillis, "retain" to retainMillis,
+                "owner" to owner, "store" to store)).single().let { PayloadUpload(it.string("key"), it.string("token")) }
+        } ?: throw PayloadUploadUnavailable()
+    }
+
+    private val multipartScope get() = "$predicate AND upload_token=CAST(:token AS uuid) AND multipart_owner=:owner AND multipart_store=:store"
+
+    internal suspend fun admitMultipart(params: Map<String, String>, operation: MultipartOperation): String? {
+        outsideTransaction()
+        return db.transaction {
+            execute("SET LOCAL statement_timeout='5s'")
+            if (fetchAll("SELECT 1 FROM nd_payload WHERE $multipartScope FOR UPDATE", params).isEmpty()) return@transaction null
+            val live = if (operation == MultipartOperation.ABORTING) "" else "AND upload_until>clock_timestamp()"
+            fetchAll("""
+                UPDATE nd_payload SET multipart_step=:operation WHERE $multipartScope
+                  AND multipart_step='OPEN' AND state='UPLOADING' $live
+                RETURNING multipart_id
+            """.trimIndent(), params + ("operation" to operation.name)).singleOrNull()?.string("multipart_id")
+        }
+    }
+
+    internal suspend fun recordMultipartCreated(params: Map<String, String>, uploadId: String) {
+        check(db.execute("""
+            UPDATE nd_payload SET multipart_id=:id,multipart_step='OPEN' WHERE $multipartScope AND multipart_step='CREATING'
+        """.trimIndent(), params + ("id" to uploadId)) == 1L)
+    }
+
+    internal suspend fun recordMultipartReceipt(params: Map<String, String>, uploadId: String, operation: MultipartOperation) {
+        val next = when (operation) {
+            MultipartOperation.PART -> "OPEN"
+            MultipartOperation.COMPLETING -> "COMPLETE"
+            MultipartOperation.ABORTING -> "ABORTED"
+        }
+        check(db.execute("""
+            UPDATE nd_payload SET multipart_step=:next,
+              upload_phase=CASE WHEN :next='OPEN' THEN 'EXTERNAL_CLAIMED' ELSE 'EXTERNAL_CLOSED' END,
+              next_cleanup_at=clock_timestamp()
+            WHERE $multipartScope AND multipart_id=:id AND multipart_step=:operation
+        """.trimIndent(), params + mapOf("id" to uploadId, "operation" to operation.name, "next" to next)) == 1L)
+    }
+
+    internal suspend fun canVerifyMultipart(params: Map<String, String>): Boolean =
+        db.fetchAll("""
+            SELECT 1 FROM nd_payload WHERE $multipartScope AND multipart_step='COMPLETE'
+              AND state='UPLOADING' AND upload_until>clock_timestamp()
+        """.trimIndent(), params).isNotEmpty()
+
+    internal suspend fun stageMultipart(params: Map<String, String>, digest: String): Boolean =
+        updateCurrentUpload(params + ("digest" to digest), """
+            UPDATE nd_payload SET state='STAGED', multipart_step='VERIFIED', digest=:digest WHERE $multipartScope
+              AND multipart_step='COMPLETE' AND state='UPLOADING' AND upload_until>clock_timestamp()
+        """.trimIndent(), lockPredicate = multipartScope)
+
+    internal suspend fun attachMultipart(params: Map<String, String>): Boolean {
+        check(db.inTransaction())
+        val row = db.fetchAll("""
+            SELECT state,integrity_problem FROM nd_payload WHERE $multipartScope AND multipart_step='VERIFIED' FOR UPDATE
+        """.trimIndent(), params).singleOrNull() ?: return false
+        if (row.string("state") !in setOf("STAGED", "LIVE") || row.integrityProblem() != null) return false
+        return attachLocked(params.getValue("key"), params.getValue("owner"))
     }
 
     /** Join the locked owner transaction. False leaves the reference intact if the last-owner cleanup
@@ -398,7 +488,10 @@ class PayloadCatalog private constructor(
     }
 
     /** Mark before external I/O. In the drain profile an unresolved DELETE must not be retried. */
-    suspend fun collect(objectKey: String, delete: suspend (String) -> Unit): Boolean {
+    suspend fun collect(objectKey: String, delete: suspend (String) -> Unit): Boolean =
+        collectScoped(objectKey, null, delete)
+
+    internal suspend fun collectScoped(objectKey: String, store: String?, delete: suspend (String) -> Unit): Boolean {
         outsideTransaction()
         val proof = db.transaction {
             execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
@@ -406,6 +499,7 @@ class PayloadCatalog private constructor(
                 if (!ioDrain.admit(this)) return@transaction null
             }
             val row = lock(objectKey) ?: return@transaction null
+            if (row.stringOrNull("multipart_store") != store) return@transaction null
             if (row.integrityProblem() != null) return@transaction null
             if (row.long("finalized") == 1L) return@transaction "FINAL"
             if (row.string("upload_phase") == "EXTERNAL_CLAIMED") return@transaction null
@@ -430,7 +524,10 @@ class PayloadCatalog private constructor(
     }
 
     /** Reclaim expired reader rows, then reserve a bounded sweep before doing I/O. Returns the object collection count. */
-    suspend fun cleanupBatch(limit: Int, retryMillis: Long, delete: suspend (String) -> Unit): Int {
+    suspend fun cleanupBatch(limit: Int, retryMillis: Long, delete: suspend (String) -> Unit): Int =
+        cleanupScoped(limit, retryMillis, null, delete)
+
+    internal suspend fun cleanupScoped(limit: Int, retryMillis: Long, store: String?, delete: suspend (String) -> Unit): Int {
         outsideTransaction()
         require(limit in 1..100 && retryMillis in 100..60_000)
         // Separate committed steps: never take a payload lock while holding a reader lock.
@@ -443,10 +540,13 @@ class PayloadCatalog private constructor(
               AND r.expires_at<=statement_timestamp()
         """.trimIndent(), mapOf("tenant" to tenant, "limit" to limit)) } ?: return 0
         val readyToDelete = if (ioDrain == null) "" else "AND state<>'RETIRING'"
+        val scope = if (store == null) unboundUpload else "multipart_store=:store"
+        val params = mapOf("tenant" to tenant, "limit" to limit, "retry" to retryMillis)
         val batch = sweepWhenOpen { fetchAll("""
             WITH due AS (
                 SELECT object_key FROM nd_payload WHERE tenant=:tenant AND NOT cleanup_final AND integrity_problem IS NULL
                   AND upload_phase<>'EXTERNAL_CLAIMED'
+                  AND $scope
                   AND next_cleanup_at<=clock_timestamp() AND retain_until<=clock_timestamp() AND upload_until<=clock_timestamp()
                   $readyToDelete
                   AND NOT EXISTS (SELECT 1 FROM nd_payload_ref r WHERE r.tenant=:tenant AND r.object_key=nd_payload.object_key)
@@ -454,8 +554,8 @@ class PayloadCatalog private constructor(
             ) UPDATE nd_payload SET next_cleanup_at=clock_timestamp()+CAST(:retry AS bigint)*interval '1 millisecond'
             FROM due WHERE nd_payload.tenant=:tenant AND nd_payload.object_key=due.object_key
               RETURNING nd_payload.object_key::text AS key
-        """.trimIndent(), mapOf("tenant" to tenant, "limit" to limit, "retry" to retryMillis)) } ?: return 0
-        return batch.count { collect(it.string("key"), delete) }
+        """.trimIndent(), if (store == null) params else params + ("store" to store)) } ?: return 0
+        return batch.count { collectScoped(it.string("key"), store, delete) }
     }
 
     private suspend fun <T : Any> sweepWhenOpen(work: suspend DbContext.() -> T): T? {
@@ -469,7 +569,10 @@ class PayloadCatalog private constructor(
     private fun key(objectKey: String) = mapOf("tenant" to tenant, "key" to objectKey)
 
     private suspend fun lock(objectKey: String): Row? = db.fetchAll(
-        "SELECT state,digest,upload_phase,integrity_problem,cleanup_final::int::bigint AS finalized FROM nd_payload WHERE $predicate FOR UPDATE", key(objectKey)).singleOrNull()
+        """SELECT state,digest,upload_phase,integrity_problem,cleanup_final::int::bigint AS finalized,
+            to_jsonb(nd_payload)->>'multipart_owner' AS multipart_owner,
+            to_jsonb(nd_payload)->>'multipart_store' AS multipart_store FROM nd_payload WHERE $predicate FOR UPDATE""",
+        key(objectKey)).singleOrNull()
 
     private fun Row.integrityProblem(): PayloadIntegrityProblem? = stringOrNull("integrity_problem")?.let(PayloadIntegrityProblem::valueOf)
 

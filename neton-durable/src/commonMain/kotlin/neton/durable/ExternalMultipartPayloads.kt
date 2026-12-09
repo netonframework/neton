@@ -1,0 +1,93 @@
+package neton.durable
+
+import neton.storage.s3.S3CompletedPart
+import neton.storage.s3.S3MultipartStorage
+
+internal enum class MultipartOperation { PART, COMPLETING, ABORTING }
+
+/**
+ * Brokered external uploads for a dedicated catalog tenant backed by a private unversioned MinIO
+ * bucket. The caller supplies the authenticated owner, never an owner asserted by an upload client.
+ * The broker does not issue presigned URLs or expose MinIO's upload ID. Use the same immutable storage
+ * namespace for all workers; no other writer may access this namespace. Stop older catalog workers
+ * for the tenant before enabling this profile.
+ *
+ * Each mutation is admitted in PostgreSQL before I/O and publishes its settled result only after the
+ * storage response. An in-flight or unknown mutation blocks all subsequent mutations and collection
+ * across workers/restarts. Only a successful completion or abort of the recorded ID after drain is
+ * closure proof. An unknown outcome requires out-of-band reconciliation, not expiry or a retry.
+ */
+class ExternalMultipartPayloads internal constructor(
+    private val catalog: PayloadCatalog,
+    private val storage: S3MultipartStorage,
+) {
+    private val namespace = storage.multipartNamespace.also { require(it.length in 1..1024) }
+
+    suspend fun begin(owner: String, uploadMillis: Long, retainMillis: Long): PayloadUpload {
+        require(owner.isNotBlank() && owner.length <= 512)
+        val upload = catalog.reserveMultipart(owner, namespace, uploadMillis, retainMillis)
+        val id = storage.createMultipart(upload.key)
+        catalog.recordMultipartCreated(scope(owner, upload), id)
+        return upload
+    }
+
+    suspend fun putPart(owner: String, upload: PayloadUpload, number: Int, bytes: ByteArray): S3CompletedPart? {
+        require(number in 1..4 && bytes.size in 1..8 * 1024 * 1024)
+        val params = scope(owner, upload)
+        val operation = MultipartOperation.PART
+        val id = catalog.admitMultipart(params, operation) ?: return null
+        val receipt = storage.putMultipartPart(upload.key, id, number, bytes)
+        catalog.recordMultipartReceipt(params, id, operation)
+        return receipt
+    }
+
+    /** Finalize storage only. Staging checks the SHA-256 separately, before owner binding. */
+    suspend fun complete(owner: String, upload: PayloadUpload, parts: List<S3CompletedPart>): Boolean {
+        val manifest = parts.toList()
+        require(manifest.size in 1..4 && manifest.zipWithNext().all { (left, right) -> left.number < right.number })
+        val params = scope(owner, upload)
+        val operation = MultipartOperation.COMPLETING
+        val id = catalog.admitMultipart(params, operation) ?: return false
+        storage.completeMultipart(upload.key, id, manifest)
+        catalog.recordMultipartReceipt(params, id, operation)
+        return true
+    }
+
+    /** Abort can proceed after expiry, but only when no earlier mutation is unresolved. */
+    suspend fun abort(owner: String, upload: PayloadUpload): Boolean {
+        val params = scope(owner, upload)
+        val operation = MultipartOperation.ABORTING
+        val id = catalog.admitMultipart(params, operation) ?: return false
+        storage.abortMultipart(upload.key, id)
+        catalog.recordMultipartReceipt(params, id, operation)
+        return true
+    }
+
+    /** The object is immutable after completion. Only an exact digest match allows staging. */
+    suspend fun stage(owner: String, upload: PayloadUpload, sha256: String): Boolean {
+        catalog.outsideTransaction()
+        require(sha256.length == 64 && sha256.all { it in '0'..'9' || it in 'a'..'f' })
+        val params = scope(owner, upload)
+        if (!catalog.canVerifyMultipart(params) || storage.multipartSha256(upload.key) != sha256) return false
+        return catalog.stageMultipart(params, sha256)
+    }
+
+    /** Join the application transaction that already locked the authorized owner. */
+    suspend fun attach(owner: String, upload: PayloadUpload): Boolean = catalog.attachMultipart(scope(owner, upload))
+
+    /** Trusted janitor operations are scoped to this tenant and storage namespace, not exposed to clients. */
+    suspend fun collect(objectKey: String): Boolean = catalog.collectScoped(objectKey, namespace, storage::deleteMultipartObject)
+
+    suspend fun cleanupBatch(limit: Int, retryMillis: Long): Int =
+        catalog.cleanupScoped(limit, retryMillis, namespace, storage::deleteMultipartObject)
+
+    private fun scope(owner: String, upload: PayloadUpload): Map<String, String> {
+        require(uuid.matches(upload.key) && uuid.matches(upload.token))
+        return mapOf("tenant" to catalog.tenant, "owner" to owner, "store" to namespace,
+            "key" to upload.key, "token" to upload.token)
+    }
+
+    private companion object {
+        val uuid = Regex("[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+    }
+}

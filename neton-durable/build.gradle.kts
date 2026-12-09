@@ -14,6 +14,7 @@ kotlin {
         api(project(":neton-database"))
         api(project(":neton-http"))
         api(project(":neton-logging"))
+        api(project(":neton-storage"))
         implementation(libs.kotlinx.serialization.json)
     }
     sourceSets.commonTest.dependencies {
@@ -24,11 +25,12 @@ kotlin {
 }
 
 tasks.withType<org.jetbrains.kotlin.gradle.targets.native.tasks.KotlinNativeTest>().configureEach {
-    val fixture = providers.environmentVariable("NETON_PAYLOAD_TEST_URI").orNull
-    if (fixture != null) {
-        environment("NETON_PAYLOAD_TEST_URI", fixture)
-    }
-    inputs.property("payloadFixtureEnabled", fixture != null)
-    outputs.upToDateWhen { fixture == null }
-    outputs.doNotCacheIf("Payload integration tests require this run's isolated services") { fixture != null }
+    val fixture = listOf("NETON_PAYLOAD_TEST_URI", "NETON_MULTIPART_TEST_URI", "NETON_MULTIPART_TEST_ENDPOINT",
+        "NETON_MULTIPART_TEST_ACCESS", "NETON_MULTIPART_TEST_SECRET").mapNotNull { key ->
+        providers.environmentVariable(key).orNull?.let { key to it }
+    }.toMap()
+    fixture.forEach { (key, value) -> environment(key, value) }
+    inputs.property("payloadFixtureEnabled", fixture.isNotEmpty())
+    outputs.upToDateWhen { fixture.isEmpty() }
+    outputs.doNotCacheIf("Payload integration tests require this run's isolated services") { fixture.isNotEmpty() }
 }

@@ -9,6 +9,7 @@ import neton.http.client.HttpClientMethod
 import neton.http.client.HttpClientResponse
 import neton.http.client.HttpClientStreamChunk
 import neton.http.testkit.ScriptedHttpClient
+import neton.storage.StorageException
 import neton.storage.StorageNotFoundException
 import neton.storage.WriteOptions
 import kotlin.test.Test
@@ -79,6 +80,28 @@ class S3StorageOperatorTest {
         assertTrue(op.exists("there"))
         assertFalse(op.exists("gone"))
         assertEquals(3L, op.stat("there").size)
+    }
+
+    @Test
+    fun multipartRequiresPositiveTerminalReceipts() = runTest {
+        val objectPath = "01234567-aaaa-bbbb-cccc-123456789abc"
+        val url = "https://s3.example.test/bkt/$objectPath"
+        val http = ScriptedHttpClient()
+            .on(HttpClientMethod.Post, "$url?uploadId=upload-id") {
+                HttpClientResponse(200, HttpHeaders.EMPTY, " \n<Error><Code>InternalError</Code></Error>")
+            }
+            .on(HttpClientMethod.Delete, "$url?uploadId=upload-id") {
+                HttpClientResponse(404, HttpHeaders.EMPTY, "<Error><Code>NoSuchUpload</Code></Error>")
+            }
+            .on(HttpClientMethod.Delete, url) {
+                HttpClientResponse(404, HttpHeaders.EMPTY, "<Error><Code>NoSuchBucket</Code></Error>")
+            }
+        val op = operator(http)
+        assertFailsWith<StorageException> { op.completeMultipart(objectPath, "upload-id", listOf(S3CompletedPart(1, "\"abcd\""))) }
+        assertFailsWith<StorageException> { op.abortMultipart(objectPath, "upload-id") }
+        assertFailsWith<StorageException> { op.deleteMultipartObject(objectPath) }
+        assertEquals(3, http.recorded.size)
+        assertEquals("*", http.recorded.first().headers.get("If-None-Match"))
     }
 
     @Test

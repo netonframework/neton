@@ -6,6 +6,18 @@
 // - Show declarations: true
 
 // Library unique name: <com.netonstream:neton-storage>
+abstract interface neton.storage.s3/S3MultipartStorage : neton.storage/StorageOperator { // neton.storage.s3/S3MultipartStorage|null[0]
+    abstract val multipartNamespace // neton.storage.s3/S3MultipartStorage.multipartNamespace|{}multipartNamespace[0]
+        abstract fun <get-multipartNamespace>(): kotlin/String // neton.storage.s3/S3MultipartStorage.multipartNamespace.<get-multipartNamespace>|<get-multipartNamespace>(){}[0]
+
+    abstract suspend fun abortMultipart(kotlin/String, kotlin/String) // neton.storage.s3/S3MultipartStorage.abortMultipart|abortMultipart(kotlin.String;kotlin.String){}[0]
+    abstract suspend fun completeMultipart(kotlin/String, kotlin/String, kotlin.collections/List<neton.storage.s3/S3CompletedPart>) // neton.storage.s3/S3MultipartStorage.completeMultipart|completeMultipart(kotlin.String;kotlin.String;kotlin.collections.List<neton.storage.s3.S3CompletedPart>){}[0]
+    abstract suspend fun createMultipart(kotlin/String): kotlin/String // neton.storage.s3/S3MultipartStorage.createMultipart|createMultipart(kotlin.String){}[0]
+    abstract suspend fun deleteMultipartObject(kotlin/String) // neton.storage.s3/S3MultipartStorage.deleteMultipartObject|deleteMultipartObject(kotlin.String){}[0]
+    abstract suspend fun multipartSha256(kotlin/String): kotlin/String // neton.storage.s3/S3MultipartStorage.multipartSha256|multipartSha256(kotlin.String){}[0]
+    abstract suspend fun putMultipartPart(kotlin/String, kotlin/String, kotlin/Int, kotlin/ByteArray): neton.storage.s3/S3CompletedPart // neton.storage.s3/S3MultipartStorage.putMultipartPart|putMultipartPart(kotlin.String;kotlin.String;kotlin.Int;kotlin.ByteArray){}[0]
+}
+
 abstract interface neton.storage/StorageManager { // neton.storage/StorageManager|null[0]
     abstract fun default(): neton.storage/StorageOperator // neton.storage/StorageManager.default|default(){}[0]
     abstract fun get(kotlin/String): neton.storage/StorageOperator // neton.storage/StorageManager.get|get(kotlin.String){}[0]
@@ -30,6 +42,22 @@ abstract interface neton.storage/StorageOperator { // neton.storage/StorageOpera
     abstract suspend fun read(kotlin/String): kotlin/ByteArray // neton.storage/StorageOperator.read|read(kotlin.String){}[0]
     abstract suspend fun stat(kotlin/String): neton.storage/FileStat // neton.storage/StorageOperator.stat|stat(kotlin.String){}[0]
     abstract suspend fun write(kotlin/String, kotlin/ByteArray, neton.storage/WriteOptions = ...) // neton.storage/StorageOperator.write|write(kotlin.String;kotlin.ByteArray;neton.storage.WriteOptions){}[0]
+}
+
+final class neton.storage.s3/S3CompletedPart { // neton.storage.s3/S3CompletedPart|null[0]
+    constructor <init>(kotlin/Int, kotlin/String) // neton.storage.s3/S3CompletedPart.<init>|<init>(kotlin.Int;kotlin.String){}[0]
+
+    final val etag // neton.storage.s3/S3CompletedPart.etag|{}etag[0]
+        final fun <get-etag>(): kotlin/String // neton.storage.s3/S3CompletedPart.etag.<get-etag>|<get-etag>(){}[0]
+    final val number // neton.storage.s3/S3CompletedPart.number|{}number[0]
+        final fun <get-number>(): kotlin/Int // neton.storage.s3/S3CompletedPart.number.<get-number>|<get-number>(){}[0]
+
+    final fun component1(): kotlin/Int // neton.storage.s3/S3CompletedPart.component1|component1(){}[0]
+    final fun component2(): kotlin/String // neton.storage.s3/S3CompletedPart.component2|component2(){}[0]
+    final fun copy(kotlin/Int = ..., kotlin/String = ...): neton.storage.s3/S3CompletedPart // neton.storage.s3/S3CompletedPart.copy|copy(kotlin.Int;kotlin.String){}[0]
+    final fun equals(kotlin/Any?): kotlin/Boolean // neton.storage.s3/S3CompletedPart.equals|equals(kotlin.Any?){}[0]
+    final fun hashCode(): kotlin/Int // neton.storage.s3/S3CompletedPart.hashCode|hashCode(){}[0]
+    final fun toString(): kotlin/String // neton.storage.s3/S3CompletedPart.toString|toString(){}[0]
 }
 
 final class neton.storage/FileEntry { // neton.storage/FileEntry|null[0]
