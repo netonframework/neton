@@ -12,7 +12,13 @@ data class TimerOwner(val slot: String, val incarnation: String, val generation:
 data class TimerClaim(val owner: TimerOwner, val token: String, val version: Long)
 
 /** A slot identifies one application owner and timer kind within a trusted scope. */
-class DurableTimers(private val db: DbContext, private val scope: String) {
+class DurableTimers internal constructor(
+    private val db: DbContext,
+    private val scope: String,
+    private val proof: TimerRetirementReceipt?,
+) {
+    constructor(db: DbContext, scope: String) : this(db, scope, null)
+
     init { require(db.dialect is PostgresDialect && scope.length in 1..128) }
     private class TimerClaimExpired : Exception()
 
@@ -20,7 +26,7 @@ class DurableTimers(private val db: DbContext, private val scope: String) {
     suspend fun recreate(slot: String, updateOwner: suspend DbContext.() -> Unit = {}): TimerOwner {
         validate(slot)
         return db.transaction {
-            check(timerAuthority(scope)) { "Timer scope is not writable" }
+            check(admitted()) { "Timer scope is not writable" }
             updateOwner()
             val args = args(slot)
             execute("INSERT INTO nd_timer_owner(scope,slot) VALUES (:scope,:slot) ON CONFLICT DO NOTHING", args)
@@ -40,7 +46,7 @@ class DurableTimers(private val db: DbContext, private val scope: String) {
         archive: suspend DbContext.() -> Unit): Boolean {
         validate(expected.slot)
         return db.transaction {
-            if (!timerAuthority(scope) || !canArchive() || owner(expected.slot) != expected) return@transaction false
+            if (!admitted() || !canArchive() || owner(expected.slot) != expected) return@transaction false
             cancelTimer(expected)
             rotateOwner(expected.slot)
             archive()
@@ -69,7 +75,7 @@ class DurableTimers(private val db: DbContext, private val scope: String) {
         validate(expected.slot)
         require(expected.generation in 0..<Long.MAX_VALUE)
         return db.transaction {
-            if (!timerAuthority(scope)) return@transaction null
+            if (!admitted()) return@transaction null
             if (owner(expected.slot) != expected) return@transaction null
             cancelTimer(expected)
             val next = expected.copy(generation = expected.generation + 1)
@@ -95,7 +101,7 @@ class DurableTimers(private val db: DbContext, private val scope: String) {
         val slotFilter = if (slot == null) "" else "AND slot=:slot"
         val args = mapOf("scope" to scope, "lease" to leaseMillis) + if (slot == null) emptyMap() else mapOf("slot" to slot)
         return db.transaction {
-            if (!timerAuthority(scope)) return@transaction null
+            if (!admitted()) return@transaction null
             fetchAll("""
             WITH candidate AS (
                 SELECT scope,slot,incarnation,generation FROM nd_timer WHERE scope=:scope
@@ -146,7 +152,7 @@ class DurableTimers(private val db: DbContext, private val scope: String) {
         validate(claim.owner.slot)
         return db.transaction {
             execute("SET LOCAL lock_timeout='5s'")
-            if (!timerAuthority(scope) || !before()) return@transaction null
+            if (!admitted() || !before()) return@transaction null
             if (owner(claim.owner.slot) != claim.owner) return@transaction null
             val id = identity(claim.owner)
             if (fetchAll("SELECT 1 FROM nd_timer WHERE $where FOR UPDATE", id).isEmpty()) return@transaction null
@@ -157,6 +163,20 @@ class DurableTimers(private val db: DbContext, private val scope: String) {
             if (valid.isEmpty()) return@transaction null
             work()
         }
+    }
+
+    internal suspend fun lookup(timer: TimerOwner): TimerStatus? = db.transaction {
+        execute("SET LOCAL statement_timeout='${AUTHORITY_READ_MILLIS}ms'")
+        routedTimerAdmission(checkNotNull(proof))
+        fetchAll("SELECT due_ms,state FROM nd_timer WHERE $where", identity(timer)).singleOrNull()?.let {
+            TimerStatus(timer, it.long("due_ms"), TimerState.valueOf(it.string("state")))
+        }
+    }
+
+    private suspend fun DbContext.admitted(): Boolean {
+        if (proof == null) return timerAuthority(scope)
+        routedTimerAdmission(proof)
+        return true
     }
 
     private suspend fun DbContext.finish(claim: TimerClaim, state: String): Boolean =

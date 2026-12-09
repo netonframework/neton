@@ -17,6 +17,17 @@ data class TimerMove(val scope: String, val id: String, val source: String, val 
 @Serializable
 data class TimerTransfer(val move: TimerMove, val retirementId: String, val digest: String, val snapshot: String)
 
+/** Committed source evidence for routing, without transferring the timer snapshot again. */
+@Serializable
+data class TimerRetirementReceipt(val move: TimerMove, val retirementId: String, val digest: String) {
+    internal fun matches(expected: TimerMove) =
+        move == expected && timerUuid.matches(retirementId) && timerDigest.matches(digest)
+}
+
+internal val timerUuid = Regex("[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+private val timerDigest = Regex("[0-9a-f]{64}")
+private const val TIMER_LOCK_KEY = "hashtextextended(:scope,72669234)"
+
 /**
  * A bounded, one-way migration of one timer scope. Resource names identify pinned database incarnations.
  * Authenticated lookups must read the configured primary. None of the remote callbacks run in a transaction.
@@ -68,12 +79,27 @@ class TimerMigration(private val db: DbContext, private val resource: String) {
         return db.retirementInTransaction(move)
     }
 
+    /** Read committed evidence on the pinned source outside the caller's transaction. */
+    suspend fun retirementReceipt(move: TimerMove): TimerRetirementReceipt? {
+        check(!db.inTransaction() && resource == move.source)
+        return db.transaction {
+            execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED, READ ONLY")
+            execute("SET LOCAL statement_timeout='${AUTHORITY_READ_MILLIS}ms'")
+            fetchAll("""
+                SELECT receipt_id::text AS receipt,digest FROM nd_timer_cutover
+                WHERE scope=:scope AND plan=:plan AND phase='RETIRED'
+            """.trimIndent(), move.args()).singleOrNull()?.let {
+                TimerRetirementReceipt(move, it.string("receipt"), it.string("digest"))
+            }
+        }
+    }
+
     suspend fun activate(move: TimerMove, retired: suspend (TimerMove) -> TimerTransfer?): String? {
         check(!db.inTransaction() && resource == move.target)
         db.activation(move)?.let { return it }
         val proof = withTimeoutOrNull(8_000) { retired(move) } ?: return null
-        if (proof.move != move || !uuid.matches(proof.retirementId) || !bounded(proof.snapshot) ||
-            !hash.matches(proof.digest) || db.digest(move, proof.snapshot) != proof.digest) return null
+        if (!TimerRetirementReceipt(proof.move, proof.retirementId, proof.digest).matches(move) ||
+            !bounded(proof.snapshot) || db.digest(move, proof.snapshot) != proof.digest) return null
         return maintenance(move, move.target) {
             activation(move)?.let { return@maintenance it }
             val row = timerFence(move.scope)
@@ -134,14 +160,10 @@ class TimerMigration(private val db: DbContext, private val resource: String) {
 
     private suspend fun DbContext.empty(scope: String) = countRows("nd_timer_owner", scope) == 0L
     private fun bounded(snapshot: String) = snapshot.length <= 2_000_000 && snapshot.encodeToByteArray().size <= 2_000_000
-    private fun plan(move: TimerMove) = Json.encodeToString(move)
-    private fun TimerMove.args() = mapOf("scope" to scope, "plan" to plan(this))
-
-    private companion object {
-        val uuid = Regex("[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
-        val hash = Regex("[0-9a-f]{64}")
-    }
 }
+
+private fun plan(move: TimerMove) = Json.encodeToString(move)
+private fun TimerMove.args() = mapOf("scope" to scope, "plan" to plan(this))
 
 private suspend fun DbContext.timerFence(scope: String) =
     fetchAll("SELECT plan,phase,receipt_id::text AS receipt,snapshot,digest FROM nd_timer_cutover WHERE scope=:scope",
@@ -150,7 +172,7 @@ private suspend fun DbContext.timerFence(scope: String) =
 private suspend fun DbContext.timerLock(scope: String, exclusive: Boolean) {
     val fn = if (exclusive) "pg_advisory_xact_lock" else "pg_advisory_xact_lock_shared"
     val isolation = fetchAll("""
-        SELECT $fn(hashtextextended(:scope,72669234))::text AS locked,
+        SELECT $fn($TIMER_LOCK_KEY)::text AS locked,
             current_setting('transaction_isolation') AS level
     """.trimIndent(), mapOf("scope" to scope)).single().string("level")
     check(isolation == "read committed") { "Timer admission requires a fresh snapshot after the migration lock" }
@@ -162,4 +184,20 @@ internal suspend fun DbContext.timerAuthority(scope: String): Boolean {
     val phase = fetchAll("SELECT phase FROM nd_timer_cutover WHERE scope=:scope",
         mapOf("scope" to scope)).singleOrNull()?.string("phase")
     return phase == null || phase == "ACTIVE"
+}
+
+/** Validate both sides of the handoff under the same fence as the timer operation. */
+internal suspend fun DbContext.routedTimerAdmission(proof: TimerRetirementReceipt) {
+    check(inTransaction())
+    val scope = mapOf("scope" to proof.move.scope)
+    check(fetchAll("SELECT current_setting('transaction_isolation') AS level").single().string("level") ==
+        "read committed") { "Timer admission requires a fresh snapshot after the migration lock" }
+    if (!fetchAll("SELECT pg_try_advisory_xact_lock_shared($TIMER_LOCK_KEY) AS held",
+            scope).single().boolean("held")) throw TimerAuthorityUnavailable()
+    if (fetchAll("""
+        SELECT 1 FROM nd_timer_cutover
+        WHERE scope=:scope AND plan=:plan AND phase='ACTIVE'
+          AND source_receipt_id=CAST(:receipt AS uuid) AND digest=:digest
+    """.trimIndent(), proof.move.args() + mapOf("receipt" to proof.retirementId, "digest" to proof.digest)).isEmpty())
+        throw TimerAuthorityUnavailable()
 }

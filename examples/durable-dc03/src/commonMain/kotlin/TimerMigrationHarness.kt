@@ -1,17 +1,28 @@
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
+import neton.core.annotations.InternalNetonApi
 import neton.core.config.getEnv
+import neton.database.adapter.sqlx.isPostgresLockUnavailable
 import neton.database.api.DbContext
+import neton.durable.AuthorityLookup
 import neton.durable.DurableTimers
+import neton.durable.TimerAuthority
+import neton.durable.TimerAuthorityUnavailable
 import neton.durable.TimerClaim
 import neton.durable.TimerMigration
 import neton.durable.TimerMove
 import neton.durable.TimerOwner
+import neton.durable.TimerState
+import neton.durable.TimerStatus
 
+@OptIn(InternalNetonApi::class)
 internal suspend fun verifyTimerMigration(source: DbContext, target: DbContext) {
     val plan = TimerMove("transfer", "timer-move-1", "timer-source-1", "timer-target-1")
     val from = TimerMigration(source, plan.source)
     val to = TimerMigration(target, plan.target)
     val sourceTimers = DurableTimers(source, plan.scope)
     val targetTimers = DurableTimers(target, plan.scope)
+    val routed = TimerAuthority(target, plan, from::retirementReceipt)
     fun claimFromEnv(slot: String): TimerClaim {
         val fields = checkNotNull(getEnv("DC03_TIMER_OLD")).split('|')
         return TimerClaim(TimerOwner(slot, fields[0], fields[1].toLong()), fields[2], fields[3].toLong())
@@ -19,6 +30,15 @@ internal suspend fun verifyTimerMigration(source: DbContext, target: DbContext) 
     suspend fun DbContext.record(claim: TimerClaim) {
         check(execute("INSERT INTO fixture_timer_effect(slot,token,outcome) VALUES(:slot,CAST(:token AS uuid),'FIRED')",
             mapOf("slot" to claim.owner.slot, "token" to claim.token)) == 1L)
+    }
+    suspend fun assertClosed(route: TimerAuthority, timer: TimerOwner) {
+        check(route.lookup(timer) == AuthorityLookup.Unknown)
+        check(runCatching { route.recreate(timer.slot) { error("unproven writer ran callback") } }
+            .exceptionOrNull() is TimerAuthorityUnavailable)
+        check(runCatching { route.claim(30_000) }.exceptionOrNull() is TimerAuthorityUnavailable)
+    }
+    suspend fun expectActive(timer: TimerOwner, due: Long, state: TimerState) {
+        check(routed.lookup(timer) == AuthorityLookup.Found(TimerStatus(timer, due, state)))
     }
     when (checkNotNull(getEnv("DC03_TIMER_STEP"))) {
         "prepare" -> {
@@ -32,6 +52,9 @@ internal suspend fun verifyTimerMigration(source: DbContext, target: DbContext) 
             checkNotNull(sourceTimers.schedule(sourceTimers.recreate("future"), Long.MAX_VALUE))
             check(sourceTimers.claim(60_000)?.owner?.slot == "draining")
             check(sourceTimers.claim(60_000)?.owner?.slot == "pending")
+            val key = checkNotNull(sourceTimers.schedule(sourceTimers.recreate("receipt-key"), Long.MAX_VALUE))
+            expectNoUpgrade(source, from, plan, key)
+            assertClosed(routed, key)
         }
         "fire" -> {
             val claim = claimFromEnv("draining")
@@ -45,22 +68,85 @@ internal suspend fun verifyTimerMigration(source: DbContext, target: DbContext) 
             check(from.freeze(plan) { error("original proof is already committed") } == proof)
             check(sourceTimers.claim(30_000) == null && targetTimers.claim(30_000) == null)
         }
+        "blocked-freeze" -> {
+            check(runCatching { from.freeze(plan, to::reservation) }.exceptionOrNull()
+                ?.isPostgresLockUnavailable() == true)
+            check(from.retirementReceipt(plan) == null)
+        }
+        "standby" -> {
+            val old = claimFromEnv("pending").owner
+            val proof = checkNotNull(from.retirementReceipt(plan))
+            assertClosed(routed, old)
+            assertClosed(TimerAuthority(source, plan, from::retirementReceipt), old)
+            val unprovisioned = plan.copy(scope = "unprovisioned")
+            assertClosed(TimerAuthority(target, unprovisioned) { proof.copy(move = it) }, old)
+        }
         "activate" -> {
             check(to.activate(plan) { from.retirement(it)?.copy(digest = "0".repeat(64)) } == null)
             println(checkNotNull(to.activate(plan, from::retirement)))
+        }
+        "busy" -> assertClosed(routed, claimFromEnv("pending").owner)
+        "write-without-ack" -> {
+            val previous = TimerOwner("receipt-key", checkNotNull(getEnv("DC03_TIMER_WRITE_KEY")), 1)
+            // Deliberately discard the acknowledgement. A later process knows only the original key.
+            routed.schedule(previous, Long.MAX_VALUE - 1)
         }
         "verify" -> {
             val receipt = checkNotNull(getEnv("DC03_TIMER_RECEIPT"))
             check(to.activate(plan) { error("original activation is already committed") } == receipt)
             check(!to.reserve(plan.copy(id = "wrong")))
             val stale = claimFromEnv("pending")
+            val proof = checkNotNull(from.retirementReceipt(plan))
+            val wrongMove = plan.copy(id = "wrong")
+            assertClosed(TimerAuthority(target, wrongMove) { proof.copy(move = it) }, stale.owner)
+            assertClosed(TimerAuthority(target, plan) { proof.copy(move = wrongMove) }, stale.owner)
+            assertClosed(TimerAuthority(target, plan) { proof.copy(retirementId = "00000000-0000-0000-0000-000000000000") }, stale.owner)
+            assertClosed(TimerAuthority(target, plan) { proof.copy(digest = "0".repeat(64)) }, stale.owner)
+            assertClosed(TimerAuthority(target, plan) { error("source unreachable") }, stale.owner)
+            check(TimerAuthority(target, plan) { delay(60_000); proof }.lookup(stale.owner) == AuthorityLookup.Unknown)
+            val cancelled = TimerAuthority(target, plan) { throw CancellationException("proof cancelled") }
+            check(runCatching { cancelled.lookup(stale.owner) }.exceptionOrNull() is CancellationException)
+            check(runCatching { cancelled.claim(30_000) }.exceptionOrNull() is CancellationException)
+            target.transaction {
+                var polled = false
+                val nested = TimerAuthority(target, plan) { polled = true; proof }
+                check(runCatching { nested.lookup(stale.owner) }.exceptionOrNull() is IllegalStateException)
+                check(runCatching { nested.claim(30_000) }.exceptionOrNull() is IllegalStateException)
+                check(!polled)
+            }
+            val written = TimerOwner("receipt-key", checkNotNull(getEnv("DC03_TIMER_WRITE_KEY")), 2)
+            expectActive(written, Long.MAX_VALUE - 1, TimerState.SCHEDULED)
+            expectActive(written.copy(generation = 1), Long.MAX_VALUE, TimerState.CANCELLED)
+            check(routed.lookup(written.copy(generation = 3)) == AuthorityLookup.NotFound)
+            check(routed.schedule(written.copy(generation = 1), Long.MAX_VALUE - 2) == null)
+            expectActive(written, Long.MAX_VALUE - 1, TimerState.SCHEDULED)
+            check(routed.cancel(written) == written.copy(generation = 3))
+            expectActive(written, Long.MAX_VALUE - 1, TimerState.CANCELLED)
             check(!sourceTimers.fire(stale) { error("retired source") })
-            val live = checkNotNull(targetTimers.claim(30_000))
+            expectActive(stale.owner, 0, TimerState.SCHEDULED)
+            val live = checkNotNull(routed.claimSlot("pending", 30_000))
             check(live.owner == stale.owner && live.token != stale.token && live.version > stale.version)
-            check(!targetTimers.fire(stale) { error("old token imported") })
-            check(targetTimers.fire(live) { record(live) })
-            check(!targetTimers.fire(live) { error("duplicate effect") } && targetTimers.claim(30_000) == null)
+            check(!routed.abandon(stale) && routed.renew(stale, 30_000) == null)
+            check(!routed.fire(stale) { error("old token imported") })
+            check(routed.fire(live) { record(live) })
+            check(!routed.fire(live) { error("duplicate effect") } && routed.claim(30_000) == null)
+            expectActive(live.owner, 0, TimerState.FIRED)
+            val replacement = checkNotNull(routed.schedule(routed.recreate("pending"), Long.MAX_VALUE))
+            check(replacement.generation == live.owner.generation && replacement.incarnation != live.owner.incarnation)
+            check(routed.cancel(live.owner) == null)
+            expectActive(replacement, Long.MAX_VALUE, TimerState.SCHEDULED)
+            expectActive(live.owner, 0, TimerState.FIRED)
         }
         else -> error("Unknown timer migration step")
+    }
+}
+
+private suspend fun expectNoUpgrade(source: DbContext, migration: TimerMigration, plan: TimerMove, key: TimerOwner) {
+    source.transaction {
+        check(DurableTimers(source, plan.scope).schedule(key.copy(generation = 0), 0) == null)
+        var polled = false
+        val failure = runCatching { migration.freeze(plan) { polled = true; plan } }
+            .exceptionOrNull()
+        check(failure is IllegalStateException && !polled)
     }
 }

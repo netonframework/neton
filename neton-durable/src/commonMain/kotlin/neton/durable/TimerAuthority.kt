@@ -1,0 +1,76 @@
+package neton.durable
+
+import neton.database.api.DbContext
+import neton.database.sql.PostgresDialect
+
+enum class TimerState { SCHEDULED, LEASED, FIRED, CANCELLED }
+
+/** Exact generation status; never exposes the worker token. */
+data class TimerStatus(val timer: TimerOwner, val dueMs: Long, val state: TimerState)
+
+/** The routed timer operation was not admitted. This is not a stale owner or an empty queue. */
+class TimerAuthorityUnavailable : IllegalStateException("Timer target authority is unavailable")
+
+/**
+ * Access a migrated timer scope only on its activated target. Bind [targetDb], [move], and
+ * [readSourceRetirement] from trusted deployment configuration, never request data. Authorize the
+ * scope and slots before invoking this API. The callback must read committed evidence from the
+ * authenticated, pinned source primary without caching or following redirects, and honor cancellation.
+ * There is no fallback to the source or replay on uncertain results.
+ */
+class TimerAuthority(
+    private val targetDb: DbContext,
+    private val move: TimerMove,
+    private val readSourceRetirement: suspend (TimerMove) -> TimerRetirementReceipt?,
+) {
+    init { require(targetDb.dialect is PostgresDialect) }
+
+    /**
+     * Read the exact incarnation and generation, including terminal history. After a lost schedule
+     * acknowledgement, look up the original expected owner's next generation and compare [TimerStatus.dueMs].
+     * Neither a hit nor a miss replays the request or proves an arbitrary application effect.
+     */
+    suspend fun lookup(timer: TimerOwner): AuthorityLookup<TimerStatus> {
+        require(timer.slot.length in 1..128 && '\u0000' !in timer.slot && timer.generation >= 0 &&
+            timerUuid.matches(timer.incarnation))
+        checkBoundary()
+        return authorityRead {
+            val proof = retirement() ?: return@authorityRead AuthorityLookup.Unknown
+            timers(proof).lookup(timer)?.let { AuthorityLookup.Found(it) } ?: AuthorityLookup.NotFound
+        }
+    }
+
+    suspend fun recreate(slot: String, updateOwner: suspend DbContext.() -> Unit = {}): TimerOwner =
+        write { recreate(slot, updateOwner) }
+
+    suspend fun retire(expected: TimerOwner, canArchive: suspend DbContext.() -> Boolean,
+        archive: suspend DbContext.() -> Unit): Boolean = write { retire(expected, canArchive, archive) }
+
+    suspend fun schedule(expected: TimerOwner, dueMs: Long): TimerOwner? = write { schedule(expected, dueMs) }
+    suspend fun cancel(expected: TimerOwner): TimerOwner? = write { cancel(expected) }
+    suspend fun claim(leaseMillis: Long): TimerClaim? = write { claim(leaseMillis) }
+    suspend fun claimSlot(slot: String, leaseMillis: Long): TimerClaim? = write { claimSlot(slot, leaseMillis) }
+    suspend fun renew(claim: TimerClaim, leaseMillis: Long): TimerClaim? = write { renew(claim, leaseMillis) }
+    suspend fun abandon(claim: TimerClaim): Boolean = write { abandon(claim) }
+    suspend fun fire(claim: TimerClaim, effect: suspend DbContext.() -> Unit): Boolean = write { fire(claim, effect) }
+    suspend fun fireWhen(claim: TimerClaim, before: suspend DbContext.() -> Boolean,
+        effect: suspend DbContext.() -> Unit): Boolean = write { fireWhen(claim, before, effect) }
+
+    private suspend fun checkBoundary() {
+        check(!targetDb.inTransaction()) { "Routed timer access must not join a caller transaction" }
+    }
+
+    private suspend fun retirement() = readSourceRetirement(move)?.takeIf { it.matches(move) }
+
+    private fun timers(proof: TimerRetirementReceipt) = DurableTimers(targetDb, move.scope, proof)
+
+    private suspend fun <T> write(mutate: suspend DurableTimers.() -> T): T {
+        checkBoundary()
+        val receipt = authorityRead {
+            retirement()?.let { AuthorityLookup.Found(it) } ?: AuthorityLookup.Unknown
+        }
+        if (receipt !is AuthorityLookup.Found) throw TimerAuthorityUnavailable()
+        // A proof deadline must never wrap a mutation; a write failure may have committed.
+        return timers(receipt.value).mutate()
+    }
+}
