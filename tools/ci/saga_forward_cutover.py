@@ -181,8 +181,26 @@ def run(binary, early=False):
             expect(call(src_port, "retire", f"{saga}|{plan}|target", admin=True)[0], 200)
             expect(call(src_port, "dispatch", reserve_key), (200, b"RETIRED"))
             _, dst_port = boot(target_uri, {"RESOURCE": "target", "SOURCE": "source",
-                                            "SOURCE_URL": f"http://127.0.0.1:{src_port}"})
-            expect(call(dst_port, "activate", f"{saga}|{plan}", admin=True)[0], 200)
+                                            "SOURCE_URL": f"http://127.0.0.1:{src_port}",
+                                            "QUEUE_BOUND": "3", "RECOVERY_RESERVE": "1"})
+            # A synthetic unrelated row occupies the only ordinary slot. Recovery
+            # headroom must not be used for the migrated unsent reserve command.
+            target("INSERT INTO saga_queue(message_id,wire) VALUES ('capacity-fixture:reserve:command','{}');")
+            activation = f"{saga}|{plan}"
+            expect(call(dst_port, "activate", activation, admin=True), (503, b"RECOVERY_QUEUE_PAUSED:NORMAL_LIMIT"))
+            expect(target("""
+                SELECT (SELECT count(*) FROM saga_state), (SELECT count(*) FROM ns_saga_start),
+                       (SELECT count(*) FROM ns_saga_snapshot), (SELECT count(*) FROM ns_compensation),
+                       (SELECT count(*) FROM ns_recovery_queue_profile);
+            """), "0|0|0|0|0")
+            expect(target("SELECT message_id FROM saga_queue;"), "capacity-fixture:reserve:command")
+            expect(source("SELECT phase FROM ns_saga_snapshot WHERE saga_id=:'id';", id=saga), "RETIRED")
+            expect(call(src_port, "dispatch", reserve_key), (200, b"RETIRED"))
+            expect(new_stock("SELECT count(*) FROM reservation;"), "0")
+            target("DELETE FROM saga_queue WHERE message_id='capacity-fixture:reserve:command';")
+            status, original_activation = call(dst_port, "activate", activation, admin=True)
+            expect(status, 200)
+            expect(call(dst_port, "activate", activation, admin=True), (200, original_activation))
             expect(target(CHECKPOINT, id=saga), "RESERVING|0|f")
             expect(target(QUEUE), source(QUEUE))
             expect(call(dst_port, "start-status", start_key), (200, start_receipt))
@@ -194,6 +212,7 @@ def run(binary, early=False):
             with lock:
                 expect(observed[("/saga/receive", "reserve")], 1)
             print("Forward Saga RESERVING PASS: original unsent intent advances only on the new writer")
+            print("DC-18 migration admission PASS: full ordinary lane rolls back activation; same plan resumes once")
             return
         expect(call(src_port, "dispatch", f"{saga}:reserve:command"), (200, b"HANDED_OFF"))
         reserve_result = result(stock, "reserve")
