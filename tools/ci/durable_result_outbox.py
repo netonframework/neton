@@ -45,10 +45,18 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
             "DC03_RESULT_PUSH_TOKEN_LEDGER": push_token,
             "DC03_EXPORT_RESULT_TRACE": "1" if trace else "0",
         }):
-            sender_process, sender = start(stack, binary, "outbox", sender_db, token)
+            _, sender = start(stack, binary, "outbox", sender_db, token)
         def exported_result_spans():
-            return re.findall(r"^RESULT_ROUTE_EXPORT ([0-9a-f]{32}) ([0-9a-f]{16})$",
-                              process_log(sender_process.pid), re.MULTILINE)
+            status, body = request(sender, "/fixture/result-route-exports", token=token)
+            expect(status, 200)
+            rows = json.loads(body)
+            for trace_id, request_id in rows:
+                assert re.fullmatch(r"[0-9a-f]{32}", trace_id)
+                assert re.fullmatch(r"[0-9a-f]{16}", request_id)
+            return rows
+        if trace:
+            expect(request(sender, "/fixture/result-route-exports", token=push_token)[0], 401)
+            expect(exported_result_spans(), [])
         def completed_attempts(process):
             return re.findall(r"^RESULT_ATTEMPT_END (\w+) (\d+) (\S+) (\S+)$", process_log(process.pid), re.MULTILINE)
         expiry = int(receiver_sql("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint+600;"))
@@ -291,7 +299,7 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
             assert re.fullmatch(r"[0-9a-f]{16}", parent) and int(parent, 16) != 0
             expect(root, sender_sql("SELECT command_trace_id FROM nd_result_target;"))
             expect(root, original_trace_id)
-            wait_for(exported_result_spans, lambda rows: len(rows) == 1, "first RESULT route export")
+            expect(len(wait_for(exported_result_spans, bool, "first RESULT route export")), 1)
             first_log = re.findall(r"^RESULT_ATTEMPT_LOG (.+)$", process_log(receiver.pid), re.MULTILINE)
         if cancel:
             cancel_path = "/fixture/result-worker/stop"
@@ -421,8 +429,8 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
             if cancel:
                 expect([(row[0], row[2], row[3]) for row in cancelled_ends], [("CANCELLED", root, spans[0])])
                 print("CALLBACK RESULT cancellation PASS: worker join leaves original lease and exact replay recovers once")
-            wait_for(exported_result_spans, lambda rows: len(rows) == 2, "second RESULT route export")
-            exports = exported_result_spans()
+            exports = wait_for(exported_result_spans, lambda rows: len(rows) >= 2, "second RESULT route export")
+            expect(len(exports), 2)
             expect([row[0] for row in exports], [root, root])
             exported_ids = {row[1] for row in exports}
             assert len(exported_ids) == 2 and exported_ids.isdisjoint(spans) and parent not in exported_ids

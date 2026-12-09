@@ -5,6 +5,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -150,6 +151,7 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
     val lookupUrl = getEnv("DC03_OUTBOX_LOOKUP")
     val propagateTrace = getEnv("DC03_TRACE_PROPAGATE") == "1"
     val exportResultTrace = getEnv("DC03_EXPORT_RESULT_TRACE") == "1"
+    val resultTraceWitness = if (exportResultTrace) MutableStateFlow<List<List<String>>>(emptyList()) else null
     val fanOut = if (getEnv("DC03_OUTBOX_FANOUT") == "1") OutboxFanOut(db, OutboxScope("dc03", "local", "orders"), writer)
         else null
     val targets = (if (fanOut == null) listOf("ledger") else listOf("ledger", "audit"))
@@ -181,11 +183,13 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
         if (exportResultTrace || (propagateTrace && (fanOut != null || commandPeers.isNotEmpty()))) {
             httpTraceContext { it == "127.0.0.1" }
         }
-        if (exportResultTrace) httpRouteDiagnostics(exporter = { event ->
+        if (resultTraceWitness != null) httpRouteDiagnostics(exporter = { event ->
             if (event.routePattern == "/outbox/results/observe" && event.httpStatus == 200) {
                 val log = checkNotNull(currentCoroutineContext()[LogContext])
                 check(log.traceId == event.traceId)
-                println("RESULT_ROUTE_EXPORT ${event.traceId} ${log.requestId}")
+                // The exporter is serial. Three entries are enough to detect an extra observation.
+                val observed = resultTraceWitness.value
+                if (observed.size < 3) resultTraceWitness.value = observed + listOf(listOf(event.traceId, checkNotNull(log.requestId)))
             }
         })
         if (sweepMillis > 0) onStart {
@@ -226,6 +230,12 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
         }
         routing {
             get("/ready") { it.response.text("outbox") }
+            if (resultTraceWitness != null) get("/fixture/result-route-exports") { ctx ->
+                if (ctx.request.headers["Authorization"] != auth) {
+                    ctx.response.status = HttpStatus.UNAUTHORIZED
+                    ctx.response.text("unauthorized")
+                } else ctx.response.text(Json.encodeToString(resultTraceWitness.value), "application/json")
+            }
             if (getEnv("DC03_CALLBACK_COMMAND_ENQUEUE") == "1") {
                 val callbackCommands = SenderTargetResults(db, OutboxScope(commandNamespace, "local", "orders"), writer)
                 post("/outbox/callback-commands") { ctx ->
