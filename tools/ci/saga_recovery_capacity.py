@@ -298,6 +298,30 @@ def run(binary):
         expect(pending(), "0")
         print("DC-18 automatic saturation PASS: two PostgreSQL-gated workers drained all reserved lanes once; refused key recovered")
 
+        abandoned = begin("dc18-abandoned-normal")
+        abandoned_message = f"{abandoned}:reserve:command"
+        abandoned_wire = wire(coordinator, abandoned_message)
+        replacement_key = "dc18-after-abandoned"
+        expect(call("start", f"{replacement_key}|1|{expiry}", instance=other_port),
+               (503, b"RECOVERY_QUEUE_PAUSED:NORMAL_LIMIT"))
+        expect(call("start-status", replacement_key)[0], 404)
+        cancellation = f"{abandoned}|dc18-unsent-cancel|0|release unused capacity"
+        decision = call("cancel", cancellation, operator)
+        expect(decision[0], 200)
+        expect(state(abandoned), "CANCELLED|1")
+        expect(call("cancel", cancellation, operator, instance=other_port), decision)
+        expect(call("dispatch", abandoned_message), (200, b"RECONCILE_ONLY"))
+        expect(coordinator("SELECT attempted,receipt IS NULL FROM saga_queue WHERE message_id=:'id';", id=abandoned_message),
+               "f|t")
+        expect(wire(coordinator, abandoned_message), abandoned_wire)
+        expect(stock("SELECT count(*) FROM reservation WHERE saga_id=:'id';", id=abandoned), "0")
+        replacement = begin(replacement_key)
+        expect(begin(replacement_key), replacement)
+        send(f"{replacement}:reserve:command", instance=other_port)
+        expect(stock("SELECT count(*) FROM reservation WHERE saga_id=:'id';", id=replacement), "1")
+        expect(pending(), "1")  # The cancelled intent remains as history, not usable work.
+        print("DC-18 cancelled intent PASS: an unsent cancellation returns capacity without removing history")
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
