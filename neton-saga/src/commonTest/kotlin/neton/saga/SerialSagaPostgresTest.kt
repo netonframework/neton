@@ -2,7 +2,10 @@ package neton.saga
 
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.JsonPrimitive
@@ -167,6 +170,44 @@ class SerialSagaPostgresTest {
             assertEquals(history, restarted.history(id))
             assertEquals(SagaResultDisposition.DUPLICATE, restarted.recordResult(pending.ref, success))
         }
+    }
+
+    @Test
+    fun automaticWorkerSurvivesTransportAndObserverFailureThenCancelsCleanly() = postgres { db, scope ->
+        val runtime = runtime(db, scope)
+        assertFailsWith<IllegalArgumentException> { runtime.runWorker(Transport(), pollMillis = 1) }
+        db.transaction {
+            assertFailsWith<IllegalStateException> { runtime.runWorker(Transport()) }
+        }
+        val id = runtime.start("flow", "worker-failure", 1, payload).sagaId
+        val first = current(runtime, id)
+        val failedDispatch = CompletableDeferred<Unit>()
+        val queried = CompletableDeferred<SagaStepIntent>()
+        coroutineScope {
+            val job = launch {
+                runtime.runWorker(Transport(dispatch = {
+                    check(it == first) { "An uncertain invocation must not be dispatched twice" }
+                    error("Transport failed after claim")
+                }, query = {
+                    queried.complete(it)
+                    awaitCancellation()
+                }), pollMillis = 10, onWorkerFailure = {
+                    failedDispatch.complete(Unit)
+                    error("Diagnostics failed")
+                })
+            }
+            try {
+                failedDispatch.await()
+                db.execute("UPDATE ns_serial_saga_intent SET lease_until_ms=0,due_ms=0 WHERE invocation_id=:inv",
+                    mapOf("inv" to first.ref.invocationId))
+                assertEquals(first, queried.await())
+            } finally {
+                job.cancelAndJoin()
+            }
+            assertTrue(job.isCancelled)
+        }
+        assertEquals(first, current(runtime, id))
+        assertEquals(2, runtime.history(id)?.single()?.attempts)
     }
 
     @Test

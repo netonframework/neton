@@ -1,6 +1,8 @@
 package neton.saga
 
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.yield
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
@@ -121,6 +123,37 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
             }
         }
         return SagaWorkerOutcome.PROGRESSED
+    }
+
+    /** Run in an application-owned lifecycle. Cancel and join before closing the transport or database.
+     * PostgreSQL remains the scheduler: a restart does not reset due times or authorize a second dispatch.
+     * [onWorkerFailure] must be non-blocking and should record only safe diagnostics.
+     */
+    suspend fun runWorker(transport: SagaStepTransport, pollMillis: Long = 50,
+        onWorkerFailure: () -> Unit = {}) {
+        boundary()
+        require(pollMillis in 10..5_000)
+        var backoff = pollMillis
+        while (true) {
+            val outcome = try {
+                runOne(transport)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                try {
+                    onWorkerFailure()
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    // Failure reporting cannot change the durable schedule.
+                }
+                delay(backoff)
+                backoff = (backoff * 2).coerceAtMost(5_000L)
+                continue
+            }
+            backoff = pollMillis
+            if (outcome == SagaWorkerOutcome.IDLE) delay(pollMillis) else yield()
+        }
     }
 
     suspend fun cancel(commandScope: String, command: SagaCancelCommand, actor: String,

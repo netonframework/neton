@@ -1,3 +1,8 @@
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -21,6 +26,7 @@ import neton.routing.get
 import neton.routing.post
 import neton.routing.routing
 import neton.saga.SagaInvocationRef
+import neton.saga.SagaCancelCommand
 import neton.saga.SagaPayloadSchema
 import neton.saga.SagaStartConflict
 import neton.saga.SagaStartScope
@@ -50,6 +56,9 @@ private data class SerialStart(val key: String, val version: Int, val input: Jso
 
 @Serializable
 private data class SerialEvidence(val ref: SagaInvocationRef, val result: SagaStepResult)
+
+@Serializable
+private data class SerialCancel(val sagaId: String, val commandId: String, val expectedVersion: Int, val reason: String)
 
 internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, auth: String, db: DbContext) {
     require(role in setOf("coordinator", "stock", "payment"))
@@ -96,16 +105,22 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
         } catch (_: HttpClientException) { null }
     } }
 
+    var worker: Job? = null
     try { Neton.run(args) {
         http { this.port = port }
+        if (saga != null && getEnv("DC03_TRACE_SERIAL_AUTO") == "1") onStart {
+            worker = CoroutineScope(Dispatchers.Default).launch {
+                saga.runWorker(checkNotNull(transport)) { println("SERIAL_SAGA_WORKER_PAUSED") }
+            }
+        }
         routing {
             get("/ready") { it.response.text(role) }
-            val routes = if (saga != null) listOf("start", "status", "tick", "result", "recover", "recover-status", "archive", "archive-status")
+            val routes = if (saga != null) listOf("start", "status", "tick", "result", "cancel", "cancel-status", "recover", "recover-status", "archive", "archive-status")
             else listOf("dispatch", "query")
             val cutoverRoutes = if (migration != null) listOf("move-prepare", "move-reserve", "move-reservation", "move-freeze",
                 "move-retirement", "move-activate", "move-activation") else emptyList()
             for (operation in routes + cutoverRoutes) post("/serial/$operation") { ctx ->
-                val managing = operation.startsWith("recover") || operation.startsWith("archive") || operation.startsWith("move-")
+                val managing = operation.startsWith("cancel") || operation.startsWith("recover") || operation.startsWith("archive") || operation.startsWith("move-")
                 val expected = if (managing) operator else auth
                 if (expected == null || ctx.request.headers["Authorization"] != expected) {
                     ctx.response.status = HttpStatus.UNAUTHORIZED
@@ -137,6 +152,15 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
                     "status" -> checkNotNull(saga).status(raw)?.let { "${it.state}|${it.flowVersion}|${it.current?.operation.orEmpty()}" }
                     "tick" -> checkNotNull(saga).runOne(checkNotNull(transport)).name
                     "result" -> json.decodeFromString<SerialEvidence>(raw).let { checkNotNull(saga).recordResult(it.ref, it.result).name }
+                    "cancel", "cancel-status" -> {
+                        val cancel = json.decodeFromString<SerialCancel>(raw)
+                        val command = SagaCancelCommand(cancel.sagaId, cancel.commandId, cancel.expectedVersion, cancel.reason)
+                        val allowed: suspend () -> Boolean = { operator != null && ctx.request.headers["Authorization"] == operator }
+                        val runtime = checkNotNull(saga)
+                        val receipt = if (operation == "cancel") runtime.cancel("checkout", command, "operator", allowed)
+                        else runtime.findCancel("checkout", command, "operator", allowed)
+                        receipt?.let { json.encodeToString(it) }
+                    }
                     "recover", "recover-status" -> {
                         // Fixture operator is the trusted source of recorded participant evidence.
                         val command = json.decodeFromString<SerialSagaRecoveryCommand>(raw)
@@ -199,5 +223,10 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
                 ctx.response.text(reply ?: "UNKNOWN")
             }
         }
-    } } finally { if (client != null) runBlocking { client.close() } }
+    } } finally {
+        if (client != null) runBlocking {
+            worker?.cancelAndJoin()
+            client.close()
+        }
+    }
 }

@@ -24,7 +24,7 @@ def install(sql):
         sql((ROOT / "neton-saga/sql/postgresql" / migration).read_text())
 
 
-def run(binary, manual=False, migrate=False, takeover=False):
+def run(binary, manual=False, migrate=False, takeover=False, automatic=False):
     with ExitStack() as stack:
         token = secrets.token_hex(32)
         operator = secrets.token_hex(32)
@@ -95,6 +95,10 @@ def run(binary, manual=False, migrate=False, takeover=False):
                         refund_committed.set()
                         expect(release_old_reply.wait(timeout=8), True)
                         result = json.dumps(dict(json.loads(result), succeeded=False)).encode()
+                    elif automatic and self.path == "/serial/dispatch" and operation == "refund":
+                        refund_committed.set()
+                        expect(release_old_reply.wait(timeout=8), True)
+                        return
                     elif self.path == "/serial/dispatch" and operation in ("capture", "refund"):
                         # The participant already committed, but the caller receives no proof.
                         self.send_error(503)
@@ -114,9 +118,10 @@ def run(binary, manual=False, migrate=False, takeover=False):
         stock_url, stock = peer("stock")
         payment_url, payment = peer("payment")
 
-        def boot(database_uri=uri, endpoint=source_endpoint):
+        def boot(database_uri=uri, endpoint=source_endpoint, auto=False):
             proc, started_port = start(stack, binary, "coordinator", database_uri, token, operator=operator, trace={
                 "SERIAL_SAGA": "1", "STOCK": stock_url, "PAYMENT": payment_url,
+                **({"SERIAL_AUTO": "1"} if auto else {}),
                 **(dict(control, MIGRATION_ENDPOINT=json.dumps(endpoint)) if migrate else {}),
             })
             if migrate:
@@ -182,16 +187,44 @@ def run(binary, manual=False, migrate=False, takeover=False):
             expect(json.loads(receipt)["receiptId"], activation)
             expect(call("start", start_wire), first)
             coordinator = target
-        else:
+        elif not automatic:
             stop(proc)
             proc, port = boot()
-        make_due()
-        progress()
-        expect(call("status", saga), (200, b"WAITING|1|reject-shipment"))
-        progress()
-        expect(call("status", saga), (200, b"COMPENSATING|1|refund"))
-        expect(coordinator("SELECT lane FROM ns_serial_saga_pending_capacity;"), "COMPENSATION")
-        if takeover:
+        if automatic:
+            revision = int(coordinator("SELECT revision FROM ns_serial_saga;"))
+            cancel = json.dumps({"sagaId": saga, "commandId": "cancel-after-capture", "expectedVersion": revision,
+                                 "reason": "customer cancelled"})
+            expect(call("cancel", cancel), (401, b"UNAUTHORIZED"))
+            cancellation = call("cancel", cancel, operator)
+            expect(cancellation[0], 200)
+            expect(json.loads(cancellation[1])["decision"], "APPLIED")
+            expect(call("status", saga), (200, b"WAITING|1|capture"))
+            stop(proc)
+            proc, port = boot(auto=True)
+            try:
+                expect(refund_committed.wait(timeout=6), True)
+                expect(call("status", saga), (200, b"COMPENSATING|1|refund"))
+                expect(stock("SELECT count(*) FROM serial_fixture_effect WHERE operation='release';"), "0")
+                expect(payment("SELECT count(*) FROM serial_fixture_effect WHERE operation='refund';"), "1")
+                kill(proc)
+            finally:
+                release_old_reply.set()
+            proc, port = boot(auto=True)
+            deadline = time.monotonic() + 16
+            while call("status", saga) != (200, b"COMPENSATED|1|"):
+                assert time.monotonic() < deadline, "restarted automatic worker did not recover the original refund"
+                time.sleep(.05)
+            expect(call("cancel-status", cancel, operator), cancellation)
+            expect(call("cancel", cancel, operator), cancellation)
+            expect(coordinator("SELECT stop_reason FROM ns_serial_saga;"), "CANCELLED")
+        else:
+            make_due()
+            progress()
+            expect(call("status", saga), (200, b"WAITING|1|reject-shipment"))
+            progress()
+            expect(call("status", saga), (200, b"COMPENSATING|1|refund"))
+            expect(coordinator("SELECT lane FROM ns_serial_saga_pending_capacity;"), "COMPENSATION")
+        if not automatic and takeover:
             _, next_port = boot()
             with ThreadPoolExecutor(1) as pool:
                 previous = pool.submit(call, "tick")
@@ -218,12 +251,12 @@ def run(binary, manual=False, migrate=False, takeover=False):
             expect(coordinator("SELECT revision,current_invocation FROM ns_serial_saga;"), before)
             expect(coordinator("SELECT attempt,succeeded FROM ns_serial_saga_intent WHERE operation='refund';"), "2|t")
             expect(call("result", json.dumps(evidence["refund"])), (200, b"DUPLICATE"))
-        else:
+        elif not automatic:
             progress()
             expect(call("status", saga), (200, b"COMPENSATING|1|refund"))
-        expect(stock("SELECT count(*) FROM serial_fixture_effect WHERE operation='release';"), "0")
+        expect(stock("SELECT count(*) FROM serial_fixture_effect WHERE operation='release';"), "1" if automatic else "0")
         expect(payment("SELECT count(*) FROM serial_fixture_effect WHERE operation='refund';"), "1")
-        if not takeover:
+        if not automatic and not takeover:
             stop(proc)
             proc, port = boot(target_uri, target_endpoint) if migrate else boot()
         if manual:
@@ -259,11 +292,12 @@ def run(binary, manual=False, migrate=False, takeover=False):
                 SELECT count(*),min(evidence_id),min(expected_revision) FROM ns_serial_saga_recovery_evidence
                 JOIN nd_management_audit USING(receipt_id);
             """), f"1|proof-01|{revision}")
-        elif not takeover:
+        elif not automatic and not takeover:
             make_due()
             progress()
-        expect(call("status", saga), (200, b"COMPENSATING|1|release"))
-        progress()
+        if not automatic:
+            expect(call("status", saga), (200, b"COMPENSATING|1|release"))
+            progress()
         expect(call("status", saga), (200, b"COMPENSATED|1|"))
         expect(coordinator("""
             SELECT (SELECT count(*) FROM ns_serial_saga_pending_capacity),
@@ -277,12 +311,11 @@ def run(binary, manual=False, migrate=False, takeover=False):
         contradiction = dict(capture, result=dict(capture["result"], succeeded=False))
         expect(call("result", json.dumps(contradiction)), (200, b"CONFLICT"))
         expect(call("status", saga), (200, b"COMPENSATED|1|"))
-        expect(order, [("/serial/dispatch", "reserve"), ("/serial/dispatch", "capture"),
-                       ("/serial/query", "capture"), ("/serial/dispatch", "reject-shipment"),
-                       ("/serial/dispatch", "refund")] + ([] if manual else [("/serial/query", "refund")]) +
-                      [("/serial/dispatch", "release")])
+        expect(order, [("/serial/dispatch", "reserve"), ("/serial/dispatch", "capture"), ("/serial/query", "capture")]
+               + ([] if automatic else [("/serial/dispatch", "reject-shipment")]) + [("/serial/dispatch", "refund")]
+               + ([] if manual else [("/serial/query", "refund")]) + [("/serial/dispatch", "release")])
         expect(stock("SELECT string_agg(operation,',' ORDER BY operation) FROM serial_fixture_effect;"),
-               "reject-shipment,release,reserve")
+               "release,reserve" if automatic else "reject-shipment,release,reserve")
         expect(payment("SELECT string_agg(operation,',' ORDER BY operation) FROM serial_fixture_effect;"), "capture,refund")
         revision = int(coordinator("SELECT revision FROM ns_serial_saga;"))
         archived.update(commandId="retention-live", expectedRevision=revision)
@@ -316,10 +349,12 @@ def run(binary, manual=False, migrate=False, takeover=False):
                    (SELECT count(*) FROM ns_serial_saga_intent WHERE payload_json='null' AND result_json IS NOT NULL),
                    (SELECT count(*) FROM ns_serial_saga_retention, jsonb_object_keys(intent_payload_digests)),
                    (SELECT count(*) FROM nd_management_audit WHERE receipt_id=CAST(:'receipt' AS uuid));
-        """, receipt=json.loads(archived_receipt)["receiptId"]), "null|5|5|1")
+        """, receipt=json.loads(archived_receipt)["receiptId"]), "null|4|4|1" if automatic else "null|5|5|1")
         print("Serial Saga archive PASS: terminal and replay windows enforced; original keys/results survive redaction and restart")
         print("Serial Saga capacity PASS: two processes share a strict normal bound and return reservations and worker permits")
-        if takeover:
+        if automatic:
+            print("Serial Saga automatic HTTP PASS: no manual ticks after capture; restart queries the original refund")
+        elif takeover:
             print("Serial Saga takeover HTTP PASS: refund committed once; second worker queries; old contradictory reply cannot advance")
         elif migrate:
             print("Serial Saga migration HTTP PASS: activation reply lost, old writer fenced, restarted target queries the original capture")
@@ -339,7 +374,7 @@ def native(binary):
                                 env=dict(os.environ, NETON_SERIAL_SAGA_TEST_DB=uri), capture_output=True, text=True)
         print(result.stdout, end="")
         result.check_returncode()
-        expect("[  PASSED  ] 13 tests." in result.stdout.splitlines(), True)
+        expect("[  PASSED  ] 14 tests." in result.stdout.splitlines(), True)
 
 
 if __name__ == "__main__":
@@ -352,5 +387,6 @@ if __name__ == "__main__":
     run(binary, manual=True)
     run(binary, migrate=True)
     run(binary, takeover=True)
+    run(binary, automatic=True)
     if args.native_tests:
         native(args.native_tests.resolve(strict=True))
