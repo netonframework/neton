@@ -99,12 +99,14 @@ internal class HttpSaga(private val db: DbContext, private val role: String, pri
              WHEN q.message_id LIKE '%:release:command' THEN 'COMPENSATION' ELSE 'RESULT' END
     """.trimIndent()
 
-    // Keep the original wire for replay/audit, but don't count a forward intent that never went out.
+    // Keep the original wire and ACK separately from the checkpoint that determines runnable work.
     private val pendingCapacitySql = if (role != "coordinator") "q.receipt IS NULL" else """
-        q.receipt IS NULL AND (q.attempted OR NOT EXISTS (
-            SELECT 1 FROM saga_state s WHERE s.id=split_part(q.message_id,':',1) AND s.cancel_requested
-              AND q.message_id IN (s.id||':reserve:command',s.id||':charge:command')
-        ))
+        q.receipt IS NULL AND NOT EXISTS (
+            SELECT 1 FROM saga_state s WHERE s.id=split_part(q.message_id,':',1) AND (
+              (q.message_id=s.id||':reserve:command' AND (s.state<>'RESERVING' OR (s.cancel_requested AND NOT q.attempted))) OR
+              (q.message_id=s.id||':charge:command' AND (s.state<>'CHARGING' OR (s.cancel_requested AND NOT q.attempted))) OR
+              (q.message_id=s.id||':release:command' AND s.state='COMPENSATED'))
+        )
     """.trimIndent()
 
     private suspend fun DbContext.reserveQueueSlots(lanes: List<RecoveryQueueLane>) {
@@ -453,9 +455,14 @@ internal class HttpSaga(private val db: DbContext, private val role: String, pri
             val pendingLanes = Json.parseToJsonElement(snapshot.outbox).jsonArray.mapNotNull {
                 val row = it.jsonObject
                 val id = row.getValue("message_id").jsonPrimitive.content
-                val abandoned = snapshot.cancelRequested && row["attempted"]?.jsonPrimitive?.content == "false" &&
-                    (id == "$saga:reserve:command" || id == "$saga:charge:command")
-                if (row["receipt"] == JsonNull && !abandoned) queueLane(id) else null
+                val cancelledUnsent = snapshot.cancelRequested && row["attempted"]?.jsonPrimitive?.content == "false"
+                val resolved = when (id) {
+                    "$saga:reserve:command" -> snapshot.state != "RESERVING" || cancelledUnsent
+                    "$saga:charge:command" -> snapshot.state != "CHARGING" || cancelledUnsent
+                    "$saga:release:command" -> snapshot.state == "COMPENSATED"
+                    else -> false
+                }
+                if (row["receipt"] == JsonNull && !resolved) queueLane(id) else null
             }
             reserveQueueSlots(pendingLanes)
             CheckoutSnapshotRows.OUTBOX.restore(this, saga, snapshot.outbox)

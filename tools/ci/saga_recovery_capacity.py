@@ -2,10 +2,12 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import secrets
 import subprocess
+import threading
 import time
 
 from durable_dc03 import _hold_fixture_lock, database, expect, hold_table, request, start, stop
@@ -321,6 +323,62 @@ def run(binary):
         expect(stock("SELECT count(*) FROM reservation WHERE saga_id=:'id';", id=replacement), "1")
         expect(pending(), "1")  # The cancelled intent remains as history, not usable work.
         print("DC-18 cancelled intent PASS: an unsent cancellation returns capacity without removing history")
+
+        ack_held, release_ack = threading.Event(), threading.Event()
+
+        class HoldReserveAck(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def do_POST(self):
+                expect(self.path, "/saga/receive")
+                expect(self.headers["Authorization"], "Bearer " + auth)
+                raw = self.rfile.read(int(self.headers["Content-Length"]))
+                status, ack = request(stock_port, self.path, raw, auth)
+                expect(status, 200)
+                ack_held.set()
+                if not release_ack.wait(8):
+                    self.send_error(503)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(ack)))
+                self.end_headers()
+                self.wfile.write(ack)
+
+        relay = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), HoldReserveAck))
+        relay_thread = threading.Thread(target=relay.serve_forever, daemon=True)
+        relay_thread.start()
+        stack.callback(relay_thread.join)
+        stack.callback(relay.shutdown)
+        proxied, proxied_port = start(stack, binary, "coordinator", uri, auth, operator=operator, control=capacity,
+                                     saga_urls=dict(peers, stock=f"http://127.0.0.1:{relay.server_port}"))
+        in_flight = begin("dc18-result-before-ack")
+        message_id = f"{in_flight}:reserve:command"
+        next_key = "dc18-res-next"
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            delayed = executor.submit(call, "dispatch", message_id, instance=proxied_port)
+            try:
+                expect(ack_held.wait(5), True)
+                expect(call("start", f"{next_key}|1|{expiry}", instance=other_port),
+                       (503, b"RECOVERY_QUEUE_PAUSED:NORMAL_LIMIT"))
+                expect(call("start-status", next_key)[0], 404)
+                result_wire = wire(stock, f"{in_flight}:reserve:result")
+                response = call("receive", result_wire, instance=other_port)
+                expect(response[0], 200)
+                expect(call("receive", result_wire), response)
+                expect(state(in_flight), "CHARGING|1")
+                expect(handed_off(message_id), "f")
+                admitted = begin(next_key)
+                expect(begin(next_key), admitted)
+                expect(handed_off(message_id), "f")  # Capacity cannot manufacture a transport receipt.
+            finally:
+                release_ack.set()
+            expect(delayed.result(timeout=8), (200, b"HANDED_OFF"))
+        stop(proxied)
+        send(f"{admitted}:reserve:command", instance=other_port)
+        for saga in (in_flight, admitted):
+            expect(stock("SELECT count(*) FROM reservation WHERE saga_id=:'id';", id=saga), "1")
+        print("DC-18 result-before-ACK PASS: committed outcome returns capacity without synthesizing a receipt")
 
 
 if __name__ == "__main__":
