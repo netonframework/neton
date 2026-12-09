@@ -171,6 +171,7 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
         url?.let { target to it }
     }.toMap()
     val commandNamespace = getEnv("DC03_COMMAND_SCOPE") ?: "dc03-command"
+    val commandLog = getEnv("DC03_TRACE_COMMAND_LOG") == "1"
     val httpClient = if (peerUrl != null || lookupUrl != null || resultPeers.isNotEmpty() || commandPeers.isNotEmpty()) HttpClient.create {} else null
     val lookupLogger = if (getEnv("DC03_TRACE_LOOKUP_LOG") != "1") null else
         object : Logger by defaultLoggerFactory().get("dc03.outbox.lookup.fixture") {
@@ -196,7 +197,8 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
 
     try { Neton.run(args) {
         http { this.port = port }
-        if (exportResultTrace || (propagateTrace && (fanOut != null || commandPeers.isNotEmpty()))) {
+        if (exportResultTrace || (propagateTrace && (fanOut != null || commandPeers.isNotEmpty())) ||
+            (commandLog && commandPeers.isNotEmpty())) {
             httpTraceContext { it == "127.0.0.1" }
         }
         if (resultTraceWitness != null) httpRouteDiagnostics(exporter = { event ->
@@ -238,7 +240,19 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
                 InboxScope(commandNamespace, "local", "orders", target) to
                     OutboxHttpPeer(url, token, lookup, propagateDeliveryTrace = propagateTrace)
             }.toMap()
-            val transport = NetonHttpQueryCommandTransport(checkNotNull(httpClient), peers)
+            val attemptLogger = if (!commandLog) null else
+                object : Logger by defaultLoggerFactory().get("dc03.command.fixture") {
+                    override fun isEnabled(level: LogLevel) = level == LogLevel.DEBUG
+
+                    override fun debug(msg: String, fields: Fields) {
+                        check(msg in setOf("durable.command.http.attempt", "durable.command.http.lookup"))
+                        check(fields.keys.all { it in setOf("outcome", "durationMillis", "traceId", "spanId") })
+                        println("COMMAND_HTTP_END ${msg.substringAfterLast('.')} ${fields["outcome"]} " +
+                            "${fields["durationMillis"]} ${fields["traceId"]} ${fields["spanId"]}")
+                        if (fields["outcome"] == "TERMINAL_RESPONSE") error("fixture command logger failed")
+                    }
+                }
+            val transport = NetonHttpQueryCommandTransport(checkNotNull(httpClient), peers, attemptLogger)
             commandWorker = CoroutineScope(Dispatchers.Default).launch {
                 PostgresQueryCommandDispatcher(db, OutboxScope(commandNamespace, "local", "orders"), writer, transport)
                     .run { println("QUERY_COMMAND_WORKER_PAUSED") }

@@ -1,5 +1,7 @@
 package neton.durable
 
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -10,6 +12,9 @@ import neton.http.client.HttpClientBody
 import neton.http.client.HttpClientMethod
 import neton.http.client.HttpClientRequest
 import neton.http.diagnostics.currentHttpTrace
+import neton.logging.LogLevel
+import neton.logging.Logger
+import kotlin.time.TimeSource
 import kotlin.uuid.ExperimentalUuidApi
 import kotlin.uuid.Uuid
 
@@ -121,8 +126,14 @@ internal suspend fun DbContext.queryCommandDigest(command: DurableQueryCommand):
     """.trimIndent(), mapOf("operation" to command.operationType, "schema" to command.schemaVersion, "payload" to command.payload))
         .single().string("digest")
 
-/** A single transport attempt to a pinned peer. Null is unknown, never permission to use a new message ID. */
-class NetonHttpCommandTransport(private val client: HttpClient, peers: Map<InboxScope, OutboxHttpPeer>) {
+/**
+ * A single transport attempt to a pinned peer. Null is unknown, never permission to use a new message ID.
+ * The optional nonblocking logger observes responses, not durable settlement or pinned receipt checks.
+ */
+class NetonHttpCommandTransport(private val client: HttpClient, peers: Map<InboxScope, OutboxHttpPeer>,
+    private val attemptLogger: Logger?) {
+    constructor(client: HttpClient, peers: Map<InboxScope, OutboxHttpPeer>) : this(client, peers, null)
+
     private val peers = peers.toMap()
     internal fun lookupTargets(scope: OutboxScope): List<String> = peers.entries.mapNotNull { (id, peer) ->
         id.target.takeIf { id.namespace == scope.namespace && id.tenant == scope.tenant &&
@@ -145,18 +156,58 @@ class NetonHttpCommandTransport(private val client: HttpClient, peers: Map<Inbox
         }
         val request = HttpClientRequest(HttpClientMethod.Post, url, headers,
             HttpClientBody.Json(Json.encodeToString(command)))
-        return withOutboxHttpAttempt(attempt) { readReceipt(request, command) }
+        return withOutboxHttpAttempt(attempt) {
+            val logger = attemptLogger?.takeIf { runCatching { it.isEnabled(LogLevel.DEBUG) }.getOrDefault(false) }
+            if (logger == null) readReceipt(request, command) else observedReceipt(logger, request, command, query, attempt)
+        }
     }
 
-    private suspend fun readReceipt(request: HttpClientRequest, command: DurableCommand): AsyncInboxReceipt? {
-        val response = client.readDurableHttpBody(request, 64 * 1024) { it == 200 || it == 202 } ?: return null
-        return try {
-            Json.decodeFromString<AsyncInboxReceipt>(response.text).takeIf {
-                it.matchesAsyncInboxResult(command.identity) && (response.status == 202) == (it.state == AsyncInboxState.RECEIVED)
+    private enum class Outcome { RECEIVED_RESPONSE, TERMINAL_RESPONSE, MISMATCHED, MALFORMED, NO_VALID_RESPONSE, TIMEOUT, CANCELLED, ERROR }
+
+    private suspend fun observedReceipt(logger: Logger, request: HttpClientRequest,
+        command: DurableCommand, query: Boolean, attempt: OutboxHttpAttempt?): AsyncInboxReceipt? {
+        val started = TimeSource.Monotonic.markNow()
+        var outcome = Outcome.ERROR
+        try {
+            return readReceipt(request, command) { outcome = it }
+        } catch (failure: TimeoutCancellationException) {
+            outcome = Outcome.TIMEOUT
+            throw failure
+        } catch (failure: CancellationException) {
+            outcome = Outcome.CANCELLED
+            throw failure
+        } finally {
+            runCatching {
+                val fields = mutableMapOf<String, Any?>("outcome" to outcome.name,
+                    "durationMillis" to started.elapsedNow().inWholeMilliseconds)
+                if (attempt != null) {
+                    fields["traceId"] = attempt.traceId
+                    fields["spanId"] = attempt.spanId
+                }
+                logger.debug(if (query) "durable.command.http.lookup" else "durable.command.http.attempt", fields)
             }
-        } catch (_: IllegalArgumentException) {
-            null
         }
+    }
+
+    private suspend fun readReceipt(request: HttpClientRequest, command: DurableCommand,
+        observe: ((Outcome) -> Unit)? = null): AsyncInboxReceipt? {
+        val response = client.readDurableHttpBody(request, 64 * 1024) { it == 200 || it == 202 }
+        if (response == null) {
+            observe?.invoke(Outcome.NO_VALID_RESPONSE)
+            return null
+        }
+        val receipt = try {
+            Json.decodeFromString<AsyncInboxReceipt>(response.text)
+        } catch (_: IllegalArgumentException) {
+            observe?.invoke(Outcome.MALFORMED)
+            return null
+        }
+        if (!receipt.matchesAsyncInboxResult(command.identity) || (response.status == 202) != (receipt.state == AsyncInboxState.RECEIVED)) {
+            observe?.invoke(Outcome.MISMATCHED)
+            return null
+        }
+        observe?.invoke(if (receipt.state == AsyncInboxState.RECEIVED) Outcome.RECEIVED_RESPONSE else Outcome.TERMINAL_RESPONSE)
+        return receipt
     }
 }
 

@@ -3,6 +3,7 @@ import hashlib
 import http.client
 import json
 import queue
+import re
 import secrets
 import sys
 import threading
@@ -14,6 +15,7 @@ from unittest.mock import patch
 from durable_dc03 import ROOT, _hold_fixture_lock, database, expect, request, start
 from durable_outbox_copy import wait_for
 from durable_query_command import cutover_single_plan
+from saga_recovery_capacity import process_log
 
 
 def run(binary):
@@ -230,9 +232,9 @@ def verify_sender_cutover(binary):
                 "DC03_QUERY_COMMAND_TOKEN": auth, "DC03_QUERY_DISPATCH_URL": base_url + "/command",
             }):
                 return start(stack, binary, "outbox", uri, auth, outbox_drain=True, outbox_binding=binding,
-                             trace={"PROPAGATE": "1"})[1]
+                             trace={"PROPAGATE": "1", "COMMAND_LOG": "1"})
 
-        origin = start_writer(source)
+        _, origin = start_writer(source)
         attach = json.dumps(dict(operationId=operation.decode(), commands=[wire]))
         trace_id, upstream_span = "1" * 32, "2" * 16
 
@@ -261,7 +263,7 @@ def verify_sender_cutover(binary):
                    "FROM nd_result_target;"), "RETRY|1|t")
         release_old.set()
         cutover_single_plan(stack, binary, source, target, src, tgt, origin, auth, target_binding)
-        active_sender = start_writer(target, target_binding)
+        active_worker, active_sender = start_writer(target, target_binding)
         expect(replay.get(timeout=12), receipt)
         wait_for(lambda: tgt("SELECT query_dispatch->>'state',query_dispatch->>'receiptId' FROM nd_result_target;"),
                  lambda value: value == f"HANDED_OFF|{receipt}", "target obtains original handoff")
@@ -280,6 +282,9 @@ def verify_sender_cutover(binary):
             raise AssertionError("Each network attempt must have its own span")
         for headers in command_headers:
             expect({"tracestate", "baggage"} & headers.keys(), set())
+        observations = re.findall(r"^COMMAND_HTTP_END attempt (?:RECEIVED|TERMINAL)_RESPONSE \d+ ([0-9a-f]{32}) ([0-9a-f]{16})$",
+                                  process_log(active_worker.pid), re.MULTILINE)
+        expect(observations, [(trace_id, traces[1][2])])
         expect(dst("SELECT balance,applies FROM ledger;"), "7|1")
         print("DC-41 CALLBACK sender cutover PASS: original command, result binding and trace survive cutover")
 

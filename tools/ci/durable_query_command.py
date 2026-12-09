@@ -1,6 +1,7 @@
 """DC-30 QUERY command wire: real Neton sender/receiver and independent PostgreSQL."""
 import hashlib
 import json
+import re
 import secrets
 import sys
 import threading
@@ -12,6 +13,7 @@ from unittest.mock import patch
 
 from durable_dc03 import ROOT, _hold_fixture_lock, database, expect, request, start
 from durable_outbox_copy import wait_for
+from saga_recovery_capacity import process_log
 
 
 def run(binary):
@@ -234,6 +236,7 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
 
             def do_POST(self):
                 expect(self.headers["Authorization"], f"Bearer {receive_token}")
+                expect(self.headers["traceparent"], None)  # Local correlation does not opt into propagation.
                 raw = self.rfile.read(int(self.headers["Content-Length"]))
                 status, payload = request(receiver_port, self.path, raw, receive_token)
                 if self.path == "/command/accept":
@@ -282,7 +285,8 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
                                            "DC03_RESULT_PEER_AUDIT": f"http://127.0.0.1:{relay.server_port}",
                                            "DC03_RESULT_PUSH_TOKEN_LEDGER": evidence_token}
                             | ({"DC03_QUERY_DISPATCH_URL": f"http://127.0.0.1:{relay.server_port}/command/accept"} if dispatch else {})):
-                return start(stack, binary, "outbox", uri, send_token, outbox_drain=migrate, outbox_binding=binding)
+                return start(stack, binary, "outbox", uri, send_token, outbox_drain=migrate, outbox_binding=binding,
+                             trace={"COMMAND_LOG": "1"})
 
         sender, sender_port = boot_sender(dispatch=not locked_expired)
         deadline = int(src("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint+600;"))
@@ -292,7 +296,9 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
         command = dict(identity=identity, operationType="credit", schemaVersion=1, acceptUntil=deadline,
                        payload="7", kind="COMMAND", replyMode="QUERY")
         submission = json.dumps(dict(key="dispatch", commands=[command], retentionUntil=deadline + 600))
-        status, operation = request(sender_port, "/outbox/query-commands", submission, send_token)
+        trace_id = "1" * 32
+        status, operation = request(sender_port, "/outbox/query-commands", submission, send_token,
+                                    traceparent=f"00-{trace_id}-{'2' * 16}-01")
         expect(status, 200)
         if locked_expired:
             live = dict(command, identity=dict(identity, messageId="unblocked", invocationId="unblocked"))
@@ -362,6 +368,14 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
         expect(wires, [wires[0], wires[0]])
         expect(receipts, [receipts[0], receipts[0]])
         expect(src("SELECT count(*) FROM nd_remote_result;"), "0")
+        expect(src("SELECT command_trace_id FROM nd_result_target;"), trace_id)
+
+        def attempt_logs(worker):
+            return re.findall(r"^COMMAND_HTTP_END (attempt|lookup) (\w+) (\d+) ([0-9a-f]{32}) ([0-9a-f]{16})$",
+                              process_log(worker.pid), re.MULTILINE)
+
+        first_log = wait_for(lambda: attempt_logs(source_worker), bool, "restarted QUERY transport attempt")[0]
+        expect((first_log[0], first_log[1], first_log[3]), ("attempt", "RECEIVED_RESPONSE", trace_id))
         receiver.kill()
         receiver.wait(timeout=5)
         _, receiver_port = boot_receiver(worker=True)
@@ -372,6 +386,10 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
         expect(mismatch.wait(8), True)
         wait_for(lambda: src("SELECT query_dispatch->>'token' IS NULL FROM nd_result_target;"),
                  lambda value: value == "t", "mismatched poll discarded")
+        lookup_logs = [row for row in attempt_logs(source_worker) if row[:2] == ("lookup", "TERMINAL_RESPONSE")]
+        assert lookup_logs, "well-formed response must be observed independently of pinned receipt verification"
+        expect(lookup_logs[0][3], trace_id)
+        assert lookup_logs[0][4] != first_log[4], "Each attempt needs a fresh span"
         wrong_receipt = dict(json.loads(final), receiptId="00000000-0000-4000-8000-000000000000")
         evidence = json.dumps(dict(operationId=operation.decode(), receipt=wrong_receipt))
         expect(request(source_port, "/outbox/results/observe", evidence, evidence_token), (409, b"CONFLICT"))
@@ -399,6 +417,7 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
             print("DC-41 QUERY lease PASS: active lookup blocks freeze; only the activated writer settles without resend")
         else:
             print("DC-30 QUERY worker PASS: lost ACK restart, matched handoff, then one automatic settlement without resend")
+            print("N12-05 QUERY attempt PASS: stable trace, fresh spans, no propagation, response is not settlement")
             source_worker.kill()
             source_worker.wait(timeout=5)
             _, quiet_port = boot_sender(dispatch=False)
