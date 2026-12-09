@@ -2,7 +2,9 @@
 import argparse
 import hashlib
 import json
+import os
 import secrets
+import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
@@ -360,12 +362,26 @@ def fan_out_targets(binary):
         print("DC-30 Inbox PASS: distinct consumers share invocation, failed-first terminal, stable replay after restart")
 
 
+def native(binary):
+    with database("receiver") as (uri, _):
+        result = subprocess.run([str(binary), "--ktest_filter=*InboxTransactionPostgresTest*", "--ktest_logger=GTEST"],
+                                env=dict(os.environ, NETON_INBOX_TEST_URI=uri), text=True, capture_output=True, timeout=60)
+        print(result.stdout, end="")
+        result.check_returncode()
+        for marker in ("NETON_INBOX_POSTGRES_COMMITTED_EXECUTED", "NETON_INBOX_POSTGRES_ASYNC_EXECUTED", "[  PASSED  ] 2 tests."):
+            expect(marker in result.stdout.splitlines(), True)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
-    binary = parser.parse_args().binary.resolve(strict=True)
+    parser.add_argument("--native-tests", type=Path)
+    args = parser.parse_args()
+    binary = args.binary.resolve(strict=True)
     worker_recovers_in_place(binary)
     fan_out_targets(binary)
     run(binary)
     for async_profile in (False, True):
         deadline_on_insert(binary, async_profile)
+    if args.native_tests:
+        native(args.native_tests.resolve(strict=True))

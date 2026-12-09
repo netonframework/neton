@@ -19,8 +19,11 @@ input, command payloads and result envelopes are each limited to 16 KiB.
   together. Retry with the same key, version and exact serialized JSON input,
   or call `findStart` after an ambiguous commit. `status` and `history` show
   the checkpoint revision, stable invocation identities and accepted results.
-- Poll `runOne` from a host-owned, bounded worker loop. `IDLE` means no due
-  work was claimed; back off and poll again. The first committed claim allows
+- Run `runWorker(transport)` in an application-owned lifecycle coroutine and
+  cancel and join it before closing the client or database. It polls persisted
+  due times, backs off on infrastructure exceptions, and exposes a non-blocking
+  failure observer. Use `runOne` for a custom scheduler; `IDLE` means no due
+  work was claimed. The first committed claim allows
   one dispatch call; later claims only query the same intent. The transport
   returns null for an acknowledgement, 404, timeout or unknown outcome.
   Transport exceptions leave the claim for lease expiry. There is no blind
@@ -64,7 +67,7 @@ retained. Once eligible, the original input and intent payloads are replaced by
 JSON null, with their digests and the original archive receipt still available.
 This is compaction, not deletion of Saga identity or of result evidence.
 
-The host owns authentication, transport and the worker loop. With V015, pass a
+The host owns authentication, transport and the worker coroutine. With V015, pass a
 `SerialSagaCapacity` using the same pool key and limits in every replica on one
 writer. Pending intents and worker permits have separate limits and reserved
 recovery lanes. Stop or drain old unmetered work before opting in.
@@ -75,7 +78,9 @@ target, then freeze the source. The first eligible freeze publishes the drain
 deadline. Use the original plan to retry activation, and route status through
 `SerialSagaAuthorityRead`. With V015, bind both migration instances to the
 same pool key from the plan; the target must reserve imported pending slots
-before it opens. The move admits up to 4,096 records and 2 MB per scope.
+before it opens. Live source leases must drain; old lease timestamps are removed
+on activation, without changing attempts, due times or invocation identities.
+The move admits up to 4,096 records and 2 MB per scope.
 
 There is no built-in application HTTP adapter, cross-writer global quota,
 flow-wide deadline, parallel/DAG execution or arbitrary code replay. This is

@@ -474,7 +474,7 @@ jobs:
           bash tools/ci/retry-gradle-central.sh "$RUNNER_TEMP/durable-gradle" \
             ./gradlew --no-daemon --console=plain -I tools/ci/require-published-dependencies.init.gradle \
             -Pnetonstream.local=false -Pneton.database.driver=postgres \
-            :examples:durable-dc03:linkDebugExecutableLinuxX64 :neton-saga:linuxX64Test
+            :examples:durable-dc03:linkDebugExecutableLinuxX64 :neton-saga:linuxX64Test :neton-durable:linkDebugTestLinuxX64
           python3 tools/ci/durable_dc03.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
           python3 tools/ci/durable_receipt_boundary.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
           python3 -B tools/ci/durable_invocation_alias.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
@@ -495,7 +495,8 @@ jobs:
           python3 -B tools/ci/durable_inbox_migration.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
           python3 -B tools/ci/durable_outbox_status.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
           python3 -B tools/ci/durable_outbox_evidence.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
-          python3 -B tools/ci/durable_async_inbox.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
+          python3 -B tools/ci/durable_async_inbox.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe \
+            --native-tests neton-durable/build/bin/linuxX64/debugTest/test.kexe
           python3 -B tools/ci/durable_rejection.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
           python3 -B tools/ci/durable_migration_batch.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
           python3 -B tools/ci/durable_control.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
