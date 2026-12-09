@@ -46,10 +46,16 @@ input, command payloads and result envelopes are each limited to 16 KiB.
 Wait deadlines and attempt budgets are per invocation. Polling persists expiry
 and exhaustion; without a poller, status alone does not expire a Saga.
 `NEEDS_ATTENTION` is retained for investigation. An operator can relay trusted
-terminal evidence through the same result ingress; this profile has no override,
-force-resend, or general resume command for definitive failure, missing
-definitions or planning errors. A missing version is never substituted with a
-newer one. Keep original versions deployed until their work drains.
+terminal evidence through the same result ingress. For an audited operator
+action, apply Saga `V012__serial_saga_evidence_recovery.sql` (requires Durable
+V006). `recoverWithEvidence` binds the original invocation, expected checkpoint
+revision, terminal result and evidence ID to one command. Supply trusted evidence
+and an authorization check with no I/O or side effects. After a lost reply,
+`findEvidenceRecovery` reads the original receipt by the exact command inputs.
+This profile has no override, force-resend, or general resume command for
+definitive failure, missing definitions or planning errors. A missing version
+is never substituted with a newer one. Keep original versions deployed until
+their work drains.
 
 The host owns authentication, transport, worker lifecycle and admission limits.
 This profile has no built-in HTTP adapter, global backlog/concurrency quota,

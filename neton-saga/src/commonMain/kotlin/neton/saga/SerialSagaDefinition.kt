@@ -97,6 +97,11 @@ data class SagaCompensationContract(
 @Serializable
 data class SagaStepResult(val schemaVersion: Int, val succeeded: Boolean, val payload: JsonElement)
 
+/** evidenceId identifies an authoritative proof in the host's trusted evidence registry. */
+@Serializable
+data class SerialSagaRecoveryCommand(val commandId: String, val expectedRevision: Int,
+    val ref: SagaInvocationRef, val result: SagaStepResult, val evidenceId: String)
+
 /** Only return authenticated, authoritative evidence for this exact intent. Unknown is null, not failure. */
 interface SagaStepTransport {
     suspend fun dispatch(intent: SagaStepIntent): SagaStepResult?

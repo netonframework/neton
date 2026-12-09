@@ -4,6 +4,7 @@ import argparse
 import json
 import secrets
 import threading
+import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
@@ -11,13 +12,16 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from durable_dc03 import ROOT, database, expect, request, start, stop
+from saga_forward_cutover import kill, unread_post
 
 
-def run(binary):
+def run(binary, manual=False):
     with ExitStack() as stack:
         token = secrets.token_hex(32)
+        operator = secrets.token_hex(32)
         uri, coordinator = stack.enter_context(database("coordinator"))
         coordinator((ROOT / "neton-saga/sql/postgresql/V011__serial_saga_runtime.sql").read_text())
+        coordinator((ROOT / "neton-saga/sql/postgresql/V012__serial_saga_evidence_recovery.sql").read_text())
         traffic, wires, evidence = Counter(), {}, {}
         order = []
         lock = threading.Lock()
@@ -69,7 +73,7 @@ def run(binary):
         payment_url, payment = peer("payment")
 
         def boot():
-            return start(stack, binary, "coordinator", uri, token, trace={
+            return start(stack, binary, "coordinator", uri, token, operator=operator, trace={
                 "SERIAL_SAGA": "1", "STOCK": stock_url, "PAYMENT": payment_url,
             })
 
@@ -111,9 +115,43 @@ def run(binary):
         expect(stock("SELECT count(*) FROM serial_fixture_effect WHERE operation='release';"), "0")
         expect(payment("SELECT count(*) FROM serial_fixture_effect WHERE operation='refund';"), "1")
         stop(proc)
-        _, port = boot()
-        make_due()
-        progress()
+        proc, port = boot()
+        if manual:
+            coordinator("""
+                UPDATE ns_serial_saga_intent SET due_ms=0,deadline_ms=1 WHERE operation='refund';
+            """)
+            progress()
+            expect(call("status", saga), (200, b"NEEDS_ATTENTION|1|refund"))
+            expect(call("tick"), (200, b"IDLE"))
+            revision = int(coordinator("SELECT revision FROM ns_serial_saga;"))
+            command = dict(evidence["refund"], commandId="refund-recovery", expectedRevision=revision, evidenceId="proof-01")
+            wire = json.dumps(command)
+            expect(call("recover", wire), (401, b"UNAUTHORIZED"))
+            expect(call("recover-status", wire, operator), (404, b"UNKNOWN"))
+            wrong = dict(command, commandId="old-revision", expectedRevision=revision - 1)
+            expect(json.loads(call("recover", json.dumps(wrong), operator)[1])["decision"], "CONFLICT")
+            expect(coordinator("SELECT count(*) FROM ns_serial_saga_recovery_evidence;"), "0")
+            with unread_post(port, "/serial/recover", wire, operator):
+                deadline = time.monotonic() + 8
+                while not (receipt := coordinator("SELECT receipt_id FROM ns_serial_saga_recovery_evidence;")):
+                    assert time.monotonic() < deadline, "evidence recovery did not commit"
+                    time.sleep(.025)
+                kill(proc)
+            _, port = boot()
+            code, body = call("recover-status", wire, operator)
+            expect(code, 200)
+            expect(json.loads(body), {"receiptId": receipt, "decision": "APPLIED"})
+            with ThreadPoolExecutor(2) as pool:
+                for reply in pool.map(lambda _: call("recover", wire, operator), range(2)):
+                    expect(reply, (200, body))
+            expect(call("recover", json.dumps(dict(command, evidenceId="proof-02")), operator), (409, b"CONFLICT"))
+            expect(coordinator("""
+                SELECT count(*),min(evidence_id),min(expected_revision) FROM ns_serial_saga_recovery_evidence
+                JOIN nd_management_audit USING(receipt_id);
+            """), f"1|proof-01|{revision}")
+        else:
+            make_due()
+            progress()
         expect(call("status", saga), (200, b"COMPENSATING|1|release"))
         progress()
         expect(call("status", saga), (200, b"COMPENSATED|1|"))
@@ -127,14 +165,20 @@ def run(binary):
         expect(call("status", saga), (200, b"COMPENSATED|1|"))
         expect(order, [("/serial/dispatch", "reserve"), ("/serial/dispatch", "capture"),
                        ("/serial/query", "capture"), ("/serial/dispatch", "reject-shipment"),
-                       ("/serial/dispatch", "refund"), ("/serial/query", "refund"), ("/serial/dispatch", "release")])
+                       ("/serial/dispatch", "refund")] + ([] if manual else [("/serial/query", "refund")]) +
+                      [("/serial/dispatch", "release")])
         expect(stock("SELECT string_agg(operation,',' ORDER BY operation) FROM serial_fixture_effect;"),
                "reject-shipment,release,reserve")
         expect(payment("SELECT string_agg(operation,',' ORDER BY operation) FROM serial_fixture_effect;"), "capture,refund")
-        print("Serial Saga HTTP PASS: stable start, restart query-only recovery, reverse refund order and late-result fencing")
+        if manual:
+            print("Serial Saga evidence recovery PASS: unauthorized and stale denied; original receipt and audit survive lost reply and restart")
+        else:
+            print("Serial Saga HTTP PASS: stable start, restart query-only recovery, reverse refund order and late-result fencing")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
-    run(parser.parse_args().binary.resolve(strict=True))
+    binary = parser.parse_args().binary.resolve(strict=True)
+    run(binary)
+    run(binary, manual=True)

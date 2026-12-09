@@ -8,6 +8,8 @@ import neton.core.config.getEnv
 import neton.core.http.HttpHeaders
 import neton.core.http.HttpStatus
 import neton.database.api.DbContext
+import neton.durable.CommandDenied
+import neton.durable.CommandIdentityConflict
 import neton.http.client.HttpClient
 import neton.http.client.HttpClientBody
 import neton.http.client.HttpClientException
@@ -28,6 +30,7 @@ import neton.saga.SagaStepResult
 import neton.saga.SagaStepTransport
 import neton.saga.SerialSagaAction
 import neton.saga.SerialSagaDefinition
+import neton.saga.SerialSagaRecoveryCommand
 import neton.saga.SerialSagaRuntime
 import neton.saga.SerialSagaStep
 
@@ -40,6 +43,7 @@ private data class SerialEvidence(val ref: SagaInvocationRef, val result: SagaSt
 internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, auth: String, db: DbContext) {
     require(role in setOf("coordinator", "stock", "payment"))
     val json = Json
+    val operator = getEnv("DC03_SAGA_OPERATOR")?.let { "Bearer $it" }
     val schema = SagaPayloadSchema(1) { it is JsonPrimitive && it.isString }
     val policy = SagaStepPolicy(60_000, retryMillis = 1_000)
     fun action(role: String, operation: String) = SerialSagaAction(role, operation, schema, schema, policy) { it.input }
@@ -70,9 +74,12 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
         http { this.port = port }
         routing {
             get("/ready") { it.response.text(role) }
-            val routes = if (saga != null) listOf("start", "status", "tick", "result") else listOf("dispatch", "query")
+            val routes = if (saga != null) listOf("start", "status", "tick", "result", "recover", "recover-status")
+            else listOf("dispatch", "query")
             for (operation in routes) post("/serial/$operation") { ctx ->
-                if (ctx.request.headers["Authorization"] != auth) {
+                val managing = operation.startsWith("recover")
+                val expected = if (managing) operator else auth
+                if (expected == null || ctx.request.headers["Authorization"] != expected) {
                     ctx.response.status = HttpStatus.UNAUTHORIZED
                     return@post ctx.response.text("UNAUTHORIZED")
                 }
@@ -85,6 +92,15 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
                     "status" -> checkNotNull(saga).status(raw)?.let { "${it.state}|${it.flowVersion}|${it.current?.operation.orEmpty()}" }
                     "tick" -> checkNotNull(saga).runOne(checkNotNull(transport)).name
                     "result" -> json.decodeFromString<SerialEvidence>(raw).let { checkNotNull(saga).recordResult(it.ref, it.result).name }
+                    "recover", "recover-status" -> {
+                        // Fixture operator is the trusted source of recorded participant evidence.
+                        val command = json.decodeFromString<SerialSagaRecoveryCommand>(raw)
+                        val allowed: suspend () -> Boolean = { operator != null && ctx.request.headers["Authorization"] == operator }
+                        val runtime = checkNotNull(saga)
+                        val receipt = if (operation == "recover") runtime.recoverWithEvidence("checkout", command, "operator", allowed)
+                        else runtime.findEvidenceRecovery("checkout", command, "operator", allowed)
+                        receipt?.let { json.encodeToString(it) }
+                    }
                     else -> {
                         val intent = json.decodeFromString<SagaStepIntent>(raw)
                         require(intent.participant == role && intent.operation in
@@ -107,7 +123,13 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
                                 }
                         }
                     }
-                } } catch (_: SagaStartConflict) {
+                } } catch (_: CommandDenied) {
+                    ctx.response.status = HttpStatus.FORBIDDEN
+                    return@post ctx.response.text("FORBIDDEN")
+                } catch (_: CommandIdentityConflict) {
+                    ctx.response.status = HttpStatus.CONFLICT
+                    return@post ctx.response.text("CONFLICT")
+                } catch (_: SagaStartConflict) {
                     ctx.response.status = HttpStatus.CONFLICT
                     return@post ctx.response.text("CONFLICT")
                 } catch (_: IllegalArgumentException) {

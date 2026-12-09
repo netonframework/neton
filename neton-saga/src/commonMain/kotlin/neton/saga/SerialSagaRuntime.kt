@@ -9,7 +9,9 @@ import kotlinx.serialization.json.JsonPrimitive
 import neton.database.api.DbContext
 import neton.database.api.Row
 import neton.durable.CommandDecision
+import neton.durable.CommandDenied
 import neton.durable.CommandReceipt
+import neton.durable.DurableCommands
 import kotlin.coroutines.cancellation.CancellationException
 
 /**
@@ -112,6 +114,51 @@ class SerialSagaRuntime(db: DbContext, scope: SagaStartScope, definitions: List<
     suspend fun findCancel(commandScope: String, command: SagaCancelCommand, actor: String,
         authorize: suspend () -> Boolean): CommandReceipt? =
         cancellation(commandScope).findCancel(command, actor, authorize)
+
+    /** Recover only from trusted terminal evidence for the original uncertain invocation. The host
+     * verifies that evidence before calling; [authorize] checks both operator and evidence access.
+     * This command does not enqueue a resend, extend the deadline or manually overwrite a result.
+     */
+    suspend fun recoverWithEvidence(commandScope: String, command: SerialSagaRecoveryCommand, actor: String,
+        authorize: suspend () -> Boolean): CommandReceipt {
+        val (scope, fingerprint) = recoveryBinding(commandScope, command, actor, authorize)
+        return DurableCommands(db, scope).execute(actor, command.commandId, fingerprint, authorize) decide@{
+            val saga = lock(command.ref.sagaId) ?: return@decide CommandDecision.CONFLICT
+            if (!authorize()) throw CommandDenied()
+            if (saga.state != SerialSagaState.NEEDS_ATTENTION || saga.revision != command.expectedRevision ||
+                saga.current != command.ref.invocationId) return@decide CommandDecision.CONFLICT
+            val row = invocation(saga, command.ref.invocationId)
+            if (row.intent.ref != command.ref || action(definition(saga), row) == null) return@decide CommandDecision.CONFLICT
+            if (applyResult(saga, row, command.result, now()) != SagaResultDisposition.APPLIED)
+                return@decide CommandDecision.CONFLICT
+            check(execute("""
+                INSERT INTO ns_serial_saga_recovery_evidence(receipt_id,saga_id,invocation_id,expected_revision,evidence_id)
+                SELECT receipt_id,CAST(:saga AS uuid),:invocation,:revision,:evidence FROM nd_management_command
+                WHERE scope=:scope AND actor=:actor AND command_id=:id
+            """.trimIndent(), mapOf("saga" to saga.id, "invocation" to command.ref.invocationId,
+                "revision" to command.expectedRevision, "evidence" to command.evidenceId, "scope" to scope,
+                "actor" to actor, "id" to command.commandId)) == 1L)
+            CommandDecision.APPLIED
+        }
+    }
+
+    suspend fun findEvidenceRecovery(commandScope: String, command: SerialSagaRecoveryCommand, actor: String,
+        authorize: suspend () -> Boolean): CommandReceipt? {
+        val (scope, fingerprint) = recoveryBinding(commandScope, command, actor, authorize)
+        return DurableCommands(db, scope).lookup(actor, command.commandId, fingerprint, authorize)
+    }
+
+    private suspend fun recoveryBinding(commandScope: String, command: SerialSagaRecoveryCommand, actor: String,
+        authorize: suspend () -> Boolean): Pair<String, String> {
+        boundary()
+        require(listOf(commandScope, command.commandId, command.evidenceId, actor).all(::serialKey) &&
+            serialKey(command.ref.sagaId) && serialKey(command.ref.stepId) && serialKey(command.ref.invocationId) &&
+            command.ref.flowVersion > 0 && command.expectedRevision >= 0)
+        if (!authorize()) throw CommandDenied()
+        requireNotNull(boundedJson(SagaStepResult.serializer(), command.result)) { "Oversized recovery evidence" }
+        val scope = JsonArray((listOf("neton-serial-saga-recovery-v1", commandScope) + scopeArgs.values).map(::JsonPrimitive))
+        return digest(scope.toString()) to digest(Json.encodeToString(command))
+    }
 
     private suspend fun cancellation(commandScope: String): SagaCancellation {
         boundary()
