@@ -6,6 +6,8 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import neton.core.annotations.InternalNetonApi
+import neton.database.adapter.sqlx.isPostgresLockUnavailable
 import neton.database.api.DbContext
 import neton.database.sql.PostgresDialect
 import kotlin.random.Random
@@ -49,7 +51,7 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
             receipt.state != AsyncInboxState.RECEIVED && receipt.matchesAsyncInboxResult(id) &&
             sendUntil in 1..253_402_300_799L)
         db.inboxAdmission(scope, InboxProfile.ASYNC)
-        if (!db.queueGate()) throw ResultOutboxUnavailable()
+        db.awaitEnqueueGate()
         val inserted = db.execute("""
             INSERT INTO nd_async_result_outbox(receipt_id,namespace,tenant,source_id,target_id,wire,send_until)
             SELECT CAST(:receipt AS uuid),:ns,:tenant,:src,:dst,:wire,:deadline
@@ -126,10 +128,31 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
         }
     }
 
-    private suspend fun DbContext.queueGate(): Boolean = fetchAll("""
-        SELECT pg_try_advisory_xact_lock(hashtextextended(jsonb_build_array('neton-result-outbox-v1',
-            CAST(:ns AS text),CAST(:tenant AS text),CAST(:src AS text),CAST(:dst AS text))::text,0)) AS acquired
-    """.trimIndent(), args).single().boolean("acquired")
+    private val gateKey = """hashtextextended(jsonb_build_array('neton-result-outbox-v1',
+        CAST(:ns AS text),CAST(:tenant AS text),CAST(:src AS text),CAST(:dst AS text))::text,0)"""
+
+    private suspend fun DbContext.queueGate(): Boolean =
+        fetchAll("SELECT pg_try_advisory_xact_lock($gateKey) AS acquired", args).single().boolean("acquired")
+
+    @OptIn(InternalNetonApi::class)
+    private suspend fun DbContext.awaitEnqueueGate() {
+        if (queueGate()) return
+        // A short dispatcher transaction must not strand a definite rejection until its claim expires.
+        val timing = fetchAll("""
+            SELECT setting AS previous, CASE WHEN setting::integer NOT BETWEEN 1 AND 1000
+                THEN set_config('lock_timeout','1s',true) END AS capped
+            FROM pg_settings WHERE name='lock_timeout'
+        """.trimIndent()).single()
+        try {
+            fetchAll("SELECT pg_advisory_xact_lock($gateKey)::text AS acquired", args)
+        } catch (failure: Exception) {
+            if (failure.isPostgresLockUnavailable()) throw ResultOutboxUnavailable()
+            throw failure
+        }
+        if (timing.stringOrNull("capped") != null) {
+            fetchAll("SELECT set_config('lock_timeout',:previous,true)", mapOf("previous" to timing.string("previous")))
+        }
+    }
 
     private suspend fun dispatch(transport: NetonHttpResultTransport, onAttention: () -> Unit): Boolean {
         var swept = 0L

@@ -11,7 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
-from durable_dc03 import ROOT, database, expect, request, start
+from durable_dc03 import ROOT, _hold_fixture_lock, database, expect, request, start
 from durable_outbox_copy import wait_for
 from durable_query_command import cutover_single_plan
 
@@ -110,7 +110,15 @@ def run(binary):
         }):
             _, worker = start(stack, binary, "outbox", sender_db, auth)
         request_body = json.dumps(dict(operationId=op.decode(), commands=commands))
-        expect(request(worker, "/outbox/callback-commands", request_body, auth), (200, op))
+        audit_sql = receivers["audit"][1]
+        with _hold_fixture_lock(audit_sql, """
+            SELECT pg_backend_pid() FROM pg_advisory_xact_lock(hashtextextended(jsonb_build_array(
+                'neton-result-outbox-v1','dc03','local','orders','audit')::text,0));
+        """.strip(), "CALLBACK rejection RESULT queue gate") as blocked:
+            expect(request(worker, "/outbox/callback-commands", request_body, auth), (200, op))
+            blocked(1)
+            expect(audit_sql("SELECT owner_token IS NOT NULL,rejection IS NULL FROM nd_async_inbox;"), "t|t")
+            expect(audit_sql("SELECT count(*) FROM nd_async_result_outbox;"), "0")
         audit_wire = audit_waiting.get(timeout=12)
         wait_for(lambda: sender_sql("SELECT target_id,state FROM nd_remote_result;"),
                  lambda value: value == "ledger|SUCCEEDED", "ledger settles while audit callback is held")
@@ -122,7 +130,6 @@ def run(binary):
         audit.kill()
         audit.wait(timeout=5)
         drop_audit.set()
-        audit_sql = receivers["audit"][1]
         audit_sql("UPDATE nd_async_result_outbox SET lease_until=clock_timestamp()-interval '1 second';")
         receiver("audit")
         wait_for(lambda: audit_sql("SELECT state,attempts FROM nd_async_result_outbox;"),
@@ -135,6 +142,7 @@ def run(binary):
         expect(audit_sql("SELECT balance,applies FROM ledger;"), "0|0")
         expect(receivers["ledger"][1]("SELECT balance,applies FROM ledger;"), "7|1")
         print("DC-30 CALLBACK fanout PASS: independent targets, ordered settlement and rejected effect rollback")
+        print("DC-30 CALLBACK rejection gate PASS: short contention does not wait for the durable claim to expire")
 
 
 def verify_sender_cutover(binary):
