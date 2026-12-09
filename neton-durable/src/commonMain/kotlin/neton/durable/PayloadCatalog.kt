@@ -1,5 +1,6 @@
 package neton.durable
 
+import kotlinx.coroutines.withTimeoutOrNull
 import neton.database.api.DbContext
 import neton.database.api.Row
 import neton.database.sql.PostgresDialect
@@ -8,6 +9,16 @@ import kotlin.time.TimeMark
 import kotlin.time.TimeSource
 
 data class PayloadUpload(val key: String, val token: String)
+
+/** Trusted storage-side verifier, not an upload client's assertion. True means that all write
+ * capabilities for this exact tenant/key/token are permanently fenced (including delayed issuance)
+ * and every admitted write has finished or been drained. Expiry, HEAD, and DELETE are not proof.
+ */
+fun interface PayloadUploadClosureVerifier {
+    suspend fun verifyClosed(tenant: String, upload: PayloadUpload): Boolean
+}
+
+private const val PAYLOAD_CLEANUP_BUDGET = 100
 class PayloadUploadUnavailable : IllegalStateException("Payload upload admission paused")
 class PayloadLeaseExpired : IllegalStateException("Payload read lease expired")
 enum class PayloadIntegrityProblem { MISSING, DIGEST_MISMATCH }
@@ -24,8 +35,15 @@ class PayloadReadLease internal constructor(private val check: () -> Unit, priva
 /** The catalog coordinates PostgreSQL metadata; callers still authenticate and scope each operation.
  * Set [ioDrainEnabled] only with V027 installed and every client of the dedicated tenant opted in.
  */
-class PayloadCatalog(private val db: DbContext, internal val tenant: String, ioDrainEnabled: Boolean) {
+class PayloadCatalog private constructor(
+    private val db: DbContext,
+    internal val tenant: String,
+    ioDrainEnabled: Boolean,
+    private val externalClosureVerifier: PayloadUploadClosureVerifier?,
+) {
+    constructor(db: DbContext, tenant: String, ioDrainEnabled: Boolean) : this(db, tenant, ioDrainEnabled, null)
     constructor(db: DbContext, tenant: String) : this(db, tenant, false)
+    constructor(db: DbContext, tenant: String, verifier: PayloadUploadClosureVerifier) : this(db, tenant, false, verifier)
 
     init {
         require(db.dialect is PostgresDialect)
@@ -53,38 +71,84 @@ class PayloadCatalog(private val db: DbContext, internal val tenant: String, ioD
 
     /** Register before granting an upload capability. Throws [PayloadUploadUnavailable] when admission is busy or full. */
     suspend fun begin(uploadMillis: Long, retainMillis: Long, managed: Boolean = false): PayloadUpload =
-        tryBegin(uploadMillis, retainMillis, managed) ?: throw PayloadUploadUnavailable()
+        beginWithPhase(uploadMillis, retainMillis, if (managed) "UNCLAIMED" else "LEGACY")
 
-    private suspend fun tryBegin(uploadMillis: Long, retainMillis: Long, managed: Boolean): PayloadUpload? {
+    /** Reserve one slot before issuing any capability. Use a dedicated external tenant, not a managed drain tenant. */
+    suspend fun beginExternal(uploadMillis: Long, retainMillis: Long): PayloadUpload {
+        checkNotNull(externalClosureVerifier) { "External uploads require a deployment closure verifier" }
+        return beginWithPhase(uploadMillis, retainMillis, "EXTERNAL_RESERVED")
+    }
+
+    private suspend fun beginWithPhase(uploadMillis: Long, retainMillis: Long, phase: String): PayloadUpload {
         outsideTransaction()
         require(uploadMillis in 1..86_400_000 && retainMillis in uploadMillis..2_592_000_000)
-        require(ioDrain == null || managed) { "I/O drain does not support direct uploads" }
+        require(ioDrain == null || phase == "UNCLAIMED") { "I/O drain does not support direct uploads" }
         return db.transaction {
             execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
             execute("SET LOCAL statement_timeout='5s'")
             if (ioDrain?.admit(this) == false) return@transaction null
-            if (!fetchAll("SELECT pg_try_advisory_xact_lock(hashtextextended(:scope,0)) AS held",
-                    mapOf("scope" to "neton-payload-copy:$tenant")).single().boolean("held")) return@transaction null
-            val pending = fetchAll("""
-                SELECT count(*) AS pending FROM (
-                    SELECT 1 FROM nd_payload p WHERE p.tenant=:tenant AND NOT p.cleanup_final
-                      AND NOT EXISTS (SELECT 1 FROM nd_payload_ref r WHERE r.tenant=p.tenant AND r.object_key=p.object_key)
-                    LIMIT 100
-                ) AS copies
-            """.trimIndent(), mapOf("tenant" to tenant)).single().long("pending")
-            if (pending >= 100) null else insertUpload(uploadMillis, retainMillis, managed)
-        }
+            if (!reserveCleanupCapacity()) return@transaction null
+            insertUpload(uploadMillis, retainMillis, phase)
+        } ?: throw PayloadUploadUnavailable()
     }
 
-    private suspend fun DbContext.insertUpload(uploadMillis: Long, retainMillis: Long, managed: Boolean): PayloadUpload =
+    private suspend fun DbContext.reserveCleanupCapacity(): Boolean {
+        if (!fetchAll("SELECT pg_try_advisory_xact_lock(hashtextextended(:scope,0)) AS held",
+                mapOf("scope" to "neton-payload-copy:$tenant")).single().boolean("held")) return false
+        val pending = fetchAll("""
+            SELECT count(*) AS pending FROM (
+                SELECT 1 FROM nd_payload p WHERE p.tenant=:tenant AND NOT p.cleanup_final
+                  AND NOT EXISTS (SELECT 1 FROM nd_payload_ref r WHERE r.tenant=p.tenant AND r.object_key=p.object_key)
+                LIMIT $PAYLOAD_CLEANUP_BUDGET
+            ) AS pending
+        """.trimIndent(), mapOf("tenant" to tenant)).single().long("pending")
+        return pending < PAYLOAD_CLEANUP_BUDGET
+    }
+
+    private suspend fun DbContext.insertUpload(uploadMillis: Long, retainMillis: Long, phase: String): PayloadUpload =
         fetchAll("""
             INSERT INTO nd_payload(tenant,upload_until,retain_until,upload_phase)
             VALUES (:tenant,clock_timestamp()+CAST(:upload AS bigint)*interval '1 millisecond',
                 clock_timestamp()+CAST(:retain AS bigint)*interval '1 millisecond',:phase)
             RETURNING object_key::text AS key,upload_token::text AS token
         """.trimIndent(), mapOf("tenant" to tenant, "upload" to uploadMillis, "retain" to retainMillis,
-            "phase" to if (managed) "UNCLAIMED" else "LEGACY"))
+            "phase" to phase))
             .single().let { PayloadUpload(it.string("key"), it.string("token")) }
+
+    /** Grant only after a known successful commit. Issue a create-only capability for this key, with
+     * a lifetime bounded by the original reservation window. Never reissue after false or an unknown commit.
+     */
+    suspend fun claimExternalUpload(upload: PayloadUpload): Boolean {
+        outsideTransaction()
+        if (externalClosureVerifier == null) return false
+        return updateCurrentUpload(key(upload.key) + ("token" to upload.token), """
+            UPDATE nd_payload SET upload_phase='EXTERNAL_CLAIMED' WHERE $predicate
+              AND upload_token=CAST(:token AS uuid) AND upload_phase='EXTERNAL_RESERVED'
+              AND state='UPLOADING' AND upload_until>clock_timestamp()
+        """.trimIndent())
+    }
+
+    /** Record verified closure, even after expiry. Do not wire the verifier to client-supplied evidence.
+     * A closed upload still needs its immutable bytes verified by [stage] before it can be attached.
+     */
+    suspend fun closeExternalUpload(upload: PayloadUpload): Boolean {
+        outsideTransaction()
+        val verifier = externalClosureVerifier ?: return false
+        val params = key(upload.key) + ("token" to upload.token)
+        suspend fun phase(): String? = db.fetchAll("""
+            SELECT upload_phase FROM nd_payload WHERE $predicate AND upload_token=CAST(:token AS uuid)
+        """.trimIndent(), params).singleOrNull()?.string("upload_phase")
+        when (phase()) {
+            "EXTERNAL_CLOSED" -> return true
+            "EXTERNAL_CLAIMED" -> Unit
+            else -> return false
+        }
+        if (withTimeoutOrNull(10_000) { verifier.verifyClosed(tenant, upload) } != true) return false
+        return updateCurrentUpload(params, """
+            UPDATE nd_payload SET upload_phase='EXTERNAL_CLOSED',next_cleanup_at=clock_timestamp()
+            WHERE $predicate AND upload_token=CAST(:token AS uuid) AND upload_phase='EXTERNAL_CLAIMED'
+        """.trimIndent()) || phase() == "EXTERNAL_CLOSED"
+    }
 
     /** Exclusively issue one synchronous, non-retried PUT. Do not grant direct upload access for this key. */
     suspend fun uploadOnce(upload: PayloadUpload, put: suspend (String) -> Unit): Boolean {
@@ -110,12 +174,13 @@ class PayloadCatalog(private val db: DbContext, internal val tenant: String, ioD
         return updateCurrentUpload(key(upload.key) + mapOf("token" to upload.token, "digest" to digest), """
             UPDATE nd_payload SET state='STAGED',digest=:digest WHERE $predicate
               AND upload_token=CAST(:token AS uuid) AND state='UPLOADING' AND upload_until>clock_timestamp()
-              AND upload_phase IN ('LEGACY','SETTLED')
+              AND upload_phase IN ('LEGACY','SETTLED','EXTERNAL_CLOSED')
         """.trimIndent())
     }
 
     private suspend fun updateCurrentUpload(params: Map<String, String>, update: String): Boolean =
         db.transaction {
+            execute("SET LOCAL statement_timeout='5s'")
             if (ioDrain != null) {
                 execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
                 if (!ioDrain.admit(this)) return@transaction false
@@ -140,10 +205,22 @@ class PayloadCatalog(private val db: DbContext, internal val tenant: String, ioD
         return true
     }
 
+    /** Join the locked owner transaction. False leaves the reference intact if the last-owner cleanup
+     * budget is busy or full. Do not commit the corresponding owner removal on false.
+     */
     suspend fun detach(objectKey: String, owner: String): Boolean {
         check(db.inTransaction())
-        if (ioDrain?.admitReferenceChange(db) == false) return false
+        if (ioDrain != null) {
+            if (!ioDrain.admitReferenceChange(db)) return false
+        } else {
+            check(db.fetchAll("SELECT current_setting('transaction_isolation') AS level").single().string("level") == "read committed") {
+                "Payload reference removal requires READ COMMITTED for the cleanup budget"
+            }
+        }
         lock(objectKey) ?: return false
+        if (!db.hasReference(objectKey, owner)) return false
+        if (db.fetchAll("SELECT 1 FROM nd_payload_ref WHERE $predicate AND owner<>:owner LIMIT 1",
+                key(objectKey) + ("owner" to owner)).isEmpty() && !db.reserveCleanupCapacity()) return false
         return db.execute("DELETE FROM nd_payload_ref WHERE $predicate AND owner=:owner", key(objectKey) + ("owner" to owner)) == 1L
     }
 
@@ -324,13 +401,14 @@ class PayloadCatalog(private val db: DbContext, internal val tenant: String, ioD
     suspend fun collect(objectKey: String, delete: suspend (String) -> Unit): Boolean {
         outsideTransaction()
         val proof = db.transaction {
+            execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
             if (ioDrain != null) {
-                execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
                 if (!ioDrain.admit(this)) return@transaction null
             }
             val row = lock(objectKey) ?: return@transaction null
             if (row.integrityProblem() != null) return@transaction null
             if (row.long("finalized") == 1L) return@transaction "FINAL"
+            if (row.string("upload_phase") == "EXTERNAL_CLAIMED") return@transaction null
             val state = row.string("state")
             if (ioDrain != null && state == "RETIRING") return@transaction null
             val params = key(objectKey)
@@ -346,7 +424,7 @@ class PayloadCatalog(private val db: DbContext, internal val tenant: String, ioD
         delete(objectKey)
         // Keep the tombstone: DELETE does not prove a previously issued PUT cannot complete later.
         val settled = db.execute("UPDATE nd_payload SET state='DELETED',cleanup_final=cleanup_final OR :final WHERE $predicate",
-            key(objectKey) + ("final" to (proof in setOf("UNCLAIMED", "SETTLED"))))
+            key(objectKey) + ("final" to (proof in setOf("UNCLAIMED", "SETTLED", "EXTERNAL_RESERVED", "EXTERNAL_CLOSED"))))
         if (ioDrain != null) check(settled == 1L)
         return true
     }
@@ -368,6 +446,7 @@ class PayloadCatalog(private val db: DbContext, internal val tenant: String, ioD
         val batch = sweepWhenOpen { fetchAll("""
             WITH due AS (
                 SELECT object_key FROM nd_payload WHERE tenant=:tenant AND NOT cleanup_final AND integrity_problem IS NULL
+                  AND upload_phase<>'EXTERNAL_CLAIMED'
                   AND next_cleanup_at<=clock_timestamp() AND retain_until<=clock_timestamp() AND upload_until<=clock_timestamp()
                   $readyToDelete
                   AND NOT EXISTS (SELECT 1 FROM nd_payload_ref r WHERE r.tenant=:tenant AND r.object_key=nd_payload.object_key)

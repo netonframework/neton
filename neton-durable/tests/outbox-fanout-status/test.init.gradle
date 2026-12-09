@@ -1,0 +1,16 @@
+def suite = initscript.sourceFile.parentFile
+gradle.beforeProject { project ->
+    if (project.path != ':neton-durable') return
+    project.pluginManager.withPlugin('org.jetbrains.kotlin.multiplatform') {
+        def kotlin = project.extensions.getByName('kotlin')
+        kotlin.sourceSets.getByName('commonTest').kotlin.srcDir(suite)
+        def version = project.extensions.getByName('libs').versions.kotlin.get()
+        project.dependencies.add('commonTestImplementation', "org.jetbrains.kotlin:kotlin-test:${version}")
+        project.tasks.matching { it.name in ['macosArm64Test', 'linuxX64Test', 'linuxArm64Test'] }.configureEach {
+            def uri = project.providers.environmentVariable('NETON_FANOUT_TEST_URI').get()
+            environment('NETON_FANOUT_TEST_URI', uri)
+            inputs.property('fanOutFixtureUri', uri)
+            outputs.doNotCacheIf('The fan-out suite requires a live disposable PostgreSQL cluster') { true }
+        }
+    }
+}

@@ -508,6 +508,7 @@ jobs:
           python3 -B tools/ci/durable_additional_authority.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
           python3 -B tools/ci/checkout_participant_move.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
           python3 -B tools/ci/saga_start_keys.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
+          python3 -B tools/ci/serial_saga_runtime.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
           python3 tools/ci/durable_saga.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
           python3 -B tools/ci/cqrs_projection_contract.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
       - name: Retain Durable build logs

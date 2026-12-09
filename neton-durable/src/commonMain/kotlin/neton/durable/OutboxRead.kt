@@ -85,6 +85,67 @@ internal class OutboxReader(private val db: DbContext, private val bridge: Durab
         return if (access.allowed(scope, operationId)) observation else OutboxOperationStatus.Forbidden
     }
 
+    suspend fun fanOutStatus(invocationId: String, access: OutboxReadAccess,
+        proveAuthority: (suspend () -> Boolean)? = null): OutboxFanOutStatus {
+        checkBoundary(invocationId)
+        return withTimeoutOrNull(AUTHORITY_READ_MILLIS) {
+            if (!access.allowed(scope, invocationId)) return@withTimeoutOrNull OutboxFanOutStatus.Forbidden
+            if (proveAuthority != null) {
+                if (!proveAuthority()) return@withTimeoutOrNull OutboxFanOutStatus.Unknown
+                if (!access.allowed(scope, invocationId)) return@withTimeoutOrNull OutboxFanOutStatus.Forbidden
+            }
+            val observation = try {
+                db.transaction {
+                    if (lockFanOutWriter()) readFanOut(invocationId) else OutboxFanOutStatus.Unknown
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                currentCoroutineContext().ensureActive()
+                OutboxFanOutStatus.Unknown
+            }
+            if (access.allowed(scope, invocationId)) observation else OutboxFanOutStatus.Forbidden
+        } ?: OutboxFanOutStatus.Unknown
+    }
+
+    private suspend fun DbContext.lockFanOutWriter(): Boolean {
+        limitOutboxReadStatements()
+        return fetchAll("""
+            SELECT 1 FROM nd_outbox_writer WHERE singleton AND writable
+              AND resource_id=:resource AND generation=:generation FOR SHARE
+        """.trimIndent(), mapOf("resource" to writer.resourceId, "generation" to writer.generation)).size == 1
+    }
+
+    private suspend fun DbContext.readFanOut(invocationId: String): OutboxFanOutStatus {
+        // Under READ COMMITTED, a single statement gives all targets the same snapshot and expiry instant.
+        val rows = fetchAll("""
+            SELECT o.operation_id::text AS operation_id,o.message_id::text AS message_id,
+              o.target_id,o.delivery_state,o.receipt_id,o.attempts,
+              (s.request_digest=a.request_digest AND s.retention_until=a.retention_until
+                AND (o.operation_id=o.fanout_invocation_id OR
+                  s.submission_key=(${outboxFanOutMemberKey("o.fanout_invocation_id", "o.target_id")}))) IS TRUE AS bound,
+              (s.details_compacted OR s.retention_until<=extract(epoch FROM statement_timestamp())) AS expired
+            FROM nd_outbox o
+            LEFT JOIN nd_submission s USING(namespace,tenant,caller_scope,operation_id)
+            LEFT JOIN nd_submission a ON a.namespace=o.namespace AND a.tenant=o.tenant
+              AND a.caller_scope=o.caller_scope AND a.operation_id=o.fanout_invocation_id
+            WHERE o.namespace=:namespace AND o.tenant=:tenant AND o.caller_scope=:caller
+              AND o.fanout_invocation_id=CAST(CAST(:id AS text) AS uuid)
+            LIMIT ${MAX_OUTBOX_FANOUT_TARGETS + 1}
+        """.trimIndent(), outboxOperationKey(scope, invocationId))
+        if (rows.isEmpty()) return OutboxFanOutStatus.NotFound(writer)
+        if (rows.size !in 2..MAX_OUTBOX_FANOUT_TARGETS ||
+            rows.count { it.string("operation_id") == invocationId } != 1 ||
+            rows.any { !it.boolean("bound") }) return OutboxFanOutStatus.Unknown
+        if (rows.any { it.boolean("expired") }) return OutboxFanOutStatus.Expired
+        val members = rows.map {
+            OutboxOperationView(it.string("operation_id"), it.string("message_id"), it.string("target_id"),
+                OutboxDeliveryState.valueOf(it.string("delivery_state")), it.stringOrNull("receipt_id"),
+                it.int("attempts"), writer)
+        }.sortedBy { it.targetId }
+        return OutboxFanOutStatus.Found(invocationId, members, writer)
+    }
+
     suspend fun awaitHandoff(operationId: String, waitMillis: Long, access: OutboxReadAccess): OutboxOperationStatus {
         require(waitMillis in 0..60_000)
         if (waitMillis == 0L) return status(operationId, access)
@@ -189,3 +250,13 @@ internal class OutboxReader(private val db: DbContext, private val bridge: Durab
 }
 
 internal val outboxUuid = Regex("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+
+internal suspend fun DbContext.limitOutboxReadStatements() {
+    // A native DB call may finish after coroutine cancellation. Cap each SQL wait inside the transaction.
+    val limits = fetchAll("""
+        SELECT current_setting('transaction_isolation') AS isolation,
+          CASE WHEN setting::integer NOT BETWEEN 1 AND 1000 THEN set_config(name,'1000',true) END AS applied
+        FROM pg_settings WHERE name IN ('lock_timeout','statement_timeout')
+    """.trimIndent())
+    check(limits.size == 2 && limits.all { it.string("isolation") == "read committed" })
+}

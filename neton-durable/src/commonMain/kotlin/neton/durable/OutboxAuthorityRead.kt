@@ -2,6 +2,7 @@ package neton.durable
 
 import kotlinx.coroutines.withTimeoutOrNull
 import neton.database.api.DbContext
+import neton.database.api.Row
 
 /**
  * Authoritative access at the original Outbox target. Construct from trusted deployment configuration
@@ -20,6 +21,8 @@ class OutboxAuthorityRead(
     private val writer = OutboxWriter(plan.targetResource, plan.targetEpoch)
     private val resolver = MigrationAuthorityResolver(plan, manifestVersion, plan.sourceSnapshotDigest,
         readSourceRetirement, MigrationBatches(targetDb, plan.targetResource)::activation)
+    private val fanOutResolver = MigrationAuthorityResolver(plan, manifestVersion, plan.sourceSnapshotDigest,
+        readSourceRetirement, MigrationBatches(BoundedActivationRead(targetDb), plan.targetResource)::activation)
 
     /**
      * Submit once, only after proving authority. The proof deadline never wraps the write transaction.
@@ -51,5 +54,20 @@ class OutboxAuthorityRead(
             // The local reader checks current authorization and the live writer fence before serving status.
             DurableClient(targetDb, scope, writer).status(operationId, access)
         } ?: OutboxOperationStatus.Unknown
+    }
+
+    /** Observe the whole invocation only at the proven target under its current writer fence. */
+    suspend fun fanOutStatus(scope: OutboxScope, invocationId: String, access: OutboxReadAccess): OutboxFanOutStatus =
+        OutboxFanOut(targetDb, scope, writer).status(invocationId, access) { fanOutResolver.resolve() != null }
+}
+
+/** Give the existing activation lookup a server-side deadline without changing other authority paths. */
+private class BoundedActivationRead(private val db: DbContext) : DbContext by db {
+    override suspend fun fetchAll(sql: String, params: Map<String, Any?>): List<Row> {
+        check(!db.inTransaction())
+        return db.transaction {
+            limitOutboxReadStatements()
+            fetchAll(sql, params)
+        }
     }
 }

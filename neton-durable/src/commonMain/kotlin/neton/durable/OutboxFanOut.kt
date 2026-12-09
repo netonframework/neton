@@ -1,5 +1,6 @@
 package neton.durable
 
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonPrimitive
 import neton.database.api.DbContext
@@ -13,6 +14,17 @@ data class OutboxFanOutMember(val targetId: String, val operationId: String, val
 
 data class OutboxFanOutReceipt(val invocationId: String, val members: List<OutboxFanOutMember>)
 
+/** One observation of the local delivery group. Handoff does not imply a business result. */
+@Serializable
+sealed interface OutboxFanOutStatus {
+    @Serializable data class Found(val invocationId: String, val members: List<OutboxOperationView>,
+        val writer: OutboxWriter) : OutboxFanOutStatus
+    @Serializable data class NotFound(val writer: OutboxWriter) : OutboxFanOutStatus
+    @Serializable data object Expired : OutboxFanOutStatus
+    @Serializable data object Unknown : OutboxFanOutStatus
+    @Serializable data object Forbidden : OutboxFanOutStatus
+}
+
 /**
  * PostgreSQL EVENT/NONE fan-out. Resolve trusted destinations before calling this API.
  * There is no business-result wait: each member has independent durable handoff.
@@ -22,10 +34,22 @@ data class OutboxFanOutReceipt(val invocationId: String, val members: List<Outbo
 class OutboxFanOut(private val db: DbContext, private val scope: OutboxScope, writer: OutboxWriter) {
     init { require(db.dialect is PostgresDialect) }
     private val bridge = DurableTransactionBridge(db, writer)
+    private val reader = OutboxReader(db, bridge, scope, writer)
+
+    /**
+     * Observe the invocation, not a child operation ID. [access] must authorize the whole invocation.
+     * The read does not poll or send. Expiration hides the whole group's delivery details.
+     */
+    suspend fun status(invocationId: String, access: OutboxReadAccess): OutboxFanOutStatus =
+        reader.fanOutStatus(invocationId, access)
+
+    internal suspend fun status(invocationId: String, access: OutboxReadAccess,
+        proveAuthority: suspend () -> Boolean): OutboxFanOutStatus =
+        reader.fanOutStatus(invocationId, access, proveAuthority)
 
     suspend fun submit(key: String, targets: List<OutboxFanOutTarget>, operationType: String, schemaVersion: Int,
         payload: String, acceptUntil: Long, executeUntil: Long, retentionUntil: Long): OutboxFanOutReceipt {
-        require(targets.size in 2..16)
+        require(targets.size in 2..MAX_OUTBOX_FANOUT_TARGETS)
         val ordered = targets.sortedBy { it.targetId }
         require(ordered.zipWithNext().none { (first, second) -> first.targetId == second.targetId })
         for (target in ordered) Submission(key, target.destination, target.targetId, target.subscriptionVersion,
@@ -62,7 +86,7 @@ class OutboxFanOut(private val db: DbContext, private val scope: OutboxScope, wr
                     ), members AS MATERIALIZED (
                         SELECT invocation, CASE WHEN value->>0='0' THEN invocation ELSE gen_random_uuid() END AS operation,
                             CASE WHEN value->>0='0' THEN CAST(:key AS text)
-                                 ELSE 'fanout:v1:' || encode(sha256(convert_to(invocation::text || ':' || (value->>1),'UTF8')),'hex')
+                                 ELSE ${outboxFanOutMemberKey("invocation", "(value->>1)")}
                             END AS member_key,
                             value->>1 AS target, value->>2 AS destination, (value->>3)::integer AS subscription
                         FROM gate CROSS JOIN jsonb_array_elements(CAST(CAST(:targets AS text) AS jsonb))
@@ -100,3 +124,7 @@ class OutboxFanOut(private val db: DbContext, private val scope: OutboxScope, wr
 }
 
 private const val FANOUT_DIGEST = "'v1:sha256:' || encode(sha256(convert_to(:input,'UTF8')),'hex')"
+internal const val MAX_OUTBOX_FANOUT_TARGETS = 16
+
+internal fun outboxFanOutMemberKey(invocationSql: String, targetSql: String) =
+    "'fanout:v1:' || encode(sha256(convert_to($invocationSql::text || ':' || $targetSql,'UTF8')),'hex')"

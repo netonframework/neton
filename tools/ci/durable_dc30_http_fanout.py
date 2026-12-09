@@ -123,6 +123,20 @@ def run(binary):
         expect(len({row["messageId"] for row in members.values()}), 2)
         expect(len({row["operationId"] for row in members.values()}), 2)
 
+        def status_of(invocation, suffix=""):
+            code, body = request(sender_port, "/outbox/status-fanout" + suffix, invocation, token)
+            expect(code, 200)
+            return json.loads(body)
+
+        def expect_group(states):
+            group = status_of(initial["invocationId"])
+            expect(group["type"].rsplit(".", 1)[-1], "Found")
+            expect(group["invocationId"], initial["invocationId"])
+            expect([row["targetId"] for row in group["members"]], sorted(states))
+            expect({row["targetId"]: (row["deliveryState"], row.get("receiptId")) for row in group["members"]}, states)
+            expect({row["targetId"]: row["operationId"] for row in group["members"]},
+                   {target: row["operationId"] for target, row in members.items()})
+
         first = {}
         for _ in peers:
             target, attempt, wire, reply = observation()
@@ -143,6 +157,9 @@ def run(binary):
 
         unacked = f"audit|LEASED|1|-\nledger|HANDED_OFF|1|{receipt_ids['ledger']}"
         wait_for(deliveries, unacked)
+        expect_group({"audit": ("LEASED", None), "ledger": ("HANDED_OFF", receipt_ids["ledger"])})
+        expect(status_of(initial["invocationId"], "-other")["type"].rsplit(".", 1)[-1], "NotFound")
+        expect(status_of(initial["invocationId"], "-denied")["type"].rsplit(".", 1)[-1], "Forbidden")
         def stored_trace():
             return sender_sql("""
                 SELECT target_id, delivery_trace_id, delivery_parent_span_id FROM nd_outbox ORDER BY target_id;
@@ -174,6 +191,7 @@ def run(binary):
         acknowledged = (f"audit|HANDED_OFF|2|{receipt_ids['audit']}\n"
                         f"ledger|HANDED_OFF|1|{receipt_ids['ledger']}")
         wait_for(deliveries, acknowledged)
+        expect_group({target: ("HANDED_OFF", receipt) for target, receipt in receipt_ids.items()})
         expect(post(sender_port, endpoint, submission, token, {"traceparent": f"00-{OTHER}-{PARENT}-01"}),
                (200, enrollment))
         expect(stored_trace(), lineage)
@@ -190,8 +208,15 @@ def run(binary):
         expect(deliveries(), acknowledged)
         expect(attempts, {"ledger": 1, "audit": 2})
         expect(len(set(spans)), 3)
+        sender_sql("UPDATE nd_submission SET details_compacted=true WHERE operation_id=:'id';", id=members["audit"]["operationId"])
+        expired = status_of(initial["invocationId"])
+        expect(expired["type"].rsplit(".", 1)[-1], "Expired")
+        expect(set(expired), {"type"})
+        sender_sql("UPDATE nd_outbox_writer SET writable=false;")
+        expect(status_of(initial["invocationId"])["type"].rsplit(".", 1)[-1], "Unknown")
         print("DC-30 HTTP PASS: distinct targets committed once; killed sender retried only the missing receipt")
         print("N12-05 fan-out trace PASS: both targets keep original lineage; restart creates a fresh retry span")
+        print("DC-35 fan-out status PASS: both targets observed together; scope, authority and expiration fail closed")
 
 
 def run_native(binary):

@@ -1,0 +1,153 @@
+package neton.durable
+
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import neton.core.annotations.InternalNetonApi
+import neton.core.config.getEnv
+import neton.database.adapter.sqlx.SqlxDatabase
+import neton.database.api.DbContext
+import neton.database.config.DatabaseConfig
+import neton.database.config.DatabaseDriver
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFails
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
+
+private const val TENANT = "payload-external-proof"
+
+@OptIn(InternalNetonApi::class)
+class PayloadExternalReclamationTest {
+    @Test
+    fun durableClosureAndLastOwnerBackpressure() = runBlocking {
+        val uri = getEnv("NETON_PAYLOAD_TEST_URI") ?: return@runBlocking
+        require(Regex("postgresql://[^:@/]+:[^@/]+@127\\.0\\.0\\.1:[0-9]+/dc03_payload_[a-f0-9]{32}").matches(uri))
+        val config = DatabaseConfig(DatabaseDriver.POSTGRESQL, uri)
+        val (late, live) = SqlxDatabase.withIsolatedContext(config) { db ->
+            val minio = Fixture(db)
+            val catalog = PayloadCatalog(db, TENANT, minio.verifier)
+            val late = catalog.beginExternal(60_000, 60_000)
+            val live = catalog.beginExternal(60_000, 60_000)
+            assertFalse(catalog.closeExternalUpload(late))
+            assertFalse(catalog.claimExternalUpload(late.copy(token = live.token)))
+            coroutineScope {
+                val left = async { catalog.claimExternalUpload(late) }
+                val right = async { catalog.claimExternalUpload(late) }
+                assertEquals(1, listOf(left.await(), right.await()).count { it })
+            }
+            assertFalse(catalog.uploadOnce(late) { error("Managed path must not issue a PUT") })
+            assertTrue(catalog.claimExternalUpload(live))
+            assertEquals("stored", minio.call("put", TENANT, live.key, live.token))
+            db.expire(late.key)
+            assertFalse(catalog.stage(late, "a".repeat(64)))
+            assertFalse(catalog.collect(late.key) { error("DELETE before closure") })
+            assertEquals(0, catalog.cleanupBatch(10, 100) { error("Sweep before closure") })
+            assertFails { db.execute("UPDATE nd_payload SET state='RETIRING' WHERE object_key=CAST(:key AS uuid)", mapOf("key" to late.key)) }
+            assertEquals("stored", minio.call("put", TENANT, late.key, late.token))
+            assertFalse(catalog.closeExternalUpload(late))
+            assertEquals("present", minio.call("exists", late.key))
+            late to live
+        }
+
+        SqlxDatabase.withIsolatedContext(config) { db ->
+            val minio = Fixture(db)
+            val catalog = PayloadCatalog(db, TENANT, minio.verifier)
+            assertFalse(PayloadCatalog(db, TENANT).closeExternalUpload(late))
+            assertFalse(catalog.collect(late.key) { error("Restart lost the closure obligation") })
+            assertEquals("rotated", minio.call("rotate"))
+            assertFalse(catalog.closeExternalUpload(late.copy(token = live.token)))
+            assertTrue(catalog.closeExternalUpload(late))
+            assertTrue(catalog.closeExternalUpload(late))
+            assertFalse(catalog.stage(late, "a".repeat(64)))
+            assertEquals(1, catalog.cleanupBatch(10, 100) { key ->
+                assertEquals(late.key, key)
+                assertEquals("deleted", minio.call("delete", key))
+            })
+            assertEquals("missing", minio.call("exists", late.key))
+            assertTrue(catalog.collect(late.key) { error("A finalized tombstone must not issue DELETE again") })
+
+            assertTrue(catalog.closeExternalUpload(live))
+            assertTrue(catalog.stage(live, minio.call("digest", live.key)))
+            assertTrue(db.transaction { catalog.attach(live.key, "first") && catalog.attach(live.key, "last") })
+            val reader = live.token
+            assertTrue(catalog.prepareRead(live.key, "last", reader, 30_000, 60_000))
+            db.expire(live.key)
+            db.execute("""
+                INSERT INTO nd_payload (tenant,upload_until,retain_until,upload_phase)
+                SELECT :tenant,now(),now(),'UNCLAIMED' FROM generate_series(1,99)
+            """.trimIndent(), mapOf("tenant" to TENANT))
+            val finalSlot = catalog.beginExternal(60_000, 60_000)
+            assertTrue(db.transaction { catalog.detach(live.key, "first") })
+            assertFalse(db.transaction { catalog.detach(live.key, "last") })
+            assertFalse(catalog.collect(live.key) { error("Full budget must leave the owner reference intact") })
+            db.expire(finalSlot.key)
+            assertFalse(catalog.claimExternalUpload(finalSlot))
+            assertTrue(catalog.collect(finalSlot.key) { assertEquals("missing", minio.call("exists", it)) })
+
+            coroutineScope {
+                val detached = CompletableDeferred<Unit>()
+                val release = CompletableDeferred<Unit>()
+                val transaction = async {
+                    db.transaction {
+                        assertTrue(catalog.detach(live.key, "last"))
+                        detached.complete(Unit)
+                        release.await()
+                    }
+                }
+                withTimeout(5_000) { detached.await() }
+                try {
+                    assertFailsWith<PayloadUploadUnavailable> { catalog.beginExternal(60_000, 60_000) }
+                } finally {
+                    release.complete(Unit)
+                }
+                transaction.await()
+            }
+            assertFailsWith<PayloadUploadUnavailable> { catalog.begin(60_000, 60_000, managed = true) }
+            assertFalse(catalog.collect(live.key) { error("An active reader must survive last-owner removal") })
+            db.execute("UPDATE nd_payload_reader SET expires_at=now() WHERE token=CAST(:token AS uuid)", mapOf("token" to reader))
+            assertFails { catalog.collect(live.key) { error("simulated DELETE failure") } }
+            assertTrue(catalog.collect(live.key) { assertEquals("deleted", minio.call("delete", it)) })
+            assertEquals("missing", minio.call("exists", live.key))
+            catalog.beginExternal(60_000, 60_000)
+
+            val managed = PayloadCatalog(db, "legacy-managed")
+            val unknown = managed.begin(60_000, 60_000, managed = true)
+            assertFails { managed.uploadOnce(unknown) { error("unknown managed PUT result") } }
+            db.expire(unknown.key)
+            assertTrue(managed.collect(unknown.key) { assertEquals("missing", minio.call("exists", it)) })
+            assertFalse(db.fetchAll("SELECT cleanup_final FROM nd_payload WHERE object_key=CAST(:key AS uuid)",
+                mapOf("key" to unknown.key)).single().boolean("cleanup_final"))
+        }
+        println("NETON_PAYLOAD_EXTERNAL_MINIO_EXECUTED")
+    }
+
+    private suspend fun DbContext.expire(key: String) {
+        execute("UPDATE nd_payload SET upload_until=now(),retain_until=now() WHERE object_key=CAST(:key AS uuid)", mapOf("key" to key))
+    }
+
+    private class Fixture(private val db: DbContext) {
+        val verifier = PayloadUploadClosureVerifier { tenant, upload ->
+            call("verify", tenant, upload.key, upload.token) == "closed"
+        }
+
+        suspend fun call(vararg args: String): String {
+            check(!db.inTransaction())
+            val id = db.fetchAll("INSERT INTO payload_minio_request (request) VALUES (:request) RETURNING id",
+                mapOf("request" to args.joinToString("|"))).single().long("id")
+            return withTimeout(25_000) { awaitResponse(id) }
+        }
+
+        private suspend fun awaitResponse(id: Long): String {
+            while (true) {
+                val row = db.fetchAll("SELECT response FROM payload_minio_request WHERE id=:id", mapOf("id" to id)).single()
+                row.stringOrNull("response")?.let { return it }
+                delay(30)
+            }
+        }
+    }
+}

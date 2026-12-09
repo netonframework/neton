@@ -67,7 +67,7 @@ internal class PayloadIoDrain(private val db: DbContext, private val tenant: Str
             WHERE d.tenant=:tenant AND d.drain_id=:id AND now.ts<d.deadline
               AND NOT EXISTS (SELECT 1 FROM nd_payload_reader WHERE tenant=:tenant)
               AND NOT EXISTS (SELECT 1 FROM nd_payload WHERE tenant=:tenant
-                AND (upload_phase IN ('LEGACY','IN_FLIGHT') OR (NOT cleanup_final AND state='RETIRING')))
+                AND (upload_phase IN ('LEGACY','IN_FLIGHT','EXTERNAL_CLAIMED') OR (NOT cleanup_final AND state='RETIRING')))
             ON CONFLICT DO NOTHING
         """.trimIndent(), args) == 1L || hasSeal(this, args)
     }
@@ -81,7 +81,7 @@ internal class PayloadIoDrain(private val db: DbContext, private val tenant: Str
         val row = context.fetchAll("""
             SELECT timeout_ms, CASE WHEN deadline<=statement_timestamp() THEN 'DEADLINE_EXCEEDED'
               WHEN EXISTS (SELECT 1 FROM nd_payload_reader WHERE tenant=:tenant AND expires_at>statement_timestamp())
-                OR EXISTS (SELECT 1 FROM nd_payload WHERE tenant=:tenant AND upload_phase IN ('LEGACY','IN_FLIGHT'))
+                OR EXISTS (SELECT 1 FROM nd_payload WHERE tenant=:tenant AND upload_phase IN ('LEGACY','IN_FLIGHT','EXTERNAL_CLAIMED'))
                 OR EXISTS (SELECT 1 FROM nd_payload WHERE tenant=:tenant AND NOT cleanup_final AND state='RETIRING')
                 THEN 'WAITING' ELSE 'QUIESCENT' END AS status
             FROM nd_payload_io_drain WHERE tenant=:tenant AND drain_id=:id
