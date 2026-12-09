@@ -243,8 +243,9 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
         val lanes = capacity?.availableWorkerLanes()
         val eligibility = if (lanes == null) "" else """
             AND (i.deadline_ms <= floor(extract(epoch FROM statement_timestamp())*1000)::bigint OR i.attempt >= i.attempt_limit
-                 OR (i.attempt>0 AND :resultLane) OR (i.attempt=0 AND i.direction='FORWARD' AND :normalLane)
-                 OR (i.attempt=0 AND i.direction='COMPENSATION' AND :compensationLane))
+                 OR CASE WHEN i.attempt>0 THEN :resultLane
+                         WHEN i.direction='COMPENSATION' THEN :compensationLane
+                         WHEN i.ordinal=0 THEN :normalLane ELSE :resultLane END)
         """.trimIndent()
         val args = if (lanes == null) scopeArgs else scopeArgs + mapOf(
             "resultLane" to (RecoveryQueueLane.RESULT in lanes), "normalLane" to (RecoveryQueueLane.NORMAL in lanes),
@@ -280,11 +281,8 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
         }
         val lease = minOf(time + pending.leaseMillis, pending.intent.deadlineEpochMillis)
         val permit = if (capacity == null) null else capacity.tryAcquireWorker(pending.intent.ref.invocationId,
-            pending.attempt + 1, when {
-                pending.attempt > 0 -> RecoveryQueueLane.RESULT
-                forward -> RecoveryQueueLane.NORMAL
-                else -> RecoveryQueueLane.COMPENSATION
-            }, lease) ?: return null
+            pending.attempt + 1, if (pending.attempt > 0) RecoveryQueueLane.RESULT
+            else initialLane(pending.intent, pending.ordinal), lease) ?: return null
         if (pending.attempt == 0) releasePending(pending)
         check(execute("""
             UPDATE ns_serial_saga_intent SET attempt=attempt+1,lease_until_ms=:lease,due_ms=:lease
@@ -439,11 +437,7 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
     }
 
     private suspend fun DbContext.insert(intent: SagaStepIntent, policy: SagaStepPolicy, ordinal: Int) {
-        serialCapacityGate?.reservePending(intent.ref.invocationId, when {
-            intent.ref.direction == SagaStepDirection.COMPENSATION -> RecoveryQueueLane.COMPENSATION
-            ordinal == 0 -> RecoveryQueueLane.NORMAL
-            else -> RecoveryQueueLane.RESULT
-        })
+        serialCapacityGate?.reservePending(intent.ref.invocationId, initialLane(intent, ordinal))
         check(execute("""
             INSERT INTO ns_serial_saga_intent(invocation_id,saga_id,ordinal,step_id,direction,participant,operation,
                 input_schema,result_schema,payload_json,compensation_contract,deadline_ms,due_ms,attempt_limit,retry_ms,lease_ms)
@@ -458,6 +452,13 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
             "deadline" to intent.deadlineEpochMillis, "due" to (intent.deadlineEpochMillis - policy.timeoutMillis),
             "limit" to policy.maxAttempts, "retry" to policy.retryMillis, "lease" to policy.leaseMillis,
         )) == 1L)
+    }
+
+    // Match claim's SQL filter: only a Saga's first forward action is new work.
+    private fun initialLane(intent: SagaStepIntent, ordinal: Int): RecoveryQueueLane = when {
+        intent.ref.direction == SagaStepDirection.COMPENSATION -> RecoveryQueueLane.COMPENSATION
+        ordinal == 0 -> RecoveryQueueLane.NORMAL
+        else -> RecoveryQueueLane.RESULT
     }
 
     private suspend fun DbContext.releasePending(row: Invocation) {

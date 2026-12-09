@@ -24,7 +24,7 @@ def install(sql):
         sql((ROOT / "neton-saga/sql/postgresql" / migration).read_text())
 
 
-def run(binary, manual=False, migrate=False, takeover=False, automatic=False, claim_expiry=False):
+def run(binary, manual=False, migrate=False, takeover=False, automatic=False, claim_expiry=False, capacity_pressure=False):
     with ExitStack() as stack:
         token = secrets.token_hex(32)
         operator = secrets.token_hex(32)
@@ -63,6 +63,9 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
         lock = threading.Lock()
         refund_committed = threading.Event()
         release_old_reply = threading.Event()
+        normal_committed = threading.Event()
+        release_normal_reply = threading.Event()
+        capture_lanes = []
 
         def peer(role):
             peer_uri, sql = stack.enter_context(database(role))
@@ -85,6 +88,17 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                     operation = intent["operation"]
                     status, result = request(port, self.path, raw, token)
                     expect(status, 404 if claim_expiry and self.path == "/serial/query" else 200)
+                    if capacity_pressure and intent["payload"] == "normal-blocker":
+                        expect((self.path, operation), ("/serial/dispatch", "reserve"))
+                        normal_committed.set()
+                        expect(release_normal_reply.wait(timeout=8), True)
+                        self.send_response(status)
+                        self.send_header("Content-Length", str(len(result)))
+                        self.end_headers()
+                        self.wfile.write(result)
+                        return
+                    if capacity_pressure and operation == "capture":
+                        capture_lanes.append(coordinator("SELECT lane FROM ns_serial_saga_worker_capacity ORDER BY lane;"))
                     with lock:
                         key = (self.path, operation)
                         traffic[key] += 1
@@ -184,6 +198,34 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             print("Serial Saga delayed claim PASS: lease expires at COMMIT, no dispatch, original invocation is query-only")
             return
         progress()
+        if capacity_pressure:
+            expect(call("status", saga), (200, b"WAITING|1|capture"))
+            expect(coordinator("SELECT lane FROM ns_serial_saga_pending_capacity;"), "RESULT")
+            coordinator("UPDATE ns_serial_saga_intent SET due_ms=deadline_ms WHERE operation='capture';")
+            _, blocker_port = boot()
+            blocker = json.dumps({"key": "blocker", "version": 1, "input": "normal-blocker"})
+            expect(request(blocker_port, "/serial/start", blocker, token)[0], 200)
+            with ThreadPoolExecutor(1) as pool:
+                held = pool.submit(request, blocker_port, "/serial/tick", "", token)
+                try:
+                    expect(normal_committed.wait(timeout=6), True)
+                    expect(coordinator("SELECT lane FROM ns_serial_saga_worker_capacity;"), "NORMAL")
+                    coordinator("UPDATE ns_serial_saga_intent SET due_ms=0 WHERE operation='capture';")
+                    progress()
+                    expect(capture_lanes, ["NORMAL\nRESULT"])
+                    expect(payment("SELECT count(*) FROM serial_fixture_effect WHERE operation='capture';"), "1")
+                    expect(held.done(), False)
+                    expect(coordinator("SELECT lane FROM ns_serial_saga_worker_capacity;"), "NORMAL")
+                finally:
+                    release_normal_reply.set()
+                expect(held.result(timeout=8), (200, b"PROGRESSED"))
+            make_due()
+            progress()
+            expect(traffic[("/serial/dispatch", "capture")], 1)
+            expect(traffic[("/serial/query", "capture")], 1)
+            expect(payment("SELECT count(*) FROM serial_fixture_effect WHERE operation='capture';"), "1")
+            print("Serial Saga worker reserve PASS: live normal claim does not block a persisted continuation")
+            return
         progress()
         expect(call("status", saga), (200, b"WAITING|1|capture"))
         expect(coordinator("SELECT count(*) FROM ns_serial_saga_pending_capacity;"), "0")
@@ -419,5 +461,6 @@ if __name__ == "__main__":
     run(binary, takeover=True)
     run(binary, automatic=True)
     run(binary, claim_expiry=True)
+    run(binary, capacity_pressure=True)
     if args.native_tests:
         native(args.native_tests.resolve(strict=True))
