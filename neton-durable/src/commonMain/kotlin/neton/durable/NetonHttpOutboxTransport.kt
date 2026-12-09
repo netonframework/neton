@@ -1,5 +1,7 @@
 package neton.durable
 
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -11,8 +13,11 @@ import neton.http.client.HttpClientMethod
 import neton.http.client.HttpClientRequest
 import neton.http.client.HttpClientStreamChunk
 import neton.logging.LogContext
+import neton.logging.LogLevel
+import neton.logging.Logger
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
+import kotlin.time.TimeSource
 import kotlin.uuid.ExperimentalUuidApi
 import kotlin.uuid.Uuid
 
@@ -46,8 +51,11 @@ internal suspend inline fun <T> withOutboxHttpAttempt(attempt: OutboxHttpAttempt
         OutboxAttemptContext(attempt) + LogContext(traceId = attempt.traceId, spanId = attempt.spanId),
     ) { exchange() }
 
-/** Borrows the application-owned client. No route, credential, or redirect can be supplied by a message. */
-class NetonHttpOutboxTransport(private val client: HttpClient, peers: Map<OutboxHttpRoute, OutboxHttpPeer>) : OutboxTransport {
+/** Borrows the client and optional nonblocking logger. The logger observes HTTP delivery, not durable settlement. */
+class NetonHttpOutboxTransport(private val client: HttpClient, peers: Map<OutboxHttpRoute, OutboxHttpPeer>,
+    private val attemptLogger: Logger?) : OutboxTransport {
+    constructor(client: HttpClient, peers: Map<OutboxHttpRoute, OutboxHttpPeer>) : this(client, peers, null)
+
     private val peers = peers.toMap()
 
     override suspend fun deliver(event: OutboxEvent): DeliveryReceipt? = exchange(event, lookup = false)
@@ -66,7 +74,45 @@ class NetonHttpOutboxTransport(private val client: HttpClient, peers: Map<Outbox
             headers = headers.set("traceparent", "00-${attempt.traceId}-${attempt.spanId}-00")
         }
         val request = HttpClientRequest(HttpClientMethod.Post, url, headers, HttpClientBody.Json(Json.encodeToString(event)))
-        return withOutboxHttpAttempt(attempt) { readReceipt(request) }
+        return withOutboxHttpAttempt(attempt) {
+            val logger = if (lookup) null else attemptLogger?.takeIf {
+                runCatching { it.isEnabled(LogLevel.DEBUG) }.getOrDefault(false)
+            }
+            if (logger == null) readReceipt(request) else observedDelivery(logger, attempt, request, event.identity)
+        }
+    }
+
+    private enum class Outcome { MATCHED, MISMATCHED, NO_VALID_RESPONSE, TIMEOUT, CANCELLED, ERROR }
+
+    private suspend fun observedDelivery(logger: Logger, attempt: OutboxHttpAttempt?, request: HttpClientRequest,
+        expected: DeliveryIdentity): DeliveryReceipt? {
+        val started = TimeSource.Monotonic.markNow()
+        var outcome = Outcome.ERROR
+        try {
+            val receipt = readReceipt(request)
+            outcome = when {
+                receipt == null -> Outcome.NO_VALID_RESPONSE
+                receipt.confirmsHandoff(expected) -> Outcome.MATCHED
+                else -> Outcome.MISMATCHED
+            }
+            return receipt
+        } catch (failure: TimeoutCancellationException) {
+            outcome = Outcome.TIMEOUT
+            throw failure
+        } catch (failure: CancellationException) {
+            outcome = Outcome.CANCELLED
+            throw failure
+        } finally {
+            runCatching {
+                val fields = mutableMapOf<String, Any?>("outcome" to outcome.name,
+                    "durationMillis" to started.elapsedNow().inWholeMilliseconds)
+                if (attempt != null) {
+                    fields["traceId"] = attempt.traceId
+                    fields["spanId"] = attempt.spanId
+                }
+                logger.debug("durable.outbox.http.attempt", fields)
+            }
+        }
     }
 
     private suspend fun readReceipt(request: HttpClientRequest): DeliveryReceipt? {

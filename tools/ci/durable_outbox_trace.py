@@ -12,6 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from durable_dc03 import database, expect, start, stop
+from saga_recovery_capacity import process_log
 
 
 TRACE = "4bf92f3577b34da6a3ce929d0e0e4736"
@@ -90,6 +91,10 @@ def run(binary):
                             raise AssertionError("sender was not killed while the receipt was held")
                         self.close_connection = True
                         return
+                    if attempt == 5:
+                        incorrect = json.loads(ack)
+                        incorrect["identity"]["target"] = "wrong-target"
+                        ack = json.dumps(incorrect, separators=(",", ":")).encode()
                     self.send_response(200)
                     self.send_header("Content-Type", "application/json")
                     self.send_header("Content-Length", str(len(ack)))
@@ -134,6 +139,10 @@ def run(binary):
             assert match[2] not in (PARENT, "0" * 16)
             return match[2]
 
+        def attempt_logs(process):
+            return [(outcome, trace, span) for outcome, _, trace, span in re.findall(
+                r"^OUTBOX_ATTEMPT_END (\w+) (\d+) (\S+) (\S+)$", process_log(process.pid), re.MULTILINE)]
+
         def delivered(operation, attempts, receipt):
             deadline = time.monotonic() + 12
             while time.monotonic() < deadline:
@@ -153,6 +162,7 @@ def run(binary):
         second, trace_two, committed = observed(2)
         expect(second, first)
         expect(receiver_sql("SELECT balance,applies FROM ledger"), "7|1")
+        expect(attempt_logs(proc), [("NO_VALID_RESPONSE", TRACE, trace_span(trace_one))])
         retry_operation, retry_span = submit(port, payload, OTHER)
         expect(retry_operation, operation)
         assert origin_span not in (retry_span, PARENT)
@@ -181,6 +191,7 @@ def run(binary):
             FROM trace_fixture_attempt;
         """), ",".join(f"{TRACE}/{span}/{committed}" for span in spans[1:]))
         delivered(operation, 3, committed)
+        expect(attempt_logs(proc), [("MATCHED", TRACE, spans[2])])
         expect(receiver_sql("SELECT balance,applies FROM ledger"), "7|1")
 
         stop(proc)
@@ -198,7 +209,7 @@ def run(binary):
             FOR EACH ROW WHEN (OLD.delivery_state = 'LEASED' AND NEW.delivery_state = 'HANDED_OFF')
             EXECUTE FUNCTION trace_fixture_reject_first_finish();
         """)
-        _, port = sender(False, fail_observer=True)
+        proc, port = sender(False, fail_observer=True)
         unrelated, other_origin_span = submit(port, json.dumps({"key": "opt-out", "deadline": deadline}), OTHER)
         fourth, missing, untraced_receipt = observed(4)
         expect(missing, None)
@@ -207,7 +218,16 @@ def run(binary):
         expect(fifth, fourth)
         expect(missing, None)
         expect(recovered_untraced, untraced_receipt)
-        delivered(unrelated, 2, untraced_receipt)
+        sixth, missing, recovered_untraced = observed(6)
+        expect(sixth, fourth)
+        expect(missing, None)
+        expect(recovered_untraced, untraced_receipt)
+        delivered(unrelated, 3, untraced_receipt)
+        other_spans = sender_sql("""
+            SELECT string_agg(span_id,',' ORDER BY seq) FROM trace_fixture_sender_attempt WHERE trace_id=:'id';
+        """, id=OTHER).split(",")
+        expect(len(set(other_spans)), 3)
+        expect(attempt_logs(proc), list(zip(("MATCHED", "MISMATCHED", "MATCHED"), (OTHER,) * 3, other_spans)))
         expect(sender_sql("SELECT last_value FROM trace_fixture_finish_attempt;"), "2")
         expect(sender_sql("""
             SELECT trace_id,parent_span_id FROM trace_fixture_sender_attempt ORDER BY seq DESC LIMIT 1;
@@ -216,8 +236,8 @@ def run(binary):
             SELECT (trace_id <> :'foreign'),parent_span_id IS NULL FROM trace_fixture_attempt ORDER BY seq DESC LIMIT 1
         """, foreign=OTHER), "t|t")
         expect(receiver_sql("SELECT balance,applies FROM ledger"), "14|2")
-        expect(count, 5)
-    print("N12-05 Outbox trace PASS: stable wire and trace, retry spans, restart, opt-out and observer failure recovery")
+        expect(count, 6)
+    print("N12-05 Outbox trace PASS: stable trace, restart, opt-out, classified attempt logs and observer failure recovery")
 
 
 if __name__ == "__main__":

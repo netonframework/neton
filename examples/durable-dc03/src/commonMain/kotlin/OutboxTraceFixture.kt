@@ -27,7 +27,11 @@ import neton.http.client.HttpClientRequest
 import neton.http.client.create
 import neton.http.diagnostics.currentHttpTrace
 import neton.http.diagnostics.httpTraceContext
+import neton.logging.Fields
 import neton.logging.LogContext
+import neton.logging.LogLevel
+import neton.logging.Logger
+import neton.logging.defaultLoggerFactory
 import kotlinx.coroutines.currentCoroutineContext
 import neton.http.http
 import neton.routing.get
@@ -63,8 +67,19 @@ internal fun outboxTraceFixture(args: Array<String>, role: String, port: Int, au
                         client.stream(request).collect { emit(it) }
                     }
                 }
+                val attemptLogger = object : Logger by defaultLoggerFactory().get("dc03.outbox.fixture") {
+                    override fun isEnabled(level: LogLevel) = level == LogLevel.DEBUG
+
+                    override fun debug(msg: String, fields: Fields) {
+                        check(msg == "durable.outbox.http.attempt")
+                        check(fields.keys == setOf("outcome", "durationMillis", "traceId", "spanId"))
+                        println("OUTBOX_ATTEMPT_END ${fields["outcome"]} ${fields["durationMillis"]} " +
+                            "${fields["traceId"]} ${fields["spanId"]}")
+                        if (fields["outcome"] == "MISMATCHED") error("fixture attempt logger failed")
+                    }
+                }
                 val transport = NetonHttpOutboxTransport(instrumented, mapOf(OutboxHttpRoute("notifications", "ledger") to
-                    OutboxHttpPeer(peer, auth, propagateDeliveryTrace = getEnv("DC03_TRACE_PROPAGATE") == "1")))
+                    OutboxHttpPeer(peer, auth, propagateDeliveryTrace = getEnv("DC03_TRACE_PROPAGATE") == "1")), attemptLogger)
                 relay = CoroutineScope(Dispatchers.Default).launch {
                     OutboxDispatcher(db, writer, transport, concurrency = 1, pollMillis = 25, sendMillis = 5_000,
                         leaseMillis = 6_000, initialBackoffMillis = 100, maxBackoffMillis = 100,
