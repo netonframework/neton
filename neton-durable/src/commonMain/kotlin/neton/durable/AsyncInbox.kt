@@ -45,7 +45,7 @@ class AsyncInbox(private val db: DbContext, private val scope: InboxScope,
 
     private val where = "namespace=:ns AND tenant=:tenant AND source_id=:src AND target_id=:dst"
     private class HandlerRejection(val rejection: AsyncInboxRejected) : Exception()
-    private class RejectionClaimExpired : Exception()
+    private class DecisionClaimExpired : Exception()
 
     /**
      * Run a lifecycle-owned worker, with bounded backoff on unexpected transaction failures.
@@ -171,11 +171,12 @@ class AsyncInbox(private val db: DbContext, private val scope: InboxScope,
         } ?: return false
         val key = mapOf("rid" to claim.string("rid"), "token" to claim.string("token"))
         val owns = "receipt_id=CAST(:rid AS uuid) AND owner_token=CAST(:token AS uuid) AND result IS NULL AND rejection IS NULL"
+        val live = "$owns AND owner_until>clock_timestamp()"
         return try {
             db.transaction {
                 inboxAdmission(scope, InboxProfile.ASYNC)
                 if (fetchAll("SELECT 1 FROM nd_async_inbox WHERE $owns FOR NO KEY UPDATE", key).isEmpty()) return@transaction false
-                val row = fetchAll("SELECT message_id,invocation_id,digest,payload FROM nd_async_inbox WHERE $owns AND owner_until>clock_timestamp()",
+                val row = fetchAll("SELECT message_id,invocation_id,digest,payload FROM nd_async_inbox WHERE $live",
                     key).singleOrNull() ?: return@transaction false
                 val identity = identity(row)
                 val result = try {
@@ -185,16 +186,18 @@ class AsyncInbox(private val db: DbContext, private val scope: InboxScope,
                 }
                 requireInline(result)
                 terminalSink?.enqueue(this, AsyncInboxReceipt(identity, claim.string("rid"), AsyncInboxState.SUCCEEDED, result))
-                check(execute("UPDATE nd_async_inbox SET result=:result,owner_token=NULL,owner_until=NULL WHERE $owns",
-                    key + ("result" to result)) == 1L)
+                val updated = execute("UPDATE nd_async_inbox SET result=:result,owner_token=NULL,owner_until=NULL WHERE $live",
+                    key + ("result" to result))
+                if (updated != 1L) throw DecisionClaimExpired()
                 true
             }
+        } catch (_: DecisionClaimExpired) {
+            false
         } catch (failed: HandlerRejection) {
             // The effect transaction has unwound; never persist FAILED in that transaction.
             try { db.transaction {
                 inboxAdmission(scope, InboxProfile.ASYNC)
                 if (fetchAll("SELECT 1 FROM nd_async_inbox WHERE $owns FOR NO KEY UPDATE", key).isEmpty()) return@transaction false
-                val live = "$owns AND owner_until>clock_timestamp()"
                 if (terminalSink != null) {
                     val row = fetchAll("SELECT message_id,invocation_id,digest FROM nd_async_inbox WHERE $live", key)
                         .singleOrNull() ?: return@transaction false
@@ -203,9 +206,9 @@ class AsyncInbox(private val db: DbContext, private val scope: InboxScope,
                 }
                 val updated = execute("UPDATE nd_async_inbox SET rejection=:code,owner_token=NULL,owner_until=NULL WHERE $live",
                     key + ("code" to failed.rejection.code))
-                if (updated != 1L) throw RejectionClaimExpired()
+                if (updated != 1L) throw DecisionClaimExpired()
                 true
-            } } catch (_: RejectionClaimExpired) { false }
+            } } catch (_: DecisionClaimExpired) { false }
         }
     }
 
