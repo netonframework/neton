@@ -195,6 +195,28 @@ def run(binary):
 
         worker, port = restored_worker()
         mode = "normal"
+
+        def replace_seal(events):
+            restored(f"""
+                BEGIN;
+                DROP TRIGGER nd_restored_outbox_quarantine ON public.nd_outbox_writer;
+                CREATE TRIGGER nd_restored_outbox_quarantine BEFORE {events} ON public.nd_outbox_writer
+                    FOR EACH STATEMENT EXECUTE FUNCTION public.nd_reject_restored_outbox_writer_change();
+                ALTER TABLE public.nd_outbox_writer ENABLE ALWAYS TRIGGER nd_restored_outbox_quarantine;
+                COMMIT;
+            """)
+
+        try:
+            for incomplete in ("INSERT", "INSERT OR UPDATE OF writable OR DELETE OR TRUNCATE"):
+                replace_seal(incomplete)
+                expect(reconcile(port), (200, b"UNKNOWN"))
+                expect(lookups, [])
+                expect(lookup_logs(worker), [])
+                expect(restored("SELECT delivery_state, attempts, receipt_id IS NULL FROM nd_outbox;"), "READY|0|t")
+        finally:
+            replace_seal("INSERT OR UPDATE OR DELETE OR TRUNCATE")
+        print("DC-21 restore seal shape PASS: partial and column-restricted seals cannot reconcile")
+
         with ThreadPoolExecutor(1) as pool:
             with _hold_fixture_lock(restored, "LOCK TABLE nd_outbox_writer IN ROW EXCLUSIVE MODE; SELECT pg_backend_pid();",
                                     "restore lookup writer") as waiting:

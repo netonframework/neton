@@ -79,12 +79,14 @@ internal class DurableTransactionBridge(private val db: DbContext, private val w
             execute("SET LOCAL search_path = pg_catalog, public")
             // A row lock cannot fence trigger DDL. Keep the seal stable until this local transaction commits.
             execute("LOCK TABLE ONLY public.nd_outbox_writer IN SHARE MODE")
+            // pg_trigger.tgtype: BEFORE (2) plus INSERT/DELETE/UPDATE/TRUNCATE (4/8/16/32), statement-level.
             val sealed = fetchAll("""
                 SELECT 1 FROM public.nd_outbox_writer WHERE singleton AND NOT writable
                   AND resource_id=:resource AND generation=:generation
                   AND EXISTS (SELECT 1 FROM pg_catalog.pg_trigger
                     WHERE tgrelid='public.nd_outbox_writer'::regclass AND NOT tgisinternal
                       AND tgname='nd_restored_outbox_quarantine' AND tgenabled='A'
+                      AND tgtype=62 AND tgattr=''::int2vector AND tgqual IS NULL AND tgnargs=0
                       AND tgfoid=to_regprocedure('public.nd_reject_restored_outbox_writer_change()'))
             """.trimIndent(), mapOf("resource" to writer.resourceId, "generation" to writer.generation)).isNotEmpty()
             if (!sealed) throw OutboxWriterUnavailable()

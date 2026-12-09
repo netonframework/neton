@@ -38,7 +38,9 @@ recipient using the original scope, message and invocation identities and reques
 digest. The operation checks quarantine before querying the recipient and again before
 recording evidence. Each local check holds a shared writer-table lock until its
 transaction ends, so writer changes and trigger maintenance cannot interleave with
-settlement. Authorization is rechecked after loading the event, before the remote
+settlement. The seal must be enabled ALWAYS and cover all INSERT, UPDATE,
+DELETE and TRUNCATE statements without a column restriction. A partial seal
+cannot authorize lookup or settlement. Authorization is rechecked after loading the event, before the remote
 lookup, and after acquiring the delivery row lock, before applying evidence.
 The host must supply a fast, cancellable local authorization check;
 do not call another Outbox operation or the network from the check. No database lock is
