@@ -10,7 +10,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
-from durable_dc03 import ROOT, database, expect, request, start
+from durable_dc03 import ROOT, _hold_fixture_lock, database, expect, request, start
 from durable_outbox_copy import wait_for
 
 
@@ -200,7 +200,7 @@ def cutover_single_plan(stack, binary, source, target, src, target_sql, origin, 
     expect(control(importer, "activate-outbox", 1), (200, receipt))
 
 
-def verify_dispatch(binary, migrate=False):
+def verify_dispatch(binary, migrate=False, settle_wait=False):
     with ExitStack() as stack:
         sender_db, src = stack.enter_context(database("outbox_migration" if migrate else "outbox"))
         receiver_db, dst = stack.enter_context(database("receiver"))
@@ -217,6 +217,7 @@ def verify_dispatch(binary, migrate=False):
                        id=target_binding[0])
         send_token, receive_token, evidence_token = (secrets.token_hex(32) for _ in range(3))
         accepted, release = threading.Event(), threading.Event()
+        second_accepted, release_second = threading.Event(), threading.Event()
         mismatch, allow_terminal = threading.Event(), threading.Event()
         held_terminal, release_terminal = threading.Event(), threading.Event()
         wires, receipts = [], []
@@ -241,9 +242,13 @@ def verify_dispatch(binary, migrate=False):
                     receipts.append(json.loads(payload)["receiptId"])
                     if len(wires) == 1:
                         accepted.set()
-                        release.wait(8)
-                        self.close_connection = True
-                        return
+                        expect(release.wait(8), True)
+                        if not settle_wait:
+                            self.close_connection = True
+                            return
+                    elif settle_wait:
+                        second_accepted.set()
+                        expect(release_second.wait(8), True)
                 else:
                     expect(self.path, "/command/query")
                     if status == 200 and migrate and allow_terminal.is_set() and not held_terminal.is_set():
@@ -265,6 +270,7 @@ def verify_dispatch(binary, migrate=False):
         stack.callback(thread.join, 5)
         stack.callback(relay.shutdown)
         stack.callback(release.set)
+        stack.callback(release_second.set)
         stack.callback(release_terminal.set)
 
         def boot_sender(uri=sender_db, binding=None, dispatch=True):
@@ -292,6 +298,32 @@ def verify_dispatch(binary, migrate=False):
             raise AssertionError(f"No durable receipt; dispatch={src('SELECT query_dispatch FROM nd_result_target;')!r}")
         expect(src("SELECT query_dispatch->>'state',query_dispatch->>'attempts' FROM nd_result_target;"), "LEASED|1")
         expect(dst("SELECT balance,applies FROM ledger;"), "0|0")
+        if settle_wait:
+            src("""
+                UPDATE nd_result_target SET query_dispatch=jsonb_set(query_dispatch,'{leaseUntil}',
+                    to_jsonb(floor(extract(epoch FROM clock_timestamp())*1000)::bigint+3000));
+            """)
+            with _hold_fixture_lock(src, "SELECT pg_backend_pid() FROM nd_result_target FOR UPDATE;",
+                                    "QUERY handoff settlement row") as blocked:
+                release.set()
+                blocked(1)
+                expect(src("SELECT (query_dispatch->>'leaseUntil')::bigint>extract(epoch FROM clock_timestamp())*1000 "
+                           "FROM nd_result_target;"), "t")
+                src("SELECT pg_sleep_until(to_timestamp((query_dispatch->>'leaseUntil')::bigint / 1000.0)"
+                    "+interval '1 millisecond') FROM nd_result_target;")
+            if not second_accepted.wait(8):
+                raise AssertionError(f"No original replay: {src('SELECT query_dispatch FROM nd_result_target;')}")
+            expect(src("SELECT query_dispatch->>'state',query_dispatch->>'attempts' FROM nd_result_target;"), "LEASED|2")
+            expect(wires, [wires[0], wires[0]])
+            expect(receipts, [receipts[0], receipts[0]])
+            release_second.set()
+            wait_for(lambda: src("SELECT query_dispatch->>'state',query_dispatch->>'attempts' FROM nd_result_target;"),
+                     lambda value: value == "HANDED_OFF|2", "only the fresh QUERY claim confirms handoff")
+            _, receiver_port = boot_receiver(worker=True)
+            wait_for(lambda: dst("SELECT balance,applies FROM ledger;"), lambda value: value == "7|1",
+                     "QUERY replay has one business effect")
+            print("DC-05/DC-30 QUERY settlement PASS: lock wait crossed lease; fresh original replay confirms once")
+            return
         sender.kill()
         sender.wait(timeout=5)
         release.set()
@@ -375,3 +407,4 @@ if __name__ == "__main__":
     verify_intent(executable)
     verify_dispatch(executable)
     verify_dispatch(executable, migrate=True)
+    verify_dispatch(executable, settle_wait=True)

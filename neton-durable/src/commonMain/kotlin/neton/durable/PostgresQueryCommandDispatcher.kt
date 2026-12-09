@@ -98,7 +98,7 @@ class PostgresQueryCommandDispatcher(private val db: DbContext, private val scop
         val receipt = if (remaining > 0) withTimeoutOrNull(remaining) { row.withTrace { transport.deliver(command) } } else null
         val attempts = row.int("attempts")
         val cap = (250L shl (attempts - 1)).coerceAtMost(5_000)
-        bridge.settleEvidence {
+        settleOwned(key) {
             execute("""
                 UPDATE nd_result_target t SET query_dispatch=jsonb_strip_nulls(jsonb_build_object(
                     'state',CASE WHEN CAST(:receipt AS text) IS NOT NULL THEN 'HANDED_OFF'
@@ -161,7 +161,7 @@ class PostgresQueryCommandDispatcher(private val db: DbContext, private val scop
         if (receipt != null && receipt.receiptId == row.string("receipt_id") && receipt.state != AsyncInboxState.RECEIVED) {
             results.settlePolled(row.string("id"), InboxResultTarget(command.identity, command.acceptUntil), receipt, row.string("token"))
         }
-        bridge.settleEvidence {
+        settleOwned(key) {
             execute("""
                 UPDATE nd_result_target t SET query_dispatch=(t.query_dispatch-'token'-'leaseUntil')||jsonb_build_object(
                     'nextPollAt',$now+CAST(:delay AS bigint))
@@ -171,6 +171,15 @@ class PostgresQueryCommandDispatcher(private val db: DbContext, private val scop
             """.trimIndent(), key + ("delay" to Random.nextLong(500, 1001)))
         }
         return true
+    }
+
+    private suspend fun settleOwned(key: Map<String, Any>, write: suspend DbContext.() -> Unit) {
+        bridge.settleEvidence {
+            // A lock wait can outlast the lease. Evaluate the write deadline in a new statement.
+            if (fetchAll("SELECT 1 FROM nd_result_target t WHERE $owned FOR UPDATE", key).isEmpty())
+                return@settleEvidence
+            write()
+        }
     }
 
     private suspend fun <T> Row.withTrace(work: suspend () -> T): T {
