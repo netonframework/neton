@@ -30,6 +30,7 @@ class CompensationBackoff(private val baseMillis: Int, private val capMillis: In
  * Callbacks run inside the same database transaction and must not perform external I/O.
  */
 class CompensationStore(private val db: DbContext) {
+    private class FinishFenced : Exception()
     init { require(db.dialect is PostgresDialect) }
 
     /** Register in the transaction that enqueues the immutable compensation command. */
@@ -153,7 +154,7 @@ class CompensationStore(private val db: DbContext) {
     ): CompensationFinish {
         require(retryDelayMillis >= 0)
         check(!db.inTransaction())
-        return db.transaction {
+        return try { db.transaction {
             val id = claim.id
             val row = lock(id)
             if (row.retired || row.state != "LEASED" || row.generation != claim.generation || !unexpired(id) || drainExpired(id)) {
@@ -162,22 +163,34 @@ class CompensationStore(private val db: DbContext) {
             when {
                 confirmed -> {
                     onHandoff()
-                    setState(id, "HANDED_OFF")
+                    finishOwned(claim, "HANDED_OFF")
                     CompensationFinish.HANDED_OFF
                 }
                 row.generation == row.max -> {
-                    attention(id, row.generation, "DELIVERY_UNCONFIRMED", onAttention)
+                    onAttention()
+                    finishOwned(claim, "NEEDS_ATTENTION")
+                    recordAttention(id, row.generation, "DELIVERY_UNCONFIRMED")
                     CompensationFinish.NEEDS_ATTENTION
                 }
                 else -> {
-                    check(execute("""
-                        UPDATE ns_compensation SET state='READY',lease_until=NULL,
-                          next_attempt_at=clock_timestamp()+CAST(:ms AS bigint)*interval '1 millisecond' WHERE id=:id
-                    """.trimIndent(), mapOf("id" to id, "ms" to retryDelayMillis)) == 1L)
+                    finishOwned(claim, "READY", retryDelayMillis)
                     CompensationFinish.RETRY_READY
                 }
             }
-        }
+        } } catch (_: FinishFenced) { CompensationFinish.FENCED }
+    }
+
+    private suspend fun DbContext.finishOwned(claim: CompensationClaim.Acquired, state: String, delay: Int = 0) {
+        if (execute("""
+            UPDATE ns_compensation SET state=:state,lease_until=NULL,
+              next_attempt_at=CASE WHEN CAST(:state AS text)='READY'
+                THEN clock_timestamp()+CAST(:ms AS bigint)*interval '1 millisecond' ELSE next_attempt_at END
+            WHERE id=:id AND NOT retired AND state='LEASED' AND generation=:gen AND lease_until>clock_timestamp()
+              AND NOT EXISTS(SELECT 1 FROM ns_compensation_drain WHERE id=:id AND deadline<=clock_timestamp())
+              AND NOT EXISTS(SELECT 1 FROM ns_saga_compensation_member m JOIN ns_saga_snapshot s USING(saga_id)
+                  WHERE m.command_id=:id AND s.phase='DRAINING' AND s.deadline<=clock_timestamp())
+        """.trimIndent(), mapOf("id" to claim.id, "gen" to claim.generation, "state" to state, "ms" to delay)) != 1L)
+            throw FinishFenced()
     }
 
     /** Serialize a business-result writer with retirement, before writing the result Inbox. */
@@ -396,6 +409,10 @@ class CompensationStore(private val db: DbContext) {
     private suspend fun DbContext.attention(id: String, generation: Int, reason: String, effect: suspend DbContext.() -> Unit) {
         effect()
         setState(id, "NEEDS_ATTENTION")
+        recordAttention(id, generation, reason)
+    }
+
+    private suspend fun DbContext.recordAttention(id: String, generation: Int, reason: String) {
         check(execute("INSERT INTO ns_compensation_audit(id,generation,event,reason) VALUES(:id,:gen,'NEEDS_ATTENTION',:reason)",
             mapOf("id" to id, "gen" to generation, "reason" to reason)) == 1L)
     }

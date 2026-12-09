@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from durable_dc03 import database, expect, hold_table, request, start
+from durable_dc03 import _hold_fixture_lock, database, expect, hold_table, request, start
 
 
 def run(binary, scenario):
@@ -26,7 +26,7 @@ def run(binary, scenario):
                   {"reserve:command", "charge:command"} if scenario == "forward-loss" else
                   {"release:command"} if scenario in ("recovery", "schedule", "transfer", "migration") else set())
         held_ack, resume_ack = threading.Event(), threading.Event()
-        hold_release = scenario in ("takeover", "expired", "schedule", "deadline-race")
+        hold_release = scenario in ("takeover", "expired", "schedule", "deadline-race", "finish-expiry")
         attempts = {"exhaustion": 2, "expired": 1, "recovery": 1, "migration": 1}.get(scenario, 8)
 
         def state():
@@ -114,7 +114,7 @@ def run(binary, scenario):
                 services[role] = start(stack, binary, role, stores[role][0], token, saga_urls=urls,
                                        attempts=attempts, operator=operator if role == "coordinator" else None,
                                        auto=auto, renew=hold_release or scenario == "migration",
-                                       scheduled=scenario in ("schedule", "transfer", "migration", "deadline-race"),
+                                       scheduled=scenario in ("schedule", "transfer", "migration", "deadline-race", "finish-expiry"),
                                        control=control)
 
         def crash_and_restart(auto=False):
@@ -446,6 +446,35 @@ def run(binary, scenario):
             expect(stock(), "t|0")
             print("Saga exhaustion PASS: bounded by persisted attempts; pending responsibility and single audit survive restart")
             return
+        if scenario == "finish-expiry":
+            port = services["coordinator"][1]
+            command = f"{saga}:release:command"
+            with ThreadPoolExecutor(1) as pool:
+                pending = pool.submit(request, port, "/saga/dispatch", command, token)
+                try:
+                    expect(held_ack.wait(7), True)
+                    expect(stock(), "f|1")
+                    expect(coordinator_sql(lease), "LEASED|1")
+                    coordinator_sql("UPDATE ns_compensation SET lease_until=clock_timestamp()+interval '2 seconds';")
+                    with _hold_fixture_lock(coordinator_sql, """
+                        LOCK TABLE saga_queue IN ACCESS EXCLUSIVE MODE; SELECT pg_backend_pid();
+                    """.strip(), "compensation handoff callback") as blocked:
+                        resume_ack.set()
+                        blocked(1)
+                        coordinator_sql("SELECT pg_sleep_until(lease_until+interval '1 millisecond') FROM ns_compensation;")
+                    expect(pending.result(timeout=8), (200, b"FENCED"))
+                finally:
+                    resume_ack.set()
+            expect(coordinator_sql(lease), "LEASED|1")
+            expect(stored_receipt("coordinator", "release:command"), "")
+            dispatch("coordinator", "release:command")
+            expect(coordinator_sql(lease), "HANDED_OFF|2")
+            expect(stored_receipt("coordinator", "release:command"), json.loads(seen[command][0][1])["receiptId"])
+            expect(deliveries[command], 1)
+            expect(len(queried[command]), 1)
+            expect(stock(), "f|1")
+            print("Saga final compensation fence PASS: late local handoff rolls back; next generation reconciles without resend")
+            return
         if scenario == "deadline-race":
             port = services["coordinator"][1]
             command = f"{saga}:release:command"
@@ -592,5 +621,5 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("binary", type=Path)
     binary = parser.parse_args().binary.resolve(strict=True)
-    for scenario in ("forward-loss", "replay", "exhaustion", "takeover", "expired", "deadline-race", "recovery", "schedule", "transfer", "migration"):
+    for scenario in ("forward-loss", "replay", "exhaustion", "takeover", "expired", "deadline-race", "finish-expiry", "recovery", "schedule", "transfer", "migration"):
         run(binary, scenario)
