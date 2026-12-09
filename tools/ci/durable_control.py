@@ -190,10 +190,33 @@ def run(binary):
         expect(call("command", restore), (200, restored))
         expect(call("command", dict(restore, action="cancel")), (409, b"ID_CONFLICT"))
         expect(sql("SELECT count(*) FROM nd_timer WHERE state='SCHEDULED';"), "1")
+        recovered_owner = dict(owner_after_cancel, generation=owner_after_cancel["generation"] + 1)
+        for command_id, lock in (
+            ("revoked-before-decision", "LOCK TABLE nd_management_command IN ACCESS EXCLUSIVE MODE; SELECT pg_backend_pid();"),
+            ("revoked-after-decision", "SELECT pg_backend_pid() FROM command_commit_gate WHERE id=1 FOR UPDATE;"),
+        ):
+            revoked = dict(cancel, id=command_id, owner=recovered_owner)
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                with _hold_fixture_lock(sql, lock, command_id) as blocked:
+                    pending = pool.submit(call, "command", revoked, other)
+                    blocked(1)
+                    sql("UPDATE fixture_operator SET allowed=false;")
+                expect(pending.result(timeout=8), (403, b"FORBIDDEN"))
+            expect(timer_state(recovered_owner).split("|")[0], "SCHEDULED")
+            expect(sql("SELECT count(*) FROM nd_management_audit;"), "3")
+            sql("UPDATE fixture_operator SET allowed=true;")
+            expect(call("lookup", revoked), (404, b"UNKNOWN"))
         sql("UPDATE fixture_operator SET allowed=false;")
         expect(call("lookup", cancel), (403, b"FORBIDDEN"))
         expect(call("command", conflict), (403, b"FORBIDDEN"))
         expect(sql("SELECT count(*) FROM nd_management_audit;"), "3")
+        sql("UPDATE fixture_operator SET allowed=true;")
+        resumed = call("command", revoked)
+        expect(resumed[0], 200)
+        expect(call("command", revoked), resumed)
+        expect(timer_state(recovered_owner).split("|")[0], "CANCELLED")
+        expect(sql("SELECT count(*) FROM nd_management_audit;"), "4")
+        print("DC-36 authorization PASS: revocation rolls back the action and audit; a newly authorized retry commits once")
         print("DC-31/DC-36 PASS: first-command concurrency, one audit, durable conflict replay and reauthorization")
         print("DC-32/DC-37 PASS: owner fence, renewal, reclaim and generation reuse; rollback before fire commit and restart")
 

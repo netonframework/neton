@@ -18,8 +18,9 @@ class DurableCommands(private val db: DbContext, private val scope: String) {
     init { require(db.dialect is PostgresDialect && scope.length in 1..128) }
 
     /**
-     * Only return CONFLICT for a definitive business decision. If authorization is lost during
-     * execution, withhold the response; this does not roll back an already committed decision.
+     * Only return CONFLICT for a definitive business decision. [authorize] must be bounded and
+     * side-effect-free: it is also checked in the transaction, after acquiring the key and after
+     * the local decision. A later denial withholds the response, not an already committed decision.
      */
     suspend fun execute(actor: String, commandId: String, digest: String, authorize: suspend () -> Boolean,
         decide: suspend DbContext.() -> CommandDecision): CommandReceipt =
@@ -28,12 +29,18 @@ class DurableCommands(private val db: DbContext, private val scope: String) {
     internal suspend fun executeGuarded(actor: String, commandId: String, digest: String, authorize: suspend () -> Boolean,
         fence: suspend DbContext.() -> Unit, decide: suspend DbContext.(String) -> CommandDecision): CommandReceipt {
         val key = preflight(actor, commandId, digest, authorize)
-        return deliverAuthorized(authorize) { commit(key, digest, fence, decide) }
+        return deliverAuthorized(authorize) { commit(key, digest, authorize, fence, decide) }
     }
 
-    private suspend fun commit(key: Map<String, String>, digest: String, fence: suspend DbContext.() -> Unit,
+    private suspend fun commit(key: Map<String, String>, digest: String, authorize: suspend () -> Boolean, fence: suspend DbContext.() -> Unit,
         decide: suspend DbContext.(String) -> CommandDecision): CommandReceipt = db.transaction {
-        execute("SET LOCAL lock_timeout='5s'")
+        val settings = fetchAll("""
+            SELECT current_setting('transaction_isolation') AS isolation,
+                CASE WHEN setting::integer NOT BETWEEN 1 AND 5000
+                    THEN set_config('lock_timeout','5s',true) END AS capped
+            FROM pg_settings WHERE name='lock_timeout'
+        """.trimIndent()).single()
+        check(settings.string("isolation") == "read committed") { "Durable commands require READ COMMITTED" }
         fence()
         val inserted = fetchAll("""
             INSERT INTO nd_management_command(scope,actor,command_id,digest) VALUES (:scope,:actor,:id,:digest)
@@ -41,11 +48,13 @@ class DurableCommands(private val db: DbContext, private val scope: String) {
         """.trimIndent(), key + ("digest" to digest)).singleOrNull()
         if (inserted == null) return@transaction checkNotNull(find(key, digest))
         val receipt = inserted.string("receipt")
+        if (!authorize()) throw CommandDenied()
         val decision = decide(receipt)
         check(execute("UPDATE nd_management_command SET outcome=:outcome WHERE $where AND outcome IS NULL",
             key + ("outcome" to decision.name)) == 1L)
         check(execute("INSERT INTO nd_management_audit(receipt_id,outcome) VALUES (CAST(:receipt AS uuid),:outcome)",
             mapOf("receipt" to receipt, "outcome" to decision.name)) == 1L)
+        if (!authorize()) throw CommandDenied()
         CommandReceipt(receipt, decision)
     }
 
