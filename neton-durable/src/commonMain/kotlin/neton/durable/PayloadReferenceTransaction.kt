@@ -1,0 +1,56 @@
+package neton.durable
+
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
+import neton.database.api.DbContext
+import neton.database.api.DbTransactionBridgeApi
+import neton.database.api.transactionIdentity
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
+
+class PayloadReferencePaused : IllegalStateException("Managed payload reference operations are paused")
+
+/** Enlist one managed payload catalog before taking any application locks. */
+suspend fun <R> DbContext.transaction(catalog: PayloadCatalog, block: suspend DbContext.() -> R): R =
+    catalog.referenceTransaction(this, block)
+
+@OptIn(DbTransactionBridgeApi::class)
+internal class PayloadReferenceTransaction(private val db: DbContext, private val drain: PayloadIoDrain) {
+    suspend fun <R> transaction(context: DbContext, block: suspend DbContext.() -> R): R {
+        check(context === db) { "Payload references require their exact bound DbContext" }
+        if (db.transactionIdentity() != null) {
+            requireEnlisted()
+            return block(db)
+        }
+        check(currentCoroutineContext()[Proof] == null) { "Unexpected payload reference transaction scope" }
+        return db.transaction {
+            check(this === db) { "Payload references require their exact bound DbContext" }
+            val id = checkNotNull(db.transactionIdentity())
+            if (!drain.admitReferenceChange(db)) throw PayloadReferencePaused()
+            val proof = Proof(this@PayloadReferenceTransaction, id)
+            withContext(proof) {
+                proof.owner = checkNotNull(currentCoroutineContext()[Job])
+                try {
+                    block(db)
+                } finally {
+                    proof.owner = null
+                }
+            }
+        }
+    }
+
+    suspend fun requireEnlisted() {
+        val context = currentCoroutineContext()
+        context.ensureActive()
+        val proof = context[Proof]
+        check(proof != null && proof.bridge === this && proof.owner != null && proof.owner === context[Job] &&
+            proof.identity === db.transactionIdentity()) { "Managed payload references require their prepared owner transaction" }
+    }
+
+    private class Proof(val bridge: PayloadReferenceTransaction, val identity: Any) : AbstractCoroutineContextElement(Key) {
+        var owner: Job? = null
+        companion object Key : CoroutineContext.Key<Proof>
+    }
+}

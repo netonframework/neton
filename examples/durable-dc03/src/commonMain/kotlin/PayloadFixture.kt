@@ -3,7 +3,9 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -19,8 +21,10 @@ import neton.durable.PayloadCatalog
 import neton.durable.PayloadIntegrityFailure
 import neton.durable.PayloadIntegrityProblem
 import neton.durable.PayloadLeaseExpired
+import neton.durable.PayloadReferencePaused
 import neton.durable.PayloadUpload
 import neton.durable.PayloadUploadUnavailable
+import neton.durable.transaction
 import neton.http.client.HttpClient
 import neton.http.client.HttpClientBody
 import neton.http.client.HttpClientException
@@ -142,7 +146,7 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
                         }
                     }
                 for (op in listOf("begin", "put", "managed-put", "stage", "attach", "detach", "read", "renew-read",
-                    "read-in-transaction", "prepare-read", "prepare-read-short", "read-prepared", "collect", "sweep")) post("/payload/$op") { ctx ->
+                    "reference-bridge-check", "read-in-transaction", "prepare-read", "prepare-read-short", "read-prepared", "collect", "sweep")) post("/payload/$op") { ctx ->
                     if (ctx.request.headers["Authorization"] != auth) {
                         ctx.response.status = HttpStatus.UNAUTHORIZED
                         ctx.response.text("unauthorized")
@@ -164,15 +168,39 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
                                     storage.write(objectKey, fields[2].encodeToByteArray(), WriteOptions(overwrite = false))
                                 }) "STORED" else null
                             "stage" -> if (catalog.stage(PayloadUpload(key, fields[1]), digest(storage.read(key).decodeToString(throwOnInvalidSequence = true)))) "STAGED" else null
-                            "attach", "detach" -> db.transaction {
-                                val owner = fields[1]
-                                if (fetchAll("SELECT 1 FROM fixture_payload_owner WHERE id=:id FOR UPDATE", mapOf("id" to owner)).isEmpty()) null
-                                else if (op == "attach" && catalog.attach(key, owner)) {
-                                    fetchAll("SELECT id FROM payload_attach_gate WHERE id=1 FOR UPDATE")
-                                    "ATTACHED"
+                            "attach", "detach" -> {
+                                val mutate: suspend DbContext.() -> String? = {
+                                    val owner = fields[1]
+                                    if (fetchAll("SELECT 1 FROM fixture_payload_owner WHERE id=:id FOR UPDATE", mapOf("id" to owner)).isEmpty()) null
+                                    else if (op == "attach" && catalog.attach(key, owner)) {
+                                        fetchAll("SELECT id FROM payload_attach_gate WHERE id=1 FOR UPDATE")
+                                        "ATTACHED"
+                                    } else if (op == "detach" && catalog.detach(key, owner)) "DETACHED"
+                                    else null
                                 }
-                                else if (op == "detach" && catalog.detach(key, owner)) "DETACHED"
-                                else null
+                                if (drainEnabled) db.transaction(catalog, mutate) else db.transaction(mutate)
+                            }
+                            "reference-bridge-check" -> if (!drainEnabled) null else {
+                                val owner = fields[1]
+                                check(runCatching { db.transaction { catalog.attach(key, owner) } }.exceptionOrNull() is IllegalStateException)
+                                check(runCatching { db.transaction { db.transaction(catalog) { false } } }.exceptionOrNull() is IllegalStateException)
+                                val rollback = IllegalStateException("fixture rollback")
+                                check(runCatching {
+                                    db.transaction<Unit>(catalog) {
+                                        coroutineScope {
+                                            async {
+                                                check(runCatching { catalog.attach(key, owner) }.exceptionOrNull() is IllegalStateException)
+                                            }.await()
+                                        }
+                                        transaction(catalog) {
+                                            check(fetchAll("SELECT 1 FROM fixture_payload_owner WHERE id=:id FOR UPDATE",
+                                                mapOf("id" to owner)).isNotEmpty())
+                                            check(catalog.attach(key, owner))
+                                        }
+                                        throw rollback
+                                    }
+                                }.exceptionOrNull() === rollback)
+                                "VERIFIED"
                             }
                             "read-in-transaction" -> db.transaction {
                                 check(fetchAll("SELECT 1 FROM fixture_payload_owner WHERE id=:id FOR UPDATE",
@@ -210,6 +238,7 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
                             "sweep" -> catalog.cleanupBatch(10, 500, ::delete).toString()
                             else -> if (catalog.collect(key, ::delete)) "DELETED" else null
                         } } catch (_: PayloadLeaseExpired) { null }
+                        catch (_: PayloadReferencePaused) { null }
                         catch (_: PayloadUploadUnavailable) {
                             ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
                             ctx.response.text("PAYLOAD_UPLOAD_PAUSED")

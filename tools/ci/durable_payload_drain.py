@@ -7,7 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
 
-from durable_dc03 import ROOT, database, expect, hold_table, request, start, stop
+from durable_dc03 import ROOT, _hold_fixture_lock, database, expect, hold_table, request, start, stop
 from durable_payload import minio
 
 
@@ -34,6 +34,8 @@ def run(binary, config, exists, timeout, reader_first):
         key, token = begin()
         expect(call("managed-put", f"{key}|{token}|original"), (200, b"STORED"))
         expect(call("stage", f"{key}|{token}"), (200, b"STAGED"))
+        expect(call("reference-bridge-check", f"{key}|precut"), (200, b"VERIFIED"))
+        expect(sql("SELECT count(*) FROM nd_payload_ref;"), "0")
         expect(call("attach", f"{key}|owner"), (200, b"ATTACHED"))
         pending, pending_token = begin()
         unused, unused_token = begin()
@@ -48,6 +50,14 @@ def run(binary, config, exists, timeout, reader_first):
         start_args = f"{plan}|{duration}"
 
         with ThreadPoolExecutor(max_workers=3) as pool:
+            with _hold_fixture_lock(sql, "SELECT pg_backend_pid() FROM fixture_payload_owner WHERE id='precut' FOR UPDATE;",
+                                    "payload application owner") as owner_lock:
+                blocked_ref = pool.submit(call, "attach", f"{key}|precut")
+                owner_lock(1)
+                expect(call("io-drain/start", start_args), (409, b"REFUSED"))
+                expect(sql("SELECT count(*) FROM nd_payload_io_drain;"), "0")
+            expect(blocked_ref.result(), (200, b"ATTACHED"))
+            expect(call("detach", f"{key}|precut"), (200, b"DETACHED"))
             with hold_table(sql, "payload_attach_gate") as attaching:
                 reference = pool.submit(call, "attach", f"{key}|precut")
                 attaching(1)

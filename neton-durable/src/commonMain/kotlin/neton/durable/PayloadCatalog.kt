@@ -53,6 +53,7 @@ class PayloadCatalog private constructor(
 
     private val predicate = "tenant=:tenant AND object_key=CAST(:key AS uuid)"
     private val ioDrain = if (ioDrainEnabled) PayloadIoDrain(db, tenant) else null
+    private val references = ioDrain?.let { PayloadReferenceTransaction(db, it) }
     // Old catalog profiles do not require V040.
     private val unboundUpload = "(to_jsonb(nd_payload)->>'multipart_owner') IS NULL"
 
@@ -204,10 +205,13 @@ class PayloadCatalog private constructor(
             execute(update, params) == 1L
         }
 
-    /** Join the owner transaction. The caller must lock the authorized owner before touching the payload. */
+    internal suspend fun <R> referenceTransaction(context: DbContext, block: suspend DbContext.() -> R): R =
+        checkNotNull(references) { "Payload reference transaction requires a managed catalog" }.transaction(context, block)
+
+    /** Lock the authorized owner before touching the payload, inside `db.transaction(catalog)` for a managed catalog. */
     suspend fun attach(objectKey: String, owner: String): Boolean {
         check(db.inTransaction())
-        if (ioDrain?.admitReferenceChange(db) == false) return false
+        references?.requireEnlisted()
         val row = lock(objectKey) ?: return false
         if (row.stringOrNull("multipart_owner") != null) return false
         if (row.string("state") !in setOf("STAGED", "LIVE") || row.integrityProblem() != null) return false
@@ -321,8 +325,8 @@ class PayloadCatalog private constructor(
      */
     suspend fun detach(objectKey: String, owner: String): Boolean {
         check(db.inTransaction())
-        if (ioDrain != null) {
-            if (!ioDrain.admitReferenceChange(db)) return false
+        if (references != null) {
+            references.requireEnlisted()
         } else {
             check(db.fetchAll("SELECT current_setting('transaction_isolation') AS level").single().string("level") == "read committed") {
                 "Payload reference removal requires READ COMMITTED for the cleanup budget"
