@@ -44,6 +44,7 @@ private data class TraceSubmission(val key: String, val deadline: Long)
 internal fun outboxTraceFixture(args: Array<String>, role: String, port: Int, auth: String, db: DbContext) {
     require(role == "outbox" || role == "receiver")
     val peer = getEnv("DC03_TRACE_PEER")
+    val allowWorkerStop = getEnv("DC03_TRACE_ALLOW_STOP") == "1"
     val client = if (role == "outbox") HttpClient.create {} else null
     val writer = OutboxWriter("outbox-fixture", 1)
     val durable = DurableClient(db, OutboxScope("dc03", "local", "orders"), writer)
@@ -81,8 +82,9 @@ internal fun outboxTraceFixture(args: Array<String>, role: String, port: Int, au
                 val transport = NetonHttpOutboxTransport(instrumented, mapOf(OutboxHttpRoute("notifications", "ledger") to
                     OutboxHttpPeer(peer, auth, propagateDeliveryTrace = getEnv("DC03_TRACE_PROPAGATE") == "1")), attemptLogger)
                 relay = CoroutineScope(Dispatchers.Default).launch {
-                    OutboxDispatcher(db, writer, transport, concurrency = 1, pollMillis = 25, sendMillis = 5_000,
-                        leaseMillis = 6_000, initialBackoffMillis = 100, maxBackoffMillis = 100,
+                    OutboxDispatcher(db, writer, transport, concurrency = 1, pollMillis = 25,
+                        sendMillis = if (allowWorkerStop) 20_000 else 5_000,
+                        leaseMillis = if (allowWorkerStop) 30_000 else 6_000, initialBackoffMillis = 100, maxBackoffMillis = 100,
                         onWorkerFailure = {
                             check(getEnv("DC03_TRACE_FAIL_OBSERVER") != "1") { "fixture observer failed" }
                         }).run()
@@ -90,6 +92,14 @@ internal fun outboxTraceFixture(args: Array<String>, role: String, port: Int, au
             }
             routing {
                 get("/ready") { it.response.text(role) }
+                if (role == "outbox" && allowWorkerStop) post("/trace-stop-worker") { ctx ->
+                    if (ctx.request.headers["Authorization"] != auth) {
+                        ctx.response.status = HttpStatus.UNAUTHORIZED
+                        return@post ctx.response.text("UNAUTHORIZED")
+                    }
+                    checkNotNull(relay).cancelAndJoin()
+                    ctx.response.text("STOPPED")
+                }
                 if (role == "outbox") post("/trace-submit") { ctx ->
                     if (ctx.request.headers["Authorization"] != auth) {
                         ctx.response.status = HttpStatus.UNAUTHORIZED
