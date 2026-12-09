@@ -45,7 +45,7 @@ import neton.saga.SagaSnapshotTransfer
 import neton.saga.WholeSagaSnapshotHandoff
 import neton.saga.RecoveryQueueLane
 import neton.saga.RecoveryQueuePause
-import neton.saga.RecoveryQueueProfile
+import neton.saga.RecoveryQueueUsage
 import neton.saga.RecoveryQueueTurn
 import neton.saga.PostgresRecoveryQueueGate
 import neton.saga.RecoveryQueueGateBusy
@@ -83,7 +83,6 @@ internal class HttpSaga(private val db: DbContext, private val role: String, pri
     private val backoff = CompensationBackoff(2_000, 30_000)
     private val queueBound = getEnv("DC03_SAGA_QUEUE_BOUND")?.toInt() ?: 4096
     private val reserve = getEnv("DC03_SAGA_RECOVERY_RESERVE")?.toInt() ?: 128
-    private val queueProfile = RecoveryQueueProfile(queueBound, reserve, reserve)
     private val queueGate = PostgresRecoveryQueueGate("dc03:checkout", queueBound, reserve, reserve)
     private val queueTurn = RecoveryQueueTurn()
     private val acceptPayment = role == "payment" && getEnv("DC03_SAGA_ACCEPT_PAYMENT") == "1"
@@ -102,30 +101,27 @@ internal class HttpSaga(private val db: DbContext, private val role: String, pri
 
     private suspend fun DbContext.reserveQueueSlots(lanes: List<RecoveryQueueLane>) {
         if (lanes.isEmpty()) return
-        val compatible = try {
-            queueGate.enter(this)
+        val denial = try {
+            queueGate.checkAdmission(this, lanes) { bound ->
+                val counts = IntArray(RecoveryQueueLane.entries.size)
+                fetchAll("""
+                    SELECT lane,CAST(count(*) AS integer) AS used
+                    FROM (SELECT $laneSql AS lane FROM saga_queue q WHERE q.receipt IS NULL LIMIT :bound) q
+                    GROUP BY lane
+                """.trimIndent(), mapOf("bound" to bound)).forEach {
+                    counts[RecoveryQueueLane.valueOf(it.string("lane")).ordinal] = it.int("used")
+                }
+                RecoveryQueueUsage(counts[RecoveryQueueLane.NORMAL.ordinal], counts[RecoveryQueueLane.COMPENSATION.ordinal],
+                    counts[RecoveryQueueLane.RESULT.ordinal])
+            }
         } catch (_: RecoveryQueueGateBusy) {
             throw CheckoutRecoveryQueueUnavailable(RecoveryQueuePause.GATE_BUSY, lanes.first())
         }
-        if (!compatible) throw CheckoutRecoveryQueueUnavailable(RecoveryQueuePause.PROFILE_MISMATCH, lanes.first())
-        val counts = IntArray(RecoveryQueueLane.entries.size)
-        fetchAll("""
-            SELECT lane,CAST(count(*) AS integer) AS used
-            FROM (SELECT $laneSql AS lane FROM saga_queue q WHERE q.receipt IS NULL LIMIT :bound) q
-            GROUP BY lane
-        """.trimIndent(), mapOf("bound" to queueBound)).forEach {
-            counts[RecoveryQueueLane.valueOf(it.string("lane")).ordinal] = it.int("used")
-        }
-        for (lane in lanes) {
-            val pause = queueProfile.admit(lane, counts[RecoveryQueueLane.NORMAL.ordinal],
-                counts[RecoveryQueueLane.COMPENSATION.ordinal], counts[RecoveryQueueLane.RESULT.ordinal])
-            if (pause != null) {
-                if (pause == RecoveryQueuePause.PHYSICAL_BOUND) {
-                    println("DC18_QUEUE_PAUSED reason=PHYSICAL_BOUND role=$role lane=$lane maxPending=$queueBound")
-                }
-                throw CheckoutRecoveryQueueUnavailable(pause, lane)
+        if (denial != null) {
+            if (denial.reason == RecoveryQueuePause.PHYSICAL_BOUND) {
+                println("DC18_QUEUE_PAUSED reason=PHYSICAL_BOUND role=$role lane=${denial.lane} maxPending=$queueBound")
             }
-            counts[lane.ordinal]++
+            throw CheckoutRecoveryQueueUnavailable(denial.reason, denial.lane)
         }
     }
 

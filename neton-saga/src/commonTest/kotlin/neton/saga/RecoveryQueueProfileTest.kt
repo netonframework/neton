@@ -22,6 +22,19 @@ class RecoveryQueueProfileTest {
     }
 
     @Test
+    fun batchChecksAllSlotsAndDoesNotMutateTheObservedUsage() {
+        val profile = RecoveryQueueProfile(4, 1, 1)
+        val (normal, compensation, result) = RecoveryQueueLane.entries
+        val usage = RecoveryQueueUsage(2, 0, 0)
+        assertEquals(RecoveryQueueDenial(compensation, RecoveryQueuePause.LANE_RESERVATION),
+            profile.checkBatch(listOf(compensation, compensation), usage))
+        assertEquals(RecoveryQueueDenial(normal, RecoveryQueuePause.PHYSICAL_BOUND),
+            profile.checkBatch(listOf(compensation, result, normal), usage))
+        assertNull(profile.checkBatch(listOf(compensation, result), usage))
+        assertNull(profile.checkBatch(listOf(result, compensation), usage))
+    }
+
+    @Test
     fun failingLowKeyAndContinuouslyBusyLanesDoNotStarveOtherWork() = runBlocking {
         val selector = RecoveryQueueTurn()
         val eligible = mapOf(

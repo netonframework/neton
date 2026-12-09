@@ -11,6 +11,12 @@ enum class RecoveryQueueLane { NORMAL, COMPENSATION, RESULT }
 
 enum class RecoveryQueuePause { NORMAL_LIMIT, LANE_RESERVATION, PHYSICAL_BOUND, PROFILE_MISMATCH, GATE_BUSY }
 
+data class RecoveryQueueUsage(val normal: Int, val compensation: Int, val result: Int) {
+    init { require(normal >= 0 && compensation >= 0 && result >= 0) }
+}
+
+data class RecoveryQueueDenial(val lane: RecoveryQueueLane, val reason: RecoveryQueuePause)
+
 /** PostgreSQL has aborted the transaction. Roll it back before retrying admission. */
 class RecoveryQueueGateBusy(cause: Throwable) : IllegalStateException("Recovery queue gate is busy", cause)
 
@@ -44,6 +50,16 @@ class RecoveryQueueProfile(
         return if (free > reserved) null else if (lane == RecoveryQueueLane.NORMAL)
             RecoveryQueuePause.NORMAL_LIMIT else RecoveryQueuePause.LANE_RESERVATION
     }
+
+    internal fun checkBatch(lanes: List<RecoveryQueueLane>, usage: RecoveryQueueUsage): RecoveryQueueDenial? {
+        val counts = intArrayOf(usage.normal, usage.compensation, usage.result)
+        for (lane in lanes) {
+            val pause = admit(lane, counts[0], counts[1], counts[2])
+            if (pause != null) return RecoveryQueueDenial(lane, pause)
+            counts[lane.ordinal]++
+        }
+        return null
+    }
 }
 
 /**
@@ -52,9 +68,21 @@ class RecoveryQueueProfile(
  */
 class PostgresRecoveryQueueGate(private val scope: String, private val physical: Int,
     private val compensationReserve: Int, private val resultReserve: Int) {
-    init {
-        require(scope.length in 1..128 && '\u0000' !in scope)
-        require(compensationReserve > 0 && resultReserve > 0 && physical.toLong() > compensationReserve.toLong() + resultReserve)
+    private val profile = RecoveryQueueProfile(physical, compensationReserve, resultReserve)
+
+    init { require(scope.length in 1..128 && '\u0000' !in scope) }
+
+    /**
+     * Checks the whole batch under the transaction gate. [pending] counts pending rows in the
+     * same queue/transaction, scanning at most the supplied physical limit. Null authorizes this
+     * batch to be written once, in [tx] before it commits; it does not create a durable reservation.
+     * A gate-lock error aborts the owner transaction and must propagate out of it.
+     */
+    suspend fun checkAdmission(tx: DbContext, lanes: List<RecoveryQueueLane>,
+        pending: suspend DbContext.(limit: Int) -> RecoveryQueueUsage): RecoveryQueueDenial? {
+        val first = lanes.firstOrNull() ?: return null
+        if (!enter(tx)) return RecoveryQueueDenial(first, RecoveryQueuePause.PROFILE_MISMATCH)
+        return profile.checkBatch(lanes, tx.pending(physical))
     }
 
     /** Binds on first committed use. Propagate [RecoveryQueueGateBusy] out of the owner transaction. */
