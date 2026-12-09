@@ -1,6 +1,6 @@
 # Brokered external multipart payloads
 
-Apply V038 and V040 before using this profile. Use a dedicated tenant, a private,
+Apply V038, V040 and V041 before using this profile. Use a dedicated tenant, a private,
 unversioned MinIO bucket with no lifecycle or other writers, and a borrowed HTTP
 client and network path that do not replay mutations or follow redirects. Stop
 older catalog workers for that tenant before enabling the broker. Keep the
@@ -12,8 +12,14 @@ Create the broker with `PayloadCatalog.multipart` and the S3 operator's
 `S3MultipartStorage` interface. Authenticate the owner and authorize the tenant
 in the application before passing the owner to the broker. Return only the
 catalog key/token to the client, not credentials, signed URLs, or the MinIO
-upload ID. Parts go through the broker (up to four 8 MiB parts). Use the
-returned ETags when completing, then stage with the expected SHA-256. Call
+upload ID. Parts go through the broker (up to four 8 MiB parts). Completion
+requires the latest persisted ETag for each selected part and at least 5 MiB
+for every selected part except the last. Invalid manifests leave the upload
+open without calling MinIO. Stop old writers before applying V041. It does
+not reconstruct receipts for existing OPEN uploads: re-upload the selected
+parts through the updated broker before expiry, or abort the upload. Never
+re-upload parts for an unresolved operation. Stage the completed object with
+the expected SHA-256. Call
 `attach` and `detach` on the broker inside `db.transaction(broker)`, after
 locking the authenticated owner record. Both require the original upload handle
 and storage namespace. Do not commit the owner change if either returns false.

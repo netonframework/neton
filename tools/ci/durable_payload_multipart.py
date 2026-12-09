@@ -53,7 +53,8 @@ def run(task, gradle_args):
     with ExitStack() as stack:
         uri, sql = stack.enter_context(database("payload"))
         migrations = ROOT / "neton-durable/sql/postgresql"
-        for migration in ("V038__payload_external_upload_closure.sql", "V040__payload_multipart_fence.sql"):
+        for migration in ("V038__payload_external_upload_closure.sql", "V040__payload_multipart_fence.sql",
+                          "V041__payload_multipart_part_receipts.sql"):
             sql((migrations / migration).read_text())
         minio = Minio(stack, Path(stack.enter_context(TemporaryDirectory())))
         access, secret = minio.credentials

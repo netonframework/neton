@@ -23,6 +23,7 @@ import neton.http.client.create
 import neton.storage.SourceConfig
 import neton.storage.StorageException
 import neton.storage.StorageOperatorFactory
+import neton.storage.s3.S3CompletedPart
 import neton.storage.s3.S3MultipartStorage
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -75,8 +76,27 @@ class PayloadMultipartMinioTest {
                 assertFalse(broker.abort("other-owner", upload))
 
                 val part = assertNotNull(broker.putPart(OWNER, upload, 1, ByteArray(5 * 1024 * 1024) { 97 }))
+                val oldTail = assertNotNull(broker.putPart(OWNER, upload, 2, byteArrayOf(42)))
                 val tail = assertNotNull(broker.putPart(OWNER, upload, 2, BYTES))
                 val parts = listOf(part, tail)
+                val shortPrefix = assertNotNull(broker.putPart(OWNER, upload, 3, BYTES))
+                val lastPart = assertNotNull(broker.putPart(OWNER, upload, 4, BYTES))
+                transport.after = { request ->
+                    check(request.method != HttpClientMethod.Post || "uploadId=" !in request.url) {
+                        "Rejected manifest must not reach MinIO"
+                    }
+                }
+                try {
+                    SqlxDatabase.withIsolatedContext(config) { peerDb ->
+                        val peer = PayloadCatalog(peerDb, TENANT).multipart(storage)
+                        assertFalse(peer.complete(OWNER, upload, listOf(part, oldTail)))
+                        assertFalse(peer.complete(OWNER, upload, listOf(S3CompletedPart(1, tail.etag), tail)))
+                        assertFalse(peer.complete(OWNER, upload, listOf(shortPrefix, lastPart)))
+                    }
+                    assertEquals("OPEN", db.row(upload).string("multipart_step"))
+                } finally {
+                    transport.after = {}
+                }
                 pauseAfter(transport, HttpClientMethod.Post, action = {
                     assertTrue(broker.complete(OWNER, upload, parts))
                 }) {

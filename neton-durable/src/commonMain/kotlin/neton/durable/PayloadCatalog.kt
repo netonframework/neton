@@ -5,6 +5,7 @@ import neton.database.api.DbContext
 import neton.database.api.Row
 import neton.database.sql.PostgresDialect
 import neton.storage.s3.S3MultipartStorage
+import neton.storage.s3.S3CompletedPart
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.TimeMark
 import kotlin.time.TimeSource
@@ -251,17 +252,25 @@ class PayloadCatalog private constructor(
 
     private val multipartScope get() = "$predicate AND upload_token=CAST(:token AS uuid) AND multipart_owner=:owner AND multipart_store=:store"
 
-    internal suspend fun admitMultipart(params: Map<String, String>, operation: MultipartOperation): String? {
+    internal suspend fun admitMultipart(params: Map<String, String>, operation: MultipartOperation,
+        manifest: List<S3CompletedPart> = emptyList()): String? {
         outsideTransaction()
+        check((operation == MultipartOperation.COMPLETING) == manifest.isNotEmpty())
         return db.transaction {
             execute("SET LOCAL statement_timeout='5s'")
             if (fetchAll("SELECT 1 FROM nd_payload WHERE $multipartScope FOR UPDATE", params).isEmpty()) return@transaction null
             val live = if (operation == MultipartOperation.ABORTING) "" else "AND upload_until>clock_timestamp()"
+            val manifestConditions = manifest.mapIndexed { index, part ->
+                val receipt = "multipart_receipts->'${part.number}'"
+                val size = if (index == manifest.lastIndex) "" else " AND ($receipt->>'size')::integer>=5242880"
+                "AND $receipt->>'etag'=:etag$index$size"
+            }.joinToString(" ")
+            val etags = manifest.mapIndexed { index, part -> "etag$index" to part.etag }.toMap()
             fetchAll("""
                 UPDATE nd_payload SET multipart_step=:operation WHERE $multipartScope
-                  AND multipart_step='OPEN' AND state='UPLOADING' $live
+                  AND multipart_step='OPEN' AND state='UPLOADING' $live $manifestConditions
                 RETURNING multipart_id
-            """.trimIndent(), params + ("operation" to operation.name)).singleOrNull()?.string("multipart_id")
+            """.trimIndent(), params + ("operation" to operation.name) + etags).singleOrNull()?.string("multipart_id")
         }
     }
 
@@ -292,18 +301,28 @@ class PayloadCatalog private constructor(
             }
         }
 
-    internal suspend fun recordMultipartReceipt(params: Map<String, String>, uploadId: String, operation: MultipartOperation) {
+    internal suspend fun recordMultipartReceipt(params: Map<String, String>, uploadId: String, operation: MultipartOperation,
+        part: S3CompletedPart? = null, byteCount: Int = 0) {
+        check((operation == MultipartOperation.PART) == (part != null))
         val next = when (operation) {
             MultipartOperation.PART -> "OPEN"
             MultipartOperation.COMPLETING -> "COMPLETE"
             MultipartOperation.ABORTING -> "ABORTED"
         }
+        val receipts = if (part == null) "'{}'::jsonb" else """
+            jsonb_set(multipart_receipts, ARRAY[CAST(:number AS text)],
+                jsonb_build_object('etag',CAST(:etag AS text),'size',CAST(:bytes AS integer)))
+        """.trimIndent()
+        val receiptParams = part?.let {
+            mapOf("number" to it.number.toString(), "etag" to it.etag, "bytes" to byteCount.toString())
+        }.orEmpty()
         check(db.execute("""
             UPDATE nd_payload SET multipart_step=:next,
               upload_phase=CASE WHEN :next='OPEN' THEN 'EXTERNAL_CLAIMED' ELSE 'EXTERNAL_CLOSED' END,
+              multipart_receipts=$receipts,
               next_cleanup_at=clock_timestamp()
             WHERE $multipartScope AND multipart_id=:id AND multipart_step=:operation
-        """.trimIndent(), params + mapOf("id" to uploadId, "operation" to operation.name, "next" to next)) == 1L)
+        """.trimIndent(), params + receiptParams + mapOf("id" to uploadId, "operation" to operation.name, "next" to next)) == 1L)
     }
 
     internal suspend fun canVerifyMultipart(params: Map<String, String>): Boolean =

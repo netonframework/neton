@@ -42,7 +42,8 @@ class ExternalMultipartPayloads internal constructor(
         val operation = MultipartOperation.PART
         val id = catalog.admitMultipart(params, operation) ?: return null
         val receipt = storage.putMultipartPart(upload.key, id, number, bytes)
-        catalog.recordMultipartReceipt(params, id, operation)
+        check(receipt.number == number) { "Multipart storage returned a receipt for a different part" }
+        catalog.recordMultipartReceipt(params, id, operation, receipt, bytes.size)
         return receipt
     }
 
@@ -52,7 +53,7 @@ class ExternalMultipartPayloads internal constructor(
         require(manifest.size in 1..4 && manifest.zipWithNext().all { (left, right) -> left.number < right.number })
         val params = scope(owner, upload)
         val operation = MultipartOperation.COMPLETING
-        val id = catalog.admitMultipart(params, operation) ?: return false
+        val id = catalog.admitMultipart(params, operation, manifest) ?: return false
         storage.completeMultipart(upload.key, id, manifest)
         catalog.recordMultipartReceipt(params, id, operation)
         return true
