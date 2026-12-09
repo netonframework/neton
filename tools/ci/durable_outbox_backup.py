@@ -63,6 +63,13 @@ def run(binary):
         restore = ["psql", "-Xq", "-v", "ON_ERROR_STOP=1", "-v", "restored_generation=2", "--single-transaction",
                    "-d", restored_uri, "-f", restore_sql]
         restored("UPDATE nd_outbox_writer SET resource_id='before-restore',generation=90,writable=false;")
+        for config, reason in (([], "Missing restored_resource psql variable"),
+                               (["-v", "restored_resource=another-writer"], "resource does not match reservation")):
+            rejected = subprocess.run(restore + config + ["-f", QUARANTINE], capture_output=True, text=True)
+            assert rejected.returncode and reason in rejected.stderr, rejected.stderr
+            expect(restored("SELECT resource_id,generation,writable FROM nd_outbox_writer;"), "before-restore|90|f")
+            expect(restored("SELECT count(*) FROM nd_outbox;"), "0")
+        restore += ["-v", "restored_resource=outbox-fixture"]
         failed = subprocess.run(restore + ["-c", "DELETE FROM public.nd_outbox_writer", "-f", QUARANTINE],
                                 capture_output=True, text=True)
         assert failed.returncode and "Missing restored Outbox writer binding" in failed.stderr, failed.stderr
@@ -238,7 +245,7 @@ def run(binary):
         subprocess.run(["pg_restore", "--clean", "--if-exists", "--no-owner", "--no-privileges",
                         "--file", sealed_sql, sealed_backup], check=True)
         repeated_uri, repeated = stack.enter_context(database("outbox"))
-        repeat_restore = ["psql", "-Xq", "-v", "ON_ERROR_STOP=1", "--single-transaction",
+        repeat_restore = ["psql", "-Xq", "-v", "ON_ERROR_STOP=1", "-v", "restored_resource=outbox-fixture", "--single-transaction",
                           "-d", repeated_uri, "-f", sealed_sql]
         stale = subprocess.run(repeat_restore + ["-v", "restored_generation=2", "-f", QUARANTINE],
                                capture_output=True, text=True)
@@ -269,7 +276,14 @@ def run(binary):
         expect(repeated(seal_query), original_seal)
         assert standalone.returncode and "can only be used in transaction blocks" in standalone.stderr, standalone.stderr
         expect(repeated("SELECT generation,writable FROM nd_outbox_writer;"), "11|f")
+        mismatched = subprocess.run(["psql", "-Xq", "-v", "restored_resource=another-writer",
+                                     "-v", "restored_generation=12", "--single-transaction",
+                                     "-d", repeated_uri, "-f", QUARANTINE], capture_output=True, text=True)
+        assert mismatched.returncode and "resource does not match reservation" in mismatched.stderr, mismatched.stderr
+        expect(repeated(seal_query), original_seal)
+        expect(repeated("SELECT generation,writable FROM nd_outbox_writer;"), "11|f")
         print("DC-21 standalone restore guard PASS: failed LOCK TABLE does not replace the existing seal")
+        print("DC-21 restore resource PASS: missing or wrong binding rolls back; existing seal is unchanged")
         expect(json.loads(repeated(ENVELOPE, id=operation)), snapshot)
         expect(repeated("SELECT delivery_state,attempts,receipt_id,evidence_applied FROM nd_outbox;"),
                f"HANDED_OFF|0|{receipt.decode()}|t")

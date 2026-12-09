@@ -4,12 +4,15 @@ A restored sender database does not prove which envelopes were already accepted 
 Keep the restore target unreachable by workers. Convert a trusted PostgreSQL archive to SQL
 without creating or reconnecting to a database, and execute that SQL and
 `quarantine_restored_outbox.sql` in the same
-`psql --single-transaction -v ON_ERROR_STOP=1 -v restored_generation=VALUE`
+`psql --single-transaction -v ON_ERROR_STOP=1 -v restored_resource=RESOURCE -v restored_generation=VALUE`
 invocation against the offline target. Do not use the quarantine script on a live primary.
 The script stops on errors, including a missing transaction, but the command-line
 flag is still required to stop on errors in the preceding archive SQL.
 
-Reserve `VALUE` from an authority outside the backup. It must be newer than every
+Reserve `VALUE` for `RESOURCE` from an authority outside the backup and pass both
+values from that same reservation. The resource must match the archive writer.
+This validation does not distinguish two databases with the same writer resource;
+the target must still be offline and independently selected. The generation must be newer than every
 previously issued generation for this resource, not just newer than the archive.
 Record the reservation durably and never reuse it for another restore. The script
 requires a value greater than the archive generation, marks the writer not writable,
