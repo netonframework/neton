@@ -23,6 +23,12 @@ def run(binary):
                    DC03_TIMER_WRITE_KEY=origin("SELECT incarnation FROM nd_timer_owner WHERE slot='receipt-key';"))
         timer_lock = "hashtextextended('transfer',72669234)"
         with _hold_fixture_lock(origin, "SELECT pg_backend_pid() FROM "
+                                f"pg_advisory_xact_lock({timer_lock});", "timer exclusive"):
+            step("blocked-local-schedule", timeout=4)
+            step("blocked-default-schedule", timeout=12)
+            expect(origin("SELECT generation,due_ms FROM nd_timer WHERE slot='receipt-key';"),
+                   "1|9223372036854775807")
+        with _hold_fixture_lock(origin, "SELECT pg_backend_pid() FROM "
                                 f"pg_advisory_xact_lock_shared({timer_lock});", "timer shared"):
             step("blocked-freeze", timeout=12)
             expect(origin("SELECT count(*) FROM nd_timer_cutover;"), "0")
@@ -76,7 +82,7 @@ def run(binary):
                "1|CANCELLED\n2|CANCELLED")
         print("Timer cutover PASS: interrupted import rolls back, same plan and owner resume, stale token and duplicate effect rejected")
         print("Timer authority PASS: original generation lookup after lost ack; no fallback on absent, mismatched, or busy authority;"
-              " target-only writes; bounded freeze and no lock upgrade")
+              " target-only writes; bounded schedule/freeze, tighter host limits preserved, and no lock upgrade")
 
 
 if __name__ == "__main__":

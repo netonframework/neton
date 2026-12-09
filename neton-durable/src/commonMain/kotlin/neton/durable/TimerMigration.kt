@@ -84,7 +84,7 @@ class TimerMigration(private val db: DbContext, private val resource: String) {
         check(!db.inTransaction() && resource == move.source)
         return db.transaction {
             execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED, READ ONLY")
-            execute("SET LOCAL statement_timeout='${AUTHORITY_READ_MILLIS}ms'")
+            limitTimerWaits(lockMillis = 1_000, statementMillis = AUTHORITY_READ_MILLIS.toInt())
             fetchAll("""
                 SELECT receipt_id::text AS receipt,digest FROM nd_timer_cutover
                 WHERE scope=:scope AND plan=:plan AND phase='RETIRED'
@@ -128,8 +128,7 @@ class TimerMigration(private val db: DbContext, private val resource: String) {
         check(!db.inTransaction() && resource == expected)
         return db.transaction {
             execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-            execute("SET LOCAL lock_timeout='5s'")
-            execute("SET LOCAL statement_timeout='10s'")
+            limitTimerWaits()
             timerLock(move.scope, exclusive = true)
             work()
         }
@@ -176,6 +175,17 @@ private suspend fun DbContext.timerLock(scope: String, exclusive: Boolean) {
             current_setting('transaction_isolation') AS level
     """.trimIndent(), mapOf("scope" to scope)).single().string("level")
     check(isolation == "read committed") { "Timer admission requires a fresh snapshot after the migration lock" }
+}
+
+/** Cap timer SQL waits before taking any migration or domain lock; never widen host limits. */
+internal suspend fun DbContext.limitTimerWaits(lockMillis: Int = 5_000, statementMillis: Int = 10_000) {
+    val settings = fetchAll("""
+        SELECT CASE WHEN setting::integer NOT BETWEEN 1 AND limits.millis
+            THEN set_config(name, limits.millis::text, true) END AS applied
+        FROM pg_settings JOIN (VALUES ('lock_timeout', CAST(:lock_ms AS integer)),
+            ('statement_timeout', CAST(:stmt_ms AS integer))) AS limits(name,millis) USING(name)
+    """.trimIndent(), mapOf("lock_ms" to lockMillis, "stmt_ms" to statementMillis))
+    check(settings.size == 2) { "Timer operations require transaction-local timeout settings" }
 }
 
 internal suspend fun DbContext.timerAuthority(scope: String): Boolean {

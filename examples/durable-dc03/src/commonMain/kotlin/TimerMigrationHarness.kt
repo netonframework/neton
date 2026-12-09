@@ -73,6 +73,15 @@ internal suspend fun verifyTimerMigration(source: DbContext, target: DbContext) 
                 ?.isPostgresLockUnavailable() == true)
             check(from.retirementReceipt(plan) == null)
         }
+        "blocked-local-schedule", "blocked-default-schedule" -> {
+            val key = TimerOwner("receipt-key", checkNotNull(getEnv("DC03_TIMER_WRITE_KEY")), 1)
+            check(runCatching {
+                if (getEnv("DC03_TIMER_STEP") == "blocked-local-schedule") source.transaction {
+                    execute("SET LOCAL lock_timeout='150ms'")
+                    sourceTimers.schedule(key, 0)
+                } else sourceTimers.schedule(key, 0)
+            }.exceptionOrNull()?.isPostgresLockUnavailable() == true)
+        }
         "standby" -> {
             val old = claimFromEnv("pending").owner
             val proof = checkNotNull(from.retirementReceipt(plan))
@@ -143,7 +152,11 @@ internal suspend fun verifyTimerMigration(source: DbContext, target: DbContext) 
 
 private suspend fun expectNoUpgrade(source: DbContext, migration: TimerMigration, plan: TimerMove, key: TimerOwner) {
     source.transaction {
+        execute("SET LOCAL lock_timeout='150ms'")
+        execute("SET LOCAL statement_timeout='900ms'")
         check(DurableTimers(source, plan.scope).schedule(key.copy(generation = 0), 0) == null)
+        val settings = fetchAll("SELECT current_setting('lock_timeout') AS lock, current_setting('statement_timeout') AS statement").single()
+        check(settings.string("lock") == "150ms" && settings.string("statement") == "900ms")
         var polled = false
         val failure = runCatching { migration.freeze(plan) { polled = true; plan } }
             .exceptionOrNull()

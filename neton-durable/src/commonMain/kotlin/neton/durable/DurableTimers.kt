@@ -151,7 +151,6 @@ class DurableTimers internal constructor(
         check(!db.inTransaction())
         validate(claim.owner.slot)
         return db.transaction {
-            execute("SET LOCAL lock_timeout='5s'")
             if (!admitted() || !before()) return@transaction null
             if (owner(claim.owner.slot) != claim.owner) return@transaction null
             val id = identity(claim.owner)
@@ -166,7 +165,7 @@ class DurableTimers internal constructor(
     }
 
     internal suspend fun lookup(timer: TimerOwner): TimerStatus? = db.transaction {
-        execute("SET LOCAL statement_timeout='${AUTHORITY_READ_MILLIS}ms'")
+        limitTimerWaits(lockMillis = 1_000, statementMillis = AUTHORITY_READ_MILLIS.toInt())
         routedTimerAdmission(checkNotNull(proof))
         fetchAll("SELECT due_ms,state FROM nd_timer WHERE $where", identity(timer)).singleOrNull()?.let {
             TimerStatus(timer, it.long("due_ms"), TimerState.valueOf(it.string("state")))
@@ -174,6 +173,7 @@ class DurableTimers internal constructor(
     }
 
     private suspend fun DbContext.admitted(): Boolean {
+        limitTimerWaits()
         if (proof == null) return timerAuthority(scope)
         routedTimerAdmission(proof)
         return true
