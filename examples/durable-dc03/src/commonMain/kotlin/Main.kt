@@ -339,6 +339,16 @@ fun main(args: Array<String>) {
             }
             routing {
                 get("/ready") { ctx -> ctx.response.text(role) }
+                if (role == "receiver" && resultTransport != null && resultStatusAuth != null &&
+                    getEnv("DC03_RESULT_CANCEL_FIXTURE") == "1") post("/fixture/result-worker/stop") { ctx ->
+                    if (ctx.request.headers["Authorization"] != resultStatusAuth) {
+                        ctx.response.status = HttpStatus.UNAUTHORIZED
+                        ctx.response.text("unauthorized")
+                    } else {
+                        checkNotNull(returnWorker).cancelAndJoin()
+                        ctx.response.text("stopped")
+                    }
+                }
                 if (role == "receiver" && async == null && receiptTenant == null) for (op in listOf("receive", "lookup")) post("/outbox/$op") { ctx ->
                     if (ctx.request.headers["Authorization"] != auth) {
                         ctx.response.status = HttpStatus.UNAUTHORIZED

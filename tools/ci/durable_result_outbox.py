@@ -18,8 +18,8 @@ from durable_outbox_copy import wait_for
 from saga_recovery_capacity import process_log
 
 
-def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callback=False):
-    trace = callback and migrate
+def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callback=False, cancel=False):
+    trace = callback and (migrate or cancel)
     original_trace_id = "1" * 32
     original_trace = f"00-{original_trace_id}-{'2' * 16}-00" if trace else None
     other_trace = f"00-{'a' * 32}-{'b' * 16}-00" if trace else None
@@ -128,6 +128,7 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                 "DC03_ASYNC_RESULT_STATUS_TOKEN": status_token,
                 "DC03_CALLBACK_TRACE": "1" if trace else "0",
                 "DC03_RESULT_ATTEMPT_DIAGNOSTICS": "1" if trace or exhaust else "0",
+                "DC03_RESULT_CANCEL_FIXTURE": "1" if cancel else "0",
             } | ({"DC03_CALLBACK_COMMAND": "1", "DC03_CALLBACK_COMMAND_INVOCATION": identity["invocationId"]} if callback else {})):
                 return start(stack, binary, "receiver", uri, token, async_inbox=not callback)
 
@@ -292,6 +293,14 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
             expect(root, original_trace_id)
             wait_for(exported_result_spans, lambda rows: len(rows) == 1, "first RESULT route export")
             first_log = re.findall(r"^RESULT_ATTEMPT_LOG (.+)$", process_log(receiver.pid), re.MULTILINE)
+        if cancel:
+            cancel_path = "/fixture/result-worker/stop"
+            expect(request(port, cancel_path, "{}", token)[0], 401)
+            expect(request(port, cancel_path, "{}", status_token), (200, b"stopped"))
+            cancelled_ends = completed_attempts(receiver)
+            expect(receiver_sql("SELECT state,attempts,last_failure IS NULL,lease_token IS NOT NULL "
+                                "FROM nd_async_result_outbox;"), "LEASED|1|t|t")
+            expect(len(wires), 1)
         receiver.kill()
         receiver.wait(timeout=5)
         wake.set()
@@ -409,12 +418,15 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
             expect(second_log, [f"{root} {spans[1]}"])
             ends = completed_attempts(restarted_process)
             expect([(row[0], row[2], row[3]) for row in ends], [("MATCHED", root, spans[1])])
+            if cancel:
+                expect([(row[0], row[2], row[3]) for row in cancelled_ends], [("CANCELLED", root, spans[0])])
+                print("CALLBACK RESULT cancellation PASS: worker join leaves original lease and exact replay recovers once")
             wait_for(exported_result_spans, lambda rows: len(rows) == 2, "second RESULT route export")
             exports = exported_result_spans()
             expect([row[0] for row in exports], [root, root])
             exported_ids = {row[1] for row in exports}
             assert len(exported_ids) == 2 and exported_ids.isdisjoint(spans) and parent not in exported_ids
-            print("CALLBACK RESULT trace PASS: immutable Inbox trace survives cutover and lost ACK; attempts use distinct spans")
+            print("CALLBACK RESULT trace PASS: immutable Inbox trace survives restart and lost ACK; attempts use distinct spans")
             print("CALLBACK RESULT route export PASS: both committed observations correlate to the original trace")
         else:
             expect(trace_headers, [None, None])
@@ -450,4 +462,5 @@ if __name__ == "__main__":
     run(binary, capacity=256)
     run(binary, capacity=4096)
     run(binary, callback=True)
+    run(binary, callback=True, cancel=True)
     run(binary, migrate=True, callback=True)
