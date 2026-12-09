@@ -82,6 +82,27 @@ def run(binary):
         expect(timer_state(replacement), f"FIRED|{current['version'] + 1}")
         expect(sql("SELECT slot,token,outcome FROM fixture_timer_effect;"), f"timer|{current['token']}|QUERY_UNKNOWN")
 
+        expiring = value("schedule", value("recreate", "expiring-effect"))
+        expiring_claim = value("claim")
+        expect(expiring_claim["owner"], expiring)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with hold_table(sql, "timer_fire_gate") as blocked:
+                sql("UPDATE nd_timer SET lease_until=clock_timestamp()+interval '2 seconds' WHERE token=:'token';",
+                    token=expiring_claim["token"])
+                firing = pool.submit(call, "fire", expiring_claim)
+                blocked(1)
+                sql("SELECT pg_sleep_until(lease_until+interval '1 millisecond') FROM nd_timer WHERE token=:'token';",
+                    token=expiring_claim["token"])
+            expect(firing.result(timeout=8), (409, b"FENCED"))
+        expect(timer_state(expiring), f"LEASED|{expiring_claim['version']}")
+        expect(sql("SELECT count(*) FROM fixture_timer_effect WHERE slot='expiring-effect';"), "0")
+        retry = value("claim")
+        expect(retry["owner"], expiring)
+        assert retry["token"] != expiring_claim["token"]
+        expect(call("fire", retry), (200, b"FIRED"))
+        expect(sql("SELECT token FROM fixture_timer_effect WHERE slot='expiring-effect';"), retry["token"])
+        print("Timer effect expiry PASS: late fire rolls back and the original generation fires once under the new claim")
+
         # A management command and another first attempt wait on the same durable key.
         scheduled = value("schedule", replacement)
         queued = value("claim")

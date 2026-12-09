@@ -14,6 +14,7 @@ data class TimerClaim(val owner: TimerOwner, val token: String, val version: Lon
 /** A slot identifies one application owner and timer kind within a trusted scope. */
 class DurableTimers(private val db: DbContext, private val scope: String) {
     init { require(db.dialect is PostgresDialect && scope.length in 1..128) }
+    private class TimerClaimExpired : Exception()
 
     /** Apply the local application change before locking the timer owner, in the same transaction. No external I/O. */
     suspend fun recreate(slot: String, updateOwner: suspend DbContext.() -> Unit = {}): TimerOwner {
@@ -116,24 +117,28 @@ class DurableTimers(private val db: DbContext, private val scope: String) {
             fetchAll("""
                 UPDATE nd_timer SET version=version+1,
                   lease_until=GREATEST(lease_until,clock_timestamp()+CAST(:lease AS bigint)*interval '1 millisecond')
-                WHERE $where RETURNING slot,incarnation::text AS incarnation,generation,token::text AS token,version
-            """.trimIndent(), identity(claim.owner) + ("lease" to leaseMillis)).single().let(::readClaim)
+                WHERE $where AND $liveClaim RETURNING slot,incarnation::text AS incarnation,generation,token::text AS token,version
+            """.trimIndent(), claimArgs(claim) + ("lease" to leaseMillis)).singleOrNull()?.let(::readClaim)
         }
     }
 
     /** A worker may release only its own live claim; only the owner may cancel a generation. */
-    suspend fun abandon(claim: TimerClaim): Boolean = owned(claim) { finish(claim, "SCHEDULED"); true } == true
+    suspend fun abandon(claim: TimerClaim): Boolean = owned(claim) { finish(claim, "SCHEDULED") } == true
 
     /** Commit the timer and the bounded local effect together. External I/O must be recorded as intent only. */
     suspend fun fire(claim: TimerClaim, effect: suspend DbContext.() -> Unit): Boolean = fireWhen(claim, { true }, effect)
 
     /** Acquire the application's checkpoint fence before locking the timer owner. No external I/O. */
     suspend fun fireWhen(claim: TimerClaim, before: suspend DbContext.() -> Boolean,
-        effect: suspend DbContext.() -> Unit): Boolean = owned(claim, before) {
-        effect()
-        finish(claim, "FIRED")
-        true
-    } == true
+        effect: suspend DbContext.() -> Unit): Boolean = try {
+        owned(claim, before) {
+            effect()
+            if (!finish(claim, "FIRED")) throw TimerClaimExpired()
+            true
+        } == true
+    } catch (_: TimerClaimExpired) {
+        false
+    }
 
     private suspend fun <T> owned(claim: TimerClaim, before: suspend DbContext.() -> Boolean = { true },
         work: suspend DbContext.() -> T): T? {
@@ -146,18 +151,19 @@ class DurableTimers(private val db: DbContext, private val scope: String) {
             val id = identity(claim.owner)
             if (fetchAll("SELECT 1 FROM nd_timer WHERE $where FOR UPDATE", id).isEmpty()) return@transaction null
             val valid = fetchAll("""
-                SELECT 1 FROM nd_timer WHERE $where AND state='LEASED' AND token=CAST(:token AS uuid) AND version=:version
-                  AND lease_until>clock_timestamp() AND due_ms<=floor(extract(epoch FROM clock_timestamp())*1000)
-            """.trimIndent(), id + mapOf("token" to claim.token, "version" to claim.version))
+                SELECT 1 FROM nd_timer WHERE $where AND $liveClaim
+                  AND due_ms<=floor(extract(epoch FROM clock_timestamp())*1000)
+            """.trimIndent(), claimArgs(claim))
             if (valid.isEmpty()) return@transaction null
             work()
         }
     }
 
-    private suspend fun DbContext.finish(claim: TimerClaim, state: String) {
-        check(execute("UPDATE nd_timer SET state=:state,token=NULL,lease_until=NULL,version=version+1 WHERE $where",
-            identity(claim.owner) + ("state" to state)) == 1L)
-    }
+    private suspend fun DbContext.finish(claim: TimerClaim, state: String): Boolean =
+        execute("UPDATE nd_timer SET state=:state,token=NULL,lease_until=NULL,version=version+1 WHERE $where AND $liveClaim",
+            claimArgs(claim) + ("state" to state)) == 1L
+
+    private fun claimArgs(claim: TimerClaim) = identity(claim.owner) + mapOf("token" to claim.token, "version" to claim.version)
 
     private suspend fun DbContext.cancelTimer(old: TimerOwner) {
         execute("""
@@ -176,4 +182,5 @@ class DurableTimers(private val db: DbContext, private val scope: String) {
     private fun identity(owner: TimerOwner) = args(owner.slot) + mapOf("incarnation" to owner.incarnation, "generation" to owner.generation)
     private fun validate(slot: String) { require(slot.length in 1..128) }
     private val where = "scope=:scope AND slot=:slot AND incarnation=CAST(:incarnation AS uuid) AND generation=:generation"
+    private val liveClaim = "state='LEASED' AND token=CAST(:token AS uuid) AND version=:version AND lease_until>clock_timestamp()"
 }
