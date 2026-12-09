@@ -22,6 +22,7 @@ def run(binary, manual=False):
         uri, coordinator = stack.enter_context(database("coordinator"))
         coordinator((ROOT / "neton-saga/sql/postgresql/V011__serial_saga_runtime.sql").read_text())
         coordinator((ROOT / "neton-saga/sql/postgresql/V012__serial_saga_evidence_recovery.sql").read_text())
+        coordinator((ROOT / "neton-saga/sql/postgresql/V014__serial_saga_retention.sql").read_text())
         traffic, wires, evidence = Counter(), {}, {}
         order = []
         lock = threading.Lock()
@@ -91,13 +92,15 @@ def run(binary, manual=False):
                 WHERE s.current_invocation=i.invocation_id;
             """)
 
-        wire = json.dumps({"key": "original", "version": 1, "input": "order-7"})
+        start_wire = json.dumps({"key": "original", "version": 1, "input": "order-7"})
         with ThreadPoolExecutor(2) as pool:
-            first, second = [job.result(timeout=10) for job in (pool.submit(call, "start", wire), pool.submit(call, "start", wire))]
+            first, second = [job.result(timeout=10) for job in (pool.submit(call, "start", start_wire), pool.submit(call, "start", start_wire))]
         expect(first[0], 200)
         expect(second, first)
-        expect(call("start", wire.replace("order-7", "other")), (409, b"CONFLICT"))
+        expect(call("start", start_wire.replace("order-7", "other")), (409, b"CONFLICT"))
         saga = first[1].decode()
+        archived = {"sagaId": saga, "commandId": "pre-terminal", "expectedRevision": 0}
+        expect(json.loads(call("archive", json.dumps(archived), operator)[1])["decision"], "CONFLICT")
         expect(call("status", saga), (200, b"WAITING|1|reserve"))
         progress()
         progress()
@@ -137,7 +140,7 @@ def run(binary, manual=False):
                     assert time.monotonic() < deadline, "evidence recovery did not commit"
                     time.sleep(.025)
                 kill(proc)
-            _, port = boot()
+            proc, port = boot()
             code, body = call("recover-status", wire, operator)
             expect(code, 200)
             expect(json.loads(body), {"receiptId": receipt, "decision": "APPLIED"})
@@ -170,6 +173,40 @@ def run(binary, manual=False):
         expect(stock("SELECT string_agg(operation,',' ORDER BY operation) FROM serial_fixture_effect;"),
                "reject-shipment,release,reserve")
         expect(payment("SELECT string_agg(operation,',' ORDER BY operation) FROM serial_fixture_effect;"), "capture,refund")
+        revision = int(coordinator("SELECT revision FROM ns_serial_saga;"))
+        archived.update(commandId="retention-live", expectedRevision=revision)
+        expect(call("archive", json.dumps(archived)), (401, b"UNAUTHORIZED"))
+        expect(json.loads(call("archive", json.dumps(archived), operator)[1])["decision"], "CONFLICT")
+        coordinator("UPDATE ns_serial_saga_retention SET terminal_at=clock_timestamp()-interval '2 minutes';")
+        archived.update(commandId="replay-live")
+        expect(json.loads(call("archive", json.dumps(archived), operator)[1])["decision"], "CONFLICT")
+        expect(coordinator("SELECT count(*) FROM ns_serial_saga_intent WHERE payload_json='null';"), "0")
+        # Replace only fixture deadlines to advance the replay clock, not the invocation or accepted results.
+        coordinator("UPDATE ns_serial_saga_intent SET deadline_ms=1,due_ms=0;")
+        archived.update(commandId="archive-first")
+        archive_wire = json.dumps(archived)
+        with unread_post(port, "/serial/archive", archive_wire, operator):
+            deadline = time.monotonic() + 8
+            while coordinator("SELECT archived_at IS NOT NULL FROM ns_serial_saga_retention;") != "t":
+                assert time.monotonic() < deadline, "archive did not commit"
+                time.sleep(.025)
+            kill(proc)
+        _, port = boot()
+        code, archived_receipt = call("archive-status", archive_wire, operator)
+        expect(code, 200)
+        expect(json.loads(archived_receipt)["decision"], "APPLIED")
+        expect(call("archive", archive_wire, operator), (200, archived_receipt))
+        expect(call("start", start_wire), first)
+        expect(call("result", json.dumps(capture)), (200, b"DUPLICATE"))
+        expect(call("status", saga), (200, b"COMPENSATED|1|"))
+        expect(call("tick"), (200, b"IDLE"))
+        expect(coordinator("""
+            SELECT (SELECT input_json FROM ns_serial_saga),
+                   (SELECT count(*) FROM ns_serial_saga_intent WHERE payload_json='null' AND result_json IS NOT NULL),
+                   (SELECT count(*) FROM ns_serial_saga_retention, jsonb_object_keys(intent_payload_digests)),
+                   (SELECT count(*) FROM nd_management_audit WHERE receipt_id=CAST(:'receipt' AS uuid));
+        """, receipt=json.loads(archived_receipt)["receiptId"]), "null|5|5|1")
+        print("Serial Saga archive PASS: terminal and replay windows enforced; original keys/results survive redaction and restart")
         if manual:
             print("Serial Saga evidence recovery PASS: unauthorized and stale denied; original receipt and audit survive lost reply and restart")
         else:

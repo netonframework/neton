@@ -57,9 +57,16 @@ definitive failure, missing definitions or planning errors. A missing version
 is never substituted with a newer one. Keep original versions deployed until
 their work drains.
 
+Apply Saga V014 to use `SerialSagaArchive`. Archive only terminal checkpoints
+after the administrative retention floor and every recorded operation deadline.
+The original start key, intent IDs, accepted results and command audits are
+retained. Once eligible, the original input and intent payloads are replaced by
+JSON null, with their digests and the original archive receipt still available.
+This is compaction, not deletion of Saga identity or of result evidence.
+
 The host owns authentication, transport, worker lifecycle and admission limits.
 This profile has no built-in HTTP adapter, global backlog/concurrency quota,
-retention/compaction, migration, flow-wide deadline, parallel/DAG execution
+migration, flow-wide deadline, parallel/DAG execution
 or arbitrary code replay. It is not the roadmap's full distributed acceptance
 gate and does not provide isolation or exactly-once external execution.
 

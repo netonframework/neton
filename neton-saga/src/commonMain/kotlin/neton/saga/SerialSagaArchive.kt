@@ -1,0 +1,79 @@
+package neton.saga
+
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonPrimitive
+import neton.database.api.DbContext
+import neton.database.sql.PostgresDialect
+import neton.durable.CommandDecision
+import neton.durable.CommandDenied
+import neton.durable.CommandReceipt
+import neton.durable.DurableCommands
+
+@Serializable
+data class SerialSagaArchiveCommand(val sagaId: String, val commandId: String, val expectedRevision: Int)
+
+/** Compact executed terminal workflows without deleting the start key, results, receipts or audits.
+ * Bind to an authoritative PostgreSQL primary. Keep the retention policy identical on all writers;
+ * [minimumRetentionMillis] is a deployment floor, not a request parameter.
+ */
+class SerialSagaArchive(private val db: DbContext, private val scope: SagaStartScope, private val minimumRetentionMillis: Long) {
+    init { require(db.dialect is PostgresDialect && minimumRetentionMillis in 1..31_536_000_000L) }
+
+    /** Authorization can be rechecked inside the transaction, so it must not perform external I/O. */
+    suspend fun archive(command: SerialSagaArchiveCommand, actor: String,
+        authorize: suspend () -> Boolean): CommandReceipt {
+        val (domain, fingerprint) = binding(command, actor, authorize)
+        return DurableCommands(db, domain).execute(actor, command.commandId, fingerprint, authorize) decide@{
+            val key = mapOf("id" to command.sagaId)
+            val saga = fetchAll("""
+                SELECT s.revision,s.state FROM ns_serial_saga s JOIN ns_saga_start b USING(saga_id)
+                WHERE s.saga_id=CAST(:id AS uuid) AND b.namespace=:ns AND b.tenant=:tenant AND b.caller_scope=:caller
+                FOR UPDATE OF s
+            """.trimIndent(), key + mapOf("ns" to scope.namespace, "tenant" to scope.tenant, "caller" to scope.caller))
+                .singleOrNull() ?: return@decide CommandDecision.CONFLICT
+            if (!authorize()) throw CommandDenied()
+            if (saga.int("revision") != command.expectedRevision || saga.string("state") !in setOf("SUCCEEDED", "COMPENSATED"))
+                return@decide CommandDecision.CONFLICT
+
+            val archived = execute("""
+                UPDATE ns_serial_saga_retention r SET archived_at=clock_timestamp(),
+                    input_sha256=encode(sha256(convert_to(s.input_json,'UTF8')),'hex'),
+                    intent_payload_digests=(SELECT coalesce(jsonb_object_agg(i.invocation_id,
+                        encode(sha256(convert_to(i.payload_json,'UTF8')),'hex')),'{}'::jsonb)
+                        FROM ns_serial_saga_intent i WHERE i.saga_id=r.saga_id)
+                FROM ns_serial_saga s WHERE s.saga_id=r.saga_id AND r.saga_id=CAST(:id AS uuid) AND r.archived_at IS NULL
+                  AND r.terminal_at+CAST(:millis AS bigint)*interval '1 millisecond'<=clock_timestamp()
+                  AND NOT EXISTS (SELECT 1 FROM ns_serial_saga_intent i WHERE i.saga_id=r.saga_id AND (
+                      i.deadline_ms>floor(extract(epoch FROM clock_timestamp())*1000)::bigint OR
+                      i.lease_until_ms IS NOT NULL OR (i.result_json IS NULL AND NOT i.abandoned)))
+            """.trimIndent(), key + ("millis" to minimumRetentionMillis))
+            if (archived != 1L) return@decide CommandDecision.CONFLICT
+            check(execute("""
+                UPDATE ns_serial_saga SET input_json='null',revision=revision+1
+                WHERE saga_id=CAST(:id AS uuid) AND revision=:revision
+            """.trimIndent(), key + ("revision" to command.expectedRevision)) == 1L)
+            execute("UPDATE ns_serial_saga_intent SET payload_json='null' WHERE saga_id=CAST(:id AS uuid)", key)
+            CommandDecision.APPLIED
+        }
+    }
+
+    suspend fun findArchive(command: SerialSagaArchiveCommand, actor: String,
+        authorize: suspend () -> Boolean): CommandReceipt? {
+        val (domain, fingerprint) = binding(command, actor, authorize)
+        return DurableCommands(db, domain).lookup(actor, command.commandId, fingerprint, authorize)
+    }
+
+    private suspend fun binding(command: SerialSagaArchiveCommand, actor: String, authorize: suspend () -> Boolean): Pair<String, String> {
+        check(!db.inTransaction()) { "Archive requires its own transaction" }
+        require(serialKey(actor) && serialKey(command.commandId) && command.expectedRevision >= 0 &&
+            command.sagaId.matches(Regex("[0-9a-f]{32}")))
+        if (!authorize()) throw CommandDenied()
+        val domain = JsonArray(listOf("neton-serial-saga-archive-v1", scope.namespace, scope.tenant, scope.caller).map(::JsonPrimitive))
+        return digest(domain.toString()) to digest(Json.encodeToString(command))
+    }
+
+    private suspend fun digest(value: String): String = db.fetchAll(
+        "SELECT encode(sha256(convert_to(:value,'UTF8')),'hex') AS digest", mapOf("value" to value)).single().string("digest")
+}

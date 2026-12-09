@@ -29,6 +29,8 @@ import neton.saga.SagaStepPolicy
 import neton.saga.SagaStepResult
 import neton.saga.SagaStepTransport
 import neton.saga.SerialSagaAction
+import neton.saga.SerialSagaArchive
+import neton.saga.SerialSagaArchiveCommand
 import neton.saga.SerialSagaDefinition
 import neton.saga.SerialSagaRecoveryCommand
 import neton.saga.SerialSagaRuntime
@@ -53,8 +55,10 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
         SerialSagaStep("ship", action("stock", "reject-shipment"), null),
     )
     val client = if (role == "coordinator") HttpClient.create {} else null
-    val saga = client?.let { SerialSagaRuntime(db, SagaStartScope("serial-fixture", "local", "checkout"),
+    val scope = SagaStartScope("serial-fixture", "local", "checkout")
+    val saga = client?.let { SerialSagaRuntime(db, scope,
         listOf(SerialSagaDefinition("checkout", 1, schema, steps))) }
+    val archive = client?.let { SerialSagaArchive(db, scope, 60_000) }
     val transport = client?.let { httpClient -> object : SagaStepTransport {
         private val peers = mapOf("stock" to checkNotNull(getEnv("DC03_TRACE_STOCK")),
             "payment" to checkNotNull(getEnv("DC03_TRACE_PAYMENT")))
@@ -74,10 +78,10 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
         http { this.port = port }
         routing {
             get("/ready") { it.response.text(role) }
-            val routes = if (saga != null) listOf("start", "status", "tick", "result", "recover", "recover-status")
+            val routes = if (saga != null) listOf("start", "status", "tick", "result", "recover", "recover-status", "archive", "archive-status")
             else listOf("dispatch", "query")
             for (operation in routes) post("/serial/$operation") { ctx ->
-                val managing = operation.startsWith("recover")
+                val managing = operation.startsWith("recover") || operation.startsWith("archive")
                 val expected = if (managing) operator else auth
                 if (expected == null || ctx.request.headers["Authorization"] != expected) {
                     ctx.response.status = HttpStatus.UNAUTHORIZED
@@ -99,6 +103,14 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
                         val runtime = checkNotNull(saga)
                         val receipt = if (operation == "recover") runtime.recoverWithEvidence("checkout", command, "operator", allowed)
                         else runtime.findEvidenceRecovery("checkout", command, "operator", allowed)
+                        receipt?.let { json.encodeToString(it) }
+                    }
+                    "archive", "archive-status" -> {
+                        val command = json.decodeFromString<SerialSagaArchiveCommand>(raw)
+                        val allowed: suspend () -> Boolean = { operator != null && ctx.request.headers["Authorization"] == operator }
+                        val archival = checkNotNull(archive)
+                        val receipt = if (operation == "archive") archival.archive(command, "operator", allowed)
+                        else archival.findArchive(command, "operator", allowed)
                         receipt?.let { json.encodeToString(it) }
                     }
                     else -> {
