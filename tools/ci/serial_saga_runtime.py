@@ -24,7 +24,7 @@ def install(sql):
         sql((ROOT / "neton-saga/sql/postgresql" / migration).read_text())
 
 
-def run(binary, manual=False, migrate=False, takeover=False, automatic=False):
+def run(binary, manual=False, migrate=False, takeover=False, automatic=False, claim_expiry=False):
     with ExitStack() as stack:
         token = secrets.token_hex(32)
         operator = secrets.token_hex(32)
@@ -84,12 +84,13 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False):
                     intent = json.loads(raw)
                     operation = intent["operation"]
                     status, result = request(port, self.path, raw, token)
-                    expect(status, 200)
+                    expect(status, 404 if claim_expiry and self.path == "/serial/query" else 200)
                     with lock:
                         key = (self.path, operation)
                         traffic[key] += 1
                         expect(wires.setdefault(operation, raw), raw)
-                        evidence[operation] = {"ref": intent["ref"], "result": json.loads(result)}
+                        if status == 200:
+                            evidence[operation] = {"ref": intent["ref"], "result": json.loads(result)}
                         order.append(key)
                     if takeover and self.path == "/serial/dispatch" and operation == "refund":
                         refund_committed.set()
@@ -103,7 +104,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False):
                         # The participant already committed, but the caller receives no proof.
                         self.send_error(503)
                         return
-                    self.send_response(200)
+                    self.send_response(status)
                     self.send_header("Content-Length", str(len(result)))
                     self.end_headers()
                     self.wfile.write(result)
@@ -122,6 +123,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False):
             proc, started_port = start(stack, binary, "coordinator", database_uri, token, operator=operator, trace={
                 "SERIAL_SAGA": "1", "STOCK": stock_url, "PAYMENT": payment_url,
                 **({"SERIAL_AUTO": "1"} if auto else {}),
+                **({"SERIAL_LEASE_MS": "1000"} if claim_expiry else {}),
                 **(dict(control, MIGRATION_ENDPOINT=json.dumps(endpoint)) if migrate else {}),
             })
             if migrate:
@@ -160,6 +162,27 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False):
         pre_terminal = json.loads(call("archive", json.dumps(archived), operator)[1])
         expect(pre_terminal["decision"], "CONFLICT")
         expect(call("status", saga), (200, b"WAITING|1|reserve"))
+        if claim_expiry:
+            coordinator("""
+                CREATE FUNCTION wait_out_first_claim() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    PERFORM pg_sleep_until(to_timestamp(NEW.lease_until_ms / 1000.0)+interval '2 milliseconds');
+                    RETURN NEW;
+                END $$;
+                CREATE CONSTRAINT TRIGGER delay_first_claim AFTER UPDATE ON ns_serial_saga_intent
+                    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+                    WHEN (OLD.attempt=0 AND NEW.attempt=1) EXECUTE FUNCTION wait_out_first_claim();
+            """)
+            progress()
+            expect(order, [])
+            expect(coordinator("SELECT attempt,lease_until_ms < floor(extract(epoch FROM clock_timestamp())*1000) FROM ns_serial_saga_intent;"), "1|t")
+            progress()
+            expect(order, [("/serial/query", "reserve")])
+            expect(coordinator("SELECT attempt,result_json IS NULL FROM ns_serial_saga_intent;"), "2|t")
+            expect(stock("SELECT count(*) FROM serial_fixture_effect;"), "0")
+            expect(call("status", saga), (200, b"WAITING|1|reserve"))
+            print("Serial Saga delayed claim PASS: lease expires at COMMIT, no dispatch, original invocation is query-only")
+            return
         progress()
         progress()
         expect(call("status", saga), (200, b"WAITING|1|capture"))
@@ -395,5 +418,6 @@ if __name__ == "__main__":
     run(binary, migrate=True)
     run(binary, takeover=True)
     run(binary, automatic=True)
+    run(binary, claim_expiry=True)
     if args.native_tests:
         native(args.native_tests.resolve(strict=True))

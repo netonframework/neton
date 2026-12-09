@@ -71,7 +71,8 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
     val json = Json
     val operator = getEnv("DC03_SAGA_OPERATOR")?.let { "Bearer $it" }
     val schema = SagaPayloadSchema(1) { it is JsonPrimitive && it.isString }
-    val policy = SagaStepPolicy(60_000, retryMillis = 1_000)
+    val policy = SagaStepPolicy(60_000, retryMillis = 1_000,
+        leaseMillis = getEnv("DC03_TRACE_SERIAL_LEASE_MS")?.toInt() ?: 10_000)
     fun action(role: String, operation: String) = SerialSagaAction(role, operation, schema, schema, policy) { it.input }
     val steps = listOf(
         SerialSagaStep("reserve", action("stock", "reserve"), action("stock", "release")),

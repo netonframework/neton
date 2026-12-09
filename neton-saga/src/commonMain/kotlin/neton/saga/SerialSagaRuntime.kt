@@ -13,6 +13,7 @@ import neton.durable.CommandDenied
 import neton.durable.CommandReceipt
 import neton.durable.DurableCommands
 import kotlin.coroutines.cancellation.CancellationException
+import kotlin.time.TimeSource
 
 /**
  * PostgreSQL serial runtime. Bind to an authoritative writer and a trusted scope; authorize public
@@ -114,7 +115,11 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
         } ?: return SagaWorkerOutcome.IDLE
         if (work is Work.Call) {
             val intent = work.invocation.intent
-            val result = withTimeoutOrNull(work.budget) {
+            // The claim can wait in COMMIT. The persisted lease, not its original duration,
+            // authorizes the transport; no database transaction is held during the call.
+            val started = TimeSource.Monotonic.markNow()
+            val budget = transportBudget(work) - started.elapsedNow().inWholeMilliseconds
+            val result = if (budget <= 0) null else withTimeoutOrNull(budget) {
                 if (work.invocation.attempt == 1) transport.dispatch(intent) else transport.query(intent)
             }
             writeDb.transaction {
@@ -123,6 +128,16 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
             }
         }
         return SagaWorkerOutcome.PROGRESSED
+    }
+
+    private suspend fun transportBudget(call: Work.Call): Long = db.transaction {
+        if (!serialSagaWriterAuthorized(scope, writerEpoch)) return@transaction 0L
+        fetchAll("""
+            SELECT LEAST(i.lease_until_ms,i.deadline_ms)-floor(extract(epoch FROM clock_timestamp())*1000)::bigint AS millis
+            FROM ns_serial_saga_intent i JOIN ns_serial_saga s ON s.current_invocation=i.invocation_id
+            WHERE i.invocation_id=:inv AND i.attempt=:attempt AND i.lease_until_ms IS NOT NULL
+              AND i.result_json IS NULL AND NOT i.abandoned AND s.state IN ('WAITING','COMPENSATING')
+        """.trimIndent(), call.invocation.args).singleOrNull()?.long("millis") ?: 0L
     }
 
     /** Run in an application-owned lifecycle. Cancel and join before closing the transport or database.
@@ -275,7 +290,7 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
             UPDATE ns_serial_saga_intent SET attempt=attempt+1,lease_until_ms=:lease,due_ms=:lease
             WHERE invocation_id=:inv AND attempt=:attempt AND result_json IS NULL AND NOT abandoned
         """.trimIndent(), pending.args + ("lease" to lease)) == 1L)
-        return Work.Call(pending.copy(attempt = pending.attempt + 1, leaseUntil = lease), lease - time, permit)
+        return Work.Call(pending.copy(attempt = pending.attempt + 1, leaseUntil = lease), permit)
     }
 
     private suspend fun DbContext.finish(call: Work.Call, result: SagaStepResult?) {
@@ -514,7 +529,7 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
 
     private sealed interface Work {
         data object Advanced : Work
-        data class Call(val invocation: Invocation, val budget: Long, val permit: SerialSagaWorkerPermit?) : Work
+        data class Call(val invocation: Invocation, val permit: SerialSagaWorkerPermit?) : Work
     }
 }
 
