@@ -75,17 +75,17 @@ class NetonHttpOutboxTransport(private val client: HttpClient, peers: Map<Outbox
         }
         val request = HttpClientRequest(HttpClientMethod.Post, url, headers, HttpClientBody.Json(Json.encodeToString(event)))
         return withOutboxHttpAttempt(attempt) {
-            val logger = if (lookup) null else attemptLogger?.takeIf {
+            val logger = attemptLogger?.takeIf {
                 runCatching { it.isEnabled(LogLevel.DEBUG) }.getOrDefault(false)
             }
-            if (logger == null) readReceipt(request) else observedDelivery(logger, attempt, request, event.identity)
+            if (logger == null) readReceipt(request) else observedExchange(logger, attempt, request, event.identity, lookup)
         }
     }
 
     private enum class Outcome { MATCHED, MISMATCHED, NO_VALID_RESPONSE, TIMEOUT, CANCELLED, ERROR }
 
-    private suspend fun observedDelivery(logger: Logger, attempt: OutboxHttpAttempt?, request: HttpClientRequest,
-        expected: DeliveryIdentity): DeliveryReceipt? {
+    private suspend fun observedExchange(logger: Logger, attempt: OutboxHttpAttempt?, request: HttpClientRequest,
+        expected: DeliveryIdentity, lookup: Boolean): DeliveryReceipt? {
         val started = TimeSource.Monotonic.markNow()
         var outcome = Outcome.ERROR
         try {
@@ -110,7 +110,7 @@ class NetonHttpOutboxTransport(private val client: HttpClient, peers: Map<Outbox
                     fields["traceId"] = attempt.traceId
                     fields["spanId"] = attempt.spanId
                 }
-                logger.debug("durable.outbox.http.attempt", fields)
+                logger.debug(if (lookup) "durable.outbox.http.lookup" else "durable.outbox.http.attempt", fields)
             }
         }
     }

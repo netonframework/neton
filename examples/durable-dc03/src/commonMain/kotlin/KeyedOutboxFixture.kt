@@ -33,7 +33,11 @@ import neton.durable.OutboxFanOutTarget
 import neton.durable.OutboxHttpPeer
 import neton.http.diagnostics.httpRouteDiagnostics
 import neton.http.diagnostics.httpTraceContext
+import neton.logging.Fields
 import neton.logging.LogContext
+import neton.logging.LogLevel
+import neton.logging.Logger
+import neton.logging.defaultLoggerFactory
 import neton.durable.OutboxHttpRoute
 import neton.durable.OutboxAdmissionRejected
 import neton.durable.OutboxMigrationGate
@@ -167,12 +171,23 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
     }.toMap()
     val commandNamespace = getEnv("DC03_COMMAND_SCOPE") ?: "dc03-command"
     val httpClient = if (peerUrl != null || lookupUrl != null || resultPeers.isNotEmpty() || commandPeers.isNotEmpty()) HttpClient.create {} else null
+    val lookupLogger = if (getEnv("DC03_TRACE_LOOKUP_LOG") != "1") null else
+        object : Logger by defaultLoggerFactory().get("dc03.outbox.lookup.fixture") {
+            override fun isEnabled(level: LogLevel) = level == LogLevel.DEBUG
+
+            override fun debug(msg: String, fields: Fields) {
+                check(msg == "durable.outbox.http.lookup")
+                check(fields.keys == setOf("outcome", "durationMillis"))
+                println("OUTBOX_LOOKUP_END ${fields["outcome"]} ${fields["durationMillis"]}")
+                if (fields["outcome"] == "MISMATCHED") error("fixture lookup logger failed")
+            }
+        }
     val httpTransport = httpClient?.takeIf { peerUrl != null || lookupUrl != null }?.let {
         NetonHttpOutboxTransport(it, targets.associate { target ->
             OutboxHttpRoute(target.destination, target.targetId) to
                 OutboxHttpPeer(checkNotNull(peerUrl ?: lookupUrl), auth, lookupUrl,
                     propagateDeliveryTrace = propagateTrace)
-        })
+        }, lookupLogger)
     }
     var relay: Job? = null
     var sweeper: Job? = null

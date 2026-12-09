@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import re
 import secrets
 import subprocess
 import tempfile
@@ -13,6 +14,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from durable_dc03 import ROOT, _hold_fixture_lock, database, expect, hold_outbox_row, request, start, stop
+from saga_recovery_capacity import process_log
 
 
 QUARANTINE = ROOT / "neton-durable/sql/postgresql/backup/quarantine_restored_outbox.sql"
@@ -138,6 +140,8 @@ def run(binary):
             def do_POST(self):
                 expect(self.path, "/outbox/lookup")
                 expect(self.headers["Authorization"], "Bearer " + token)
+                for name in ("traceparent", "tracestate", "baggage"):
+                    expect(self.headers[name], None)
                 raw = self.rfile.read(int(self.headers["Content-Length"]))
                 identity = json.loads(raw)["identity"]
                 expect(identity["messageId"], snapshot["message_id"])
@@ -173,15 +177,21 @@ def run(binary):
         def reconcile(at):
             return request(at, "/outbox/reconcile-restored", proof_request, token)
 
-        _, wrong_writer = start(stack, binary, "outbox", source_uri, token, outbox_lookup_port=peer.server_port)
+        def lookup_logs(process):
+            return re.findall(r"^OUTBOX_LOOKUP_END (\w+) \d+$", process_log(process.pid), re.MULTILINE)
+
+        wrong_process, wrong_writer = start(stack, binary, "outbox", source_uri, token, outbox_lookup_port=peer.server_port,
+                                            trace={"LOOKUP_LOG": "1", "PROPAGATE": "1"})
         expect(reconcile(wrong_writer), (200, b"UNKNOWN"))
         source("UPDATE nd_outbox_writer SET writable=false;")
         expect(reconcile(wrong_writer), (200, b"UNKNOWN"))
         expect(lookups, [])
+        expect(lookup_logs(wrong_process), [])
 
         def restored_worker():
             return start(stack, binary, "outbox", runtime_uri, token, empty_port, outbox_drain=True,
-                         outbox_binding=("outbox-fixture", 2), outbox_lookup_port=peer.server_port)
+                         outbox_binding=("outbox-fixture", 2), outbox_lookup_port=peer.server_port,
+                         trace={"LOOKUP_LOG": "1", "PROPAGATE": "1"})
 
         worker, port = restored_worker()
         expect(reconcile(port), (200, b"UNKNOWN"))
@@ -201,6 +211,7 @@ def run(binary):
             expect(pending.result(timeout=8), (200, b"UNKNOWN"))
         restored("ALTER TABLE nd_outbox_writer ENABLE ALWAYS TRIGGER nd_restored_outbox_quarantine;")
         expect(restored("SELECT delivery_state, attempts, receipt_id IS NULL FROM nd_outbox;"), "READY|0|t")
+        expect(lookup_logs(worker), ["NO_VALID_RESPONSE", "MISMATCHED", "MATCHED"])
 
         # Both instances have read the same unrestored outcome before either
         # can receive the trusted proof and try to persist it.
@@ -220,12 +231,15 @@ def run(binary):
                 assert ddl.returncode and "55P03" in ddl.stderr, (ddl.returncode, ddl.stderr)
             expect(sorted(result.result(timeout=8) for result in pending),
                    [(200, b"ALREADY_APPLIED"), (200, b"APPLIED")])
+        expect(lookup_logs(worker), ["NO_VALID_RESPONSE", "MISMATCHED", "MATCHED", "MATCHED"])
+        expect(lookup_logs(competing_worker), ["MATCHED"])
         print("DC-21 seal maintenance PASS: trigger DDL cannot interleave with evidence settlement")
         mode = "normal"
         stop(competing_worker)
         stop(worker)
         worker, port = restored_worker()
         expect(reconcile(port), (200, b"ALREADY_APPLIED"))
+        expect(lookup_logs(worker), ["MATCHED"])
         expect(request(port, "/outbox/await-poll", "", token), (200, b"POLLED"))
         expect(request(port, "/outbox/submit", submission, token), (503, b"UNKNOWN"))
         expect(restored("SELECT delivery_state, attempts, receipt_id,evidence_applied FROM nd_outbox;"),
@@ -236,6 +250,7 @@ def run(binary):
         expect(len(lookups), 6)
         expect(len(set(lookups)), 1)
         print("DC-21 restore evidence PASS: concurrent proofs settle once, durable after restart, no replay or automatic unlock")
+        print("N12-05 Outbox lookup PASS: lookup outcome logged without proof data or propagation; a matched lookup is not settlement")
 
         # An archive from the already-quarantined recovery contains the seal itself.
         # Restore it into another disposable database, never reopen it in the old one.
