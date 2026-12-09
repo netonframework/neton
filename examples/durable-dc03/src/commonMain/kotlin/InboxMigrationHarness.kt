@@ -239,35 +239,44 @@ internal suspend fun inboxMigrationHarness(source: DbContext, target: DbContext)
         }
         check(effects == 1)
     }
-    if (source.fetchAll("SELECT to_regclass('nd_async_result_outbox') IS NOT NULL AS installed").single().boolean("installed"))
-        verifyExpiredSuccessClaim(source, deadline)
+    if (source.fetchAll("SELECT to_regclass('nd_async_result_outbox') IS NOT NULL AS installed").single().boolean("installed")) {
+        verifyExpiredSuccessClaim(source, deadline, afterEnqueue = false)
+        verifyExpiredSuccessClaim(source, deadline, afterEnqueue = true)
+    }
 }
 
-private suspend fun verifyExpiredSuccessClaim(db: DbContext, deadline: Long) {
-    val scope = InboxScope("expiry-fixture", "tenant", "sender", "receiver")
+private suspend fun verifyExpiredSuccessClaim(db: DbContext, deadline: Long, afterEnqueue: Boolean) {
+    val scope = InboxScope(if (afterEnqueue) "expiry-after-result" else "expiry-after-effect", "tenant", "sender", "receiver")
     val identity = DeliveryIdentity(1, scope.namespace, scope.tenant, scope.source, scope.target,
         "expiry-message", "expiry-invocation", "a".repeat(64))
     val queue = PostgresResultOutbox(db, scope)
+    var firstAttempt = true
+    suspend fun DbContext.awaitExpiry(receiptId: String) {
+        // Wait for the actual PostgreSQL claim expiry, not the test process clock.
+        fetchAll("""
+            SELECT pg_sleep_until(owner_until+interval '1 millisecond')::text AS waited
+            FROM nd_async_inbox WHERE receipt_id=CAST(:receipt AS uuid)
+        """.trimIndent(), mapOf("receipt" to receiptId)).single()
+    }
     val inbox = AsyncInbox(db, scope, AsyncInboxTerminalSink { tx, receipt ->
         queue.enqueue(tx, SenderResultPush("bba77e48-701b-46b4-a039-923a06594786", receipt), deadline)
+        if (firstAttempt && afterEnqueue) tx.awaitExpiry(receipt.receiptId)
     })
     val receipt = inbox.accept(identity, deadline, "credit")
-    val key = mapOf("receipt" to receipt.receiptId)
+    suspend fun applies() = db.fetchAll("SELECT applies FROM ledger WHERE id=1").single().int("applies")
+    val before = applies()
     var executed = false
     check(!inbox.processNextDeciding(1_000) { id, payload ->
         check(id == identity && payload == "credit")
         check(execute("UPDATE ledger SET applies=applies+1 WHERE id=1") == 1L)
         executed = true
-        // Wait for the actual PostgreSQL claim expiry, not the test process clock.
-        fetchAll("""
-            SELECT pg_sleep_until(owner_until+interval '1 millisecond')::text AS waited
-            FROM nd_async_inbox WHERE receipt_id=CAST(:receipt AS uuid)
-        """.trimIndent(), key).single()
+        if (!afterEnqueue) awaitExpiry(receipt.receiptId)
         "credited"
     })
     check(executed && inbox.lookup(identity, deadline) == receipt)
     check(queue.summary() == ResultDeliverySummary(0, 0, 0, 0))
-    check(db.fetchAll("SELECT applies FROM ledger WHERE id=1").single().int("applies") == 0)
+    check(applies() == before)
+    firstAttempt = false
     check(inbox.processNextDeciding(60_000) { _, _ ->
         check(execute("UPDATE ledger SET applies=applies+1 WHERE id=1") == 1L)
         "credited"
@@ -275,8 +284,9 @@ private suspend fun verifyExpiredSuccessClaim(db: DbContext, deadline: Long) {
     val recovered = checkNotNull(inbox.lookup(identity, deadline))
     check(recovered.receiptId == receipt.receiptId && recovered.state == AsyncInboxState.SUCCEEDED)
     check(queue.summary() == ResultDeliverySummary(1, 0, 0, 0))
-    check(db.fetchAll("SELECT applies FROM ledger WHERE id=1").single().int("applies") == 1)
-    println("Async Inbox claim expiry PASS: stale success rolls back business and RESULT; original receipt resumes once")
+    check(applies() == before + 1)
+    val point = if (afterEnqueue) "after RESULT enqueue" else "after business SQL"
+    println("Async Inbox claim expiry PASS ($point): stale success rolls back; original receipt resumes once")
 }
 
 private suspend inline fun <reified T : Throwable> expectInboxFailure(crossinline block: suspend () -> Unit) {
