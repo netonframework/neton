@@ -150,7 +150,8 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
     val alternateTenant = client(tenant = "other")
     val nextRoute = client(generation = nextGeneration)
     val statusCheckpoints = mapOf("handoff" to OutboxStatusCheckpoint(false), "revoked" to OutboxStatusCheckpoint(true),
-        "recovery" to OutboxStatusCheckpoint(false), "recovery-read" to OutboxStatusCheckpoint(true))
+        "recovery" to OutboxStatusCheckpoint(false), "recovery-read" to OutboxStatusCheckpoint(true),
+        "reconcile-revoked" to OutboxStatusCheckpoint(true))
     val peerUrl = getEnv("DC03_OUTBOX_PEER")
     val lookupUrl = getEnv("DC03_OUTBOX_LOOKUP")
     val propagateTrace = getEnv("DC03_TRACE_PROPAGATE") == "1"
@@ -420,6 +421,9 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
                 var checks = 0
                 val access = OutboxReadAccess { observedScope, observedId ->
                     check(observedScope == scope && observedId == input.operationId)
+                    if (input.checkpoint == "reconcile-revoked") {
+                        return@OutboxReadAccess !checkNotNull(checkpoint).resume.isCompleted
+                    }
                     // Each read checks before storage and before delivery. Pause before the second read.
                     if (checkpoint != null && ++checks == 3) {
                         checkpoint.reached.complete(Unit)

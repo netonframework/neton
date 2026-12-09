@@ -10,7 +10,11 @@ import neton.database.api.Row
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.time.TimeSource
 
-/** Evaluate current authorization without opening or retaining an Outbox transaction. */
+/**
+ * Evaluate current authorization without opening or retaining an Outbox transaction.
+ * Reconciliation also invokes this under the settlement lock: use a fast, cancellable local check,
+ * not network I/O or a second Outbox operation.
+ */
 fun interface OutboxReadAccess {
     suspend fun allowed(scope: OutboxScope, operationId: String): Boolean
 }
@@ -179,6 +183,10 @@ internal class OutboxReader(private val db: DbContext, private val bridge: Durab
         return try {
             evidenceFence(restoredOnly) {
                 if (!lockOutboxOperation(scope, operationId)) return@evidenceFence OutboxHandoffReconciliation.UNKNOWN
+                // The operator may lose access while waiting for the writer or the delivery row.
+                val authorized = withTimeoutOrNull(1_000) { access.allowed(scope, operationId) }
+                    ?: return@evidenceFence OutboxHandoffReconciliation.UNKNOWN
+                if (!authorized) return@evidenceFence OutboxHandoffReconciliation.FORBIDDEN
                 val current = delivery(operationId) ?: return@evidenceFence OutboxHandoffReconciliation.UNKNOWN
                 if (current.outboxEvent(this) != event) return@evidenceFence OutboxHandoffReconciliation.CONFLICT
                 val receiptId = current.stringOrNull("receipt_id")

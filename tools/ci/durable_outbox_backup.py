@@ -213,6 +213,19 @@ def run(binary):
         expect(restored("SELECT delivery_state, attempts, receipt_id IS NULL FROM nd_outbox;"), "READY|0|t")
         expect(lookup_logs(worker), ["NO_VALID_RESPONSE", "MISMATCHED", "MATCHED"])
 
+        mode = "normal"
+        with ThreadPoolExecutor(1) as pool:
+            with hold_outbox_row(restored, operation) as waiting:
+                denied_body = json.dumps({"operationId": operation, "checkpoint": "reconcile-revoked"})
+                denied = pool.submit(request, port, "/outbox/reconcile-restored", denied_body, token)
+                waiting(1)
+                expect(request(port, "/outbox/status-resume/reconcile-revoked", "", token), (200, b"RESUMED"))
+            expect(denied.result(timeout=8), (200, b"FORBIDDEN"))
+        expect(restored("SELECT delivery_state, attempts, receipt_id IS NULL,evidence_applied FROM nd_outbox;"),
+               "READY|0|t|f")
+        expect(restored("SELECT generation,writable FROM nd_outbox_writer;"), "2|f")
+        print("DC-21 restore authorization PASS: revocation during row wait does not settle the receipt")
+
         # Both instances have read the same unrestored outcome before either
         # can receive the trusted proof and try to persist it.
         competing_worker, competing_port = restored_worker()
@@ -231,7 +244,7 @@ def run(binary):
                 assert ddl.returncode and "55P03" in ddl.stderr, (ddl.returncode, ddl.stderr)
             expect(sorted(result.result(timeout=8) for result in pending),
                    [(200, b"ALREADY_APPLIED"), (200, b"APPLIED")])
-        expect(lookup_logs(worker), ["NO_VALID_RESPONSE", "MISMATCHED", "MATCHED", "MATCHED"])
+        expect(lookup_logs(worker), ["NO_VALID_RESPONSE", "MISMATCHED", "MATCHED", "MATCHED", "MATCHED"])
         expect(lookup_logs(competing_worker), ["MATCHED"])
         print("DC-21 seal maintenance PASS: trigger DDL cannot interleave with evidence settlement")
         mode = "normal"
@@ -247,7 +260,7 @@ def run(binary):
         expect(restored("SELECT generation,writable FROM nd_outbox_writer;"), "2|f")
         expect(empty("SELECT balance,applies FROM ledger;"), "0|0")
         expect(receiver("SELECT balance,applies FROM ledger;"), "7|1")
-        expect(len(lookups), 6)
+        expect(len(lookups), 7)
         expect(len(set(lookups)), 1)
         print("DC-21 restore evidence PASS: concurrent proofs settle once, durable after restart, no replay or automatic unlock")
         print("N12-05 Outbox lookup PASS: lookup outcome logged without proof data or propagation; a matched lookup is not settlement")
@@ -327,7 +340,7 @@ def run(binary):
             expect(reconcile(second_port), (200, b"ALREADY_APPLIED" if generation == 11 else b"UNKNOWN"))
             expect(request(second_port, "/outbox/submit", submission, token), (503, b"UNKNOWN"))
             stop(second_worker)
-            expect(len(lookups), 7 if generation == 11 else 6)
+            expect(len(lookups), 8 if generation == 11 else 7)
         expect(len(set(lookups)), 1)
         expect(empty("SELECT balance,applies FROM ledger;"), "0|0")
         print("DC-21 sealed archive PASS: renewed fence, original evidence, no replay")
