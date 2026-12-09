@@ -1,0 +1,411 @@
+package neton.saga
+
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.KSerializer
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonPrimitive
+import neton.database.api.DbContext
+import neton.database.api.Row
+import neton.durable.CommandDecision
+import neton.durable.CommandReceipt
+import kotlin.coroutines.cancellation.CancellationException
+
+/**
+ * PostgreSQL serial runtime. Bind to an authoritative writer and a trusted scope; authorize public
+ * calls in the host. Use READ COMMITTED. Participants must enforce deadlines and durable idempotency.
+ */
+class SerialSagaRuntime(db: DbContext, scope: SagaStartScope, definitions: List<SerialSagaDefinition>) {
+    private val db = db
+    private val starts = SagaStarts(db, scope)
+    private val scopeArgs = mapOf("ns" to scope.namespace, "tenant" to scope.tenant, "caller" to scope.caller)
+    private val definitions = definitions.associateBy { it.flow to it.version }.also {
+        require(it.size == definitions.size) { "Duplicate Saga flow/version" }
+    }
+
+    suspend fun start(flow: String, key: String, version: Int, input: JsonElement): SagaStartReceipt {
+        boundary()
+        require(serialKey(flow) && serialKey(key) && version > 0)
+        val payload = jsonText(input)
+        val receipt = starts.start(flow, key, version, digest("neton-serial-saga-start-v1:$payload")) { receipt ->
+            val definition = requireNotNull(definitions[flow to version]) { "Unsupported Saga flow/version" }
+            require(definition.inputSchema.accepts(input)) { "Saga input schema rejected payload" }
+            val saga = Checkpoint(receipt.sagaId, flow, version, 0, SerialSagaState.WAITING, null, null, null, input)
+            val first = prepare(saga, definition, 0, SagaStepDirection.FORWARD, emptyList(), now())
+            check(execute("""
+                INSERT INTO ns_serial_saga(saga_id,input_json,state,current_invocation)
+                VALUES (CAST(:id AS uuid),:input,'WAITING',:inv)
+            """.trimIndent(), saga.args + mapOf("input" to payload, "inv" to first.ref.invocationId)) == 1L)
+            insert(first, definition.ordered.first().forward.policy, 0)
+        }
+        if (status(receipt.sagaId) == null) throw SagaStartConflict()
+        return receipt
+    }
+
+    suspend fun findStart(flow: String, key: String): SagaStartReceipt? {
+        require(serialKey(flow) && serialKey(key))
+        val receipt = starts.findStart(flow, key) ?: return null
+        return receipt.takeIf { status(it.sagaId)?.flow == flow }
+    }
+
+    suspend fun status(sagaId: String): SerialSagaStatus? {
+        boundary()
+        return db.transaction {
+            val saga = lock(sagaId) ?: return@transaction null
+            SerialSagaStatus(saga.id, saga.flow, saga.version, saga.revision, saga.state,
+                saga.current?.let { invocation(saga, it).intent }, saga.stop, saga.attention)
+        }
+    }
+
+    /** A bounded journal of original intent identities, attempts and accepted terminal evidence. */
+    suspend fun history(sagaId: String): List<SerialSagaInvocation>? {
+        boundary()
+        return db.transaction {
+            val saga = lock(sagaId) ?: return@transaction null
+            fetchAll("$INTENT WHERE saga_id=CAST(:id AS uuid) ORDER BY direction DESC, " +
+                "CASE WHEN direction='FORWARD' THEN ordinal ELSE -ordinal END", saga.args).map {
+                val row = it.invocation(saga)
+                SerialSagaInvocation(row.intent, row.attempt, row.result, row.abandoned)
+            }
+        }
+    }
+
+    /** Ingress must authenticate and bind evidence to the original participant and the whole [ref]. */
+    suspend fun recordResult(ref: SagaInvocationRef, result: SagaStepResult): SagaResultDisposition {
+        boundary()
+        if (!serialKey(ref.invocationId)) return SagaResultDisposition.NOT_MATCHED
+        return db.transaction {
+            val saga = lock(ref.sagaId) ?: return@transaction SagaResultDisposition.NOT_MATCHED
+            val invocation = findInvocation(saga, ref.invocationId)
+                ?: return@transaction SagaResultDisposition.NOT_MATCHED
+            if (invocation.intent.ref != ref) return@transaction SagaResultDisposition.NOT_MATCHED
+            applyResult(saga, invocation, result, now())
+        }
+    }
+
+    /** Poll from a host-owned worker. A fresh claim sends once; every subsequent claim only queries. */
+    suspend fun runOne(transport: SagaStepTransport): SagaWorkerOutcome {
+        boundary()
+        val work = db.transaction { claim() } ?: return SagaWorkerOutcome.IDLE
+        if (work is Work.Call) {
+            val intent = work.invocation.intent
+            val result = withTimeoutOrNull(work.budget) {
+                if (work.invocation.attempt == 1) transport.dispatch(intent) else transport.query(intent)
+            }
+            db.transaction { finish(work, result) }
+        }
+        return SagaWorkerOutcome.PROGRESSED
+    }
+
+    suspend fun cancel(commandScope: String, command: SagaCancelCommand, actor: String,
+        authorize: suspend () -> Boolean): CommandReceipt =
+        cancellation(commandScope).cancel(command, actor, authorize) decide@{
+            val saga = lock(it.sagaId)
+            if (saga == null || saga.revision != it.expectedVersion || saga.state != SerialSagaState.WAITING ||
+                saga.stop != null) return@decide CommandDecision.CONFLICT
+            val pending = invocation(saga, checkNotNull(saga.current))
+            stopForward(saga, pending, "CANCELLED", now())
+            CommandDecision.APPLIED
+        }
+
+    suspend fun findCancel(commandScope: String, command: SagaCancelCommand, actor: String,
+        authorize: suspend () -> Boolean): CommandReceipt? =
+        cancellation(commandScope).findCancel(command, actor, authorize)
+
+    private suspend fun cancellation(commandScope: String): SagaCancellation {
+        boundary()
+        require(serialKey(commandScope))
+        val binding = JsonArray((listOf("neton-serial-saga-cancel-v1", commandScope) +
+            scopeArgs.values).map(::JsonPrimitive))
+        return SagaCancellation(db, digest(binding.toString()))
+    }
+
+    private suspend fun DbContext.claim(): Work? {
+        val saga = fetchAll("""
+            $CHECKPOINT
+            JOIN ns_serial_saga_intent i ON i.invocation_id=s.current_invocation
+            WHERE $SCOPE AND s.state IN ('WAITING','COMPENSATING')
+              AND i.result_json IS NULL AND NOT i.abandoned
+              AND i.due_ms <= floor(extract(epoch FROM statement_timestamp())*1000)::bigint
+            ORDER BY i.due_ms,i.invocation_id
+            LIMIT 1 FOR UPDATE OF s SKIP LOCKED
+        """.trimIndent(), scopeArgs).singleOrNull()?.checkpoint() ?: return null
+        val pending = invocation(saga, checkNotNull(saga.current))
+        val time = now()
+        if (time < pending.due || (pending.leaseUntil ?: 0) > time) return null
+        val forward = pending.intent.ref.direction == SagaStepDirection.FORWARD
+        if (action(definition(saga), pending) == null) {
+            attention(saga, "MISSING_DEFINITION", if (forward) saga.stop ?: "MISSING_DEFINITION" else saga.stop)
+            return Work.Advanced
+        }
+        if (time >= pending.intent.deadlineEpochMillis || pending.attempt >= pending.limit) {
+            val reason = if (time >= pending.intent.deadlineEpochMillis) "DEADLINE" else "ATTEMPTS_EXHAUSTED"
+            if (forward && pending.attempt == 0) stopForward(saga, pending, reason, time)
+            else attention(saga, reason, if (forward) saga.stop ?: reason else saga.stop)
+            return Work.Advanced
+        }
+        val lease = minOf(time + pending.leaseMillis, pending.intent.deadlineEpochMillis)
+        check(execute("""
+            UPDATE ns_serial_saga_intent SET attempt=attempt+1,lease_until_ms=:lease,due_ms=:lease
+            WHERE invocation_id=:inv AND attempt=:attempt AND result_json IS NULL AND NOT abandoned
+        """.trimIndent(), pending.args + ("lease" to lease)) == 1L)
+        return Work.Call(pending.copy(attempt = pending.attempt + 1, leaseUntil = lease), lease - time)
+    }
+
+    private suspend fun DbContext.finish(call: Work.Call, result: SagaStepResult?) {
+        val ref = call.invocation.intent.ref
+        val saga = lock(ref.sagaId) ?: return
+        val current = invocation(saga, ref.invocationId)
+        val time = now()
+        if (saga.current != ref.invocationId || current.attempt != call.invocation.attempt ||
+            (current.leaseUntil ?: 0) <= time || saga.state == SerialSagaState.NEEDS_ATTENTION)
+            return
+        if (result != null) {
+            val applied = applyResult(saga, current, result, time)
+            if (applied == SagaResultDisposition.APPLIED || applied == SagaResultDisposition.DEFINITION_UNAVAILABLE) return
+        }
+        check(execute("""
+            UPDATE ns_serial_saga_intent SET lease_until_ms=NULL,due_ms=:due
+            WHERE invocation_id=:inv AND attempt=:attempt
+        """.trimIndent(), current.args + ("due" to minOf(time + current.retryMillis, current.intent.deadlineEpochMillis))) == 1L)
+    }
+
+    private suspend fun DbContext.applyResult(saga: Checkpoint, row: Invocation, result: SagaStepResult,
+        time: Long): SagaResultDisposition {
+        val body = boundedJson(SagaStepResult.serializer(), result) ?: return SagaResultDisposition.INVALID
+        if (row.result != null) return if (row.result == result) SagaResultDisposition.DUPLICATE else SagaResultDisposition.CONFLICT
+        if (saga.current != row.intent.ref.invocationId || row.attempt == 0 || row.abandoned)
+            return SagaResultDisposition.NOT_MATCHED
+        val definition = definition(saga)
+        val forward = row.intent.ref.direction == SagaStepDirection.FORWARD
+        val action = action(definition, row)
+        if (definition == null || action == null) {
+            if (saga.attention != "MISSING_DEFINITION")
+                attention(saga, "MISSING_DEFINITION", if (forward) saga.stop ?: "MISSING_DEFINITION" else saga.stop)
+            return SagaResultDisposition.DEFINITION_UNAVAILABLE
+        }
+        if (result.schemaVersion != row.intent.resultSchemaVersion ||
+            planned { action.resultSchema.accepts(result.payload) } != true)
+            return SagaResultDisposition.INVALID
+
+        check(execute("""
+            UPDATE ns_serial_saga_intent SET result_json=:result,succeeded=:success,lease_until_ms=NULL
+            WHERE invocation_id=:inv AND attempt=:attempt AND result_json IS NULL
+        """.trimIndent(), row.args + mapOf("result" to body, "success" to result.succeeded)) == 1L)
+
+        val stop = saga.stop ?: when {
+            !forward -> null
+            time >= row.intent.deadlineEpochMillis -> "DEADLINE"
+            !result.succeeded -> "FORWARD_FAILED"
+            else -> null
+        }
+        when {
+            !forward && !result.succeeded -> attention(saga, "COMPENSATION_FAILED", stop)
+            !forward || stop != null -> unwind(saga.copy(stop = stop), definition, time)
+            row.ordinal == definition.ordered.lastIndex -> save(saga, SerialSagaState.SUCCEEDED, null)
+            else -> advance(saga, definition, row.ordinal + 1, SagaStepDirection.FORWARD, time)
+        }
+        return SagaResultDisposition.APPLIED
+    }
+
+    private fun action(definition: SerialSagaDefinition?, row: Invocation): SerialSagaAction? {
+        val step = definition?.ordered?.getOrNull(row.ordinal) ?: return null
+        val intent = row.intent
+        if (step.id != intent.ref.stepId) return null
+        val action = if (intent.ref.direction == SagaStepDirection.FORWARD) {
+            if (intent.compensation != step.compensation?.contract()) return null
+            step.forward
+        } else step.compensation ?: return null
+        return action.takeIf {
+            intent.participant == it.participant && intent.operation == it.operation &&
+                intent.inputSchemaVersion == it.inputSchema.version && intent.resultSchemaVersion == it.resultSchema.version &&
+                row.limit == it.policy.maxAttempts && row.retryMillis == it.policy.retryMillis &&
+                row.leaseMillis == it.policy.leaseMillis
+        }
+    }
+
+    private suspend fun DbContext.stopForward(saga: Checkpoint, row: Invocation, reason: String, time: Long) {
+        check(row.intent.ref.direction == SagaStepDirection.FORWARD)
+        if (row.attempt != 0) {
+            save(saga.copy(stop = reason), SerialSagaState.WAITING, saga.current)
+            return
+        }
+        check(execute("""
+            UPDATE ns_serial_saga_intent SET abandoned=true
+            WHERE invocation_id=:inv AND attempt=:attempt AND result_json IS NULL
+        """.trimIndent(), row.args) == 1L)
+        val stopped = saga.copy(stop = reason, current = null)
+        definition(saga)?.let { unwind(stopped, it, time) }
+            ?: attention(stopped, "MISSING_DEFINITION", reason)
+    }
+
+    private suspend fun DbContext.unwind(saga: Checkpoint, definition: SerialSagaDefinition, time: Long) {
+        val pending = fetchAll("""
+            SELECT f.ordinal,f.step_id,f.compensation_contract FROM ns_serial_saga_intent f
+            WHERE f.saga_id=CAST(:id AS uuid) AND f.direction='FORWARD' AND f.succeeded
+                AND NOT EXISTS (SELECT 1 FROM ns_serial_saga_intent c WHERE c.saga_id=f.saga_id
+                    AND c.ordinal=f.ordinal AND c.direction='COMPENSATION' AND c.succeeded)
+            ORDER BY f.ordinal DESC LIMIT 1
+        """.trimIndent(), saga.args).singleOrNull()
+        if (pending == null) {
+            save(saga, SerialSagaState.COMPENSATED, null)
+            return
+        }
+        val ordinal = pending.int("ordinal")
+        val contract = pending.compensation()
+        val step = definition.ordered.getOrNull(ordinal)
+        when {
+            step == null || step.id != pending.string("step_id") || step.compensation?.contract() != contract ->
+                attention(saga, "MISSING_DEFINITION", saga.stop, null)
+            contract == null -> attention(saga, "IRREVERSIBLE_STEP", saga.stop, null)
+            else -> advance(saga, definition, ordinal, SagaStepDirection.COMPENSATION, time)
+        }
+    }
+
+    private suspend fun DbContext.advance(saga: Checkpoint, definition: SerialSagaDefinition, ordinal: Int,
+        direction: SagaStepDirection, time: Long) {
+        val facts = fetchAll("""
+            $INTENT WHERE saga_id=CAST(:id AS uuid) AND direction='FORWARD' AND succeeded ORDER BY ordinal
+        """.trimIndent(), saga.args).map {
+            val done = it.invocation(saga)
+            SagaForwardFact(done.intent.ref, done.intent.payload, checkNotNull(done.result).payload)
+        }
+        val next = planned { prepare(saga, definition, ordinal, direction, facts, time) }
+        if (next == null) {
+            attention(saga, "PLANNING_FAILED", saga.stop, null)
+            return
+        }
+        val step = definition.ordered[ordinal]
+        insert(next, if (direction == SagaStepDirection.FORWARD) step.forward.policy
+            else checkNotNull(step.compensation).policy, ordinal)
+        save(saga, if (direction == SagaStepDirection.FORWARD) SerialSagaState.WAITING
+            else SerialSagaState.COMPENSATING, next.ref.invocationId)
+    }
+
+    private fun prepare(saga: Checkpoint, definition: SerialSagaDefinition, ordinal: Int,
+        direction: SagaStepDirection, facts: List<SagaForwardFact>, now: Long): SagaStepIntent {
+        val step = definition.ordered[ordinal]
+        val action = if (direction == SagaStepDirection.FORWARD) step.forward else checkNotNull(step.compensation)
+        val ref = SagaInvocationRef(saga.id, saga.version, step.id, direction, "${saga.id}:$ordinal:${direction.name}")
+        val payload = action.payload(SagaStepFacts(saga.input, facts))
+        require(action.inputSchema.accepts(payload)) { "Saga action input schema rejected payload" }
+        jsonText(payload)
+        return SagaStepIntent(ref, action.participant, action.operation, action.inputSchema.version,
+            action.resultSchema.version, payload, now + action.policy.timeoutMillis,
+            if (direction == SagaStepDirection.FORWARD) step.compensation?.contract() else null)
+    }
+
+    private suspend fun DbContext.insert(intent: SagaStepIntent, policy: SagaStepPolicy, ordinal: Int) {
+        check(execute("""
+            INSERT INTO ns_serial_saga_intent(invocation_id,saga_id,ordinal,step_id,direction,participant,operation,
+                input_schema,result_schema,payload_json,compensation_contract,deadline_ms,due_ms,attempt_limit,retry_ms,lease_ms)
+            VALUES (:inv,CAST(:id AS uuid),:ordinal,:step,:direction,:peer,:operation,:inputSchema,:resultSchema,
+                :payload,CAST(:compensation AS text),:deadline,:due,:limit,:retry,:lease)
+        """.trimIndent(), mapOf(
+            "inv" to intent.ref.invocationId, "id" to intent.ref.sagaId, "ordinal" to ordinal,
+            "step" to intent.ref.stepId, "direction" to intent.ref.direction.name, "peer" to intent.participant,
+            "operation" to intent.operation, "inputSchema" to intent.inputSchemaVersion,
+            "resultSchema" to intent.resultSchemaVersion, "payload" to intent.payload.toString(),
+            "compensation" to intent.compensation?.let { Json.encodeToString(it) },
+            "deadline" to intent.deadlineEpochMillis, "due" to (intent.deadlineEpochMillis - policy.timeoutMillis),
+            "limit" to policy.maxAttempts, "retry" to policy.retryMillis, "lease" to policy.leaseMillis,
+        )) == 1L)
+    }
+
+    private suspend fun DbContext.attention(saga: Checkpoint, reason: String, stop: String?, current: String? = saga.current) =
+        save(saga.copy(stop = stop), SerialSagaState.NEEDS_ATTENTION, current, reason)
+
+    private suspend fun DbContext.save(saga: Checkpoint, state: SerialSagaState, current: String?, attention: String? = null) {
+        check(execute("""
+            UPDATE ns_serial_saga SET revision=revision+1,state=:state,
+                current_invocation=CAST(:current AS text),stop_reason=CAST(:stop AS text),
+                attention_reason=CAST(:attention AS text)
+            WHERE saga_id=CAST(:id AS uuid) AND revision=:revision
+        """.trimIndent(), saga.args + mapOf("revision" to saga.revision, "state" to state.name, "current" to current,
+            "stop" to saga.stop, "attention" to attention)) == 1L)
+    }
+
+    private suspend fun DbContext.lock(id: String): Checkpoint? {
+        if (id.length != 32 || id.any { it !in '0'..'9' && it !in 'a'..'f' }) return null
+        return fetchAll("$CHECKPOINT WHERE $SCOPE AND s.saga_id=CAST(:id AS uuid) FOR UPDATE OF s",
+            scopeArgs + ("id" to id)).singleOrNull()?.checkpoint()
+    }
+
+    private suspend fun DbContext.findInvocation(saga: Checkpoint, id: String): Invocation? =
+        fetchAll("$INTENT WHERE saga_id=CAST(:id AS uuid) AND invocation_id=:inv", saga.args + ("inv" to id))
+            .singleOrNull()?.invocation(saga)
+
+    private suspend fun DbContext.invocation(saga: Checkpoint, id: String): Invocation =
+        checkNotNull(findInvocation(saga, id))
+
+    private fun Row.checkpoint() = Checkpoint(string("id"), string("flow_name"), int("flow_version"), int("revision"),
+        SerialSagaState.valueOf(string("state")), stringOrNull("current_invocation"), stringOrNull("stop_reason"),
+        stringOrNull("attention_reason"), Json.parseToJsonElement(string("input_json")))
+
+    private fun Row.invocation(saga: Checkpoint): Invocation {
+        val ref = SagaInvocationRef(saga.id, saga.version, string("step_id"),
+            SagaStepDirection.valueOf(string("direction")), string("invocation_id"))
+        return Invocation(
+            SagaStepIntent(ref, string("participant"), string("operation"), int("input_schema"),
+                int("result_schema"), Json.parseToJsonElement(string("payload_json")), long("deadline_ms"), compensation()),
+            int("ordinal"), int("attempt"), int("attempt_limit"), long("due_ms"), int("retry_ms"),
+            int("lease_ms"), longOrNull("lease_until_ms"), boolean("abandoned"),
+            stringOrNull("result_json")?.let { Json.decodeFromString<SagaStepResult>(it) },
+        )
+    }
+
+    private fun Row.compensation(): SagaCompensationContract? =
+        stringOrNull("compensation_contract")?.let { Json.decodeFromString<SagaCompensationContract>(it) }
+
+    private fun SerialSagaAction.contract() =
+        SagaCompensationContract(participant, operation, inputSchema.version, resultSchema.version, policy)
+
+    private suspend fun DbContext.now(): Long = fetchAll("SELECT $CLOCK AS now_ms").single().long("now_ms")
+    private suspend fun digest(text: String): String = db.fetchAll(
+        "SELECT encode(sha256(convert_to(:input,'UTF8')),'hex') AS digest", mapOf("input" to text)).single().string("digest")
+    private fun definition(saga: Checkpoint) = definitions[saga.flow to saga.version]
+    private suspend fun boundary() = check(!db.inTransaction()) { "Saga API requires its own transaction boundary" }
+
+    private data class Checkpoint(val id: String, val flow: String, val version: Int, val revision: Int,
+        val state: SerialSagaState, val current: String?, val stop: String?, val attention: String?, val input: JsonElement) {
+        val args get() = mapOf("id" to id)
+    }
+
+    private data class Invocation(val intent: SagaStepIntent, val ordinal: Int, val attempt: Int, val limit: Int,
+        val due: Long, val retryMillis: Int, val leaseMillis: Int, val leaseUntil: Long?, val abandoned: Boolean,
+        val result: SagaStepResult?) {
+        val args get() = mapOf("inv" to intent.ref.invocationId, "attempt" to attempt)
+    }
+
+    private sealed interface Work {
+        data object Advanced : Work
+        data class Call(val invocation: Invocation, val budget: Long) : Work
+    }
+}
+
+private const val CLOCK = "floor(extract(epoch FROM clock_timestamp())*1000)::bigint"
+private const val SCOPE = "b.namespace=:ns AND b.tenant=:tenant AND b.caller_scope=:caller"
+private const val CHECKPOINT = """
+    SELECT replace(s.saga_id::text,'-','') AS id,b.flow_name,b.flow_version,s.input_json,s.revision,
+           s.state,s.current_invocation,s.stop_reason,s.attention_reason
+    FROM ns_serial_saga s JOIN ns_saga_start b ON b.saga_id=s.saga_id
+"""
+private const val INTENT = """
+    SELECT invocation_id,ordinal,step_id,direction,participant,operation,input_schema,result_schema,payload_json,compensation_contract,
+           deadline_ms,due_ms,attempt,attempt_limit,retry_ms,lease_ms,lease_until_ms,abandoned,result_json
+    FROM ns_serial_saga_intent
+"""
+
+private fun jsonText(payload: JsonElement) = payload.toString().also { require(validBody(it)) { "Invalid Saga payload" } }
+private fun <T> boundedJson(serializer: KSerializer<T>, value: T): String? =
+    planned { Json.encodeToString(serializer, value).takeIf(::validBody) }
+private fun validBody(text: String): Boolean = text.length <= 16_384 && '\u0000' !in text &&
+    text.encodeToByteArray(throwOnInvalidSequence = true).size <= 16_384
+private inline fun <T> planned(block: () -> T): T? = try {
+    block()
+} catch (cancelled: CancellationException) {
+    throw cancelled
+} catch (_: Exception) {
+    null
+}

@@ -1,4 +1,71 @@
-# Neton Saga compensation authority (unpublished)
+# Neton Saga (unpublished)
+
+## Versioned serial runtime
+
+Apply Saga `V007__saga_start_keys.sql` and `V011__serial_saga_runtime.sql`
+before constructing `SerialSagaRuntime`; cancellation also uses Durable
+`V006__timers_and_commands.sql`. This is a separate PostgreSQL profile, not a
+migration of legacy Checkout state or an extension of its snapshot handoff.
+Use a trusted `SagaStartScope`, an authoritative writer, and READ COMMITTED.
+
+Register explicit `SerialSagaDefinition` values for the versions still in use.
+Definitions have 1 to 64 ordered steps. Keep validators and planners pure,
+bounded and immutable per version; planners take the original JSON input and
+persisted successful forward facts, not a database session, clock or random
+generator. A null compensation is an explicit irreversible barrier. JSON
+input, command payloads and result envelopes are each limited to 16 KiB.
+
+- `start` commits the scoped key, version, input, checkpoint and first intent
+  together. Retry with the same key, version and exact serialized JSON input,
+  or call `findStart` after an ambiguous commit. `status` and `history` show
+  the checkpoint revision, stable invocation identities and accepted results.
+- Poll `runOne` from a host-owned, bounded worker loop. `IDLE` means no due
+  work was claimed; back off and poll again. The first committed claim allows
+  one dispatch call; later claims only query the same intent. The transport
+  returns null for an acknowledgement, 404, timeout or unknown outcome.
+  Transport exceptions leave the claim for lease expiry. There is no blind
+  resend even if the process died before making its dispatch call. The adapter
+  must ensure peers durably deduplicate by invocation, enforce the transmitted
+  deadline, and never return a terminal forward failure unless future execution
+  of that invocation is fenced. A plain absence check is not that guarantee.
+- `recordResult` accepts an exact Saga ID, pinned version, step ID, direction
+  and invocation ID. The host must authenticate and bind evidence to the
+  original participant and scope before calling it; knowing an ID is not
+  authority. Identical terminal results are idempotent; mismatched, malformed
+  and conflicting results do not replace accepted evidence. A late authoritative
+  result can resolve an uncertain invocation while it remains the current one.
+- `cancel` is a scoped, audited command using the expected checkpoint
+  revision; `findCancel` retrieves its original decision. For a claimed forward,
+  cancellation stops new forward intents but waits for an authoritative result.
+  Compensation starts with the last known successful forward, including a
+  late success, and proceeds backward one confirmed action at a time.
+  A failed, unknown or irreversible compensation barrier never releases
+  earlier compensation. A cancelled Saga with no completed effect can reach
+  `COMPENSATED` without dispatching a compensation.
+
+Wait deadlines and attempt budgets are per invocation. Polling persists expiry
+and exhaustion; without a poller, status alone does not expire a Saga.
+`NEEDS_ATTENTION` is retained for investigation. An operator can relay trusted
+terminal evidence through the same result ingress; this profile has no override,
+force-resend, or general resume command for definitive failure, missing
+definitions or planning errors. A missing version is never substituted with a
+newer one. Keep original versions deployed until their work drains.
+
+The host owns authentication, transport, worker lifecycle and admission limits.
+This profile has no built-in HTTP adapter, global backlog/concurrency quota,
+retention/compaction, migration, flow-wide deadline, parallel/DAG execution
+or arbitrary code replay. It is not the roadmap's full distributed acceptance
+gate and does not provide isolation or exactly-once external execution.
+
+The macOS arm64 PostgreSQL tests require a disposable loopback database named
+`neton_serial_saga_test` with the three migrations above applied. Set
+`NETON_SERIAL_SAGA_TEST_DB=postgresql://USER:PASSWORD@127.0.0.1:PORT/neton_serial_saga_test`
+and run `./gradlew :neton-saga:macosArm64Test` (use the checkout's configured
+Netonstream source path). The tests create isolated scope IDs and leave their
+rows in that disposable database. Without the environment variable the DB
+tests do not connect.
+
+## Compensation authority
 
 `CompensationStore` uses the PostgreSQL migration under `sql/postgresql`. Register a
 scope-qualified operation ID in the transaction that writes its immutable outbox
