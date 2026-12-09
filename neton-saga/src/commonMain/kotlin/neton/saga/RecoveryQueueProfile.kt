@@ -81,45 +81,50 @@ class PostgresRecoveryQueueGate(private val scope: String, private val physical:
     suspend fun checkAdmission(tx: DbContext, lanes: List<RecoveryQueueLane>,
         pending: suspend DbContext.(limit: Int) -> RecoveryQueueUsage): RecoveryQueueDenial? {
         val first = lanes.firstOrNull() ?: return null
-        if (!enter(tx)) return RecoveryQueueDenial(first, RecoveryQueuePause.PROFILE_MISMATCH)
-        return profile.checkBatch(lanes, tx.pending(physical))
+        return withBoundedLockWait(tx) {
+            if (!bindProfile()) RecoveryQueueDenial(first, RecoveryQueuePause.PROFILE_MISMATCH)
+            else profile.checkBatch(lanes, pending(physical))
+        }
     }
 
     /** Binds on first committed use. Propagate [RecoveryQueueGateBusy] out of the owner transaction. */
+    suspend fun enter(tx: DbContext): Boolean = withBoundedLockWait(tx) { bindProfile() }
+
     @OptIn(InternalNetonApi::class)
-    suspend fun enter(tx: DbContext): Boolean {
+    private suspend fun <T> withBoundedLockWait(tx: DbContext, block: suspend DbContext.() -> T): T {
         check(tx.dialect is PostgresDialect && tx.inTransaction())
-        val key = mapOf("scope" to scope)
         val timing = tx.fetchAll("""
             SELECT setting AS previous, current_setting('transaction_isolation') AS level,
                    CASE WHEN setting::integer NOT BETWEEN 1 AND 2000 THEN set_config('lock_timeout','2s',true) END AS capped
             FROM pg_settings WHERE name='lock_timeout'
         """.trimIndent()).single()
         check(timing.string("level") == "read committed") { "Queue admission requires a fresh snapshot after the capacity lock" }
-        val matches = try {
-            tx.fetchAll("SELECT pg_advisory_xact_lock(hashtextextended('neton-saga:recovery-queue:'||:scope,0))::text AS locked", key)
-            val pinned = tx.fetchAll("""
-                SELECT physical_limit,compensation_reserve,result_reserve FROM ns_recovery_queue_profile WHERE scope=:scope
-            """.trimIndent(), key).singleOrNull()
-            if (pinned != null) {
-                pinned.int("physical_limit") == physical && pinned.int("compensation_reserve") == compensationReserve &&
-                    pinned.int("result_reserve") == resultReserve
-            } else {
-                check(tx.execute("""
-                    INSERT INTO ns_recovery_queue_profile(scope,physical_limit,compensation_reserve,result_reserve)
-                    VALUES (:scope,:physical,:compensation,:result)
-                """.trimIndent(), key + mapOf("physical" to physical, "compensation" to compensationReserve, "result" to resultReserve)) == 1L)
-                true
-            }
+        val result = try {
+            tx.block()
         } catch (failure: Exception) {
             if (failure.isPostgresLockUnavailable()) throw RecoveryQueueGateBusy(failure)
             throw failure
         }
-        // Keep capacity-profile lock waits bounded, but do not change the subsequent business SQL's timeout.
+        // Admission is bounded, but subsequent business SQL retains its original timeout.
         if (timing.stringOrNull("capped") != null) {
             tx.fetchAll("SELECT set_config('lock_timeout',:previous,true)", mapOf("previous" to timing.string("previous")))
         }
-        return matches
+        return result
+    }
+
+    private suspend fun DbContext.bindProfile(): Boolean {
+        val key = mapOf("scope" to scope)
+        fetchAll("SELECT pg_advisory_xact_lock(hashtextextended('neton-saga:recovery-queue:'||:scope,0))::text AS locked", key)
+        val pinned = fetchAll("""
+            SELECT physical_limit,compensation_reserve,result_reserve FROM ns_recovery_queue_profile WHERE scope=:scope
+        """.trimIndent(), key).singleOrNull()
+        if (pinned != null) return pinned.int("physical_limit") == physical &&
+            pinned.int("compensation_reserve") == compensationReserve && pinned.int("result_reserve") == resultReserve
+        check(execute("""
+            INSERT INTO ns_recovery_queue_profile(scope,physical_limit,compensation_reserve,result_reserve)
+            VALUES (:scope,:physical,:compensation,:result)
+        """.trimIndent(), key + mapOf("physical" to physical, "compensation" to compensationReserve, "result" to resultReserve)) == 1L)
+        return true
     }
 }
 

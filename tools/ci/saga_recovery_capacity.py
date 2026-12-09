@@ -194,6 +194,28 @@ def run(binary):
         expect(pending(), "0")
         print("DC-18 profile lock PASS: admission pauses without recording the key; original key recovers")
 
+        count_key = "dc18-count-lock"
+        before_count = coordinator("SELECT count(*) FROM saga_state;")
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            with _hold_fixture_lock(coordinator, """
+                LOCK TABLE saga_queue IN ACCESS EXCLUSIVE MODE; SELECT pg_backend_pid();
+            """.strip(), "recovery pending-count read") as blocked:
+                pending_start = executor.submit(call, "start", f"{count_key}|1|{expiry}", instance=other_port)
+                blocked(1)
+                expect(pending_start.result(timeout=6), (503, b"RECOVERY_QUEUE_PAUSED:GATE_BUSY"))
+                expect(call("start-status", count_key)[0], 404)
+                expect(coordinator("SELECT count(*) FROM saga_state;"), before_count)
+                expect(coordinator("""
+                    SELECT pg_try_advisory_xact_lock(hashtextextended('neton-saga:recovery-queue:dc03:checkout',0));
+                """), "t")
+        count_recovered = begin(count_key)
+        expect(begin(count_key), count_recovered)
+        expect(pending(), "1")
+        send(f"{count_recovered}:reserve:command")
+        expect(stock("SELECT count(*) FROM reservation WHERE saga_id=:'id';", id=count_recovered), "1")
+        expect(pending(), "0")
+        print("DC-18 pending count lock PASS: bounded pause releases admission gate; original key recovers once")
+
         coordinator("""
             CREATE SEQUENCE fixture_dispatch_attempt;
             CREATE FUNCTION fixture_fail_first_dispatch() RETURNS trigger LANGUAGE plpgsql AS $$
