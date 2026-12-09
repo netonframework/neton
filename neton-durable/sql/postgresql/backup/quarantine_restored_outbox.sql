@@ -6,7 +6,7 @@
 -- able to remove/disable triggers or replace the restored writer table.
 -- Do not use this step on the live primary. It does not fence a different database.
 \set ON_ERROR_STOP on
-LOCK TABLE public.nd_outbox_writer IN ACCESS EXCLUSIVE MODE;
+LOCK TABLE public.nd_outbox_writer IN ACCESS EXCLUSIVE MODE NOWAIT;
 \if :{?restored_generation}
 SELECT set_config('neton.restored_writer_generation', :'restored_generation', true);
 \else

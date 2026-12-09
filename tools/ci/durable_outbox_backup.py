@@ -12,7 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from durable_dc03 import ROOT, database, expect, hold_outbox_row, request, start, stop
+from durable_dc03 import ROOT, _hold_fixture_lock, database, expect, hold_outbox_row, request, start, stop
 
 
 QUARANTINE = ROOT / "neton-durable/sql/postgresql/backup/quarantine_restored_outbox.sql"
@@ -282,8 +282,20 @@ def run(binary):
         assert mismatched.returncode and "resource does not match reservation" in mismatched.stderr, mismatched.stderr
         expect(repeated(seal_query), original_seal)
         expect(repeated("SELECT generation,writable FROM nd_outbox_writer;"), "11|f")
+        with _hold_fixture_lock(repeated, "LOCK TABLE public.nd_outbox_writer IN ACCESS SHARE MODE; SELECT pg_backend_pid();",
+                                "restored writer reader"):
+            contended = subprocess.run(["psql", "-Xq", "-v", "VERBOSITY=verbose",
+                                       "-v", "restored_resource=outbox-fixture", "-v", "restored_generation=12",
+                                       "--single-transaction", "-d", repeated_uri,
+                                       "-c", "CREATE TABLE public.fixture_restore_step(marker integer)", "-f", QUARANTINE],
+                                      capture_output=True, text=True, timeout=5)
+            assert contended.returncode and "55P03" in contended.stderr, contended.stderr
+            expect(repeated("SELECT to_regclass('public.fixture_restore_step') IS NULL;"), "t")
+            expect(repeated(seal_query), original_seal)
+            expect(repeated("SELECT generation,writable FROM nd_outbox_writer;"), "11|f")
         print("DC-21 standalone restore guard PASS: failed LOCK TABLE does not replace the existing seal")
         print("DC-21 restore resource PASS: missing or wrong binding rolls back; existing seal is unchanged")
+        print("DC-21 restore contention PASS: busy target fails immediately and rolls back the preceding step")
         expect(json.loads(repeated(ENVELOPE, id=operation)), snapshot)
         expect(repeated("SELECT delivery_state,attempts,receipt_id,evidence_applied FROM nd_outbox;"),
                f"HANDED_OFF|0|{receipt.decode()}|t")

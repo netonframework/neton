@@ -8,6 +8,10 @@ without creating or reconnecting to a database, and execute that SQL and
 invocation against the offline target. Do not use the quarantine script on a live primary.
 The script stops on errors, including a missing transaction, but the command-line
 flag is still required to stop on errors in the preceding archive SQL.
+At the quarantine step, a conflicting writer-table lock fails immediately. Keep the
+target offline, investigate the conflicting access, and restart from the archive;
+do not retry the seal independently of the restore. The archive SQL itself may
+acquire other locks before the quarantine step.
 
 Reserve `VALUE` for `RESOURCE` from an authority outside the backup and pass both
 values from that same reservation. The resource must match the archive writer.
