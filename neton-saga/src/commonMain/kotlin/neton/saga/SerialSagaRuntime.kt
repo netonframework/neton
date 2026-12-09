@@ -18,9 +18,12 @@ import kotlin.coroutines.cancellation.CancellationException
  * PostgreSQL serial runtime. Bind to an authoritative writer and a trusted scope; authorize public
  * calls in the host. Use READ COMMITTED. Participants must enforce deadlines and durable idempotency.
  */
-class SerialSagaRuntime(db: DbContext, scope: SagaStartScope, definitions: List<SerialSagaDefinition>) {
+class SerialSagaRuntime(db: DbContext, scope: SagaStartScope, definitions: List<SerialSagaDefinition>, capacity: SerialSagaCapacity?) {
+    constructor(db: DbContext, scope: SagaStartScope, definitions: List<SerialSagaDefinition>) : this(db, scope, definitions, null)
+
     private val db = db
-    private val starts = SagaStarts(db, scope)
+    private val writeDb = if (capacity == null) db else SerialSagaCapacityDb(db, capacity)
+    private val starts = SagaStarts(writeDb, scope)
     private val scopeArgs = mapOf("ns" to scope.namespace, "tenant" to scope.tenant, "caller" to scope.caller)
     private val definitions = definitions.associateBy { it.flow to it.version }.also {
         require(it.size == definitions.size) { "Duplicate Saga flow/version" }
@@ -77,7 +80,7 @@ class SerialSagaRuntime(db: DbContext, scope: SagaStartScope, definitions: List<
     suspend fun recordResult(ref: SagaInvocationRef, result: SagaStepResult): SagaResultDisposition {
         boundary()
         if (!serialKey(ref.invocationId)) return SagaResultDisposition.NOT_MATCHED
-        return db.transaction {
+        return writeDb.transaction {
             val saga = lock(ref.sagaId) ?: return@transaction SagaResultDisposition.NOT_MATCHED
             val invocation = findInvocation(saga, ref.invocationId)
                 ?: return@transaction SagaResultDisposition.NOT_MATCHED
@@ -89,20 +92,20 @@ class SerialSagaRuntime(db: DbContext, scope: SagaStartScope, definitions: List<
     /** Poll from a host-owned worker. A fresh claim sends once; every subsequent claim only queries. */
     suspend fun runOne(transport: SagaStepTransport): SagaWorkerOutcome {
         boundary()
-        val work = db.transaction { claim() } ?: return SagaWorkerOutcome.IDLE
+        val work = writeDb.transaction { claim() } ?: return SagaWorkerOutcome.IDLE
         if (work is Work.Call) {
             val intent = work.invocation.intent
             val result = withTimeoutOrNull(work.budget) {
                 if (work.invocation.attempt == 1) transport.dispatch(intent) else transport.query(intent)
             }
-            db.transaction { finish(work, result) }
+            writeDb.transaction { finish(work, result) }
         }
         return SagaWorkerOutcome.PROGRESSED
     }
 
     suspend fun cancel(commandScope: String, command: SagaCancelCommand, actor: String,
         authorize: suspend () -> Boolean): CommandReceipt =
-        cancellation(commandScope).cancel(command, actor, authorize) decide@{
+        cancellation(commandScope, write = true).cancel(command, actor, authorize) decide@{
             val saga = lock(it.sagaId)
             if (saga == null || saga.revision != it.expectedVersion || saga.state != SerialSagaState.WAITING ||
                 saga.stop != null) return@decide CommandDecision.CONFLICT
@@ -122,7 +125,7 @@ class SerialSagaRuntime(db: DbContext, scope: SagaStartScope, definitions: List<
     suspend fun recoverWithEvidence(commandScope: String, command: SerialSagaRecoveryCommand, actor: String,
         authorize: suspend () -> Boolean): CommandReceipt {
         val (scope, fingerprint) = recoveryBinding(commandScope, command, actor, authorize)
-        return DurableCommands(db, scope).execute(actor, command.commandId, fingerprint, authorize) decide@{
+        return DurableCommands(writeDb, scope).execute(actor, command.commandId, fingerprint, authorize) decide@{
             val saga = lock(command.ref.sagaId) ?: return@decide CommandDecision.CONFLICT
             if (!authorize()) throw CommandDenied()
             if (saga.state != SerialSagaState.NEEDS_ATTENTION || saga.revision != command.expectedRevision ||
@@ -160,47 +163,71 @@ class SerialSagaRuntime(db: DbContext, scope: SagaStartScope, definitions: List<
         return digest(scope.toString()) to digest(Json.encodeToString(command))
     }
 
-    private suspend fun cancellation(commandScope: String): SagaCancellation {
+    private suspend fun cancellation(commandScope: String, write: Boolean = false): SagaCancellation {
         boundary()
         require(serialKey(commandScope))
         val binding = JsonArray((listOf("neton-serial-saga-cancel-v1", commandScope) +
             scopeArgs.values).map(::JsonPrimitive))
-        return SagaCancellation(db, digest(binding.toString()))
+        return SagaCancellation(if (write) writeDb else db, digest(binding.toString()))
     }
 
     private suspend fun DbContext.claim(): Work? {
+        val capacity = serialCapacityGate
+        val lanes = capacity?.availableWorkerLanes()
+        val eligibility = if (lanes == null) "" else """
+            AND (i.deadline_ms <= floor(extract(epoch FROM statement_timestamp())*1000)::bigint OR i.attempt >= i.attempt_limit
+                 OR (i.attempt>0 AND :resultLane) OR (i.attempt=0 AND i.direction='FORWARD' AND :normalLane)
+                 OR (i.attempt=0 AND i.direction='COMPENSATION' AND :compensationLane))
+        """.trimIndent()
+        val args = if (lanes == null) scopeArgs else scopeArgs + mapOf(
+            "resultLane" to (RecoveryQueueLane.RESULT in lanes), "normalLane" to (RecoveryQueueLane.NORMAL in lanes),
+            "compensationLane" to (RecoveryQueueLane.COMPENSATION in lanes),
+        )
         val saga = fetchAll("""
             $CHECKPOINT
             JOIN ns_serial_saga_intent i ON i.invocation_id=s.current_invocation
             WHERE $SCOPE AND s.state IN ('WAITING','COMPENSATING')
               AND i.result_json IS NULL AND NOT i.abandoned
               AND i.due_ms <= floor(extract(epoch FROM statement_timestamp())*1000)::bigint
+              $eligibility
             ORDER BY i.due_ms,i.invocation_id
             LIMIT 1 FOR UPDATE OF s SKIP LOCKED
-        """.trimIndent(), scopeArgs).singleOrNull()?.checkpoint() ?: return null
+        """.trimIndent(), args).singleOrNull()?.checkpoint() ?: return null
         val pending = invocation(saga, checkNotNull(saga.current))
         val time = now()
         if (time < pending.due || (pending.leaseUntil ?: 0) > time) return null
         val forward = pending.intent.ref.direction == SagaStepDirection.FORWARD
         if (action(definition(saga), pending) == null) {
+            if (pending.attempt == 0) releasePending(pending)
             attention(saga, "MISSING_DEFINITION", if (forward) saga.stop ?: "MISSING_DEFINITION" else saga.stop)
             return Work.Advanced
         }
         if (time >= pending.intent.deadlineEpochMillis || pending.attempt >= pending.limit) {
             val reason = if (time >= pending.intent.deadlineEpochMillis) "DEADLINE" else "ATTEMPTS_EXHAUSTED"
             if (forward && pending.attempt == 0) stopForward(saga, pending, reason, time)
-            else attention(saga, reason, if (forward) saga.stop ?: reason else saga.stop)
+            else {
+                if (pending.attempt == 0) releasePending(pending)
+                attention(saga, reason, if (forward) saga.stop ?: reason else saga.stop)
+            }
             return Work.Advanced
         }
         val lease = minOf(time + pending.leaseMillis, pending.intent.deadlineEpochMillis)
+        val permit = if (capacity == null) null else capacity.tryAcquireWorker(pending.intent.ref.invocationId,
+            pending.attempt + 1, when {
+                pending.attempt > 0 -> RecoveryQueueLane.RESULT
+                forward -> RecoveryQueueLane.NORMAL
+                else -> RecoveryQueueLane.COMPENSATION
+            }, lease) ?: return null
+        if (pending.attempt == 0) releasePending(pending)
         check(execute("""
             UPDATE ns_serial_saga_intent SET attempt=attempt+1,lease_until_ms=:lease,due_ms=:lease
             WHERE invocation_id=:inv AND attempt=:attempt AND result_json IS NULL AND NOT abandoned
         """.trimIndent(), pending.args + ("lease" to lease)) == 1L)
-        return Work.Call(pending.copy(attempt = pending.attempt + 1, leaseUntil = lease), lease - time)
+        return Work.Call(pending.copy(attempt = pending.attempt + 1, leaseUntil = lease), lease - time, permit)
     }
 
     private suspend fun DbContext.finish(call: Work.Call, result: SagaStepResult?) {
+        call.permit?.let { checkNotNull(serialCapacityGate).releaseWorker(it) }
         val ref = call.invocation.intent.ref
         val saga = lock(ref.sagaId) ?: return
         val current = invocation(saga, ref.invocationId)
@@ -278,6 +305,7 @@ class SerialSagaRuntime(db: DbContext, scope: SagaStartScope, definitions: List<
             save(saga.copy(stop = reason), SerialSagaState.WAITING, saga.current)
             return
         }
+        releasePending(row)
         check(execute("""
             UPDATE ns_serial_saga_intent SET abandoned=true
             WHERE invocation_id=:inv AND attempt=:attempt AND result_json IS NULL
@@ -344,6 +372,11 @@ class SerialSagaRuntime(db: DbContext, scope: SagaStartScope, definitions: List<
     }
 
     private suspend fun DbContext.insert(intent: SagaStepIntent, policy: SagaStepPolicy, ordinal: Int) {
+        serialCapacityGate?.reservePending(intent.ref.invocationId, when {
+            intent.ref.direction == SagaStepDirection.COMPENSATION -> RecoveryQueueLane.COMPENSATION
+            ordinal == 0 -> RecoveryQueueLane.NORMAL
+            else -> RecoveryQueueLane.RESULT
+        })
         check(execute("""
             INSERT INTO ns_serial_saga_intent(invocation_id,saga_id,ordinal,step_id,direction,participant,operation,
                 input_schema,result_schema,payload_json,compensation_contract,deadline_ms,due_ms,attempt_limit,retry_ms,lease_ms)
@@ -358,6 +391,10 @@ class SerialSagaRuntime(db: DbContext, scope: SagaStartScope, definitions: List<
             "deadline" to intent.deadlineEpochMillis, "due" to (intent.deadlineEpochMillis - policy.timeoutMillis),
             "limit" to policy.maxAttempts, "retry" to policy.retryMillis, "lease" to policy.leaseMillis,
         )) == 1L)
+    }
+
+    private suspend fun DbContext.releasePending(row: Invocation) {
+        serialCapacityGate?.let { check(it.releasePending(row.intent.ref.invocationId)) { "Missing Saga pending reservation" } }
     }
 
     private suspend fun DbContext.attention(saga: Checkpoint, reason: String, stop: String?, current: String? = saga.current) =
@@ -427,7 +464,7 @@ class SerialSagaRuntime(db: DbContext, scope: SagaStartScope, definitions: List<
 
     private sealed interface Work {
         data object Advanced : Work
-        data class Call(val invocation: Invocation, val budget: Long) : Work
+        data class Call(val invocation: Invocation, val budget: Long, val permit: SerialSagaWorkerPermit?) : Work
     }
 }
 

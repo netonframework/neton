@@ -23,6 +23,7 @@ def run(binary, manual=False):
         coordinator((ROOT / "neton-saga/sql/postgresql/V011__serial_saga_runtime.sql").read_text())
         coordinator((ROOT / "neton-saga/sql/postgresql/V012__serial_saga_evidence_recovery.sql").read_text())
         coordinator((ROOT / "neton-saga/sql/postgresql/V014__serial_saga_retention.sql").read_text())
+        coordinator((ROOT / "neton-saga/sql/postgresql/V015__serial_saga_capacity.sql").read_text())
         traffic, wires, evidence = Counter(), {}, {}
         order = []
         lock = threading.Lock()
@@ -99,12 +100,18 @@ def run(binary, manual=False):
         expect(second, first)
         expect(call("start", start_wire.replace("order-7", "other")), (409, b"CONFLICT"))
         saga = first[1].decode()
+        other_process, other_port = boot()
+        expect(request(other_port, "/serial/start", start_wire.replace('"original"', '"second"'), token), (503, b"CAPACITY"))
+        expect(coordinator("SELECT count(*) FROM ns_saga_start;"), "1")
+        expect(coordinator("SELECT lane FROM ns_serial_saga_pending_capacity;"), "NORMAL")
+        stop(other_process)
         archived = {"sagaId": saga, "commandId": "pre-terminal", "expectedRevision": 0}
         expect(json.loads(call("archive", json.dumps(archived), operator)[1])["decision"], "CONFLICT")
         expect(call("status", saga), (200, b"WAITING|1|reserve"))
         progress()
         progress()
         expect(call("status", saga), (200, b"WAITING|1|capture"))
+        expect(coordinator("SELECT count(*) FROM ns_serial_saga_pending_capacity;"), "0")
         expect(payment("SELECT count(*) FROM serial_fixture_effect WHERE operation='capture';"), "1")
         stop(proc)
         proc, port = boot()
@@ -113,6 +120,7 @@ def run(binary, manual=False):
         expect(call("status", saga), (200, b"WAITING|1|reject-shipment"))
         progress()
         expect(call("status", saga), (200, b"COMPENSATING|1|refund"))
+        expect(coordinator("SELECT lane FROM ns_serial_saga_pending_capacity;"), "COMPENSATION")
         progress()
         expect(call("status", saga), (200, b"COMPENSATING|1|refund"))
         expect(stock("SELECT count(*) FROM serial_fixture_effect WHERE operation='release';"), "0")
@@ -158,6 +166,10 @@ def run(binary, manual=False):
         expect(call("status", saga), (200, b"COMPENSATING|1|release"))
         progress()
         expect(call("status", saga), (200, b"COMPENSATED|1|"))
+        expect(coordinator("""
+            SELECT (SELECT count(*) FROM ns_serial_saga_pending_capacity),
+                   (SELECT count(*) FROM ns_serial_saga_worker_capacity);
+        """), "0|0")
         capture = evidence["capture"]
         expect(call("result", json.dumps(capture), "bad-token"), (401, b"UNAUTHORIZED"))
         expect(call("result", json.dumps(capture)), (200, b"DUPLICATE"))
@@ -207,6 +219,7 @@ def run(binary, manual=False):
                    (SELECT count(*) FROM nd_management_audit WHERE receipt_id=CAST(:'receipt' AS uuid));
         """, receipt=json.loads(archived_receipt)["receiptId"]), "null|5|5|1")
         print("Serial Saga archive PASS: terminal and replay windows enforced; original keys/results survive redaction and restart")
+        print("Serial Saga capacity PASS: two processes share a strict normal bound and return reservations and worker permits")
         if manual:
             print("Serial Saga evidence recovery PASS: unauthorized and stale denied; original receipt and audit survive lost reply and restart")
         else:

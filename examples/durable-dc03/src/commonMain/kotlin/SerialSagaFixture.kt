@@ -31,7 +31,10 @@ import neton.saga.SagaStepTransport
 import neton.saga.SerialSagaAction
 import neton.saga.SerialSagaArchive
 import neton.saga.SerialSagaArchiveCommand
+import neton.saga.SerialSagaCapacity
+import neton.saga.SerialSagaCapacityLimits
 import neton.saga.SerialSagaDefinition
+import neton.saga.SerialSagaPendingCapacityPaused
 import neton.saga.SerialSagaRecoveryCommand
 import neton.saga.SerialSagaRuntime
 import neton.saga.SerialSagaStep
@@ -56,8 +59,10 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
     )
     val client = if (role == "coordinator") HttpClient.create {} else null
     val scope = SagaStartScope("serial-fixture", "local", "checkout")
+    val limits = SerialSagaCapacityLimits(3, 1, 1)
+    val capacity = SerialSagaCapacity("serial-fixture", limits, limits)
     val saga = client?.let { SerialSagaRuntime(db, scope,
-        listOf(SerialSagaDefinition("checkout", 1, schema, steps))) }
+        listOf(SerialSagaDefinition("checkout", 1, schema, steps)), capacity) }
     val archive = client?.let { SerialSagaArchive(db, scope, 60_000) }
     val transport = client?.let { httpClient -> object : SagaStepTransport {
         private val peers = mapOf("stock" to checkNotNull(getEnv("DC03_TRACE_STOCK")),
@@ -135,7 +140,10 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
                                 }
                         }
                     }
-                } } catch (_: CommandDenied) {
+                } } catch (_: SerialSagaPendingCapacityPaused) {
+                    ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                    return@post ctx.response.text("CAPACITY")
+                } catch (_: CommandDenied) {
                     ctx.response.status = HttpStatus.FORBIDDEN
                     return@post ctx.response.text("FORBIDDEN")
                 } catch (_: CommandIdentityConflict) {
