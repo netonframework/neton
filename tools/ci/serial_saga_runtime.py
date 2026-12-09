@@ -24,7 +24,7 @@ def install(sql):
         sql((ROOT / "neton-saga/sql/postgresql" / migration).read_text())
 
 
-def run(binary, manual=False, migrate=False):
+def run(binary, manual=False, migrate=False, takeover=False):
     with ExitStack() as stack:
         token = secrets.token_hex(32)
         operator = secrets.token_hex(32)
@@ -61,6 +61,8 @@ def run(binary, manual=False, migrate=False):
         traffic, wires, evidence = Counter(), {}, {}
         order = []
         lock = threading.Lock()
+        refund_committed = threading.Event()
+        release_old_reply = threading.Event()
 
         def peer(role):
             peer_uri, sql = stack.enter_context(database(role))
@@ -89,7 +91,11 @@ def run(binary, manual=False, migrate=False):
                         expect(wires.setdefault(operation, raw), raw)
                         evidence[operation] = {"ref": intent["ref"], "result": json.loads(result)}
                         order.append(key)
-                    if self.path == "/serial/dispatch" and operation in ("capture", "refund"):
+                    if takeover and self.path == "/serial/dispatch" and operation == "refund":
+                        refund_committed.set()
+                        expect(release_old_reply.wait(timeout=8), True)
+                        result = json.dumps(dict(json.loads(result), succeeded=False)).encode()
+                    elif self.path == "/serial/dispatch" and operation in ("capture", "refund"):
                         # The participant already committed, but the caller receives no proof.
                         self.send_error(503)
                         return
@@ -185,12 +191,41 @@ def run(binary, manual=False, migrate=False):
         progress()
         expect(call("status", saga), (200, b"COMPENSATING|1|refund"))
         expect(coordinator("SELECT lane FROM ns_serial_saga_pending_capacity;"), "COMPENSATION")
-        progress()
-        expect(call("status", saga), (200, b"COMPENSATING|1|refund"))
+        if takeover:
+            _, next_port = boot()
+            with ThreadPoolExecutor(1) as pool:
+                previous = pool.submit(call, "tick")
+                try:
+                    expect(refund_committed.wait(timeout=6), True)
+                    expect(request(next_port, "/serial/tick", "", token), (200, b"IDLE"))
+                    expect(stock("SELECT count(*) FROM serial_fixture_effect WHERE operation='release';"), "0")
+                    expect(coordinator("""
+                        BEGIN;
+                        UPDATE ns_serial_saga_worker_capacity SET lease_until_ms=1
+                        WHERE invocation_id=(SELECT invocation_id FROM ns_serial_saga_intent WHERE operation='refund')
+                        AND attempt=1 RETURNING lane;
+                        UPDATE ns_serial_saga_intent SET lease_until_ms=1,due_ms=0
+                        WHERE operation='refund' AND attempt=1 AND result_json IS NULL RETURNING attempt;
+                        COMMIT;
+                    """), "COMPENSATION\n1")
+                    expect(request(next_port, "/serial/tick", "", token), (200, b"PROGRESSED"))
+                    expect(call("status", saga), (200, b"COMPENSATING|1|release"))
+                    before = coordinator("SELECT revision,current_invocation FROM ns_serial_saga;")
+                    expect(previous.done(), False)
+                finally:
+                    release_old_reply.set()
+                expect(previous.result(timeout=8), (200, b"PROGRESSED"))
+            expect(coordinator("SELECT revision,current_invocation FROM ns_serial_saga;"), before)
+            expect(coordinator("SELECT attempt,succeeded FROM ns_serial_saga_intent WHERE operation='refund';"), "2|t")
+            expect(call("result", json.dumps(evidence["refund"])), (200, b"DUPLICATE"))
+        else:
+            progress()
+            expect(call("status", saga), (200, b"COMPENSATING|1|refund"))
         expect(stock("SELECT count(*) FROM serial_fixture_effect WHERE operation='release';"), "0")
         expect(payment("SELECT count(*) FROM serial_fixture_effect WHERE operation='refund';"), "1")
-        stop(proc)
-        proc, port = boot(target_uri, target_endpoint) if migrate else boot()
+        if not takeover:
+            stop(proc)
+            proc, port = boot(target_uri, target_endpoint) if migrate else boot()
         if manual:
             coordinator("""
                 UPDATE ns_serial_saga_intent SET due_ms=0,deadline_ms=1 WHERE operation='refund';
@@ -224,7 +259,7 @@ def run(binary, manual=False, migrate=False):
                 SELECT count(*),min(evidence_id),min(expected_revision) FROM ns_serial_saga_recovery_evidence
                 JOIN nd_management_audit USING(receipt_id);
             """), f"1|proof-01|{revision}")
-        else:
+        elif not takeover:
             make_due()
             progress()
         expect(call("status", saga), (200, b"COMPENSATING|1|release"))
@@ -284,7 +319,9 @@ def run(binary, manual=False, migrate=False):
         """, receipt=json.loads(archived_receipt)["receiptId"]), "null|5|5|1")
         print("Serial Saga archive PASS: terminal and replay windows enforced; original keys/results survive redaction and restart")
         print("Serial Saga capacity PASS: two processes share a strict normal bound and return reservations and worker permits")
-        if migrate:
+        if takeover:
+            print("Serial Saga takeover HTTP PASS: refund committed once; second worker queries; old contradictory reply cannot advance")
+        elif migrate:
             print("Serial Saga migration HTTP PASS: activation reply lost, old writer fenced, restarted target queries the original capture")
         elif manual:
             print("Serial Saga evidence recovery PASS: unauthorized and stale denied; original receipt and audit survive lost reply and restart")
@@ -314,5 +351,6 @@ if __name__ == "__main__":
     run(binary)
     run(binary, manual=True)
     run(binary, migrate=True)
+    run(binary, takeover=True)
     if args.native_tests:
         native(args.native_tests.resolve(strict=True))
