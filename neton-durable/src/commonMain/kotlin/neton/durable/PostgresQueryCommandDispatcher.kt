@@ -47,13 +47,19 @@ class PostgresQueryCommandDispatcher(private val db: DbContext, private val scop
     private suspend fun dispatch(): Boolean {
         val row = bridge.standalone(write = true) {
             execute("""
+                WITH exhausted AS (
+                    SELECT t.operation_id,t.target_id FROM nd_result_target t JOIN nd_result_plan p USING (operation_id)
+                    WHERE $scopeSql AND t.query_wire IS NOT NULL
+                      AND coalesce(t.query_dispatch->>'state','RETRY') IN ('RETRY','LEASED')
+                      AND coalesce((t.query_dispatch->>'leaseUntil')::bigint,0)<=$now
+                      AND (t.accept_until*1000<=$now OR coalesce((t.query_dispatch->>'attempts')::integer,0)>=8)
+                    ORDER BY t.accept_until,t.operation_id,t.target_id
+                    LIMIT 32 FOR UPDATE OF t SKIP LOCKED
+                )
                 UPDATE nd_result_target t SET query_dispatch=jsonb_build_object('state','NEEDS_ATTENTION',
                     'attempts',coalesce((t.query_dispatch->>'attempts')::integer,0),
                     'lastFailure',CASE WHEN t.accept_until*1000<=$now THEN 'DEADLINE_ELAPSED' ELSE 'ATTEMPTS_EXHAUSTED' END)
-                FROM nd_result_plan p WHERE t.operation_id=p.operation_id AND $scopeSql AND t.query_wire IS NOT NULL
-                    AND coalesce(t.query_dispatch->>'state','RETRY') IN ('RETRY','LEASED')
-                    AND coalesce((t.query_dispatch->>'leaseUntil')::bigint,0)<=$now
-                    AND (t.accept_until*1000<=$now OR coalesce((t.query_dispatch->>'attempts')::integer,0)>=8)
+                FROM exhausted WHERE t.operation_id=exhausted.operation_id AND t.target_id=exhausted.target_id
             """.trimIndent(), args)
             fetchAll("""
                 WITH due AS (

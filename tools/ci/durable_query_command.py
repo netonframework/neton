@@ -200,7 +200,7 @@ def cutover_single_plan(stack, binary, source, target, src, target_sql, origin, 
     expect(control(importer, "activate-outbox", 1), (200, receipt))
 
 
-def verify_dispatch(binary, migrate=False, settle_wait=False):
+def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=False):
     with ExitStack() as stack:
         sender_db, src = stack.enter_context(database("outbox_migration" if migrate else "outbox"))
         receiver_db, dst = stack.enter_context(database("receiver"))
@@ -243,7 +243,7 @@ def verify_dispatch(binary, migrate=False, settle_wait=False):
                     if len(wires) == 1:
                         accepted.set()
                         expect(release.wait(8), True)
-                        if not settle_wait:
+                        if not settle_wait and not locked_expired:
                             self.close_connection = True
                             return
                     elif settle_wait:
@@ -284,7 +284,7 @@ def verify_dispatch(binary, migrate=False, settle_wait=False):
                             | ({"DC03_QUERY_DISPATCH_URL": f"http://127.0.0.1:{relay.server_port}/command/accept"} if dispatch else {})):
                 return start(stack, binary, "outbox", uri, send_token, outbox_drain=migrate, outbox_binding=binding)
 
-        sender, sender_port = boot_sender()
+        sender, sender_port = boot_sender(dispatch=not locked_expired)
         deadline = int(src("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint+600;"))
         digest = hashlib.sha256(b'["neton-command-query-v1", "credit", 1, "7"]').hexdigest()
         identity = dict(protocolVersion=1, namespace="dc03-command", tenant="local", source="orders", target="ledger",
@@ -294,6 +294,33 @@ def verify_dispatch(binary, migrate=False, settle_wait=False):
         submission = json.dumps(dict(key="dispatch", commands=[command], retentionUntil=deadline + 600))
         status, operation = request(sender_port, "/outbox/query-commands", submission, send_token)
         expect(status, 200)
+        if locked_expired:
+            live = dict(command, identity=dict(identity, messageId="unblocked", invocationId="unblocked"))
+            body = json.dumps(dict(key="live", commands=[live], retentionUntil=deadline + 600))
+            expect(request(sender_port, "/outbox/query-commands", body, send_token)[0], 200)
+            src("""
+                UPDATE nd_result_target SET query_dispatch='{"state":"RETRY","attempts":8}'
+                WHERE message_id='command-dispatch';
+            """)
+            with _hold_fixture_lock(src, "SELECT pg_backend_pid() FROM nd_result_target "
+                                    "WHERE message_id='command-dispatch' FOR UPDATE;",
+                                    "exhausted QUERY row"):
+                boot_sender()
+                expect(accepted.wait(4), True)
+                expect(json.loads(wires[0])["identity"]["messageId"], "unblocked")
+                release.set()
+                wait_for(lambda: src("SELECT query_dispatch->>'state' FROM nd_result_target WHERE message_id='unblocked';"),
+                         lambda state: state == "HANDED_OFF", "live QUERY handoff while exhausted row is locked")
+                expect(src("SELECT query_dispatch->>'state' FROM nd_result_target WHERE message_id='command-dispatch';"),
+                       "RETRY")
+            wait_for(lambda: src("SELECT query_dispatch->>'state' FROM nd_result_target WHERE message_id='command-dispatch';"),
+                     lambda state: state == "NEEDS_ATTENTION", "exhausted QUERY quarantined after lock release")
+            boot_receiver(worker=True)
+            wait_for(lambda: dst("SELECT balance,applies FROM ledger;"), lambda value: value == "7|1",
+                     "only the live QUERY changes business state")
+            expect(len(wires), 1)
+            print("DC-11 QUERY cleanup PASS: locked exhausted row does not block live handoff; later quarantined")
+            return
         if not accepted.wait(8):
             raise AssertionError(f"No durable receipt; dispatch={src('SELECT query_dispatch FROM nd_result_target;')!r}")
         expect(src("SELECT query_dispatch->>'state',query_dispatch->>'attempts' FROM nd_result_target;"), "LEASED|1")
@@ -408,3 +435,4 @@ if __name__ == "__main__":
     verify_dispatch(executable)
     verify_dispatch(executable, migrate=True)
     verify_dispatch(executable, settle_wait=True)
+    verify_dispatch(executable, locked_expired=True)
