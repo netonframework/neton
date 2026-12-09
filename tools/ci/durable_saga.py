@@ -26,7 +26,7 @@ def run(binary, scenario):
                   {"reserve:command", "charge:command"} if scenario == "forward-loss" else
                   {"release:command"} if scenario in ("recovery", "schedule", "transfer", "migration") else set())
         held_ack, resume_ack = threading.Event(), threading.Event()
-        hold_release = scenario in ("takeover", "expired", "schedule", "deadline-race", "finish-expiry")
+        hold_release = scenario in ("takeover", "expired", "schedule", "deadline-race", "finish-expiry", "drain-finish-expiry")
         attempts = {"exhaustion": 2, "expired": 1, "recovery": 1, "migration": 1}.get(scenario, 8)
 
         def state():
@@ -109,7 +109,7 @@ def run(binary, scenario):
         def boot(auto=False):
             # Start the compensation target before enabling the coordinator's one restored attempt.
             for role in (("stock", "payment", "coordinator") if auto else roles):
-                control = ({"RESOURCE": "source-1"} if role == "coordinator" and scenario in ("transfer", "migration") else
+                control = ({"RESOURCE": "source-1"} if role == "coordinator" and scenario in ("transfer", "migration", "drain-finish-expiry") else
                            {"ACCEPT_PAYMENT": "1"} if role == "payment" and scenario == "forward-loss" else None)
                 services[role] = start(stack, binary, role, stores[role][0], token, saga_urls=urls,
                                        attempts=attempts, operator=operator if role == "coordinator" else None,
@@ -175,7 +175,7 @@ def run(binary, scenario):
         coordinator_sql = stores["coordinator"][1]
         lease = "SELECT state,generation FROM ns_compensation;"
         audit = "SELECT generation,event,reason FROM ns_compensation_audit;"
-        if scenario in ("transfer", "migration"):
+        if scenario in ("transfer", "migration", "drain-finish-expiry"):
             target_uri, target_sql = stack.enter_context(database("coordinator"))
             source_port = services["coordinator"][1]
             plan = uuid.uuid4().hex
@@ -190,6 +190,50 @@ def run(binary, scenario):
 
             target_proc, target_port = boot_target()
             expect(request(target_port, "/saga/activate", activation, operator), (409, b"CONFLICT"))
+            if scenario == "drain-finish-expiry":
+                with ThreadPoolExecutor(1) as pool:
+                    pending = pool.submit(request, source_port, "/saga/dispatch", cid, token)
+                    try:
+                        expect(held_ack.wait(7), True)
+                        expect(stock(), "f|1")
+                        expect(request(source_port, "/saga/retire", retire, operator), (409, b"CONFLICT"))
+                        with _hold_fixture_lock(coordinator_sql, """
+                            LOCK TABLE saga_queue IN ACCESS EXCLUSIVE MODE; SELECT pg_backend_pid();
+                        """.strip(), "compensation handoff callback during drain") as blocked:
+                            coordinator_sql("""
+                                UPDATE ns_compensation SET lease_until=clock_timestamp()+interval '60 seconds';
+                                UPDATE ns_saga_snapshot SET deadline=clock_timestamp()+interval '3 seconds' WHERE phase='DRAINING';
+                            """)
+                            resume_ack.set()
+                            blocked(1)
+                            coordinator_sql("SELECT pg_sleep_until(deadline+interval '1 millisecond') FROM ns_saga_snapshot;")
+                            expect(coordinator_sql("SELECT lease_until>clock_timestamp() FROM ns_compensation;"), "t")
+                        expect(pending.result(timeout=8), (200, b"FENCED"))
+                    finally:
+                        resume_ack.set()
+                expect(coordinator_sql(lease), "LEASED|1")
+                expect(stored_receipt("coordinator", "release:command"), "")
+                expect(state(), "COMPENSATING|2")
+                expect(request(source_port, "/saga/retire", retire, operator)[0], 200)
+                active = request(target_port, "/saga/activate", activation, operator)
+                expect(active[0], 200)
+                target_proc.kill()
+                target_proc.wait(timeout=5)
+                crash_and_restart()
+                _, target_port = boot_target()
+                expect(request(target_port, "/saga/activate", activation, operator), active)
+                dispatch("coordinator", "release:command", "RETIRED")
+                expect(request(target_port, "/saga/dispatch", cid, token), (200, b"HANDED_OFF"))
+                expect(target_sql(lease), "HANDED_OFF|2")
+                expect(target_sql("SELECT state,version FROM saga_state;"), "COMPENSATED|3")
+                expect(target_sql("SELECT receipt FROM saga_queue WHERE message_id=:'id';", id=cid),
+                       json.loads(seen[cid][0][1])["receiptId"])
+                expect(state(), "COMPENSATING|2")
+                expect(deliveries[cid], 1)
+                expect(len(queried[cid]), 1)
+                expect(stock(), "f|1")
+                print("Saga drain settlement PASS: live lease cannot settle after drain deadline; restarted target reconciles original compensation")
+                return
             if scenario == "migration":
                 dispatch("coordinator", "release:command", "NEEDS_ATTENTION")
                 expect(stock(), "f|1")
@@ -621,5 +665,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("binary", type=Path)
     binary = parser.parse_args().binary.resolve(strict=True)
-    for scenario in ("forward-loss", "replay", "exhaustion", "takeover", "expired", "deadline-race", "finish-expiry", "recovery", "schedule", "transfer", "migration"):
+    for scenario in ("forward-loss", "replay", "exhaustion", "takeover", "expired", "deadline-race", "finish-expiry",
+                     "recovery", "schedule", "transfer", "migration", "drain-finish-expiry"):
         run(binary, scenario)
