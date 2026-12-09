@@ -1,0 +1,71 @@
+package neton.saga
+
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonPrimitive
+import neton.database.api.DbContext
+
+class SerialSagaWriterFenced : IllegalStateException("Serial Saga writer is not authoritative for this scope and epoch")
+
+internal val SagaStartScope.serialArgs
+    get() = mapOf("ns" to namespace, "tenant" to tenant, "caller" to caller)
+
+internal const val SERIAL_SCOPE = "namespace=:ns AND tenant=:tenant AND caller_scope=:caller"
+
+internal suspend fun DbContext.serialSagaScopeLock(scope: SagaStartScope, exclusive: Boolean): Boolean {
+    check(inTransaction())
+    val function = if (exclusive) "pg_advisory_xact_lock" else "pg_advisory_xact_lock_shared"
+    val row = fetchAll("""
+        SELECT $function(hashtextextended(:scope,1852404583))::text AS locked,
+               current_setting('transaction_isolation') AS isolation
+    """.trimIndent(), mapOf("scope" to Json.encodeToString(scope))).single()
+    check(row.string("isolation") == "read committed") { "Serial Saga authority requires READ COMMITTED" }
+    // Read the catalog and authority after the lock, using a fresh READ COMMITTED snapshot.
+    return fetchAll("SELECT to_regclass('ns_serial_saga_cutover') IS NOT NULL AS installed")
+        .single().boolean("installed")
+}
+
+internal suspend fun DbContext.serialSagaCutover(scope: SagaStartScope) = fetchAll("""
+    SELECT plan,phase,writer_epoch,retention_enabled,receipt_id::text AS receipt,source_receipt_id::text AS source_receipt,digest
+    FROM ns_serial_saga_cutover WHERE $SERIAL_SCOPE
+""".trimIndent(), scope.serialArgs).singleOrNull()
+
+/** Archive and runtime writers must take this lock before acquiring any checkpoint or intent locks. */
+internal suspend fun DbContext.serialSagaWriterAuthorized(scope: SagaStartScope, writerEpoch: Long): Boolean {
+    val installed = serialSagaScopeLock(scope, exclusive = false)
+    return serialSagaWriterAuthorizedUnderLock(scope, writerEpoch, installed)
+}
+
+private suspend fun DbContext.serialSagaWriterAuthorizedUnderLock(
+    scope: SagaStartScope, writerEpoch: Long, installed: Boolean,
+): Boolean {
+    val authority = if (installed) serialSagaCutover(scope) else null
+    if (authority == null) return writerEpoch == 0L
+    return authority.long("writer_epoch") == writerEpoch && authority.string("phase") in setOf("SOURCE", "ACTIVE")
+}
+
+internal suspend fun DbContext.serialSagaDigest(text: String): String = fetchAll(
+    "SELECT encode(sha256(convert_to(:input,'UTF8')),'hex') AS digest", mapOf("input" to text)
+).single().string("digest")
+
+internal suspend fun DbContext.serialSagaCommandScope(scope: SagaStartScope, kind: String, commandScope: String): String =
+    serialSagaDigest(JsonArray((listOf("neton-serial-saga-$kind-v1", commandScope,
+        scope.namespace, scope.tenant, scope.caller)).map(::JsonPrimitive)).toString())
+
+// Preserve the existing SagaStarts/DurableCommands transaction and authorization contracts.
+internal class SerialSagaWriterDb(
+    private val db: DbContext,
+    private val scope: SagaStartScope,
+    private val epoch: Long,
+    private val commandScope: String? = null,
+) : DbContext by db {
+    override suspend fun <R> transaction(block: suspend DbContext.() -> R): R = db.transaction {
+        val installed = serialSagaScopeLock(scope, exclusive = false)
+        if (!serialSagaWriterAuthorizedUnderLock(scope, epoch, installed)) throw SerialSagaWriterFenced()
+        if (commandScope != null && installed) execute("""
+            INSERT INTO ns_serial_saga_command_scope(namespace,tenant,caller_scope,command_scope)
+            VALUES (:ns,:tenant,:caller,:command) ON CONFLICT (namespace,tenant,caller_scope,command_scope) DO NOTHING
+        """.trimIndent(), scope.serialArgs + ("command" to commandScope))
+        block()
+    }
+}

@@ -3,9 +3,7 @@ package neton.saga
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
-import kotlinx.serialization.json.JsonPrimitive
 import neton.database.api.DbContext
 import neton.database.api.Row
 import neton.durable.CommandDecision
@@ -17,14 +15,23 @@ import kotlin.coroutines.cancellation.CancellationException
 /**
  * PostgreSQL serial runtime. Bind to an authoritative writer and a trusted scope; authorize public
  * calls in the host. Use READ COMMITTED. Participants must enforce deadlines and durable idempotency.
+ * Migration requires Saga V013. Bind a new runtime to the activated writer epoch after cutover.
  */
-class SerialSagaRuntime(db: DbContext, scope: SagaStartScope, definitions: List<SerialSagaDefinition>, capacity: SerialSagaCapacity?) {
-    constructor(db: DbContext, scope: SagaStartScope, definitions: List<SerialSagaDefinition>) : this(db, scope, definitions, null)
+class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, definitions: List<SerialSagaDefinition>,
+    private val writerEpoch: Long, capacity: SerialSagaCapacity?) {
+    constructor(db: DbContext, scope: SagaStartScope, definitions: List<SerialSagaDefinition>) :
+        this(db, scope, definitions, 0, null)
+    constructor(db: DbContext, scope: SagaStartScope, definitions: List<SerialSagaDefinition>, writerEpoch: Long) :
+        this(db, scope, definitions, writerEpoch, null)
+    constructor(db: DbContext, scope: SagaStartScope, definitions: List<SerialSagaDefinition>, capacity: SerialSagaCapacity) :
+        this(db, scope, definitions, 0, capacity)
+
+    init { require(writerEpoch >= 0) }
 
     private val db = db
     private val writeDb = if (capacity == null) db else SerialSagaCapacityDb(db, capacity)
-    private val starts = SagaStarts(writeDb, scope)
-    private val scopeArgs = mapOf("ns" to scope.namespace, "tenant" to scope.tenant, "caller" to scope.caller)
+    private val starts = SagaStarts(SerialSagaWriterDb(writeDb, scope, writerEpoch), scope)
+    private val scopeArgs = scope.serialArgs
     private val definitions = definitions.associateBy { it.flow to it.version }.also {
         require(it.size == definitions.size) { "Duplicate Saga flow/version" }
     }
@@ -33,7 +40,7 @@ class SerialSagaRuntime(db: DbContext, scope: SagaStartScope, definitions: List<
         boundary()
         require(serialKey(flow) && serialKey(key) && version > 0)
         val payload = jsonText(input)
-        val receipt = starts.start(flow, key, version, digest("neton-serial-saga-start-v1:$payload")) { receipt ->
+        val receipt = starts.start(flow, key, version, db.serialSagaDigest("neton-serial-saga-start-v1:$payload")) { receipt ->
             val definition = requireNotNull(definitions[flow to version]) { "Unsupported Saga flow/version" }
             require(definition.inputSchema.accepts(input)) { "Saga input schema rejected payload" }
             val saga = Checkpoint(receipt.sagaId, flow, version, 0, SerialSagaState.WAITING, null, null, null, input)
@@ -77,10 +84,18 @@ class SerialSagaRuntime(db: DbContext, scope: SagaStartScope, definitions: List<
     }
 
     /** Ingress must authenticate and bind evidence to the original participant and the whole [ref]. */
-    suspend fun recordResult(ref: SagaInvocationRef, result: SagaStepResult): SagaResultDisposition {
+    suspend fun recordResult(ref: SagaInvocationRef, result: SagaStepResult): SagaResultDisposition =
+        recordResult(ref, result, writerEpoch)
+
+    /**
+     * [routedEpoch] is trusted ingress authority, not part of the participant's invocation identity.
+     * To accept late evidence after migration, route the original ref to the active destination epoch.
+     */
+    suspend fun recordResult(ref: SagaInvocationRef, result: SagaStepResult, routedEpoch: Long): SagaResultDisposition {
         boundary()
-        if (!serialKey(ref.invocationId)) return SagaResultDisposition.NOT_MATCHED
+        if (routedEpoch != writerEpoch || !serialKey(ref.invocationId)) return SagaResultDisposition.NOT_MATCHED
         return writeDb.transaction {
+            if (!serialSagaWriterAuthorized(scope, writerEpoch)) return@transaction SagaResultDisposition.NOT_MATCHED
             val saga = lock(ref.sagaId) ?: return@transaction SagaResultDisposition.NOT_MATCHED
             val invocation = findInvocation(saga, ref.invocationId)
                 ?: return@transaction SagaResultDisposition.NOT_MATCHED
@@ -92,13 +107,17 @@ class SerialSagaRuntime(db: DbContext, scope: SagaStartScope, definitions: List<
     /** Poll from a host-owned worker. A fresh claim sends once; every subsequent claim only queries. */
     suspend fun runOne(transport: SagaStepTransport): SagaWorkerOutcome {
         boundary()
-        val work = writeDb.transaction { claim() } ?: return SagaWorkerOutcome.IDLE
+        val work = writeDb.transaction {
+            if (serialSagaWriterAuthorized(scope, writerEpoch)) claim() else null
+        } ?: return SagaWorkerOutcome.IDLE
         if (work is Work.Call) {
             val intent = work.invocation.intent
             val result = withTimeoutOrNull(work.budget) {
                 if (work.invocation.attempt == 1) transport.dispatch(intent) else transport.query(intent)
             }
-            writeDb.transaction { finish(work, result) }
+            writeDb.transaction {
+                if (serialSagaWriterAuthorized(scope, writerEpoch)) finish(work, result)
+            }
         }
         return SagaWorkerOutcome.PROGRESSED
     }
@@ -125,7 +144,8 @@ class SerialSagaRuntime(db: DbContext, scope: SagaStartScope, definitions: List<
     suspend fun recoverWithEvidence(commandScope: String, command: SerialSagaRecoveryCommand, actor: String,
         authorize: suspend () -> Boolean): CommandReceipt {
         val (scope, fingerprint) = recoveryBinding(commandScope, command, actor, authorize)
-        return DurableCommands(writeDb, scope).execute(actor, command.commandId, fingerprint, authorize) decide@{
+        return DurableCommands(SerialSagaWriterDb(writeDb, this.scope, writerEpoch, scope), scope)
+            .execute(actor, command.commandId, fingerprint, authorize) decide@{
             val saga = lock(command.ref.sagaId) ?: return@decide CommandDecision.CONFLICT
             if (!authorize()) throw CommandDenied()
             if (saga.state != SerialSagaState.NEEDS_ATTENTION || saga.revision != command.expectedRevision ||
@@ -159,16 +179,14 @@ class SerialSagaRuntime(db: DbContext, scope: SagaStartScope, definitions: List<
             command.ref.flowVersion > 0 && command.expectedRevision >= 0)
         if (!authorize()) throw CommandDenied()
         requireNotNull(boundedJson(SagaStepResult.serializer(), command.result)) { "Oversized recovery evidence" }
-        val scope = JsonArray((listOf("neton-serial-saga-recovery-v1", commandScope) + scopeArgs.values).map(::JsonPrimitive))
-        return digest(scope.toString()) to digest(Json.encodeToString(command))
+        return db.serialSagaCommandScope(scope, "recovery", commandScope) to db.serialSagaDigest(Json.encodeToString(command))
     }
 
     private suspend fun cancellation(commandScope: String, write: Boolean = false): SagaCancellation {
         boundary()
         require(serialKey(commandScope))
-        val binding = JsonArray((listOf("neton-serial-saga-cancel-v1", commandScope) +
-            scopeArgs.values).map(::JsonPrimitive))
-        return SagaCancellation(if (write) writeDb else db, digest(binding.toString()))
+        val binding = db.serialSagaCommandScope(scope, "cancel", commandScope)
+        return SagaCancellation(if (write) SerialSagaWriterDb(writeDb, scope, writerEpoch, binding) else db, binding)
     }
 
     private suspend fun DbContext.claim(): Work? {
@@ -446,8 +464,6 @@ class SerialSagaRuntime(db: DbContext, scope: SagaStartScope, definitions: List<
         SagaCompensationContract(participant, operation, inputSchema.version, resultSchema.version, policy)
 
     private suspend fun DbContext.now(): Long = fetchAll("SELECT $CLOCK AS now_ms").single().long("now_ms")
-    private suspend fun digest(text: String): String = db.fetchAll(
-        "SELECT encode(sha256(convert_to(:input,'UTF8')),'hex') AS digest", mapOf("input" to text)).single().string("digest")
     private fun definition(saga: Checkpoint) = definitions[saga.flow to saga.version]
     private suspend fun boundary() = check(!db.inTransaction()) { "Saga API requires its own transaction boundary" }
 
