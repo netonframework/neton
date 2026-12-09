@@ -18,9 +18,11 @@ returned ETags when completing, then stage with the expected SHA-256. Call
 update; a failed attach must not commit the owner change. Reads and detaches
 continue to use the catalog.
 
-Run `abortExpiredBatch` and `cleanupBatch` periodically in a trusted janitor for
-each broker tenant and namespace, including after restart. Do not expose these
-methods to upload clients. The abort pass claims expired `OPEN` sessions with
+Launch `runCleanup` in a trusted, host-owned coroutine for each broker tenant
+and namespace, including after restart. Cancel and join it before closing its
+database or storage. Custom schedulers can call `abortExpiredBatch` and
+`cleanupBatch` directly. Do not expose these methods to upload clients.
+The abort pass claims expired `OPEN` sessions with
 no unresolved mutations, one at a time, then sends MinIO Abort for the recorded
 upload ID. It does not need the original owner or broker process to return.
 Expiry only authorizes this attempt; it does not close the session or shorten
@@ -29,8 +31,8 @@ and readers. A positively acknowledged completion or abort
 allows eventual collection because earlier operations have settled and the
 broker cannot admit another mutation. An ambiguous create, part, complete, or
 abort, including process loss after an abort claim but before a durable receipt,
-can keep a slot occupied. A failed abort pass reports the error; run later passes
-to process other eligible rows, not to replay that claim.
+can keep a slot occupied. A failed abort pass reports the error without skipping
+unrelated collection; later passes process other eligible rows, not that claim.
 Investigate those rows out of band; never reset a pending step or synthesize a
 receipt from elapsed time, HEAD, missing upload IDs, listings, or object DELETE.
 This profile does not provide an operator repair or a direct-upload grant.

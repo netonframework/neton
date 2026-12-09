@@ -3,7 +3,10 @@ package neton.durable
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import neton.core.annotations.InternalNetonApi
@@ -243,7 +246,37 @@ class PayloadMultipartMinioTest {
             db.expire(open)
             db.expire(uncertain)
             db.expire(replacement)
-            assertEquals(1, broker.cleanupBatch(10, 100))
+            val anotherOpen = broker.begin("auto-owner", 60_000, 60_000)
+            val anotherId = assertNotNull(db.row(anotherOpen).stringOrNull("multipart_id"))
+            assertNotNull(broker.putPart("auto-owner", anotherOpen, 1, BYTES))
+            db.expire(anotherOpen)
+            val failedAbort = broker.begin("failed-auto-owner", 60_000, 60_000)
+            db.execute("UPDATE nd_payload SET upload_until=clock_timestamp()-interval '1 hour' WHERE object_key=CAST(:key AS uuid)",
+                mapOf("key" to failedAbort.key))
+            val observedFailure = CompletableDeferred<Unit>()
+            val janitor = catalog.multipart(object : S3MultipartStorage by storage {
+                override suspend fun abortMultipart(path: String, uploadId: String) {
+                    check(path != failedAbort.key) { "Simulated storage failure" }
+                    storage.abortMultipart(path, uploadId)
+                }
+            })
+            assertFailsWith<IllegalStateException> { db.transaction { broker.runCleanup() } }
+            coroutineScope {
+                val worker = launch { janitor.runCleanup(pollMillis = 10, retryMillis = 100) { observedFailure.complete(Unit) } }
+                try {
+                    withTimeout(5_000) {
+                        observedFailure.await()
+                        while (!db.row(open).boolean("cleanup_final") || !db.row(anotherOpen).boolean("cleanup_final")) delay(20)
+                    }
+                } finally {
+                    worker.cancelAndJoin()
+                }
+                assertTrue(worker.isCancelled)
+            }
+            assertEquals("ABORTED", db.row(anotherOpen).string("multipart_step"))
+            assertFailsWith<StorageException> { storage.putMultipartPart(anotherOpen.key, anotherId, 1, BYTES) }
+            assertEquals("ABORTING", db.row(failedAbort).string("multipart_step"))
+            assertFalse(db.row(failedAbort).boolean("cleanup_final"))
             assertTrue(db.row(open).boolean("cleanup_final"))
             assertFalse(broker.collect(replacement.key))
             assertEquals(HELLO_DIGEST, storage.multipartSha256(replacement.key))

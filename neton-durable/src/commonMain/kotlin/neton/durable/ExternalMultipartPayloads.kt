@@ -1,5 +1,7 @@
 package neton.durable
 
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import neton.storage.s3.S3CompletedPart
 import neton.storage.s3.S3MultipartStorage
 
@@ -99,6 +101,34 @@ class ExternalMultipartPayloads internal constructor(
 
     suspend fun cleanupBatch(limit: Int, retryMillis: Long): Int =
         catalog.cleanupScoped(limit, retryMillis, namespace, storage::deleteMultipartObject)
+
+    /** Host-owned janitor. Cancel and join it before closing storage or the catalog's database.
+     * Each pass is bounded, and failure of an abort does not stall unrelated object collection.
+     * The observer must be non-blocking; it must not log upload contents or credentials.
+     */
+    suspend fun runCleanup(limit: Int = 10, pollMillis: Long = 1_000, retryMillis: Long = 5_000,
+        onWorkerFailure: () -> Unit = {}) {
+        catalog.outsideTransaction()
+        require(limit in 1..100 && pollMillis in 10..60_000 && retryMillis in 100..60_000)
+        var pause = pollMillis
+        while (true) {
+            val aborted = cleanupPhase(onWorkerFailure) { abortExpiredBatch(limit) }
+            val deleted = cleanupPhase(onWorkerFailure) { cleanupBatch(limit, retryMillis) }
+            if (aborted && deleted) pause = pollMillis
+            delay(pause)
+            if (!aborted || !deleted) pause = (pause * 2).coerceAtMost(60_000L)
+        }
+    }
+
+    private suspend fun cleanupPhase(onWorkerFailure: () -> Unit, work: suspend () -> Unit): Boolean = try {
+        work()
+        true
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: Exception) {
+        reportWorkerFailure(onWorkerFailure)
+        false
+    }
 
     private fun scope(owner: String, upload: PayloadUpload): Map<String, String> {
         require(uuid.matches(upload.key) && uuid.matches(upload.token))
