@@ -1,0 +1,238 @@
+package neton.saga
+
+import kotlinx.cinterop.ExperimentalForeignApi
+import kotlinx.cinterop.toKString
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import neton.core.annotations.InternalNetonApi
+import neton.database.adapter.sqlx.SqlxDatabase
+import neton.database.api.DbContext
+import neton.database.config.DatabaseConfig
+import neton.database.config.DatabaseDriver
+import neton.saga.RecoveryQueueLane.COMPENSATION
+import neton.saga.RecoveryQueueLane.NORMAL
+import neton.saga.RecoveryQueueLane.RESULT
+import platform.posix.getenv
+import kotlin.random.Random
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+@OptIn(ExperimentalForeignApi::class, InternalNetonApi::class)
+class SerialSagaCapacityPostgresTest {
+    @Test
+    fun pendingAdmissionIsSerializedAndBothRecoveryLanesAreReserved() = postgres { left, right, scope ->
+        val a = capacity(scope)
+        val b = capacity(scope)
+        coroutineScope {
+            val admitted = CompletableDeferred<Unit>()
+            val contending = CompletableDeferred<Unit>()
+            val winner = async {
+                left.transaction {
+                    a.withGate(this) {
+                        reservePending("first", NORMAL)
+                        admitted.complete(Unit)
+                        contending.await()
+                    }
+                }
+            }
+            admitted.await()
+            val loser = async {
+                val denied = assertFailsWith<SerialSagaPendingCapacityPaused> {
+                    right.transaction {
+                        contending.complete(Unit)
+                        b.withGate(this) { reservePending("second", NORMAL) }
+                    }
+                }
+                assertEquals(RecoveryQueuePause.NORMAL_LIMIT, denied.reason)
+            }
+            winner.await()
+            loser.await()
+        }
+        right.transaction {
+            b.withGate(this) {
+                assertEquals(NORMAL, pendingLane("first"))
+                assertNull(pendingLane("second"))
+                reservePending("undo", COMPENSATION)
+            }
+        }
+        assertEquals(RecoveryQueuePause.LANE_RESERVATION, assertFailsWith<SerialSagaPendingCapacityPaused> {
+            left.transaction { a.withGate(this) { reservePending("another-undo", COMPENSATION) } }
+        }.reason)
+        left.transaction { a.withGate(this) { reservePending("continue", RESULT) } }
+        right.transaction { b.withGate(this) { reservePending("continue", RESULT) } }
+        assertEquals(RecoveryQueuePause.PHYSICAL_BOUND, assertFailsWith<SerialSagaPendingCapacityPaused> {
+            right.transaction { b.withGate(this) { reservePending("overflow", RESULT) } }
+        }.reason)
+
+        assertFailsWith<IllegalStateException> {
+            left.transaction {
+                a.withGate(this) {
+                    assertTrue(releasePending("first"))
+                    error("abort checkpoint transition")
+                }
+            }
+        }
+        right.transaction {
+            b.withGate(this) {
+                assertEquals(NORMAL, pendingLane("first"))
+                assertTrue(releasePending("first"))
+                reservePending("second", NORMAL)
+            }
+        }
+        assertFailsWith<SerialSagaCapacityProfileMismatch> {
+            right.transaction {
+                SerialSagaCapacity(scope, limits, limits.copy(physical = 4)).withGate(this) {
+                    error("mismatched instance reached admission")
+                }
+            }
+        }
+        assertFailsWith<SerialSagaCapacityProfileMismatch> {
+            left.transaction {
+                SerialSagaCapacity(scope, limits.copy(physical = 4), limits).withGate(this) {
+                    error("mismatched instance reached admission")
+                }
+            }
+        }
+    }
+
+    @Test
+    fun workerPermitsAreSharedAndReclaimedWithoutReleasingNewerAttempts() = postgres { left, right, scope ->
+        val a = capacity(scope)
+        val b = capacity(scope)
+        val lease = left.fetchAll("""
+            SELECT floor(extract(epoch FROM clock_timestamp())*1000)::bigint+60000 AS deadline
+        """.trimIndent()).single().long("deadline")
+        val first = left.transaction {
+            a.withGate(this) { assertNotNull(tryAcquireWorker("invoke", 1, NORMAL, lease)) }
+        }
+        val recovery = right.transaction {
+            b.withGate(this) {
+                assertTrue(hasLiveWorker("invoke"))
+                assertNull(tryAcquireWorker("invoke", 2, RESULT, lease))
+                assertNull(tryAcquireWorker("more-normal", 1, NORMAL, lease))
+                assertEquals(setOf(COMPENSATION, RESULT), availableWorkerLanes())
+                val undo = assertNotNull(tryAcquireWorker("undo", 1, COMPENSATION, lease))
+                assertNull(tryAcquireWorker("more-undo", 1, COMPENSATION, lease))
+                assertNotNull(tryAcquireWorker("query", 2, RESULT, lease))
+                assertTrue(availableWorkerLanes().isEmpty())
+                assertNull(tryAcquireWorker("more-query", 2, RESULT, lease))
+                undo
+            }
+        }
+        // Move the persisted lease into the past without waiting on a wall-clock timeout.
+        assertEquals(1L, left.execute("""
+            UPDATE ns_serial_saga_worker_capacity SET lease_until_ms=1
+            WHERE scope=:scope AND invocation_id='invoke'
+        """.trimIndent(), mapOf("scope" to scope)))
+        val replacement = right.transaction {
+            b.withGate(this) {
+                assertFalse(hasLiveWorker("invoke"))
+                assertNotNull(tryAcquireWorker("invoke", 2, RESULT, lease))
+            }
+        }
+        left.transaction {
+            a.withGate(this) {
+                assertFalse(releaseWorker(first))
+                assertTrue(hasLiveWorker("invoke"))
+                assertTrue(availableWorkerLanes().isEmpty())
+                assertTrue(releaseWorker(recovery))
+                assertTrue(releaseWorker(replacement))
+                assertFalse(releaseWorker(replacement))
+                assertEquals(setOf(NORMAL, COMPENSATION, RESULT), availableWorkerLanes())
+                assertNull(tryAcquireWorker("expired", 1, NORMAL, 1))
+            }
+        }
+        assertFailsWith<IllegalStateException> {
+            left.transaction {
+                a.withGate(this) {
+                    assertNotNull(tryAcquireWorker("abort", 1, NORMAL, lease))
+                    error("abort dispatch claim")
+                }
+            }
+        }
+        right.transaction { b.withGate(this) { assertFalse(hasLiveWorker("abort")) } }
+    }
+
+    @Test
+    fun concurrentWorkersCannotDoubleSpendTheNormalSlot() = postgres { left, right, scope ->
+        val lease = left.fetchAll("""
+            SELECT floor(extract(epoch FROM clock_timestamp())*1000)::bigint+60000 AS deadline
+        """.trimIndent()).single().long("deadline")
+        val go = CompletableDeferred<Unit>()
+        coroutineScope {
+            val claims = listOf(left, right).mapIndexed { index, db ->
+                async {
+                    val replica = capacity(scope)
+                    go.await()
+                    db.transaction {
+                        replica.withGate(this) { tryAcquireWorker("worker-$index", 1, NORMAL, lease) }
+                    }
+                }
+            }
+            go.complete(Unit)
+            assertEquals(1, claims.mapNotNull { it.await() }.size)
+        }
+        right.transaction {
+            capacity(scope).withGate(this) { assertEquals(setOf(COMPENSATION, RESULT), availableWorkerLanes()) }
+        }
+    }
+
+    @Test
+    fun gateContentionRollsBackAndPreservesShorterLockTimeout() = postgres { left, right, scope ->
+        val a = capacity(scope)
+        val b = capacity(scope)
+        coroutineScope {
+            val held = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            val owner = async {
+                left.transaction {
+                    a.withGate(this) {
+                        held.complete(Unit)
+                        release.await()
+                    }
+                }
+            }
+            held.await()
+            try {
+                assertFailsWith<RecoveryQueueGateBusy> {
+                    right.transaction {
+                        execute("SET LOCAL lock_timeout='100ms'")
+                        b.withGate(this) { error("contended gate was entered") }
+                    }
+                }
+            } finally {
+                release.complete(Unit)
+            }
+            owner.await()
+        }
+        right.transaction {
+            execute("SET LOCAL lock_timeout='100ms'")
+            b.withGate(this) { reservePending("retry", NORMAL) }
+            assertEquals("100ms", fetchAll("SELECT current_setting('lock_timeout') AS setting").single().string("setting"))
+        }
+    }
+
+    private val limits = SerialSagaCapacityLimits(3, 1, 1)
+    private fun capacity(scope: String) = SerialSagaCapacity(scope, limits, limits)
+
+    private fun postgres(block: suspend (DbContext, DbContext, String) -> Unit) = runBlocking {
+        val uri = getenv("NETON_SERIAL_SAGA_TEST_DB")?.toKString()?.takeIf { it.isNotBlank() } ?: return@runBlocking
+        require(Regex("postgresql://[^:/@]+:[^/@]+@127\\.0\\.0\\.1:[0-9]+/neton_serial_saga_test").matches(uri)) {
+            "Use the disposable loopback neton_serial_saga_test database with USER:PASSWORD credentials"
+        }
+        val config = DatabaseConfig(DatabaseDriver.POSTGRESQL, uri)
+        SqlxDatabase.withIsolatedContext(config) { left ->
+            SqlxDatabase.withIsolatedContext(config) { right ->
+                withTimeout(30_000) { block(left, right, "capacity-test-${Random.nextLong()}") }
+            }
+        }
+    }
+}

@@ -1,0 +1,199 @@
+package neton.saga
+
+import neton.core.annotations.InternalNetonApi
+import neton.database.adapter.sqlx.isPostgresLockUnavailable
+import neton.database.api.DbContext
+import neton.database.sql.PostgresDialect
+
+data class SerialSagaCapacityLimits(val physical: Int, val compensationReserve: Int, val resultReserve: Int) {
+    internal val policy = RecoveryQueueProfile(physical, compensationReserve, resultReserve)
+}
+
+class SerialSagaCapacityProfileMismatch : IllegalStateException("Serial Saga capacity profile does not match")
+
+class SerialSagaPendingCapacityPaused(val lane: RecoveryQueueLane, val reason: RecoveryQueuePause) :
+    IllegalStateException("Serial Saga pending capacity paused: $lane/$reason")
+
+class SerialSagaWorkerPermit internal constructor(
+    val invocationId: String,
+    val attempt: Int,
+    val leaseUntilMillis: Long,
+    internal val scope: String,
+    internal val token: String,
+)
+
+/**
+ * V015 capacity for all cooperating runtimes on one authoritative PostgreSQL writer. Use the same
+ * trusted [scope] across replicas, caller scopes and workflows sharing a pool. Pending reservations
+ * and active transport leases have separate physical bounds and recovery reserves.
+ */
+class SerialSagaCapacity(
+    private val scope: String,
+    private val pending: SerialSagaCapacityLimits,
+    private val workers: SerialSagaCapacityLimits,
+) {
+    init { require(scope.length in 1..128 && '\u0000' !in scope) }
+
+    private val key = mapOf("scope" to scope)
+    private val limits = mapOf(
+        "pl" to pending.physical, "pc" to pending.compensationReserve, "pr" to pending.resultReserve,
+        "wl" to workers.physical, "wc" to workers.compensationReserve, "wr" to workers.resultReserve,
+    )
+
+    /**
+     * Enter an existing READ COMMITTED write transaction before taking any Saga locks. The
+     * database lock lasts through its commit/rollback. Never perform external I/O under it.
+     * Let gate failures and pending denials escape the transaction before retrying.
+     */
+    suspend fun <T> withGate(tx: DbContext, block: suspend Gate.() -> T): T {
+        bind(tx)
+        val gate = Gate(tx)
+        return try {
+            gate.block()
+        } finally {
+            gate.close()
+        }
+    }
+
+    inner class Gate internal constructor(private val tx: DbContext) {
+        private var open = true
+        internal fun close() { open = false }
+
+        /** Persist with the new intent. The same identity/lane is idempotent for restore. */
+        suspend fun reservePending(invocationId: String, lane: RecoveryQueueLane) {
+            val args = invocationKey(invocationId)
+            val existing = pendingLane(invocationId)
+            if (existing != null) {
+                check(existing == lane) { "Serial Saga pending reservation lane changed" }
+                return
+            }
+            pause(pending, usage(PENDING), lane)?.let { throw SerialSagaPendingCapacityPaused(lane, it) }
+            check(tx.execute("""
+                INSERT INTO ns_serial_saga_pending_capacity(scope,invocation_id,lane)
+                VALUES (:scope,:inv,:lane)
+            """.trimIndent(), args + ("lane" to lane.name)) == 1L)
+        }
+
+        suspend fun pendingLane(invocationId: String): RecoveryQueueLane? =
+            tx.fetchAll("SELECT lane FROM $PENDING WHERE scope=:scope AND invocation_id=:inv",
+                invocationKey(invocationId)).singleOrNull()?.let { RecoveryQueueLane.valueOf(it.string("lane")) }
+
+        /** Free on first claim or when an unclaimed intent ceases to be runnable. */
+        suspend fun releasePending(invocationId: String): Boolean =
+            tx.execute("DELETE FROM $PENDING WHERE scope=:scope AND invocation_id=:inv",
+                invocationKey(invocationId)) == 1L
+
+        /** Use before candidate selection so a full normal lane cannot hide recovery work. */
+        suspend fun availableWorkerLanes(): Set<RecoveryQueueLane> {
+            reapExpired()
+            val current = usage(WORKER)
+            return RecoveryQueueLane.entries.filterTo(mutableSetOf()) { pause(workers, current, it) == null }
+        }
+
+        /**
+         * Acquire with the claim, using the same DB-clock deadline and next attempt as the
+         * invocation lease. Null means unavailable; do not increment attempt or dispatch.
+         */
+        suspend fun tryAcquireWorker(invocationId: String, attempt: Int, lane: RecoveryQueueLane,
+            leaseUntilMillis: Long): SerialSagaWorkerPermit? {
+            val args = invocationKey(invocationId)
+            require(attempt > 0 && leaseUntilMillis > 0)
+            reapExpired()
+            if (pause(workers, usage(WORKER), lane) != null) return null
+            val row = tx.fetchAll("""
+                INSERT INTO ns_serial_saga_worker_capacity(scope,invocation_id,lane,attempt,lease_until_ms)
+                SELECT :scope,:inv,:lane,:attempt,:lease WHERE :lease > $CLOCK
+                ON CONFLICT (scope,invocation_id) DO NOTHING RETURNING token::text AS token
+            """.trimIndent(), args + mapOf("lane" to lane.name, "attempt" to attempt, "lease" to leaseUntilMillis))
+                .singleOrNull() ?: return null
+            return SerialSagaWorkerPermit(invocationId, attempt, leaseUntilMillis, scope, row.string("token"))
+        }
+
+        /** Called after transport returns, including a stale finish; never remove a newer lease. */
+        suspend fun releaseWorker(permit: SerialSagaWorkerPermit): Boolean {
+            require(permit.scope == scope)
+            return tx.execute("""
+                DELETE FROM ns_serial_saga_worker_capacity
+                WHERE scope=:scope AND invocation_id=:inv AND attempt=:attempt AND token=CAST(:token AS uuid)
+            """.trimIndent(), invocationKey(permit.invocationId) +
+                mapOf("attempt" to permit.attempt, "token" to permit.token)) == 1L
+        }
+
+        /** Migration must not copy a live transport permit to another writer. */
+        suspend fun hasLiveWorker(invocationId: String): Boolean =
+            tx.fetchAll("""
+                SELECT 1 FROM ns_serial_saga_worker_capacity
+                WHERE scope=:scope AND invocation_id=:inv AND lease_until_ms > $CLOCK
+            """.trimIndent(), invocationKey(invocationId)).isNotEmpty()
+
+        private fun invocationKey(id: String): Map<String, String> {
+            check(open) { "Serial Saga capacity gate has closed" }
+            require(id.length in 1..256 && '\u0000' !in id)
+            return key + ("inv" to id)
+        }
+
+        private suspend fun reapExpired() {
+            check(open) { "Serial Saga capacity gate has closed" }
+            tx.execute("DELETE FROM $WORKER WHERE scope=:scope AND lease_until_ms <= $CLOCK", key)
+        }
+
+        private suspend fun usage(table: String): RecoveryQueueUsage {
+            val row = tx.fetchAll("""
+                SELECT (count(*) FILTER (WHERE lane='NORMAL'))::int AS normal,
+                       (count(*) FILTER (WHERE lane='COMPENSATION'))::int AS compensation,
+                       (count(*) FILTER (WHERE lane='RESULT'))::int AS result
+                FROM $table WHERE scope=:scope
+            """.trimIndent(), key).single()
+            return RecoveryQueueUsage(row.int("normal"), row.int("compensation"), row.int("result"))
+        }
+    }
+
+    @OptIn(InternalNetonApi::class)
+    private suspend fun bind(tx: DbContext) {
+        check(tx.dialect is PostgresDialect && tx.inTransaction())
+        val timing = tx.fetchAll("""
+            SELECT setting AS previous, current_setting('transaction_isolation') AS level,
+                   CASE WHEN setting::integer NOT BETWEEN 1 AND 2000 THEN set_config('lock_timeout','2s',true) END AS capped
+            FROM pg_settings WHERE name='lock_timeout'
+        """.trimIndent()).single()
+        check(timing.string("level") == "read committed") { "Serial Saga capacity requires READ COMMITTED" }
+        try {
+            tx.fetchAll("""
+                SELECT pg_advisory_xact_lock(hashtextextended('neton-saga:serial-capacity:'||:scope,0))::text AS locked
+            """.trimIndent(), key)
+            val pinned = tx.fetchAll("""
+                SELECT pending_limit,pending_compensation,pending_result,worker_limit,worker_compensation,worker_result
+                FROM ns_serial_saga_capacity_profile WHERE scope=:scope
+            """.trimIndent(), key).singleOrNull()
+            if (pinned == null) {
+                check(tx.execute("""
+                    INSERT INTO ns_serial_saga_capacity_profile
+                        (scope,pending_limit,pending_compensation,pending_result,worker_limit,worker_compensation,worker_result)
+                    VALUES (:scope,:pl,:pc,:pr,:wl,:wc,:wr)
+                """.trimIndent(), key + limits) == 1L)
+            } else if (pinned.int("pending_limit") != pending.physical ||
+                pinned.int("pending_compensation") != pending.compensationReserve ||
+                pinned.int("pending_result") != pending.resultReserve ||
+                pinned.int("worker_limit") != workers.physical ||
+                pinned.int("worker_compensation") != workers.compensationReserve ||
+                pinned.int("worker_result") != workers.resultReserve) {
+                throw SerialSagaCapacityProfileMismatch()
+            }
+        } catch (failure: Exception) {
+            if (failure.isPostgresLockUnavailable()) throw RecoveryQueueGateBusy(failure)
+            throw failure
+        }
+        if (timing.stringOrNull("capped") != null) {
+            tx.fetchAll("SELECT set_config('lock_timeout',:previous,true)", mapOf("previous" to timing.string("previous")))
+        }
+    }
+
+    private fun pause(limits: SerialSagaCapacityLimits, usage: RecoveryQueueUsage, lane: RecoveryQueueLane) =
+        limits.policy.admit(lane, usage.normal, usage.compensation, usage.result)
+
+    private companion object {
+        const val PENDING = "ns_serial_saga_pending_capacity"
+        const val WORKER = "ns_serial_saga_worker_capacity"
+        const val CLOCK = "floor(extract(epoch FROM clock_timestamp())*1000)::bigint"
+    }
+}
