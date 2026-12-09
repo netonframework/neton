@@ -8,7 +8,7 @@ import secrets
 import subprocess
 import time
 
-from durable_dc03 import _hold_fixture_lock, database, expect, hold_table, request, start
+from durable_dc03 import _hold_fixture_lock, database, expect, hold_table, request, start, stop
 
 
 def process_log(pid):
@@ -225,6 +225,56 @@ def run(binary):
         expect(stock("SELECT count(*) FROM nd_dc03_inbox WHERE message_id=:'id';", id=message), "1")
         expect(pending(), "0")
         print("DC-18 checkout PASS: automatic worker survives a failed transaction and dispatches the original intent once")
+
+        stop(worker)
+        coordinator("DROP TRIGGER fixture_dispatch_before_write ON saga_queue;")
+        automatic_release = begin("dc18-auto-release")
+        send(f"{automatic_release}:reserve:command")
+        expect(call("cancel", f"{automatic_release}|dc18-auto-cancel|0|restore capacity", operator)[0], 200)
+        automatic_result = begin("dc18-auto-result")
+        send(f"{automatic_result}:reserve:command")
+        automatic_normal = begin("dc18-auto-normal")
+        for saga in (automatic_release, automatic_result):
+            expect(call("receive", wire(stock, f"{saga}:reserve:result"))[0], 200)
+        jobs = (f"{automatic_release}:release:command", f"{automatic_result}:charge:command",
+                f"{automatic_normal}:reserve:command")
+        original_wires = {message: wire(coordinator, message) for message in jobs}
+        expect(pending(), "3")
+        refused_key = "dc18-auto-while-full"
+        expect(call("start", f"{refused_key}|1|{expiry}", instance=other_port), (503, b"RECOVERY_QUEUE_PAUSED:PHYSICAL_BOUND"))
+        expect(call("start-status", refused_key)[0], 404)
+
+        # Neither worker may select work until PostgreSQL observes both automatic loops waiting.
+        with _hold_fixture_lock(coordinator, """
+            LOCK TABLE saga_queue IN ACCESS EXCLUSIVE MODE; SELECT pg_backend_pid();
+        """.strip(), "automatic recovery selectors") as blocked:
+            workers = [start(stack, binary, "coordinator", uri, auth, operator=operator,
+                             saga_urls=peers, control=capacity, auto=True)[0] for _ in range(2)]
+            blocked(2)
+        end = time.monotonic() + 12
+        while any(handed_off(message) != "t" for message in jobs):
+            if any(process.poll() is not None for process in workers) or time.monotonic() >= end:
+                raise AssertionError("automatic workers did not drain all three occupied lanes")
+            time.sleep(.025)
+        for process in workers:
+            stop(process)
+        expect(pending(), "0")
+        expect({message: wire(coordinator, message) for message in jobs}, original_wires)
+        expect(stock("SELECT releases FROM reservation WHERE saga_id=:'id';", id=automatic_release), "1")
+        expect(payment("SELECT count(*) FROM payment_decision WHERE saga_id=:'id';", id=automatic_result), "1")
+        expect(stock("SELECT count(*) FROM reservation WHERE saga_id=:'id';", id=automatic_normal), "1")
+        for sql, message in ((stock, jobs[0]), (payment, jobs[1]), (stock, jobs[2])):
+            expect(sql("SELECT count(*) FROM nd_dc03_inbox WHERE message_id=:'key';", key=message), "1")
+        admitted = begin(refused_key)
+        expect(call("start-status", refused_key)[0], 200)
+        expect(begin(refused_key), admitted)
+        admitted_message = f"{admitted}:reserve:command"
+        expect(handed_off(admitted_message), "f")
+        send(admitted_message)
+        send(admitted_message, instance=other_port)
+        expect(stock("SELECT count(*) FROM nd_dc03_inbox WHERE message_id=:'key';", key=admitted_message), "1")
+        expect(pending(), "0")
+        print("DC-18 automatic saturation PASS: two PostgreSQL-gated workers drained all reserved lanes once; refused key recovered")
 
 
 if __name__ == "__main__":
