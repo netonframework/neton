@@ -157,7 +157,8 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False):
         if migrate:
             ports["source"] = port
         archived = {"sagaId": saga, "commandId": "pre-terminal", "expectedRevision": 0}
-        expect(json.loads(call("archive", json.dumps(archived), operator)[1])["decision"], "CONFLICT")
+        pre_terminal = json.loads(call("archive", json.dumps(archived), operator)[1])
+        expect(pre_terminal["decision"], "CONFLICT")
         expect(call("status", saga), (200, b"WAITING|1|reserve"))
         progress()
         progress()
@@ -172,6 +173,9 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False):
             expect(call("move-prepare", plan, operator), (200, b"PREPARED"))
             expect(request(target_port, "/serial/move-reserve", plan, operator), (200, b"RESERVED"))
             expect(call("move-freeze", plan, operator)[0], 200)
+            audit_wire = json.dumps({"plan": json.loads(plan), "receiptId": pre_terminal["receiptId"]})
+            expect(request(target_port, "/serial/management-audit", audit_wire, operator), (503, b"UNKNOWN"))
+            expect(call("management-audit", audit_wire, operator), (503, b"UNKNOWN"))
             expect(call("tick"), (200, b"IDLE"))
             expect(call("start", start_wire), (409, b"FENCED"))
             expect(call("result", json.dumps(evidence["capture"])), (200, b"NOT_MATCHED"))
@@ -185,6 +189,9 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False):
             status, receipt = call("move-activate", plan, operator)
             expect(status, 200)
             expect(json.loads(receipt)["receiptId"], activation)
+            expect(call("management-audit", audit_wire), (401, b"UNAUTHORIZED"))
+            expect(call("management-audit", audit_wire, operator),
+                   (200, f"{pre_terminal['receiptId']}|pre-terminal|CONFLICT".encode()))
             expect(call("start", start_wire), first)
             coordinator = target
         elif not automatic:

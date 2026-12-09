@@ -15,6 +15,7 @@ import neton.core.http.HttpStatus
 import neton.database.api.DbContext
 import neton.durable.CommandDenied
 import neton.durable.CommandIdentityConflict
+import neton.durable.AuthorityLookup
 import neton.http.client.HttpClient
 import neton.http.client.HttpClientBody
 import neton.http.client.HttpClientException
@@ -37,6 +38,7 @@ import neton.saga.SagaStepTransport
 import neton.saga.SerialSagaAction
 import neton.saga.SerialSagaArchive
 import neton.saga.SerialSagaArchiveCommand
+import neton.saga.SerialSagaAuthorityRead
 import neton.saga.SerialSagaMigration
 import neton.saga.SerialSagaMigrationEndpoint
 import neton.saga.SerialSagaMigrationPlan
@@ -50,6 +52,7 @@ import neton.saga.SerialSagaRecoveryCommand
 import neton.saga.SerialSagaRuntime
 import neton.saga.SerialSagaStep
 import neton.saga.SerialSagaWriterFenced
+import neton.saga.authorityProof
 
 @Serializable
 private data class SerialStart(val key: String, val version: Int, val input: JsonElement)
@@ -59,6 +62,9 @@ private data class SerialEvidence(val ref: SagaInvocationRef, val result: SagaSt
 
 @Serializable
 private data class SerialCancel(val sagaId: String, val commandId: String, val expectedVersion: Int, val reason: String)
+
+@Serializable
+private data class SerialAuditQuery(val plan: SerialSagaMigrationPlan, val receiptId: String)
 
 internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, auth: String, db: DbContext) {
     require(role in setOf("coordinator", "stock", "payment"))
@@ -119,9 +125,10 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
             else listOf("dispatch", "query")
             val cutoverRoutes = if (migration != null) listOf("move-prepare", "move-reserve", "move-reservation", "move-freeze",
                 "move-retirement", "move-activate", "move-activation") else emptyList()
-            for (operation in routes + cutoverRoutes) post("/serial/$operation") { ctx ->
+            val auditRoutes = if (migration != null) listOf("management-audit") else emptyList()
+            for (operation in routes + cutoverRoutes + auditRoutes) post("/serial/$operation") { ctx ->
                 val managing = operation.startsWith("cancel") || operation.startsWith("recover") || operation.startsWith("archive") || operation.startsWith("move-")
-                val expected = if (managing) operator else auth
+                val expected = if (managing || operation in auditRoutes) operator else auth
                 if (expected == null || ctx.request.headers["Authorization"] != expected) {
                     ctx.response.status = HttpStatus.UNAUTHORIZED
                     return@post ctx.response.text("UNAUTHORIZED")
@@ -152,6 +159,26 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
                     "status" -> checkNotNull(saga).status(raw)?.let { "${it.state}|${it.flowVersion}|${it.current?.operation.orEmpty()}" }
                     "tick" -> checkNotNull(saga).runOne(checkNotNull(transport)).name
                     "result" -> json.decodeFromString<SerialEvidence>(raw).let { checkNotNull(saga).recordResult(it.ref, it.result).name }
+                    "management-audit" -> {
+                        val query = json.decodeFromString<SerialAuditQuery>(raw)
+                        if (query.plan.scope != scope || query.plan.target != endpoint) {
+                            ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                            return@post ctx.response.text("UNKNOWN")
+                        }
+                        val reader = SerialSagaAuthorityRead(db, query.plan) { plan ->
+                            proof("move-retirement", plan)?.let { json.decodeFromString<SerialSagaRetirement>(it).authorityProof() }
+                        }
+                        when (val audit = reader.managementAudit(query.receiptId, "operator") {
+                            operator != null && ctx.request.headers["Authorization"] == operator
+                        }) {
+                            is AuthorityLookup.Found -> "${audit.value.receipt.receiptId}|${audit.value.commandId}|${audit.value.receipt.decision}"
+                            AuthorityLookup.NotFound -> null
+                            AuthorityLookup.Unknown -> {
+                                ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                                return@post ctx.response.text("UNKNOWN")
+                            }
+                        }
+                    }
                     "cancel", "cancel-status" -> {
                         val cancel = json.decodeFromString<SerialCancel>(raw)
                         val command = SagaCancelCommand(cancel.sagaId, cancel.commandId, cancel.expectedVersion, cancel.reason)

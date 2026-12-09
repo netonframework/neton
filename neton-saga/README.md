@@ -75,9 +75,11 @@ recovery lanes. Stop or drain old unmetered work before opting in.
 V013 supports moving a dedicated scope once between fenced writer epochs.
 Install the same retention schema on both databases, reserve the pinned
 target, then freeze the source. The first eligible freeze publishes the drain
-deadline. Use the original plan to retry activation, and route status through
-`SerialSagaAuthorityRead`. With V015, bind both migration instances to the
-same pool key from the plan; the target must reserve imported pending slots
+deadline. Use the original plan to retry activation, and route status and known
+management receipt audits through `SerialSagaAuthorityRead`. Derive the actor
+and lookup permission from trusted authentication. An unknown audit is not a
+missing receipt or authorization to retry a command. With V015, bind both
+migration instances to the same pool key from the plan; the target must reserve imported pending slots
 before it opens. Live source leases must drain; old lease timestamps are removed
 on activation, without changing attempts, due times or invocation identities.
 The move admits up to 4,096 records and 2 MB per scope.

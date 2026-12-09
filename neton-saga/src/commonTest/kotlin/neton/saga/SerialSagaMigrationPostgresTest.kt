@@ -13,7 +13,9 @@ import neton.database.adapter.sqlx.SqlxDatabase
 import neton.database.api.DbContext
 import neton.database.config.DatabaseConfig
 import neton.database.config.DatabaseDriver
+import neton.durable.AuthorityLookup
 import neton.durable.CommandDecision
+import neton.durable.CommandDenied
 import neton.durable.CommandIdentityConflict
 import kotlin.random.Random
 import kotlin.test.Test
@@ -258,11 +260,12 @@ class SerialSagaMigrationPostgresTest {
         assertNotNull(a.freeze(plan, b::reservation))
         val reader = SerialSagaAuthorityRead(target, plan) { a.retirement(it)?.authorityProof() }
         assertEquals(SerialSagaAuthorityStatus.Unknown, reader.findStart("flow", "pending") { true })
+        assertEquals(AuthorityLookup.Unknown, reader.managementAudit(receipt.receiptId, "operator") { true })
         assertFailsWith<SerialSagaWriterFenced> { oldArchive.archive(archive, "operator") { true } }
         assertFailsWith<SerialSagaPendingCapacityPaused> { b.activate(plan, a::retirement) }
         assertNull(b.activation(plan))
         assertNull(to.findStart("flow", "pending"))
-        other.cancel("ops", SagaCancelCommand(blocker.sagaId, "cancel", 0, "release capacity"), "operator") { true }
+        val otherReceipt = other.cancel("ops", SagaCancelCommand(blocker.sagaId, "cancel", 0, "release capacity"), "operator") { true }
         val activation = assertNotNull(b.activate(plan, a::retirement))
         assertEquals(activation, b.activate(plan) { error("Activation already committed") })
         val current = assertIs<SerialSagaAuthorityStatus.Found>(reader.findStart("flow", "pending") { true }).view
@@ -273,6 +276,19 @@ class SerialSagaMigrationPostgresTest {
         assertEquals(SerialSagaAuthorityStatus.Forbidden, reader.status(next.sagaId) { grant.also { grant = false } })
         val wrongReader = SerialSagaAuthorityRead(target, plan) { a.retirement(it)?.authorityProof()?.copy(digest = "0".repeat(64)) }
         assertEquals(SerialSagaAuthorityStatus.Unknown, wrongReader.status(next.sagaId) { true })
+        assertEquals(AuthorityLookup.Unknown, wrongReader.managementAudit(receipt.receiptId, "operator") { true })
+        val audit = assertIs<AuthorityLookup.Found<SerialSagaManagementAudit>>(
+            reader.managementAudit(receipt.receiptId, "operator") { true }).value
+        assertEquals(receipt, audit.receipt)
+        assertEquals(archive.commandId, audit.commandId)
+        assertEquals(source.fetchAll("""
+            SELECT floor(extract(epoch FROM decided_at)*1000)::bigint AS decided
+            FROM nd_management_audit WHERE receipt_id=CAST(:receipt AS uuid)
+        """.trimIndent(), mapOf("receipt" to receipt.receiptId)).single().long("decided"), audit.decidedAtEpochMillis)
+        assertEquals(AuthorityLookup.NotFound, reader.managementAudit(receipt.receiptId, "other") { true })
+        assertEquals(AuthorityLookup.NotFound, reader.managementAudit(otherReceipt.receiptId, "operator") { true })
+        grant = true
+        assertFailsWith<CommandDenied> { reader.managementAudit(receipt.receiptId, "operator") { grant.also { grant = false } } }
         val newArchive = SerialSagaArchive(target, plan.scope, 1, plan.target.epoch)
         assertEquals(receipt, newArchive.findArchive(archive, "operator") { true })
         assertEquals(receipt, newArchive.archive(archive, "operator") { true })
