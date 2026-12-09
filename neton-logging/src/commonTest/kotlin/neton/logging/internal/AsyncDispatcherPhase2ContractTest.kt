@@ -2,9 +2,14 @@ package neton.logging.internal
 
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.withTimeout
 import neton.logging.LogLevel
 import neton.logging.emptyFields
 import kotlin.test.Test
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 /**
@@ -12,6 +17,36 @@ import kotlin.test.assertTrue
  * 需在 Native target 运行（createTestRoutingLoggerFactory 依赖 createAsyncLogDispatcher 的 Native actual）。
  */
 class AsyncDispatcherPhase2ContractTest {
+
+    @Test
+    fun droppedWarningNeverWritesFromTheProducer() = runBlocking {
+        val writerEntered = CompletableDeferred<Unit>()
+        val releaseSink = CompletableDeferred<Unit>()
+        val warning = CompletableDeferred<String>()
+        val sink = object : Sink {
+            override fun writeLine(line: String): Unit = runBlocking {
+                writerEntered.complete(Unit)
+                releaseSink.await()
+                if (line.contains("\"msg\":\"log.dropped\"")) warning.complete(line)
+            }
+            override fun flush() = Unit
+            override fun close() = Unit
+        }
+        val dispatcher = createAsyncLogDispatcher(mapOf("stdout" to sink), 1, 10L, 1, 500L, 1L)
+        try {
+            dispatcher.dispatch(setOf("stdout"), "first\n", LogLevel.DEBUG)
+            withTimeout(5_000) { writerEntered.await() }
+            dispatcher.dispatch(setOf("stdout"), "queued\n", LogLevel.DEBUG)
+            val producer = async(Dispatchers.Default) { dispatcher.dispatch(setOf("stdout"), "dropped\n", LogLevel.DEBUG) }
+            withTimeout(2_000) { producer.await() }
+            assertFalse(warning.isCompleted)
+            releaseSink.complete(Unit)
+            assertTrue(withTimeout(5_000) { warning.await() }.contains("\"dropped\":1,"))
+        } finally {
+            releaseSink.complete(Unit)
+            dispatcher.close()
+        }
+    }
 
     @Test
     fun debugInfo_droppedWhenQueueFull_andLogDroppedAppears() = runBlocking {

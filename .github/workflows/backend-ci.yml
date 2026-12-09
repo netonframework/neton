@@ -656,7 +656,8 @@ jobs:
             tests+=(--tests '*liveAddressWithdrawalPreservesOnlyTheAlreadyAdmittedRequest')
           fi
           ${{ matrix.gradle }} --no-daemon --warning-mode=fail -I tools/ci/require-published-dependencies.init.gradle \
-            -Pnetonstream.local=false :neton-http:${{ matrix.target }}Test "${tests[@]}"
+            -Pnetonstream.local=false :neton-http:${{ matrix.target }}Test "${tests[@]}" \
+            :neton-logging:${{ matrix.target }}Test --tests '*droppedWarningNeverWritesFromTheProducer'
 
       - name: Run native Core tests
         if: matrix.target == 'mingwX64'

@@ -76,7 +76,8 @@ private fun runWriterLoop(
     size: AtomicInt,
     run: AtomicInt,
     flushIntervalMs: Long,
-    maxBatch: Int
+    maxBatch: Int,
+    reportDropped: () -> Unit,
 ) {
     val idleUs = (flushIntervalMs * 1000).toInt().toUInt()
     while (true) {
@@ -99,6 +100,7 @@ private fun runWriterLoop(
             }
             sinkMap.values.forEach { it.flush() }
         }
+        reportDropped()
         if (run.load() == 0 && queue.isEmpty()) break
         // 队列空且仍在运行：按节奏休眠，避免空转烧 CPU。
         if (batch.isEmpty()) usleep(idleUs)
@@ -132,14 +134,14 @@ internal class AsyncLogDispatcherNative(
 
     init {
         @Suppress("UNCHECKED_CAST")
-        worker.execute(TransferMode.SAFE, { listOf(sinks, queue, size, running, flushIntervalMs, maxBatch) }) { args ->
+        worker.execute(TransferMode.SAFE, { listOf(sinks, queue, size, running, flushIntervalMs, maxBatch, ::maybeWarnDropped) }) { args ->
             val sinkMap = args[0] as Map<String, Sink>
             val q = args[1] as MsQueue<AsyncItem>
             val sz = args[2] as AtomicInt
             val run = args[3] as AtomicInt
             val intervalMs = args[4] as Long
             val batch = args[5] as Int
-            runWriterLoop(sinkMap, q, sz, run, intervalMs, batch)
+            runWriterLoop(sinkMap, q, sz, run, intervalMs, batch, args[6] as () -> Unit)
         }
     }
 
@@ -148,7 +150,6 @@ internal class AsyncLogDispatcherNative(
         val neverDrop = level == LogLevel.ERROR || level == LogLevel.WARN
         if (!neverDrop && size.load() >= queueCapacity) {
             droppedCount.addAndFetch(1)
-            maybeWarnDropped()
             return
         }
         queue.offer(AsyncItem(sinkKeys, line, level))
@@ -156,6 +157,7 @@ internal class AsyncLogDispatcherNative(
     }
 
     private fun maybeWarnDropped() {
+        if (droppedCount.load() == 0) return
         val now = time(null)
         if (now - lastDroppedWarnTime.load() >= droppedWarnIntervalSec) {
             val d = droppedCount.exchange(0)

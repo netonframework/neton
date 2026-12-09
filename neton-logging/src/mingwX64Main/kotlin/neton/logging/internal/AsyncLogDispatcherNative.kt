@@ -18,7 +18,8 @@ private fun runWriterLoop(
     q: AtomicReference<List<AsyncItem>>,
     run: AtomicInt,
     flushIntervalMs: Long,
-    maxBatch: Int
+    maxBatch: Int,
+    reportDropped: () -> Unit,
 ) {
     val intervalMs = flushIntervalMs.toUInt()
     while (run.load() != 0 || q.load().isNotEmpty()) {
@@ -35,6 +36,7 @@ private fun runWriterLoop(
             }
             sinkMap.values.forEach { it.flush() }
         }
+        reportDropped()
         Sleep(intervalMs)
     }
     sinkMap.values.forEach { it.close() }
@@ -74,13 +76,13 @@ internal class AsyncLogDispatcherNative(
         @Suppress("UNCHECKED_CAST")
         worker.execute(
             TransferMode.SAFE,
-            { listOf(sinks, queue, running, flushIntervalMs, maxBatch) }) { args ->
+            { listOf(sinks, queue, running, flushIntervalMs, maxBatch, ::maybeWarnDropped) }) { args ->
             val sinkMap = args[0] as Map<String, Sink>
             val q = args[1] as AtomicReference<List<AsyncItem>>
             val run = args[2] as AtomicInt
             val intervalMs = args[3] as Long
             val batch = args[4] as Int
-            runWriterLoop(sinkMap, q, run, intervalMs, batch)
+            runWriterLoop(sinkMap, q, run, intervalMs, batch, args[5] as () -> Unit)
         }
     }
 
@@ -92,7 +94,6 @@ internal class AsyncLogDispatcherNative(
                 while (queue.load().size >= queueCapacity && running.load() != 0) Sleep(1u)
             } else {
                 droppedCount.addAndFetch(1)
-                maybeWarnDropped()
                 return
             }
         }
@@ -107,6 +108,7 @@ internal class AsyncLogDispatcherNative(
     }
 
     private fun maybeWarnDropped() {
+        if (droppedCount.load() == 0) return
         val now = time(null)
         if (now - lastDroppedWarnTime.load() >= droppedWarnIntervalSec) {
             val d = droppedCount.exchange(0)
