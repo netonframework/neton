@@ -21,7 +21,7 @@ class OutboxAuthorityRead(
     private val writer = OutboxWriter(plan.targetResource, plan.targetEpoch)
     private val resolver = MigrationAuthorityResolver(plan, manifestVersion, plan.sourceSnapshotDigest,
         readSourceRetirement, MigrationBatches(targetDb, plan.targetResource)::activation)
-    private val fanOutResolver = MigrationAuthorityResolver(plan, manifestVersion, plan.sourceSnapshotDigest,
+    private val boundedResolver = MigrationAuthorityResolver(plan, manifestVersion, plan.sourceSnapshotDigest,
         readSourceRetirement, MigrationBatches(BoundedActivationRead(targetDb), plan.targetResource)::activation)
 
     /**
@@ -58,7 +58,26 @@ class OutboxAuthorityRead(
 
     /** Observe the whole invocation only at the proven target under its current writer fence. */
     suspend fun fanOutStatus(scope: OutboxScope, invocationId: String, access: OutboxReadAccess): OutboxFanOutStatus =
-        OutboxFanOut(targetDb, scope, writer).status(invocationId, access) { fanOutResolver.resolve() != null }
+        OutboxFanOut(targetDb, scope, writer).status(invocationId, access) { boundedResolver.resolve() != null }
+
+    /**
+     * Read an exact recovery audit only on the proven target. Supply the caller scope and actor from
+     * trusted authentication; [authorize] must check current access to this command in that scope.
+     * Denial throws [CommandDenied]. An unavailable proof or writer is [AuthorityLookup.Unknown],
+     * never a miss or a reason to retry the command.
+     */
+    suspend fun lookupRecoveryAudit(scope: OutboxScope, command: OutboxRecoveryCommand, actor: String,
+        authorize: suspend () -> Boolean): AuthorityLookup<OutboxRecoveryAudit> {
+        val recovery = OutboxRecovery(targetDb, scope, writer)
+        recovery.validateLookup(command, actor)
+        if (!authorize()) throw CommandDenied()
+        val audit = authorityRead {
+            if (boundedResolver.resolve() == null) return@authorityRead AuthorityLookup.Unknown
+            recovery.auditAtWriter(command, actor)?.let { AuthorityLookup.Found(it) } ?: AuthorityLookup.NotFound
+        }
+        if (!authorize()) throw CommandDenied()
+        return audit
+    }
 }
 
 /** Give the existing activation lookup a server-side deadline without changing other authority paths. */

@@ -6,6 +6,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import neton.database.api.DbContext
 import neton.database.api.DbTransactionBridgeApi
+import neton.database.api.Row
 import neton.database.api.transactionIdentity
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
@@ -45,6 +46,31 @@ internal class DurableTransactionBridge(private val db: DbContext, private val w
     /** Evidence may settle an existing delivery under the shared writer fence, including during drain. */
     suspend fun <R> settleEvidence(block: suspend DbContext.() -> R): R = standalone(write = false, block)
 
+    /** Only cutover maintenance may lock the exact binding even after writes have been disabled. */
+    suspend fun <R> maintenance(read: Boolean, block: suspend DbContext.(Row) -> R): R {
+        check(db.transactionIdentity() == null) { "Outbox maintenance requires its own transaction boundary" }
+        return enlisted(write = false) {
+            transactionLimits(lockMillis = 2_000)
+            val binding = fetchAll("""
+                SELECT writable,(extract(epoch FROM drain_deadline)*1000)::bigint AS deadline
+                FROM nd_outbox_writer WHERE singleton AND resource_id=:resource AND generation=:generation
+                FOR ${if (read) "SHARE" else "UPDATE"}
+            """.trimIndent(), mapOf("resource" to writer.resourceId, "generation" to writer.generation))
+                .singleOrNull() ?: throw OutboxWriterUnavailable()
+            block(binding)
+        }
+    }
+
+    /** Bound native SQL waits before attempting to acquire the shared writer fence. */
+    suspend fun <R> readAudit(block: suspend DbContext.() -> R): R {
+        check(db.transactionIdentity() == null) { "Outbox audit requires its own transaction boundary" }
+        return enlisted(write = false) {
+            limitOutboxReadStatements()
+            lockWriter(write = false)
+            block()
+        }
+    }
+
     /** A sealed restore may record evidence, but cannot claim, submit or change its writer gate. */
     suspend fun <R> restoredEvidence(block: suspend DbContext.() -> R): R {
         check(db.transactionIdentity() == null) { "Restored evidence requires its own transaction boundary" }
@@ -82,11 +108,17 @@ internal class DurableTransactionBridge(private val db: DbContext, private val w
         }
     }
 
-    private suspend fun <R> open(write: Boolean, block: suspend DbContext.() -> R, rejectDrain: Boolean = write): R {
+    private suspend fun <R> open(write: Boolean, block: suspend DbContext.() -> R, rejectDrain: Boolean = write): R =
+        enlisted(write) {
+            lockWriter(write, rejectDrain)
+            block()
+        }
+
+    private suspend fun <R> enlisted(write: Boolean, block: suspend DbContext.() -> R): R {
         check(currentCoroutineContext()[Enlistment] == null) { "Unexpected Outbox transaction scope" }
         return db.transaction {
+            check(this === db) { "Outbox requires its exact bound DbContext" }
             val identity = checkNotNull(db.transactionIdentity()) { "Database did not provide an active transaction" }
-            lockWriter(write, rejectDrain)
             val proof = Enlistment(db, writer, identity, write)
             withContext(proof) {
                 proof.owner = checkNotNull(currentCoroutineContext()[Job])
@@ -99,15 +131,15 @@ internal class DurableTransactionBridge(private val db: DbContext, private val w
         }
     }
 
-    private suspend fun DbContext.transactionLimits() {
+    private suspend fun DbContext.transactionLimits(lockMillis: Int = 5_000) {
         // Apply local caps before taking the gate, without lengthening a deployment's tighter limits.
         val settings = fetchAll("""
             SELECT current_setting('transaction_isolation') AS isolation,
                 CASE WHEN setting::integer NOT BETWEEN 1 AND limits.millis
                     THEN set_config(name, limits.millis::text, true) END AS applied
-            FROM pg_settings JOIN (VALUES ('lock_timeout', 5000), ('statement_timeout', 8000),
+            FROM pg_settings JOIN (VALUES ('lock_timeout', CAST(:lock_ms AS integer)), ('statement_timeout', 8000),
                 ('idle_in_transaction_session_timeout', 15000)) AS limits(name, millis) USING (name)
-        """.trimIndent())
+        """.trimIndent(), mapOf("lock_ms" to lockMillis))
         // A fresh snapshot after acquiring the writer row is required for admission and lookup.
         check(settings.size == 3) { "Outbox requires transaction-local timeout settings" }
         check(settings.all { it.string("isolation") == "read committed" }) { "Outbox requires READ COMMITTED" }

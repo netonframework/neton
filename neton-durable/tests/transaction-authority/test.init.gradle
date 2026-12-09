@@ -1,0 +1,14 @@
+def suite = initscript.sourceFile.parentFile
+gradle.beforeProject { project ->
+    if (project.path != ':neton-durable') return
+    project.pluginManager.withPlugin('org.jetbrains.kotlin.multiplatform') {
+        def kotlin = project.extensions.getByName('kotlin')
+        kotlin.sourceSets.getByName('commonTest').kotlin.srcDir(suite)
+        project.tasks.matching { it.name in ['macosArm64Test', 'linuxX64Test', 'linuxArm64Test'] }.configureEach {
+            def port = project.providers.environmentVariable('NETON_DURABLE_AUTHORITY_TEST_PORT').get()
+            environment('NETON_DURABLE_AUTHORITY_TEST_PORT', port)
+            outputs.upToDateWhen { false }
+            outputs.doNotCacheIf('The suite requires a live disposable PostgreSQL cluster') { true }
+        }
+    }
+}

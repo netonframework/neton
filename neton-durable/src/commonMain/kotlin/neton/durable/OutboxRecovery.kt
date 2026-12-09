@@ -10,6 +10,10 @@ internal const val outboxRecoveryCommandScope = "outbox-recovery-v1"
 /** One authorized retry of the original delivery, never a fresh message or a claim of non-execution. */
 data class OutboxRecoveryCommand(val operationId: String, val commandId: String, val expectedAttempts: Int, val reasonCode: String)
 
+/** The original audited decision, including conflicts for operations that never existed. */
+data class OutboxRecoveryAudit(val receipt: CommandReceipt, val operationId: String, val expectedAttempts: Int,
+    val reasonCode: String, val decidedAtUtc: String)
+
 class OutboxRecovery(private val db: DbContext, private val scope: OutboxScope, writer: OutboxWriter) {
     init { require(db.dialect is PostgresDialect) }
 
@@ -18,7 +22,9 @@ class OutboxRecovery(private val db: DbContext, private val scope: OutboxScope, 
 
     /** The actor and scope must come from current trusted authentication, not from the command body. */
     suspend fun replay(command: OutboxRecoveryCommand, actor: String, authorize: suspend () -> Boolean): CommandReceipt {
-        val digest = authorizedDigest(command, actor, authorize)
+        validateLookup(command, actor)
+        if (!authorize()) throw CommandDenied()
+        val digest = db.commandDigest(command)
         return commands.executeGuarded(actor, command.commandId, digest, authorize, { gate.fenceManagementWrite() }) { receipt ->
             val args = outboxOperationKey(scope, command.operationId) + ("attempts" to command.expectedAttempts)
             val updated = if (!lockOutboxOperation(scope, command.operationId)) 0L else execute("""
@@ -40,30 +46,43 @@ class OutboxRecovery(private val db: DbContext, private val scope: OutboxScope, 
 
     /** Read the original receipt of this exact command on the bound writer, without admitting a retry. */
     suspend fun lookup(command: OutboxRecoveryCommand, actor: String, authorize: suspend () -> Boolean): CommandReceipt? {
-        val digest = authorizedDigest(command, actor, authorize)
-        val receipt = gate.standalone(write = false) {
-            fetchAll("""
-                SELECT receipt_id::text AS receipt,outcome FROM nd_outbox_recovery_history
-                WHERE actor=:actor AND command_id=:key AND digest=:digest
-                  AND namespace=:ns AND tenant=:tenant AND caller_scope=:caller
-            """.trimIndent(), mapOf("actor" to actor, "key" to command.commandId, "digest" to digest,
-                "ns" to scope.namespace, "tenant" to scope.tenant, "caller" to scope.caller))
-                .singleOrNull()?.let { CommandReceipt(it.string("receipt"), CommandDecision.valueOf(it.string("outcome"))) }
-        }
+        validateLookup(command, actor)
+        if (!authorize()) throw CommandDenied()
+        val audit = gate.standalone(write = false) { readAudit(command, actor) }
         // Reauthorize after storage waits and outside the transaction, even on a miss.
         if (!authorize()) throw CommandDenied()
-        return receipt
+        return audit?.receipt
     }
 
-    private suspend fun authorizedDigest(command: OutboxRecoveryCommand, actor: String, authorize: suspend () -> Boolean): String {
+    internal suspend fun auditAtWriter(command: OutboxRecoveryCommand, actor: String): OutboxRecoveryAudit? =
+        gate.readAudit { readAudit(command, actor) }
+
+    private suspend fun DbContext.readAudit(command: OutboxRecoveryCommand, actor: String): OutboxRecoveryAudit? =
+        fetchAll("""
+            SELECT receipt_id::text AS receipt,outcome,operation_id::text AS operation,expected_attempts,reason_code,
+                to_char(decided_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS decided_at_utc
+            FROM nd_outbox_recovery_history
+            WHERE actor=:actor AND command_id=:key AND digest=:digest
+              AND namespace=:namespace AND tenant=:tenant AND caller_scope=:caller
+              AND operation_id=CAST(:id AS uuid) AND expected_attempts=:attempts AND reason_code=:reason
+        """.trimIndent(), outboxOperationKey(scope, command.operationId) + mapOf("actor" to actor,
+            "key" to command.commandId, "digest" to commandDigest(command), "attempts" to command.expectedAttempts,
+            "reason" to command.reasonCode)).singleOrNull()?.let {
+            OutboxRecoveryAudit(CommandReceipt(it.string("receipt"), CommandDecision.valueOf(it.string("outcome"))),
+                it.string("operation"), it.int("expected_attempts"), it.string("reason_code"), it.string("decided_at_utc"))
+        }
+
+    internal suspend fun validateLookup(command: OutboxRecoveryCommand, actor: String) {
         check(!db.inTransaction()) { "Outbox recovery owns its transaction boundary" }
         require(actor.length in 1..128 && command.commandId.length in 1..128)
         require(command.operationId.matches(outboxUuid) && command.expectedAttempts in 1..32)
         require(command.reasonCode.matches(Regex("[A-Z][A-Z0-9_]{0,63}")))
-        if (!authorize()) throw CommandDenied()
+    }
+
+    private suspend fun DbContext.commandDigest(command: OutboxRecoveryCommand): String {
         val input = JsonArray(listOf(scope.namespace, scope.tenant, scope.caller, command.operationId,
             command.expectedAttempts.toString(), command.reasonCode).map(::JsonPrimitive)).toString()
-        return db.fetchAll("SELECT encode(sha256(convert_to(:input,'UTF8')),'hex') AS digest",
+        return fetchAll("SELECT encode(sha256(convert_to(:input,'UTF8')),'hex') AS digest",
             mapOf("input" to input)).single().string("digest")
     }
 }
