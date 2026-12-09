@@ -130,6 +130,46 @@ class SerialSagaPostgresTest {
     }
 
     @Test
+    fun expiredDispatchCannotOverwriteAuthorityAfterTakeover() = postgres { db, scope ->
+        val original = runtime(db, scope)
+        val id = original.start("flow", "takeover", 1, payload).sagaId
+        val pending = current(original, id)
+        val dispatched = CompletableDeferred<Unit>()
+        val deliverOldResult = CompletableDeferred<Unit>()
+        coroutineScope {
+            val oldWorker = async {
+                original.runOne(Transport(dispatch = {
+                    assertEquals(pending, it)
+                    dispatched.complete(Unit)
+                    deliverOldResult.await()
+                    failed
+                }))
+            }
+            dispatched.await()
+            val restarted = runtime(db, scope)
+            assertEquals(SagaWorkerOutcome.IDLE, restarted.runOne(Transport()))
+            // Expire the durable lease without letting the original coroutine time out.
+            assertEquals(1L, db.execute("""
+                UPDATE ns_serial_saga_intent SET lease_until_ms=0,due_ms=0
+                WHERE invocation_id=:inv AND attempt=1 AND result_json IS NULL
+            """.trimIndent(), mapOf("inv" to pending.ref.invocationId)))
+            assertEquals(SagaWorkerOutcome.PROGRESSED, restarted.runOne(Transport(query = {
+                assertEquals(pending, it)
+                success
+            })))
+            val advanced = assertNotNull(restarted.status(id))
+            assertEquals("second", advanced.current?.operation)
+            val history = restarted.history(id)
+            assertEquals(2, history?.first()?.attempts)
+            deliverOldResult.complete(Unit)
+            assertEquals(SagaWorkerOutcome.PROGRESSED, oldWorker.await())
+            assertEquals(advanced, restarted.status(id))
+            assertEquals(history, restarted.history(id))
+            assertEquals(SagaResultDisposition.DUPLICATE, restarted.recordResult(pending.ref, success))
+        }
+    }
+
+    @Test
     fun missingDefinitionAndExpiredUnsentIntentNeverDispatch() = postgres { db, scope ->
         val old = runtime(db, scope)
         val missing = old.start("flow", "missing", 1, payload).sagaId
