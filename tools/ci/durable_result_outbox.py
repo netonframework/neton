@@ -18,7 +18,8 @@ from durable_outbox_copy import wait_for
 from saga_recovery_capacity import process_log
 
 
-def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callback=False, cancel=False, gate_timeout=False):
+def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callback=False, cancel=False, gate_timeout=False,
+        settle_wait=False):
     trace = callback and (migrate or cancel)
     original_trace_id = "1" * 32
     original_trace = f"00-{original_trace_id}-{'2' * 16}-00" if trace else None
@@ -70,6 +71,7 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
         operation = body.decode()
         wake = threading.Event()
         timeout_reply = threading.Event()
+        second_ack = threading.Event()
         observations = queue.Queue()
         lock = threading.Lock()
         wires = []
@@ -95,7 +97,10 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                     expect(status, 200)
                     expect(json.loads(acknowledgment), dict(protocolVersion=1, result=json.loads(raw)))
                     observations.put(raw)
-                    if attempt == 1 and not (capacity or gate_timeout):
+                    if settle_wait:
+                        release = wake if attempt == 1 else second_ack
+                        assert release.wait(8), "settlement test did not release its ACK"
+                    elif attempt == 1 and not (capacity or gate_timeout):
                         wake.wait(8)
                         self.close_connection = True
                         return
@@ -127,6 +132,7 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
         stack.callback(relay.shutdown)
         stack.callback(wake.set)
         stack.callback(timeout_reply.set)
+        stack.callback(second_ack.set)
 
         def boot(uri=receiver_db):
             with patch.dict("os.environ", {
@@ -318,6 +324,22 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
         if not callback:
             expect_summary(port, leased=1)
         expect(sender_sql("SELECT receipt_id,state FROM nd_remote_result;"), f"{receipt}|SUCCEEDED")
+        if settle_wait:
+            with _hold_fixture_lock(receiver_sql, "SELECT pg_backend_pid() FROM nd_async_result_outbox FOR UPDATE;",
+                                    "RESULT settlement row") as blocked:
+                wake.set()
+                blocked(1)
+                expect(receiver_sql("SELECT lease_until>clock_timestamp() FROM nd_async_result_outbox;"), "t")
+                receiver_sql("SELECT pg_sleep_until(lease_until+interval '1 millisecond') FROM nd_async_result_outbox;")
+            expect(next_wire(), original)
+            expect(receiver_sql("SELECT state,attempts FROM nd_async_result_outbox;"), "LEASED|2")
+            second_ack.set()
+            wait_for(lambda: receiver_sql("SELECT state,attempts FROM nd_async_result_outbox;"),
+                     lambda state: state == "CONFIRMED|2", "fresh attempt settles the same RESULT")
+            expect(receiver_sql("SELECT balance,applies FROM ledger;"), "7|1")
+            expect(sender_sql("SELECT count(*) FROM nd_remote_result;"), "1")
+            print("DC-05/DC-26 RESULT settlement PASS: expired while waiting for the row; fresh exact replay confirms once")
+            return
         trace_select = "SELECT receiver_trace_id,receiver_parent_span_id FROM nd_async_inbox;"
         if trace:
             receiver_trace = receiver_sql(trace_select)
@@ -497,6 +519,7 @@ if __name__ == "__main__":
     run(binary, capacity=256)
     run(binary, capacity=4096)
     run(binary, gate_timeout=True)
+    run(binary, settle_wait=True)
     run(binary, callback=True)
     run(binary, callback=True, cancel=True)
     run(binary, migrate=True, callback=True)

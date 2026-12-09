@@ -207,6 +207,11 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
         val ceiling = (250L shl (row.int("attempts") - 1)).coerceAtMost(5_000)
         val state = db.transaction {
             inboxAdmission(scope, InboxProfile.ASYNC)
+            // A lock-only blocker need not make PostgreSQL re-evaluate an UPDATE predicate.
+            // Acquire the row first so the lease check below uses time after the wait.
+            if (fetchAll("SELECT 1 FROM nd_async_result_outbox WHERE $owned FOR UPDATE", key).isEmpty()) {
+                return@transaction null
+            }
             fetchAll("""
                 UPDATE nd_async_result_outbox SET lease_token=NULL,lease_until=NULL,
                     state=CASE WHEN :confirmed THEN 'CONFIRMED'
