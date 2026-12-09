@@ -16,8 +16,12 @@ class PayloadReferencePaused : IllegalStateException("Managed payload reference 
 suspend fun <R> DbContext.transaction(catalog: PayloadCatalog, block: suspend DbContext.() -> R): R =
     catalog.referenceTransaction(this, block)
 
+/** Enlist this exact multipart broker before locking its application owner. */
+suspend fun <R> DbContext.transaction(broker: ExternalMultipartPayloads, block: suspend DbContext.() -> R): R =
+    broker.referenceTransaction(this, block)
+
 @OptIn(DbTransactionBridgeApi::class)
-internal class PayloadReferenceTransaction(private val db: DbContext, private val drain: PayloadIoDrain) {
+internal class PayloadReferenceTransaction(private val db: DbContext, private val admit: suspend (DbContext) -> Boolean) {
     suspend fun <R> transaction(context: DbContext, block: suspend DbContext.() -> R): R {
         check(context === db) { "Payload references require their exact bound DbContext" }
         if (db.transactionIdentity() != null) {
@@ -28,7 +32,7 @@ internal class PayloadReferenceTransaction(private val db: DbContext, private va
         return db.transaction {
             check(this === db) { "Payload references require their exact bound DbContext" }
             val id = checkNotNull(db.transactionIdentity())
-            if (!drain.admitReferenceChange(db)) throw PayloadReferencePaused()
+            if (!admit(db)) throw PayloadReferencePaused()
             val proof = Proof(this@PayloadReferenceTransaction, id)
             withContext(proof) {
                 proof.owner = checkNotNull(currentCoroutineContext()[Job])
@@ -46,7 +50,7 @@ internal class PayloadReferenceTransaction(private val db: DbContext, private va
         context.ensureActive()
         val proof = context[Proof]
         check(proof != null && proof.bridge === this && proof.owner != null && proof.owner === context[Job] &&
-            proof.identity === db.transactionIdentity()) { "Managed payload references require their prepared owner transaction" }
+            proof.identity === db.transactionIdentity()) { "Payload references require their prepared owner transaction" }
     }
 
     private class Proof(val bridge: PayloadReferenceTransaction, val identity: Any) : AbstractCoroutineContextElement(Key) {

@@ -2,6 +2,7 @@ package neton.durable
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
+import neton.database.api.DbContext
 import neton.storage.s3.S3CompletedPart
 import neton.storage.s3.S3MultipartStorage
 
@@ -25,6 +26,7 @@ class ExternalMultipartPayloads internal constructor(
     private val storage: S3MultipartStorage,
 ) {
     private val namespace = storage.multipartNamespace.also { require(it.length in 1..1024) }
+    private val references = catalog.multipartReferenceBridge()
 
     suspend fun begin(owner: String, uploadMillis: Long, retainMillis: Long): PayloadUpload {
         require(owner.isNotBlank() && owner.length <= 512)
@@ -93,8 +95,20 @@ class ExternalMultipartPayloads internal constructor(
         return catalog.stageMultipart(params, sha256)
     }
 
-    /** Join the application transaction that already locked the authorized owner. */
-    suspend fun attach(owner: String, upload: PayloadUpload): Boolean = catalog.attachMultipart(scope(owner, upload))
+    internal suspend fun <R> referenceTransaction(context: DbContext, block: suspend DbContext.() -> R): R =
+        references.transaction(context, block)
+
+    /** Enlist this broker with `db.transaction(broker)` and lock the authenticated owner before attaching. */
+    suspend fun attach(owner: String, upload: PayloadUpload): Boolean {
+        references.requireEnlisted()
+        return catalog.attachMultipart(scope(owner, upload))
+    }
+
+    /** As for [attach]; false leaves the reference and any required cleanup capacity unchanged. */
+    suspend fun detach(owner: String, upload: PayloadUpload): Boolean {
+        references.requireEnlisted()
+        return catalog.detachMultipart(scope(owner, upload))
+    }
 
     /** Trusted janitor operations are scoped to this tenant and storage namespace, not exposed to clients. */
     suspend fun collect(objectKey: String): Boolean = catalog.collectScoped(objectKey, namespace, storage::deleteMultipartObject)

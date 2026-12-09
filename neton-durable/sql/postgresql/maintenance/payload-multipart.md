@@ -14,9 +14,11 @@ in the application before passing the owner to the broker. Return only the
 catalog key/token to the client, not credentials, signed URLs, or the MinIO
 upload ID. Parts go through the broker (up to four 8 MiB parts). Use the
 returned ETags when completing, then stage with the expected SHA-256. Call
-`attach` on the broker in the same transaction as the locked owner record
-update; a failed attach must not commit the owner change. Reads and detaches
-continue to use the catalog.
+`attach` and `detach` on the broker inside `db.transaction(broker)`, after
+locking the authenticated owner record. Both require the original upload handle
+and storage namespace. Do not commit the owner change if either returns false.
+Reads still use the catalog; its generic reference methods cannot attach or
+detach brokered objects.
 
 Launch `runCleanup` in a trusted, host-owned coroutine for each broker tenant
 and namespace, including after restart. Cancel and join it before closing its

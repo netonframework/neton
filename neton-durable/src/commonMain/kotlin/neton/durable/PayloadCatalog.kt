@@ -53,7 +53,7 @@ class PayloadCatalog private constructor(
 
     private val predicate = "tenant=:tenant AND object_key=CAST(:key AS uuid)"
     private val ioDrain = if (ioDrainEnabled) PayloadIoDrain(db, tenant) else null
-    private val references = ioDrain?.let { PayloadReferenceTransaction(db, it) }
+    private val references = ioDrain?.let { PayloadReferenceTransaction(db, it::admitReferenceChange) }
     // Old catalog profiles do not require V040.
     private val unboundUpload = "(to_jsonb(nd_payload)->>'multipart_owner') IS NULL"
 
@@ -208,6 +208,13 @@ class PayloadCatalog private constructor(
     internal suspend fun <R> referenceTransaction(context: DbContext, block: suspend DbContext.() -> R): R =
         checkNotNull(references) { "Payload reference transaction requires a managed catalog" }.transaction(context, block)
 
+    internal fun multipartReferenceBridge() = PayloadReferenceTransaction(db) { tx ->
+        check(tx.fetchAll("SELECT current_setting('transaction_isolation') AS level").single().string("level") == "read committed") {
+            "Multipart payload references require READ COMMITTED"
+        }
+        true
+    }
+
     /** Lock the authorized owner before touching the payload, inside `db.transaction(catalog)` for a managed catalog. */
     suspend fun attach(objectKey: String, owner: String): Boolean {
         check(db.inTransaction())
@@ -320,6 +327,13 @@ class PayloadCatalog private constructor(
         return attachLocked(params.getValue("key"), params.getValue("owner"))
     }
 
+    internal suspend fun detachMultipart(params: Map<String, String>): Boolean {
+        check(db.inTransaction())
+        if (db.fetchAll("SELECT 1 FROM nd_payload WHERE $multipartScope AND multipart_step='VERIFIED' FOR UPDATE",
+                params).isEmpty()) return false
+        return detachLocked(params.getValue("key"), params.getValue("owner"))
+    }
+
     /** Join the locked owner transaction. False leaves the reference intact if the last-owner cleanup
      * budget is busy or full. Do not commit the corresponding owner removal on false.
      */
@@ -332,7 +346,12 @@ class PayloadCatalog private constructor(
                 "Payload reference removal requires READ COMMITTED for the cleanup budget"
             }
         }
-        lock(objectKey) ?: return false
+        val row = lock(objectKey) ?: return false
+        if (row.stringOrNull("multipart_owner") != null) return false
+        return detachLocked(objectKey, owner)
+    }
+
+    private suspend fun detachLocked(objectKey: String, owner: String): Boolean {
         if (!db.hasReference(objectKey, owner)) return false
         if (db.fetchAll("SELECT 1 FROM nd_payload_ref WHERE $predicate AND owner<>:owner LIMIT 1",
                 key(objectKey) + ("owner" to owner)).isEmpty() && !db.reserveCleanupCapacity()) return false

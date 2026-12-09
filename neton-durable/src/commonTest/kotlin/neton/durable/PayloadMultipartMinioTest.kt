@@ -98,16 +98,31 @@ class PayloadMultipartMinioTest {
                 assertFalse(broker.stage("other-owner", upload, DIGEST))
                 assertFalse(broker.stage(OWNER, upload, "0".repeat(64)))
                 assertTrue(broker.stage(OWNER, upload, DIGEST))
-                db.transaction {
+                assertFailsWith<IllegalStateException> { db.transaction { broker.attach(OWNER, upload) } }
+                assertFalse(db.transaction(wrongStore) { wrongStore.attach(OWNER, upload) })
+                db.transaction(broker) {
                     assertFalse(catalog.attach(upload.key, OWNER))
                     assertFalse(broker.attach("other-owner", upload))
                     assertFalse(broker.attach(OWNER, wrongToken))
-                    assertFalse(wrongStore.attach(OWNER, upload))
-                    assertTrue(broker.attach(OWNER, upload))
+                    assertFailsWith<IllegalStateException> { wrongStore.attach(OWNER, upload) }
+                    assertTrue(transaction(broker) { broker.attach(OWNER, upload) })
                 }
                 db.expire(upload)
                 assertFalse(broker.collect(upload.key))
-                assertTrue(db.transaction { catalog.detach(upload.key, OWNER) })
+                assertFalse(db.transaction { catalog.detach(upload.key, OWNER) })
+                assertFailsWith<IllegalStateException> { db.transaction { broker.detach(OWNER, upload) } }
+                assertFalse(db.transaction(wrongStore) { wrongStore.detach(OWNER, upload) })
+                val rollback = IllegalStateException("fixture rollback")
+                assertTrue(runCatching {
+                    db.transaction<Unit>(broker) {
+                        assertFalse(broker.detach("other-owner", upload))
+                        assertFalse(broker.detach(OWNER, wrongToken))
+                        assertTrue(broker.detach(OWNER, upload))
+                        throw rollback
+                    }
+                }.exceptionOrNull() === rollback)
+                assertFalse(broker.collect(upload.key))
+                assertTrue(db.transaction(broker) { broker.detach(OWNER, upload) })
                 assertNull(broker.putPart(OWNER, upload, 1, BYTES))
                 assertFalse(broker.complete(OWNER, upload, parts))
                 assertFalse(catalog.collect(upload.key) { error("Generic collector must not touch multipart objects") })
@@ -224,7 +239,7 @@ class PayloadMultipartMinioTest {
             val part = assertNotNull(broker.putPart(OWNER, replacement, 1, BYTES))
             assertTrue(broker.complete(OWNER, replacement, listOf(part)))
             assertTrue(broker.stage(OWNER, replacement, HELLO_DIGEST))
-            assertTrue(db.transaction { broker.attach(OWNER, replacement) })
+            assertTrue(db.transaction(broker) { broker.attach(OWNER, replacement) })
             assertFalse(broker.collect(open.key))
             pauseAfter(transport, HttpClientMethod.Delete, action = {
                 assertEquals(1, broker.abortExpiredBatch(1))
@@ -240,7 +255,7 @@ class PayloadMultipartMinioTest {
             }
             assertEquals("ABORTED", db.row(open).string("multipart_step"))
             assertFalse(broker.stage(OWNER, open, DIGEST))
-            assertFalse(db.transaction { broker.attach(OWNER, open) })
+            assertFalse(db.transaction(broker) { broker.attach(OWNER, open) })
             assertFailsWith<StorageException> { storage.putMultipartPart(open.key, id, 1, BYTES) }
             assertEquals(0, broker.cleanupBatch(10, 100)) // Abort does not shorten retention.
             db.expire(open)
