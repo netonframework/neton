@@ -219,7 +219,11 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 finally:
                     release_normal_reply.set()
                 expect(held.result(timeout=8), (200, b"PROGRESSED"))
-            make_due()
+            # Only the original capture should be made immediately eligible for this tick.
+            coordinator("""
+                UPDATE ns_serial_saga_intent i SET due_ms=0 FROM ns_serial_saga s
+                WHERE s.saga_id=CAST(:'id' AS uuid) AND s.current_invocation=i.invocation_id;
+            """, id=saga)
             progress()
             expect(traffic[("/serial/dispatch", "capture")], 1)
             expect(traffic[("/serial/query", "capture")], 1)

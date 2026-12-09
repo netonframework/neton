@@ -194,6 +194,21 @@ def run(binary):
                          trace={"LOOKUP_LOG": "1", "PROPAGATE": "1"})
 
         worker, port = restored_worker()
+        mode = "normal"
+        with ThreadPoolExecutor(1) as pool:
+            with _hold_fixture_lock(restored, "LOCK TABLE nd_outbox_writer IN ROW EXCLUSIVE MODE; SELECT pg_backend_pid();",
+                                    "restore lookup writer") as waiting:
+                denied_body = json.dumps({"operationId": operation, "checkpoint": "reconcile-read-revoked"})
+                denied = pool.submit(request, port, "/outbox/reconcile-restored", denied_body, token)
+                waiting(1)
+                expect(request(port, "/outbox/status-resume/reconcile-read-revoked", "", token), (200, b"RESUMED"))
+            expect(denied.result(timeout=8), (200, b"FORBIDDEN"))
+        expect(lookups, [])
+        expect(lookup_logs(worker), [])
+        expect(restored("SELECT delivery_state, attempts, receipt_id IS NULL FROM nd_outbox;"), "READY|0|t")
+        print("DC-21 restore lookup authorization PASS: revocation during writer wait prevents outbound lookup")
+
+        mode = "empty"
         expect(reconcile(port), (200, b"UNKNOWN"))
         mode = "mismatch"
         expect(reconcile(port), (200, b"CONFLICT"))

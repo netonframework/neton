@@ -171,6 +171,8 @@ internal class OutboxReader(private val db: DbContext, private val bridge: Durab
             currentCoroutineContext().ensureActive()
             null
         } ?: return OutboxHandoffReconciliation.UNKNOWN
+        // Loading the event may have waited on storage; don't start a peer lookup on a stale grant.
+        if (!access.allowed(scope, operationId)) return OutboxHandoffReconciliation.FORBIDDEN
         val proof = try {
             withTimeoutOrNull(5_000) { readTrustedProof(event) }
         } catch (cancelled: CancellationException) {
