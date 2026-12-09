@@ -20,6 +20,7 @@ private fun runWriterLoop(
     flushIntervalMs: Long,
     maxBatch: Int,
     reportDropped: () -> Unit,
+    reportShutdown: () -> Unit,
 ) {
     val intervalMs = flushIntervalMs.toUInt()
     while (run.load() != 0 || q.load().isNotEmpty()) {
@@ -39,6 +40,7 @@ private fun runWriterLoop(
         reportDropped()
         Sleep(intervalMs)
     }
+    reportShutdown()
     sinkMap.values.forEach { it.close() }
 }
 
@@ -71,22 +73,24 @@ internal class AsyncLogDispatcherNative(
     private val lastDroppedWarnTime = AtomicLong(0L)
     private val worker = Worker.start()
     private val running = AtomicInt(1)
+    private val shutdown = AsyncLogShutdown(shutdownFlushTimeoutMs)
 
     init {
         @Suppress("UNCHECKED_CAST")
         worker.execute(
             TransferMode.SAFE,
-            { listOf(sinks, queue, running, flushIntervalMs, maxBatch, ::maybeWarnDropped) }) { args ->
+            { listOf(sinks, queue, running, flushIntervalMs, maxBatch, ::maybeWarnDropped, ::reportShutdown) }) { args ->
             val sinkMap = args[0] as Map<String, Sink>
             val q = args[1] as AtomicReference<List<AsyncItem>>
             val run = args[2] as AtomicInt
             val intervalMs = args[3] as Long
             val batch = args[4] as Int
-            runWriterLoop(sinkMap, q, run, intervalMs, batch, args[5] as () -> Unit)
+            runWriterLoop(sinkMap, q, run, intervalMs, batch, args[5] as () -> Unit, args[6] as () -> Unit)
         }
     }
 
     override fun dispatch(sinkKeys: Set<String>, line: String, level: LogLevel) {
+        if (running.load() == 0) return
         val neverDrop = level == LogLevel.ERROR || level == LogLevel.WARN
         if (queue.load().size >= queueCapacity) {
             if (neverDrop) {
@@ -99,6 +103,7 @@ internal class AsyncLogDispatcherNative(
         }
         val item = AsyncItem(sinkKeys, line, level)
         while (true) {
+            if (running.load() == 0) return
             val current = queue.load()
             val next = current + item
             if (queue.compareAndSet(current, next)) {
@@ -128,25 +133,13 @@ internal class AsyncLogDispatcherNative(
         sinks.values.forEach { it.flush() }
     }
 
+    private fun reportShutdown() { shutdown.timeoutLine()?.let(::writeDroppedWarn) }
+
     override fun flush() {
         Sleep(flushIntervalMs.toUInt())
     }
 
     override fun close() {
-        running.store(0)
-        var elapsed = 0L
-        val intervalMs = 50L
-        while (queue.load().isNotEmpty() && elapsed < shutdownFlushTimeoutMs) {
-            Sleep(intervalMs.toUInt())
-            elapsed += intervalMs
-        }
-        val remaining = queue.load().size
-        if (remaining > 0) {
-            val ts = kotlin.time.Clock.System.now().toString()
-            val errLine =
-                """{"ts":"$ts","level":"ERROR","msg":"log.flush_timeout","remaining":$remaining,"timeoutMs":$shutdownFlushTimeoutMs}""" + "\n"
-            writeDroppedWarn(errLine)
-        }
-        worker.requestTermination().result
+        if (running.compareAndSet(1, 0)) shutdown.await(worker, { queue.load().size }) { Sleep(it.toUInt()) }
     }
 }

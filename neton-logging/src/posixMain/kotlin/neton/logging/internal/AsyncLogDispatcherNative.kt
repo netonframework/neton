@@ -78,6 +78,7 @@ private fun runWriterLoop(
     flushIntervalMs: Long,
     maxBatch: Int,
     reportDropped: () -> Unit,
+    reportShutdown: () -> Unit,
 ) {
     val idleUs = (flushIntervalMs * 1000).toInt().toUInt()
     while (true) {
@@ -105,6 +106,7 @@ private fun runWriterLoop(
         // 队列空且仍在运行：按节奏休眠，避免空转烧 CPU。
         if (batch.isEmpty()) usleep(idleUs)
     }
+    reportShutdown()
     sinkMap.values.forEach { it.close() }
 }
 
@@ -131,17 +133,20 @@ internal class AsyncLogDispatcherNative(
     private val lastDroppedWarnTime = AtomicLong(0L)
     private val worker = Worker.start()
     private val running = AtomicInt(1)
+    private val shutdown = AsyncLogShutdown(shutdownFlushTimeoutMs)
 
     init {
         @Suppress("UNCHECKED_CAST")
-        worker.execute(TransferMode.SAFE, { listOf(sinks, queue, size, running, flushIntervalMs, maxBatch, ::maybeWarnDropped) }) { args ->
+        worker.execute(TransferMode.SAFE, {
+            listOf(sinks, queue, size, running, flushIntervalMs, maxBatch, ::maybeWarnDropped, ::reportShutdown)
+        }) { args ->
             val sinkMap = args[0] as Map<String, Sink>
             val q = args[1] as MsQueue<AsyncItem>
             val sz = args[2] as AtomicInt
             val run = args[3] as AtomicInt
             val intervalMs = args[4] as Long
             val batch = args[5] as Int
-            runWriterLoop(sinkMap, q, sz, run, intervalMs, batch, args[6] as () -> Unit)
+            runWriterLoop(sinkMap, q, sz, run, intervalMs, batch, args[6] as () -> Unit, args[7] as () -> Unit)
         }
     }
 
@@ -176,25 +181,13 @@ internal class AsyncLogDispatcherNative(
         sinks.values.forEach { it.flush() }
     }
 
+    private fun reportShutdown() { shutdown.timeoutLine()?.let(::writeDroppedWarn) }
+
     override fun flush() {
         usleep((flushIntervalMs * 1000).toInt().toUInt())
     }
 
     override fun close() {
-        running.store(0)
-        var elapsed = 0L
-        val intervalMs = 50L
-        while (!queue.isEmpty() && elapsed < shutdownFlushTimeoutMs) {
-            usleep((intervalMs * 1000).toInt().toUInt())
-            elapsed += intervalMs
-        }
-        var remaining = 0
-        while (queue.poll() != null) remaining++
-        if (remaining > 0) {
-            val ts = kotlin.time.Clock.System.now().toString()
-            val errLine = """{"ts":"$ts","level":"ERROR","msg":"log.flush_timeout","remaining":$remaining,"timeoutMs":$shutdownFlushTimeoutMs}""" + "\n"
-            writeDroppedWarn(errLine)
-        }
-        worker.requestTermination().result
+        if (running.compareAndSet(1, 0)) shutdown.await(worker, size::load) { usleep((it * 1000).toUInt()) }
     }
 }

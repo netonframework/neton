@@ -657,7 +657,8 @@ jobs:
           fi
           ${{ matrix.gradle }} --no-daemon --warning-mode=fail -I tools/ci/require-published-dependencies.init.gradle \
             -Pnetonstream.local=false :neton-http:${{ matrix.target }}Test "${tests[@]}" \
-            :neton-logging:${{ matrix.target }}Test --tests '*droppedWarningNeverWritesFromTheProducer'
+            :neton-logging:${{ matrix.target }}Test --tests '*droppedWarningNeverWritesFromTheProducer' \
+            --tests '*shutdownDeadlineIncludesAnInFlightSinkWrite'
 
       - name: Run native Core tests
         if: matrix.target == 'mingwX64'

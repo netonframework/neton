@@ -19,6 +19,38 @@ import kotlin.test.assertTrue
 class AsyncDispatcherPhase2ContractTest {
 
     @Test
+    fun shutdownDeadlineIncludesAnInFlightSinkWrite() = runBlocking {
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val warning = CompletableDeferred<String>()
+        val sinkClosed = CompletableDeferred<Unit>()
+        val sink = object : Sink {
+            override fun writeLine(line: String): Unit = runBlocking {
+                entered.complete(Unit)
+                release.await()
+                if (line.contains("\"msg\":\"log.flush_timeout\"")) warning.complete(line)
+            }
+            override fun flush() = Unit
+            override fun close() { sinkClosed.complete(Unit) }
+        }
+        val dispatcher = createAsyncLogDispatcher(mapOf("stdout" to sink), 1, 10L, 1, 80L, 1L)
+        try {
+            dispatcher.dispatch(setOf("stdout"), "in-flight\n", LogLevel.DEBUG)
+            withTimeout(5_000) { entered.await() }
+            val close = async(Dispatchers.Default) { dispatcher.close() }
+            withTimeout(2_000) { close.await() }
+            assertFalse(sinkClosed.isCompleted)
+            assertFalse(warning.isCompleted)
+            release.complete(Unit)
+            assertTrue(withTimeout(5_000) { warning.await() }.contains("\"timeoutMs\":80}"))
+            withTimeout(5_000) { sinkClosed.await() }
+        } finally {
+            release.complete(Unit)
+            dispatcher.close()
+        }
+    }
+
+    @Test
     fun droppedWarningNeverWritesFromTheProducer() = runBlocking {
         val writerEntered = CompletableDeferred<Unit>()
         val releaseSink = CompletableDeferred<Unit>()
