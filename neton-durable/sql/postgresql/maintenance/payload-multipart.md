@@ -18,15 +18,25 @@ returned ETags when completing, then stage with the expected SHA-256. Call
 update; a failed attach must not commit the owner change. Reads and detaches
 continue to use the catalog.
 
-Use the broker's namespace-scoped collector. An expired open session still
-needs an authorized abort. A positively acknowledged completion or abort
+Run `abortExpiredBatch` and `cleanupBatch` periodically in a trusted janitor for
+each broker tenant and namespace, including after restart. Do not expose these
+methods to upload clients. The abort pass claims expired `OPEN` sessions with
+no unresolved mutations, one at a time, then sends MinIO Abort for the recorded
+upload ID. It does not need the original owner or broker process to return.
+Expiry only authorizes this attempt; it does not close the session or shorten
+retention. The separate collection pass respects retention and active references
+and readers. A positively acknowledged completion or abort
 allows eventual collection because earlier operations have settled and the
 broker cannot admit another mutation. An ambiguous create, part, complete, or
-abort, including an unknown settlement commit, can keep a slot occupied.
+abort, including process loss after an abort claim but before a durable receipt,
+can keep a slot occupied. A failed abort pass reports the error; run later passes
+to process other eligible rows, not to replay that claim.
 Investigate those rows out of band; never reset a pending step or synthesize a
 receipt from elapsed time, HEAD, missing upload IDs, listings, or object DELETE.
 This profile does not provide an operator repair or a direct-upload grant.
 
 Run the disposable integration test with
 `python3 tools/ci/durable_payload_multipart.py` (local PostgreSQL, MinIO and AWS
-CLI required).
+CLI required). It also kills a broker process after a MinIO abort reply and
+verifies that the replacement reclaims an expired `OPEN` session without
+replaying the unresolved `ABORTING` session.

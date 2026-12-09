@@ -2,6 +2,7 @@ package neton.durable
 
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -45,6 +46,14 @@ class PayloadMultipartMinioTest {
         ), transport) as S3MultipartStorage
         val config = DatabaseConfig(DatabaseDriver.POSTGRESQL, uri)
         try {
+            when (getEnv("NETON_MULTIPART_CRASH_PHASE")) {
+                "seed" -> seedBeforeCrash(config, storage)
+                "recover" -> {
+                    recoverAfterCrash(config, storage, transport)
+                    println("NETON_PAYLOAD_MULTIPART_CRASH_RECOVERY_EXECUTED")
+                    return@runBlocking
+                }
+            }
             val unknown = SqlxDatabase.withIsolatedContext(config) { db ->
                 val catalog = PayloadCatalog(db, TENANT, PayloadUploadClosureVerifier { _, _ -> error("Legacy verifier bypass") })
                 val broker = catalog.multipart(storage)
@@ -71,6 +80,7 @@ class PayloadMultipartMinioTest {
                     assertTrue(storage.exists(upload.key))
                     assertEquals("COMPLETING", db.row(upload).string("multipart_step"))
                     db.expire(upload)
+                    assertEquals(0, broker.abortExpiredBatch(10))
                     assertFalse(broker.collect(upload.key))
                     assertEquals(0, broker.cleanupBatch(10, 100))
                     db.execute("""
@@ -113,6 +123,7 @@ class PayloadMultipartMinioTest {
                     acceptedPart = assertNotNull(broker.putPart(OWNER, abandoned, 1, BYTES))
                 }) {
                     db.expire(abandoned)
+                    assertEquals(0, broker.abortExpiredBatch(10))
                     assertFalse(broker.abort(OWNER, abandoned))
                     assertFalse(broker.complete(OWNER, abandoned, listOf(part)))
                     assertFalse(broker.collect(abandoned.key))
@@ -171,6 +182,84 @@ class PayloadMultipartMinioTest {
         println("NETON_PAYLOAD_MULTIPART_MINIO_EXECUTED")
     }
 
+    private suspend fun seedBeforeCrash(config: DatabaseConfig, storage: S3MultipartStorage): Nothing =
+        SqlxDatabase.withIsolatedContext(config) { db ->
+            val broker = PayloadCatalog(db, CRASH_TENANT).multipart(object : S3MultipartStorage by storage {
+                override suspend fun abortMultipart(path: String, uploadId: String) {
+                    storage.abortMultipart(path, uploadId)
+                    db.execute("INSERT INTO multipart_crash_barrier VALUES (true)")
+                    awaitCancellation()
+                }
+            })
+            val open = broker.begin(OWNER, 600_000, 600_000)
+            assertNotNull(broker.putPart(OWNER, open, 1, BYTES))
+            val uncertain = broker.begin(UNKNOWN_OWNER, 600_000, 600_000)
+            assertNotNull(broker.putPart(UNKNOWN_OWNER, uncertain, 1, BYTES))
+            broker.abort(UNKNOWN_OWNER, uncertain)
+            error("Expected the fixture process to be killed before persisting the abort receipt")
+        }
+
+    private suspend fun recoverAfterCrash(config: DatabaseConfig, storage: S3MultipartStorage, transport: AfterReply) =
+        SqlxDatabase.withIsolatedContext(config) { db ->
+            val catalog = PayloadCatalog(db, CRASH_TENANT)
+            val broker = catalog.multipart(storage)
+            val open = db.crashUpload(OWNER)
+            val uncertain = db.crashUpload(UNKNOWN_OWNER)
+            val id = assertNotNull(db.row(open).stringOrNull("multipart_id"))
+            assertEquals("OPEN", db.row(open).string("multipart_step"))
+            assertEquals("ABORTING", db.row(uncertain).string("multipart_step"))
+            assertEquals(0, broker.abortExpiredBatch(1))
+            db.execute("UPDATE nd_payload SET upload_until=clock_timestamp() WHERE tenant=:tenant",
+                mapOf("tenant" to CRASH_TENANT))
+            assertEquals(0, PayloadCatalog(db, TENANT).multipart(storage).abortExpiredBatch(1))
+            assertEquals(0, catalog.multipart(object : S3MultipartStorage by storage {
+                override val multipartNamespace = "different-store"
+            }).abortExpiredBatch(1))
+            assertFailsWith<IllegalStateException> { db.transaction { broker.abortExpiredBatch(1) } }
+            val replacement = broker.begin(OWNER, 60_000, 60_000)
+            assertTrue(replacement.key != open.key)
+            val part = assertNotNull(broker.putPart(OWNER, replacement, 1, BYTES))
+            assertTrue(broker.complete(OWNER, replacement, listOf(part)))
+            assertTrue(broker.stage(OWNER, replacement, HELLO_DIGEST))
+            assertTrue(db.transaction { broker.attach(OWNER, replacement) })
+            assertFalse(broker.collect(open.key))
+            pauseAfter(transport, HttpClientMethod.Delete, action = {
+                assertEquals(1, broker.abortExpiredBatch(1))
+            }) {
+                SqlxDatabase.withIsolatedContext(config) { peerDb ->
+                    val peer = PayloadCatalog(peerDb, CRASH_TENANT).multipart(storage)
+                    assertEquals("ABORTING", peerDb.row(open).string("multipart_step"))
+                    assertEquals(0, peer.abortExpiredBatch(1))
+                    assertFalse(peer.abort(OWNER, open))
+                    assertNull(peer.putPart(OWNER, open, 1, BYTES))
+                    assertFalse(peer.collect(open.key))
+                }
+            }
+            assertEquals("ABORTED", db.row(open).string("multipart_step"))
+            assertFalse(broker.stage(OWNER, open, DIGEST))
+            assertFalse(db.transaction { broker.attach(OWNER, open) })
+            assertFailsWith<StorageException> { storage.putMultipartPart(open.key, id, 1, BYTES) }
+            assertEquals(0, broker.cleanupBatch(10, 100)) // Abort does not shorten retention.
+            db.expire(open)
+            db.expire(uncertain)
+            db.expire(replacement)
+            assertEquals(1, broker.cleanupBatch(10, 100))
+            assertTrue(db.row(open).boolean("cleanup_final"))
+            assertFalse(broker.collect(replacement.key))
+            assertEquals(HELLO_DIGEST, storage.multipartSha256(replacement.key))
+            assertEquals(0, broker.abortExpiredBatch(10))
+            assertFalse(broker.abort(UNKNOWN_OWNER, uncertain))
+            assertFalse(broker.collect(uncertain.key))
+            assertEquals("ABORTING", db.row(uncertain).string("multipart_step"))
+            assertFalse(db.row(uncertain).boolean("cleanup_final"))
+        }
+
+    private suspend fun DbContext.crashUpload(owner: String): PayloadUpload = fetchAll("""
+        SELECT object_key::text AS key,upload_token::text AS token FROM nd_payload
+        WHERE tenant=:tenant AND multipart_owner=:owner
+    """.trimIndent(), mapOf("tenant" to CRASH_TENANT, "owner" to owner))
+        .single().let { PayloadUpload(it.string("key"), it.string("token")) }
+
     private suspend fun pauseAfter(transport: AfterReply, method: HttpClientMethod,
         action: suspend () -> Unit, whilePaused: suspend () -> Unit) = coroutineScope {
         val replied = CompletableDeferred<Unit>()
@@ -209,8 +298,11 @@ class PayloadMultipartMinioTest {
 
     private companion object {
         const val TENANT = "multipart-proof"
+        const val CRASH_TENANT = "multipart-crash-proof"
         const val OWNER = "owner-a"
+        const val UNKNOWN_OWNER = "unknown-owner"
         val BYTES = "hello".encodeToByteArray()
+        const val HELLO_DIGEST = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
         const val DIGEST = "92247fa6420614258c48adf19dbcbcd6f39cfe79d789828f396d4518e38ce7f9"
     }
 }

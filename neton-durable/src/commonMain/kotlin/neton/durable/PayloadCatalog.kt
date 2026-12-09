@@ -260,6 +260,27 @@ class PayloadCatalog private constructor(
         """.trimIndent(), params + ("id" to uploadId)) == 1L)
     }
 
+    internal suspend fun claimExpiredMultipartAbort(store: String): ExpiredMultipartAbort? =
+        db.transaction {
+            execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            execute("SET LOCAL statement_timeout='5s'")
+            // Claim one at a time: a process loss must not strand a whole batch before I/O.
+            fetchAll("""
+                WITH candidate AS (
+                    SELECT object_key FROM nd_payload
+                    WHERE tenant=:tenant AND multipart_store=:store AND multipart_step='OPEN'
+                      AND NOT cleanup_final AND state='UPLOADING' AND upload_until<=statement_timestamp()
+                    ORDER BY upload_until,object_key LIMIT 1 FOR UPDATE SKIP LOCKED
+                )
+                UPDATE nd_payload p SET multipart_step='ABORTING'
+                FROM candidate WHERE p.tenant=:tenant AND p.object_key=candidate.object_key
+                RETURNING p.object_key::text AS key,p.upload_token::text AS token,p.multipart_owner,p.multipart_id
+            """.trimIndent(), mapOf("tenant" to tenant, "store" to store)).singleOrNull()?.let {
+                ExpiredMultipartAbort(it.string("multipart_owner"), PayloadUpload(it.string("key"), it.string("token")),
+                    it.string("multipart_id"))
+            }
+        }
+
     internal suspend fun recordMultipartReceipt(params: Map<String, String>, uploadId: String, operation: MultipartOperation) {
         val next = when (operation) {
             MultipartOperation.PART -> "OPEN"

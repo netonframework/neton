@@ -4,6 +4,7 @@ import neton.storage.s3.S3CompletedPart
 import neton.storage.s3.S3MultipartStorage
 
 internal enum class MultipartOperation { PART, COMPLETING, ABORTING }
+internal data class ExpiredMultipartAbort(val owner: String, val upload: PayloadUpload, val id: String)
 
 /**
  * Brokered external uploads for a dedicated catalog tenant backed by a private unversioned MinIO
@@ -56,11 +57,29 @@ class ExternalMultipartPayloads internal constructor(
     /** Abort can proceed after expiry, but only when no earlier mutation is unresolved. */
     suspend fun abort(owner: String, upload: PayloadUpload): Boolean {
         val params = scope(owner, upload)
-        val operation = MultipartOperation.ABORTING
-        val id = catalog.admitMultipart(params, operation) ?: return false
-        storage.abortMultipart(upload.key, id)
-        catalog.recordMultipartReceipt(params, id, operation)
+        val id = catalog.admitMultipart(params, MultipartOperation.ABORTING) ?: return false
+        abortClaimed(upload.key, params, id)
         return true
+    }
+
+    /**
+     * Trusted janitor: abort at most [limit] expired OPEN sessions in this tenant and namespace.
+     * Expiry selects candidates; only a successful MinIO abort of the recorded ID closes a session.
+     * An unresolved abort is not replayed. A failure stops this pass and leaves other rows claimable.
+     */
+    suspend fun abortExpiredBatch(limit: Int): Int {
+        catalog.outsideTransaction()
+        require(limit in 1..100)
+        repeat(limit) { count ->
+            val attempt = catalog.claimExpiredMultipartAbort(namespace) ?: return count
+            abortClaimed(attempt.upload.key, scope(attempt.owner, attempt.upload), attempt.id)
+        }
+        return limit
+    }
+
+    private suspend fun abortClaimed(key: String, params: Map<String, String>, id: String) {
+        storage.abortMultipart(key, id)
+        catalog.recordMultipartReceipt(params, id, MultipartOperation.ABORTING)
     }
 
     /** The object is immutable after completion. Only an exact digest match allows staging. */

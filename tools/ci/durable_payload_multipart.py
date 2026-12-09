@@ -1,14 +1,52 @@
 """Verify the broker against disposable loopback PostgreSQL and MinIO."""
+import json
 import os
+import signal
 import subprocess
 import sys
+import time
 from contextlib import ExitStack
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from xml.etree import ElementTree
 
-from durable_dc03 import ROOT, database
+from durable_dc03 import ROOT, database, stop
 from durable_payload_external_closure import Minio
+
+
+def crash_recovery(task, env, sql, minio):
+    sql("CREATE TABLE multipart_crash_barrier (replied boolean NOT NULL)")
+    runner = ROOT / "neton-durable/build/bin" / task.removesuffix("Test") / "debugTest/test.kexe"
+    command = [str(runner), "--ktest_gradle_filter=neton.durable.PayloadMultipartMinioTest.realMultipartDrainClosureAndOwnerBinding"]
+    with ExitStack() as stack:
+        seed = subprocess.Popen(command, cwd=ROOT, env=dict(env, NETON_MULTIPART_CRASH_PHASE="seed"))
+        stack.callback(stop, seed)
+        deadline = time.monotonic() + 30
+        while sql("SELECT replied FROM multipart_crash_barrier") != "t":
+            assert seed.poll() is None and time.monotonic() < deadline, "crash fixture did not reach abort reply"
+            time.sleep(.1)
+        seed.kill()
+        assert seed.wait(timeout=10) == -signal.SIGKILL
+
+    def upload(owner, step):
+        return sql("""SELECT object_key, multipart_id FROM nd_payload
+            WHERE tenant='multipart-crash-proof' AND multipart_owner=:'owner' AND multipart_step=:'step'""",
+                   owner=owner, step=step).split("|")
+
+    open_key, open_id = upload("owner-a", "OPEN")
+    uncertain_key, uncertain_id = upload("unknown-owner", "ABORTING")
+    listing = minio.aws("list-parts", "--key", open_key, "--upload-id", open_id, "--output", "json", check=True)
+    assert [part["PartNumber"] for part in json.loads(listing.stdout)["Parts"]] == [1]
+    absent = minio.aws("list-parts", "--key", uncertain_key, "--upload-id", uncertain_id)
+    assert absent.returncode and "NoSuchUpload" in absent.stderr, absent.stderr
+    print("SIGKILL confirmed after MinIO abort reply; PostgreSQL retained OPEN and ABORTING", flush=True)
+    result = subprocess.run(command, cwd=ROOT, env=dict(env, NETON_MULTIPART_CRASH_PHASE="recover"),
+                            check=True, timeout=30, stdout=subprocess.PIPE, text=True)
+    print(result.stdout, end="")
+    assert "NETON_PAYLOAD_MULTIPART_CRASH_RECOVERY_EXECUTED" in result.stdout
+    absent = minio.aws("list-parts", "--key", open_key, "--upload-id", open_id)
+    assert absent.returncode and "NoSuchUpload" in absent.stderr, absent.stderr
+    print("MinIO independently confirmed the recovered upload ID no longer exists", flush=True)
 
 
 def run(task, gradle_args):
@@ -19,13 +57,16 @@ def run(task, gradle_args):
             sql((migrations / migration).read_text())
         minio = Minio(stack, Path(stack.enter_context(TemporaryDirectory())))
         access, secret = minio.credentials
+        env = dict(os.environ, NETON_MULTIPART_TEST_URI=uri,
+                   NETON_MULTIPART_TEST_ENDPOINT=f"http://127.0.0.1:{minio.port}",
+                   NETON_MULTIPART_TEST_ACCESS=access, NETON_MULTIPART_TEST_SECRET=secret)
+        env.pop("NETON_MULTIPART_CRASH_PHASE", None)
         subprocess.run([str(ROOT / "gradlew"), f":neton-durable:{task}", "--console=plain",
                         "--tests", "neton.durable.PayloadMultipartMinioTest", *gradle_args], cwd=ROOT, check=True, timeout=300,
-                       env=dict(os.environ, NETON_MULTIPART_TEST_URI=uri,
-                                NETON_MULTIPART_TEST_ENDPOINT=f"http://127.0.0.1:{minio.port}",
-                                NETON_MULTIPART_TEST_ACCESS=access, NETON_MULTIPART_TEST_SECRET=secret))
+                       env=env)
         report = ROOT / "neton-durable/build/test-results" / task / f"TEST-{task}.neton.durable.PayloadMultipartMinioTest.xml"
         assert "NETON_PAYLOAD_MULTIPART_MINIO_EXECUTED" in "".join(ElementTree.parse(report).getroot().itertext())
+        crash_recovery(task, env, sql, minio)
 
 
 if __name__ == "__main__":
