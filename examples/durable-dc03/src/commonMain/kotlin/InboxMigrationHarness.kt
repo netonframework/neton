@@ -20,6 +20,7 @@ import neton.durable.MigrationBatch
 import neton.durable.MigrationBatchConflict
 import neton.durable.PostgresResultOutbox
 import neton.durable.ResultDeliveryState
+import neton.durable.ResultDeliverySummary
 import neton.durable.SenderResultPush
 
 /** Control the real HTTP fixture's existing Inbox and queue; never rewrite its business data. */
@@ -45,15 +46,21 @@ internal suspend fun resultInboxCutover(source: DbContext, target: DbContext, ac
         val missing = "00000000-0000-4000-8000-000000000000"
         val routed = InboxAuthorityRead(target, plan, 1, from::retirement)
         check(routed.lookupResultDelivery(original) == AuthorityLookup.Unknown)
+        check(routed.lookupResultSummary() == AuthorityLookup.Unknown)
         val retirement = from.retire(sourceOwner, plan, to::reservation)
         check(routed.lookupResultDelivery(missing) == AuthorityLookup.Unknown)
+        check(routed.lookupResultSummary() == AuthorityLookup.Unknown)
         val receipt = to.activate(targetOwner, plan, 1, from::retirement)
         check(receipt.retirementId == retirement.receiptId && to.activate(targetOwner, plan, 1, from::retirement) == receipt)
         val result = routed.lookupResultDelivery(original)
         check(result is AuthorityLookup.Found && result.value.state == ResultDeliveryState.PENDING && result.value.attempts == 1)
         check(routed.lookupResultDelivery(missing) == AuthorityLookup.NotFound)
+        check(routed.lookupResultSummary() == AuthorityLookup.Found(ResultDeliverySummary(1, 0, 0, 0)))
+        check(InboxAuthorityRead(target, plan, 2, from::retirement).lookupResultSummary() == AuthorityLookup.Unknown)
         val unavailable = InboxAuthorityRead(target, plan, 1) { null }
         check(unavailable.lookupResultDelivery(original) == AuthorityLookup.Unknown)
+        check(unavailable.lookupResultSummary() == AuthorityLookup.Unknown)
+        println("RESULT authority summary PASS: pending on active target only; missing or stale proof remains UNKNOWN")
     }
 }
 

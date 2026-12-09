@@ -82,10 +82,13 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
     }
 
     /** The host must authorize the scope and select its writer. Fenced writers never report zero backlog. */
-    suspend fun summary(): ResultDeliverySummary {
+    suspend fun summary(): ResultDeliverySummary = summaryAt(null)
+
+    internal suspend fun summaryAt(proof: MigrationActivationReceipt?): ResultDeliverySummary {
         check(!db.inTransaction()) { "RESULT summary requires a fresh reader transaction" }
         return db.transaction {
-            inboxAdmission(scope, InboxProfile.ASYNC)
+            if (proof == null) inboxAdmission(scope, InboxProfile.ASYNC)
+            else inboxAuthorityAdmission(scope, InboxProfile.ASYNC, proof)
             val row = fetchAll("""
                 SELECT count(*) FILTER (WHERE state='PENDING') AS pending,
                        count(*) FILTER (WHERE state='LEASED') AS leased,

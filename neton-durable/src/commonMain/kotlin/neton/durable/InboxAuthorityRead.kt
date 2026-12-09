@@ -53,6 +53,13 @@ class InboxAuthorityRead(
         return lookup { PostgresResultOutbox(targetDb, plan.move.scope).statusAt(receiptId, it) }
     }
 
+    /** Missing authority is UNKNOWN, not an empty backlog. A proven scoped summary is always FOUND. */
+    suspend fun lookupResultSummary(): AuthorityLookup<ResultDeliverySummary> {
+        require(plan.move.profile == InboxProfile.ASYNC)
+        check(!targetDb.inTransaction()) { "An authority lookup must not join a caller transaction" }
+        return lookup { PostgresResultOutbox(targetDb, plan.move.scope).summaryAt(it) }
+    }
+
     private suspend fun validateLookup(id: DeliveryIdentity, profile: InboxProfile) {
         val scope = plan.move.scope
         require(profile == plan.move.profile && id.protocolVersion == 1 &&

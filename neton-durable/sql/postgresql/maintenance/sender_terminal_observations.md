@@ -47,6 +47,9 @@ with the dispatch state and cleared on matching confirmation. Existing rows
 without evidence stay unclassified. An authorized operator can read the
 per-scope state counts via `summary()` on its chosen writer. These are stored
 states, not lease liveness; a fenced writer is unavailable, not an empty queue.
+When reads follow a pinned Inbox cutover, use `InboxAuthorityRead.lookupResultSummary()`.
+It requires the source retirement and exact target activation proof; a pending,
+unavailable or mismatched cutover returns `Unknown`, never zero counts.
 Finish in-progress cutovers and stop old
 RESULT workers before enabling upgraded writers. Apply the migrations and use the
 updated controllers on both sides for new Inbox migrations. A live RESULT lease
