@@ -18,6 +18,7 @@ import neton.durable.InboxUnavailable
 import neton.durable.MigrationAuthority
 import neton.durable.MigrationBatch
 import neton.durable.MigrationBatchConflict
+import neton.durable.MigrationBatches
 import neton.durable.PostgresResultOutbox
 import neton.durable.ResultDeliveryState
 import neton.durable.ResultDeliverySummary
@@ -57,10 +58,36 @@ internal suspend fun resultInboxCutover(source: DbContext, target: DbContext, ac
         check(routed.lookupResultDelivery(missing) == AuthorityLookup.NotFound)
         check(routed.lookupResultSummary() == AuthorityLookup.Found(ResultDeliverySummary(1, 0, 0, 0)))
         check(InboxAuthorityRead(target, plan, 2, from::retirement).lookupResultSummary() == AuthorityLookup.Unknown)
+        coroutineScope {
+            val held = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            val locker = async {
+                target.transaction {
+                    fetchAll("""
+                        SELECT pg_advisory_xact_lock(hashtextextended(jsonb_build_array(
+                            'neton-inbox-v1','dc03','local','orders','ledger')::text,0))::text AS held
+                    """.trimIndent())
+                    held.complete(Unit)
+                    release.await()
+                }
+            }
+            try {
+                held.await()
+                check(MigrationBatches(target, move.targetResource).activation(plan.cutover, 1,
+                    plan.cutover.sourceSnapshotDigest) == receipt)
+                check(routed.lookupResultSummary() == AuthorityLookup.Unknown)
+                check(routed.lookupResultDelivery(original) == AuthorityLookup.Unknown)
+            } finally {
+                release.complete(Unit)
+            }
+            locker.await()
+        }
+        check(routed.lookupResultSummary() == AuthorityLookup.Found(ResultDeliverySummary(1, 0, 0, 0)))
         val unavailable = InboxAuthorityRead(target, plan, 1) { null }
         check(unavailable.lookupResultDelivery(original) == AuthorityLookup.Unknown)
         check(unavailable.lookupResultSummary() == AuthorityLookup.Unknown)
         println("RESULT authority summary PASS: pending on active target only; missing or stale proof remains UNKNOWN")
+        println("RESULT authority contention PASS: valid receipt cannot bypass exclusive Inbox gate; original backlog becomes visible again")
     }
 }
 
