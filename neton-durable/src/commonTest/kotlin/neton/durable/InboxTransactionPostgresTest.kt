@@ -1,0 +1,205 @@
+package neton.durable
+
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import neton.core.annotations.InternalNetonApi
+import neton.core.config.getEnv
+import neton.database.adapter.sqlx.SqlxDatabase
+import neton.database.api.DbContext
+import neton.database.config.DatabaseConfig
+import neton.database.config.DatabaseDriver
+import kotlin.coroutines.CoroutineContext
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertNull
+import kotlin.test.assertSame
+import kotlin.test.assertTrue
+import kotlin.test.fail
+
+@OptIn(InternalNetonApi::class)
+class InboxTransactionPostgresTest {
+    @Test
+    fun committedReceiptAndJoinedRollback() = postgres { db, observer, deadline ->
+        val inbox = CommittedDelivery(db)
+        val read = CommittedDelivery(observer)
+        val id = identity("committed")
+        val before = observer.applies()
+        var escaped: CoroutineContext? = null
+        assertFailsWith<IllegalStateException> { inbox.applyInTransaction(id, deadline) { fail("not enlisted") } }
+        observer.transaction {
+            assertFailsWith<IllegalStateException> { inbox.applyInTransaction(id, deadline) { fail("foreign context") } }
+            assertFailsWith<IllegalStateException> { inbox.receive(id, deadline) { fail("foreign context") } }
+        }
+        coroutineScope {
+            val joined = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            val outer = async {
+                assertFailsWith<Rollback> {
+                    db.transaction {
+                        assertFailsWith<IllegalStateException> { inbox.receive(id, deadline) { fail("nested ACK") } }
+                        transaction {
+                            val owner = currentCoroutineContext()[Job]
+                            inbox.applyInTransaction(id, deadline) {
+                                assertSame(db, this)
+                                assertSame(owner, currentCoroutineContext()[Job])
+                                execute("UPDATE ledger SET applies=applies+1 WHERE id=1")
+                            }
+                        }
+                        assertFailsWith<IllegalStateException> { inbox.lookup(id, deadline) }
+                        joined.complete(Unit)
+                        release.await()
+                        throw Rollback()
+                    }
+                }
+            }
+            try {
+                withTimeout(5_000) { joined.await() }
+                assertNull(read.lookup(id, deadline))
+                assertEquals(before, observer.applies())
+            } finally {
+                release.complete(Unit)
+            }
+            outer.await()
+        }
+        assertNull(read.lookup(id, deadline))
+        assertEquals(before, observer.applies())
+        val receipt = inbox.receive(id, deadline) {
+            assertSame(db, this)
+            escaped = currentCoroutineContext().minusKey(Job)
+            coroutineScope {
+                async {
+                    assertFailsWith<IllegalStateException> {
+                        inbox.applyInTransaction(identity("child"), deadline) { fail("child JOIN") }
+                    }
+                }.await()
+            }
+            execute("UPDATE ledger SET applies=applies+1 WHERE id=1")
+        }
+        assertNull(read.lookup(identity("child"), deadline))
+        withContext(checkNotNull(escaped)) {
+            assertFailsWith<IllegalStateException> { inbox.receive(id, deadline) { fail("escaped session") } }
+        }
+        assertEquals(receipt, read.lookup(id, deadline))
+        assertEquals(receipt, inbox.receive(id, deadline) { error("replayed effect") })
+        assertEquals(before + 1, observer.applies())
+        println("NETON_INBOX_POSTGRES_COMMITTED_EXECUTED")
+    }
+
+    @Test
+    fun asyncAcceptanceAndTerminalCommit() = postgres { db, observer, deadline ->
+        val id = identity("async")
+        val scope = InboxScope(id.namespace, id.tenant, id.source, id.target)
+        val read = AsyncInbox(observer, scope)
+        val inSink = CompletableDeferred<Unit>()
+        val releaseSink = CompletableDeferred<Unit>()
+        val inbox = AsyncInbox(db, scope) { owner, receipt ->
+            assertSame(db, owner)
+            assertEquals(AsyncInboxState.SUCCEEDED, receipt.state)
+            owner.execute("UPDATE ledger SET balance=balance+1 WHERE id=1")
+            inSink.complete(Unit)
+            releaseSink.await()
+        }
+        db.transaction {
+            assertFailsWith<IllegalStateException> { inbox.accept(id, deadline, "payload") }
+            assertFailsWith<IllegalStateException> { inbox.lookup(id, deadline) }
+            assertFailsWith<IllegalStateException> { inbox.processNext { _, _ -> "unexpected" } }
+            assertFailsWith<IllegalStateException> { inbox.processNextDeciding(5_000) { _, _ -> "unexpected" } }
+        }
+        observer.transaction {
+            assertFailsWith<IllegalStateException> { inbox.accept(id, deadline, "payload") }
+        }
+        assertNull(read.lookup(id, deadline))
+        val accepted = inbox.accept(id, deadline, "payload")
+        assertEquals(AsyncInboxState.RECEIVED, accepted.state)
+        assertEquals(accepted, read.lookup(id, deadline))
+        val before = observer.applies()
+        val balance = observer.balance()
+        coroutineScope {
+            val started = CompletableDeferred<Unit>()
+            val cancelled = async {
+                inbox.processNext { _, _ ->
+                    assertSame(db, this)
+                    execute("UPDATE ledger SET applies=applies+1 WHERE id=1")
+                    started.complete(Unit)
+                    awaitCancellation()
+                }
+            }
+            try {
+                withTimeout(5_000) { started.await() }
+                assertEquals(accepted, read.lookup(id, deadline))
+                assertEquals(before, observer.applies())
+            } finally {
+                cancelled.cancelAndJoin()
+            }
+        }
+        assertEquals(accepted, read.lookup(id, deadline))
+        assertEquals(before, observer.applies())
+        coroutineScope {
+            val processed = async {
+                inbox.processNext { identity, payload ->
+                    assertEquals(id, identity)
+                    assertEquals("payload", payload)
+                    execute("UPDATE ledger SET applies=applies+1 WHERE id=1")
+                    "result"
+                }
+            }
+            try {
+                withTimeout(5_000) { inSink.await() }
+                assertFalse(processed.isCompleted)
+                assertEquals(accepted, read.lookup(id, deadline))
+                assertEquals(before, observer.applies())
+                assertEquals(balance, observer.balance())
+            } finally {
+                releaseSink.complete(Unit)
+            }
+            assertTrue(processed.await())
+        }
+        assertEquals(accepted.copy(state = AsyncInboxState.SUCCEEDED, result = "result"), read.lookup(id, deadline))
+        assertEquals(before + 1, observer.applies())
+        assertEquals(balance + 1, observer.balance())
+
+        val rejected = identity("rejected")
+        val deciding = AsyncInbox(db, scope) { owner, receipt ->
+            assertSame(db, owner)
+            assertEquals(AsyncInboxState.FAILED, receipt.state)
+            assertEquals(before + 1, owner.applies())
+        }
+        val pending = deciding.accept(rejected, deadline, "payload")
+        assertTrue(deciding.processNextDeciding(30_000) { _, _ ->
+            execute("UPDATE ledger SET applies=applies+1 WHERE id=1")
+            throw AsyncInboxRejected("DECLINED")
+        })
+        assertEquals(pending.copy(state = AsyncInboxState.FAILED, rejection = "DECLINED"), read.lookup(rejected, deadline))
+        assertEquals(before + 1, observer.applies())
+        println("NETON_INBOX_POSTGRES_ASYNC_EXECUTED")
+    }
+
+    private fun postgres(block: suspend (DbContext, DbContext, Long) -> Unit) = runBlocking {
+        val uri = getEnv("NETON_INBOX_TEST_URI") ?: return@runBlocking
+        require(Regex("postgresql://[^:@/]+:[^@/]+@127\\.0\\.0\\.1:[0-9]+/dc03_receiver_[a-f0-9]{32}").matches(uri))
+        val config = DatabaseConfig(DatabaseDriver.POSTGRESQL, uri)
+        SqlxDatabase.withIsolatedContext(config) { db ->
+            SqlxDatabase.withIsolatedContext(config) { observer ->
+                val deadline = observer.fetchAll("SELECT extract(epoch FROM now())::bigint+3600 AS deadline").single().long("deadline")
+                block(db, observer, deadline)
+            }
+        }
+    }
+
+    private fun identity(message: String) = DeliveryIdentity(1, "inbox-boundary", "local", "sender", "receiver",
+        message, message, "a".repeat(64))
+
+    private suspend fun DbContext.applies() = fetchAll("SELECT applies FROM ledger WHERE id=1").single().long("applies")
+    private suspend fun DbContext.balance() = fetchAll("SELECT balance FROM ledger WHERE id=1").single().long("balance")
+    private class Rollback : Exception()
+}

@@ -54,7 +54,7 @@ class AsyncInbox(private val db: DbContext, private val scope: InboxScope,
      */
     suspend fun runWorker(pollMillis: Long = 50, rejectionLeaseMillis: Long? = null,
         onWorkerFailure: () -> Unit = {}, effect: suspend DbContext.(DeliveryIdentity, String) -> String) {
-        check(!db.inTransaction()) { "Async Inbox worker must not join a caller transaction" }
+        db.requireStandaloneInbox()
         require(pollMillis in 10..5_000 && (rejectionLeaseMillis == null || rejectionLeaseMillis in 1..60_000))
         db.fetchAll("SELECT result,rejection,owner_token FROM nd_async_inbox LIMIT 0")
         var backoff = pollMillis
@@ -80,15 +80,13 @@ class AsyncInbox(private val db: DbContext, private val scope: InboxScope,
     internal suspend fun acceptAt(id: DeliveryIdentity, acceptUntil: Long, canonicalPayload: String,
         trace: OutboxDeliveryTrace?): AsyncInboxReceipt {
         validate(id)
-        check(!db.inTransaction()) { "An async receipt must not escape an outer transaction" }
         requireInline(canonicalPayload)
         val params = scope.params() + mapOf("msg" to id.messageId, "inv" to id.invocationId,
             "digest" to id.requestDigest, "deadline" to acceptUntil, "payload" to canonicalPayload)
         val traceColumns = if (trace == null) "" else ",receiver_trace_id,receiver_parent_span_id"
         val traceValues = if (trace == null) "" else ",:trace,:parent"
         val traceArgs = if (trace == null) emptyMap() else mapOf("trace" to trace.traceId, "parent" to trace.parentSpanId)
-        return db.transaction {
-            inboxAdmission(scope, InboxProfile.ASYNC)
+        return db.inboxTransaction(scope, InboxProfile.ASYNC) {
             val inserted = fetchAll("""
                 INSERT INTO nd_async_inbox(namespace,tenant,source_id,target_id,message_id,invocation_id,digest,accept_until,payload$traceColumns)
                 SELECT :ns,:tenant,:src,:dst,:msg,:inv,:digest,:deadline,:payload$traceValues
@@ -122,24 +120,20 @@ class AsyncInbox(private val db: DbContext, private val scope: InboxScope,
 
     internal suspend fun lookupAt(id: DeliveryIdentity, acceptUntil: Long, proof: MigrationActivationReceipt?): AsyncInboxReceipt? {
         validate(id)
-        check(!db.inTransaction()) { "An async lookup must not observe uncommitted caller writes" }
-        return db.transaction {
-            if (proof == null) inboxAdmission(scope, InboxProfile.ASYNC) else inboxAuthorityAdmission(scope, InboxProfile.ASYNC, proof)
+        return db.inboxTransaction(scope, InboxProfile.ASYNC, proof) {
             find(id)?.receipt(id, acceptUntil)
         }
     }
 
     /** The row lock is the claim. Only bounded local transactional effects are allowed; do not perform network I/O here. */
     suspend fun processNext(effect: suspend DbContext.(DeliveryIdentity, String) -> String): Boolean {
-        check(!db.inTransaction()) { "Async processing requires its own transaction" }
-        return db.transaction {
-            inboxAdmission(scope, InboxProfile.ASYNC)
+        return db.inboxTransaction(scope, InboxProfile.ASYNC) {
             val row = fetchAll("""
                 SELECT message_id,invocation_id,digest,receipt_id::text AS rid,payload
                 FROM nd_async_inbox WHERE $where AND canonical_message_id IS NULL AND result IS NULL AND rejection IS NULL
                     AND (owner_until IS NULL OR owner_until<=clock_timestamp())
                 ORDER BY received_at,message_id LIMIT 1 FOR NO KEY UPDATE SKIP LOCKED
-            """.trimIndent(), scope.params()).singleOrNull() ?: return@transaction false
+            """.trimIndent(), scope.params()).singleOrNull() ?: return@inboxTransaction false
             val identity = identity(row)
             val result = effect(identity, row.string("payload"))
             requireInline(result)
@@ -154,10 +148,8 @@ class AsyncInbox(private val db: DbContext, private val scope: InboxScope,
 
     /** Use for handlers with definitive rejection. A persisted claim fences the separate failure transaction. */
     suspend fun processNextDeciding(leaseMillis: Long, effect: suspend DbContext.(DeliveryIdentity, String) -> String): Boolean {
-        check(!db.inTransaction()) { "Async processing requires its own transaction" }
         require(leaseMillis in 1..60_000)
-        val claim = db.transaction {
-            inboxAdmission(scope, InboxProfile.ASYNC)
+        val claim = db.inboxTransaction(scope, InboxProfile.ASYNC) {
             fetchAll("""
             WITH candidate AS (
                 SELECT receipt_id FROM nd_async_inbox WHERE $where AND canonical_message_id IS NULL AND result IS NULL AND rejection IS NULL
@@ -173,11 +165,10 @@ class AsyncInbox(private val db: DbContext, private val scope: InboxScope,
         val owns = "receipt_id=CAST(:rid AS uuid) AND owner_token=CAST(:token AS uuid) AND result IS NULL AND rejection IS NULL"
         val live = "$owns AND owner_until>clock_timestamp()"
         return try {
-            db.transaction {
-                inboxAdmission(scope, InboxProfile.ASYNC)
-                if (fetchAll("SELECT 1 FROM nd_async_inbox WHERE $owns FOR NO KEY UPDATE", key).isEmpty()) return@transaction false
+            db.inboxTransaction(scope, InboxProfile.ASYNC) {
+                if (fetchAll("SELECT 1 FROM nd_async_inbox WHERE $owns FOR NO KEY UPDATE", key).isEmpty()) return@inboxTransaction false
                 val row = fetchAll("SELECT message_id,invocation_id,digest,payload FROM nd_async_inbox WHERE $live",
-                    key).singleOrNull() ?: return@transaction false
+                    key).singleOrNull() ?: return@inboxTransaction false
                 val identity = identity(row)
                 val result = try {
                     effect(identity, row.string("payload"))
@@ -195,12 +186,11 @@ class AsyncInbox(private val db: DbContext, private val scope: InboxScope,
             false
         } catch (failed: HandlerRejection) {
             // The effect transaction has unwound; never persist FAILED in that transaction.
-            try { db.transaction {
-                inboxAdmission(scope, InboxProfile.ASYNC)
-                if (fetchAll("SELECT 1 FROM nd_async_inbox WHERE $owns FOR NO KEY UPDATE", key).isEmpty()) return@transaction false
+            try { db.inboxTransaction(scope, InboxProfile.ASYNC) {
+                if (fetchAll("SELECT 1 FROM nd_async_inbox WHERE $owns FOR NO KEY UPDATE", key).isEmpty()) return@inboxTransaction false
                 if (terminalSink != null) {
                     val row = fetchAll("SELECT message_id,invocation_id,digest FROM nd_async_inbox WHERE $live", key)
-                        .singleOrNull() ?: return@transaction false
+                        .singleOrNull() ?: return@inboxTransaction false
                     terminalSink.enqueue(this,
                         AsyncInboxReceipt(identity(row), claim.string("rid"), AsyncInboxState.FAILED, null, failed.rejection.code))
                 }

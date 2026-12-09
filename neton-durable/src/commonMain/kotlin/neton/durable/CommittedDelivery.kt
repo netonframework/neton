@@ -28,22 +28,22 @@ class CommittedDelivery(private val db: DbContext) {
     /** Acquire application fencing before the Inbox row, using the same transaction. */
     suspend fun receiveGuarded(id: DeliveryIdentity, expiresAt: Long,
         before: suspend DbContext.() -> Unit, effect: suspend DbContext.() -> Unit): DeliveryReceipt {
-        check(!db.inTransaction()) { "A receipt cannot escape an uncommitted outer transaction" }
-        return db.transaction {
-            inboxAdmission(id.inboxScope(), InboxProfile.COMMITTED)
+        val receiptId = db.inboxTransaction(id.inboxScope(), InboxProfile.COMMITTED,
+            boundaryError = "A receipt cannot escape an uncommitted outer transaction") {
             before()
+            receiveInTransaction(id, expiresAt, effect)
+        }
+        return DeliveryReceipt(id, receiptId, "SUCCEEDED", 1)
+    }
+
+    /** Join without a wire ACK. The caller must let effect failures roll back its transaction. */
+    suspend fun applyInTransaction(id: DeliveryIdentity, expiresAt: Long, effect: suspend DbContext.() -> Unit) {
+        db.joinCommittedInbox(id.inboxScope()) {
             receiveInTransaction(id, expiresAt, effect)
         }
     }
 
-    /** Join the caller's transaction without releasing an uncommitted wire ACK. */
-    suspend fun applyInTransaction(id: DeliveryIdentity, expiresAt: Long, effect: suspend DbContext.() -> Unit) {
-        check(db.inTransaction()) { "applyInTransaction requires a caller transaction" }
-        db.inboxAdmission(id.inboxScope(), InboxProfile.COMMITTED)
-        receiveInTransaction(id, expiresAt, effect)
-    }
-
-    private suspend fun receiveInTransaction(id: DeliveryIdentity, expiresAt: Long, effect: suspend DbContext.() -> Unit): DeliveryReceipt {
+    private suspend fun receiveInTransaction(id: DeliveryIdentity, expiresAt: Long, effect: suspend DbContext.() -> Unit): String {
         require(id.protocolVersion == 1 && listOf(id.namespace, id.tenant, id.source, id.target, id.messageId,
             id.invocationId).all { it.length in 1..128 } && id.requestDigest.length == 64)
         val scope = mapOf("ns" to id.namespace, "tenant" to id.tenant, "src" to id.source, "dst" to id.target)
@@ -84,7 +84,7 @@ class CommittedDelivery(private val db: DbContext) {
             if (row.string("invocation_id") != id.invocationId || row.string("digest") != id.requestDigest ||
                 row.long("expires_at") != expiresAt) throw DeliveryConflict()
             if (inserted.isNotEmpty()) effect()
-            DeliveryReceipt(id, row.string("rid"), "SUCCEEDED", 1)
+            row.string("rid")
         }
     }
 
@@ -92,15 +92,13 @@ class CommittedDelivery(private val db: DbContext) {
     suspend fun lookup(id: DeliveryIdentity, expiresAt: Long): DeliveryReceipt? = lookupAt(id, expiresAt, null)
 
     internal suspend fun lookupAt(id: DeliveryIdentity, expiresAt: Long, proof: MigrationActivationReceipt?): DeliveryReceipt? {
-        check(!db.inTransaction()) { "An authoritative lookup must not observe uncommitted caller writes" }
         if (id.protocolVersion != 1) throw DeliveryConflict()
         val scope = id.inboxScope()
-        return db.transaction {
-            if (proof == null) inboxAdmission(scope, InboxProfile.COMMITTED) else inboxAuthorityAdmission(scope, InboxProfile.COMMITTED, proof)
+        return db.inboxTransaction(scope, InboxProfile.COMMITTED, proof) {
             val row = fetchAll("""
                 SELECT invocation_id,digest,expires_at,receipt_id::text AS rid FROM nd_dc03_inbox
                 WHERE namespace=:ns AND tenant=:tenant AND source_id=:src AND target_id=:dst AND message_id=:msg
-            """.trimIndent(), scope.params() + ("msg" to id.messageId)).singleOrNull() ?: return@transaction null
+            """.trimIndent(), scope.params() + ("msg" to id.messageId)).singleOrNull() ?: return@inboxTransaction null
             if (row.string("invocation_id") != id.invocationId || row.string("digest") != id.requestDigest ||
                 row.long("expires_at") != expiresAt) throw DeliveryConflict()
             DeliveryReceipt(id, row.string("rid"), "SUCCEEDED", 1)

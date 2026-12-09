@@ -25,6 +25,11 @@ kotlin {
 }
 
 tasks.withType<org.jetbrains.kotlin.gradle.targets.native.tasks.KotlinNativeTest>().configureEach {
+    providers.environmentVariable("NETON_INBOX_TEST_URI").orNull?.let {
+        environment("NETON_INBOX_TEST_URI", it)
+        outputs.upToDateWhen { false }
+        outputs.doNotCacheIf("Inbox tests require this run's isolated PostgreSQL") { true }
+    }
     val fixture = listOf("NETON_PAYLOAD_TEST_URI", "NETON_MULTIPART_TEST_URI", "NETON_MULTIPART_TEST_ENDPOINT",
         "NETON_MULTIPART_TEST_ACCESS", "NETON_MULTIPART_TEST_SECRET").mapNotNull { key ->
         providers.environmentVariable(key).orNull?.let { key to it }
