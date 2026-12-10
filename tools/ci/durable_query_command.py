@@ -3,7 +3,9 @@ import hashlib
 import json
 import re
 import secrets
+import subprocess
 import sys
+import tempfile
 import threading
 import uuid
 from contextlib import ExitStack
@@ -11,7 +13,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
-from durable_dc03 import ROOT, _hold_fixture_lock, database, expect, request, start
+from durable_dc03 import ROOT, _hold_fixture_lock, database, expect, request, start, stop
+from durable_outbox_backup import QUARANTINE
 from durable_outbox_copy import wait_for
 from saga_recovery_capacity import process_log
 
@@ -202,11 +205,12 @@ def cutover_single_plan(stack, binary, source, target, src, target_sql, origin, 
     expect(control(importer, "activate-outbox", 1), (200, receipt))
 
 
-def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=False, interrupt=None):
+def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=False, interrupt=None, restore=False):
     with ExitStack() as stack:
         sender_db, src = stack.enter_context(database("outbox_migration" if migrate else "outbox"))
         receiver_db, dst = stack.enter_context(database("receiver"))
         target_uri, target_sql = stack.enter_context(database("outbox_migration")) if migrate else (None, None)
+        restored_uri, restored_sql = stack.enter_context(database("outbox")) if restore else (None, None)
         target_binding = ("query-standby", 2)
         for migration in ("V034__sender_query_command_intent.sql", "V035__sender_query_dispatch.sql",
                           "V036__sender_command_trace.sql"):
@@ -223,7 +227,7 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
         second_accepted, release_second = threading.Event(), threading.Event()
         mismatch, allow_terminal = threading.Event(), threading.Event()
         held_terminal, release_terminal = threading.Event(), threading.Event()
-        wires, receipts = [], []
+        wires, receipts, lookups = [], [], []
 
         def boot_receiver(worker):
             with patch.dict("os.environ", {"DC03_QUERY_COMMAND": "1", "DC03_QUERY_COMMAND_WORKER": str(int(worker))}):
@@ -255,6 +259,7 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
                         expect(release_second.wait(8), True)
                 else:
                     expect(self.path, "/command/query")
+                    lookups.append(raw)
                     if status == 200 and migrate and allow_terminal.is_set() and not held_terminal.is_set():
                         held_terminal.set()
                         release_terminal.wait(8)
@@ -437,6 +442,53 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
         evidence = json.dumps(dict(operationId=operation.decode(), receipt=wrong_receipt))
         expect(request(source_port, "/outbox/results/observe", evidence, evidence_token), (409, b"CONFLICT"))
         expect(src("SELECT count(*) FROM nd_remote_result;"), "0")
+        if restore:
+            stop(source_worker)
+            _, quiet_port = boot_sender(dispatch=False)
+            second = dict(command, identity=dict(identity, messageId="restored-unsent", invocationId="restored-unsent"))
+            expect(request(quiet_port, "/outbox/query-commands", json.dumps(dict(
+                key="restored-unsent", commands=[second], retentionUntil=deadline + 600)), send_token)[0], 200)
+            snapshot_sql = "SELECT message_id,query_wire,query_dispatch FROM nd_result_target ORDER BY message_id;"
+            snapshot = src(snapshot_sql)
+            expect(src("SELECT query_dispatch->>'state',query_dispatch->>'attempts' FROM nd_result_target "
+                       "WHERE message_id='command-dispatch';"), "HANDED_OFF|2")
+            expect(src("SELECT query_dispatch IS NULL FROM nd_result_target WHERE message_id='restored-unsent';"), "t")
+            work = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+            archive, script = work / "query.dump", work / "restore.sql"
+            subprocess.run(["pg_dump", "--format=custom", "--file", archive, sender_db], check=True)
+            allow_terminal.set()
+            original, _ = boot_sender()
+            wait_for(lambda: src("SELECT count(*) FROM nd_remote_result WHERE state='SUCCEEDED';"),
+                     lambda count: count == "2", "the original authority durably confirms both commands after backup")
+            stop(original)
+            expect([json.loads(wire)["identity"]["messageId"] for wire in wires],
+                   ["command-dispatch", "command-dispatch", "restored-unsent"])
+            expect(dst("SELECT balance,applies FROM ledger;"), "14|2")
+            subprocess.run(["pg_restore", "--clean", "--if-exists", "--no-owner", "--no-privileges",
+                            "--file", script, archive], check=True)
+            subprocess.run(["psql", "-Xq", "-v", "ON_ERROR_STOP=1", "-v", "restored_generation=2",
+                            "-v", "restored_resource=outbox-fixture", "--single-transaction",
+                            "-d", restored_uri, "-f", script, "-f", QUARANTINE], check=True)
+            expect(restored_sql(snapshot_sql), snapshot)
+            expect(restored_sql("SELECT generation,writable FROM nd_outbox_writer;"), "2|f")
+
+            # Both generations must reach the real worker loop and roll back a rejected
+            # dispatch transaction, rather than pass by observing an idle or unstarted worker.
+            rollbacks = "SELECT xact_rollback FROM pg_stat_database WHERE datname=current_database();"
+            network_counts = (len(wires), len(lookups))
+            for generation in (1, 2):
+                worker, _ = boot_sender(restored_uri, ("outbox-fixture", generation))
+                before = int(restored_sql(rollbacks))
+                wait_for(lambda: int(restored_sql(rollbacks)), lambda actual: actual > before,
+                         f"restored generation {generation} has run its fenced dispatcher")
+                expect(worker.poll(), None)
+                stop(worker)
+                expect((len(wires), len(lookups)), network_counts)
+                expect(restored_sql(snapshot_sql), snapshot)
+                expect(restored_sql("SELECT count(*) FROM nd_remote_result;"), "0")
+            expect(dst("SELECT balance,applies FROM ledger;"), "14|2")
+            print("DC-21 QUERY backup PASS: archived pending and handed-off commands cannot send or poll from either generation")
+            return
         allow_terminal.set()
         if migrate:
             expect(held_terminal.wait(8), True)
@@ -500,3 +552,4 @@ if __name__ == "__main__":
     verify_dispatch(executable, locked_expired=True)
     verify_dispatch(executable, interrupt="TIMEOUT")
     verify_dispatch(executable, interrupt="CANCELLED")
+    verify_dispatch(executable, restore=True)
