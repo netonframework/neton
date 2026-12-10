@@ -198,16 +198,41 @@ def run(binary, exhaust=None):
         refused("activate-rollback")
         expect(len(verified), 1)
         expect(target_sql("SELECT count(*) FROM fixture_import WHERE source_id=0;"), "0")
+        if exhaust is not None:
+            target_sql("""
+                CREATE TABLE fixture_activation_phase(phase text NOT NULL);
+                CREATE FUNCTION fixture_record_activation_phase() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    INSERT INTO fixture_activation_phase VALUES (NEW.phase);
+                    RETURN NEW;
+                END $$;
+                CREATE TRIGGER fixture_activation_phase AFTER UPDATE OF phase ON nd_migration_control
+                    FOR EACH ROW WHEN (NEW.phase='ACTIVATED') EXECUTE FUNCTION fixture_record_activation_phase();
+            """)
+            for table in ("nd_migration_activation", "fixture_activation_phase"):
+                before = len(verified)
+                exhaust(target_sql, proc, table, "MIGRATION",
+                        lambda: call(endpoint("activate"), "controller"))
+                expect(len(verified), before + 1)
+                assert_closed()
+                expect(target_sql("SELECT count(*) FROM fixture_import WHERE source_id=0;"), "0")
+                expect(source_sql("SELECT phase FROM nd_migration_control;"), "RETIRED")
+                expect(sealed(), proof)
+                stop(proc)
+                proc, port = service()
+        before = len(verified)
         activation = ok(endpoint("activate"), "controller")
-        expect(len(verified), 2)
+        expect(len(verified), before + 1)
         expect(target_sql("SELECT receipt_id,retirement_id FROM nd_migration_activation;"), f"{activation}|{retirement}")
         expect(target_sql("SELECT phase FROM nd_migration_control;"), "ACTIVATED")
         stop(proc)
         _, port = service()
         verify_store = None
         expect(ok(endpoint("activate"), "controller"), activation)
-        expect(len(verified), 2)
+        expect(len(verified), before + 1)
         expect(target_sql("SELECT count(*) FROM fixture_import WHERE source_id=0 AND value='activated';"), "1")
+        if exhaust is not None:
+            expect(target_sql("SELECT phase FROM fixture_activation_phase;"), "ACTIVATED")
         expect(source_sql("SELECT phase FROM nd_migration_control;"), "RETIRED")
         expect(sealed(), proof)
         expect(target_exists(target_key), True)

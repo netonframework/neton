@@ -420,7 +420,7 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
         work: suspend DbContext.(Row) -> T): T {
         check(!db.inTransaction()) { "Migration writes own their transaction boundary" }
         require(hash(authority.planDigest) && authority.migration.length in 1..128 && authority.controllerToken.length in 1..128)
-        return db.transaction {
+        return storageTransaction {
             execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
             execute("SET LOCAL lock_timeout='5s'")
             execute("SET LOCAL statement_timeout='8s'")
@@ -438,7 +438,7 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
             """.trimIndent(), scope(authority)).singleOrNull() ?: throw MigrationBatchConflict()
             if (row.string("plan_digest") != authority.planDigest) throw MigrationBatchConflict()
             if (row.string("phase") != "FROZEN") {
-                if (terminalPhase == row.string("phase")) return@transaction work(row)
+                if (terminalPhase == row.string("phase")) return@storageTransaction work(row)
                 throw MigrationBatchConflict()
             }
             if (row.string("controller_token") != authority.controllerToken || fetchAll("""
@@ -448,6 +448,9 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
             work(row)
         }
     }
+
+    private suspend fun <T> storageTransaction(block: suspend DbContext.() -> T): T =
+        durableStorageBoundary { db.transaction(block) }
 
     private fun scope(authority: MigrationAuthority) = mapOf("resource" to resource, "migration" to authority.migration)
 

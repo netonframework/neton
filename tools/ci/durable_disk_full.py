@@ -442,9 +442,11 @@ def run_payload_drain(binary, mount, tablespace, pg_log):
         relation, block = restrict_empty_table(sql, table, mount, tablespace)
         fill = mount / f"dc18-enospc-{table}"
         exhaust_payload_write(call, service, fill, mount, pg_log, relation, block, table, kind)
+        # The next injected fault must not fail at an earlier write on this volume.
+        sql('ALTER TABLE :"table" SET TABLESPACE pg_default;', table=table)
 
     run_joint_drain(binary, exhaust)
-    print("DC-18/DC-41 payload drain disk-full PASS: no invented drain, seal or activation; original plan resumes")
+    print("DC-18/DC-41/DC-48 payload cutover disk-full PASS: drain, seal, target receipt and phase resume under the original plan")
 
 
 def run_payload_upload(binary, mount, tablespace, pg_log):

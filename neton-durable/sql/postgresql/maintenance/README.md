@@ -44,3 +44,6 @@ transaction rolled back. Resolve capacity, then check or retry the original
 drain ID, duration and activation plan. A committed drain keeps its original
 deadline; nothing authorizes source reopening or target activation just
 because the database was restarted.
+The target uses the same pause classification for its local migration
+transaction. Recheck the original target and verification manifest before
+retrying activation. A missing response is not permission to switch targets.
