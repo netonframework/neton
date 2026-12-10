@@ -205,7 +205,8 @@ def cutover_single_plan(stack, binary, source, target, src, target_sql, origin, 
     expect(control(importer, "activate-outbox", 1), (200, receipt))
 
 
-def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=False, interrupt=None, restore=False):
+def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=False, interrupt=None, restore=False,
+                    accept_cutoff=False):
     with ExitStack() as stack:
         sender_db, src = stack.enter_context(database("outbox_migration" if migrate else "outbox"))
         receiver_db, dst = stack.enter_context(database("receiver"))
@@ -251,7 +252,7 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
                     if len(wires) == 1:
                         accepted.set()
                         expect(release.wait(8), True)
-                        if not settle_wait and not locked_expired:
+                        if not settle_wait and not locked_expired and not accept_cutoff:
                             self.close_connection = True
                             return
                     elif settle_wait or interrupt:
@@ -296,7 +297,8 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
                              trace={"COMMAND_LOG": "1"})
 
         sender, sender_port = boot_sender(dispatch=not locked_expired)
-        deadline = int(src("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint+600;"))
+        deadline = int(src("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint+:'seconds';",
+                           seconds=6 if accept_cutoff else 600))
         digest = hashlib.sha256(b'["neton-command-query-v1", "credit", 1, "7"]').hexdigest()
         identity = dict(protocolVersion=1, namespace="dc03-command", tenant="local", source="orders", target="ledger",
                         messageId="command-dispatch", invocationId="command-dispatch", requestDigest=digest)
@@ -343,6 +345,32 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
             raise AssertionError(f"No durable receipt; dispatch={src('SELECT query_dispatch FROM nd_result_target;')!r}")
         expect(src("SELECT query_dispatch->>'state',query_dispatch->>'attempts' FROM nd_result_target;"), "LEASED|1")
         expect(dst("SELECT balance,applies FROM ledger;"), "0|0")
+        if accept_cutoff:
+            with _hold_fixture_lock(src, "SELECT pg_backend_pid() FROM nd_result_target FOR UPDATE;",
+                                    "COMMAND acceptance cutoff settlement row") as blocked:
+                release.set()
+                blocked(1)
+                expect(src("SELECT to_timestamp(accept_until)>clock_timestamp() FROM nd_result_target;"), "t")
+                src("SELECT pg_sleep_until(to_timestamp(accept_until)+interval '1 millisecond') FROM nd_result_target;")
+            wait_for(lambda: src("""
+                SELECT query_dispatch->>'state',query_dispatch->>'attempts',query_dispatch->>'lastFailure',
+                       query_dispatch->>'receiptId' IS NULL FROM nd_result_target;
+            """), lambda state: state == "NEEDS_ATTENTION|1|DEADLINE_ELAPSED|t",
+                     "late command ACK must not settle handoff")
+            expect(src("SELECT count(*) FROM nd_remote_result;"), "0")
+            expect(len(wires), 1)
+            expect(lookups, [])
+            stop(receiver)
+            _, receiver_port = boot_receiver(worker=True)
+            wait_for(lambda: dst("SELECT balance,applies FROM ledger;"), lambda value: value == "7|1",
+                     "the already accepted command executes once")
+            status, result = request(receiver_port, "/command/query", json.dumps(command), receive_token)
+            expect(status, 200)
+            expect(json.loads(result)["receiptId"], receipts[0])
+            expect(len(wires), 1)
+            expect(lookups, [])
+            print("DC-05/DC-30 COMMAND acceptance cutoff PASS: no late handoff confirmation or replay; original receiver receipt remains")
+            return
         if interrupt:
             if interrupt == "CANCELLED":
                 path = "/fixture/command-worker/stop"
@@ -550,6 +578,7 @@ if __name__ == "__main__":
     verify_dispatch(executable)
     verify_dispatch(executable, migrate=True)
     verify_dispatch(executable, settle_wait=True)
+    verify_dispatch(executable, accept_cutoff=True)
     verify_dispatch(executable, locked_expired=True)
     verify_dispatch(executable, interrupt="TIMEOUT")
     verify_dispatch(executable, interrupt="CANCELLED")

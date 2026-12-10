@@ -16,6 +16,12 @@ terminal is idempotent and a changed receipt, state, result, or rejection
 does not overwrite it. The current accepted proof profile is immutable
 Async Inbox v1; it does not implement a result-version upgrade protocol.
 
+For the automatic QUERY and CALLBACK command dispatcher, an outbound handoff
+claim is bounded by the original command's acceptance deadline. A matching
+ACK that waits past that deadline does not settle that claim, even if the
+receiver already committed its receipt. This does not undo the receiver's
+acceptance or prohibit independent terminal evidence before retention expires.
+
 For a push endpoint, authenticate the receiver independently. Use
 `observePushedResult` with an access check binding the authenticated peer to
 the original scope, operation and receiver identity. Do not derive authorization
