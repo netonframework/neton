@@ -47,3 +47,9 @@ because the database was restarted.
 The target uses the same pause classification for its local migration
 transaction. Recheck the original target and verification manifest before
 retrying activation. A missing response is not permission to switch targets.
+
+Use `ExternalPayloadMigration.copyOrRecover` when submitting or retrying a
+copy. It checks the original target for a matching committed receipt before
+reading objects. Concurrent misses can create separate staged attempts;
+only the first committed batch binds an object. A quarantined restore cannot
+serve an authoritative receipt or start a copy through this entry point.

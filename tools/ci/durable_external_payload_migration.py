@@ -5,16 +5,36 @@ import hashlib
 import http.client
 import json
 import secrets
+import subprocess
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Event, Lock, Thread
 from urllib.parse import urlsplit
 
 from durable_dc03 import ROOT, database, expect, hold_table, request, start, stop
+
+
+def restore_quarantined_target(stack, original, sql):
+    # Use the same restore boundary as an Inbox participating in the target database.
+    migrations = ROOT / "neton-durable/sql/postgresql"
+    sql((migrations / "V001__dc03_inbox.sql").read_text())
+    restored, restored_sql = stack.enter_context(database("migration"))
+    with TemporaryDirectory() as work:
+        archive, statements = Path(work) / "target.dump", Path(work) / "restore.sql"
+        subprocess.run(["pg_dump", "--format=custom", "--file", archive, original], check=True)
+        subprocess.run(["pg_restore", "--clean", "--if-exists", "--no-owner", "--no-privileges",
+                        "--file", statements, archive], check=True)
+        subprocess.run(["psql", "-Xq", "-v", "ON_ERROR_STOP=1", "--single-transaction", "-d", restored,
+                        "-v", f"restored_database={restored_sql('SELECT current_database();')}",
+                        "-v", "restored_generation=1", "-f", migrations / "backup/prepare_inbox_restore.sql",
+                        "-f", statements, "-f", migrations / "backup/quarantine_restored_inbox.sql"],
+                       check=True, capture_output=True, text=True)
+    return restored, restored_sql
 from durable_payload import minio
 
 
@@ -173,6 +193,9 @@ def run(binary):
         # Any object read by the copy path would wait on one of these barriers.
         with hold_table(source_sql, "payload_read_gate"), hold_table(sql, "payload_renew_gate"):
             status, raw = recover()
+            expect(call("copy", inputs()), (200, raw))
+            expect(call("copy", inputs(owner="different")), (409, b"REFUSED"))
+            expect(call("copy", inputs(batch="wrong-cursor")), (409, b"REFUSED"))
         expect(status, 200)
         recovered = json.loads(raw)
         expect(recovered["receiptId"], sql("SELECT receipt_id FROM nd_migration_batch;"))
@@ -249,8 +272,8 @@ def run(binary):
         orphans = sql("""UPDATE nd_payload SET retain_until=clock_timestamp(),upload_until=clock_timestamp()
                          WHERE tenant='migration-target' AND state<>'LIVE' AND NOT cleanup_final
                          RETURNING object_key;""").splitlines()
-        expect(len(orphans), 4)
-        expect(call("collect"), (200, b"4"))
+        expect(len(orphans), 3)
+        expect(call("collect"), (200, b"3"))
         for orphan in orphans:
             expect(target_exists(orphan), False)
         expect(source_exists(key), True)
@@ -299,6 +322,21 @@ def run(binary):
         expect(sql("SELECT count(*) FROM nd_payload_ref WHERE object_key=:'key';", key=crashed_key), "0")
         expect(target_exists(third_key), True)
         print("DC-44 PASS: controller killed before PUT returned; late object remains unbound; original batch commits only under successor")
+
+        restored, restored_sql = restore_quarantined_target(stack, uri, sql)
+        expect(restored_sql("SELECT generation FROM nd_inbox_restore_quarantine;"), "1")
+        expect(restored_sql("SELECT count(*) FROM nd_migration_batch;"), "3")
+        _, restored_port = start(stack, binary, "payload", source_uri, auth, payload=dict(config, TARGET_DB=restored))
+        replay = inputs("third", successor, version=2)
+        catalog = "SELECT object_key,state,upload_phase FROM nd_payload ORDER BY object_key;"
+        before = restored_sql(catalog)
+        with hold_table(source_sql, "payload_read_gate"), hold_table(restored_sql, "payload_renew_gate"):
+            for body in (replay, replay.rsplit("|", 1)[0]):
+                expect(request(restored_port, "/external-payload/copy", body, auth), (409, b"REFUSED"))
+            expect(recover(batch="third", version=2, controller=successor), (200, raw))
+        expect(restored_sql(catalog), before)
+        expect(checkpoint(), "3|3|3|3|3")
+        print("DC-21/DC-53 PASS: a sealed PostgreSQL backup cannot return an authoritative migration receipt or start a copy")
 
 
 if __name__ == "__main__":

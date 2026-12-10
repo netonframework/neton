@@ -66,14 +66,21 @@ internal class ExternalPayloadMigrationFixture(private val db: DbContext, source
         val batch = MigrationBatch(fields[1], "b".repeat(64), fields[2].toLong(), fields[3].toLong(), fields[4].toLong())
         val payload = MigrationPayloadSource("body", fields[5], fields[6], fields[7], fields[8].toLong())
         if (recover) return Json.encodeToString(migration.recover(authority, batch, payload))
+        if (operation == "copy") return Json.encodeToString(migration.copyOrRecover(authority, batch, payload, fields[9]) { binding, _ ->
+            importPayload(batch, binding.objectKey)
+        })
         val prepared = migration.prepare(payload, fields[9])
         if (operation == "prepare") return Json.encodeToString(prepared.binding)
         db.fetchAll("SELECT id FROM payload_prepare_gate WHERE id=1 FOR UPDATE")
         return Json.encodeToString(migration.commit(authority, batch, prepared) { binding, _ ->
-            check(execute("INSERT INTO fixture_import(source_id,value) VALUES (:id,:key)",
-                mapOf("id" to batch.nextCursor, "key" to binding.objectKey)) == 1L)
+            importPayload(batch, binding.objectKey)
             if (operation == "rollback") throw MigrationPayloadCopyRejectedForFixture()
         })
+    }
+
+    private suspend fun DbContext.importPayload(batch: MigrationBatch, objectKey: String) {
+        check(execute("INSERT INTO fixture_import(source_id,value) VALUES (:id,:key)",
+            mapOf("id" to batch.nextCursor, "key" to objectKey)) == 1L)
     }
 }
 

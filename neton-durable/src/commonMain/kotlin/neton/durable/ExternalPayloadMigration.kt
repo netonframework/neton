@@ -86,6 +86,19 @@ class ExternalPayloadMigration(
         }
     }
 
+    /** Check the original target before copying. A committed replay never reads either object store.
+     * Concurrent misses can still stage separate attempts; only the winning batch binds its object.
+     */
+    suspend fun copyOrRecover(authority: MigrationAuthority, batch: MigrationBatch, payload: MigrationPayloadSource,
+        readerToken: String, records: List<MigrationSourceRecord> = emptyList(),
+        apply: suspend DbContext.(MigrationPayloadBinding, List<MigrationRecordMapping>) -> Unit,
+    ): MigrationBatchReceipt {
+        val snapshot = records.toList()
+        require(uuid.matches(readerToken))
+        return recover(authority, batch, payload, snapshot, requireCurrentCursor = true)
+            ?: commit(authority, batch, prepare(payload, readerToken), snapshot, apply)
+    }
+
     /**
      * Recover a committed receipt by its original logical input before preparing another attempt.
      * Reads only the target database; neither store nor the source catalog is consulted. A successful
@@ -94,15 +107,20 @@ class ExternalPayloadMigration(
      * controller can recover while frozen (with a live lease) or after target activation.
      */
     suspend fun recover(authority: MigrationAuthority, batch: MigrationBatch, payload: MigrationPayloadSource,
-        records: List<MigrationSourceRecord> = emptyList()): MigrationBatchReceipt? {
+        records: List<MigrationSourceRecord> = emptyList()): MigrationBatchReceipt? =
+        recover(authority, batch, payload, records.toList(), requireCurrentCursor = false)
+
+    private suspend fun recover(authority: MigrationAuthority, batch: MigrationBatch, payload: MigrationPayloadSource,
+        records: List<MigrationSourceRecord>, requireCurrentCursor: Boolean): MigrationBatchReceipt? {
         target.outsideTransaction()
         require(authority.migration.length in 1..128 && hash(authority.planDigest) &&
             authority.controllerToken.length in 1..128 && batch.id.length in 1..128 &&
             batch.cursor >= 0 && batch.nextCursor > batch.cursor && batch.expectedVersion in 0..<Long.MAX_VALUE)
-        val digest = logicalDigest(batch, payload, records.toList())
+        val digest = logicalDigest(batch, payload, records)
         // One snapshot observes the control row, committed receipt and immutable binding together.
         val row = targetDb.fetchAll("""
-            SELECT b.request_digest,b.cursor_before,b.cursor_after,b.manifest_version,b.receipt_id::text AS receipt,
+            SELECT c.phase,c.cursor_pos,c.manifest_version AS current_version,
+                b.request_digest,b.cursor_before,b.cursor_after,b.manifest_version,b.receipt_id::text AS receipt,
                 p.slot,p.tenant,p.object_key::text AS object_key,p.digest,p.size_bytes
             FROM nd_migration_control c
             LEFT JOIN nd_migration_cutover cutover USING (resource_id,migration_id)
@@ -112,10 +130,16 @@ class ExternalPayloadMigration(
                 AND c.plan_digest=:plan AND c.controller_token=:controller
                 AND (c.phase='ACTIVATED' OR (c.phase='FROZEN' AND c.controller_until>statement_timestamp()))
                 AND cutover.source_resource IS DISTINCT FROM c.resource_id
+                AND $migrationRestoreOpen
         """.trimIndent(), mapOf("resource" to targetResource, "migration" to authority.migration,
             "plan" to authority.planDigest, "controller" to authority.controllerToken, "batch" to batch.id))
             .singleOrNull() ?: throw MigrationBatchConflict()
-        val receipt = row.stringOrNull("receipt") ?: return null
+        val receipt = row.stringOrNull("receipt")
+        if (receipt == null) {
+            if (requireCurrentCursor && (row.string("phase") != "FROZEN" || row.long("cursor_pos") != batch.cursor ||
+                    row.long("current_version") != batch.expectedVersion)) throw MigrationBatchConflict()
+            return null
+        }
         if (row.string("request_digest") != digest || row.long("cursor_before") != batch.cursor ||
             row.long("cursor_after") != batch.nextCursor || row.long("manifest_version") != batch.expectedVersion + 1 ||
             row.stringOrNull("slot") != payload.slot || row.stringOrNull("tenant") != targetTenant ||
