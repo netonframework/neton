@@ -40,6 +40,7 @@ import neton.storage.SourceConfig
 import neton.storage.StorageOperatorFactory
 import neton.storage.StorageNotFoundException
 import neton.storage.WriteOptions
+import neton.storage.s3.S3CompletedPart
 import neton.storage.s3.S3MultipartStorage
 
 internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: DbContext, auto: Boolean,
@@ -151,7 +152,8 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
                     }
                 for (op in listOf("begin", "put", "managed-put", "stage", "attach", "detach", "read", "renew-read",
                     "reference-bridge-check", "read-in-transaction", "prepare-read", "prepare-read-short", "read-prepared", "collect", "sweep",
-                    "multipart-begin", "multipart-part", "multipart-abort")) post("/payload/$op") { ctx ->
+                    "multipart-begin", "multipart-part", "multipart-complete", "multipart-abort",
+                    "multipart-abort-expired", "multipart-collect")) post("/payload/$op") { ctx ->
                     if (ctx.request.headers["Authorization"] != auth) {
                         ctx.response.status = HttpStatus.UNAUTHORIZED
                         ctx.response.text("unauthorized")
@@ -162,7 +164,11 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
                             "multipart-begin" -> multipart?.begin("owner", 60_000, 60_000)?.let { "${it.key}|${it.token}" }
                             "multipart-part" -> multipart?.putPart("owner", PayloadUpload(key, fields[1]), 1,
                                 fields[2].encodeToByteArray())?.etag
+                            "multipart-complete" -> if (multipart?.complete("owner", PayloadUpload(key, fields[1]),
+                                    listOf(S3CompletedPart(1, fields[2]))) == true) "COMPLETED" else null
                             "multipart-abort" -> if (multipart?.abort("owner", PayloadUpload(key, fields[1])) == true) "ABORTED" else null
+                            "multipart-abort-expired" -> multipart?.abortExpiredBatch(10)?.toString()
+                            "multipart-collect" -> if (multipart?.collect(key) == true) "COLLECTED" else null
                             "begin" -> if (drainEnabled && key != "managed") null
                             else catalog.begin(60_000, 60_000, managed = key == "managed").let { "${it.key}|${it.token}" }
                             "put" -> if (!drainEnabled && db.fetchAll("SELECT 1 FROM nd_payload WHERE tenant='local' AND upload_phase='LEGACY' AND object_key=CAST(:key AS uuid)",
@@ -252,9 +258,10 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
                         catch (_: PayloadReferencePaused) { null }
                         catch (_: DurableStoragePaused) {
                             val phase = when (op) {
-                                "collect", "sweep" -> "COLLECTION"
+                                "collect", "sweep", "multipart-collect" -> "COLLECTION"
                                 "read", "renew-read", "prepare-read", "prepare-read-short", "read-prepared" -> "READER"
-                                "begin", "managed-put", "stage", "multipart-begin", "multipart-part", "multipart-abort" -> "UPLOAD"
+                                "begin", "managed-put", "stage", "multipart-begin", "multipart-part", "multipart-complete",
+                                "multipart-abort", "multipart-abort-expired" -> "UPLOAD"
                                 else -> "REFERENCE"
                             }
                             println("PAYLOAD_${phase}_STORAGE_PAUSED reason=DISK_FULL")

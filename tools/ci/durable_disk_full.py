@@ -491,7 +491,8 @@ def run_multipart_upload(binary, mount, tablespace, pg_log):
         for migration in ("V038__payload_external_upload_closure.sql", "V040__payload_multipart_fence.sql",
                           "V041__payload_multipart_part_receipts.sql"):
             sql((ROOT / "neton-durable/sql/postgresql" / migration).read_text())
-        markers = ("reserve", "create_receipt", "part_claim", "part_receipt")
+        markers = ("reserve", "create_receipt", "part_claim", "part_receipt",
+                   "complete_claim", "complete_receipt", "abort_claim", "abort_receipt")
         for name in markers:
             sql(f"CREATE TABLE fixture_multipart_{name}(key uuid NOT NULL);")
         sql("""
@@ -505,6 +506,14 @@ def run_multipart_upload(binary, mount, tablespace, pg_log):
                     INSERT INTO fixture_multipart_part_claim VALUES (NEW.object_key);
                 ELSIF OLD.multipart_step='PART' AND NEW.multipart_step='OPEN' THEN
                     INSERT INTO fixture_multipart_part_receipt VALUES (NEW.object_key);
+                ELSIF NEW.multipart_step='COMPLETING' THEN
+                    INSERT INTO fixture_multipart_complete_claim VALUES (NEW.object_key);
+                ELSIF NEW.multipart_step='COMPLETE' THEN
+                    INSERT INTO fixture_multipart_complete_receipt VALUES (NEW.object_key);
+                ELSIF NEW.multipart_step='ABORTING' THEN
+                    INSERT INTO fixture_multipart_abort_claim VALUES (NEW.object_key);
+                ELSIF NEW.multipart_step='ABORTED' THEN
+                    INSERT INTO fixture_multipart_abort_receipt VALUES (NEW.object_key);
                 END IF;
                 RETURN NEW;
             END $$;
@@ -566,11 +575,65 @@ def run_multipart_upload(binary, mount, tablespace, pg_log):
         expect(sql(state, key=key), "PART|{}")
         parts = listing("list-parts", "Parts", *remote)
         expect([part["PartNumber"] for part in parts], [1])
+
+        def begin():
+            status, body = call("begin")
+            expect(status, 200)
+            handle = body.decode()
+            object_key, _ = handle.split("|")
+            identity = sql("SELECT multipart_id FROM nd_payload WHERE object_key=:'key';", key=object_key)
+            return handle, object_key, ("--key", object_key, "--upload-id", identity)
+
+        def probe_missing(operation, error, *arguments):
+            response = object_store.aws(operation, *arguments)
+            assert response.returncode != 0 and error in response.stderr, response.stderr
+
+        complete, complete_key, complete_remote = begin()
+        status, etag = call("part", f"{complete}|complete-once")
+        expect(status, 200)
+        complete_args = f"{complete}|{etag.decode()}"
+        phase = "SELECT multipart_step,upload_phase,cleanup_final FROM nd_payload WHERE object_key=:'key';"
+        exhaust("complete_claim", "complete", complete_args)
+        expect(sql(phase, key=complete_key), "OPEN|EXTERNAL_CLAIMED|f")
+        expect([part["PartNumber"] for part in listing("list-parts", "Parts", *complete_remote)], [1])
+        probe_missing("head-object", "404", "--key", complete_key)
+        exhaust("complete_receipt", "complete", complete_args)
+        expect(sql(phase, key=complete_key), "COMPLETING|EXTERNAL_CLAIMED|f")
+        probe_missing("list-parts", "NoSuchUpload", *complete_remote)
+        output = object_store.directory / "completed"
+        object_store.aws("get-object", "--key", complete_key, str(output), check=True)
+        expect(output.read_bytes(), b"complete-once")
+
+        abort, abort_key, abort_remote = begin()
+        exhaust("abort_claim", "abort", abort)
+        expect(sql(phase, key=abort_key), "OPEN|EXTERNAL_CLAIMED|f")
+        expect(listing("list-parts", "Parts", *abort_remote), [])
+        exhaust("abort_receipt", "abort", abort)
+        expect(sql(phase, key=abort_key), "ABORTING|EXTERNAL_CLAIMED|f")
+        probe_missing("list-parts", "NoSuchUpload", *abort_remote)
+
+        # Expire the unresolved uploads without waiting for a clock or stopping
+        # the janitor; include a healthy OPEN upload to prove the sweep runs.
+        _, control_key, control_remote = begin()
+        sql("UPDATE nd_payload SET upload_until=clock_timestamp()-interval '2 seconds',"
+            "retain_until=clock_timestamp()-interval '1 second';")
         stop(service)
         _, port = start(stack, binary, "payload", uri, auth, payload=config)
         expect(call("part", f"{key}|{token}|different"), (409, b"REFUSED"))
         expect(call("abort", f"{key}|{token}"), (409, b"REFUSED"))
+        expect(call("complete", complete_args), (409, b"REFUSED"))
+        expect(call("abort", abort), (409, b"REFUSED"))
+        expect(call("abort-expired"), (200, b"1"))
+        expect(call("abort-expired"), (200, b"0"))
+        probe_missing("list-parts", "NoSuchUpload", *control_remote)
+        expect(call("collect", control_key), (200, b"COLLECTED"))
+        for target in (stranded, key, complete_key, abort_key):
+            expect(call("collect", target), (409, b"REFUSED"))
         expect(sql(state, key=key), "PART|{}")
+        expect(sql(phase, key=complete_key), "COMPLETING|EXTERNAL_CLAIMED|f")
+        expect(sql(phase, key=abort_key), "ABORTING|EXTERNAL_CLAIMED|f")
+        object_store.aws("get-object", "--key", complete_key, str(output), check=True)
+        expect(output.read_bytes(), b"complete-once")
         expect(listing("list-parts", "Parts", *remote), parts)
         print("DC-18/DC-38 multipart disk-full PASS: admission fences MinIO; unknown receipts survive restart without replay")
 
