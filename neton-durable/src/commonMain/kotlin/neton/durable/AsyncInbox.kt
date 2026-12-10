@@ -53,6 +53,13 @@ class AsyncInbox(private val db: DbContext, private val scope: InboxScope,
      * Supply [rejectionLeaseMillis] when the effect can throw [AsyncInboxRejected]. Cancel and join before closing the pool.
      */
     suspend fun runWorker(pollMillis: Long = 50, rejectionLeaseMillis: Long? = null,
+        onWorkerFailure: () -> Unit = {}, effect: suspend DbContext.(DeliveryIdentity, String) -> String) =
+        runWorker(pollMillis, rejectionLeaseMillis, onStoragePaused = onWorkerFailure,
+            onWorkerFailure = onWorkerFailure, effect = effect)
+
+    /** Report storage exhaustion separately from other failures. Both observers must be nonblocking. */
+    suspend fun runWorker(pollMillis: Long = 50, rejectionLeaseMillis: Long? = null,
+        onStoragePaused: () -> Unit,
         onWorkerFailure: () -> Unit = {}, effect: suspend DbContext.(DeliveryIdentity, String) -> String) {
         db.requireStandaloneInbox()
         require(pollMillis in 10..5_000 && (rejectionLeaseMillis == null || rejectionLeaseMillis in 1..60_000))
@@ -66,8 +73,8 @@ class AsyncInbox(private val db: DbContext, private val scope: InboxScope,
                 if (!processed) delay(pollMillis)
             } catch (cancelled: CancellationException) {
                 throw cancelled
-            } catch (_: Exception) {
-                reportWorkerFailure(onWorkerFailure)
+            } catch (failure: Exception) {
+                reportWorkerFailure(if (failure is DurableStoragePaused) onStoragePaused else onWorkerFailure)
                 delay(backoff)
                 backoff = (backoff * 2).coerceAtMost(5_000L)
             }

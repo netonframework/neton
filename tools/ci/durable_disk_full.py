@@ -25,7 +25,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
-from durable_dc03 import database, expect, request, start, stop
+from durable_dc03 import ROOT, database, expect, request, start, stop
+from durable_outbox_copy import wait_for
 from saga_recovery_capacity import process_log
 
 
@@ -137,7 +138,6 @@ def fill_image(mount, filler, page_size):
 def run_receiver(binary, work, mount, tablespace, pg_log):
     with ExitStack() as stack:
         uri, sql = stack.enter_context(database("receiver"))
-        sql("CREATE TABLESPACE " + TABLESPACE + " LOCATION :'path';", path=tablespace)
         sql("""
             ALTER TABLE ledger ADD COLUMN padding text;
             ALTER TABLE ledger ALTER COLUMN padding SET STORAGE PLAIN;
@@ -288,6 +288,72 @@ def run_receiver(binary, work, mount, tablespace, pg_log):
         expect(sql("SELECT count(*) FROM nd_dc03_inbox;"), "1")
 
 
+def run_result(binary, mount, tablespace, pg_log):
+    with ExitStack() as stack:
+        sender_uri, sender = stack.enter_context(database("outbox"))
+        receiver_uri, receiver = stack.enter_context(database("receiver"))
+        for migration in ("V032__async_result_outbox.sql", "V033__async_result_failure.sql",
+                          "V037__callback_inbox_trace.sql"):
+            receiver((ROOT / "neton-durable/sql/postgresql" / migration).read_text())
+        receiver("""
+            CREATE TABLE receipt_gate(id integer PRIMARY KEY);
+            INSERT INTO receipt_gate VALUES (1);
+            ALTER TABLE nd_async_result_outbox SET TABLESPACE dc18_disk;
+            CHECKPOINT;
+        """)
+        relation, size, block = receiver("""
+            SELECT pg_relation_filepath('nd_async_result_outbox'),pg_relation_size('nd_async_result_outbox'),
+                current_setting('block_size');
+        """).split("|")
+        heap = (Path(receiver("SHOW data_directory")) / relation).resolve(strict=True)
+        assert heap.is_relative_to(tablespace) and heap.stat().st_dev == mount.stat().st_dev
+        expect(int(size), 0)
+        auth, push = secrets.token_hex(32), secrets.token_hex(32)
+        expiry = int(receiver("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint+600;"))
+        identity = dict(protocolVersion=1, namespace="dc03", tenant="local", source="orders", target="ledger",
+                        messageId="disk-result", invocationId="disk-result",
+                        requestDigest=hashlib.sha256(b"credit:v1:7").hexdigest())
+        with patch.dict(os.environ, {"DC03_RESULT_PEER_LEDGER": "http://127.0.0.1:1",
+                                     "DC03_RESULT_PEER_AUDIT": "http://127.0.0.1:1",
+                                     "DC03_RESULT_PUSH_TOKEN_LEDGER": push}):
+            _, sender_port = start(stack, binary, "outbox", sender_uri, auth)
+        plan = json.dumps(dict(key="disk-result", retentionUntil=expiry + 600,
+                               targets=[dict(identity=identity, acceptUntil=expiry)]))
+        status, operation = request(sender_port, "/outbox/results/register", plan, auth)
+        expect(status, 200)
+        with patch.dict(os.environ, {
+            "DC03_ASYNC_RESULT_URL": f"http://127.0.0.1:{sender_port}/outbox/results/observe",
+            "DC03_ASYNC_RESULT_TOKEN": push, "DC03_ASYNC_RESULT_OPERATION": operation.decode(),
+            "DC03_ASYNC_RESULT_DEADLINE": str(expiry + 600),
+        }):
+            worker, receiver_port = start(stack, binary, "receiver", receiver_uri, auth, async_inbox=True)
+        fill = mount / "dc18-enospc-result"
+        fill_image(mount, fill, int(block))
+        offset = pg_log.stat().st_size
+        envelope = json.dumps(dict(identity=identity, amount=7, expiresAt=expiry))
+        status, receipt_body = request(receiver_port, "/async/accept", envelope, auth)
+        expect(status, 202)
+        receipt = json.loads(receipt_body)["receiptId"]
+        wait_for(lambda: process_log(worker.pid), lambda log: "ASYNC_INBOX_STORAGE_PAUSED reason=DISK_FULL" in log,
+                 "background Inbox reports physical RESULT exhaustion")
+        with pg_log.open("rb") as log:
+            log.seek(offset)
+            errors = log.read().decode(errors="replace")
+        assert any("53100:" in line and relation in line and "No space left on device" in line
+                   for line in errors.splitlines()), errors
+        expect(request(receiver_port, "/async/accept", envelope, auth), (202, receipt_body))
+        expect(receiver("SELECT balance,applies FROM ledger;"), "0|0")
+        expect(receiver("SELECT count(*) FROM nd_async_result_outbox;"), "0")
+        expect(sender("SELECT count(*) FROM nd_remote_result;"), "0")
+        fill.unlink()
+        wait_for(lambda: receiver("SELECT receipt_id,state,attempts FROM nd_async_result_outbox;"),
+                 lambda value: value == f"{receipt}|CONFIRMED|1", "original RESULT settles without re-acceptance")
+        expect(sender("SELECT receipt_id,state FROM nd_remote_result;"), f"{receipt}|SUCCEEDED")
+        expect(receiver("SELECT balance,applies FROM ledger;"), "7|1")
+        expect(receiver("SELECT count(*) FROM nd_async_inbox;"), "1")
+        print("DC-18 RESULT disk-full PASS: background pause leaves RECEIVED; same worker commits and confirms once")
+
+
 def run(binary):
     if not __debug__:
         raise RuntimeError("run this acceptance without Python -O")
@@ -297,7 +363,10 @@ def run(binary):
         work = Path(tempfile.mkdtemp(prefix="neton-dc18-pg-")).resolve()
         try:
             with scratch_postgres(work) as pg_log:
+                with database("receiver") as (_, admin):
+                    admin("CREATE TABLESPACE " + TABLESPACE + " LOCATION :'path';", path=tablespace)
                 run_receiver(binary, work, mount, tablespace, pg_log)
+                run_result(binary, mount, tablespace, pg_log)
         finally:
             if (work / "pgdata/postmaster.pid").exists():
                 raise RuntimeError(f"scratch PostgreSQL did not stop; preserved fixture at {work}")

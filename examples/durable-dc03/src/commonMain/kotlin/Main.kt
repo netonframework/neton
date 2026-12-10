@@ -309,6 +309,7 @@ fun main(args: Array<String>) {
                         "credited:$amount"
                     }
                     async.runWorker(rejectionLeaseMillis = if (rejectFixture) 30_000 else null,
+                        onStoragePaused = { println("ASYNC_INBOX_STORAGE_PAUSED reason=DISK_FULL") },
                         onWorkerFailure = { println("ASYNC_INBOX_WORKER_PAUSED") }, effect = handler)
                 }
                 if (resultQueue != null && resultTransport != null) {
