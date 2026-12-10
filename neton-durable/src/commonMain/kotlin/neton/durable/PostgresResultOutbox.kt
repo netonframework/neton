@@ -206,7 +206,8 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
                         OR (state='LEASED' AND lease_until<=clock_timestamp()))
                     ORDER BY next_attempt_at,receipt_id LIMIT 1 FOR UPDATE SKIP LOCKED
                 ) UPDATE nd_async_result_outbox o SET state='LEASED',lease_token=gen_random_uuid(),
-                    lease_until=clock_timestamp()+interval '10 seconds',attempts=o.attempts+1
+                    lease_until=LEAST(clock_timestamp()+interval '10 seconds',to_timestamp(o.send_until)),
+                    attempts=o.attempts+1
                 FROM due JOIN nd_async_inbox i USING (receipt_id) WHERE o.receipt_id=due.receipt_id
                 RETURNING o.receipt_id::text AS id,o.lease_token::text AS token,o.wire,o.attempts,
                     i.receiver_trace_id,i.receiver_parent_span_id
@@ -245,7 +246,7 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
                                       WHEN send_until<=extract(epoch FROM statement_timestamp()) THEN 'DEADLINE_ELAPSED'
                                       WHEN attempts>=8 THEN 'ATTEMPTS_EXHAUSTED' ELSE 'UNCONFIRMED' END,
                     next_attempt_at=clock_timestamp()+CAST(:retry AS bigint)*interval '1 millisecond'
-                WHERE $owned AND lease_until>clock_timestamp()
+                WHERE $owned AND LEAST(lease_until,to_timestamp(send_until))>clock_timestamp()
                 RETURNING state
             """.trimIndent(), key + mapOf("confirmed" to confirmed, "retry" to Random.nextLong(ceiling / 2, ceiling + 1)))
                 .singleOrNull()?.string("state")

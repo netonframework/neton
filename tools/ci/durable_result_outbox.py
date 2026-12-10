@@ -19,7 +19,7 @@ from saga_recovery_capacity import process_log
 
 
 def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callback=False, cancel=False, gate_timeout=False,
-        settle_wait=False, pending_reserve=False):
+        settle_wait=False, pending_reserve=False, send_cutoff=False):
     trace = callback and (migrate or cancel)
     original_trace_id = "1" * 32
     original_trace = f"00-{original_trace_id}-{'2' * 16}-00" if trace else None
@@ -97,7 +97,7 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                     expect(status, 200)
                     expect(json.loads(acknowledgment), dict(protocolVersion=1, result=json.loads(raw)))
                     observations.put(raw)
-                    if settle_wait:
+                    if settle_wait or send_cutoff:
                         release = wake if attempt == 1 else second_ack
                         assert release.wait(8), "settlement test did not release its ACK"
                     elif attempt == 1 and not (capacity or gate_timeout):
@@ -200,6 +200,16 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                 END $$;
                 CREATE TRIGGER witness_capacity_attempt BEFORE UPDATE ON ledger
                     FOR EACH ROW EXECUTE FUNCTION witness_capacity_attempt();
+            """)
+        if send_cutoff:
+            receiver_sql("""
+                CREATE FUNCTION fixture_result_send_cutoff() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    NEW.send_until := floor(extract(epoch FROM clock_timestamp()))::bigint + 5;
+                    RETURN NEW;
+                END $$;
+                CREATE TRIGGER fixture_result_send_cutoff BEFORE INSERT ON nd_async_result_outbox
+                    FOR EACH ROW EXECUTE FUNCTION fixture_result_send_cutoff();
             """)
         receiver, port = boot()
         accept_path = "/command/accept" if callback else "/async/accept"
@@ -370,6 +380,21 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
         if not callback:
             expect_summary(port, leased=1)
         expect(sender_sql("SELECT receipt_id,state FROM nd_remote_result;"), f"{receipt}|SUCCEEDED")
+        if send_cutoff:
+            with _hold_fixture_lock(receiver_sql, "SELECT pg_backend_pid() FROM nd_async_result_outbox FOR UPDATE;",
+                                    "RESULT cutoff settlement row") as blocked:
+                wake.set()
+                blocked(1)
+                expect(receiver_sql("SELECT to_timestamp(send_until)>clock_timestamp() FROM nd_async_result_outbox;"), "t")
+                receiver_sql("SELECT pg_sleep_until(to_timestamp(send_until)+interval '1 millisecond') "
+                             "FROM nd_async_result_outbox;")
+            wait_for(lambda: receiver_sql("SELECT state,attempts,last_failure FROM nd_async_result_outbox;"),
+                     lambda state: state == "NEEDS_ATTENTION|1|DEADLINE_ELAPSED", "expired RESULT is not confirmed")
+            expect(receiver_sql("SELECT balance,applies FROM ledger;"), "7|1")
+            expect(sender_sql("SELECT count(*) FROM nd_remote_result;"), "1")
+            expect(len(wires), 1)
+            print("DC-05/DC-23 RESULT cutoff PASS: matching ACK waited beyond send cutoff; no local confirmation or resend")
+            return
         if settle_wait:
             with _hold_fixture_lock(receiver_sql, "SELECT pg_backend_pid() FROM nd_async_result_outbox FOR UPDATE;",
                                     "RESULT settlement row") as blocked:
@@ -569,6 +594,7 @@ if __name__ == "__main__":
     run(binary, capacity=4096, callback=True)
     run(binary, gate_timeout=True)
     run(binary, settle_wait=True)
+    run(binary, send_cutoff=True)
     run(binary, callback=True)
     run(binary, callback=True, cancel=True)
     run(binary, migrate=True, callback=True)

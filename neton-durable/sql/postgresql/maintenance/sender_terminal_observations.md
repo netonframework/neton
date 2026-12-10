@@ -39,7 +39,10 @@ For automatic receiver delivery, apply V032, V033 and V037 and enlist `PostgresR
 from the terminal sink. Its lifecycle-owned worker sends the original RESULT
 only to the configured peer, using one live lease per scope. Unknown replies
 retain the original wire identity; retries back off and stop at eight attempts
-or the configured absolute send deadline, leaving `NEEDS_ATTENTION`. A scope
+or the configured absolute send deadline, leaving `NEEDS_ATTENTION`. No
+claim extends past that deadline: a matching ACK that cannot settle under its
+original lease does not mark the local queue confirmed. The peer's durable
+outcome is independent of that local state. A scope
 can keep 4096 rows, at most 256 unconfirmed; unavailable capacity rolls back the
 terminal transaction rather than dropping the intent. The host still owns
 admission, alerting and retention. The latest failure classification is saved

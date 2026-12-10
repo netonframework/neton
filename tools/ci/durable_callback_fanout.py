@@ -14,7 +14,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
-from durable_dc03 import ROOT, _hold_fixture_lock, database, expect, request, start, stop
+from durable_dc03 import ROOT, _hold_fixture_lock, database, expect, hold_table, request, start, stop
 from durable_outbox_backup import PREPARE, QUARANTINE
 from durable_outbox_copy import wait_for
 from durable_query_command import cutover_single_plan
@@ -116,14 +116,31 @@ def run(binary):
             _, worker = start(stack, binary, "outbox", sender_db, auth)
         request_body = json.dumps(dict(operationId=op.decode(), commands=commands))
         audit_sql = receivers["audit"][1]
-        with _hold_fixture_lock(audit_sql, """
-            SELECT pg_backend_pid() FROM pg_advisory_xact_lock(hashtextextended(jsonb_build_array(
-                'neton-result-outbox-v1','dc03','local','orders','audit')::text,0));
-        """.strip(), "CALLBACK rejection RESULT queue gate") as blocked:
+        audit_sql("""
+            CREATE TABLE result_gate(id integer PRIMARY KEY);
+            INSERT INTO result_gate VALUES(1);
+            CREATE FUNCTION wait_before_audit_rejection() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                PERFORM id FROM result_gate WHERE id=1 FOR UPDATE;
+                RETURN NEW;
+            END $$;
+            CREATE TRIGGER wait_before_audit_rejection BEFORE UPDATE ON ledger
+                FOR EACH ROW EXECUTE FUNCTION wait_before_audit_rejection();
+        """)
+        with ExitStack() as effect:
+            effect_blocked = effect.enter_context(hold_table(audit_sql, "result_gate"))
             expect(request(worker, "/outbox/callback-commands", request_body, auth), (200, op))
-            blocked(1)
+            effect_blocked(1)
             expect(audit_sql("SELECT owner_token IS NOT NULL,rejection IS NULL FROM nd_async_inbox;"), "t|t")
-            expect(audit_sql("SELECT count(*) FROM nd_async_result_outbox;"), "0")
+            with _hold_fixture_lock(audit_sql, """
+                SELECT pg_backend_pid() FROM pg_advisory_xact_lock(hashtextextended(jsonb_build_array(
+                    'neton-result-outbox-v1','dc03','local','orders','audit')::text,0));
+            """.strip(), "CALLBACK rejection RESULT queue gate") as blocked:
+                # Admission and the claim are already committed; contend only with rejection settlement.
+                effect.close()
+                blocked(1)
+                expect(audit_sql("SELECT owner_token IS NOT NULL,rejection IS NULL FROM nd_async_inbox;"), "t|t")
+                expect(audit_sql("SELECT count(*) FROM nd_async_result_outbox;"), "0")
         audit_wire = audit_waiting.get(timeout=12)
         wait_for(lambda: sender_sql("SELECT target_id,state FROM nd_remote_result;"),
                  lambda value: value == "ledger|SUCCEEDED", "ledger settles while audit callback is held")
