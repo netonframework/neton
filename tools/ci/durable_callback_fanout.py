@@ -15,7 +15,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from durable_dc03 import ROOT, _hold_fixture_lock, database, expect, request, start, stop
-from durable_outbox_backup import QUARANTINE
+from durable_outbox_backup import PREPARE, QUARANTINE
 from durable_outbox_copy import wait_for
 from durable_query_command import cutover_single_plan
 from saga_recovery_capacity import process_log
@@ -163,7 +163,8 @@ def verify_sender_cutover(binary, restore=False):
                           "V037__callback_inbox_trace.sql"):
             dst((ROOT / "neton-durable/sql/postgresql" / migration).read_text())
         target_binding = ("callback-standby", 2)
-        tgt("UPDATE nd_outbox_writer SET resource_id=:'id',generation=2,writable=false;", id=target_binding[0])
+        if not restore:
+            tgt("UPDATE nd_outbox_writer SET resource_id=:'id',generation=2,writable=false;", id=target_binding[0])
         auth, push_auth = secrets.token_hex(32), secrets.token_hex(32)
         base_env = {"DC03_CALLBACK_COMMAND_ENQUEUE": "1", "DC03_COMMAND_SCOPE": "dc03",
                     "DC03_RESULT_PEER_LEDGER": "http://127.0.0.1:1", "DC03_RESULT_PEER_AUDIT": "http://127.0.0.1:1",
@@ -275,7 +276,7 @@ def verify_sender_cutover(binary, restore=False):
                             "--file", restore_sql, archive], check=True)
             subprocess.run(["psql", "-Xq", "-v", "ON_ERROR_STOP=1", "-v", "restored_generation=2",
                             "-v", "restored_resource=outbox-fixture", "--single-transaction",
-                            "-d", target, "-f", restore_sql, "-f", QUARANTINE], check=True)
+                            "-d", target, "-f", PREPARE, "-f", restore_sql, "-f", QUARANTINE], check=True)
             expect(tgt(snapshot_sql), snapshot)
             expect(tgt("SELECT generation,writable FROM nd_outbox_writer;"), "2|f")
             rollbacks = "SELECT xact_rollback FROM pg_stat_database WHERE datname=current_database();"

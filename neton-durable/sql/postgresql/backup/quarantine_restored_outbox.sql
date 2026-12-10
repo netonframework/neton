@@ -1,22 +1,20 @@
 -- DC-21 explicit quarantine. This is a restore step, not a normal schema migration.
--- Keep the target isolated from application workers during restore. Run after the
--- database dump SQL in the same psql --single-transaction -v ON_ERROR_STOP=1 invocation.
+-- Keep the target isolated from application workers. Run after the preparation
+-- and archive in the same psql --single-transaction -v ON_ERROR_STOP=1 invocation.
 -- Pass -v restored_resource=RESOURCE and -v restored_generation=VALUE from the same independent reservation.
 -- Use a maintenance role distinct from the application role; the latter must not be
 -- able to remove/disable triggers or replace the restored writer table.
 -- Do not use this step on the live primary. It does not fence a different database.
 \set ON_ERROR_STOP on
 LOCK TABLE public.nd_outbox_writer IN ACCESS EXCLUSIVE MODE NOWAIT;
-\if :{?restored_generation}
-SELECT set_config('neton.restored_writer_generation', :'restored_generation', true);
-\else
-DO $$ BEGIN RAISE EXCEPTION 'Missing restored_generation psql variable'; END; $$;
-\endif
-\if :{?restored_resource}
-SELECT set_config('neton.restored_writer_resource', :'restored_resource', true);
-\else
-DO $$ BEGIN RAISE EXCEPTION 'Missing restored_resource psql variable'; END; $$;
-\endif
+
+DO $$
+BEGIN
+    IF current_setting('neton.restored_outbox_prepared_tx', true) IS DISTINCT FROM pg_current_xact_id()::text THEN
+        RAISE EXCEPTION 'Outbox restore must be prepared before applying the archive in this transaction';
+    END IF;
+END;
+$$;
 
 DO $$
 DECLARE

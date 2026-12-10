@@ -18,6 +18,7 @@ from saga_recovery_capacity import process_log
 
 
 QUARANTINE = ROOT / "neton-durable/sql/postgresql/backup/quarantine_restored_outbox.sql"
+PREPARE = QUARANTINE.with_name("prepare_outbox_restore.sql")
 ENVELOPE = """SELECT row_to_json(o)::text FROM (
     SELECT message_id, namespace, tenant, caller_scope, operation_id, destination, target_id,
            subscription_version, operation_type, schema_version, kind, reply_mode, payload,
@@ -63,19 +64,24 @@ def run(binary):
         subprocess.run(["pg_restore", "--clean", "--if-exists", "--no-owner", "--no-privileges",
                         "--file", restore_sql, backup], check=True)
         restore = ["psql", "-Xq", "-v", "ON_ERROR_STOP=1", "-v", "restored_generation=2", "--single-transaction",
-                   "-d", restored_uri, "-f", restore_sql]
-        restored("UPDATE nd_outbox_writer SET resource_id='before-restore',generation=90,writable=false;")
+                   "-d", restored_uri, "-f", PREPARE, "-f", restore_sql]
+        restored("UPDATE nd_outbox_writer SET writable=false;")
         for config, reason in (([], "Missing restored_resource psql variable"),
                                (["-v", "restored_resource=another-writer"], "resource does not match reservation")):
             rejected = subprocess.run(restore + config + ["-f", QUARANTINE], capture_output=True, text=True)
             assert rejected.returncode and reason in rejected.stderr, rejected.stderr
-            expect(restored("SELECT resource_id,generation,writable FROM nd_outbox_writer;"), "before-restore|90|f")
+            expect(restored("SELECT resource_id,generation,writable FROM nd_outbox_writer;"), "outbox-fixture|1|f")
             expect(restored("SELECT count(*) FROM nd_outbox;"), "0")
+        unprepared = subprocess.run(["psql", "-Xq", "-v", "ON_ERROR_STOP=1", "--single-transaction",
+                                     "-d", restored_uri, "-f", restore_sql, "-f", QUARANTINE],
+                                    capture_output=True, text=True)
+        assert unprepared.returncode and "restore must be prepared" in unprepared.stderr, unprepared.stderr
+        expect(restored("SELECT count(*) FROM nd_outbox;"), "0")
         restore += ["-v", "restored_resource=outbox-fixture"]
         failed = subprocess.run(restore + ["-c", "DELETE FROM public.nd_outbox_writer", "-f", QUARANTINE],
                                 capture_output=True, text=True)
         assert failed.returncode and "Missing restored Outbox writer binding" in failed.stderr, failed.stderr
-        expect(restored("SELECT resource_id,generation,writable FROM nd_outbox_writer;"), "before-restore|90|f")
+        expect(restored("SELECT resource_id,generation,writable FROM nd_outbox_writer;"), "outbox-fixture|1|f")
         expect(restored("SELECT count(*) FROM nd_outbox;"), "0")
         expect(restored("SELECT to_regprocedure('public.nd_reject_restored_outbox_writer_change()') IS NULL;"), "t")
         subprocess.run(restore + ["-f", QUARANTINE], check=True)
@@ -311,7 +317,7 @@ def run(binary):
                         "--file", sealed_sql, sealed_backup], check=True)
         repeated_uri, repeated = stack.enter_context(database("outbox"))
         repeat_restore = ["psql", "-Xq", "-v", "ON_ERROR_STOP=1", "-v", "restored_resource=outbox-fixture", "--single-transaction",
-                          "-d", repeated_uri, "-f", sealed_sql]
+                          "-d", repeated_uri, "-f", PREPARE, "-f", sealed_sql]
         stale = subprocess.run(repeat_restore + ["-v", "restored_generation=2", "-f", QUARANTINE],
                                capture_output=True, text=True)
         assert stale.returncode and "Restored generation must exceed the archive generation" in stale.stderr, stale.stderr
@@ -334,6 +340,11 @@ def run(binary):
               AND tgname='nd_restored_outbox_quarantine';
         """
         original_seal = repeated(seal_query)
+        stale_target = subprocess.run(repeat_restore + ["-v", "restored_generation=3", "-f", QUARANTINE],
+                                      capture_output=True, text=True)
+        assert stale_target.returncode and "exceed the existing Outbox target generation" in stale_target.stderr, stale_target.stderr
+        expect(repeated(seal_query), original_seal)
+        expect(repeated("SELECT generation,writable FROM nd_outbox_writer;"), "11|f")
         # An accidental standalone invocation must stop at LOCK TABLE. With
         # psql's default error handling it would drop and recreate the live seal.
         standalone = subprocess.run(["psql", "-Xq", "-v", "restored_generation=12",
@@ -343,7 +354,7 @@ def run(binary):
         expect(repeated("SELECT generation,writable FROM nd_outbox_writer;"), "11|f")
         mismatched = subprocess.run(["psql", "-Xq", "-v", "restored_resource=another-writer",
                                      "-v", "restored_generation=12", "--single-transaction",
-                                     "-d", repeated_uri, "-f", QUARANTINE], capture_output=True, text=True)
+                                     "-d", repeated_uri, "-f", PREPARE, "-f", QUARANTINE], capture_output=True, text=True)
         assert mismatched.returncode and "resource does not match reservation" in mismatched.stderr, mismatched.stderr
         expect(repeated(seal_query), original_seal)
         expect(repeated("SELECT generation,writable FROM nd_outbox_writer;"), "11|f")
@@ -352,7 +363,8 @@ def run(binary):
             contended = subprocess.run(["psql", "-Xq", "-v", "VERBOSITY=verbose",
                                        "-v", "restored_resource=outbox-fixture", "-v", "restored_generation=12",
                                        "--single-transaction", "-d", repeated_uri,
-                                       "-c", "CREATE TABLE public.fixture_restore_step(marker integer)", "-f", QUARANTINE],
+                                       "-c", "CREATE TABLE public.fixture_restore_step(marker integer)",
+                                       "-f", PREPARE, "-f", QUARANTINE],
                                       capture_output=True, text=True, timeout=5)
             assert contended.returncode and "55P03" in contended.stderr, contended.stderr
             expect(repeated("SELECT to_regclass('public.fixture_restore_step') IS NULL;"), "t")
@@ -380,7 +392,7 @@ def run(binary):
             expect(len(lookups), 8 if generation == 11 else 7)
         expect(len(set(lookups)), 1)
         expect(empty("SELECT balance,applies FROM ledger;"), "0|0")
-        print("DC-21 sealed archive PASS: renewed fence, original evidence, no replay")
+        print("DC-21 sealed archive PASS: no generation downgrade, original evidence, no replay")
 
 
 if __name__ == "__main__":

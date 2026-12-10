@@ -14,7 +14,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from durable_dc03 import ROOT, _hold_fixture_lock, database, expect, request, start, stop
-from durable_outbox_backup import QUARANTINE
+from durable_outbox_backup import PREPARE, QUARANTINE
 from durable_outbox_copy import wait_for
 from saga_recovery_capacity import process_log
 
@@ -468,7 +468,7 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
                             "--file", script, archive], check=True)
             subprocess.run(["psql", "-Xq", "-v", "ON_ERROR_STOP=1", "-v", "restored_generation=2",
                             "-v", "restored_resource=outbox-fixture", "--single-transaction",
-                            "-d", restored_uri, "-f", script, "-f", QUARANTINE], check=True)
+                            "-d", restored_uri, "-f", PREPARE, "-f", script, "-f", QUARANTINE], check=True)
             expect(restored_sql(snapshot_sql), snapshot)
             expect(restored_sql("SELECT generation,writable FROM nd_outbox_writer;"), "2|f")
 

@@ -2,13 +2,13 @@
 
 A restored sender database does not prove which envelopes were already accepted by its peers.
 Keep the restore target unreachable by workers. Convert a trusted PostgreSQL archive to SQL
-without creating or reconnecting to a database, and execute that SQL and
-`quarantine_restored_outbox.sql` in the same
+without creating or reconnecting to a database. Execute
+`prepare_outbox_restore.sql`, the archive SQL, then `quarantine_restored_outbox.sql` in the same
 `psql --single-transaction -v ON_ERROR_STOP=1 -v restored_resource=RESOURCE -v restored_generation=VALUE`
 invocation against the offline target. Do not use the quarantine script on a live primary.
 The script stops on errors, including a missing transaction, but the command-line
-flag is still required to stop on errors in the preceding archive SQL.
-At the quarantine step, a conflicting writer-table lock fails immediately. Keep the
+flag is still required to stop on errors in the archive SQL.
+Preparation rejects a competing restore or a conflicting writer-table lock immediately. Keep the
 target offline, investigate the conflicting access, and restart from the archive;
 do not retry the seal independently of the restore. The archive SQL itself may
 acquire other locks before the quarantine step.
@@ -19,11 +19,12 @@ This validation does not distinguish two databases with the same writer resource
 the target must still be offline and independently selected. The generation must be newer than every
 previously issued generation for this resource, not just newer than the archive.
 Record the reservation durably and never reuse it for another restore. The script
-requires a value greater than the archive generation, marks the writer not writable,
+requires a value greater than both the existing target and the archive generation,
+refuses an existing target bound to another resource, marks the writer not writable,
 and prevents normal writer changes. Both old and new worker generations must refuse claims. The application
 role must be a separate login that cannot assume the owner or maintenance role, alter
 the table or trigger function, or bypass the trigger. The restore transaction is
-all-or-nothing: a failed quarantine must roll back the restored data as well. If either
+all-or-nothing: a failed quarantine must roll back the restored data as well. If any
 step fails, keep the target offline even if it still contains its prior contents.
 
 An archive made from an already-quarantined database is also supported. The
