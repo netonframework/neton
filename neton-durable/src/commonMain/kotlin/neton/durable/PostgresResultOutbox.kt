@@ -41,6 +41,23 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
 
     private val args = scope.params()
 
+    /** Called after inserting a canonical Inbox row, while both the record and its reservation are uncommitted. */
+    internal suspend fun reserveAccepted(transaction: DbContext, acceptUntil: Long) {
+        check(transaction === db && db.inTransaction()) { "RESULT reservation needs its Inbox transaction" }
+        db.awaitEnqueueGate()
+        val row = db.fetchAll("""
+            SELECT :deadline>extract(epoch FROM clock_timestamp()) AS live,
+              (SELECT count(*) FROM nd_async_inbox WHERE $inboxWhere
+                 AND canonical_message_id IS NULL AND result IS NULL AND rejection IS NULL) AS reserved,
+              count(*) AS recorded,count(*) FILTER (WHERE state<>'CONFIRMED') AS outstanding
+            FROM nd_async_result_outbox WHERE $inboxWhere
+        """.trimIndent(), args + ("deadline" to acceptUntil)).single()
+        if (!row.boolean("live")) throw DeliveryExpired()
+        val pending = row.long("reserved")
+        if (pending + row.long("recorded") > resultQueueLimit || pending + row.long("outstanding") > resultOutstandingLimit)
+            throw ResultOutboxUnavailable()
+    }
+
     /** Enlist from the Async Inbox terminal sink, before its outer transaction commits. */
     suspend fun enqueue(transaction: DbContext, push: SenderResultPush, sendUntil: Long) {
         check(transaction === db) { "RESULT needs its bound owner transaction" }
@@ -55,8 +72,8 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
         val inserted = db.execute("""
             INSERT INTO nd_async_result_outbox(receipt_id,namespace,tenant,source_id,target_id,wire,send_until)
             SELECT CAST(:receipt AS uuid),:ns,:tenant,:src,:dst,:wire,:deadline
-            WHERE (SELECT count(*) FROM nd_async_result_outbox WHERE $inboxWhere) < 4096
-              AND (SELECT count(*) FROM nd_async_result_outbox WHERE $inboxWhere AND state<>'CONFIRMED') < 256
+            WHERE (SELECT count(*) FROM nd_async_result_outbox WHERE $inboxWhere) < $resultQueueLimit
+              AND (SELECT count(*) FROM nd_async_result_outbox WHERE $inboxWhere AND state<>'CONFIRMED') < $resultOutstandingLimit
         """.trimIndent(), args + mapOf("receipt" to receipt.receiptId, "wire" to Json.encodeToString(push), "deadline" to sendUntil))
         if (inserted != 1L) throw ResultOutboxUnavailable()
     }
@@ -237,3 +254,6 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
         return true
     }
 }
+
+private const val resultQueueLimit = 4096L
+private const val resultOutstandingLimit = 256L

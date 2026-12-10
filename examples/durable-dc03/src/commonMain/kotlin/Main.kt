@@ -448,6 +448,9 @@ fun main(args: Array<String>) {
                         } catch (_: DeliveryExpired) {
                             ctx.response.status = HttpStatus.GONE
                             ctx.response.text("EXPIRED")
+                        } catch (_: ResultOutboxUnavailable) {
+                            ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                            ctx.response.text("RESULT_CAPACITY")
                         } catch (_: InboxUnavailable) {
                             ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
                             ctx.response.text("UNKNOWN")

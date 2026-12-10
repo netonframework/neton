@@ -13,13 +13,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
-from durable_dc03 import ROOT, _hold_fixture_lock, database, expect, request, start
+from durable_dc03 import ROOT, _hold_fixture_lock, database, expect, request, start, stop
 from durable_outbox_copy import wait_for
 from saga_recovery_capacity import process_log
 
 
 def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callback=False, cancel=False, gate_timeout=False,
-        settle_wait=False):
+        settle_wait=False, pending_reserve=False):
     trace = callback and (migrate or cancel)
     original_trace_id = "1" * 32
     original_trace = f"00-{original_trace_id}-{'2' * 16}-00" if trace else None
@@ -181,7 +181,14 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                     wire,send_until,next_attempt_at)
                 SELECT receipt_id,namespace,tenant,source_id,target_id,'{}',accept_until,
                        to_timestamp(accept_until) FROM slots;
-            """, slots=capacity)
+            """, slots=capacity - int(pending_reserve))
+            if pending_reserve:
+                receiver_sql("""
+                    INSERT INTO nd_async_inbox(namespace,tenant,source_id,target_id,message_id,invocation_id,digest,
+                        accept_until,payload,owner_token,owner_until)
+                    VALUES ('dc03','local','orders','ledger','fixture-reservation','fixture-reservation',
+                        repeat('a',64),:'expiry','fixture',gen_random_uuid(),clock_timestamp()+interval '1 hour');
+                """, expiry=expiry)
             if capacity == 4096:
                 receiver_sql("UPDATE nd_async_result_outbox SET state='CONFIRMED';")
             receiver_sql("""
@@ -199,6 +206,45 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
         wire = (dict(identity=identity, operationType="credit", schemaVersion=1, acceptUntil=expiry, payload="7",
                      kind="COMMAND", replyMode="CALLBACK", callbackOperationId=operation)
                 if callback else dict(identity=identity, amount=7, expiresAt=expiry))
+        if callback and capacity:
+            body = json.dumps(wire)
+            expect(request(port, accept_path, body, token), (503, b"RESULT_CAPACITY"))
+            expect(request(port, "/command/query", body, token), (404, b"UNKNOWN"))
+            expect(receiver_sql("SELECT count(*) FROM nd_async_inbox WHERE message_id='result-dispatch';"), "0")
+            expect(receiver_sql("SELECT balance,applies FROM ledger;"), "0|0")
+            expect(receiver_sql("SELECT is_called FROM capacity_business_attempt;"), "f")
+            expect(len(wires), 0)
+            fixture = "WHERE receipt_id=(SELECT receipt_id FROM nd_async_inbox WHERE message_id='fixture-1')"
+            if pending_reserve:
+                expect(receiver_sql("SELECT count(*) FROM nd_async_result_outbox WHERE state<>'CONFIRMED';"), "255")
+                receiver_sql("DELETE FROM nd_async_inbox WHERE message_id='fixture-reservation';")
+            elif capacity == 4096:
+                expect(receiver_sql("DELETE FROM nd_async_result_outbox " + fixture + " RETURNING state;"), "CONFIRMED")
+            else:
+                receiver_sql("UPDATE nd_async_result_outbox SET state='CONFIRMED' " + fixture)
+            status, accepted = request(port, accept_path, body, token)
+            expect(status, 202)
+            receipt = json.loads(accepted)["receiptId"]
+            expect(json.loads(next_wire())["receipt"]["receiptId"], receipt)
+            wait_for(lambda: receiver_sql("""
+                SELECT state,attempts FROM nd_async_result_outbox WHERE receipt_id=:'id';
+            """, id=receipt), lambda value: value == "CONFIRMED|1", "reserved original RESULT confirms")
+            stop(receiver)
+            _, restarted = boot()
+            with _hold_fixture_lock(receiver_sql, """
+                SELECT pg_backend_pid() FROM pg_advisory_xact_lock(hashtextextended(jsonb_build_array(
+                    'neton-result-outbox-v1','dc03','local','orders','ledger')::text,0));
+            """.strip(), "existing CALLBACK must not wait for a new slot"):
+                replay_status, replay = request(restarted, accept_path, body, token)
+                expect(replay_status, 200)
+                expect(json.loads(replay)["receiptId"], receipt)
+            expect(receiver_sql("SELECT balance,applies FROM ledger;"), "7|1")
+            expect(sender_sql("SELECT receipt_id,state FROM nd_remote_result;"), f"{receipt}|SUCCEEDED")
+            expect(len(wires), 1)
+            print(f"DC-18 CALLBACK admission PASS ({capacity} rows): no 202 without capacity; original key completes and replays")
+            if pending_reserve:
+                print("DC-18 CALLBACK reservation PASS: a pending canonical receipt occupies the last future RESULT slot")
+            return
         if callback:
             if trace:
                 expect(request(port, accept_path, json.dumps(wire), traceparent=other_trace)[0], 401)
@@ -518,6 +564,9 @@ if __name__ == "__main__":
     run(binary, expired=True)
     run(binary, capacity=256)
     run(binary, capacity=4096)
+    run(binary, capacity=256, callback=True)
+    run(binary, capacity=256, callback=True, pending_reserve=True)
+    run(binary, capacity=4096, callback=True)
     run(binary, gate_timeout=True)
     run(binary, settle_wait=True)
     run(binary, callback=True)

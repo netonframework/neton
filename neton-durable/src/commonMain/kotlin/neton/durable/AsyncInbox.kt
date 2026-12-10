@@ -88,7 +88,7 @@ class AsyncInbox(private val db: DbContext, private val scope: InboxScope,
         acceptAt(id, acceptUntil, canonicalPayload, null)
 
     internal suspend fun acceptAt(id: DeliveryIdentity, acceptUntil: Long, canonicalPayload: String,
-        trace: OutboxDeliveryTrace?): AsyncInboxReceipt {
+        trace: OutboxDeliveryTrace?, resultQueue: PostgresResultOutbox? = null): AsyncInboxReceipt {
         validate(id)
         requireInline(canonicalPayload)
         val params = scope.params() + mapOf("msg" to id.messageId, "inv" to id.invocationId,
@@ -105,6 +105,7 @@ class AsyncInbox(private val db: DbContext, private val scope: InboxScope,
             """.trimIndent(), params + traceArgs).singleOrNull()
             // The row can wait in INSERT after the input filter has already passed.
             if (inserted?.boolean("in_window") == false) throw DeliveryExpired()
+            if (inserted != null) resultQueue?.reserveAccepted(this, acceptUntil)
             val row = find(id) ?: run {
                 val canonical = fetchAll("""
                     SELECT message_id,digest,accept_until,payload FROM nd_async_inbox

@@ -86,7 +86,7 @@ class PostgresCallbackCommandInbox(private val db: DbContext, private val scope:
         verify(command)
         require(validatePayload(command.payload))
         val trace = currentHttpTrace()?.let { OutboxDeliveryTrace(it.traceId, it.spanId) }
-        return inbox.acceptAt(command.identity, command.acceptUntil, payloadPrefix + command.payload, trace)
+        return inbox.acceptAt(command.identity, command.acceptUntil, payloadPrefix + command.payload, trace, queue)
     }
 
     suspend fun query(command: DurableCommand): AsyncInboxReceipt? {

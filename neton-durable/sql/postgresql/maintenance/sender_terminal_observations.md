@@ -47,6 +47,17 @@ with the dispatch state and cleared on matching confirmation. Existing rows
 without evidence stay unclassified. An authorized operator can read the
 per-scope state counts via `summary()` on its chosen writer. These are stored
 states, not lease liveness; a fenced writer is unavailable, not an empty queue.
+
+The built-in PostgreSQL CALLBACK ingress reserves capacity with the first
+canonical Inbox receipt. A nonterminal canonical receipt represents one
+reserved future RESULT. It is counted against both limits, then converts
+atomically into the real RESULT intent with the business outcome. This
+requires the documented dedicated CALLBACK scope; do not bypass its ingress
+with a generic Async Inbox or share the scope with a different reply profile.
+A capacity pause rolls back the new receipt and can be retried with the same
+envelope. Existing canonical receipts and aliases do not consume another
+slot. The lower-level Async Inbox with a custom terminal sink still leaves
+ingress policy to its host.
 An enqueue that contends with the RESULT dispatcher waits for the local queue
 gate for at most one second (or the configured shorter lock timeout). A timeout
 aborts the owner transaction; it never turns a rejected effect into an accepted
