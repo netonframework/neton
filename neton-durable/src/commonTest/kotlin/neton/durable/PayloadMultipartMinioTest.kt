@@ -154,6 +154,47 @@ class PayloadMultipartMinioTest {
                 assertFalse(storage.exists(upload.key))
                 assertTrue(db.row(upload).boolean("cleanup_final"))
 
+                val expiredCompletion = broker.begin(OWNER, 60_000, 60_000)
+                val expiredId = assertNotNull(db.row(expiredCompletion).stringOrNull("multipart_id"))
+                val expiredPart = assertNotNull(broker.putPart(OWNER, expiredCompletion, 1, BYTES))
+                transport.before = { request ->
+                    if (request.method == HttpClientMethod.Post && "uploadId=" in request.url) {
+                        // Cross the DB deadline after admission but before the real MinIO completion.
+                        assertEquals("COMPLETING", db.row(expiredCompletion).string("multipart_step"))
+                        db.expire(expiredCompletion)
+                    }
+                }
+                try {
+                    pauseAfter(transport, HttpClientMethod.Post, action = {
+                        assertTrue(broker.complete(OWNER, expiredCompletion, listOf(expiredPart)))
+                    }) {
+                        // MinIO has finished but PostgreSQL does not yet have closure proof.
+                        assertTrue(storage.exists(expiredCompletion.key))
+                        SqlxDatabase.withIsolatedContext(config) { peerDb ->
+                            val peer = PayloadCatalog(peerDb, TENANT).multipart(storage)
+                            assertFalse(peer.stage(OWNER, expiredCompletion, HELLO_DIGEST))
+                            assertFalse(peerDb.transaction(peer) { peer.attach(OWNER, expiredCompletion) })
+                            assertFalse(peer.collect(expiredCompletion.key))
+                            assertEquals(0, peer.cleanupBatch(10, 100))
+                        }
+                        assertEquals("COMPLETING", db.row(expiredCompletion).string("multipart_step"))
+                    }
+                } finally {
+                    transport.before = {}
+                }
+                SqlxDatabase.withIsolatedContext(config) { peerDb ->
+                    val peer = PayloadCatalog(peerDb, TENANT).multipart(storage)
+                    assertEquals("COMPLETE", peerDb.row(expiredCompletion).string("multipart_step"))
+                    assertTrue(storage.exists(expiredCompletion.key))
+                    assertFalse(peer.stage(OWNER, expiredCompletion, HELLO_DIGEST))
+                    assertFalse(peerDb.transaction(peer) { peer.attach(OWNER, expiredCompletion) })
+                    assertTrue(peer.collect(expiredCompletion.key))
+                    assertTrue(peerDb.row(expiredCompletion).boolean("cleanup_final"))
+                    assertFalse(peerDb.transaction(peer) { peer.attach(OWNER, expiredCompletion) })
+                }
+                assertFalse(storage.exists(expiredCompletion.key))
+                assertFailsWith<StorageException> { storage.putMultipartPart(expiredCompletion.key, expiredId, 1, BYTES) }
+
                 val abandoned = broker.begin(OWNER, 60_000, 60_000)
                 val abandonedId = assertNotNull(db.row(abandoned).stringOrNull("multipart_id"))
                 var acceptedPart = part
@@ -350,9 +391,12 @@ class PayloadMultipartMinioTest {
     }
 
     private class AfterReply(private val delegate: HttpClient) : HttpClient by delegate {
+        var before: suspend (HttpClientRequest) -> Unit = {}
         var after: suspend (HttpClientRequest) -> Unit = {}
-        override suspend fun request(request: HttpClientRequest): HttpClientResponse =
-            delegate.request(request).also { after(request) }
+        override suspend fun request(request: HttpClientRequest): HttpClientResponse {
+            before(request)
+            return delegate.request(request).also { after(request) }
+        }
     }
 
     private suspend fun DbContext.row(upload: PayloadUpload) = fetchAll("""
