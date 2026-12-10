@@ -288,6 +288,17 @@ def run_receiver(binary, work, mount, tablespace, pg_log):
         expect(sql("SELECT count(*) FROM nd_dc03_inbox;"), "1")
 
 
+def restrict_empty_table(sql, table, mount, tablespace):
+    sql('ALTER TABLE :"table" SET TABLESPACE dc18_disk;\nCHECKPOINT;', table=table)
+    relation, size, block = sql("""
+        SELECT pg_relation_filepath(:'table'),pg_relation_size(:'table'),current_setting('block_size');
+    """, table=table).split("|")
+    heap = (Path(sql("SHOW data_directory")) / relation).resolve(strict=True)
+    assert heap.is_relative_to(tablespace) and heap.stat().st_dev == mount.stat().st_dev
+    expect(int(size), 0)
+    return relation, int(block)
+
+
 def run_result(binary, mount, tablespace, pg_log, settlement=False):
     with ExitStack() as stack:
         sender_uri, sender = stack.enter_context(database("outbox"))
@@ -299,15 +310,8 @@ def run_result(binary, mount, tablespace, pg_log, settlement=False):
             CREATE TABLE receipt_gate(id integer PRIMARY KEY);
             INSERT INTO receipt_gate VALUES (1);
         """)
-        restricted, table = (sender, "nd_remote_result") if settlement else (receiver, "nd_async_result_outbox")
-        restricted('ALTER TABLE :"table" SET TABLESPACE dc18_disk;\nCHECKPOINT;', table=table)
-        relation, size, block = restricted("""
-            SELECT pg_relation_filepath(:'table'),pg_relation_size(:'table'),
-                current_setting('block_size');
-        """, table=table).split("|")
-        heap = (Path(restricted("SHOW data_directory")) / relation).resolve(strict=True)
-        assert heap.is_relative_to(tablespace) and heap.stat().st_dev == mount.stat().st_dev
-        expect(int(size), 0)
+        relation, block = (restrict_empty_table(sender, "nd_remote_result", mount, tablespace) if settlement else
+                           restrict_empty_table(receiver, "nd_async_result_outbox", mount, tablespace))
         auth, push = secrets.token_hex(32), secrets.token_hex(32)
         expiry = int(receiver("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint+600;"))
         identity = dict(protocolVersion=1, namespace="dc03", tenant="local", source="orders", target="ledger",
@@ -328,7 +332,7 @@ def run_result(binary, mount, tablespace, pg_log, settlement=False):
         }):
             worker, receiver_port = start(stack, binary, "receiver", receiver_uri, auth, async_inbox=True)
         fill = mount / "dc18-enospc-result"
-        fill_image(mount, fill, int(block))
+        fill_image(mount, fill, block)
         offset = pg_log.stat().st_size
         envelope = json.dumps(dict(identity=identity, amount=7, expiresAt=expiry))
         status, receipt_body = request(receiver_port, "/async/accept", envelope, auth)
@@ -370,6 +374,60 @@ def run_result(binary, mount, tablespace, pg_log, settlement=False):
         print("DC-18 RESULT disk-full PASS: background pause leaves RECEIVED; same worker commits and confirms once")
 
 
+def run_query_poll(binary, mount, tablespace, pg_log):
+    with ExitStack() as stack:
+        sender_uri, sender = stack.enter_context(database("outbox"))
+        receiver_uri, receiver = stack.enter_context(database("receiver"))
+        for migration in ("V034__sender_query_command_intent.sql", "V035__sender_query_dispatch.sql",
+                          "V036__sender_command_trace.sql"):
+            sender((ROOT / "neton-durable/sql/postgresql" / migration).read_text())
+        relation, block = restrict_empty_table(sender, "nd_remote_result", mount, tablespace)
+        auth, peer = secrets.token_hex(32), secrets.token_hex(32)
+        with patch.dict(os.environ, {"DC03_QUERY_COMMAND": "1", "DC03_QUERY_COMMAND_WORKER": "1"}):
+            _, receiver_port = start(stack, binary, "receiver", receiver_uri, peer)
+        endpoint = f"http://127.0.0.1:{receiver_port}/command/"
+        with patch.dict(os.environ, {
+            "DC03_QUERY_COMMAND_ENQUEUE": "1", "DC03_QUERY_COMMAND_TOKEN": peer,
+            "DC03_QUERY_DISPATCH_URL": endpoint + "accept", "DC03_QUERY_DISPATCH_LOOKUP": endpoint + "query",
+        }):
+            worker, sender_port = start(stack, binary, "outbox", sender_uri, auth, trace={"COMMAND_LOG": "1"})
+        expiry = int(receiver("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint+600;"))
+        digest = hashlib.sha256(b'["neton-command-query-v1", "credit", 1, "7"]').hexdigest()
+        identity = dict(protocolVersion=1, namespace="dc03-command", tenant="local", source="orders", target="ledger",
+                        messageId="disk-query", invocationId="disk-query", requestDigest=digest)
+        command = dict(identity=identity, operationType="credit", schemaVersion=1, acceptUntil=expiry,
+                       payload="7", kind="COMMAND", replyMode="QUERY")
+        submission = json.dumps(dict(key="disk-query", commands=[command], retentionUntil=expiry + 600))
+        fill = mount / "dc18-enospc-query-poll"
+        fill_image(mount, fill, block)
+        offset = pg_log.stat().st_size
+        expect(request(sender_port, "/outbox/query-commands", submission, auth,
+                       traceparent=f"00-{'1' * 32}-{'2' * 16}-01")[0], 200)
+        wait_for(lambda: process_log(worker.pid), lambda log: "QUERY_COMMAND_STORAGE_PAUSED reason=DISK_FULL" in log,
+                 "QUERY poll explicitly reports physical settlement exhaustion")
+        with pg_log.open("rb") as log:
+            log.seek(offset)
+            errors = log.read().decode(errors="replace")
+        assert any("53100:" in line and relation in line and "No space left on device" in line
+                   for line in errors.splitlines()), errors
+        expect(receiver("SELECT balance,applies FROM ledger;"), "7|1")
+        expect(sender("SELECT count(*) FROM nd_remote_result;"), "0")
+        dispatch = json.loads(sender("SELECT query_dispatch FROM nd_result_target;"))
+        expect((dispatch["state"], dispatch["attempts"]), ("HANDED_OFF", 1))
+        assert dispatch["token"] and dispatch["leaseUntil"]
+        fill.unlink()
+        sender("SELECT pg_sleep_until(to_timestamp((query_dispatch->>'leaseUntil')::bigint / 1000.0)"
+               "+interval '1 millisecond') FROM nd_result_target;")
+        wait_for(lambda: sender("SELECT receipt_id,state FROM nd_remote_result;"),
+                 lambda value: value == f"{dispatch['receiptId']}|SUCCEEDED", "QUERY recovers on the original poll schedule")
+        expect(sender("SELECT query_dispatch->>'attempts' FROM nd_result_target;"), "1")
+        attempts = re.findall(r"^COMMAND_HTTP_END (attempt|lookup) (\w+) ", process_log(worker.pid), re.MULTILINE)
+        expect(sum(kind == "attempt" for kind, _ in attempts), 1)
+        assert attempts.count(("lookup", "TERMINAL_RESPONSE")) >= 2, attempts
+        expect(receiver("SELECT balance,applies FROM ledger;"), "7|1")
+        print("DC-18 QUERY settlement disk-full PASS: original receipt recovered by polling without another dispatch")
+
+
 def run(binary):
     if not __debug__:
         raise RuntimeError("run this acceptance without Python -O")
@@ -384,6 +442,7 @@ def run(binary):
                 run_receiver(binary, work, mount, tablespace, pg_log)
                 run_result(binary, mount, tablespace, pg_log)
                 run_result(binary, mount, tablespace, pg_log, settlement=True)
+                run_query_poll(binary, mount, tablespace, pg_log)
         finally:
             if (work / "pgdata/postmaster.pid").exists():
                 raise RuntimeError(f"scratch PostgreSQL did not stop; preserved fixture at {work}")

@@ -256,7 +256,8 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
             val transport = NetonHttpQueryCommandTransport(checkNotNull(httpClient), peers, attemptLogger)
             commandWorker = CoroutineScope(Dispatchers.Default).launch {
                 PostgresQueryCommandDispatcher(db, OutboxScope(commandNamespace, "local", "orders"), writer, transport)
-                    .run { println("QUERY_COMMAND_WORKER_PAUSED") }
+                    .run(onStoragePaused = { println("QUERY_COMMAND_STORAGE_PAUSED reason=DISK_FULL") },
+                        onWorkerFailure = { println("QUERY_COMMAND_WORKER_PAUSED") })
             }
         }
         routing {

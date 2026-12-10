@@ -22,7 +22,10 @@ class PostgresQueryCommandDispatcher(private val db: DbContext, private val scop
     private val lookupTargets = transport.lookupTargets(scope).takeIf { it.isNotEmpty() }?.let { Json.encodeToString(it) }
 
     /** Own this coroutine and cancel/join it before closing the transport or database. */
-    suspend fun run(onWorkerFailure: () -> Unit = {}) {
+    suspend fun run(onWorkerFailure: () -> Unit = {}) = run(onWorkerFailure, onWorkerFailure)
+
+    /** Report disk exhaustion separately without changing durable state or the original retry schedule. */
+    suspend fun run(onStoragePaused: () -> Unit, onWorkerFailure: () -> Unit) {
         check(!db.inTransaction())
         db.fetchAll("SELECT query_dispatch,command_trace_id,command_parent_span_id FROM nd_result_target LIMIT 0")
         var backoff = 50L
@@ -36,8 +39,8 @@ class PostgresQueryCommandDispatcher(private val db: DbContext, private val scop
                 throw cancelled
             } catch (_: OutboxWriterUnavailable) {
                 delay(250)
-            } catch (_: Exception) {
-                reportWorkerFailure(onWorkerFailure)
+            } catch (failure: Exception) {
+                reportWorkerFailure(if (failure is DurableStoragePaused) onStoragePaused else onWorkerFailure)
                 delay(backoff)
                 backoff = (backoff * 2).coerceAtMost(5_000)
             }
