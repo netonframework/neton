@@ -22,3 +22,10 @@ cannot claim, close, stage, attach or detach an owner-bound upload.
 
 This profile does not implement a provider's capability issuance/revocation
 adapter or claim support for copying live direct uploads between stores.
+
+Install V043 after V027 and V042 before allowing managed-drain and external
+catalog roles to access the same database. A tenant cannot start managed drain
+with unfinished direct or multipart records, even if their deadlines expired.
+While a managed drain is established, no external reservation can enter that
+tenant. Retire existing profiles explicitly; this fence is not an external
+payload migration or a storage-side closure proof.

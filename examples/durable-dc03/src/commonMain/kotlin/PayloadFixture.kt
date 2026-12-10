@@ -61,7 +61,7 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
     val catalog = PayloadCatalog(db, "local", drainEnabled)
     val multipart = if (getEnv("DC03_PAYLOAD_MULTIPART") == "1") catalog.multipart(storage as S3MultipartStorage) else null
     val direct = if (getEnv("DC03_PAYLOAD_DIRECT") == "1") {
-        PayloadCatalog(db, "payload-external-proof", PayloadUploadClosureVerifier { tenant, upload ->
+        PayloadCatalog(db, getEnv("DC03_PAYLOAD_DIRECT_TENANT") ?: "payload-external-proof", PayloadUploadClosureVerifier { tenant, upload ->
             db.fetchAll("""
                 SELECT 1 FROM fixture_external_closure WHERE tenant=:tenant
                   AND object_key=CAST(:key AS uuid) AND token=CAST(:token AS uuid)

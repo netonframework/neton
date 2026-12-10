@@ -1,6 +1,8 @@
 package neton.durable
 
 import kotlinx.coroutines.withTimeoutOrNull
+import neton.core.annotations.InternalNetonApi
+import neton.database.adapter.sqlx.isPostgresLockUnavailable
 import neton.database.api.DbContext
 import neton.database.api.Row
 import neton.database.sql.PostgresDialect
@@ -91,14 +93,14 @@ class PayloadCatalog private constructor(
     /** Reserve one slot before issuing any capability. Use a dedicated external tenant, not a managed drain tenant. */
     suspend fun beginExternal(uploadMillis: Long, retainMillis: Long): PayloadUpload {
         checkNotNull(externalClosureVerifier) { "External uploads require a deployment closure verifier" }
-        return beginWithPhase(uploadMillis, retainMillis, "EXTERNAL_RESERVED")
+        return externalAdmission { beginWithPhase(uploadMillis, retainMillis, "EXTERNAL_RESERVED") }
     }
 
     /** V042. [owner] comes from the host's authenticated identity, never from the upload request. */
     suspend fun beginExternal(owner: String, uploadMillis: Long, retainMillis: Long): PayloadUpload {
         checkNotNull(externalClosureVerifier) { "External uploads require a deployment closure verifier" }
         require(owner.isNotBlank() && owner.length <= 512)
-        return beginWithPhase(uploadMillis, retainMillis, "EXTERNAL_RESERVED", owner)
+        return externalAdmission { beginWithPhase(uploadMillis, retainMillis, "EXTERNAL_RESERVED", owner) }
     }
 
     private suspend fun beginWithPhase(uploadMillis: Long, retainMillis: Long, phase: String, owner: String? = null): PayloadUpload {
@@ -311,7 +313,10 @@ class PayloadCatalog private constructor(
         """.trimIndent(), directParams(owner, upload)).singleOrNull()
     }
 
-    internal suspend fun reserveMultipart(owner: String, store: String, uploadMillis: Long, retainMillis: Long): PayloadUpload {
+    internal suspend fun reserveMultipart(owner: String, store: String, uploadMillis: Long, retainMillis: Long): PayloadUpload =
+        externalAdmission { reserveMultipartRow(owner, store, uploadMillis, retainMillis) }
+
+    private suspend fun reserveMultipartRow(owner: String, store: String, uploadMillis: Long, retainMillis: Long): PayloadUpload {
         outsideTransaction()
         require(uploadMillis in 1..86_400_000 && retainMillis in uploadMillis..2_592_000_000)
         return storageTransaction {
@@ -636,6 +641,14 @@ class PayloadCatalog private constructor(
 
     private suspend fun <R> storageTransaction(block: suspend DbContext.() -> R): R =
         durableStorageBoundary { db.transaction(block) }
+
+    @OptIn(InternalNetonApi::class)
+    private suspend fun <R> externalAdmission(block: suspend () -> R): R = try {
+        block()
+    } catch (error: Exception) {
+        if (error.isPostgresLockUnavailable()) throw PayloadUploadUnavailable()
+        throw error
+    }
 
     private suspend fun claimCollection(objectKey: String, store: String?): String? =
         storageTransaction {

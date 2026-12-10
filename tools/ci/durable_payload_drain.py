@@ -1,14 +1,17 @@
 """DC-41 managed payload I/O slice: real Neton HTTP, PostgreSQL and MinIO."""
 import argparse
+import json
 import secrets
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from durable_dc03 import ROOT, _hold_fixture_lock, database, expect, hold_table, request, start, stop
 from durable_payload import minio
+from durable_payload_external_closure import Minio
 
 
 def run(binary, config, exists, timeout, reader_first):
@@ -271,12 +274,83 @@ def read_commit_crosses_cutoff(binary, config):
         print("DC-41 read commit PASS: expired delivery rejected after successful reader release")
 
 
+def external_admission_excludes_managed_drain(binary):
+    with ExitStack() as stack:
+        uri, sql = stack.enter_context(database("payload"))
+        store = Minio(stack, Path(stack.enter_context(TemporaryDirectory())))
+        access, secret = store.credentials
+        config = dict(ENDPOINT=f"http://127.0.0.1:{store.port}", BUCKET="neton-payload-proof",
+                      ACCESS=access, SECRET=secret)
+        for migration in ("V027__payload_io_drain.sql", "V038__payload_external_upload_closure.sql",
+                          "V040__payload_multipart_fence.sql", "V041__payload_multipart_part_receipts.sql",
+                          "V042__payload_direct_owner.sql", "V043__payload_external_drain_exclusion.sql"):
+            sql((ROOT / "neton-durable/sql/postgresql" / migration).read_text())
+        sql("""
+            CREATE FUNCTION hold_external_reservation() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN PERFORM id FROM payload_attach_gate WHERE id=1 FOR UPDATE; RETURN NEW; END $$;
+            CREATE TRIGGER hold_external_reservation AFTER INSERT ON nd_payload
+                FOR EACH ROW WHEN (NEW.upload_phase='EXTERNAL_RESERVED')
+                EXECUTE FUNCTION hold_external_reservation();
+        """)
+        auth = secrets.token_hex(32)
+        _, managed = start(stack, binary, "payload", uri, auth, payload=dict(config, IO_DRAIN="1"))
+        external_config = dict(config, DIRECT="1", DIRECT_TENANT="local", MULTIPART="1")
+        external_process, external = start(stack, binary, "payload", uri, auth, payload=external_config)
+
+        def call(port, op, body=""):
+            return request(port, f"/payload/{op}", body, auth)
+
+        def assert_closed():
+            for operation in ("direct-begin", "multipart-begin"):
+                expect(call(external, operation), (503, b"PAYLOAD_UPLOAD_PAUSED"))
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with hold_table(sql, "payload_attach_gate") as writing:
+                pending = pool.submit(call, external, "direct-begin")
+                writing(1)
+                expect(sql("SELECT count(*) FROM nd_payload;"), "0")
+                expect(call(managed, "io-drain/start", "external-fence|30000"), (409, b"REFUSED"))
+                expect(sql("SELECT count(*) FROM nd_payload_io_drain;"), "0")
+            status, handle = pending.result()
+        expect(status, 200)
+        key, _ = handle.decode().split("|")
+        expect(call(managed, "io-drain/start", "external-fence|30000"), (409, b"REFUSED"))
+        expect(sql("SELECT upload_phase FROM nd_payload WHERE object_key=:'key';", key=key), "EXTERNAL_RESERVED")
+        sql("UPDATE nd_payload SET upload_until=now(),retain_until=now() WHERE object_key=:'key';", key=key)
+        expect(call(managed, "io-drain/start", "external-fence|30000"), (409, b"REFUSED"))
+        expect(call(external, "direct-collect", key), (200, b"COLLECTED"))
+
+        # Compete with an already acquired but not yet committed drain gate.
+        sql("""
+            CREATE FUNCTION hold_payload_drain() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN PERFORM id FROM payload_attach_gate WHERE id=1 FOR UPDATE; RETURN NEW; END $$;
+            CREATE TRIGGER hold_payload_drain AFTER INSERT ON nd_payload_io_drain
+                FOR EACH ROW EXECUTE FUNCTION hold_payload_drain();
+        """)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with hold_table(sql, "payload_attach_gate") as draining:
+                pending = pool.submit(call, managed, "io-drain/start", "external-fence|30000")
+                draining(1)
+                expect(sql("SELECT count(*) FROM nd_payload_io_drain;"), "0")
+                assert_closed()
+            expect(pending.result(), (200, b"QUIESCENT"))
+        stop(external_process)
+        _, external = start(stack, binary, "payload", uri, auth, payload=external_config)
+        assert_closed()
+        expect(call(managed, "io-drain/status", "external-fence"), (200, b"QUIESCENT"))
+        expect(sql("SELECT count(*) FROM nd_payload WHERE NOT cleanup_final;"), "0")
+        uploads = store.aws("list-multipart-uploads", check=True).stdout
+        expect(json.loads(uploads or "{}").get("Uploads", []), [])
+        print("DC-41 external profile exclusion PASS: both commit orders preserve the original side of the drain fence")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     binary = parser.parse_args().binary.resolve(strict=True)
     with ExitStack() as stack:
         config, exists, overwrite = minio(stack, fault_writer=True)
+        external_admission_excludes_managed_drain(binary)
         read_commit_crosses_cutoff(binary, config)
         late_integrity_result(binary, config, overwrite)
         for timeout, reader_first in ((False, True), (False, False), (True, True)):
