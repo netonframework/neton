@@ -314,7 +314,9 @@ fun main(args: Array<String>) {
                 }
                 if (resultQueue != null && resultTransport != null) {
                     returnWorker = CoroutineScope(Dispatchers.Default).launch {
-                        resultQueue.run(resultTransport) { println("ASYNC_RESULT_WORKER_ATTENTION") }
+                        resultQueue.run(resultTransport,
+                            onStoragePaused = { println("ASYNC_RESULT_STORAGE_PAUSED reason=DISK_FULL") },
+                            onWorkerFailure = { println("ASYNC_RESULT_WORKER_ATTENTION") })
                     }
                 }
             }

@@ -107,7 +107,11 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
      * The observer also signals committed transitions to NEEDS_ATTENTION (once per sweep or settlement).
      * The durable state, not this best-effort signal, is authoritative after a crash.
      */
-    suspend fun run(transport: NetonHttpResultTransport, onWorkerFailure: () -> Unit = {}) {
+    suspend fun run(transport: NetonHttpResultTransport, onWorkerFailure: () -> Unit = {}) =
+        run(transport, onStoragePaused = onWorkerFailure, onWorkerFailure = onWorkerFailure)
+
+    /** Report storage pauses in the local dispatch transactions separately from ordinary failures and attention. */
+    suspend fun run(transport: NetonHttpResultTransport, onStoragePaused: () -> Unit, onWorkerFailure: () -> Unit) {
         check(!db.inTransaction()) { "RESULT worker cannot join a caller transaction" }
         db.fetchAll("SELECT state,lease_until,last_failure FROM nd_async_result_outbox LIMIT 0")
         db.fetchAll("SELECT receiver_trace_id,receiver_parent_span_id FROM nd_async_inbox LIMIT 0")
@@ -120,8 +124,8 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
                 throw cancelled
             } catch (_: InboxUnavailable) {
                 delay(250)
-            } catch (_: Exception) {
-                reportWorkerFailure(onWorkerFailure)
+            } catch (failure: Exception) {
+                reportWorkerFailure(if (failure is DurableStoragePaused) onStoragePaused else onWorkerFailure)
                 delay(idle)
                 idle = (idle * 2).coerceAtMost(5_000)
             }
@@ -154,11 +158,14 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
         }
     }
 
+    private suspend fun <R> dispatchTransaction(block: suspend DbContext.() -> R): R =
+        durableStorageBoundary { db.transaction(block) }
+
     private suspend fun dispatch(transport: NetonHttpResultTransport, onAttention: () -> Unit): Boolean {
         var swept = 0L
-        val row = db.transaction {
+        val row = dispatchTransaction {
             inboxAdmission(scope, InboxProfile.ASYNC)
-            if (!queueGate()) return@transaction null
+            if (!queueGate()) return@dispatchTransaction null
             swept = execute("""
                 WITH exhausted AS (
                     SELECT receipt_id FROM nd_async_result_outbox WHERE $inboxWhere
@@ -173,7 +180,7 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
             if (fetchAll("""
                 SELECT 1 FROM nd_async_result_outbox WHERE $inboxWhere AND state='LEASED'
                   AND lease_until>clock_timestamp() LIMIT 1
-            """.trimIndent(), args).isNotEmpty()) return@transaction null
+            """.trimIndent(), args).isNotEmpty()) return@dispatchTransaction null
             fetchAll("""
                 WITH due AS (
                     SELECT receipt_id FROM nd_async_result_outbox WHERE $inboxWhere AND attempts<8
@@ -205,12 +212,12 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
             else withContext(OutboxDeliveryTrace(trace, row.string("receiver_parent_span_id"))) { transport.deliver(push) }
         } == true
         val ceiling = (250L shl (row.int("attempts") - 1)).coerceAtMost(5_000)
-        val state = db.transaction {
+        val state = dispatchTransaction {
             inboxAdmission(scope, InboxProfile.ASYNC)
             // A lock-only blocker need not make PostgreSQL re-evaluate an UPDATE predicate.
             // Acquire the row first so the lease check below uses time after the wait.
             if (fetchAll("SELECT 1 FROM nd_async_result_outbox WHERE $owned FOR UPDATE", key).isEmpty()) {
-                return@transaction null
+                return@dispatchTransaction null
             }
             fetchAll("""
                 UPDATE nd_async_result_outbox SET lease_token=NULL,lease_until=NULL,

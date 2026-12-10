@@ -299,7 +299,7 @@ def restrict_empty_table(sql, table, mount, tablespace):
     return relation, int(block)
 
 
-def run_result(binary, mount, tablespace, pg_log, settlement=False):
+def run_result(binary, mount, tablespace, pg_log, settlement=False, dispatch_state=None):
     with ExitStack() as stack:
         sender_uri, sender = stack.enter_context(database("outbox"))
         receiver_uri, receiver = stack.enter_context(database("receiver"))
@@ -310,8 +310,21 @@ def run_result(binary, mount, tablespace, pg_log, settlement=False):
             CREATE TABLE receipt_gate(id integer PRIMARY KEY);
             INSERT INTO receipt_gate VALUES (1);
         """)
-        relation, block = (restrict_empty_table(sender, "nd_remote_result", mount, tablespace) if settlement else
-                           restrict_empty_table(receiver, "nd_async_result_outbox", mount, tablespace))
+        if dispatch_state:
+            receiver(f"""
+                CREATE TABLE fixture_result_write(receipt_id uuid NOT NULL);
+                CREATE FUNCTION fixture_record_result_write() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    INSERT INTO fixture_result_write VALUES (NEW.receipt_id);
+                    RETURN NEW;
+                END $$;
+                CREATE TRIGGER fixture_result_write AFTER UPDATE OF state ON nd_async_result_outbox
+                    FOR EACH ROW WHEN (NEW.state = '{dispatch_state}') EXECUTE FUNCTION fixture_record_result_write();
+            """)
+            relation, block = restrict_empty_table(receiver, "fixture_result_write", mount, tablespace)
+        else:
+            relation, block = (restrict_empty_table(sender, "nd_remote_result", mount, tablespace) if settlement else
+                               restrict_empty_table(receiver, "nd_async_result_outbox", mount, tablespace))
         auth, push = secrets.token_hex(32), secrets.token_hex(32)
         expiry = int(receiver("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint+600;"))
         identity = dict(protocolVersion=1, namespace="dc03", tenant="local", source="orders", target="ledger",
@@ -339,6 +352,8 @@ def run_result(binary, mount, tablespace, pg_log, settlement=False):
         expect(status, 202)
         receipt = json.loads(receipt_body)["receiptId"]
         process, signal = (sender_process, "RESULT_SETTLEMENT_PAUSED") if settlement else (worker, "ASYNC_INBOX_STORAGE_PAUSED")
+        if dispatch_state:
+            signal = "ASYNC_RESULT_STORAGE_PAUSED"
         wait_for(lambda: process_log(process.pid), lambda log: f"{signal} reason=DISK_FULL" in log,
                  "physical RESULT exhaustion is reported by the failing side")
         with pg_log.open("rb") as log:
@@ -346,6 +361,27 @@ def run_result(binary, mount, tablespace, pg_log, settlement=False):
             errors = log.read().decode(errors="replace")
         assert any("53100:" in line and relation in line and "No space left on device" in line
                    for line in errors.splitlines()), errors
+        if dispatch_state:
+            confirmed_remotely = dispatch_state == "CONFIRMED"
+            expect(receiver("SELECT balance,applies FROM ledger;"), "7|1")
+            expect(receiver("SELECT state,attempts,lease_token IS NULL FROM nd_async_result_outbox;"),
+                   "LEASED|1|f" if confirmed_remotely else "PENDING|0|t")
+            pending = receiver("SELECT wire FROM nd_async_result_outbox;")
+            expect(json.loads(pending)["receipt"]["receiptId"], receipt)
+            terminal = sender("SELECT receipt_id,state FROM nd_remote_result;")
+            expect(terminal, f"{receipt}|SUCCEEDED" if confirmed_remotely else "")
+            fill.unlink()
+            if confirmed_remotely:
+                receiver("SELECT pg_sleep_until(lease_until + interval '1 millisecond') FROM nd_async_result_outbox;")
+            wait_for(lambda: receiver("SELECT state FROM nd_async_result_outbox;"), lambda state: state == "CONFIRMED",
+                     "the same RESULT worker recovers its original envelope")
+            expect(receiver("SELECT attempts FROM nd_async_result_outbox;"), "2" if confirmed_remotely else "1")
+            expect(receiver("SELECT wire FROM nd_async_result_outbox;"), pending)
+            expect(receiver("SELECT receipt_id FROM fixture_result_write;"), receipt)
+            expect(receiver("SELECT balance,applies FROM ledger;"), "7|1")
+            expect(sender("SELECT receipt_id,state FROM nd_remote_result;"), f"{receipt}|SUCCEEDED")
+            print(f"DC-18 RESULT {dispatch_state} disk-full PASS: original result confirmed without duplicate effect")
+            return
         if settlement:
             expect(receiver("SELECT balance,applies FROM ledger;"), "7|1")
             pending = receiver("SELECT wire FROM nd_async_result_outbox WHERE receipt_id=:'id';", id=receipt)
@@ -497,6 +533,8 @@ def run(binary):
                 run_receiver(binary, work, mount, tablespace, pg_log)
                 run_result(binary, mount, tablespace, pg_log)
                 run_result(binary, mount, tablespace, pg_log, settlement=True)
+                run_result(binary, mount, tablespace, pg_log, dispatch_state="LEASED")
+                run_result(binary, mount, tablespace, pg_log, dispatch_state="CONFIRMED")
                 run_query_poll(binary, mount, tablespace, pg_log)
                 run_event_dispatch(binary, mount, tablespace, pg_log)
                 run_event_dispatch(binary, mount, tablespace, pg_log, settlement=True)
