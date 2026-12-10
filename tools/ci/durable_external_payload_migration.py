@@ -18,6 +18,7 @@ from urllib.parse import urlsplit
 
 from durable_dc03 import ROOT, database, expect, hold_table, request, start, stop
 from durable_payload import minio
+from durable_payload_external_closure import Minio
 
 
 def archive_target(original, sql, archive):
@@ -419,7 +420,72 @@ def run(binary):
         print("DC-21/DC-33/DC-51 PASS: a sealed pre-binding backup cannot delete the object now referenced by the original target")
 
 
+def run_upload_restore(binary):
+    with ExitStack() as stack:
+        work = Path(stack.enter_context(TemporaryDirectory()))
+        store = Minio(stack, work)
+        original, sql = stack.enter_context(database("migration"))
+        sql((ROOT / "examples/durable-dc03/sql/payload.sql").read_text())
+        migrations = ROOT / "neton-durable/sql/postgresql"
+        for migration in ("V038__payload_external_upload_closure.sql", "V040__payload_multipart_fence.sql",
+                          "V041__payload_multipart_part_receipts.sql", "V042__payload_direct_owner.sql"):
+            sql((migrations / migration).read_text())
+        sql("CREATE TABLE fixture_external_closure(tenant text, object_key uuid, token uuid);")
+        access, secret = store.credentials
+        config = dict(ENDPOINT=f"http://127.0.0.1:{store.port}", BUCKET="neton-payload-proof",
+                      ACCESS=access, SECRET=secret, MULTIPART="1", DIRECT="1", DIRECT_TENANT="local")
+        auth = secrets.token_hex(32)
+        _, live = start(stack, binary, "payload", original, auth, payload=config)
+
+        def call(port, op, body=""):
+            return request(port, f"/payload/{op}", body, auth)
+
+        def ok(port, op, body=""):
+            status, result = call(port, op, body)
+            expect(status, 200)
+            return result.decode()
+
+        part = ok(live, "multipart-begin")
+        key = part.split("|")[0]
+        etag = ok(live, "multipart-part", f"{part}|original")
+        upload_id = sql("SELECT multipart_id FROM nd_payload WHERE object_key=:'key';", key=key)
+        direct = ok(live, "direct-begin")
+        managed = ok(live, "begin", "managed")
+        archive = work / "upload.dump"
+        archive_target(original, sql, archive)
+        restored, restored_sql = restore_quarantined_target(stack, archive)
+        restored_process, clone = start(stack, binary, "payload", restored, auth, payload=config)
+        paused, refused = (503, b"PAYLOAD_UPLOAD_PAUSED"), (409, b"REFUSED")
+
+        for op, body in (("multipart-begin", ""), ("direct-begin", ""), ("begin", "managed")):
+            expect(call(clone, op, body), paused)
+        for op, body in (("multipart-part", f"{part}|replacement"), ("multipart-complete", f"{part}|{etag}"),
+                         ("multipart-abort", part), ("direct-claim", direct), ("managed-put", f"{managed}|replacement")):
+            expect(call(clone, op, body), refused)
+
+        restored_sql("UPDATE nd_payload SET upload_until=now(),retain_until=now() WHERE object_key=:'key';", key=key)
+        stop(restored_process)
+        _, clone = start(stack, binary, "payload", restored, auth, payload=config)
+        expect(call(clone, "multipart-abort-expired"), (200, b"0"))
+        expect(restored_sql("SELECT multipart_step FROM nd_payload WHERE object_key=:'key';", key=key), "OPEN")
+        uploads = json.loads(store.aws("list-multipart-uploads", check=True).stdout or "{}")
+        expect([(item["Key"], item["UploadId"]) for item in uploads.get("Uploads", [])], [(key, upload_id)])
+        parts = json.loads(store.aws("list-parts", "--key", key, "--upload-id", upload_id, check=True).stdout)
+        expect([(item["PartNumber"], item["ETag"]) for item in parts["Parts"]], [(1, etag)])
+        expect(store.call("exists", key), "missing")
+        expect(store.call("exists", managed.split("|")[0]), "missing")
+        expect(ok(live, "direct-claim", direct), "CLAIMED")
+        expect(ok(live, "managed-put", f"{managed}|original"), "STORED")
+        expect(ok(live, "multipart-complete", f"{part}|{etag}"), "COMPLETED")
+        output = work / "completed"
+        store.aws("get-object", "--key", key, str(output), check=True)
+        expect(output.read_bytes(), b"original")
+        print("DC-21/DC-38 PASS: restored upload handles cannot mutate MinIO; the original broker can still finish")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
-    run(parser.parse_args().binary.resolve(strict=True))
+    binary = parser.parse_args().binary.resolve(strict=True)
+    run(binary)
+    run_upload_restore(binary)

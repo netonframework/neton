@@ -124,7 +124,10 @@ class PayloadCatalog private constructor(
     }
 
     private suspend fun DbContext.reserveCleanupCapacity(): Boolean {
-        if (!fetchAll("SELECT pg_try_advisory_xact_lock(hashtextextended(:scope,0)) AS held",
+        if (!fetchAll("""
+                SELECT CASE WHEN $migrationRestoreOpen THEN pg_try_advisory_xact_lock(hashtextextended(:scope,0))
+                            ELSE false END AS held
+            """.trimIndent(),
                 mapOf("scope" to "neton-payload-copy:$tenant")).single().boolean("held")) return false
         val pending = fetchAll("""
             SELECT count(*) AS pending FROM (
@@ -185,7 +188,7 @@ class PayloadCatalog private constructor(
         val params = directParams(owner, upload)
         val scope = directScope(owner)
         suspend fun phase(): String? = db.fetchAll("""
-            SELECT upload_phase FROM nd_payload WHERE $scope
+            SELECT upload_phase FROM nd_payload WHERE $scope AND $migrationRestoreOpen
         """.trimIndent(), params).singleOrNull()?.string("upload_phase")
         when (phase()) {
             "EXTERNAL_CLOSED" -> return true
@@ -270,7 +273,7 @@ class PayloadCatalog private constructor(
             // A lock-only blocker need not make UPDATE re-evaluate a predicate
             // it checked before waiting. Compare the deadline after acquiring the row.
             if (fetchAll("""
-                SELECT 1 FROM nd_payload WHERE $lockPredicate FOR UPDATE
+                SELECT 1 FROM nd_payload WHERE $lockPredicate AND $migrationRestoreOpen FOR UPDATE
             """.trimIndent(), params - "digest").isEmpty()) return@storageTransaction false
             execute(update, params) == 1L
         }
@@ -354,7 +357,8 @@ class PayloadCatalog private constructor(
         check((operation == MultipartOperation.COMPLETING) == manifest.isNotEmpty())
         return storageTransaction {
             execute("SET LOCAL statement_timeout='5s'")
-            if (fetchAll("SELECT 1 FROM nd_payload WHERE $multipartScope FOR UPDATE", params).isEmpty()) return@storageTransaction null
+            if (fetchAll("SELECT 1 FROM nd_payload WHERE $multipartScope AND $migrationRestoreOpen FOR UPDATE",
+                    params).isEmpty()) return@storageTransaction null
             val live = if (operation == MultipartOperation.ABORTING) "" else "AND upload_until>clock_timestamp()"
             val manifestConditions = manifest.mapIndexed { index, part ->
                 val receipt = "multipart_receipts->'${part.number}'"
@@ -386,6 +390,7 @@ class PayloadCatalog private constructor(
                     SELECT object_key FROM nd_payload
                     WHERE tenant=:tenant AND multipart_store=:store AND multipart_step='OPEN'
                       AND NOT cleanup_final AND state='UPLOADING' AND upload_until<=statement_timestamp()
+                      AND $migrationRestoreOpen
                     ORDER BY upload_until,object_key LIMIT 1 FOR UPDATE SKIP LOCKED
                 )
                 UPDATE nd_payload p SET multipart_step='ABORTING'
@@ -427,6 +432,7 @@ class PayloadCatalog private constructor(
         db.fetchAll("""
             SELECT 1 FROM nd_payload WHERE $multipartScope AND multipart_step='COMPLETE'
               AND state='UPLOADING' AND upload_until>clock_timestamp()
+              AND $migrationRestoreOpen
         """.trimIndent(), params).isNotEmpty()
 
     internal suspend fun stageMultipart(params: Map<String, String>, digest: String): Boolean =

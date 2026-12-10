@@ -59,6 +59,10 @@ database carrying either restore seal. A snapshot can show a staged object as
 unreferenced even though the original database later bound it. Keep old
 janitors and their object-store credentials away from restored databases;
 the database seal cannot stop an older process from sending an external DELETE.
+Updated catalogs refuse upload admission on either seal. Old handles cannot
+claim a managed PUT or direct grant, and the multipart broker cannot mutate
+parts, complete an upload, or issue an explicit or scheduled abort. The seal
+does not revoke credentials or outstanding grants held outside the database.
 
 The integration entry point is `tools/ci/durable_outbox_backup.py <native-fixture>`.
 Use a disposable PostgreSQL instance whose fixture administrator can create databases
