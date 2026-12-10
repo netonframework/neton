@@ -19,8 +19,9 @@ private suspend fun DbContext.inboxLock(scope: InboxScope, exclusive: Boolean = 
         "read committed") { "Inbox requires READ COMMITTED" }
     val lock = if (exclusive) "pg_try_advisory_xact_lock" else "pg_try_advisory_xact_lock_shared"
     if (!fetchAll("""
-        SELECT $lock(hashtextextended(jsonb_build_array('neton-inbox-v1',CAST(:ns AS text),
-            CAST(:tenant AS text),CAST(:src AS text),CAST(:dst AS text))::text,0)) AS held
+        SELECT CASE WHEN to_regclass('public.nd_inbox_restore_quarantine') IS NULL THEN
+          $lock(hashtextextended(jsonb_build_array('neton-inbox-v1',CAST(:ns AS text),
+            CAST(:tenant AS text),CAST(:src AS text),CAST(:dst AS text))::text,0)) ELSE false END AS held
     """.trimIndent(), scope.params()).single().boolean("held")) throw InboxUnavailable()
 }
 

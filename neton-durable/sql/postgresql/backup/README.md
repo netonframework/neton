@@ -55,3 +55,32 @@ not isolate an old primary or protect a raw clone made outside this restore proc
 The integration entry point is `tools/ci/durable_outbox_backup.py <native-fixture>`.
 Use a disposable PostgreSQL instance whose fixture administrator can create databases
 and the temporary runtime login; the fixture drops both after the test.
+
+## Restoring an Inbox database
+
+The sender seal above does not seal a receiver. To restore a PostgreSQL Inbox
+database, use the same offline and trusted-archive procedure, but execute
+`prepare_inbox_restore.sql`, the archive SQL, and `quarantine_restored_inbox.sql`
+in one `psql --single-transaction -v ON_ERROR_STOP=1` invocation. Supply
+`-v restored_database=DATABASE -v restored_generation=VALUE` from an independent
+reservation and verify the connection target, including the cluster. The
+generation must exceed previously issued recovery generations. Preparation
+rejects conflicting restores and generations that would replace a newer
+target seal; quarantine also checks the generation embedded in a sealed archive.
+Databases containing both profiles require both preparation and seal steps in
+that same transaction. Neither profile fences an independent primary.
+
+The restored Inbox is not a receiver authority. Keep it out of normal routing
+and retain the original authority for receipt and result reconciliation.
+Updated committed and async Inbox APIs fail closed, including lookups for
+known keys. Pending Inbox and RESULT work cannot run or acknowledge; the
+archive's original receipt and RESULT rows remain available for maintenance
+inspection. Older applications may still return stale reads; do not expose
+them on a restored database. The database seal blocks writes to the internal
+Inbox, cutover and RESULT tables even from old writers; use a non-owner
+runtime role that cannot alter the schema, bypass triggers or assume the
+maintenance role. It does not fence unrelated business tables, other
+databases or old credentials. No automatic unlock or replay is provided.
+
+Run `tools/ci/durable_inbox_backup.py <native-fixture>` against a disposable
+PostgreSQL instance to verify the restore boundary.

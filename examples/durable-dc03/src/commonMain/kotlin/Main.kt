@@ -374,6 +374,9 @@ fun main(args: Array<String>) {
                             ctx.response.status = HttpStatus.NOT_FOUND
                             ctx.response.text("UNKNOWN")
                         } else ctx.response.text(Json.encodeToString(receipt), "application/json")
+                    } catch (_: InboxUnavailable) {
+                        ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                        ctx.response.text("UNKNOWN")
                     } catch (_: DeliveryConflict) {
                         ctx.response.status = HttpStatus.CONFLICT
                         ctx.response.text("ID_CONFLICT")

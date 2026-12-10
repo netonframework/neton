@@ -73,6 +73,9 @@ class AsyncInbox(private val db: DbContext, private val scope: InboxScope,
                 if (!processed) delay(pollMillis)
             } catch (cancelled: CancellationException) {
                 throw cancelled
+            } catch (_: InboxUnavailable) {
+                delay(250)
+                backoff = pollMillis
             } catch (failure: Exception) {
                 reportWorkerFailure(if (failure is DurableStoragePaused) onStoragePaused else onWorkerFailure)
                 delay(backoff)
