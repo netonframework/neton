@@ -143,7 +143,8 @@ class PostgresQueryCommandDispatcher(private val db: DbContext, private val scop
                     ORDER BY coalesce((t.query_dispatch->>'nextPollAt')::bigint,0),t.operation_id,t.target_id
                     LIMIT 1 FOR UPDATE OF t SKIP LOCKED
                 ) UPDATE nd_result_target t SET query_dispatch=t.query_dispatch||jsonb_build_object(
-                    'token',gen_random_uuid(),'leaseUntil',$now+10000,'nextPollAt',$now+10000)
+                    'token',gen_random_uuid(),'leaseUntil',LEAST($now+10000,due.retention_until*1000),
+                    'nextPollAt',LEAST($now+10000,due.retention_until*1000))
                 FROM due WHERE t.operation_id=due.operation_id AND t.target_id=due.target_id
                 RETURNING t.operation_id::text AS id,t.target_id,t.query_wire,t.accept_until,t.command_trace_id,t.command_parent_span_id,
                     t.query_dispatch->>'token' AS token,t.query_dispatch->>'receiptId' AS receipt_id,
@@ -173,9 +174,10 @@ class PostgresQueryCommandDispatcher(private val db: DbContext, private val scop
         settleOwned(key) {
             execute("""
                 UPDATE nd_result_target t SET query_dispatch=(t.query_dispatch-'token'-'leaseUntil')||jsonb_build_object(
-                    'nextPollAt',$now+CAST(:delay AS bigint))
-                FROM nd_outbox_writer w WHERE w.singleton AND $owned
-                  AND (t.query_dispatch->>'leaseUntil')::bigint>$now
+                    'nextPollAt',LEAST($now+CAST(:delay AS bigint),s.retention_until*1000))
+                FROM nd_outbox_writer w, nd_submission s WHERE w.singleton AND $owned
+                  AND s.operation_id=t.operation_id AND NOT s.details_compacted
+                  AND LEAST((t.query_dispatch->>'leaseUntil')::bigint,s.retention_until*1000)>$now
                   AND (w.drain_deadline IS NULL OR w.drain_deadline>clock_timestamp())
             """.trimIndent(), key + ("delay" to Random.nextLong(500, 1001)))
         }

@@ -21,6 +21,10 @@ claim is bounded by the original command's acceptance deadline. A matching
 ACK that waits past that deadline does not settle that claim, even if the
 receiver already committed its receipt. This does not undo the receiver's
 acceptance or prohibit independent terminal evidence before retention expires.
+The QUERY lookup lease and its next poll are bounded by the retained evidence
+window, not by the earlier acceptance deadline. A live lookup may hold the
+drain briefly, but neither an expired delivery nor an expired lookup can
+keep the source from freezing. A late lookup cannot reopen it.
 
 For a push endpoint, authenticate the receiver independently. Use
 `observePushedResult` with an access check binding the authenticated peer to

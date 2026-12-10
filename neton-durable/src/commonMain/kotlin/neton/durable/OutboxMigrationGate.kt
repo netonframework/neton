@@ -32,7 +32,7 @@ class OutboxMigrationGate(db: DbContext, writer: OutboxWriter) {
         val waiting = fetchAll("""
             SELECT EXISTS(SELECT 1 FROM nd_outbox o CROSS JOIN nd_outbox_writer w
                 WHERE w.singleton AND o.delivery_state='LEASED'
-                  AND LEAST(o.lease_until,w.drain_deadline)>clock_timestamp()) AS waiting
+                  AND LEAST(o.lease_until,w.drain_deadline,to_timestamp(o.accept_until))>clock_timestamp()) AS waiting
         """.trimIndent()).single().boolean("waiting")
         if (waiting) return@maintenance false
         val queryDispatch = fetchAll("""
@@ -41,9 +41,11 @@ class OutboxMigrationGate(db: DbContext, writer: OutboxWriter) {
         """.trimIndent()).single().boolean("installed")
         if (queryDispatch) {
             val queryWaiting = fetchAll("""
-                SELECT 1 FROM nd_result_target t CROSS JOIN nd_outbox_writer w
+                SELECT 1 FROM nd_result_target t JOIN nd_submission s USING (operation_id)
+                CROSS JOIN nd_outbox_writer w
                 WHERE w.singleton AND t.query_dispatch->>'token' IS NOT NULL AND LEAST(
                     (t.query_dispatch->>'leaseUntil')::bigint,
+                    CASE WHEN t.query_dispatch->>'state'='HANDED_OFF' THEN s.retention_until ELSE t.accept_until END * 1000,
                     floor(extract(epoch FROM w.drain_deadline)*1000)::bigint
                 )>floor(extract(epoch FROM clock_timestamp())*1000)::bigint LIMIT 1
             """.trimIndent()).isNotEmpty()

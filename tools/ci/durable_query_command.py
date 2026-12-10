@@ -206,7 +206,7 @@ def cutover_single_plan(stack, binary, source, target, src, target_sql, origin, 
 
 
 def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=False, interrupt=None, restore=False,
-                    accept_cutoff=False):
+                    accept_cutoff=False, retention_cutoff=False):
     with ExitStack() as stack:
         sender_db, src = stack.enter_context(database("outbox_migration" if migrate else "outbox"))
         receiver_db, dst = stack.enter_context(database("receiver"))
@@ -228,6 +228,7 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
         second_accepted, release_second = threading.Event(), threading.Event()
         mismatch, allow_terminal = threading.Event(), threading.Event()
         held_terminal, release_terminal = threading.Event(), threading.Event()
+        terminal_reply_attempted = threading.Event()
         wires, receipts, lookups = [], [], []
 
         def boot_receiver(worker):
@@ -241,6 +242,7 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
                 pass
 
             def do_POST(self):
+                held = False
                 expect(self.headers["Authorization"], f"Bearer {receive_token}")
                 expect(self.headers["traceparent"], None)  # Local correlation does not opt into propagation.
                 raw = self.rfile.read(int(self.headers["Content-Length"]))
@@ -252,7 +254,7 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
                     if len(wires) == 1:
                         accepted.set()
                         expect(release.wait(8), True)
-                        if not settle_wait and not locked_expired and not accept_cutoff:
+                        if not settle_wait and not locked_expired and not accept_cutoff and not retention_cutoff:
                             self.close_connection = True
                             return
                     elif settle_wait or interrupt:
@@ -262,6 +264,7 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
                     expect(self.path, "/command/query")
                     lookups.append(raw)
                     if status == 200 and migrate and allow_terminal.is_set() and not held_terminal.is_set():
+                        held = True
                         held_terminal.set()
                         release_terminal.wait(8)
                     if status == 200 and not allow_terminal.is_set():
@@ -269,10 +272,17 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
                         wrong["receiptId"] = "00000000-0000-4000-8000-000000000000"
                         payload = json.dumps(wrong).encode()
                         mismatch.set()
-                self.send_response(status)
-                self.send_header("Content-Length", str(len(payload)))
-                self.end_headers()
-                self.wfile.write(payload)
+                try:
+                    self.send_response(status)
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                except OSError:
+                    if not (retention_cutoff and held):
+                        raise
+                finally:
+                    if held:
+                        terminal_reply_attempted.set()
 
         relay = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), Relay))
         thread = threading.Thread(target=relay.serve_forever, daemon=True)
@@ -298,13 +308,14 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
 
         sender, sender_port = boot_sender(dispatch=not locked_expired)
         deadline = int(src("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint+:'seconds';",
-                           seconds=6 if accept_cutoff else 600))
+                           seconds=6 if accept_cutoff or retention_cutoff else 600))
         digest = hashlib.sha256(b'["neton-command-query-v1", "credit", 1, "7"]').hexdigest()
         identity = dict(protocolVersion=1, namespace="dc03-command", tenant="local", source="orders", target="ledger",
                         messageId="command-dispatch", invocationId="command-dispatch", requestDigest=digest)
         command = dict(identity=identity, operationType="credit", schemaVersion=1, acceptUntil=deadline,
                        payload="7", kind="COMMAND", replyMode="QUERY")
-        submission = json.dumps(dict(key="dispatch", commands=[command], retentionUntil=deadline + 600))
+        retention = deadline + (2 if retention_cutoff else 600)
+        submission = json.dumps(dict(key="dispatch", commands=[command], retentionUntil=retention))
         trace_id = "1" * 32
         status, operation = request(sender_port, "/outbox/query-commands", submission, send_token,
                                     traceparent=f"00-{trace_id}-{'2' * 16}-01")
@@ -345,6 +356,34 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
             raise AssertionError(f"No durable receipt; dispatch={src('SELECT query_dispatch FROM nd_result_target;')!r}")
         expect(src("SELECT query_dispatch->>'state',query_dispatch->>'attempts' FROM nd_result_target;"), "LEASED|1")
         expect(dst("SELECT balance,applies FROM ledger;"), "0|0")
+        if retention_cutoff:
+            release.set()
+            wait_for(lambda: src("SELECT query_dispatch->>'state' FROM nd_result_target;"),
+                     lambda state: state == "HANDED_OFF", "handoff before retention cutoff")
+            stop(receiver)
+            allow_terminal.set()
+            _, receiver_port = boot_receiver(worker=True)
+            expect(held_terminal.wait(6), True)
+            expect(src("""
+                SELECT (t.query_dispatch->>'leaseUntil')::bigint=s.retention_until*1000,
+                       (t.query_dispatch->>'nextPollAt')::bigint=s.retention_until*1000
+                FROM nd_result_target t JOIN nd_submission s USING(operation_id);
+            """), "t|t")
+            expect(dst("SELECT balance,applies FROM ledger;"), "7|1")
+            expect(request(sender_port, "/outbox/drain", "60000", send_token)[0], 200)
+            expect(request(sender_port, "/outbox/freeze", "", send_token), (200, b"false"))
+            src("SELECT pg_sleep_until(to_timestamp(retention_until)+interval '1 millisecond') FROM nd_submission;")
+            expect(request(sender_port, "/outbox/freeze", "", send_token), (200, b"true"))
+            release_terminal.set()
+            expect(terminal_reply_attempted.wait(5), True)
+            expect(src("SELECT writable FROM nd_outbox_writer;"), "f")
+            expect(src("SELECT query_dispatch->>'state',query_dispatch->>'token' IS NULL FROM nd_result_target;"),
+                   "HANDED_OFF|t")
+            expect(src("SELECT count(*) FROM nd_remote_result;"), "0")
+            expect(len(wires), 1)
+            expect(dst("SELECT balance,applies FROM ledger;"), "7|1")
+            print("DC-05/DC-41 QUERY retention PASS: live lookup blocks freeze only until retention; no late source result or resend")
+            return
         if accept_cutoff:
             with _hold_fixture_lock(src, "SELECT pg_backend_pid() FROM nd_result_target FOR UPDATE;",
                                     "COMMAND acceptance cutoff settlement row") as blocked:
@@ -579,6 +618,7 @@ if __name__ == "__main__":
     verify_dispatch(executable, migrate=True)
     verify_dispatch(executable, settle_wait=True)
     verify_dispatch(executable, accept_cutoff=True)
+    verify_dispatch(executable, migrate=True, retention_cutoff=True)
     verify_dispatch(executable, locked_expired=True)
     verify_dispatch(executable, interrupt="TIMEOUT")
     verify_dispatch(executable, interrupt="CANCELLED")
