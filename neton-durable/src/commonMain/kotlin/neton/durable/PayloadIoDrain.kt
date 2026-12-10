@@ -37,9 +37,9 @@ internal class PayloadIoDrain(private val db: DbContext, private val tenant: Str
 
     suspend fun start(id: String, timeoutMillis: Long): PayloadIoDrainStatus? {
         require(id.length in 1..128 && timeoutMillis in 1..120_000)
-        return db.transaction {
+        return storageTransaction {
             execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-            if (!gate(shared = false)) return@transaction null
+            if (!gate(shared = false)) return@storageTransaction null
             execute("""
                 INSERT INTO nd_payload_io_drain(tenant,drain_id,timeout_ms,deadline)
                 SELECT :tenant,:id,:timeout,clock_timestamp()+CAST(:timeout AS bigint)*interval '1 millisecond'
@@ -55,12 +55,12 @@ internal class PayloadIoDrain(private val db: DbContext, private val tenant: Str
 
     // A seal is a durable source fact, not a status-poll result. Expired reader rows
     // still block sealing: expiry alone does not prove the reader released its lease.
-    suspend fun seal(retirement: MigrationRetirementReceipt): Boolean = db.transaction {
+    suspend fun seal(retirement: MigrationRetirementReceipt): Boolean = storageTransaction {
         execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
         execute("SET LOCAL statement_timeout='5s'")
         val args = scoped + mapOf("id" to retirement.plan.migration, "receipt" to retirement.receiptId)
-        if (hasSeal(this, args)) return@transaction true
-        if (!gate(shared = false)) return@transaction false
+        if (hasSeal(this, args)) return@storageTransaction true
+        if (!gate(shared = false)) return@storageTransaction false
         execute("""
             WITH now AS MATERIALIZED (SELECT clock_timestamp() AS ts)
             INSERT INTO nd_payload_migration_quiescence(retirement_id,tenant,drain_id,proved_at,deadline)
@@ -74,6 +74,9 @@ internal class PayloadIoDrain(private val db: DbContext, private val tenant: Str
             ON CONFLICT DO NOTHING
         """.trimIndent(), args) == 1L || hasSeal(this, args)
     }
+
+    private suspend fun <R> storageTransaction(block: suspend DbContext.() -> R): R =
+        durableStorageBoundary { db.transaction(block) }
 
     private suspend fun hasSeal(context: DbContext, args: Map<String, String>): Boolean = context.fetchAll("""
         SELECT 1 FROM nd_payload_migration_quiescence

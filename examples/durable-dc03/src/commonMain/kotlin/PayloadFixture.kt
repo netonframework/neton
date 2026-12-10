@@ -127,10 +127,17 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
                     } else {
                         val parts = ctx.request.text().split('|', limit = 2)
                         val id = parts.first()
-                        val status = if (id.length !in 1..128) null
-                        else if (op == "status") catalog.ioDrainStatus(id)
-                        else parts.getOrNull(1)?.toLongOrNull()?.takeIf { it in 1..120_000 }
-                            ?.let { catalog.startIoDrain(id, it) }
+                        val status = try {
+                            if (id.length !in 1..128) null
+                            else if (op == "status") catalog.ioDrainStatus(id)
+                            else parts.getOrNull(1)?.toLongOrNull()?.takeIf { it in 1..120_000 }
+                                ?.let { catalog.startIoDrain(id, it) }
+                        } catch (_: DurableStoragePaused) {
+                            println("PAYLOAD_DRAIN_STORAGE_PAUSED reason=DISK_FULL")
+                            ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                            ctx.response.text("STORAGE_PAUSED:DISK_FULL")
+                            return@post null
+                        }
                         if (status == null) ctx.response.status = HttpStatus.CONFLICT
                         ctx.response.text(status?.name ?: "REFUSED")
                     }
@@ -144,6 +151,12 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
                             ctx.response.text("unauthorized")
                         } else {
                             val result = try { migration.call(op, ctx.request.text()) }
+                            catch (_: DurableStoragePaused) {
+                                println("PAYLOAD_MIGRATION_STORAGE_PAUSED reason=DISK_FULL")
+                                ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                                ctx.response.text("STORAGE_PAUSED:DISK_FULL")
+                                return@post null
+                            }
                             catch (_: PayloadUploadUnavailable) {
                                 ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
                                 ctx.response.text("PAYLOAD_UPLOAD_PAUSED")

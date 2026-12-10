@@ -37,3 +37,10 @@ unsettled. Do not reset `RETIRING` based on object absence: first establish that
 the previous DELETE cannot still execute using independent operational evidence.
 The default, non-draining catalog retains its original same-key cleanup retries.
 Do not use this status as a proof of migration authority or to open a target.
+
+Treat `DurableStoragePaused` from drain start or source sealing as an
+operational pause, not as a successful cutover or proof that an uncertain
+transaction rolled back. Resolve capacity, then check or retry the original
+drain ID, duration and activation plan. A committed drain keeps its original
+deadline; nothing authorizes source reopening or target activation just
+because the database was restarted.

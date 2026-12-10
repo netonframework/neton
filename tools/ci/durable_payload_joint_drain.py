@@ -14,7 +14,7 @@ from durable_dc03 import ROOT, database, expect, hold_table, request, start, sto
 from durable_payload import minio
 
 
-def run(binary):
+def run(binary, exhaust=None):
     with ExitStack() as stack:
         source, source_exists, rotate = minio(stack, credential_rotation=True)
         target, target_exists = minio(stack)
@@ -123,6 +123,12 @@ def run(binary):
             """)
 
         refused("activate")  # no source retirement
+        if exhaust is not None:
+            exhaust(source_sql, proc, "nd_payload_io_drain", "DRAIN",
+                    lambda: call("payload/io-drain/start", "plan|45000"))
+            expect(call("payload/io-drain/status", "plan"), (409, b"REFUSED"))
+            expect(source_sql("SELECT count(*) FROM nd_payload_io_drain;"), "0")
+            assert_closed()
         pending_key, pending_token = ok("payload/begin", "managed").split("|")
         reader = str(uuid.uuid4())
         with ThreadPoolExecutor(max_workers=2) as pool:
@@ -162,6 +168,19 @@ def run(binary):
         expect(source_exists(pending_key), True)
         expect(source_sql("SELECT string_agg(owner,',' ORDER BY owner) FROM nd_payload_ref;"), "before-cutover,owner")
 
+        if exhaust is not None:
+            cutoff = source_sql("SELECT deadline FROM nd_payload_io_drain;")
+            exhaust(source_sql, proc, "nd_payload_migration_quiescence", "MIGRATION",
+                    lambda: call(endpoint("activate"), "controller"))
+            expect(sealed(), "")
+            expect(source_sql("SELECT phase FROM nd_migration_control;"), "RETIRED")
+            assert_closed()
+            expect(verified, [])
+            expect(source_exists(key), True)
+            expect(target_exists(target_key), True)
+            stop(proc)
+            proc, port = service()
+            expect(source_sql("SELECT deadline FROM nd_payload_io_drain;"), cutoff)
         refused("activate")  # DB seal now exists, independent external isolation still absent
         proof = sealed()
         expect(proof.split("|")[:3], [retirement, "local", "plan"])

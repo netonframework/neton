@@ -30,6 +30,7 @@ from durable_dc03 import ROOT, database, expect, request, start, stop
 from durable_outbox_copy import wait_for
 from durable_payload import minio
 from durable_payload_external_closure import Minio
+from durable_payload_joint_drain import run as run_joint_drain
 from saga_recovery_capacity import process_log
 from serial_saga_runtime import install as install_serial_saga
 
@@ -415,8 +416,12 @@ def run_result(binary, mount, tablespace, pg_log, settlement=False, dispatch_sta
 
 
 def exhaust_upload_write(call, service, fill, mount, pg_log, relation, block, phase):
+    exhaust_payload_write(call, service, fill, mount, pg_log, relation, block, phase, "UPLOAD")
+
+
+def exhaust_payload_write(call, service, fill, mount, pg_log, relation, block, phase, kind):
     offset = pg_log.stat().st_size
-    signal = "PAYLOAD_UPLOAD_STORAGE_PAUSED reason=DISK_FULL"
+    signal = f"PAYLOAD_{kind}_STORAGE_PAUSED reason=DISK_FULL"
     previous = process_log(service.pid).count(signal)
     fill_image(mount, fill, block)
     try:
@@ -430,6 +435,16 @@ def exhaust_upload_write(call, service, fill, mount, pg_log, relation, block, ph
                    for line in errors.splitlines()), errors
     finally:
         fill.unlink()
+
+
+def run_payload_drain(binary, mount, tablespace, pg_log):
+    def exhaust(sql, service, table, kind, call):
+        relation, block = restrict_empty_table(sql, table, mount, tablespace)
+        fill = mount / f"dc18-enospc-{table}"
+        exhaust_payload_write(call, service, fill, mount, pg_log, relation, block, table, kind)
+
+    run_joint_drain(binary, exhaust)
+    print("DC-18/DC-41 payload drain disk-full PASS: no invented drain, seal or activation; original plan resumes")
 
 
 def run_payload_upload(binary, mount, tablespace, pg_log):
@@ -1211,6 +1226,7 @@ def run(binary):
                 run_event_dispatch(binary, mount, tablespace, pg_log)
                 run_event_dispatch(binary, mount, tablespace, pg_log, settlement=True)
                 run_payload_upload(binary, mount, tablespace, pg_log)
+                run_payload_drain(binary, mount, tablespace, pg_log)
                 run_direct_upload(binary, mount, tablespace, pg_log)
                 run_multipart_upload(binary, mount, tablespace, pg_log)
                 run_payload_reference(binary, mount, tablespace, pg_log)
