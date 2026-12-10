@@ -95,10 +95,12 @@ on activation, without changing attempts, due times or invocation identities.
 The move admits up to 4,096 records and 2 MB per scope.
 
 For disaster recovery, restore only to an isolated PostgreSQL database under
-a maintenance role. Apply `sql/postgresql/backup/quarantine_restored_serial_saga.sql`
-after the archive SQL in the **same** `psql --single-transaction -v ON_ERROR_STOP=1`
-call. Pass `restored_database` and `restored_epoch` from an independent reservation.
-The epoch must exceed every archived writer or restore epoch. The application
+a maintenance role. In one `psql --single-transaction -v ON_ERROR_STOP=1` call,
+apply `sql/postgresql/backup/prepare_serial_saga_restore.sql`, the archive SQL,
+then `sql/postgresql/backup/quarantine_restored_serial_saga.sql`. Pass
+`restored_database` and `restored_epoch` from an independent reservation.
+The epoch must exceed both existing target and archived writer and restore
+epochs, including when restoring an older quarantined archive. The application
 role must not own the restored tables, quarantine marker or schema. Do not allow
 application traffic during restore. No epoch or normal migration operation
 reopens this archive; reconcile it with independent participant evidence. The

@@ -341,17 +341,51 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             expect(payment("SELECT count(*) FROM serial_fixture_effect WHERE operation='refund';"), "1")
             subprocess.run(["pg_restore", "--clean", "--if-exists", "--no-owner", "--no-privileges",
                             "--file", script, archive], check=True)
-            seal = ROOT / "neton-saga/sql/postgresql/backup/quarantine_restored_serial_saga.sql"
-            restore = ["psql", "-Xq", "-v", "ON_ERROR_STOP=1", "--single-transaction",
-                       "-v", "restored_epoch=2", "-d", restored_uri, "-f", script, "-f", seal]
-            wrong = subprocess.run(restore + ["-v", "restored_database=wrong-target"], capture_output=True, text=True)
+            backup_sql = ROOT / "neton-saga/sql/postgresql/backup"
+            prepare = backup_sql / "prepare_serial_saga_restore.sql"
+            seal = backup_sql / "quarantine_restored_serial_saga.sql"
+            name = restored("SELECT current_database();")
+
+            def restore(archive_sql, epoch, target_name=name, *, prepared=True):
+                command = ["psql", "-Xq", "-v", "ON_ERROR_STOP=1", "--single-transaction", "-d", restored_uri,
+                           "-v", f"restored_epoch={epoch}", "-v", f"restored_database={target_name}"]
+                if prepared:
+                    command += ["-f", prepare]
+                return subprocess.run(command + ["-f", archive_sql, "-f", seal], capture_output=True, text=True)
+
+            wrong = restore(script, 2, "wrong-target")
             assert wrong.returncode and "does not match reservation" in wrong.stderr, wrong.stderr
+            unprepared = restore(script, 2, prepared=False)
+            assert unprepared.returncode and "restore must be prepared" in unprepared.stderr, unprepared.stderr
             expect(restored("SELECT count(*) FROM ns_saga_start;"), "0")
             expect(restored("SELECT to_regclass('public.ns_serial_saga_restore_quarantine') IS NULL;"), "t")
-            name = restored("SELECT current_database();")
-            subprocess.run(restore + ["-v", f"restored_database={name}"], check=True)
+            first_restore = restore(script, 2)
+            assert first_restore.returncode == 0, first_restore.stderr
             expect(restored(intent_sql), archived_intent)
-            expect(restored("SELECT restore_epoch FROM ns_serial_saga_restore_quarantine;"), "2")
+            epoch_query = "SELECT restore_epoch FROM ns_serial_saga_restore_quarantine;"
+            expect(restored(epoch_query), "2")
+
+            older_archive, older_sql = work / "sealed-2.dump", work / "sealed-2.sql"
+            subprocess.run(["pg_dump", "--format=custom", "--file", older_archive, restored_uri], check=True)
+            subprocess.run(["pg_restore", "--clean", "--if-exists", "--no-owner", "--no-privileges",
+                            "--file", older_sql, older_archive], check=True)
+            advance = restore(older_sql, 4)
+            assert advance.returncode == 0, advance.stderr
+            # Applying the archive first would erase the existing target epoch 4;
+            # 3 is newer than the archived 2, but stale for this target.
+            stale = restore(older_sql, 3)
+            assert stale.returncode and "exceed existing Serial Saga target epochs" in stale.stderr, stale.stderr
+            expect(restored(epoch_query), "4")
+            expect(restored(intent_sql), archived_intent)
+            with _hold_fixture_lock(restored, """
+                SELECT pg_backend_pid() FROM pg_advisory_xact_lock(hashtextextended('neton:serial-saga:backup-restore',0));
+            """, "concurrent Serial Saga restore"):
+                busy = restore(older_sql, 5)
+                assert busy.returncode and "target is already being restored" in busy.stderr, busy.stderr
+            resumed = restore(older_sql, 5)
+            assert resumed.returncode == 0, resumed.stderr
+            expect(restored(epoch_query), "5")
+            expect(restored(intent_sql), archived_intent)
 
             user, password = "dc21_saga_" + secrets.token_hex(6), secrets.token_hex(24)
             restored('CREATE ROLE :"role" LOGIN PASSWORD :\'secret\';', role=user, secret=password)
@@ -372,7 +406,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 denied = subprocess.run(["psql", "-Xqw", "-v", "ON_ERROR_STOP=1", "-d", runtime_uri, "-c", statement],
                                         capture_output=True, text=True)
                 assert denied.returncode and reason in denied.stderr, denied.stderr
-            for epoch in (0, 2):
+            for epoch in (0, 2, 5):
                 endpoint = dict(source_endpoint, epoch=epoch)
                 worker, restored_port = boot(runtime_uri, endpoint, auto=True)
                 plan = json.dumps(dict(migrationId="restored-saga", scope=dict(namespace="serial-fixture", tenant="local",
@@ -389,7 +423,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 expect(restored(intent_sql), archived_intent)
                 expect(restored("SELECT count(*) FROM ns_serial_saga_worker_capacity;"), "0")
             expect(payment("SELECT count(*) FROM serial_fixture_effect WHERE operation='refund';"), "1")
-            print("DC-21 serial Saga backup PASS: original intent stays sealed, no legacy claim or live migration evidence")
+            print("DC-21 serial Saga backup PASS: older archive cannot lower target epoch; concurrent restore fails closed")
             return
         other_process, other_port = boot()
         expect(request(other_port, "/serial/start", start_wire.replace('"original"', '"second"'), token), (503, b"CAPACITY"))

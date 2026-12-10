@@ -1,18 +1,15 @@
--- Restore-only. Run after the archive in the same psql --single-transaction
--- invocation, on an isolated target with no application connections.
+-- Restore-only. Run after the preparation and archive, in the same psql
+-- --single-transaction invocation, on an isolated target.
 -- The application role must not own the restored tables or the quarantine.
 \set ON_ERROR_STOP on
 LOCK TABLE public.ns_serial_saga_cutover IN ACCESS EXCLUSIVE MODE NOWAIT;
-\if :{?restored_database}
-SELECT set_config('neton.restored_saga_database', :'restored_database', true);
-\else
-DO $$ BEGIN RAISE EXCEPTION 'Missing restored_database psql variable'; END; $$;
-\endif
-\if :{?restored_epoch}
-SELECT set_config('neton.restored_saga_epoch', :'restored_epoch', true);
-\else
-DO $$ BEGIN RAISE EXCEPTION 'Missing restored_epoch psql variable'; END; $$;
-\endif
+DO $$
+BEGIN
+    IF current_setting('neton.restored_saga_prepared_tx', true) IS DISTINCT FROM pg_current_xact_id()::text THEN
+        RAISE EXCEPTION 'Serial Saga restore must be prepared before applying the archive in this transaction';
+    END IF;
+END;
+$$;
 
 CREATE TABLE IF NOT EXISTS public.ns_serial_saga_restore_quarantine (
     singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
