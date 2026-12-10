@@ -15,6 +15,7 @@ from pathlib import Path
 from queue import Queue
 
 from durable_dc03 import database, expect, request, start, stop
+from durable_inbox_migration import verify_restored_control_proofs
 from durable_outbox_drain import hold_receipt
 
 
@@ -333,6 +334,7 @@ def run(binary):
         expect(source_sql("SELECT writable FROM nd_outbox_writer;"), "f")
         expect(outbox(sender, "submit", input_for("retired-source", "99")), (503, b"UNKNOWN"))
         expect(snapshot(source_sql), frozen)
+        verify_restored_control_proofs(binary, source, source_sql, target, target_sql, outbox=True)
         print("Outbox copy PASS: stable copied IDs and trace, fresh retry span, pinned key recovery, one effect per message")
 
 

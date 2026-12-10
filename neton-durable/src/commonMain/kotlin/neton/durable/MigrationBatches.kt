@@ -340,7 +340,7 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
             LEFT JOIN nd_migration_retirement r USING (resource_id,migration_id)
             LEFT JOIN nd_migration_activation a USING (resource_id,migration_id)
             WHERE c.resource_id=:resource AND c.migration_id=:migration
-              AND to_regclass('public.nd_inbox_restore_quarantine') IS NULL
+              AND $migrationRestoreOpen
         """.trimIndent(), mapOf("resource" to resource, "migration" to plan.migration)).singleOrNull()
             ?: throw MigrationBatchConflict()
         if (row.string("plan_digest") != plan.planDigest || row.string("source_resource") != plan.sourceResource ||
@@ -433,7 +433,7 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
                     COALESCE(p.source_resource=c.resource_id,false) AS cutover_source
                 FROM nd_migration_control c LEFT JOIN nd_migration_cutover p USING (resource_id,migration_id)
                 WHERE c.resource_id=:resource AND c.migration_id=:migration
-                  AND to_regclass('public.nd_inbox_restore_quarantine') IS NULL
+                  AND $migrationRestoreOpen
                 FOR UPDATE OF c
             """.trimIndent(), scope(authority)).singleOrNull() ?: throw MigrationBatchConflict()
             if (row.string("plan_digest") != authority.planDigest) throw MigrationBatchConflict()
@@ -455,3 +455,7 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
 
     private val uuid = Regex("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 }
+
+// The reserved Outbox seal function is present even in backups made before control-table sealing.
+private const val migrationRestoreOpen = """to_regclass('public.nd_inbox_restore_quarantine') IS NULL
+    AND to_regprocedure('public.nd_reject_restored_outbox_writer_change()') IS NULL"""

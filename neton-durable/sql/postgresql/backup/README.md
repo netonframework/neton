@@ -51,6 +51,9 @@ held during the HTTP lookup. A missing, mismatched
 or expired receipt does not authorize replay.
 This profile intentionally offers no automatic unlock or replay command. Quarantine does
 not isolate an old primary or protect a raw clone made outside this restore procedure.
+Authoritative cutover proof reads and control writes are also rejected on the
+sealed database. A historic retirement or activation receipt remains inspectable
+in the archive but cannot authorize another controller to continue a migration.
 
 The integration entry point is `tools/ci/durable_outbox_backup.py <native-fixture>`.
 Use a disposable PostgreSQL instance whose fixture administrator can create databases

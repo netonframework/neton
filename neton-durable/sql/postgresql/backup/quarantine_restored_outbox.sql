@@ -54,5 +54,21 @@ CREATE TRIGGER nd_restored_outbox_quarantine
 
 ALTER TABLE public.nd_outbox_writer ENABLE ALWAYS TRIGGER nd_restored_outbox_quarantine;
 
+DO $$
+DECLARE
+    relation text;
+BEGIN
+    FOREACH relation IN ARRAY ARRAY['nd_migration_control','nd_migration_cutover',
+        'nd_migration_batch','nd_migration_retirement','nd_migration_activation'] LOOP
+        IF to_regclass(format('public.%I',relation)) IS NULL THEN CONTINUE; END IF;
+        EXECUTE format('LOCK TABLE public.%I IN ACCESS EXCLUSIVE MODE NOWAIT',relation);
+        EXECUTE format('DROP TRIGGER IF EXISTS nd_restored_outbox_quarantine ON public.%I',relation);
+        EXECUTE format('CREATE TRIGGER nd_restored_outbox_quarantine BEFORE INSERT OR UPDATE OR DELETE OR TRUNCATE
+            ON public.%I FOR EACH STATEMENT EXECUTE FUNCTION public.nd_reject_restored_outbox_writer_change()',relation);
+        EXECUTE format('ALTER TABLE public.%I ENABLE ALWAYS TRIGGER nd_restored_outbox_quarantine',relation);
+    END LOOP;
+END;
+$$;
+
 -- Keep pending envelopes and previous receipts intact for offline reconciliation.
 -- No unlock is provided: missing evidence must never lead to automatic replay.
