@@ -77,6 +77,10 @@ ingress records at most one conflict marker per invocation on the active writer.
 History exposes the marker without storing the contradictory body or changing the
 original result. Fenced workers cannot record it. Install V016 on both sides before
 starting a scope move; the marker is part of the transferred intent snapshot.
+For worker replies rejected after a claim expires, is superseded, or loses writer
+authority, route `onDiscardedReply` to the host's diagnostic sink. It runs outside
+the settlement transaction and reports only a reason, not the reply or any Saga or
+participant identifiers. It does not authorize a write from a stale worker.
 
 V013 supports moving a dedicated scope once between fenced writer epochs.
 Install the same retention schema on both databases, reserve the pinned

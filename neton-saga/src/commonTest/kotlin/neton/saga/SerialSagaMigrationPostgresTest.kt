@@ -149,6 +149,7 @@ class SerialSagaMigrationPostgresTest {
         val schedule = "SELECT lease_until_ms,due_ms FROM ns_serial_saga_intent WHERE invocation_id=:inv"
         val entered = CompletableDeferred<Unit>()
         val release = CompletableDeferred<Unit>()
+        val discarded = mutableListOf<SagaDiscardedReplyReason>()
         coroutineScope {
             val worker = async {
                 from.runOne(transport(dispatch = {
@@ -156,7 +157,10 @@ class SerialSagaMigrationPostgresTest {
                     entered.complete(Unit)
                     release.await()
                     failed
-                }))
+                })) {
+                    discarded += it
+                    error("the observer must not change the settled worker outcome")
+                }
             }
             entered.await()
             assertNull(a.freeze(plan, b::reservation))
@@ -190,6 +194,7 @@ class SerialSagaMigrationPostgresTest {
             release.complete(Unit)
             assertEquals(SagaWorkerOutcome.PROGRESSED, worker.await())
         }
+        assertEquals(listOf(SagaDiscardedReplyReason.FENCED_WRITER), discarded)
         assertNull(from.history(id)?.single()?.result)
         assertEquals(1, to.history(id)?.single()?.attempts)
         assertFalse(source.transaction { serialSagaWriterAuthorized(plan.scope, plan.source.epoch) })

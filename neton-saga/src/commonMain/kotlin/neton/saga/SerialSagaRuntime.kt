@@ -116,7 +116,11 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
     }
 
     /** Poll from a host-owned worker. A fresh claim sends once; every subsequent claim only queries. */
-    suspend fun runOne(transport: SagaStepTransport): SagaWorkerOutcome {
+    suspend fun runOne(transport: SagaStepTransport): SagaWorkerOutcome = runOne(transport) {}
+
+    /** Notify only after the settlement transaction exits. Do not block in this observer. */
+    suspend fun runOne(transport: SagaStepTransport,
+        onDiscardedReply: (SagaDiscardedReplyReason) -> Unit): SagaWorkerOutcome {
         boundary()
         val work = try {
             claimNext()
@@ -134,9 +138,15 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
             val result = if (budget <= 0) null else withTimeoutOrNull(budget) {
                 if (work.invocation.attempt == 1) transport.dispatch(intent) else transport.query(intent)
             }
-            writeDb.transaction {
+            val discarded = writeDb.transaction {
                 if (serialSagaWriterAuthorized(scope, writerEpoch, settling = true)) finish(work, result)
-                else work.permit?.let { checkNotNull(serialCapacityGate).releaseWorker(it) }
+                else {
+                    work.permit?.let { checkNotNull(serialCapacityGate).releaseWorker(it) }
+                    SagaDiscardedReplyReason.FENCED_WRITER.takeIf { result != null }
+                }
+            }
+            if (discarded != null) {
+                reportWorkerObservation { onDiscardedReply(discarded) }
             }
         }
         return SagaWorkerOutcome.PROGRESSED
@@ -165,22 +175,23 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
 
     /** Report physical storage pauses separately from ordinary worker failures. */
     suspend fun runWorker(transport: SagaStepTransport, pollMillis: Long = 50,
-        onStoragePaused: () -> Unit, onWorkerFailure: () -> Unit) {
+        onStoragePaused: () -> Unit, onWorkerFailure: () -> Unit) =
+        runWorker(transport, pollMillis, onStoragePaused, onWorkerFailure) {}
+
+    suspend fun runWorker(transport: SagaStepTransport, pollMillis: Long = 50,
+        onStoragePaused: () -> Unit, onWorkerFailure: () -> Unit,
+        onDiscardedReply: (SagaDiscardedReplyReason) -> Unit) {
         boundary()
         require(pollMillis in 10..5_000)
         var backoff = pollMillis
         while (true) {
             val outcome = try {
-                runOne(transport)
+                runOne(transport, onDiscardedReply)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
-                try {
+                reportWorkerObservation {
                     if (failure is DurableStoragePaused) onStoragePaused() else onWorkerFailure()
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (_: Exception) {
-                    // Failure reporting cannot change the durable schedule.
                 }
                 delay(backoff)
                 backoff = (backoff * 2).coerceAtMost(5_000L)
@@ -188,6 +199,16 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
             }
             backoff = pollMillis
             if (outcome == SagaWorkerOutcome.IDLE) delay(pollMillis) else yield()
+        }
+    }
+
+    private inline fun reportWorkerObservation(observe: () -> Unit) {
+        try {
+            observe()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            // Observation cannot change the durable schedule.
         }
     }
 
@@ -316,23 +337,25 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
         return Work.Call(pending.copy(attempt = pending.attempt + 1, leaseUntil = lease), permit)
     }
 
-    private suspend fun DbContext.finish(call: Work.Call, result: SagaStepResult?) {
+    private suspend fun DbContext.finish(call: Work.Call, result: SagaStepResult?): SagaDiscardedReplyReason? {
         call.permit?.let { checkNotNull(serialCapacityGate).releaseWorker(it) }
         val ref = call.invocation.intent.ref
-        val saga = lock(ref.sagaId) ?: return
+        val stale = SagaDiscardedReplyReason.STALE_CLAIM.takeIf { result != null }
+        val saga = lock(ref.sagaId) ?: return stale
         val current = invocation(saga, ref.invocationId)
         val time = now()
         if (saga.current != ref.invocationId || current.attempt != call.invocation.attempt ||
             (current.leaseUntil ?: 0) <= time || saga.state == SerialSagaState.NEEDS_ATTENTION)
-            return
+            return stale
         if (result != null) {
             val applied = applyResult(saga, current, result, time)
-            if (applied == SagaResultDisposition.APPLIED || applied == SagaResultDisposition.DEFINITION_UNAVAILABLE) return
+            if (applied == SagaResultDisposition.APPLIED || applied == SagaResultDisposition.DEFINITION_UNAVAILABLE) return null
         }
         check(execute("""
             UPDATE ns_serial_saga_intent SET lease_until_ms=NULL,due_ms=:due
             WHERE invocation_id=:inv AND attempt=:attempt
         """.trimIndent(), current.args + ("due" to minOf(time + current.retryMillis, current.intent.deadlineEpochMillis))) == 1L)
+        return null
     }
 
     private suspend fun DbContext.applyResult(saga: Checkpoint, row: Invocation, result: SagaStepResult,

@@ -15,6 +15,7 @@ from pathlib import Path
 
 from durable_dc03 import ROOT, _hold_fixture_lock, database, expect, request, start, stop
 from saga_forward_cutover import kill, unread_post
+from saga_recovery_capacity import process_log
 
 
 def install(sql):
@@ -179,7 +180,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             expect(status, 200)
             saga = saga_ref.decode()
             progress()  # The next step is capture.
-            _, second_port = boot()
+            query_worker, second_port = boot()
 
             def second(operation, body="", auth=token):
                 return request(second_port, f"/serial/{operation}", body, auth)
@@ -231,6 +232,9 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                     release_capture.set()
                     release_query.set()
             cancelled = result_race == "cancel-first"
+            for worker in (proc, query_worker):
+                observed = [line for line in process_log(worker.pid).splitlines() if line.startswith("SERIAL_SAGA_REPLY_DISCARDED")]
+                expect(observed, ["SERIAL_SAGA_REPLY_DISCARDED reason=STALE_CLAIM"])
             expect(coordinator("SELECT revision FROM ns_serial_saga;"), str(revision + (2 if cancelled else 1)))
             expect(coordinator("SELECT attempt,succeeded FROM ns_serial_saga_intent WHERE operation='capture';"), "2|t")
             expect(coordinator("SELECT conflicting_result_seen FROM ns_serial_saga_intent WHERE operation='capture';"), "f")

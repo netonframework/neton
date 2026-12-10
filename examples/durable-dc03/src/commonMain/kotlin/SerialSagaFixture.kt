@@ -120,7 +120,8 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
             worker = CoroutineScope(Dispatchers.Default).launch {
                 saga.runWorker(checkNotNull(transport), onStoragePaused = {
                     println("SERIAL_SAGA_STORAGE_PAUSED reason=DISK_FULL")
-                }, onWorkerFailure = { println("SERIAL_SAGA_WORKER_PAUSED") })
+                }, onWorkerFailure = { println("SERIAL_SAGA_WORKER_PAUSED") },
+                    onDiscardedReply = { println("SERIAL_SAGA_REPLY_DISCARDED reason=${it.name}") })
             }
         }
         routing {
@@ -161,7 +162,9 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
                         checkNotNull(saga).start("checkout", start.key, start.version, start.input).sagaId
                     }
                     "status" -> checkNotNull(saga).status(raw)?.let { "${it.state}|${it.flowVersion}|${it.current?.operation.orEmpty()}" }
-                    "tick" -> checkNotNull(saga).runOne(checkNotNull(transport)).name
+                    "tick" -> checkNotNull(saga).runOne(checkNotNull(transport)) {
+                        println("SERIAL_SAGA_REPLY_DISCARDED reason=${it.name}")
+                    }.name
                     "result" -> json.decodeFromString<SerialEvidence>(raw).let { checkNotNull(saga).recordResult(it.ref, it.result).name }
                     "management-audit" -> {
                         val query = json.decodeFromString<SerialAuditQuery>(raw)

@@ -112,6 +112,7 @@ interface SagaStepTransport {
 enum class SerialSagaState { WAITING, COMPENSATING, SUCCEEDED, COMPENSATED, NEEDS_ATTENTION }
 enum class SagaResultDisposition { APPLIED, DUPLICATE, CONFLICT, NOT_MATCHED, INVALID, DEFINITION_UNAVAILABLE }
 enum class SagaWorkerOutcome { IDLE, PROGRESSED }
+enum class SagaDiscardedReplyReason { STALE_CLAIM, FENCED_WRITER }
 
 data class SerialSagaStatus(
     val sagaId: String,
