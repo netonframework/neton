@@ -242,7 +242,11 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
                         } } catch (_: PayloadLeaseExpired) { null }
                         catch (_: PayloadReferencePaused) { null }
                         catch (_: DurableStoragePaused) {
-                            val phase = if (op == "collect" || op == "sweep") "COLLECTION" else "REFERENCE"
+                            val phase = when (op) {
+                                "collect", "sweep" -> "COLLECTION"
+                                "read", "renew-read", "prepare-read", "prepare-read-short", "read-prepared" -> "READER"
+                                else -> "REFERENCE"
+                            }
                             println("PAYLOAD_${phase}_STORAGE_PAUSED reason=DISK_FULL")
                             ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
                             ctx.response.text("STORAGE_PAUSED:DISK_FULL")

@@ -451,6 +451,58 @@ def run_payload_reference(binary, mount, tablespace, pg_log):
         expect(call("read", f"{key}|owner|{uuid.uuid4()}"), (200, b"original"))
         print("DC-18 payload reference disk-full PASS: no partial attachment; original object and owner recover once")
 
+        # A fresh relation forces real heap growth at admission; a separate relation
+        # makes the later claim fail even if the reader heap has room for the update.
+        sql("""
+            TRUNCATE nd_payload_reader;
+            CREATE TABLE fixture_reader_claim(token uuid NOT NULL);
+            CREATE FUNCTION fixture_record_reader_claim() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                INSERT INTO fixture_reader_claim VALUES (NEW.token);
+                RETURN NEW;
+            END $$;
+            CREATE TRIGGER fixture_reader_claim AFTER UPDATE OF available ON nd_payload_reader
+                FOR EACH ROW WHEN (OLD.available AND NOT NEW.available) EXECUTE FUNCTION fixture_record_reader_claim();
+        """)
+        reserve_relation, block = restrict_empty_table(sql, "nd_payload_reader", mount, tablespace)
+        claim_relation, _ = restrict_empty_table(sql, "fixture_reader_claim", mount, tablespace)
+        reader = str(uuid.uuid4())
+        read_args = f"{key}|owner|{reader}"
+        fill = mount / "dc18-enospc-payload-reader"
+        signal = "PAYLOAD_READER_STORAGE_PAUSED reason=DISK_FULL"
+
+        def paused_at(route, relation):
+            offset = pg_log.stat().st_size
+            previous = process_log(service.pid).count(signal)
+            fill_image(mount, fill, block)
+            expect(call(route, read_args), PAUSED)
+            wait_for(lambda: process_log(service.pid).count(signal), lambda count: count > previous,
+                     f"{route} explicitly reports physical reader exhaustion")
+            with pg_log.open("rb") as log:
+                log.seek(offset)
+                errors = log.read().decode(errors="replace")
+            assert any("53100:" in line and relation in line and "No space left on device" in line
+                       for line in errors.splitlines()), errors
+            expect(sql("SELECT count(*) FROM fixture_verified_get;"), "0")
+            fill.unlink()
+
+        paused_at("prepare-read", reserve_relation)
+        expect(sql("SELECT count(*) FROM nd_payload_reader;"), "0")
+        expect(call("read-prepared", read_args), (409, b"REFUSED"))
+        expect(call("prepare-read", read_args), (200, b"PREPARED"))
+        reservation = sql("SELECT token,version,available FROM nd_payload_reader;")
+        expect(reservation.split("|")[0], reader)
+        expect(reservation.split("|")[-1], "t")
+        paused_at("read-prepared", claim_relation)
+        expect(sql("SELECT token,version,available FROM nd_payload_reader;"), reservation)
+        expect(exists(key), True)
+        expect(call("read-prepared", read_args), (200, b"original"))
+        expect(call("read-prepared", read_args), (409, b"REFUSED"))
+        expect(sql("SELECT token FROM fixture_reader_claim;"), reader)
+        expect(sql("SELECT count(*) FROM nd_payload_reader;"), "0")
+        expect(sql("SELECT object_key FROM fixture_verified_get;"), key)
+        print("DC-18/DC-43 reader disk-full PASS: no GET before durable claim; original token recovers once")
+
 
 def run_payload_collection(binary, mount, tablespace, pg_log, settlement=False):
     with ExitStack() as stack:

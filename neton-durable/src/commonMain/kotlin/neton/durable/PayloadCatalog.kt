@@ -395,14 +395,14 @@ class PayloadCatalog private constructor(
         require(leaseMillis in 1..30_000 && hardMillis in leaseMillis..120_000)
         val started = TimeSource.Monotonic.markNow()
         val params = key(objectKey) + ("token" to readerToken)
-        val digest = db.transaction {
+        val digest = storageTransaction {
             execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-            if (ioDrain?.admit(this) == false) return@transaction null
-            val row = lock(objectKey) ?: return@transaction null
-            if (row.string("state") != "LIVE") return@transaction null
-            if (!hasReference(objectKey, owner)) return@transaction null
+            if (ioDrain?.admit(this) == false) return@storageTransaction null
+            val row = lock(objectKey) ?: return@storageTransaction null
+            if (row.string("state") != "LIVE") return@storageTransaction null
+            if (!hasReference(objectKey, owner)) return@storageTransaction null
             row.requireHealthy()
-            if (!reserveReader(params, leaseMillis, hardMillis, null)) return@transaction null
+            if (!reserveReader(params, leaseMillis, hardMillis, null)) return@storageTransaction null
             row.string("digest")
         } ?: return null
         return readWithLease(objectKey, params, digest, leaseMillis, started, leaseMillis, 0, getVerified)
@@ -412,11 +412,11 @@ class PayloadCatalog private constructor(
     suspend fun prepareRead(objectKey: String, owner: String, readerToken: String, leaseMillis: Long, hardMillis: Long): Boolean {
         outsideTransaction()
         require(leaseMillis in 1..30_000 && hardMillis in leaseMillis..120_000)
-        return db.transaction {
+        return storageTransaction {
             execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-            if (ioDrain?.admit(this) == false) return@transaction false
-            val row = lock(objectKey) ?: return@transaction false
-            if (row.string("state") != "LIVE" || !hasReference(objectKey, owner)) return@transaction false
+            if (ioDrain?.admit(this) == false) return@storageTransaction false
+            val row = lock(objectKey) ?: return@storageTransaction false
+            if (row.string("state") != "LIVE" || !hasReference(objectKey, owner)) return@storageTransaction false
             row.requireHealthy()
             reserveReader(key(objectKey) + ("token" to readerToken), leaseMillis, hardMillis, owner)
         }
@@ -450,21 +450,21 @@ class PayloadCatalog private constructor(
         require(leaseMillis in 1..30_000)
         val started = TimeSource.Monotonic.markNow()
         val params = key(objectKey) + ("token" to readerToken)
-        val proven = db.transaction {
+        val proven = storageTransaction {
             if (ioDrain != null) {
                 execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-                if (!ioDrain.admit(this)) return@transaction null
+                if (!ioDrain.admit(this)) return@storageTransaction null
             }
-            val row = lock(objectKey) ?: return@transaction null
-            if (row.string("state") != "LIVE" || !hasReference(objectKey, owner)) return@transaction null
+            val row = lock(objectKey) ?: return@storageTransaction null
+            if (row.string("state") != "LIVE" || !hasReference(objectKey, owner)) return@storageTransaction null
             row.requireHealthy()
-            if (!lockReader(params)) return@transaction null
+            if (!lockReader(params)) return@storageTransaction null
             val claimed = fetchAll("""
                 WITH now AS (SELECT clock_timestamp() AS ts)
                 UPDATE nd_payload_reader SET available=false,version=version+1 FROM now
                 WHERE $predicate AND token=CAST(:token AS uuid) AND reserved_owner=:owner AND available AND expires_at>ts
                 RETURNING version,floor(extract(epoch FROM expires_at-ts)*1000)::bigint AS remaining
-            """.trimIndent(), params + ("owner" to owner)).singleOrNull() ?: return@transaction null
+            """.trimIndent(), params + ("owner" to owner)).singleOrNull() ?: return@storageTransaction null
             Triple(row.string("digest"), claimed.long("version"), claimed.long("remaining"))
         } ?: return null
         return readWithLease(objectKey, params, proven.first, leaseMillis, started, proven.third, proven.second, getVerified)
@@ -554,29 +554,29 @@ class PayloadCatalog private constructor(
     suspend fun collect(objectKey: String, delete: suspend (String) -> Unit): Boolean =
         collectScoped(objectKey, null, delete)
 
-    private suspend fun <R> collectionTransaction(block: suspend DbContext.() -> R): R =
+    private suspend fun <R> storageTransaction(block: suspend DbContext.() -> R): R =
         durableStorageBoundary { db.transaction(block) }
 
     private suspend fun claimCollection(objectKey: String, store: String?): String? =
-        collectionTransaction {
+        storageTransaction {
             execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
             if (ioDrain != null) {
-                if (!ioDrain.admit(this)) return@collectionTransaction null
+                if (!ioDrain.admit(this)) return@storageTransaction null
             }
-            val row = lock(objectKey) ?: return@collectionTransaction null
-            if (row.stringOrNull("multipart_store") != store) return@collectionTransaction null
-            if (row.integrityProblem() != null) return@collectionTransaction null
-            if (row.long("finalized") == 1L) return@collectionTransaction "FINAL"
-            if (row.string("upload_phase") == "EXTERNAL_CLAIMED") return@collectionTransaction null
+            val row = lock(objectKey) ?: return@storageTransaction null
+            if (row.stringOrNull("multipart_store") != store) return@storageTransaction null
+            if (row.integrityProblem() != null) return@storageTransaction null
+            if (row.long("finalized") == 1L) return@storageTransaction "FINAL"
+            if (row.string("upload_phase") == "EXTERNAL_CLAIMED") return@storageTransaction null
             val state = row.string("state")
-            if (ioDrain != null && state == "RETIRING") return@collectionTransaction null
+            if (ioDrain != null && state == "RETIRING") return@storageTransaction null
             val params = key(objectKey)
             if ((ioDrain != null || state !in setOf("RETIRING", "DELETED")) && execute("""
                 UPDATE nd_payload SET state='RETIRING' WHERE $predicate
                   AND retain_until<=clock_timestamp() AND upload_until<=clock_timestamp()
                   AND NOT EXISTS (SELECT 1 FROM nd_payload_ref WHERE $predicate)
                   AND NOT EXISTS (SELECT 1 FROM nd_payload_reader WHERE $predicate AND expires_at>clock_timestamp())
-            """.trimIndent(), params) != 1L) return@collectionTransaction null
+            """.trimIndent(), params) != 1L) return@storageTransaction null
             row.string("upload_phase")
         }
 
