@@ -12,7 +12,7 @@ import kotlin.coroutines.CoroutineContext
 
 class PayloadReferencePaused : IllegalStateException("Managed payload reference operations are paused")
 
-/** Enlist one managed payload catalog before taking any application locks. */
+/** Enlist one managed or owner-bound direct payload catalog before taking any application locks. */
 suspend fun <R> DbContext.transaction(catalog: PayloadCatalog, block: suspend DbContext.() -> R): R =
     catalog.referenceTransaction(this, block)
 

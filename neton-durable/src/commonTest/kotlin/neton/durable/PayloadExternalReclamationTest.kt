@@ -28,11 +28,18 @@ class PayloadExternalReclamationTest {
         val uri = getEnv("NETON_PAYLOAD_TEST_URI") ?: return@runBlocking
         require(Regex("postgresql://[^:@/]+:[^@/]+@127\\.0\\.0\\.1:[0-9]+/dc03_payload_[a-f0-9]{32}").matches(uri))
         val config = DatabaseConfig(DatabaseDriver.POSTGRESQL, uri)
-        val (late, live) = SqlxDatabase.withIsolatedContext(config) { db ->
+        val (late, live, owned) = SqlxDatabase.withIsolatedContext(config) { db ->
             val minio = Fixture(db)
             val catalog = PayloadCatalog(db, TENANT, minio.verifier)
             val late = catalog.beginExternal(60_000, 60_000)
             val live = catalog.beginExternal(60_000, 60_000)
+            val owned = catalog.beginExternal("owner", 60_000, 60_000)
+            assertFalse(catalog.claimExternalUpload(owned))
+            assertFalse(catalog.claimExternalUpload("other", owned))
+            assertFalse(PayloadCatalog(db, "other-tenant", minio.verifier).claimExternalUpload("owner", owned))
+            assertTrue(catalog.claimExternalUpload("owner", owned))
+            assertFalse(catalog.claimExternalUpload("owner", owned))
+            assertEquals("stored", minio.call("put", TENANT, owned.key, owned.token))
             assertFalse(catalog.closeExternalUpload(late))
             assertFalse(catalog.claimExternalUpload(late.copy(token = live.token)))
             coroutineScope {
@@ -51,7 +58,7 @@ class PayloadExternalReclamationTest {
             assertEquals("stored", minio.call("put", TENANT, late.key, late.token))
             assertFalse(catalog.closeExternalUpload(late))
             assertEquals("present", minio.call("exists", late.key))
-            late to live
+            Triple(late, live, owned)
         }
 
         SqlxDatabase.withIsolatedContext(config) { db ->
@@ -60,6 +67,33 @@ class PayloadExternalReclamationTest {
             assertFalse(PayloadCatalog(db, TENANT).closeExternalUpload(late))
             assertFalse(catalog.collect(late.key) { error("Restart lost the closure obligation") })
             assertEquals("rotated", minio.call("rotate"))
+            assertFalse(catalog.closeExternalUpload(owned))
+            assertFalse(catalog.closeExternalUpload("other", owned))
+            assertTrue(catalog.closeExternalUpload("owner", owned))
+            val digest = minio.call("digest", owned.key)
+            assertFalse(catalog.stage(owned, digest))
+            assertFalse(catalog.stageExternal("other", owned, digest))
+            assertFalse(catalog.stageExternal("owner", owned.copy(token = live.token), digest))
+            assertTrue(catalog.stageExternal("owner", owned, digest))
+            assertFalse(db.transaction { catalog.attach(owned.key, "owner") })
+            assertFails { db.transaction { catalog.attachExternal("owner", owned) } }
+            assertFails {
+                db.transaction(catalog) {
+                    assertTrue(catalog.attachExternal("owner", owned))
+                    error("Roll back owner write")
+                }
+            }
+            assertFalse(catalog.prepareRead(owned.key, "owner", owned.token, 5_000, 10_000))
+            db.transaction(catalog) {
+                assertFalse(catalog.attachExternal("other", owned))
+                assertTrue(db.transaction(catalog) { catalog.attachExternal("owner", owned) })
+                assertFalse(catalog.detach(owned.key, "owner"))
+                assertFalse(catalog.detachExternal("other", owned))
+            }
+            assertFalse(catalog.prepareRead(owned.key, "other", owned.token, 5_000, 10_000))
+            assertTrue(db.transaction(catalog) { catalog.detachExternal("owner", owned) })
+            db.expire(owned.key)
+            assertTrue(catalog.collect(owned.key) { assertEquals("deleted", minio.call("delete", it)) })
             assertFalse(catalog.closeExternalUpload(late.copy(token = live.token)))
             assertTrue(catalog.closeExternalUpload(late))
             assertTrue(catalog.closeExternalUpload(late))

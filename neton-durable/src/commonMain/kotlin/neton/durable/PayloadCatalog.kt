@@ -57,6 +57,10 @@ class PayloadCatalog private constructor(
     private val references = ioDrain?.let { PayloadReferenceTransaction(db, it::admitReferenceChange) }
     // Old catalog profiles do not require V040.
     private val unboundUpload = "(to_jsonb(nd_payload)->>'multipart_owner') IS NULL"
+    private val directOwner = "(to_jsonb(nd_payload)->>'direct_owner')"
+    private val directReferences = externalClosureVerifier?.let {
+        PayloadReferenceTransaction(db, ::requireReferenceIsolation)
+    }
 
     /** V040; the application authenticates the owner before calling the broker. */
     fun multipart(storage: S3MultipartStorage): ExternalMultipartPayloads {
@@ -90,7 +94,14 @@ class PayloadCatalog private constructor(
         return beginWithPhase(uploadMillis, retainMillis, "EXTERNAL_RESERVED")
     }
 
-    private suspend fun beginWithPhase(uploadMillis: Long, retainMillis: Long, phase: String): PayloadUpload {
+    /** V042. [owner] comes from the host's authenticated identity, never from the upload request. */
+    suspend fun beginExternal(owner: String, uploadMillis: Long, retainMillis: Long): PayloadUpload {
+        checkNotNull(externalClosureVerifier) { "External uploads require a deployment closure verifier" }
+        require(owner.isNotBlank() && owner.length <= 512)
+        return beginWithPhase(uploadMillis, retainMillis, "EXTERNAL_RESERVED", owner)
+    }
+
+    private suspend fun beginWithPhase(uploadMillis: Long, retainMillis: Long, phase: String, owner: String? = null): PayloadUpload {
         outsideTransaction()
         require(uploadMillis in 1..86_400_000 && retainMillis in uploadMillis..2_592_000_000)
         require(ioDrain == null || phase == "UNCLAIMED") { "I/O drain does not support direct uploads" }
@@ -99,7 +110,14 @@ class PayloadCatalog private constructor(
             execute("SET LOCAL statement_timeout='5s'")
             if (ioDrain?.admit(this) == false) return@storageTransaction null
             if (!reserveCleanupCapacity()) return@storageTransaction null
-            insertUpload(uploadMillis, retainMillis, phase)
+            if (owner == null) insertUpload(uploadMillis, retainMillis, phase)
+            else fetchAll("""
+                INSERT INTO nd_payload(tenant,upload_until,retain_until,upload_phase,direct_owner)
+                VALUES (:tenant,clock_timestamp()+CAST(:upload AS bigint)*interval '1 millisecond',
+                    clock_timestamp()+CAST(:retain AS bigint)*interval '1 millisecond','EXTERNAL_RESERVED',:owner)
+                RETURNING object_key::text AS key,upload_token::text AS token
+            """.trimIndent(), mapOf("tenant" to tenant, "upload" to uploadMillis, "retain" to retainMillis,
+                "owner" to owner)).single().let { PayloadUpload(it.string("key"), it.string("token")) }
         } ?: throw PayloadUploadUnavailable()
     }
 
@@ -129,25 +147,43 @@ class PayloadCatalog private constructor(
     /** Grant only after a known successful commit. Issue a create-only capability for this key, with
      * a lifetime bounded by the original reservation window. Never reissue after false or an unknown commit.
      */
-    suspend fun claimExternalUpload(upload: PayloadUpload): Boolean {
+    suspend fun claimExternalUpload(upload: PayloadUpload): Boolean = claimDirect(null, upload)
+
+    suspend fun claimExternalUpload(owner: String, upload: PayloadUpload): Boolean = claimDirect(owner, upload)
+
+    private fun directScope(owner: String?): String {
+        val ownerScope = if (owner == null) "$directOwner IS NULL" else "direct_owner=:owner"
+        return "$predicate AND upload_token=CAST(:token AS uuid) AND $unboundUpload AND $ownerScope"
+    }
+
+    private fun directParams(owner: String?, upload: PayloadUpload): Map<String, String> =
+        (key(upload.key) + ("token" to upload.token)).let { if (owner == null) it else it + ("owner" to owner) }
+
+    private suspend fun claimDirect(owner: String?, upload: PayloadUpload): Boolean {
         outsideTransaction()
         if (externalClosureVerifier == null) return false
-        return updateCurrentUpload(key(upload.key) + ("token" to upload.token), """
-            UPDATE nd_payload SET upload_phase='EXTERNAL_CLAIMED' WHERE $predicate
-              AND upload_token=CAST(:token AS uuid) AND upload_phase='EXTERNAL_RESERVED'
+        val scope = directScope(owner)
+        return updateCurrentUpload(directParams(owner, upload), """
+            UPDATE nd_payload SET upload_phase='EXTERNAL_CLAIMED' WHERE $scope
+              AND upload_phase='EXTERNAL_RESERVED'
               AND state='UPLOADING' AND upload_until>clock_timestamp()
-        """.trimIndent())
+        """.trimIndent(), lockPredicate = scope)
     }
 
     /** Record verified closure, even after expiry. Do not wire the verifier to client-supplied evidence.
      * A closed upload still needs its immutable bytes verified by [stage] before it can be attached.
      */
-    suspend fun closeExternalUpload(upload: PayloadUpload): Boolean {
+    suspend fun closeExternalUpload(upload: PayloadUpload): Boolean = closeDirect(null, upload)
+
+    suspend fun closeExternalUpload(owner: String, upload: PayloadUpload): Boolean = closeDirect(owner, upload)
+
+    private suspend fun closeDirect(owner: String?, upload: PayloadUpload): Boolean {
         outsideTransaction()
         val verifier = externalClosureVerifier ?: return false
-        val params = key(upload.key) + ("token" to upload.token)
+        val params = directParams(owner, upload)
+        val scope = directScope(owner)
         suspend fun phase(): String? = db.fetchAll("""
-            SELECT upload_phase FROM nd_payload WHERE $predicate AND upload_token=CAST(:token AS uuid) AND $unboundUpload
+            SELECT upload_phase FROM nd_payload WHERE $scope
         """.trimIndent(), params).singleOrNull()?.string("upload_phase")
         when (phase()) {
             "EXTERNAL_CLOSED" -> return true
@@ -157,8 +193,8 @@ class PayloadCatalog private constructor(
         if (withTimeoutOrNull(10_000) { verifier.verifyClosed(tenant, upload) } != true) return false
         return updateCurrentUpload(params, """
             UPDATE nd_payload SET upload_phase='EXTERNAL_CLOSED',next_cleanup_at=clock_timestamp()
-            WHERE $predicate AND upload_token=CAST(:token AS uuid) AND upload_phase='EXTERNAL_CLAIMED' AND $unboundUpload
-        """.trimIndent()) || phase() == "EXTERNAL_CLOSED"
+            WHERE $scope AND upload_phase='EXTERNAL_CLAIMED'
+        """.trimIndent(), lockPredicate = scope) || phase() == "EXTERNAL_CLOSED"
     }
 
     /**
@@ -192,8 +228,20 @@ class PayloadCatalog private constructor(
             UPDATE nd_payload SET state='STAGED',digest=:digest WHERE $predicate
               AND upload_token=CAST(:token AS uuid) AND state='UPLOADING' AND upload_until>clock_timestamp()
               AND upload_phase IN ('LEGACY','SETTLED','EXTERNAL_CLOSED')
-              AND $unboundUpload
+              AND $unboundUpload AND $directOwner IS NULL
         """.trimIndent())
+    }
+
+    /** Call only after verifying the immutable stored bytes against the supplied digest. */
+    suspend fun stageExternal(owner: String, upload: PayloadUpload, digest: String): Boolean {
+        outsideTransaction()
+        if (externalClosureVerifier == null) return false
+        require(digest.length == 64 && digest.all { it in '0'..'9' || it in 'a'..'f' })
+        val scope = directScope(owner)
+        return updateCurrentUpload(directParams(owner, upload) + ("digest" to digest), """
+            UPDATE nd_payload SET state='STAGED',digest=:digest WHERE $scope AND state='UPLOADING'
+              AND upload_until>clock_timestamp() AND upload_phase='EXTERNAL_CLOSED'
+        """.trimIndent(), lockPredicate = scope)
     }
 
     private suspend fun updateCurrentUpload(params: Map<String, String>, update: String,
@@ -213,13 +261,16 @@ class PayloadCatalog private constructor(
         }
 
     internal suspend fun <R> referenceTransaction(context: DbContext, block: suspend DbContext.() -> R): R =
-        checkNotNull(references) { "Payload reference transaction requires a managed catalog" }.transaction(context, block)
+        checkNotNull(references ?: directReferences) { "Payload reference transaction requires a managed or external catalog" }
+            .transaction(context, block)
 
-    internal fun multipartReferenceBridge() = PayloadReferenceTransaction(db) { tx ->
+    internal fun multipartReferenceBridge() = PayloadReferenceTransaction(db, ::requireReferenceIsolation)
+
+    private suspend fun requireReferenceIsolation(tx: DbContext): Boolean {
         check(tx.fetchAll("SELECT current_setting('transaction_isolation') AS level").single().string("level") == "read committed") {
-            "Multipart payload references require READ COMMITTED"
+            "External payload references require READ COMMITTED"
         }
-        true
+        return true
     }
 
     /** Lock the authorized owner before touching the payload, inside `db.transaction(catalog)` for a managed catalog. */
@@ -227,7 +278,7 @@ class PayloadCatalog private constructor(
         check(db.inTransaction())
         references?.requireEnlisted()
         val row = lock(objectKey) ?: return false
-        if (row.stringOrNull("multipart_owner") != null) return false
+        if (row.stringOrNull("multipart_owner") != null || row.stringOrNull("direct_owner") != null) return false
         if (row.string("state") !in setOf("STAGED", "LIVE") || row.integrityProblem() != null) return false
         return attachLocked(objectKey, owner)
     }
@@ -237,6 +288,27 @@ class PayloadCatalog private constructor(
             key(objectKey) + ("owner" to owner))
         db.execute("UPDATE nd_payload SET state='LIVE' WHERE $predicate AND state='STAGED'", key(objectKey))
         return true
+    }
+
+    /** Enlist with `db.transaction(catalog)`, then lock the host's authenticated owner record. */
+    suspend fun attachExternal(owner: String, upload: PayloadUpload): Boolean {
+        val row = lockDirectReference(owner, upload) ?: return false
+        if (row.integrityProblem() != null) return false
+        return attachLocked(upload.key, owner)
+    }
+
+    /** The same owner, handle and transaction requirements apply to detaching. */
+    suspend fun detachExternal(owner: String, upload: PayloadUpload): Boolean {
+        lockDirectReference(owner, upload) ?: return false
+        return detachLocked(upload.key, owner)
+    }
+
+    private suspend fun lockDirectReference(owner: String, upload: PayloadUpload): Row? {
+        checkNotNull(directReferences).requireEnlisted()
+        return db.fetchAll("""
+            SELECT integrity_problem FROM nd_payload WHERE ${directScope(owner)}
+              AND upload_phase='EXTERNAL_CLOSED' AND state IN ('STAGED','LIVE') FOR UPDATE
+        """.trimIndent(), directParams(owner, upload)).singleOrNull()
     }
 
     internal suspend fun reserveMultipart(owner: String, store: String, uploadMillis: Long, retainMillis: Long): PayloadUpload {
@@ -374,7 +446,7 @@ class PayloadCatalog private constructor(
             }
         }
         val row = lock(objectKey) ?: return false
-        if (row.stringOrNull("multipart_owner") != null) return false
+        if (row.stringOrNull("multipart_owner") != null || row.stringOrNull("direct_owner") != null) return false
         return detachLocked(objectKey, owner)
     }
 
@@ -650,6 +722,7 @@ class PayloadCatalog private constructor(
     private suspend fun lock(objectKey: String): Row? = db.fetchAll(
         """SELECT state,digest,upload_phase,integrity_problem,cleanup_final::int::bigint AS finalized,
             to_jsonb(nd_payload)->>'multipart_owner' AS multipart_owner,
+            $directOwner AS direct_owner,
             to_jsonb(nd_payload)->>'multipart_store' AS multipart_store FROM nd_payload WHERE $predicate FOR UPDATE""",
         key(objectKey)).singleOrNull()
 

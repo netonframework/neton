@@ -179,9 +179,9 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
                             "multipart-abort" -> if (multipart?.abort("owner", PayloadUpload(key, fields[1])) == true) "ABORTED" else null
                             "multipart-abort-expired" -> multipart?.abortExpiredBatch(10)?.toString()
                             "multipart-collect" -> if (multipart?.collect(key) == true) "COLLECTED" else null
-                            "direct-begin" -> direct?.beginExternal(60_000, 60_000)?.let { "${it.key}|${it.token}" }
-                            "direct-claim" -> if (direct?.claimExternalUpload(PayloadUpload(key, fields[1])) == true) "CLAIMED" else null
-                            "direct-close" -> if (direct?.closeExternalUpload(PayloadUpload(key, fields[1])) == true) "CLOSED" else null
+                            "direct-begin" -> direct?.beginExternal("owner", 60_000, 60_000)?.let { "${it.key}|${it.token}" }
+                            "direct-claim" -> if (direct?.claimExternalUpload("owner", PayloadUpload(key, fields[1])) == true) "CLAIMED" else null
+                            "direct-close" -> if (direct?.closeExternalUpload("owner", PayloadUpload(key, fields[1])) == true) "CLOSED" else null
                             "direct-collect" -> if (direct?.collect(key, ::delete) == true) "COLLECTED" else null
                             "begin" -> if (drainEnabled && key != "managed") null
                             else catalog.begin(60_000, 60_000, managed = key == "managed").let { "${it.key}|${it.token}" }

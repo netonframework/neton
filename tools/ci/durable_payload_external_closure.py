@@ -99,8 +99,9 @@ class Minio:
 def run(gradle_args):
     with ExitStack() as stack:
         uri, sql = stack.enter_context(database("payload"))
-        migration = ROOT / "neton-durable/sql/postgresql/V038__payload_external_upload_closure.sql"
-        sql(migration.read_text())
+        for migration in ("V038__payload_external_upload_closure.sql", "V040__payload_multipart_fence.sql",
+                          "V042__payload_direct_owner.sql"):
+            sql((ROOT / "neton-durable/sql/postgresql" / migration).read_text())
         sql("CREATE TABLE payload_minio_request (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, request text, response text);")
         directory = Path(stack.enter_context(TemporaryDirectory()))
         minio = Minio(stack, directory)

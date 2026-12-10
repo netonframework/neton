@@ -491,7 +491,9 @@ def run_direct_upload(binary, mount, tablespace, pg_log):
     with ExitStack() as stack:
         uri, sql = stack.enter_context(database("payload"))
         object_store = Minio(stack, Path(stack.enter_context(tempfile.TemporaryDirectory())))
-        sql((ROOT / "neton-durable/sql/postgresql/V038__payload_external_upload_closure.sql").read_text())
+        for migration in ("V038__payload_external_upload_closure.sql", "V040__payload_multipart_fence.sql",
+                          "V042__payload_direct_owner.sql"):
+            sql((ROOT / "neton-durable/sql/postgresql" / migration).read_text())
         sql("""
             CREATE TABLE fixture_external_closure(tenant text NOT NULL, object_key uuid NOT NULL, token uuid NOT NULL,
                 PRIMARY KEY (tenant,object_key,token));
@@ -540,6 +542,7 @@ def run_direct_upload(binary, mount, tablespace, pg_log):
         expect(status, 200)
         handle = body.decode()
         key, token = handle.split("|")
+        expect(sql("SELECT direct_owner FROM nd_payload WHERE object_key=:'key';", key=key), "owner")
         exhaust("claim", "claim", handle)
         expect(sql(phase, key=key), "EXTERNAL_RESERVED|UPLOADING|f")
         expect(object_store.call("exists", key), "missing")
