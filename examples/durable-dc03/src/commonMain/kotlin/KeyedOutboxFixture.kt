@@ -260,6 +260,16 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
         }
         routing {
             get("/ready") { it.response.text("outbox") }
+            val commandStopAuth = getEnv("DC03_COMMAND_STOP_TOKEN")?.let { "Bearer $it" }
+            if (commandStopAuth != null && commandPeers.isNotEmpty()) post("/fixture/command-worker/stop") { ctx ->
+                if (ctx.request.headers["Authorization"] != commandStopAuth) {
+                    ctx.response.status = HttpStatus.UNAUTHORIZED
+                    ctx.response.text("unauthorized")
+                } else {
+                    checkNotNull(commandWorker).cancelAndJoin()
+                    ctx.response.text("stopped")
+                }
+            }
             if (resultTraceWitness != null) get("/fixture/result-route-exports") { ctx ->
                 if (ctx.request.headers["Authorization"] != auth) {
                     ctx.response.status = HttpStatus.UNAUTHORIZED

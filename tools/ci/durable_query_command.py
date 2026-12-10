@@ -202,7 +202,7 @@ def cutover_single_plan(stack, binary, source, target, src, target_sql, origin, 
     expect(control(importer, "activate-outbox", 1), (200, receipt))
 
 
-def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=False):
+def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=False, interrupt=None):
     with ExitStack() as stack:
         sender_db, src = stack.enter_context(database("outbox_migration" if migrate else "outbox"))
         receiver_db, dst = stack.enter_context(database("receiver"))
@@ -218,6 +218,7 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
             target_sql("UPDATE nd_outbox_writer SET resource_id=:'id',generation=2,writable=false;",
                        id=target_binding[0])
         send_token, receive_token, evidence_token = (secrets.token_hex(32) for _ in range(3))
+        stop_token = secrets.token_hex(32)
         accepted, release = threading.Event(), threading.Event()
         second_accepted, release_second = threading.Event(), threading.Event()
         mismatch, allow_terminal = threading.Event(), threading.Event()
@@ -249,7 +250,7 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
                         if not settle_wait and not locked_expired:
                             self.close_connection = True
                             return
-                    elif settle_wait:
+                    elif settle_wait or interrupt:
                         second_accepted.set()
                         expect(release_second.wait(8), True)
                 else:
@@ -284,7 +285,8 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
                                            "DC03_RESULT_PEER_LEDGER": f"http://127.0.0.1:{relay.server_port}",
                                            "DC03_RESULT_PEER_AUDIT": f"http://127.0.0.1:{relay.server_port}",
                                            "DC03_RESULT_PUSH_TOKEN_LEDGER": evidence_token}
-                            | ({"DC03_QUERY_DISPATCH_URL": f"http://127.0.0.1:{relay.server_port}/command/accept"} if dispatch else {})):
+                            | ({"DC03_QUERY_DISPATCH_URL": f"http://127.0.0.1:{relay.server_port}/command/accept"} if dispatch else {})
+                            | ({"DC03_COMMAND_STOP_TOKEN": stop_token} if interrupt == "CANCELLED" else {})):
                 return start(stack, binary, "outbox", uri, send_token, outbox_drain=migrate, outbox_binding=binding,
                              trace={"COMMAND_LOG": "1"})
 
@@ -300,6 +302,11 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
         status, operation = request(sender_port, "/outbox/query-commands", submission, send_token,
                                     traceparent=f"00-{trace_id}-{'2' * 16}-01")
         expect(status, 200)
+
+        def attempt_logs(worker):
+            return re.findall(r"^COMMAND_HTTP_END (attempt|lookup) (\w+) (\d+) ([0-9a-f]{32}) ([0-9a-f]{16})$",
+                              process_log(worker.pid), re.MULTILINE)
+
         if locked_expired:
             live = dict(command, identity=dict(identity, messageId="unblocked", invocationId="unblocked"))
             body = json.dumps(dict(key="live", commands=[live], retentionUntil=deadline + 600))
@@ -331,6 +338,46 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
             raise AssertionError(f"No durable receipt; dispatch={src('SELECT query_dispatch FROM nd_result_target;')!r}")
         expect(src("SELECT query_dispatch->>'state',query_dispatch->>'attempts' FROM nd_result_target;"), "LEASED|1")
         expect(dst("SELECT balance,applies FROM ledger;"), "0|0")
+        if interrupt:
+            if interrupt == "CANCELLED":
+                path = "/fixture/command-worker/stop"
+                expect(request(sender_port, path, "", send_token)[0], 401)
+                claimed = src("SELECT query_dispatch FROM nd_result_target;")
+                expect(request(sender_port, path, "", stop_token), (200, b"stopped"))
+                expect(src("SELECT query_dispatch FROM nd_result_target;"), claimed)
+                expect(len(wires), 1)
+            first_log = wait_for(lambda: attempt_logs(sender), bool, f"command attempt {interrupt}")[0]
+            expect((first_log[0], first_log[1], first_log[3]), ("attempt", interrupt, trace_id))
+            release.set()
+            if interrupt == "CANCELLED":
+                sender.kill()
+                sender.wait(timeout=5)
+                src("SELECT pg_sleep_until(to_timestamp((query_dispatch->>'leaseUntil')::bigint / 1000.0)"
+                    "+interval '1 millisecond') FROM nd_result_target;")
+                sender, _ = boot_sender()
+            expect(second_accepted.wait(8), True)
+            expect(src("SELECT query_dispatch->>'state',query_dispatch->>'attempts',query_dispatch->>'receiptId' IS NULL "
+                       "FROM nd_result_target;"), "LEASED|2|t")
+            expect(src("SELECT count(*) FROM nd_remote_result;"), "0")
+            expect(wires, [wires[0], wires[0]])
+            expect(receipts, [receipts[0], receipts[0]])
+            release_second.set()
+            wait_for(lambda: src("SELECT query_dispatch->>'state',query_dispatch->>'attempts',query_dispatch->>'receiptId' "
+                                 "FROM nd_result_target;"),
+                     lambda value: value == f"HANDED_OFF|2|{receipts[0]}", "only the fresh attempt confirms the original receipt")
+            replay_log, = [row for row in attempt_logs(sender) if row[:2] == ("attempt", "RECEIVED_RESPONSE")]
+            expect(replay_log[3], trace_id)
+            assert replay_log[4] != first_log[4], "The original and replay attempts must have different spans"
+            allow_terminal.set()
+            receiver.kill()
+            receiver.wait(timeout=5)
+            _, receiver_port = boot_receiver(worker=True)
+            wait_for(lambda: src("SELECT state FROM nd_remote_result;"), lambda value: value == "SUCCEEDED",
+                     "replayed command settles the original result")
+            expect(dst("SELECT balance,applies FROM ledger;"), "7|1")
+            expect(len(wires), 2)
+            print(f"N12-05 COMMAND {interrupt} PASS: no false handoff, same receipt and trace, one business effect")
+            return
         if settle_wait:
             src("""
                 UPDATE nd_result_target SET query_dispatch=jsonb_set(query_dispatch,'{leaseUntil}',
@@ -369,10 +416,6 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
         expect(receipts, [receipts[0], receipts[0]])
         expect(src("SELECT count(*) FROM nd_remote_result;"), "0")
         expect(src("SELECT command_trace_id FROM nd_result_target;"), trace_id)
-
-        def attempt_logs(worker):
-            return re.findall(r"^COMMAND_HTTP_END (attempt|lookup) (\w+) (\d+) ([0-9a-f]{32}) ([0-9a-f]{16})$",
-                              process_log(worker.pid), re.MULTILINE)
 
         first_log = wait_for(lambda: attempt_logs(source_worker), bool, "restarted QUERY transport attempt")[0]
         expect((first_log[0], first_log[1], first_log[3]), ("attempt", "RECEIVED_RESPONSE", trace_id))
@@ -455,3 +498,5 @@ if __name__ == "__main__":
     verify_dispatch(executable, migrate=True)
     verify_dispatch(executable, settle_wait=True)
     verify_dispatch(executable, locked_expired=True)
+    verify_dispatch(executable, interrupt="TIMEOUT")
+    verify_dispatch(executable, interrupt="CANCELLED")
