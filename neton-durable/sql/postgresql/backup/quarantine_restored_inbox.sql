@@ -41,7 +41,8 @@ BEGIN
         ON CONFLICT (singleton) DO UPDATE SET generation=EXCLUDED.generation;
     -- Block all receipt and RESULT writes even for an older writer that does not check the marker.
     FOREACH relation IN ARRAY ARRAY['nd_inbox_restore_quarantine','nd_inbox_cutover',
-        'nd_dc03_inbox','nd_async_inbox','nd_async_result_outbox'] LOOP
+        'nd_dc03_inbox','nd_async_inbox','nd_async_result_outbox','nd_migration_control',
+        'nd_migration_cutover','nd_migration_batch','nd_migration_retirement','nd_migration_activation'] LOOP
         IF to_regclass(format('public.%I',relation)) IS NULL THEN CONTINUE; END IF;
         EXECUTE format('LOCK TABLE public.%I IN ACCESS EXCLUSIVE MODE NOWAIT',relation);
         EXECUTE format('DROP TRIGGER IF EXISTS nd_restored_inbox_seal ON public.%I',relation);

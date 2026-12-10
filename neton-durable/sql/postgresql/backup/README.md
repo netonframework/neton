@@ -73,7 +73,9 @@ that same transaction. Neither profile fences an independent primary.
 The restored Inbox is not a receiver authority. Keep it out of normal routing
 and retain the original authority for receipt and result reconciliation.
 Updated committed and async Inbox APIs fail closed, including lookups for
-known keys. Pending Inbox and RESULT work cannot run or acknowledge; the
+known keys. The generic cutover API also rejects proof reads and control writes
+on the sealed database, including successful receipt replays from the archive.
+Pending Inbox and RESULT work cannot run or acknowledge; the
 archive's original receipt and RESULT rows remain available for maintenance
 inspection. Older applications may still return stale reads; do not expose
 them on a restored database. The database seal blocks writes to the internal
