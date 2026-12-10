@@ -54,6 +54,11 @@ not isolate an old primary or protect a raw clone made outside this restore proc
 Authoritative cutover proof reads and control writes are also rejected on the
 sealed database. A historic retirement or activation receipt remains inspectable
 in the archive but cannot authorize another controller to continue a migration.
+Updated payload janitors also reject batch and single-key deletion claims on a
+database carrying either restore seal. A snapshot can show a staged object as
+unreferenced even though the original database later bound it. Keep old
+janitors and their object-store credentials away from restored databases;
+the database seal cannot stop an older process from sending an external DELETE.
 
 The integration entry point is `tools/ci/durable_outbox_backup.py <native-fixture>`.
 Use a disposable PostgreSQL instance whose fixture administrator can create databases

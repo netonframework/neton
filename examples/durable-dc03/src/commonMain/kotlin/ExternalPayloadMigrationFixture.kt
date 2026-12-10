@@ -42,6 +42,10 @@ internal class ExternalPayloadMigrationFixture(private val db: DbContext, source
 
     suspend fun call(operation: String, input: String): String {
         if (operation == "collect") return target.cleanupBatch(10, 500) { key -> targetStore.delete(key) }.toString()
+        if (operation == "collect-key") {
+            if (!target.collect(input) { key -> targetStore.delete(key) }) throw MigrationPayloadCopyRejectedForFixture()
+            return "COLLECTED"
+        }
         if (operation.startsWith("joint-")) {
             val joint = requireNotNull(cutover)
             val authority = MigrationAuthority("plan", "a".repeat(64), input)

@@ -669,7 +669,7 @@ class PayloadCatalog private constructor(
             if (ioDrain != null) {
                 if (!ioDrain.admit(this)) return@storageTransaction null
             }
-            val row = lock(objectKey) ?: return@storageTransaction null
+            val row = lock(objectKey, requireRestoreOpen = true) ?: return@storageTransaction null
             if (row.stringOrNull("multipart_store") != store) return@storageTransaction null
             if (row.integrityProblem() != null) return@storageTransaction null
             if (row.long("finalized") == 1L) return@storageTransaction "FINAL"
@@ -711,6 +711,7 @@ class PayloadCatalog private constructor(
         sweepWhenOpen { execute("""
             WITH expired AS (
                 SELECT object_key,token FROM nd_payload_reader WHERE tenant=:tenant AND expires_at<=statement_timestamp()
+                  AND $migrationRestoreOpen
                 ORDER BY expires_at,object_key,token LIMIT :limit FOR UPDATE SKIP LOCKED
             ) DELETE FROM nd_payload_reader r USING expired e
             WHERE r.tenant=:tenant AND r.object_key=e.object_key AND r.token=e.token
@@ -722,6 +723,7 @@ class PayloadCatalog private constructor(
         val batch = sweepWhenOpen { fetchAll("""
             WITH due AS (
                 SELECT object_key FROM nd_payload WHERE tenant=:tenant AND NOT cleanup_final AND integrity_problem IS NULL
+                  AND $migrationRestoreOpen
                   AND upload_phase<>'EXTERNAL_CLAIMED'
                   AND $scope
                   AND next_cleanup_at<=clock_timestamp() AND retain_until<=clock_timestamp() AND upload_until<=clock_timestamp()
@@ -745,11 +747,12 @@ class PayloadCatalog private constructor(
 
     private fun key(objectKey: String) = mapOf("tenant" to tenant, "key" to objectKey)
 
-    private suspend fun lock(objectKey: String): Row? = db.fetchAll(
+    private suspend fun lock(objectKey: String, requireRestoreOpen: Boolean = false): Row? = db.fetchAll(
         """SELECT state,digest,upload_phase,integrity_problem,cleanup_final::int::bigint AS finalized,
             to_jsonb(nd_payload)->>'multipart_owner' AS multipart_owner,
             $directOwner AS direct_owner,
-            to_jsonb(nd_payload)->>'multipart_store' AS multipart_store FROM nd_payload WHERE $predicate FOR UPDATE""",
+            to_jsonb(nd_payload)->>'multipart_store' AS multipart_store FROM nd_payload
+            WHERE $predicate ${if (requireRestoreOpen) "AND $migrationRestoreOpen" else ""} FOR UPDATE""",
         key(objectKey)).singleOrNull()
 
     private fun Row.integrityProblem(): PayloadIntegrityProblem? = stringOrNull("integrity_problem")?.let(PayloadIntegrityProblem::valueOf)

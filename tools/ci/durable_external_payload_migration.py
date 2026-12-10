@@ -17,16 +17,21 @@ from threading import Event, Lock, Thread
 from urllib.parse import urlsplit
 
 from durable_dc03 import ROOT, database, expect, hold_table, request, start, stop
+from durable_payload import minio
 
 
-def restore_quarantined_target(stack, original, sql):
+def archive_target(original, sql, archive):
     # Use the same restore boundary as an Inbox participating in the target database.
     migrations = ROOT / "neton-durable/sql/postgresql"
     sql((migrations / "V001__dc03_inbox.sql").read_text())
+    subprocess.run(["pg_dump", "--format=custom", "--file", archive, original], check=True)
+
+
+def restore_quarantined_target(stack, archive):
+    migrations = ROOT / "neton-durable/sql/postgresql"
     restored, restored_sql = stack.enter_context(database("migration"))
     with TemporaryDirectory() as work:
-        archive, statements = Path(work) / "target.dump", Path(work) / "restore.sql"
-        subprocess.run(["pg_dump", "--format=custom", "--file", archive, original], check=True)
+        statements = Path(work) / "restore.sql"
         subprocess.run(["pg_restore", "--clean", "--if-exists", "--no-owner", "--no-privileges",
                         "--file", statements, archive], check=True)
         subprocess.run(["psql", "-Xq", "-v", "ON_ERROR_STOP=1", "--single-transaction", "-d", restored,
@@ -35,7 +40,6 @@ def restore_quarantined_target(stack, original, sql):
                         "-f", statements, "-f", migrations / "backup/quarantine_restored_inbox.sql"],
                        check=True, capture_output=True, text=True)
     return restored, restored_sql
-from durable_payload import minio
 
 
 def object_relay(stack, endpoint):
@@ -323,7 +327,10 @@ def run(binary):
         expect(target_exists(third_key), True)
         print("DC-44 PASS: controller killed before PUT returned; late object remains unbound; original batch commits only under successor")
 
-        restored, restored_sql = restore_quarantined_target(stack, uri, sql)
+        archive_dir = Path(stack.enter_context(TemporaryDirectory()))
+        archive = archive_dir / "committed.dump"
+        archive_target(uri, sql, archive)
+        restored, restored_sql = restore_quarantined_target(stack, archive)
         expect(restored_sql("SELECT generation FROM nd_inbox_restore_quarantine;"), "1")
         expect(restored_sql("SELECT count(*) FROM nd_migration_batch;"), "3")
         _, restored_port = start(stack, binary, "payload", source_uri, auth, payload=dict(config, TARGET_DB=restored))
@@ -378,6 +385,38 @@ def run(binary):
         expect(capacity_sql("SELECT count(*) FROM nd_migration_batch;"), "1")
         expect(capacity_sql("SELECT count(*) FROM nd_payload WHERE upload_phase='UNCLAIMED' AND NOT cleanup_final;"), "99")
         print("DC-18/DC-51 PASS: a durable target slot precedes source I/O; capacity recovery uses the original batch")
+
+        capacity_sql("""
+            CREATE FUNCTION fixture_hold_payload_binding() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN PERFORM id FROM payload_prepare_gate WHERE id=1 FOR UPDATE; RETURN NEW; END $$;
+            CREATE TRIGGER fixture_hold_payload_binding AFTER INSERT ON nd_migration_batch
+                FOR EACH ROW EXECUTE FUNCTION fixture_hold_payload_binding();
+        """)
+        stale_archive = archive_dir / "before-binding.dump"
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with hold_table(capacity_sql, "payload_prepare_gate") as binding:
+                pending = pool.submit(capacity_call, "copy", inputs("later", version=1))
+                binding(1)
+                candidate = capacity_sql("SELECT object_key FROM nd_payload WHERE state='STAGED';")
+                expect(target_exists(candidate), True)
+                archive_target(capacity_target, capacity_sql, stale_archive)
+            status, raw = pending.result()
+        expect(status, 200)
+        expect(json.loads(raw)["bindings"][0]["objectKey"], candidate)
+        expect(capacity_sql("SELECT state FROM nd_payload WHERE object_key=:'key';", key=candidate), "LIVE")
+
+        stale_db, stale_sql = restore_quarantined_target(stack, stale_archive)
+        stale_sql("UPDATE nd_payload SET upload_until=now(),retain_until=now(),next_cleanup_at=now() WHERE object_key=:'key';",
+                  key=candidate)
+        expect(stale_sql("SELECT state FROM nd_payload WHERE object_key=:'key';", key=candidate), "STAGED")
+        _, stale_port = start(stack, binary, "payload", source_uri, auth, payload=dict(config, TARGET_DB=stale_db))
+        expect(request(stale_port, "/external-payload/collect", "", auth), (200, b"0"))
+        expect(request(stale_port, "/external-payload/collect-key", candidate, auth), (409, b"REFUSED"))
+        expect(stale_sql("SELECT state FROM nd_payload WHERE object_key=:'key';", key=candidate), "STAGED")
+        expect(target_exists(candidate), True)
+        expect(capacity_sql("SELECT count(*) FROM nd_payload_ref WHERE object_key=:'key';", key=candidate), "1")
+        expect(capacity_call("copy", inputs("later", version=1)), (200, raw))
+        print("DC-21/DC-33/DC-51 PASS: a sealed pre-binding backup cannot delete the object now referenced by the original target")
 
 
 if __name__ == "__main__":
