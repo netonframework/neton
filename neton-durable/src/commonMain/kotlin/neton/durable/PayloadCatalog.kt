@@ -498,7 +498,7 @@ class PayloadCatalog private constructor(
                 requireLive()
                 started = TimeSource.Monotonic.markNow()
                 budget = 0 // Unknown or rejected renewal cannot authorize delivery, even if the callback catches the failure.
-                budget = db.transaction {
+                budget = storageTransaction {
                     if (ioDrain != null) {
                         execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
                         if (!ioDrain.admit(this)) throw PayloadLeaseExpired()
@@ -524,7 +524,7 @@ class PayloadCatalog private constructor(
         } finally {
             callbackActive = false
             // On cancellation or an unknown release the lease stops protecting the object at its fixed expiry.
-            quarantined = db.transaction {
+            quarantined = storageTransaction {
                 if (ioDrain != null) execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
                 // A late failure still rejects the read, but cannot change the catalog after the cut.
                 // Acquire the write admission before the payload/reader locks only on the failure path.

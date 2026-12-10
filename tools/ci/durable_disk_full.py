@@ -471,11 +471,11 @@ def run_payload_reference(binary, mount, tablespace, pg_log):
         fill = mount / "dc18-enospc-payload-reader"
         signal = "PAYLOAD_READER_STORAGE_PAUSED reason=DISK_FULL"
 
-        def paused_at(route, relation):
+        def paused_at(route, relation, expected_gets="0", args=read_args):
             offset = pg_log.stat().st_size
             previous = process_log(service.pid).count(signal)
             fill_image(mount, fill, block)
-            expect(call(route, read_args), PAUSED)
+            expect(call(route, args), PAUSED)
             wait_for(lambda: process_log(service.pid).count(signal), lambda count: count > previous,
                      f"{route} explicitly reports physical reader exhaustion")
             with pg_log.open("rb") as log:
@@ -483,7 +483,7 @@ def run_payload_reference(binary, mount, tablespace, pg_log):
                 errors = log.read().decode(errors="replace")
             assert any("53100:" in line and relation in line and "No space left on device" in line
                        for line in errors.splitlines()), errors
-            expect(sql("SELECT count(*) FROM fixture_verified_get;"), "0")
+            expect(sql("SELECT count(*) FROM fixture_verified_get;"), expected_gets)
             fill.unlink()
 
         paused_at("prepare-read", reserve_relation)
@@ -502,6 +502,54 @@ def run_payload_reference(binary, mount, tablespace, pg_log):
         expect(sql("SELECT count(*) FROM nd_payload_reader;"), "0")
         expect(sql("SELECT object_key FROM fixture_verified_get;"), key)
         print("DC-18/DC-43 reader disk-full PASS: no GET before durable claim; original token recovers once")
+
+        sql("""
+            CREATE TABLE fixture_reader_renewal(token uuid NOT NULL);
+            CREATE TABLE fixture_reader_release(token uuid NOT NULL);
+            CREATE FUNCTION fixture_record_reader_renewal() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                INSERT INTO fixture_reader_renewal VALUES (NEW.token);
+                RETURN NEW;
+            END $$;
+            CREATE FUNCTION fixture_record_reader_release() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                INSERT INTO fixture_reader_release VALUES (OLD.token);
+                RETURN OLD;
+            END $$;
+            CREATE TRIGGER fixture_reader_renewal AFTER UPDATE OF expires_at ON nd_payload_reader
+                FOR EACH ROW EXECUTE FUNCTION fixture_record_reader_renewal();
+        """)
+        renew_relation, _ = restrict_empty_table(sql, "fixture_reader_renewal", mount, tablespace)
+
+        def args_for(token):
+            return f"{key}|owner|{token}"
+
+        paused_at("renew-read", renew_relation, expected_gets="1", args=args_for(uuid.uuid4()))
+        # The failed renewal wrote no progress; the normal cleanup can still release it.
+        expect(sql("SELECT count(*) FROM nd_payload_reader;"), "0")
+        expect(sql("SELECT count(*) FROM fixture_reader_renewal;"), "0")
+        sql("""
+            CREATE TRIGGER fixture_reader_release AFTER DELETE ON nd_payload_reader
+                FOR EACH ROW EXECUTE FUNCTION fixture_record_reader_release();
+        """)
+        release_relation, _ = restrict_empty_table(sql, "fixture_reader_release", mount, tablespace)
+        release_token = str(uuid.uuid4())
+        expect(call("prepare-read", args_for(release_token)), (200, b"PREPARED"))
+        paused_at("read-prepared", release_relation, expected_gets="2", args=args_for(release_token))
+        expect(sql("SELECT token,available FROM nd_payload_reader;"), f"{release_token}|f")
+        expect(sql("SELECT count(*) FROM fixture_reader_release;"), "0")
+        expect(call("read-prepared", args_for(release_token)), (409, b"REFUSED"))
+        expect(call("detach", f"{key}|owner"), (200, b"DETACHED"))
+        sql("UPDATE nd_payload SET upload_until=now(),retain_until=now();")
+        expect(call("collect", key), (409, b"REFUSED"))
+        expect(exists(key), True)
+        sql("UPDATE nd_payload_reader SET expires_at=now();")
+        expect(call("sweep", ""), (200, b"1"))
+        expect(sql("SELECT count(*) FROM nd_payload_reader;"), "0")
+        expect(sql("SELECT token FROM fixture_reader_release;"), release_token)
+        expect(sql("SELECT state,cleanup_final FROM nd_payload;"), "DELETED|t")
+        expect(exists(key), False)
+        print("DC-18/DC-43 reader renew/release disk-full PASS: failed renewal blocks GET; failed release expires safely")
 
 
 def run_payload_collection(binary, mount, tablespace, pg_log, settlement=False):

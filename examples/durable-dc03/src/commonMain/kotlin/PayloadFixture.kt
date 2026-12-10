@@ -221,6 +221,8 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
                                 if (op == "renew-read") {
                                     db.fetchAll("SELECT id FROM payload_renew_gate WHERE id=1 FOR UPDATE")
                                     renew()
+                                    db.execute("INSERT INTO fixture_verified_get(object_key) VALUES (CAST(:key AS uuid))",
+                                        mapOf("key" to objectKey))
                                 }
                                 db.fetchAll("SELECT id FROM payload_read_gate WHERE id=1 FOR UPDATE")
                                 readVerified(objectKey, expected)
