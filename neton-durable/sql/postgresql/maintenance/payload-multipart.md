@@ -45,6 +45,13 @@ Investigate those rows out of band; never reset a pending step or synthesize a
 receipt from elapsed time, HEAD, missing upload IDs, listings, or object DELETE.
 This profile does not provide an operator repair or a direct-upload grant.
 
+PostgreSQL disk exhaustion surfaces as `DurableStoragePaused(DISK_FULL)`.
+If reservation or operation admission cannot commit, the broker does not send
+the corresponding MinIO request. If disk exhaustion prevents recording a
+MinIO receipt, the previous operation claim remains unresolved. Freeing disk
+space or restarting the broker does not authorize replay, abort, or collection
+of that unresolved upload.
+
 Run the disposable integration test with
 `python3 tools/ci/durable_payload_multipart.py` (local PostgreSQL, MinIO and AWS
 CLI required). It also kills a broker process after a MinIO abort reply and

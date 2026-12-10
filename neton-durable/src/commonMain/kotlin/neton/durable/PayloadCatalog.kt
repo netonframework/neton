@@ -242,10 +242,10 @@ class PayloadCatalog private constructor(
     internal suspend fun reserveMultipart(owner: String, store: String, uploadMillis: Long, retainMillis: Long): PayloadUpload {
         outsideTransaction()
         require(uploadMillis in 1..86_400_000 && retainMillis in uploadMillis..2_592_000_000)
-        return db.transaction {
+        return storageTransaction {
             execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
             execute("SET LOCAL statement_timeout='5s'")
-            if (!reserveCleanupCapacity()) return@transaction null
+            if (!reserveCleanupCapacity()) return@storageTransaction null
             fetchAll("""
                 INSERT INTO nd_payload(tenant,upload_until,retain_until,upload_phase,multipart_owner,multipart_store,multipart_step)
                 VALUES (:tenant,clock_timestamp()+CAST(:upload AS bigint)*interval '1 millisecond',
@@ -262,9 +262,9 @@ class PayloadCatalog private constructor(
         manifest: List<S3CompletedPart> = emptyList()): String? {
         outsideTransaction()
         check((operation == MultipartOperation.COMPLETING) == manifest.isNotEmpty())
-        return db.transaction {
+        return storageTransaction {
             execute("SET LOCAL statement_timeout='5s'")
-            if (fetchAll("SELECT 1 FROM nd_payload WHERE $multipartScope FOR UPDATE", params).isEmpty()) return@transaction null
+            if (fetchAll("SELECT 1 FROM nd_payload WHERE $multipartScope FOR UPDATE", params).isEmpty()) return@storageTransaction null
             val live = if (operation == MultipartOperation.ABORTING) "" else "AND upload_until>clock_timestamp()"
             val manifestConditions = manifest.mapIndexed { index, part ->
                 val receipt = "multipart_receipts->'${part.number}'"
@@ -280,14 +280,14 @@ class PayloadCatalog private constructor(
         }
     }
 
-    internal suspend fun recordMultipartCreated(params: Map<String, String>, uploadId: String) {
+    internal suspend fun recordMultipartCreated(params: Map<String, String>, uploadId: String) = durableStorageBoundary {
         check(db.execute("""
             UPDATE nd_payload SET multipart_id=:id,multipart_step='OPEN' WHERE $multipartScope AND multipart_step='CREATING'
         """.trimIndent(), params + ("id" to uploadId)) == 1L)
     }
 
     internal suspend fun claimExpiredMultipartAbort(store: String): ExpiredMultipartAbort? =
-        db.transaction {
+        storageTransaction {
             execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
             execute("SET LOCAL statement_timeout='5s'")
             // Claim one at a time: a process loss must not strand a whole batch before I/O.
@@ -322,13 +322,15 @@ class PayloadCatalog private constructor(
         val receiptParams = part?.let {
             mapOf("number" to it.number.toString(), "etag" to it.etag, "bytes" to byteCount.toString())
         }.orEmpty()
-        check(db.execute("""
-            UPDATE nd_payload SET multipart_step=:next,
-              upload_phase=CASE WHEN :next='OPEN' THEN 'EXTERNAL_CLAIMED' ELSE 'EXTERNAL_CLOSED' END,
-              multipart_receipts=$receipts,
-              next_cleanup_at=clock_timestamp()
-            WHERE $multipartScope AND multipart_id=:id AND multipart_step=:operation
-        """.trimIndent(), params + receiptParams + mapOf("id" to uploadId, "operation" to operation.name, "next" to next)) == 1L)
+        durableStorageBoundary {
+            check(db.execute("""
+                UPDATE nd_payload SET multipart_step=:next,
+                  upload_phase=CASE WHEN :next='OPEN' THEN 'EXTERNAL_CLAIMED' ELSE 'EXTERNAL_CLOSED' END,
+                  multipart_receipts=$receipts,
+                  next_cleanup_at=clock_timestamp()
+                WHERE $multipartScope AND multipart_id=:id AND multipart_step=:operation
+            """.trimIndent(), params + receiptParams + mapOf("id" to uploadId, "operation" to operation.name, "next" to next)) == 1L)
+        }
     }
 
     internal suspend fun canVerifyMultipart(params: Map<String, String>): Boolean =

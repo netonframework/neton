@@ -40,6 +40,7 @@ import neton.storage.SourceConfig
 import neton.storage.StorageOperatorFactory
 import neton.storage.StorageNotFoundException
 import neton.storage.WriteOptions
+import neton.storage.s3.S3MultipartStorage
 
 internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: DbContext, auto: Boolean,
     migrationDb: DbContext = db, env: (String) -> String) {
@@ -56,6 +57,7 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
         region = "us-east-1", bucket = env("BUCKET"), accessKey = env("ACCESS"), secretKey = env("SECRET"), pathStyle = true), client)
     val drainEnabled = getEnv("DC03_PAYLOAD_IO_DRAIN") == "1"
     val catalog = PayloadCatalog(db, "local", drainEnabled)
+    val multipart = if (getEnv("DC03_PAYLOAD_MULTIPART") == "1") catalog.multipart(storage as S3MultipartStorage) else null
     var worker: Job? = null
 
     suspend fun delete(key: String) {
@@ -148,7 +150,8 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
                         }
                     }
                 for (op in listOf("begin", "put", "managed-put", "stage", "attach", "detach", "read", "renew-read",
-                    "reference-bridge-check", "read-in-transaction", "prepare-read", "prepare-read-short", "read-prepared", "collect", "sweep")) post("/payload/$op") { ctx ->
+                    "reference-bridge-check", "read-in-transaction", "prepare-read", "prepare-read-short", "read-prepared", "collect", "sweep",
+                    "multipart-begin", "multipart-part", "multipart-abort")) post("/payload/$op") { ctx ->
                     if (ctx.request.headers["Authorization"] != auth) {
                         ctx.response.status = HttpStatus.UNAUTHORIZED
                         ctx.response.text("unauthorized")
@@ -156,6 +159,10 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
                         val fields = ctx.request.text().split('|', limit = 3)
                         val key = fields.first()
                         val response = try { when (op) {
+                            "multipart-begin" -> multipart?.begin("owner", 60_000, 60_000)?.let { "${it.key}|${it.token}" }
+                            "multipart-part" -> multipart?.putPart("owner", PayloadUpload(key, fields[1]), 1,
+                                fields[2].encodeToByteArray())?.etag
+                            "multipart-abort" -> if (multipart?.abort("owner", PayloadUpload(key, fields[1])) == true) "ABORTED" else null
                             "begin" -> if (drainEnabled && key != "managed") null
                             else catalog.begin(60_000, 60_000, managed = key == "managed").let { "${it.key}|${it.token}" }
                             "put" -> if (!drainEnabled && db.fetchAll("SELECT 1 FROM nd_payload WHERE tenant='local' AND upload_phase='LEGACY' AND object_key=CAST(:key AS uuid)",
@@ -247,7 +254,7 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
                             val phase = when (op) {
                                 "collect", "sweep" -> "COLLECTION"
                                 "read", "renew-read", "prepare-read", "prepare-read-short", "read-prepared" -> "READER"
-                                "begin", "managed-put", "stage" -> "UPLOAD"
+                                "begin", "managed-put", "stage", "multipart-begin", "multipart-part", "multipart-abort" -> "UPLOAD"
                                 else -> "REFERENCE"
                             }
                             println("PAYLOAD_${phase}_STORAGE_PAUSED reason=DISK_FULL")

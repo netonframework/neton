@@ -29,6 +29,7 @@ from unittest.mock import patch
 from durable_dc03 import ROOT, database, expect, request, start, stop
 from durable_outbox_copy import wait_for
 from durable_payload import minio
+from durable_payload_external_closure import Minio
 from saga_recovery_capacity import process_log
 from serial_saga_runtime import install as install_serial_saga
 
@@ -481,6 +482,97 @@ def run_payload_upload(binary, mount, tablespace, pg_log):
         expect(sql("SELECT (SELECT count(*) FROM fixture_upload_reserve),(SELECT count(*) FROM fixture_upload_claim),"
                    "(SELECT count(*) FROM fixture_upload_settle);"), "1|1|0")
         print("DC-18/DC-38 managed upload disk-full PASS: no premature reservation or PUT, ambiguous settlement never replays")
+
+
+def run_multipart_upload(binary, mount, tablespace, pg_log):
+    with ExitStack() as stack:
+        uri, sql = stack.enter_context(database("payload"))
+        object_store = Minio(stack, Path(stack.enter_context(tempfile.TemporaryDirectory())))
+        for migration in ("V038__payload_external_upload_closure.sql", "V040__payload_multipart_fence.sql",
+                          "V041__payload_multipart_part_receipts.sql"):
+            sql((ROOT / "neton-durable/sql/postgresql" / migration).read_text())
+        markers = ("reserve", "create_receipt", "part_claim", "part_receipt")
+        for name in markers:
+            sql(f"CREATE TABLE fixture_multipart_{name}(key uuid NOT NULL);")
+        sql("""
+            CREATE FUNCTION fixture_record_multipart() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                IF TG_OP='INSERT' THEN
+                    INSERT INTO fixture_multipart_reserve VALUES (NEW.object_key);
+                ELSIF OLD.multipart_step='CREATING' AND NEW.multipart_step='OPEN' THEN
+                    INSERT INTO fixture_multipart_create_receipt VALUES (NEW.object_key);
+                ELSIF NEW.multipart_step='PART' THEN
+                    INSERT INTO fixture_multipart_part_claim VALUES (NEW.object_key);
+                ELSIF OLD.multipart_step='PART' AND NEW.multipart_step='OPEN' THEN
+                    INSERT INTO fixture_multipart_part_receipt VALUES (NEW.object_key);
+                END IF;
+                RETURN NEW;
+            END $$;
+            CREATE TRIGGER fixture_record_multipart AFTER INSERT OR UPDATE OF multipart_step ON nd_payload
+                FOR EACH ROW EXECUTE FUNCTION fixture_record_multipart();
+        """)
+        access, secret = object_store.credentials
+        auth = secrets.token_hex(32)
+        config = dict(ENDPOINT=f"http://127.0.0.1:{object_store.port}", BUCKET="neton-payload-proof",
+                      ACCESS=access, SECRET=secret, MULTIPART="1")
+        service, port = start(stack, binary, "payload", uri, auth, payload=config)
+
+        def call(route, body="multipart"):
+            return request(port, f"/payload/multipart-{route}", body, auth)
+
+        def listing(operation, field, *args):
+            response = object_store.aws(operation, *args, check=True).stdout
+            return json.loads(response or "{}").get(field, [])
+
+        def exhaust(name, route, body="multipart"):
+            table = f"fixture_multipart_{name}"
+            relation, block = restrict_empty_table(sql, table, mount, tablespace)
+            fill = mount / f"dc18-enospc-multipart-{name}"
+            offset = pg_log.stat().st_size
+            signal = "PAYLOAD_UPLOAD_STORAGE_PAUSED reason=DISK_FULL"
+            previous = process_log(service.pid).count(signal)
+            fill_image(mount, fill, block)
+            try:
+                expect(call(route, body), PAUSED)
+                wait_for(lambda: process_log(service.pid).count(signal), lambda count: count > previous,
+                         f"multipart {name} reports storage exhaustion")
+                with pg_log.open("rb") as log:
+                    log.seek(offset)
+                    errors = log.read().decode(errors="replace")
+                assert any("53100:" in line and relation in line and "No space left on device" in line
+                           for line in errors.splitlines()), errors
+            finally:
+                fill.unlink()
+            sql(f"ALTER TABLE {table} SET TABLESPACE pg_default;")
+
+        exhaust("reserve", "begin")
+        expect(sql("SELECT count(*) FROM nd_payload;"), "0")
+        expect(listing("list-multipart-uploads", "Uploads"), [])
+        exhaust("create_receipt", "begin")
+        stranded = sql("SELECT object_key FROM nd_payload WHERE multipart_step='CREATING' AND multipart_id IS NULL;")
+        expect([upload["Key"] for upload in listing("list-multipart-uploads", "Uploads")], [stranded])
+
+        status, handle = call("begin")
+        expect(status, 200)
+        key, token = handle.decode().split("|")
+        args = f"{key}|{token}|original"
+        upload_id = sql("SELECT multipart_id FROM nd_payload WHERE object_key=:'key';", key=key)
+        remote = ("--key", key, "--upload-id", upload_id)
+        state = "SELECT multipart_step,multipart_receipts FROM nd_payload WHERE object_key=:'key';"
+        exhaust("part_claim", "part", args)
+        expect(sql(state, key=key), "OPEN|{}")
+        expect(listing("list-parts", "Parts", *remote), [])
+        exhaust("part_receipt", "part", args)
+        expect(sql(state, key=key), "PART|{}")
+        parts = listing("list-parts", "Parts", *remote)
+        expect([part["PartNumber"] for part in parts], [1])
+        stop(service)
+        _, port = start(stack, binary, "payload", uri, auth, payload=config)
+        expect(call("part", f"{key}|{token}|different"), (409, b"REFUSED"))
+        expect(call("abort", f"{key}|{token}"), (409, b"REFUSED"))
+        expect(sql(state, key=key), "PART|{}")
+        expect(listing("list-parts", "Parts", *remote), parts)
+        print("DC-18/DC-38 multipart disk-full PASS: admission fences MinIO; unknown receipts survive restart without replay")
 
 
 def run_payload_reference(binary, mount, tablespace, pg_log):
@@ -978,6 +1070,7 @@ def run(binary):
                 run_event_dispatch(binary, mount, tablespace, pg_log)
                 run_event_dispatch(binary, mount, tablespace, pg_log, settlement=True)
                 run_payload_upload(binary, mount, tablespace, pg_log)
+                run_multipart_upload(binary, mount, tablespace, pg_log)
                 run_payload_reference(binary, mount, tablespace, pg_log)
                 run_payload_collection(binary, mount, tablespace, pg_log)
                 run_payload_collection(binary, mount, tablespace, pg_log, settlement=True)
