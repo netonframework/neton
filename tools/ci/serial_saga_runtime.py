@@ -20,7 +20,7 @@ from saga_forward_cutover import kill, unread_post
 def install(sql):
     for migration in ("V011__serial_saga_runtime.sql", "V012__serial_saga_evidence_recovery.sql",
                       "V013__serial_saga_migration.sql", "V014__serial_saga_retention.sql",
-                      "V015__serial_saga_capacity.sql"):
+                      "V015__serial_saga_capacity.sql", "V016__serial_saga_result_conflict.sql"):
         sql((ROOT / "neton-saga/sql/postgresql" / migration).read_text())
 
 
@@ -233,6 +233,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             cancelled = result_race == "cancel-first"
             expect(coordinator("SELECT revision FROM ns_serial_saga;"), str(revision + (2 if cancelled else 1)))
             expect(coordinator("SELECT attempt,succeeded FROM ns_serial_saga_intent WHERE operation='capture';"), "2|t")
+            expect(coordinator("SELECT conflicting_result_seen FROM ns_serial_saga_intent WHERE operation='capture';"), "f")
             expect(call("status", saga), (200, b"COMPENSATING|1|refund" if cancelled else b"WAITING|1|reject-shipment"))
             expect(call("cancel-status", cancel, operator), cancel_reply)
             expect(call("result", capture), (200, b"DUPLICATE"))
@@ -387,6 +388,11 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
         expect(coordinator("SELECT count(*) FROM ns_serial_saga_pending_capacity;"), "0")
         expect(payment("SELECT count(*) FROM serial_fixture_effect WHERE operation='capture';"), "1")
         if migrate:
+            reserve = evidence["reserve"]
+            conflicting_reserve = json.dumps(dict(reserve, result=dict(reserve["result"], succeeded=False)))
+            expect(call("result", conflicting_reserve), (200, b"CONFLICT"))
+            expect(coordinator("SELECT conflicting_result_seen,succeeded FROM ns_serial_saga_intent WHERE operation='reserve';"),
+                   "t|t")
             plan = json.dumps({"migrationId": "serial-move", "scope": {"namespace": "serial-fixture", "tenant": "local", "caller": "checkout"},
                                "source": source_endpoint, "target": target_endpoint, "legacyCommandScopes": ["checkout"],
                                "capacityPool": "serial-fixture"})
@@ -400,6 +406,12 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             expect(call("tick"), (200, b"IDLE"))
             expect(call("start", start_wire), (409, b"FENCED"))
             expect(call("result", json.dumps(evidence["capture"])), (200, b"NOT_MATCHED"))
+            # A target without V016 must not silently discard the durable diagnostic.
+            target("ALTER TABLE ns_serial_saga_intent DROP COLUMN conflicting_result_seen;")
+            expect(request(target_port, "/serial/move-activate", plan, operator)[0], 500)
+            expect(target("SELECT count(*) FROM ns_serial_saga_intent;"), "0")
+            expect(target("SELECT count(*) FROM ns_serial_saga_cutover WHERE phase='ACTIVE';"), "0")
+            target((ROOT / "neton-saga/sql/postgresql/V016__serial_saga_result_conflict.sql").read_text())
             with unread_post(target_port, "/serial/move-activate", plan, operator):
                 deadline = time.monotonic() + 8
                 while not (activation := target("SELECT receipt_id FROM ns_serial_saga_cutover WHERE phase='ACTIVE';")):
@@ -415,6 +427,8 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                    (200, f"{pre_terminal['receiptId']}|pre-terminal|CONFLICT".encode()))
             expect(call("start", start_wire), first)
             coordinator = target
+            expect(coordinator("SELECT conflicting_result_seen,succeeded FROM ns_serial_saga_intent WHERE operation='reserve';"),
+                   "t|t")
         elif not automatic:
             stop(proc)
             proc, port = boot()
@@ -534,10 +548,16 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
         capture = evidence["capture"]
         expect(call("result", json.dumps(capture), "bad-token"), (401, b"UNAUTHORIZED"))
         expect(call("result", json.dumps(capture)), (200, b"DUPLICATE"))
+        expect(coordinator("SELECT conflicting_result_seen FROM ns_serial_saga_intent WHERE operation='capture';"), "f")
         wrong = dict(capture, ref=dict(capture["ref"], stepId="not-capture"))
         expect(call("result", json.dumps(wrong)), (200, b"NOT_MATCHED"))
         contradiction = dict(capture, result=dict(capture["result"], succeeded=False))
         expect(call("result", json.dumps(contradiction)), (200, b"CONFLICT"))
+        evidence_query = "SELECT conflicting_result_seen,succeeded,xmin::text FROM ns_serial_saga_intent WHERE operation='capture';"
+        marker = coordinator(evidence_query)
+        expect(marker.split("|")[:2], ["t", "t"])
+        expect(call("result", json.dumps(contradiction)), (200, b"CONFLICT"))
+        expect(coordinator(evidence_query), marker)
         expect(call("status", saga), (200, b"COMPENSATED|1|"))
         expect(order, [("/serial/dispatch", "reserve"), ("/serial/dispatch", "capture"), ("/serial/query", "capture")]
                + ([] if automatic else [("/serial/dispatch", "reject-shipment")]) + [("/serial/dispatch", "refund")]
@@ -568,6 +588,8 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
         expect(code, 200)
         expect(json.loads(archived_receipt)["decision"], "APPLIED")
         expect(call("archive", archive_wire, operator), (200, archived_receipt))
+        expect(coordinator("SELECT conflicting_result_seen,succeeded FROM ns_serial_saga_intent WHERE operation='capture';"),
+               "t|t")
         expect(call("start", start_wire), first)
         expect(call("result", json.dumps(capture)), (200, b"DUPLICATE"))
         expect(call("status", saga), (200, b"COMPENSATED|1|"))

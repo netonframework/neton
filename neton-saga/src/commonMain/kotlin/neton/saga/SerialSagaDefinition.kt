@@ -129,7 +129,12 @@ data class SerialSagaInvocation(
     val attempts: Int,
     val result: SagaStepResult?,
     val abandoned: Boolean,
-)
+    /** Authenticated ingress reported a contradiction; the authoritative result was not modified. */
+    val conflictingResultSeen: Boolean,
+) {
+    constructor(intent: SagaStepIntent, attempts: Int, result: SagaStepResult?, abandoned: Boolean) :
+        this(intent, attempts, result, abandoned, false)
+}
 
 internal fun serialKey(value: String): Boolean = value.isNotBlank() && value.length <= 128 &&
     '\u0000' !in value && value.encodeToByteArray(throwOnInvalidSequence = true).size <= 128

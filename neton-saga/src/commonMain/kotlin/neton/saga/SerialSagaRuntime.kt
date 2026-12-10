@@ -82,7 +82,7 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
             fetchAll("$INTENT WHERE saga_id=CAST(:id AS uuid) ORDER BY direction DESC, " +
                 "CASE WHEN direction='FORWARD' THEN ordinal ELSE -ordinal END", saga.args).map {
                 val row = it.invocation(saga)
-                SerialSagaInvocation(row.intent, row.attempt, row.result, row.abandoned)
+                SerialSagaInvocation(row.intent, row.attempt, row.result, row.abandoned, it.boolean("conflicting_result_seen"))
             }
         }
     }
@@ -104,7 +104,14 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
             val invocation = findInvocation(saga, ref.invocationId)
                 ?: return@transaction SagaResultDisposition.NOT_MATCHED
             if (invocation.intent.ref != ref) return@transaction SagaResultDisposition.NOT_MATCHED
-            applyResult(saga, invocation, result, now())
+            val disposition = applyResult(saga, invocation, result, now())
+            // Authenticated ingress on the active writer may leave one bounded
+            // diagnostic. A stale worker never enters this path.
+            if (disposition == SagaResultDisposition.CONFLICT) execute("""
+                UPDATE ns_serial_saga_intent SET conflicting_result_seen=true
+                WHERE invocation_id=:inv AND NOT conflicting_result_seen
+            """.trimIndent(), mapOf("inv" to ref.invocationId))
+            disposition
         }
     }
 
@@ -561,7 +568,7 @@ private const val CHECKPOINT = """
 """
 private const val INTENT = """
     SELECT invocation_id,ordinal,step_id,direction,participant,operation,input_schema,result_schema,payload_json,compensation_contract,
-           deadline_ms,due_ms,attempt,attempt_limit,retry_ms,lease_ms,lease_until_ms,abandoned,result_json
+           deadline_ms,due_ms,attempt,attempt_limit,retry_ms,lease_ms,lease_until_ms,abandoned,result_json,conflicting_result_seen
     FROM ns_serial_saga_intent
 """
 

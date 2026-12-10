@@ -59,7 +59,9 @@ class SerialSagaPostgresTest {
         assertEquals(SerialSagaState.COMPENSATED, both.status(started.sagaId)?.state)
         assertEquals(SagaResultDisposition.DUPLICATE, both.recordResult(sent.first().ref, success))
         assertEquals(SagaResultDisposition.CONFLICT, both.recordResult(sent.first().ref, failed))
-        assertEquals(sent, both.history(started.sagaId)?.map { it.intent })
+        val history = assertNotNull(both.history(started.sagaId))
+        assertEquals(sent, history.map { it.intent })
+        assertEquals(listOf(sent.first().ref), history.filter { it.conflictingResultSeen }.map { it.intent.ref })
     }
 
     @Test

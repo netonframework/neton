@@ -72,6 +72,12 @@ The host owns authentication, transport and the worker coroutine. With V015, pas
 writer. Pending intents and worker permits have separate limits and reserved
 recovery lanes. Stop or drain old unmetered work before opting in.
 
+Apply Saga V016 before starting the current serial runtime. Authenticated result
+ingress records at most one conflict marker per invocation on the active writer.
+History exposes the marker without storing the contradictory body or changing the
+original result. Fenced workers cannot record it. Install V016 on both sides before
+starting a scope move; the marker is part of the transferred intent snapshot.
+
 V013 supports moving a dedicated scope once between fenced writer epochs.
 Install the same retention schema on both databases, reserve the pinned
 target, then freeze the source. The first eligible freeze publishes the drain
@@ -90,7 +96,7 @@ not the roadmap's full distributed acceptance gate and does not provide
 isolation or exactly-once external execution.
 
 The macOS arm64 PostgreSQL tests require a disposable loopback database named
-`neton_serial_saga_test` with the three migrations above applied. Set
+`neton_serial_saga_test` with the serial Saga migrations through V016 applied. Set
 `NETON_SERIAL_SAGA_TEST_DB=postgresql://USER:PASSWORD@127.0.0.1:PORT/neton_serial_saga_test`
 and run `./gradlew :neton-saga:macosArm64Test` (use the checkout's configured
 Netonstream source path). The tests create isolated scope IDs and leave their
