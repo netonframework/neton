@@ -554,34 +554,42 @@ class PayloadCatalog private constructor(
     suspend fun collect(objectKey: String, delete: suspend (String) -> Unit): Boolean =
         collectScoped(objectKey, null, delete)
 
-    internal suspend fun collectScoped(objectKey: String, store: String?, delete: suspend (String) -> Unit): Boolean {
-        outsideTransaction()
-        val proof = db.transaction {
+    private suspend fun <R> collectionTransaction(block: suspend DbContext.() -> R): R =
+        durableStorageBoundary { db.transaction(block) }
+
+    private suspend fun claimCollection(objectKey: String, store: String?): String? =
+        collectionTransaction {
             execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
             if (ioDrain != null) {
-                if (!ioDrain.admit(this)) return@transaction null
+                if (!ioDrain.admit(this)) return@collectionTransaction null
             }
-            val row = lock(objectKey) ?: return@transaction null
-            if (row.stringOrNull("multipart_store") != store) return@transaction null
-            if (row.integrityProblem() != null) return@transaction null
-            if (row.long("finalized") == 1L) return@transaction "FINAL"
-            if (row.string("upload_phase") == "EXTERNAL_CLAIMED") return@transaction null
+            val row = lock(objectKey) ?: return@collectionTransaction null
+            if (row.stringOrNull("multipart_store") != store) return@collectionTransaction null
+            if (row.integrityProblem() != null) return@collectionTransaction null
+            if (row.long("finalized") == 1L) return@collectionTransaction "FINAL"
+            if (row.string("upload_phase") == "EXTERNAL_CLAIMED") return@collectionTransaction null
             val state = row.string("state")
-            if (ioDrain != null && state == "RETIRING") return@transaction null
+            if (ioDrain != null && state == "RETIRING") return@collectionTransaction null
             val params = key(objectKey)
             if ((ioDrain != null || state !in setOf("RETIRING", "DELETED")) && execute("""
                 UPDATE nd_payload SET state='RETIRING' WHERE $predicate
                   AND retain_until<=clock_timestamp() AND upload_until<=clock_timestamp()
                   AND NOT EXISTS (SELECT 1 FROM nd_payload_ref WHERE $predicate)
                   AND NOT EXISTS (SELECT 1 FROM nd_payload_reader WHERE $predicate AND expires_at>clock_timestamp())
-            """.trimIndent(), params) != 1L) return@transaction null
+            """.trimIndent(), params) != 1L) return@collectionTransaction null
             row.string("upload_phase")
-        } ?: return false
+        }
+
+    internal suspend fun collectScoped(objectKey: String, store: String?, delete: suspend (String) -> Unit): Boolean {
+        outsideTransaction()
+        val proof = claimCollection(objectKey, store) ?: return false
         if (proof == "FINAL") return true
         delete(objectKey)
         // Keep the tombstone: DELETE does not prove a previously issued PUT cannot complete later.
-        val settled = db.execute("UPDATE nd_payload SET state='DELETED',cleanup_final=cleanup_final OR :final WHERE $predicate",
-            key(objectKey) + ("final" to (proof in setOf("UNCLAIMED", "SETTLED", "EXTERNAL_RESERVED", "EXTERNAL_CLOSED"))))
+        val settled = durableStorageBoundary {
+            db.execute("UPDATE nd_payload SET state='DELETED',cleanup_final=cleanup_final OR :final WHERE $predicate",
+                key(objectKey) + ("final" to (proof in setOf("UNCLAIMED", "SETTLED", "EXTERNAL_RESERVED", "EXTERNAL_CLOSED"))))
+        }
         if (ioDrain != null) check(settled == 1L)
         return true
     }

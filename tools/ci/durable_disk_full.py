@@ -452,6 +452,57 @@ def run_payload_reference(binary, mount, tablespace, pg_log):
         print("DC-18 payload reference disk-full PASS: no partial attachment; original object and owner recover once")
 
 
+def run_payload_collection(binary, mount, tablespace, pg_log, settlement=False):
+    with ExitStack() as stack:
+        uri, sql = stack.enter_context(database("payload"))
+        config, exists = minio(stack)
+        auth = secrets.token_hex(32)
+        service, port = start(stack, binary, "payload", uri, auth, payload=config)
+        status, body = request(port, "/payload/begin", "managed", auth)
+        expect(status, 200)
+        key, token = body.decode().split("|")
+        expect(request(port, "/payload/managed-put", f"{key}|{token}|original", auth), (200, b"STORED"))
+        expect(request(port, "/payload/stage", f"{key}|{token}", auth), (200, b"STAGED"))
+        state = "DELETED" if settlement else "RETIRING"
+        sql(f"""
+            UPDATE nd_payload SET retain_until=now(),upload_until=now();
+            CREATE TABLE fixture_collection_write(object_key uuid NOT NULL);
+            CREATE FUNCTION fixture_record_collection() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                INSERT INTO fixture_collection_write VALUES (NEW.object_key);
+                RETURN NEW;
+            END $$;
+            CREATE TRIGGER fixture_collection_write AFTER UPDATE OF state ON nd_payload
+                FOR EACH ROW WHEN (NEW.state = '{state}') EXECUTE FUNCTION fixture_record_collection();
+        """)
+        relation, block = restrict_empty_table(sql, "fixture_collection_write", mount, tablespace)
+        fill = mount / "dc18-enospc-payload-collection"
+        fill_image(mount, fill, block)
+        offset = pg_log.stat().st_size
+        expect(request(port, "/payload/collect", key, auth), PAUSED)
+        wait_for(lambda: process_log(service.pid), lambda log: "PAYLOAD_COLLECTION_STORAGE_PAUSED reason=DISK_FULL" in log,
+                 f"collection reports actual storage exhaustion at {state}")
+        with pg_log.open("rb") as log:
+            log.seek(offset)
+            errors = log.read().decode(errors="replace")
+        assert any("53100:" in line and relation in line and "No space left on device" in line
+                   for line in errors.splitlines()), errors
+        expect(sql("SELECT state,cleanup_final FROM nd_payload;"), "RETIRING|f" if settlement else "STAGED|f")
+        expect(exists(key), not settlement)
+        if settlement:
+            expect(request(port, "/payload/attach", f"{key}|owner", auth), (409, b"REFUSED"))
+        expect(sql("SELECT count(*) FROM fixture_collection_write;"), "0")
+        stop(service)
+        fill.unlink()
+        start(stack, binary, "payload", uri, auth, payload=dict(config, AUTO="1"))
+        wait_for(lambda: sql("SELECT state,cleanup_final FROM nd_payload;"), lambda value: value == "DELETED|t",
+                 "the restarted janitor completes collection for the same key")
+        expect(sql("SELECT object_key FROM fixture_collection_write;"), key)
+        expect(sql("SELECT object_key FROM nd_payload;"), key)
+        expect(exists(key), False)
+        print(f"DC-18/DC-33 payload {state} disk-full PASS: janitor resumed original key without losing cleanup duty")
+
+
 def run_event_dispatch(binary, mount, tablespace, pg_log, settlement=False):
     with ExitStack() as stack:
         sender_uri, sender = stack.enter_context(database("outbox"))
@@ -581,6 +632,8 @@ def run(binary):
                 run_event_dispatch(binary, mount, tablespace, pg_log)
                 run_event_dispatch(binary, mount, tablespace, pg_log, settlement=True)
                 run_payload_reference(binary, mount, tablespace, pg_log)
+                run_payload_collection(binary, mount, tablespace, pg_log)
+                run_payload_collection(binary, mount, tablespace, pg_log, settlement=True)
         finally:
             if (work / "pgdata/postmaster.pid").exists():
                 raise RuntimeError(f"scratch PostgreSQL did not stop; preserved fixture at {work}")

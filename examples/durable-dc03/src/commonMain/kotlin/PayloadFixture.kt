@@ -100,6 +100,7 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
                     while (isActive) {
                         try { catalog.cleanupBatch(1, 500, ::delete) }
                         catch (error: CancellationException) { throw error }
+                        catch (_: DurableStoragePaused) { println("PAYLOAD_COLLECTION_STORAGE_PAUSED reason=DISK_FULL") }
                         catch (error: Exception) { println("Payload sweep failed: ${error::class.simpleName}") }
                         delay(100)
                     }
@@ -241,7 +242,8 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
                         } } catch (_: PayloadLeaseExpired) { null }
                         catch (_: PayloadReferencePaused) { null }
                         catch (_: DurableStoragePaused) {
-                            println("PAYLOAD_REFERENCE_STORAGE_PAUSED reason=DISK_FULL")
+                            val phase = if (op == "collect" || op == "sweep") "COLLECTION" else "REFERENCE"
+                            println("PAYLOAD_${phase}_STORAGE_PAUSED reason=DISK_FULL")
                             ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
                             ctx.response.text("STORAGE_PAUSED:DISK_FULL")
                             return@post null
