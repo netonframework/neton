@@ -1,8 +1,13 @@
 package neton.saga
 
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import neton.core.annotations.InternalNetonApi
 import neton.database.adapter.sqlx.isPostgresLockUnavailable
 import neton.database.api.DbContext
+import neton.database.api.DbTransactionBridgeApi
+import neton.database.api.transactionIdentity
 import neton.database.sql.PostgresDialect
 
 data class SerialSagaCapacityLimits(val physical: Int, val compensationReserve: Int, val resultReserve: Int) {
@@ -46,9 +51,13 @@ class SerialSagaCapacity(
      * database lock lasts through its commit/rollback. Never perform external I/O under it.
      * Let gate failures and pending denials escape the transaction before retrying.
      */
+    @OptIn(DbTransactionBridgeApi::class)
     suspend fun <T> withGate(tx: DbContext, block: suspend Gate.() -> T): T {
+        val context = currentCoroutineContext()
+        context.ensureActive()
+        val identity = checkNotNull(tx.transactionIdentity()) { "Serial Saga capacity requires an active transaction" }
         bind(tx)
-        val gate = Gate(tx)
+        val gate = Gate(tx, identity, context[Job])
         return try {
             gate.block()
         } finally {
@@ -56,7 +65,7 @@ class SerialSagaCapacity(
         }
     }
 
-    inner class Gate internal constructor(private val tx: DbContext) {
+    inner class Gate internal constructor(private val tx: DbContext, private val identity: Any, private val owner: Job?) {
         private var open = true
         internal fun close() { open = false }
 
@@ -127,14 +136,23 @@ class SerialSagaCapacity(
                 WHERE scope=:scope AND invocation_id=:inv AND lease_until_ms > $CLOCK
             """.trimIndent(), invocationKey(invocationId)).isNotEmpty()
 
-        private fun invocationKey(id: String): Map<String, String> {
-            check(open) { "Serial Saga capacity gate has closed" }
+        @OptIn(DbTransactionBridgeApi::class)
+        private suspend fun requireOwner() {
+            val context = currentCoroutineContext()
+            context.ensureActive()
+            check(open && context[Job] === owner && tx.transactionIdentity() === identity) {
+                "Serial Saga capacity requires its owning coroutine and active transaction"
+            }
+        }
+
+        private suspend fun invocationKey(id: String): Map<String, String> {
+            requireOwner()
             require(id.length in 1..256 && '\u0000' !in id)
             return key + ("inv" to id)
         }
 
         private suspend fun reapExpired() {
-            check(open) { "Serial Saga capacity gate has closed" }
+            requireOwner()
             tx.execute("DELETE FROM $WORKER WHERE scope=:scope AND lease_until_ms <= $CLOCK", key)
         }
 

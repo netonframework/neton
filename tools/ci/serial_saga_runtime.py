@@ -450,7 +450,7 @@ def native(binary):
                                 env=dict(os.environ, NETON_SERIAL_SAGA_TEST_DB=uri), capture_output=True, text=True)
         print(result.stdout, end="")
         result.check_returncode()
-        expect("[  PASSED  ] 14 tests." in result.stdout.splitlines(), True)
+        expect("[  PASSED  ] 15 tests." in result.stdout.splitlines(), True)
 
 
 if __name__ == "__main__":

@@ -26,6 +26,39 @@ import kotlin.test.assertTrue
 @OptIn(InternalNetonApi::class)
 class SerialSagaCapacityPostgresTest {
     @Test
+    fun capacityProofCannotEscapeItsOwningCoroutineOrTransaction() = postgres { left, right, scope ->
+        val capacity = capacity(scope)
+        lateinit var escaped: SerialSagaCapacity.Gate
+        left.transaction {
+            capacity.withGate(this) {
+                escaped = this
+                reservePending("owned", NORMAL)
+                coroutineScope {
+                    async {
+                        assertFailsWith<IllegalStateException> { escaped.releasePending("owned") }
+                        assertFailsWith<IllegalStateException> { escaped.reservePending("foreign", COMPENSATION) }
+                        assertFailsWith<IllegalStateException> { escaped.availableWorkerLanes() }
+                    }.await()
+                }
+                assertEquals(NORMAL, pendingLane("owned"))
+                assertNull(pendingLane("foreign"))
+            }
+            assertFailsWith<IllegalStateException> { escaped.releasePending("owned") }
+        }
+        right.transaction {
+            capacity.withGate(this) {
+                assertFailsWith<IllegalStateException> { escaped.releasePending("owned") }
+                assertEquals(NORMAL, pendingLane("owned"))
+                assertNull(pendingLane("foreign"))
+                assertTrue(releasePending("owned"))
+                reservePending("recovery", COMPENSATION)
+                reservePending("result", RESULT)
+                reservePending("replacement", NORMAL)
+            }
+        }
+    }
+
+    @Test
     fun pendingAdmissionIsSerializedAndBothRecoveryLanesAreReserved() = postgres { left, right, scope ->
         val a = capacity(scope)
         val b = capacity(scope)
