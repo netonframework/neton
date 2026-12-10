@@ -247,6 +247,7 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
                             val phase = when (op) {
                                 "collect", "sweep" -> "COLLECTION"
                                 "read", "renew-read", "prepare-read", "prepare-read-short", "read-prepared" -> "READER"
+                                "begin", "managed-put", "stage" -> "UPLOAD"
                                 else -> "REFERENCE"
                             }
                             println("PAYLOAD_${phase}_STORAGE_PAUSED reason=DISK_FULL")

@@ -94,11 +94,11 @@ class PayloadCatalog private constructor(
         outsideTransaction()
         require(uploadMillis in 1..86_400_000 && retainMillis in uploadMillis..2_592_000_000)
         require(ioDrain == null || phase == "UNCLAIMED") { "I/O drain does not support direct uploads" }
-        return db.transaction {
+        return storageTransaction {
             execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
             execute("SET LOCAL statement_timeout='5s'")
-            if (ioDrain?.admit(this) == false) return@transaction null
-            if (!reserveCleanupCapacity()) return@transaction null
+            if (ioDrain?.admit(this) == false) return@storageTransaction null
+            if (!reserveCleanupCapacity()) return@storageTransaction null
             insertUpload(uploadMillis, retainMillis, phase)
         } ?: throw PayloadUploadUnavailable()
     }
@@ -161,7 +161,11 @@ class PayloadCatalog private constructor(
         """.trimIndent()) || phase() == "EXTERNAL_CLOSED"
     }
 
-    /** Exclusively issue one synchronous, non-retried PUT. Do not grant direct upload access for this key. */
+    /**
+     * Exclusively issue one synchronous, non-retried PUT. Do not grant direct upload access for this key.
+     * A storage pause before admission does not start the PUT. A pause after it does not prove that the
+     * PUT failed. An unresolved IN_FLIGHT key must not be reissued or staged.
+     */
     suspend fun uploadOnce(upload: PayloadUpload, put: suspend (String) -> Unit): Boolean {
         outsideTransaction()
         val params = key(upload.key) + ("token" to upload.token)
@@ -171,10 +175,12 @@ class PayloadCatalog private constructor(
         """.trimIndent())) return false
         // A thrown/unknown result deliberately leaves IN_FLIGHT, including after process death.
         put(upload.key)
-        check(db.execute("""
-            UPDATE nd_payload SET upload_phase='SETTLED',next_cleanup_at=clock_timestamp()
-            WHERE $predicate AND upload_token=CAST(:token AS uuid) AND upload_phase='IN_FLIGHT'
-        """.trimIndent(), params) == 1L)
+        durableStorageBoundary {
+            check(db.execute("""
+                UPDATE nd_payload SET upload_phase='SETTLED',next_cleanup_at=clock_timestamp()
+                WHERE $predicate AND upload_token=CAST(:token AS uuid) AND upload_phase='IN_FLIGHT'
+            """.trimIndent(), params) == 1L)
+        }
         return true
     }
 
@@ -192,17 +198,17 @@ class PayloadCatalog private constructor(
 
     private suspend fun updateCurrentUpload(params: Map<String, String>, update: String,
         lockPredicate: String = "$predicate AND upload_token=CAST(:token AS uuid)"): Boolean =
-        db.transaction {
+        storageTransaction {
             execute("SET LOCAL statement_timeout='5s'")
             if (ioDrain != null) {
                 execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-                if (!ioDrain.admit(this)) return@transaction false
+                if (!ioDrain.admit(this)) return@storageTransaction false
             }
             // A lock-only blocker need not make UPDATE re-evaluate a predicate
             // it checked before waiting. Compare the deadline after acquiring the row.
             if (fetchAll("""
                 SELECT 1 FROM nd_payload WHERE $lockPredicate FOR UPDATE
-            """.trimIndent(), params - "digest").isEmpty()) return@transaction false
+            """.trimIndent(), params - "digest").isEmpty()) return@storageTransaction false
             execute(update, params) == 1L
         }
 

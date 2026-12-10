@@ -413,6 +413,76 @@ def run_result(binary, mount, tablespace, pg_log, settlement=False, dispatch_sta
         print("DC-18 RESULT disk-full PASS: background pause leaves RECEIVED; same worker commits and confirms once")
 
 
+def run_payload_upload(binary, mount, tablespace, pg_log):
+    with ExitStack() as stack:
+        uri, sql = stack.enter_context(database("payload"))
+        config, exists = minio(stack)
+        sql("""
+            CREATE TABLE fixture_upload_reserve(key uuid NOT NULL);
+            CREATE TABLE fixture_upload_claim(key uuid NOT NULL);
+            CREATE TABLE fixture_upload_settle(key uuid NOT NULL);
+            CREATE FUNCTION fixture_record_upload() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                IF TG_OP='INSERT' THEN INSERT INTO fixture_upload_reserve VALUES (NEW.object_key);
+                ELSIF NEW.upload_phase='IN_FLIGHT' THEN INSERT INTO fixture_upload_claim VALUES (NEW.object_key);
+                ELSIF NEW.upload_phase='SETTLED' THEN INSERT INTO fixture_upload_settle VALUES (NEW.object_key);
+                END IF;
+                RETURN NEW;
+            END $$;
+            CREATE TRIGGER fixture_record_upload AFTER INSERT OR UPDATE OF upload_phase ON nd_payload
+                FOR EACH ROW EXECUTE FUNCTION fixture_record_upload();
+        """)
+        relations = {name: restrict_empty_table(sql, f"fixture_upload_{name}", mount, tablespace)
+                     for name in ("reserve", "claim", "settle")}
+        auth = secrets.token_hex(32)
+        service, port = start(stack, binary, "payload", uri, auth, payload=config)
+
+        def call(route, body):
+            return request(port, f"/payload/{route}", body, auth)
+
+        signal = "PAYLOAD_UPLOAD_STORAGE_PAUSED reason=DISK_FULL"
+
+        def exhaust(name, route, body):
+            relation, block = relations[name]
+            fill = mount / f"dc18-enospc-upload-{name}"
+            offset = pg_log.stat().st_size
+            previous = process_log(service.pid).count(signal)
+            fill_image(mount, fill, block)
+            try:
+                expect(call(route, body), PAUSED)
+                wait_for(lambda: process_log(service.pid).count(signal), lambda count: count > previous,
+                         f"upload {name} reports storage exhaustion")
+                with pg_log.open("rb") as log:
+                    log.seek(offset)
+                    errors = log.read().decode(errors="replace")
+                assert any("53100:" in line and relation in line and "No space left on device" in line
+                           for line in errors.splitlines()), errors
+            finally:
+                fill.unlink()
+
+        exhaust("reserve", "begin", "managed")
+        expect(sql("SELECT count(*) FROM nd_payload;"), "0")
+        status, reservation = call("begin", "managed")
+        expect(status, 200)
+        key, token = reservation.decode().split("|")
+        arguments = f"{key}|{token}|original"
+        phase = "SELECT upload_phase,state FROM nd_payload;"
+        exhaust("claim", "managed-put", arguments)
+        expect(sql(phase), "UNCLAIMED|UPLOADING")
+        expect(exists(key), False)
+        # Only the final write should target the full volume on the next attempt.
+        sql("ALTER TABLE fixture_upload_claim SET TABLESPACE pg_default;")
+        exhaust("settle", "managed-put", arguments)
+        expect(sql(phase), "IN_FLIGHT|UPLOADING")
+        expect(exists(key), True)
+        expect(call("managed-put", arguments), (409, b"REFUSED"))
+        expect(call("stage", f"{key}|{token}"), (409, b"REFUSED"))
+        expect(sql(phase), "IN_FLIGHT|UPLOADING")
+        expect(sql("SELECT (SELECT count(*) FROM fixture_upload_reserve),(SELECT count(*) FROM fixture_upload_claim),"
+                   "(SELECT count(*) FROM fixture_upload_settle);"), "1|1|0")
+        print("DC-18/DC-38 managed upload disk-full PASS: no premature reservation or PUT, ambiguous settlement never replays")
+
+
 def run_payload_reference(binary, mount, tablespace, pg_log):
     with ExitStack() as stack:
         uri, sql = stack.enter_context(database("payload"))
@@ -907,6 +977,7 @@ def run(binary):
                 run_query_poll(binary, mount, tablespace, pg_log)
                 run_event_dispatch(binary, mount, tablespace, pg_log)
                 run_event_dispatch(binary, mount, tablespace, pg_log, settlement=True)
+                run_payload_upload(binary, mount, tablespace, pg_log)
                 run_payload_reference(binary, mount, tablespace, pg_log)
                 run_payload_collection(binary, mount, tablespace, pg_log)
                 run_payload_collection(binary, mount, tablespace, pg_log, settlement=True)
