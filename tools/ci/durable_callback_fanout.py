@@ -5,14 +5,17 @@ import json
 import queue
 import re
 import secrets
+import subprocess
 import sys
+import tempfile
 import threading
 from contextlib import ExitStack, closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
-from durable_dc03 import ROOT, _hold_fixture_lock, database, expect, request, start
+from durable_dc03 import ROOT, _hold_fixture_lock, database, expect, request, start, stop
+from durable_outbox_backup import QUARANTINE
 from durable_outbox_copy import wait_for
 from durable_query_command import cutover_single_plan
 from saga_recovery_capacity import process_log
@@ -147,7 +150,7 @@ def run(binary):
         print("DC-30 CALLBACK rejection gate PASS: short contention does not wait for the durable claim to expire")
 
 
-def verify_sender_cutover(binary):
+def verify_sender_cutover(binary, restore=False):
     with ExitStack() as stack:
         source, src = stack.enter_context(database("outbox_migration"))
         target, tgt = stack.enter_context(database("outbox_migration"))
@@ -234,7 +237,6 @@ def verify_sender_cutover(binary):
                 return start(stack, binary, "outbox", uri, auth, outbox_drain=True, outbox_binding=binding,
                              trace={"PROPAGATE": "1", "COMMAND_LOG": "1"})
 
-        _, origin = start_writer(source)
         attach = json.dumps(dict(operationId=operation.decode(), commands=[wire]))
         trace_id, upstream_span = "1" * 32, "2" * 16
 
@@ -248,6 +250,56 @@ def verify_sender_cutover(binary):
                 response = client.getresponse()
                 return response.status, response.read()
 
+        if restore:
+            expect(traced_attach(registrar, trace_id), (200, operation))
+            snapshot_sql = "SELECT message_id,query_wire,query_dispatch,command_trace_id FROM nd_result_target;"
+            snapshot = src(snapshot_sql)
+            expect(src("SELECT query_dispatch IS NULL FROM nd_result_target;"), "t")
+            work = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+            archive, restore_sql = work / "callback.dump", work / "restore.sql"
+            subprocess.run(["pg_dump", "--format=custom", "--file", archive, source], check=True)
+
+            original, active_sender = start_writer(source)
+            receipt = first.get(timeout=12)
+            release_old.set()
+            allow_result.set()
+            wait_for(lambda: dst("SELECT state FROM nd_async_result_outbox;"),
+                     lambda state: state == "CONFIRMED", "original CALLBACK has a durably confirmed RESULT")
+            result = dst("SELECT wire FROM nd_async_result_outbox;")
+            expect(src("SELECT receipt_id,state FROM nd_remote_result;"), f"{receipt}|SUCCEEDED")
+            expect(dst("SELECT balance,applies FROM ledger;"), "7|1")
+            expect(len(command_wires), 1)
+            expect(original.poll(), None)
+
+            subprocess.run(["pg_restore", "--clean", "--if-exists", "--no-owner", "--no-privileges",
+                            "--file", restore_sql, archive], check=True)
+            subprocess.run(["psql", "-Xq", "-v", "ON_ERROR_STOP=1", "-v", "restored_generation=2",
+                            "-v", "restored_resource=outbox-fixture", "--single-transaction",
+                            "-d", target, "-f", restore_sql, "-f", QUARANTINE], check=True)
+            expect(tgt(snapshot_sql), snapshot)
+            expect(tgt("SELECT generation,writable FROM nd_outbox_writer;"), "2|f")
+            rollbacks = "SELECT xact_rollback FROM pg_stat_database WHERE datname=current_database();"
+            for generation in (1, 2):
+                worker, restored_port = start_writer(target, ("outbox-fixture", generation))
+                before = int(tgt(rollbacks))
+                wait_for(lambda: int(tgt(rollbacks)), lambda count: count > before,
+                         f"restored CALLBACK generation {generation} attempts a dispatch transaction")
+                expect(request(restored_port, "/outbox/results/observe", result, push_auth), (503, b"UNKNOWN"))
+                expect(worker.poll(), None)
+                stop(worker)
+                expect(len(command_wires), 1)
+                expect(tgt(snapshot_sql), snapshot)
+                expect(tgt("SELECT count(*) FROM nd_remote_result;"), "0")
+
+            status, ack = request(active_sender, "/outbox/results/observe", result, push_auth)
+            expect(status, 200)
+            expect(json.loads(ack), dict(protocolVersion=1, result=json.loads(result)))
+            expect(src("SELECT receipt_id,state FROM nd_remote_result;"), f"{receipt}|SUCCEEDED")
+            expect(dst("SELECT balance,applies FROM ledger;"), "7|1")
+            print("DC-21 CALLBACK backup PASS: neither generation replays a command or confirms a late RESULT")
+            return
+
+        _, origin = start_writer(source)
         expect(traced_attach(origin, trace_id), (200, operation))
         receipt = first.get(timeout=12)
         original_trace = src("SELECT command_trace_id,command_parent_span_id FROM nd_result_target;")
@@ -293,3 +345,4 @@ if __name__ == "__main__":
     executable = Path(sys.argv[1]).resolve(strict=True)
     run(executable)
     verify_sender_cutover(executable)
+    verify_sender_cutover(executable, restore=True)
