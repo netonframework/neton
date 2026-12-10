@@ -13,7 +13,7 @@ from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from durable_dc03 import ROOT, database, expect, request, start, stop
+from durable_dc03 import ROOT, _hold_fixture_lock, database, expect, request, start, stop
 from saga_forward_cutover import kill, unread_post
 
 
@@ -25,7 +25,7 @@ def install(sql):
 
 
 def run(binary, manual=False, migrate=False, takeover=False, automatic=False, claim_expiry=False, capacity_pressure=False,
-        capacity_expiry=False):
+        capacity_expiry=False, result_race=None):
     with ExitStack() as stack:
         token = secrets.token_hex(32)
         operator = secrets.token_hex(32)
@@ -66,6 +66,8 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
         release_old_reply = threading.Event()
         normal_committed = threading.Event()
         release_normal_reply = threading.Event()
+        capture_committed, query_replied = threading.Event(), threading.Event()
+        release_capture, release_query = threading.Event(), threading.Event()
         capture_lanes = []
 
         def peer(role):
@@ -108,7 +110,16 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                         if status == 200:
                             evidence[operation] = {"ref": intent["ref"], "result": json.loads(result)}
                         order.append(key)
-                    if takeover and self.path == "/serial/dispatch" and operation == "refund":
+                    if result_race and operation == "capture":
+                        if self.path == "/serial/dispatch":
+                            capture_committed.set()
+                            expect(release_capture.wait(timeout=8), True)
+                            result = json.dumps(dict(json.loads(result), succeeded=False)).encode()
+                        else:
+                            expect(self.path, "/serial/query")
+                            query_replied.set()
+                            expect(release_query.wait(timeout=8), True)
+                    elif takeover and self.path == "/serial/dispatch" and operation == "refund":
                         refund_committed.set()
                         expect(release_old_reply.wait(timeout=8), True)
                         result = json.dumps(dict(json.loads(result), succeeded=False)).encode()
@@ -130,6 +141,8 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             thread.start()
             stack.callback(thread.join)
             stack.callback(relay.shutdown)
+            stack.callback(release_capture.set)
+            stack.callback(release_query.set)
             return f"http://127.0.0.1:{relay.server_port}", sql
 
         stock_url, stock = peer("stock")
@@ -159,6 +172,86 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 UPDATE ns_serial_saga_intent i SET due_ms=0 FROM ns_serial_saga s
                 WHERE s.current_invocation=i.invocation_id;
             """)
+
+        if result_race:
+            start_wire = json.dumps(dict(key="four-way-result-race", version=1, input="order-7"))
+            status, saga_ref = call("start", start_wire)
+            expect(status, 200)
+            saga = saga_ref.decode()
+            progress()  # The next step is capture.
+            _, second_port = boot()
+
+            def second(operation, body="", auth=token):
+                return request(second_port, f"/serial/{operation}", body, auth)
+
+            with ThreadPoolExecutor(4) as pool:
+                old = pool.submit(call, "tick")
+                try:
+                    expect(capture_committed.wait(timeout=6), True)
+                    capture = json.dumps(evidence["capture"])
+                    coordinator("""
+                        BEGIN;
+                        UPDATE ns_serial_saga_worker_capacity SET lease_until_ms=1
+                        WHERE invocation_id=(SELECT invocation_id FROM ns_serial_saga_intent WHERE operation='capture');
+                        UPDATE ns_serial_saga_intent SET lease_until_ms=1,due_ms=0
+                        WHERE operation='capture' AND attempt=1 AND result_json IS NULL;
+                        COMMIT;
+                    """)
+                    query = pool.submit(second, "tick")
+                    expect(query_replied.wait(timeout=6), True)
+                    revision = int(coordinator("SELECT revision FROM ns_serial_saga;"))
+                    cancel = json.dumps(dict(sagaId=saga, commandId="race-cancel", expectedVersion=revision,
+                                             reason="customer cancelled"))
+
+                    def cancellation():
+                        return call("cancel", cancel, operator)
+
+                    def callback():
+                        return second("result", capture)
+
+                    choices = (cancellation, callback) if result_race == "cancel-first" else (callback, cancellation)
+                    with _hold_fixture_lock(coordinator, "SELECT pg_backend_pid() FROM ns_serial_saga FOR UPDATE;",
+                                            "serial Saga result checkpoint") as waiting:
+                        first = pool.submit(choices[0])
+                        waiting(1)
+                        later = pool.submit(choices[1])
+                        waiting(2)
+                        release_query.set()
+                        waiting(3)
+                        release_capture.set()
+                        waiting(4)
+                    replies = first.result(timeout=8), later.result(timeout=8)
+                    cancel_reply, push_reply = replies if result_race == "cancel-first" else replies[::-1]
+                    expect(push_reply, (200, b"APPLIED"))
+                    expect(cancel_reply[0], 200)
+                    expect(json.loads(cancel_reply[1])["decision"], "APPLIED" if result_race == "cancel-first" else "CONFLICT")
+                    expect(query.result(timeout=8), (200, b"PROGRESSED"))
+                    expect(old.result(timeout=8), (200, b"PROGRESSED"))
+                finally:
+                    release_capture.set()
+                    release_query.set()
+            cancelled = result_race == "cancel-first"
+            expect(coordinator("SELECT revision FROM ns_serial_saga;"), str(revision + (2 if cancelled else 1)))
+            expect(coordinator("SELECT attempt,succeeded FROM ns_serial_saga_intent WHERE operation='capture';"), "2|t")
+            expect(call("status", saga), (200, b"COMPENSATING|1|refund" if cancelled else b"WAITING|1|reject-shipment"))
+            expect(call("cancel-status", cancel, operator), cancel_reply)
+            expect(call("result", capture), (200, b"DUPLICATE"))
+            expect(call("start", start_wire), (200, saga_ref))
+            if not cancelled:
+                progress()  # The uncancelled workflow rejects shipping before compensating.
+            progress()  # Refund commits, but this fixture drops the reply.
+            make_due()
+            progress()  # Read back the original refund.
+            progress()  # Release inventory.
+            expect(call("status", saga), (200, b"COMPENSATED|1|"))
+            expect(traffic[("/serial/dispatch", "capture")], 1)
+            expect(traffic[("/serial/query", "capture")], 1)
+            expect(payment("SELECT string_agg(operation,',' ORDER BY operation) FROM serial_fixture_effect;"), "capture,refund")
+            expect(stock("SELECT string_agg(operation,',' ORDER BY operation) FROM serial_fixture_effect;"),
+                   "release,reserve" if cancelled else "reject-shipment,release,reserve")
+            expect(coordinator("SELECT count(*) FROM ns_serial_saga_worker_capacity;"), "0")
+            print(f"DC-16 serial Saga {result_race} PASS: exactly one capture result despite four concurrent paths")
+            return
 
         if capacity_expiry:
             def begin(key):
@@ -526,5 +619,7 @@ if __name__ == "__main__":
     run(binary, claim_expiry=True)
     run(binary, capacity_pressure=True)
     run(binary, capacity_expiry=True)
+    run(binary, result_race="cancel-first")
+    run(binary, result_race="callback-first")
     if args.native_tests:
         native(args.native_tests.resolve(strict=True))
