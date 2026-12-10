@@ -21,9 +21,17 @@ internal suspend fun DbContext.serialSagaScopeLock(scope: SagaStartScope, exclus
     """.trimIndent(), mapOf("scope" to Json.encodeToString(scope))).single()
     check(row.string("isolation") == "read committed") { "Serial Saga authority requires READ COMMITTED" }
     // Read the catalog and authority after the lock, using a fresh READ COMMITTED snapshot.
-    return fetchAll("SELECT to_regclass('ns_serial_saga_cutover') IS NOT NULL AS installed")
-        .single().boolean("installed")
+    val schema = fetchAll("""
+        SELECT to_regclass('ns_serial_saga_cutover') IS NOT NULL AS installed,
+               to_regclass('public.ns_serial_saga_restore_quarantine') IS NOT NULL AS quarantined
+    """.trimIndent()).single()
+    if (schema.boolean("quarantined")) throw SerialSagaWriterFenced()
+    return schema.boolean("installed")
 }
+
+internal suspend fun DbContext.serialSagaRestoreQuarantined(): Boolean =
+    fetchAll("SELECT to_regclass('public.ns_serial_saga_restore_quarantine') IS NOT NULL AS quarantined")
+        .single().boolean("quarantined")
 
 internal suspend fun DbContext.serialSagaCutover(scope: SagaStartScope) = fetchAll("""
     SELECT plan,phase,writer_epoch,retention_enabled,receipt_id::text AS receipt,source_receipt_id::text AS source_receipt,

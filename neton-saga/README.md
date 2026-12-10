@@ -94,6 +94,16 @@ before it opens. Live source leases must drain; old lease timestamps are removed
 on activation, without changing attempts, due times or invocation identities.
 The move admits up to 4,096 records and 2 MB per scope.
 
+For disaster recovery, restore only to an isolated PostgreSQL database under
+a maintenance role. Apply `sql/postgresql/backup/quarantine_restored_serial_saga.sql`
+after the archive SQL in the **same** `psql --single-transaction -v ON_ERROR_STOP=1`
+call. Pass `restored_database` and `restored_epoch` from an independent reservation.
+The epoch must exceed every archived writer or restore epoch. The application
+role must not own the restored tables, quarantine marker or schema. Do not allow
+application traffic during restore. No epoch or normal migration operation
+reopens this archive; reconcile it with independent participant evidence. The
+seal does not fence any separate database or restore participant effects.
+
 There is no built-in application HTTP adapter, cross-writer global quota,
 flow-wide deadline, parallel/DAG execution or arbitrary code replay. This is
 not the roadmap's full distributed acceptance gate and does not provide

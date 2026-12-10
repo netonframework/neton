@@ -142,7 +142,7 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
                 if (operation in cutoverRoutes) {
                     val plan = json.decodeFromString<SerialSagaMigrationPlan>(raw)
                     val move = checkNotNull(migration)
-                    val reply = when (operation) {
+                    val reply = try { when (operation) {
                         "move-prepare" -> "PREPARED".takeIf { move.prepareSource(plan) }
                         "move-reserve" -> "RESERVED".takeIf { move.reserve(plan) }
                         "move-reservation" -> move.reservation(plan)?.let { json.encodeToString(it) }
@@ -152,7 +152,7 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
                         "move-activate" -> move.activate(plan) { proof("move-retirement", it)?.let { body -> json.decodeFromString<SerialSagaRetirement>(body) } }
                             ?.let { json.encodeToString(it) }
                         else -> move.activation(plan)?.let { json.encodeToString(it) }
-                    }
+                    } } catch (_: SerialSagaWriterFenced) { null }
                     if (reply == null) ctx.response.status = HttpStatus.CONFLICT
                     return@post ctx.response.text(reply ?: "FENCED", "application/json")
                 }

@@ -236,6 +236,7 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
 
     private suspend fun boundary(expected: SerialSagaMigrationEndpoint) {
         check(!db.inTransaction() && endpoint == expected) { "Wrong Serial Saga migration boundary or endpoint" }
+        if (db.serialSagaRestoreQuarantined()) throw SerialSagaWriterFenced()
     }
 
     private suspend fun DbContext.emptyTarget(plan: SerialSagaMigrationPlan): Boolean {

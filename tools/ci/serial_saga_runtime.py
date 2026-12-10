@@ -5,6 +5,7 @@ import json
 import os
 import secrets
 import subprocess
+import tempfile
 import threading
 import time
 from collections import Counter
@@ -12,6 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from durable_dc03 import ROOT, _hold_fixture_lock, database, expect, request, start, stop
 from saga_forward_cutover import kill, unread_post
@@ -26,7 +28,7 @@ def install(sql):
 
 
 def run(binary, manual=False, migrate=False, takeover=False, automatic=False, claim_expiry=False, capacity_pressure=False,
-        capacity_expiry=False, result_race=None):
+        capacity_expiry=False, result_race=None, backup=False):
     with ExitStack() as stack:
         token = secrets.token_hex(32)
         operator = secrets.token_hex(32)
@@ -154,7 +156,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 "SERIAL_SAGA": "1", "STOCK": stock_url, "PAYMENT": payment_url,
                 **({"SERIAL_AUTO": "1"} if auto else {}),
                 **({"SERIAL_LEASE_MS": "1000"} if claim_expiry else {}),
-                **(dict(control, MIGRATION_ENDPOINT=json.dumps(endpoint)) if migrate else {}),
+                **(dict(control, MIGRATION_ENDPOINT=json.dumps(endpoint)) if migrate or backup else {}),
             })
             if migrate:
                 ports[endpoint["resource"]] = started_port
@@ -322,6 +324,73 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
         expect(second, first)
         expect(call("start", start_wire.replace("order-7", "other")), (409, b"CONFLICT"))
         saga = first[1].decode()
+        if backup:
+            restored_uri, restored = stack.enter_context(database("coordinator"))
+            install(restored)
+            work = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+            archive, script = work / "serial.dump", work / "restore.sql"
+            subprocess.run(["pg_dump", "--format=custom", "--file", archive, uri], check=True)
+            intent_sql = "SELECT invocation_id,attempt,result_json IS NULL FROM ns_serial_saga_intent;"
+            archived_intent = coordinator(intent_sql)
+            assert archived_intent.endswith("|0|t"), archived_intent
+            for _ in range(7):
+                make_due()
+                progress()
+            expect(call("status", saga), (200, b"COMPENSATED|1|"))
+            dispatches = traffic.copy()
+            expect(payment("SELECT count(*) FROM serial_fixture_effect WHERE operation='refund';"), "1")
+            subprocess.run(["pg_restore", "--clean", "--if-exists", "--no-owner", "--no-privileges",
+                            "--file", script, archive], check=True)
+            seal = ROOT / "neton-saga/sql/postgresql/backup/quarantine_restored_serial_saga.sql"
+            restore = ["psql", "-Xq", "-v", "ON_ERROR_STOP=1", "--single-transaction",
+                       "-v", "restored_epoch=2", "-d", restored_uri, "-f", script, "-f", seal]
+            wrong = subprocess.run(restore + ["-v", "restored_database=wrong-target"], capture_output=True, text=True)
+            assert wrong.returncode and "does not match reservation" in wrong.stderr, wrong.stderr
+            expect(restored("SELECT count(*) FROM ns_saga_start;"), "0")
+            expect(restored("SELECT to_regclass('public.ns_serial_saga_restore_quarantine') IS NULL;"), "t")
+            name = restored("SELECT current_database();")
+            subprocess.run(restore + ["-v", f"restored_database={name}"], check=True)
+            expect(restored(intent_sql), archived_intent)
+            expect(restored("SELECT restore_epoch FROM ns_serial_saga_restore_quarantine;"), "2")
+
+            user, password = "dc21_saga_" + secrets.token_hex(6), secrets.token_hex(24)
+            restored('CREATE ROLE :"role" LOGIN PASSWORD :\'secret\';', role=user, secret=password)
+            stack.callback(restored, 'DROP ROLE :"role";', role=user)
+            stack.callback(restored, 'DROP OWNED BY :"role";', role=user)
+            restored("""
+                GRANT USAGE ON SCHEMA public TO :"role";
+                GRANT SELECT,INSERT,UPDATE,DELETE ON ALL TABLES IN SCHEMA public TO :"role";
+                REVOKE ALL ON public.ns_serial_saga_restore_quarantine FROM :"role";
+            """, role=user)
+            address = urlsplit(restored_uri)
+            runtime_uri = address._replace(netloc=f"{user}:{password}@{address.hostname}:{address.port}").geturl()
+            for statement, reason in (
+                ("UPDATE public.ns_serial_saga_intent SET attempt=attempt+1", "Restored Serial Saga is quarantined"),
+                ("ALTER TABLE public.ns_serial_saga_intent DISABLE TRIGGER ns_restored_saga_seal", "must be owner"),
+                ("DROP TABLE public.ns_serial_saga_restore_quarantine", "must be owner"),
+            ):
+                denied = subprocess.run(["psql", "-Xqw", "-v", "ON_ERROR_STOP=1", "-d", runtime_uri, "-c", statement],
+                                        capture_output=True, text=True)
+                assert denied.returncode and reason in denied.stderr, denied.stderr
+            for epoch in (0, 2):
+                endpoint = dict(source_endpoint, epoch=epoch)
+                worker, restored_port = boot(runtime_uri, endpoint, auto=True)
+                plan = json.dumps(dict(migrationId="restored-saga", scope=dict(namespace="serial-fixture", tenant="local",
+                    caller="checkout"), source=endpoint, target=dict(target_endpoint, epoch=epoch + 1),
+                    legacyCommandScopes=["checkout"], capacityPool="serial-fixture"))
+                expect(request(restored_port, "/serial/tick", "", token), (409, b"FENCED"))
+                expect(request(restored_port, "/serial/start", start_wire, token), (409, b"FENCED"))
+                expect(request(restored_port, "/serial/result", json.dumps(evidence["reserve"]), token), (409, b"FENCED"))
+                expect(request(restored_port, "/serial/move-prepare", plan, operator), (409, b"FENCED"))
+                expect(request(restored_port, "/serial/move-retirement", plan, operator), (409, b"FENCED"))
+                expect(worker.poll(), None)
+                stop(worker)
+                expect(traffic, dispatches)
+                expect(restored(intent_sql), archived_intent)
+                expect(restored("SELECT count(*) FROM ns_serial_saga_worker_capacity;"), "0")
+            expect(payment("SELECT count(*) FROM serial_fixture_effect WHERE operation='refund';"), "1")
+            print("DC-21 serial Saga backup PASS: original intent stays sealed, no legacy claim or live migration evidence")
+            return
         other_process, other_port = boot()
         expect(request(other_port, "/serial/start", start_wire.replace('"original"', '"second"'), token), (503, b"CAPACITY"))
         expect(coordinator("SELECT count(*) FROM ns_saga_start;"), "1")
@@ -647,5 +716,6 @@ if __name__ == "__main__":
     run(binary, capacity_expiry=True)
     run(binary, result_race="cancel-first")
     run(binary, result_race="callback-first")
+    run(binary, backup=True)
     if args.native_tests:
         native(args.native_tests.resolve(strict=True))
