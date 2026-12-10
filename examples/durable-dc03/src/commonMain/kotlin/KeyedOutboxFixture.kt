@@ -231,7 +231,11 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
                     onWorkerFailure = {
                         witness?.firstTurn?.complete(false)
                         witness?.nextTurn?.complete("WORKER_FAILED")
-                    }).run()
+                    }).run(onStoragePaused = {
+                        println("OUTBOX_DISPATCH_STORAGE_PAUSED reason=DISK_FULL")
+                        witness?.firstTurn?.complete(false)
+                        witness?.nextTurn?.complete("WORKER_FAILED")
+                    })
             }
         }
         if (commandPeers.isNotEmpty()) onStart {

@@ -92,7 +92,10 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
     }
 
     /** Start one lifecycle-owned runner per service instance; cancel and join it before closing the client/pool. */
-    suspend fun run() {
+    suspend fun run() = run(onStoragePaused = onWorkerFailure)
+
+    /** Report durable claim or settlement storage exhaustion separately from other worker failures. */
+    suspend fun run(onStoragePaused: () -> Unit) {
         check(!db.inTransaction()) { "Outbox dispatch must not join a caller transaction" }
         // Fail early for a missing or incorrectly installed schema, before accepting worker traffic.
         db.fetchAll("""
@@ -109,9 +112,9 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
                             recoveryDelay = pollMillis.coerceAtMost(5_000)
                         } catch (cancelled: CancellationException) {
                             throw cancelled
-                        } catch (_: Exception) {
+                        } catch (failure: Exception) {
                             // A failed commit is ambiguous; wait, then recover via the persisted claim.
-                            reportWorkerFailure(onWorkerFailure)
+                            reportWorkerFailure(if (failure is DurableStoragePaused) onStoragePaused else onWorkerFailure)
                             delay(recoveryDelay)
                             recoveryDelay = (recoveryDelay * 2).coerceAtMost(5_000)
                         }
@@ -175,7 +178,7 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
 
     private suspend fun dispatchOne(): Boolean {
         check(!db.inTransaction()) { "Outbox dispatch must not join a caller transaction" }
-        val claim = claim() ?: return false
+        val claim = durableStorageBoundary { claim() } ?: return false
         val key = mapOf("message" to claim.event.identity.messageId, "token" to claim.token)
         val beforeAuthorization = TimeSource.Monotonic.markNow()
         val budget = db.fetchAll("""
@@ -196,6 +199,11 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
         val shift = (claim.attempts - 1).coerceAtMost(14)
         val cap = (initialBackoffMillis shl shift).coerceAtMost(maxBackoffMillis)
         val jitter = Random.nextLong(cap / 2, cap + 1)
+        durableStorageBoundary { settle(key, valid?.receiptId, jitter) }
+        return true
+    }
+
+    private suspend fun settle(key: Map<String, String>, receiptId: String?, jitter: Long) {
         db.transaction {
             if (authoritative(claim = false) == null) return@transaction
             if (fetchAll("""
@@ -212,8 +220,7 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
                 WHERE message_id=CAST(:message AS uuid) AND lease_token=CAST(:token AS uuid) AND lease_until>clock_timestamp()
                   AND EXISTS (SELECT 1 FROM nd_outbox_writer WHERE singleton AND
                     (drain_deadline IS NULL OR drain_deadline>clock_timestamp()))
-            """.trimIndent(), key + mapOf("receipt" to valid?.receiptId, "attempts" to maxAttempts, "delay" to jitter))
+            """.trimIndent(), key + mapOf("receipt" to receiptId, "attempts" to maxAttempts, "delay" to jitter))
         }
-        return true
     }
 }

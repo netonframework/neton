@@ -374,6 +374,61 @@ def run_result(binary, mount, tablespace, pg_log, settlement=False):
         print("DC-18 RESULT disk-full PASS: background pause leaves RECEIVED; same worker commits and confirms once")
 
 
+def run_event_dispatch(binary, mount, tablespace, pg_log, settlement=False):
+    with ExitStack() as stack:
+        sender_uri, sender = stack.enter_context(database("outbox"))
+        receiver_uri, receiver = stack.enter_context(database("receiver"))
+        auth = secrets.token_hex(32)
+        _, receiver_port = start(stack, binary, "receiver", receiver_uri, auth)
+        _, submit_port = start(stack, binary, "outbox", sender_uri, auth)
+        expiry = int(sender("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint+600;"))
+        expect(request(submit_port, "/outbox/submit",
+                       json.dumps(dict(key="disk-event-claim", payload="7", deadline=expiry)), auth)[0], 200)
+        message_id = sender("SELECT message_id FROM nd_outbox;")
+        state = "HANDED_OFF" if settlement else "LEASED"
+        sender(f"""
+            CREATE TABLE fixture_claim_write(message_id uuid NOT NULL);
+            CREATE FUNCTION fixture_record_claim() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                INSERT INTO fixture_claim_write VALUES (NEW.message_id);
+                RETURN NEW;
+            END $$;
+            CREATE TRIGGER fixture_claim_write AFTER UPDATE OF delivery_state ON nd_outbox
+                FOR EACH ROW WHEN (NEW.delivery_state = '{state}') EXECUTE FUNCTION fixture_record_claim();
+        """)
+        relation, block = restrict_empty_table(sender, "fixture_claim_write", mount, tablespace)
+        fill = mount / "dc18-enospc-event-dispatch"
+        fill_image(mount, fill, block)
+        offset = pg_log.stat().st_size
+        worker, _ = start(stack, binary, "outbox", sender_uri, auth, receiver_port)
+        wait_for(lambda: process_log(worker.pid), lambda log: "OUTBOX_DISPATCH_STORAGE_PAUSED reason=DISK_FULL" in log,
+                 f"EVENT worker explicitly reports physical exhaustion at {state}")
+        with pg_log.open("rb") as log:
+            log.seek(offset)
+            errors = log.read().decode(errors="replace")
+        assert any("53100:" in line and relation in line and "No space left on device" in line
+                   for line in errors.splitlines()), errors
+        expect(sender("SELECT delivery_state,attempts,lease_token IS NULL,receipt_id IS NULL FROM nd_outbox;"),
+               "LEASED|1|f|t" if settlement else "READY|0|t|t")
+        expect(receiver("SELECT applies FROM ledger;"), "1" if settlement else "0")
+        original_receipt = receiver("SELECT receipt_id FROM nd_dc03_inbox WHERE message_id=:'id';", id=message_id)
+        expect(bool(original_receipt), settlement)
+        fill.unlink()
+        if settlement:
+            sender("SELECT pg_sleep_until(lease_until + interval '1 millisecond') FROM nd_outbox;")
+        wait_for(lambda: sender("SELECT delivery_state FROM nd_outbox;"), lambda value: value == "HANDED_OFF",
+                 "the same EVENT worker claims the original message after physical recovery")
+        receipt = receiver("SELECT receipt_id FROM nd_dc03_inbox WHERE message_id=:'id';", id=message_id)
+        assert receipt
+        if settlement:
+            expect(receipt, original_receipt)
+        expect(sender("SELECT message_id,delivery_state,attempts,receipt_id FROM nd_outbox;"),
+               f"{message_id}|HANDED_OFF|{2 if settlement else 1}|{receipt}")
+        expect(sender("SELECT message_id FROM fixture_claim_write;"), message_id)
+        expect(receiver("SELECT balance,applies FROM ledger;"), "7|1")
+        print(f"DC-18 EVENT {state} disk-full PASS: original receipt confirmed once with no duplicate effect")
+
+
 def run_query_poll(binary, mount, tablespace, pg_log):
     with ExitStack() as stack:
         sender_uri, sender = stack.enter_context(database("outbox"))
@@ -443,6 +498,8 @@ def run(binary):
                 run_result(binary, mount, tablespace, pg_log)
                 run_result(binary, mount, tablespace, pg_log, settlement=True)
                 run_query_poll(binary, mount, tablespace, pg_log)
+                run_event_dispatch(binary, mount, tablespace, pg_log)
+                run_event_dispatch(binary, mount, tablespace, pg_log, settlement=True)
         finally:
             if (work / "pgdata/postmaster.pid").exists():
                 raise RuntimeError(f"scratch PostgreSQL did not stop; preserved fixture at {work}")
