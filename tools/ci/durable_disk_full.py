@@ -713,24 +713,29 @@ def run_query_poll(binary, mount, tablespace, pg_log):
         print("DC-18 QUERY settlement disk-full PASS: original receipt recovered by polling without another dispatch")
 
 
+def serial_saga_services(stack, binary):
+    uri, sql = stack.enter_context(database("coordinator"))
+    install_serial_saga(sql)
+    auth = secrets.token_hex(32)
+    ports, participants = {}, {}
+    for role in ("stock", "payment"):
+        participant_uri, participant_sql = stack.enter_context(database(role))
+        participant_sql("""
+            CREATE TABLE serial_fixture_effect (
+                invocation_id text PRIMARY KEY,saga_id text NOT NULL,operation text NOT NULL,
+                wire text NOT NULL,result text NOT NULL
+            );
+        """)
+        _, ports[role] = start(stack, binary, role, participant_uri, auth, trace={"SERIAL_SAGA": "1"})
+        participants[role] = participant_sql
+    trace = dict(SERIAL_SAGA="1", STOCK=f"http://127.0.0.1:{ports['stock']}",
+                 PAYMENT=f"http://127.0.0.1:{ports['payment']}")
+    return uri, sql, auth, ports, participants, trace
+
+
 def run_serial_saga_capacity(binary, mount, tablespace, pg_log):
     with ExitStack() as stack:
-        uri, sql = stack.enter_context(database("coordinator"))
-        install_serial_saga(sql)
-        auth = secrets.token_hex(32)
-        ports, participants = {}, {}
-        for role in ("stock", "payment"):
-            participant_uri, participant_sql = stack.enter_context(database(role))
-            participant_sql("""
-                CREATE TABLE serial_fixture_effect (
-                    invocation_id text PRIMARY KEY,saga_id text NOT NULL,operation text NOT NULL,
-                    wire text NOT NULL,result text NOT NULL
-                );
-            """)
-            _, ports[role] = start(stack, binary, role, participant_uri, auth, trace={"SERIAL_SAGA": "1"})
-            participants[role] = participant_sql
-        trace = dict(SERIAL_SAGA="1", STOCK=f"http://127.0.0.1:{ports['stock']}",
-                     PAYMENT=f"http://127.0.0.1:{ports['payment']}")
+        uri, sql, auth, _, participants, trace = serial_saga_services(stack, binary)
         coordinator, port = start(stack, binary, "coordinator", uri, auth, trace=trace)
         pending_relation, block = restrict_empty_table(sql, "ns_serial_saga_pending_capacity", mount, tablespace)
         worker_relation, _ = restrict_empty_table(sql, "ns_serial_saga_worker_capacity", mount, tablespace)
@@ -789,6 +794,100 @@ def run_serial_saga_capacity(binary, mount, tablespace, pg_log):
         print("DC-18 serial Saga disk-full PASS: start and claim roll back; original workflow and recovery lanes complete once")
 
 
+def run_serial_saga_settlement(binary, mount, tablespace, pg_log):
+    with ExitStack() as stack:
+        uri, sql, auth, ports, participants, trace = serial_saga_services(stack, binary)
+        sql("""
+            CREATE TABLE fixture_saga_settlement(invocation_id text NOT NULL);
+            CREATE FUNCTION fixture_record_saga_settlement() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                INSERT INTO fixture_saga_settlement VALUES (NEW.invocation_id);
+                RETURN NEW;
+            END $$;
+            CREATE TRIGGER fixture_saga_settlement AFTER UPDATE OF result_json ON ns_serial_saga_intent
+                FOR EACH ROW WHEN (NEW.operation = 'refund' AND OLD.result_json IS NULL AND NEW.result_json IS NOT NULL)
+                EXECUTE FUNCTION fixture_record_saga_settlement();
+        """)
+        relation, block = restrict_empty_table(sql, "fixture_saga_settlement", mount, tablespace)
+        committed, reply = threading.Event(), threading.Event()
+        refund_wires, evidence = [], []
+
+        class PaymentRelay(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_POST(self):
+                expect(self.headers["Authorization"], f"Bearer {auth}")
+                body = self.rfile.read(int(self.headers["Content-Length"]))
+                intent = json.loads(body)
+                status, result = request(ports["payment"], self.path, body, auth)
+                if intent["operation"] == "refund":
+                    expect(status, 200)
+                    refund_wires.append((self.path, body))
+                    if len(refund_wires) == 1:
+                        expect(self.path, "/serial/dispatch")
+                        evidence.append(json.dumps(dict(ref=intent["ref"], result=json.loads(result))))
+                        committed.set()
+                        expect(reply.wait(8), True)
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(result)))
+                self.end_headers()
+                self.wfile.write(result)
+
+        relay = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), PaymentRelay))
+        relay_thread = threading.Thread(target=relay.serve_forever, daemon=True)
+        relay_thread.start()
+        stack.callback(relay_thread.join, 5)
+        stack.callback(relay.shutdown)
+        stack.callback(reply.set)
+        worker, port = start(stack, binary, "coordinator", uri, auth, trace=dict(
+            trace, PAYMENT=f"http://127.0.0.1:{relay.server_port}", SERIAL_AUTO="1"))
+        wire = json.dumps(dict(key="disk-serial-refund", version=1, input="order-7"))
+        status, saga = request(port, "/serial/start", wire, auth)
+        expect(status, 200)
+        expect(committed.wait(8), True)
+        invocation = json.loads(evidence[0])["ref"]["invocationId"]
+        refund_state = """
+            SELECT attempt,lease_until_ms,result_json IS NULL FROM ns_serial_saga_intent WHERE invocation_id=:'id';
+        """
+        original_state = sql(refund_state, id=invocation)
+        attempt, deadline, pending = original_state.split("|")
+        expect((attempt, pending), ("1", "t"))
+        expect(sql("SELECT lane FROM ns_serial_saga_worker_capacity WHERE invocation_id=:'id';", id=invocation),
+               "COMPENSATION")
+        fill = mount / "dc18-enospc-serial-settlement"
+        fill_image(mount, fill, block)
+        offset = pg_log.stat().st_size
+        expect(request(port, "/serial/result", evidence[0], auth), PAUSED)
+        reply.set()
+        signal = "SERIAL_SAGA_STORAGE_PAUSED reason=DISK_FULL"
+        wait_for(lambda: process_log(worker.pid).count(signal), lambda count: count >= 2,
+                 "both pushed evidence and the worker settlement report the disk fault")
+        with pg_log.open("rb") as log:
+            log.seek(offset)
+            errors = log.read().decode(errors="replace")
+        assert sum("53100:" in line and relation in line and "No space left on device" in line
+                   for line in errors.splitlines()) >= 2, errors
+        expect(sql(refund_state, id=invocation), original_state)
+        expect(sql("SELECT lane FROM ns_serial_saga_worker_capacity WHERE invocation_id=:'id';", id=invocation),
+               "COMPENSATION")
+        expect(participants["stock"]("SELECT count(*) FROM serial_fixture_effect WHERE operation='release';"), "0")
+        expect(participants["payment"]("SELECT count(*) FROM serial_fixture_effect WHERE operation='refund';"), "1")
+        expect(len(refund_wires), 1)
+        fill.unlink()
+        sql("SELECT pg_sleep_until(to_timestamp(:'deadline'::bigint/1000.0)+interval '1 millisecond');", deadline=deadline)
+        wait_for(lambda: request(port, "/serial/status", saga.decode(), auth),
+                 lambda answer: answer == (200, b"COMPENSATED|1|"), "refund settles by its original query after lease expiry")
+        expect(refund_wires, [("/serial/dispatch", refund_wires[0][1]), ("/serial/query", refund_wires[0][1])])
+        expect(request(port, "/serial/result", evidence[0], auth), (200, b"DUPLICATE"))
+        expect(request(port, "/serial/start", wire, auth), (200, saga))
+        expect(sql("SELECT invocation_id FROM fixture_saga_settlement;"), invocation)
+        expect(sql("SELECT count(*) FROM ns_serial_saga_worker_capacity;"), "0")
+        expect(participants["stock"]("SELECT count(*) FROM serial_fixture_effect WHERE operation='release';"), "1")
+        expect(participants["payment"]("SELECT count(*) FROM serial_fixture_effect WHERE operation='refund';"), "1")
+        print("DC-18/DC-23 serial Saga settlement disk-full PASS: original refund recovered by query, never re-dispatched")
+
+
 def run(binary):
     if not __debug__:
         raise RuntimeError("run this acceptance without Python -O")
@@ -812,6 +911,7 @@ def run(binary):
                 run_payload_collection(binary, mount, tablespace, pg_log)
                 run_payload_collection(binary, mount, tablespace, pg_log, settlement=True)
                 run_serial_saga_capacity(binary, mount, tablespace, pg_log)
+                run_serial_saga_settlement(binary, mount, tablespace, pg_log)
         finally:
             if (work / "pgdata/postmaster.pid").exists():
                 raise RuntimeError(f"scratch PostgreSQL did not stop; preserved fixture at {work}")
