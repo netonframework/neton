@@ -27,12 +27,14 @@ internal suspend fun <R> DbContext.inboxTransaction(
 ): R {
     requireStandaloneInbox(boundaryError)
     val bound = this
-    return transaction {
-        check(this === bound) { "Inbox requires its exact bound DbContext" }
-        val identity = checkNotNull(transactionIdentity()) { "Inbox requires an active database transaction" }
-        inInboxTransaction(identity, scope, profile) {
-            if (proof == null) inboxAdmission(scope, profile) else inboxAuthorityAdmission(scope, profile, proof)
-            block()
+    return durableStorageBoundary {
+        transaction {
+            check(this === bound) { "Inbox requires its exact bound DbContext" }
+            val identity = checkNotNull(transactionIdentity()) { "Inbox requires an active database transaction" }
+            inInboxTransaction(identity, scope, profile) {
+                if (proof == null) inboxAdmission(scope, profile) else inboxAuthorityAdmission(scope, profile, proof)
+                block()
+            }
         }
     }
 }

@@ -26,6 +26,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from durable_dc03 import database, expect, request, start, stop
+from saga_recovery_capacity import process_log
 
 
 MIB = 1024 * 1024
@@ -202,17 +203,44 @@ def run_receiver(binary, work, mount, tablespace, pg_log):
         expect(sender_sql("SELECT message_id,state,attempts,receipt IS NULL FROM outbox;"), f"{message}|READY|0|t")
         expect(sender_sql("SELECT wire FROM outbox;").encode(), body)
         expect(observations, [])
+
+        outbox_uri, outbox = stack.enter_context(database("outbox"))
+        outbox("""
+            ALTER TABLE nd_outbox ADD COLUMN padding text;
+            ALTER TABLE nd_outbox ALTER COLUMN padding SET STORAGE PLAIN;
+            ALTER TABLE nd_outbox ALTER COLUMN padding SET DEFAULT repeat('o',6500);
+            ALTER TABLE nd_outbox SET TABLESPACE dc18_disk;
+        """)
+        outbox_process, outbox_port = start(stack, binary, "outbox", outbox_uri, token)
+        def produce(key, endpoint="join"):
+            envelope = json.dumps({"key": key, "payload": "7", "deadline": expiry})
+            return request(outbox_port, f"/outbox/{endpoint}", envelope, token)
+        expect(produce("seed")[0], 200)
+        outbox("VACUUM FULL nd_outbox; CHECKPOINT;")
+        outbox_relation, outbox_bytes = outbox("""
+            SELECT pg_relation_filepath('nd_outbox'),pg_relation_size('nd_outbox');
+        """).split("|")
+        outbox_heap = (Path(outbox("SHOW data_directory")) / outbox_relation).resolve(strict=True)
+        assert outbox_heap.is_relative_to(tablespace) and outbox_heap.stat().st_dev == mount.stat().st_dev
+        expect(int(outbox_bytes), int(page_bytes))
+
         filler = mount / "dc18-enospc-filler"
         fill_image(mount, filler, int(page_bytes))
         offset = pg_log.stat().st_size
         log_offset = app_log.stat().st_size
         expect(request(sender_port, "/recover", b"", token), (200, b"UNKNOWN"))
         expect(sender_sql("SELECT message_id,state,attempts,receipt IS NULL FROM outbox;"), f"{message}|UNKNOWN|1|t")
+        expect(produce("original"), PAUSED)
+        counts = """SELECT (SELECT count(*) FROM outbox_fixture_business),
+                           (SELECT count(*) FROM nd_submission),(SELECT count(*) FROM nd_outbox);"""
+        expect(outbox(counts), "1|1|1")
+        assert "DURABLE_STORAGE_PAUSED reason=DISK_FULL sqlstate=53100" in process_log(outbox_process.pid)
         with pg_log.open("rb") as log:
             log.seek(offset)
             errors = log.read().decode(errors="replace")
-        assert any("ERROR:" in line and "53100:" in line and relation in line
-                   and "No space left on device" in line for line in errors.splitlines()), errors
+        for exhausted in (relation, outbox_relation):
+            assert any("ERROR:" in line and "53100:" in line and exhausted in line
+                       and "No space left on device" in line for line in errors.splitlines()), errors
         expect(sql("SELECT balance,applies FROM ledger;"), "0|0")
         expect(sql("SELECT count(*) FROM nd_dc03_inbox;"), "0")
         expect(request(port, "/lookup", body, token), (404, b"UNKNOWN"))
@@ -233,6 +261,13 @@ def run_receiver(binary, work, mount, tablespace, pg_log):
 
         stop(sender)
         filler.unlink()
+        first_submission = produce("original")
+        expect(first_submission[0], 200)
+        expect(produce("original", endpoint="submit"), first_submission)
+        expect(outbox(counts), "2|2|2")
+        expect(outbox("SELECT delivery_state, attempts FROM nd_outbox WHERE operation_id=:'id'::uuid;",
+                      id=first_submission[1].decode()), "READY|0")
+        print("DC-18 Outbox disk-full PASS: joined business write, submission key and event commit once after recovery")
         _, sender_port = start(stack, binary, "sender", sender_uri, token, relay_port=relay.server_port)
         expect(sender_sql("SELECT message_id,state,attempts,receipt IS NULL FROM outbox;"), f"{message}|UNKNOWN|1|t")
         expect(request(sender_port, "/recover", b"", token), (200, b"HANDED_OFF"))

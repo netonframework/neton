@@ -40,6 +40,7 @@ import neton.logging.Logger
 import neton.logging.defaultLoggerFactory
 import neton.durable.OutboxHttpRoute
 import neton.durable.OutboxAdmissionRejected
+import neton.durable.DurableStoragePaused
 import neton.durable.OutboxMigrationGate
 import neton.durable.OutboxOperationStatus
 import neton.durable.OutboxReadAccess
@@ -598,6 +599,10 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
                 } catch (_: OutboxAdmissionRejected) {
                     ctx.response.status = HttpStatus.CONFLICT
                     ctx.response.text("ADMISSION_REJECTED")
+                } catch (_: DurableStoragePaused) {
+                    println("DURABLE_STORAGE_PAUSED reason=DISK_FULL sqlstate=53100")
+                    ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                    ctx.response.text("STORAGE_PAUSED:DISK_FULL")
                 } catch (_: OutboxWriterUnavailable) {
                     ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
                     ctx.response.text("UNKNOWN")

@@ -118,16 +118,18 @@ internal class DurableTransactionBridge(private val db: DbContext, private val w
 
     private suspend fun <R> enlisted(write: Boolean, block: suspend DbContext.() -> R): R {
         check(currentCoroutineContext()[Enlistment] == null) { "Unexpected Outbox transaction scope" }
-        return db.transaction {
-            check(this === db) { "Outbox requires its exact bound DbContext" }
-            val identity = checkNotNull(db.transactionIdentity()) { "Database did not provide an active transaction" }
-            val proof = Enlistment(db, writer, identity, write)
-            withContext(proof) {
-                proof.owner = checkNotNull(currentCoroutineContext()[Job])
-                try {
-                    block(db)
-                } finally {
-                    proof.owner = null
+        return durableStorageBoundary {
+            db.transaction {
+                check(this === db) { "Outbox requires its exact bound DbContext" }
+                val identity = checkNotNull(db.transactionIdentity()) { "Database did not provide an active transaction" }
+                val proof = Enlistment(db, writer, identity, write)
+                withContext(proof) {
+                    proof.owner = checkNotNull(currentCoroutineContext()[Job])
+                    try {
+                        block(db)
+                    } finally {
+                        proof.owner = null
+                    }
                 }
             }
         }
