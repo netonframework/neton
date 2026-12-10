@@ -53,6 +53,7 @@ import neton.saga.SerialSagaRuntime
 import neton.saga.SerialSagaStep
 import neton.saga.SerialSagaWriterFenced
 import neton.saga.authorityProof
+import neton.durable.DurableStoragePaused
 
 @Serializable
 private data class SerialStart(val key: String, val version: Int, val input: JsonElement)
@@ -117,7 +118,9 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
         http { this.port = port }
         if (saga != null && getEnv("DC03_TRACE_SERIAL_AUTO") == "1") onStart {
             worker = CoroutineScope(Dispatchers.Default).launch {
-                saga.runWorker(checkNotNull(transport)) { println("SERIAL_SAGA_WORKER_PAUSED") }
+                saga.runWorker(checkNotNull(transport), onStoragePaused = {
+                    println("SERIAL_SAGA_STORAGE_PAUSED reason=DISK_FULL")
+                }, onWorkerFailure = { println("SERIAL_SAGA_WORKER_PAUSED") })
             }
         }
         routing {
@@ -228,7 +231,11 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
                                 }
                         }
                     }
-                } } catch (_: SerialSagaPendingCapacityPaused) {
+                } } catch (_: DurableStoragePaused) {
+                    println("SERIAL_SAGA_STORAGE_PAUSED reason=DISK_FULL")
+                    ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                    return@post ctx.response.text("STORAGE_PAUSED:DISK_FULL")
+                } catch (_: SerialSagaPendingCapacityPaused) {
                     ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
                     return@post ctx.response.text("CAPACITY")
                 } catch (_: SerialSagaWriterFenced) {

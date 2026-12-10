@@ -11,6 +11,10 @@ import neton.database.adapter.sqlx.isPostgresDiskFull
 class DurableStoragePaused internal constructor(cause: Throwable) :
     IllegalStateException("Durable storage paused: DISK_FULL", cause)
 
+/** Framework modules call this around an owned storage boundary, never around network I/O. */
+@InternalNetonApi
+suspend fun <R> withDurableStorageBoundary(block: suspend () -> R): R = durableStorageBoundary(block)
+
 @OptIn(InternalNetonApi::class)
 internal suspend fun <R> durableStorageBoundary(block: suspend () -> R): R = try {
     block()

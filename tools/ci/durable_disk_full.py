@@ -30,6 +30,7 @@ from durable_dc03 import ROOT, database, expect, request, start, stop
 from durable_outbox_copy import wait_for
 from durable_payload import minio
 from saga_recovery_capacity import process_log
+from serial_saga_runtime import install as install_serial_saga
 
 
 MIB = 1024 * 1024
@@ -712,6 +713,82 @@ def run_query_poll(binary, mount, tablespace, pg_log):
         print("DC-18 QUERY settlement disk-full PASS: original receipt recovered by polling without another dispatch")
 
 
+def run_serial_saga_capacity(binary, mount, tablespace, pg_log):
+    with ExitStack() as stack:
+        uri, sql = stack.enter_context(database("coordinator"))
+        install_serial_saga(sql)
+        auth = secrets.token_hex(32)
+        ports, participants = {}, {}
+        for role in ("stock", "payment"):
+            participant_uri, participant_sql = stack.enter_context(database(role))
+            participant_sql("""
+                CREATE TABLE serial_fixture_effect (
+                    invocation_id text PRIMARY KEY,saga_id text NOT NULL,operation text NOT NULL,
+                    wire text NOT NULL,result text NOT NULL
+                );
+            """)
+            _, ports[role] = start(stack, binary, role, participant_uri, auth, trace={"SERIAL_SAGA": "1"})
+            participants[role] = participant_sql
+        trace = dict(SERIAL_SAGA="1", STOCK=f"http://127.0.0.1:{ports['stock']}",
+                     PAYMENT=f"http://127.0.0.1:{ports['payment']}")
+        coordinator, port = start(stack, binary, "coordinator", uri, auth, trace=trace)
+        pending_relation, block = restrict_empty_table(sql, "ns_serial_saga_pending_capacity", mount, tablespace)
+        worker_relation, _ = restrict_empty_table(sql, "ns_serial_saga_worker_capacity", mount, tablespace)
+        fill = mount / "dc18-enospc-serial-capacity"
+        signal = "SERIAL_SAGA_STORAGE_PAUSED reason=DISK_FULL"
+        wire = json.dumps(dict(key="disk-serial-start", version=1, input="order-7"))
+
+        def begin():
+            return request(port, "/serial/start", wire, auth)
+
+        def check_pause(process, offset, relation):
+            wait_for(lambda: process_log(process.pid), lambda log: signal in log,
+                     "serial Saga reports physical storage exhaustion")
+            with pg_log.open("rb") as log:
+                log.seek(offset)
+                errors = log.read().decode(errors="replace")
+            assert any("53100:" in line and relation in line and "No space left on device" in line
+                       for line in errors.splitlines()), errors
+
+        fill_image(mount, fill, block)
+        offset = pg_log.stat().st_size
+        expect(begin(), PAUSED)
+        check_pause(coordinator, offset, pending_relation)
+        expect(sql("""
+            SELECT (SELECT count(*) FROM ns_saga_start), (SELECT count(*) FROM ns_serial_saga),
+                   (SELECT count(*) FROM ns_serial_saga_pending_capacity);
+        """), "0|0|0")
+        fill.unlink()
+        code, saga = begin()
+        expect(code, 200)
+        expect(begin(), (200, saga))
+        original = sql("SELECT invocation_id FROM ns_serial_saga_intent;")
+        stop(coordinator)
+
+        fill_image(mount, fill, block)
+        offset = pg_log.stat().st_size
+        worker, worker_port = start(stack, binary, "coordinator", uri, auth, trace=dict(trace, SERIAL_AUTO="1"))
+        check_pause(worker, offset, worker_relation)
+        expect(sql("SELECT invocation_id,attempt,lease_until_ms IS NULL FROM ns_serial_saga_intent;"), f"{original}|0|t")
+        expect(sql("SELECT invocation_id,lane FROM ns_serial_saga_pending_capacity;"), f"{original}|NORMAL")
+        expect(sql("SELECT count(*) FROM ns_serial_saga_worker_capacity;"), "0")
+        for participant in participants.values():
+            expect(participant("SELECT count(*) FROM serial_fixture_effect;"), "0")
+        fill.unlink()
+        wait_for(lambda: request(worker_port, "/serial/status", saga.decode(), auth),
+                 lambda answer: answer == (200, b"COMPENSATED|1|"), "the same worker recovers its original invocation")
+        expect(request(worker_port, "/serial/start", wire, auth), (200, saga))
+        expect(sql("SELECT count(*) FROM ns_saga_start;"), "1")
+        expect(sql("SELECT count(*) FROM ns_serial_saga_pending_capacity;"), "0")
+        expect(sql("SELECT count(*) FROM ns_serial_saga_worker_capacity;"), "0")
+        expect(participants["stock"]("SELECT invocation_id FROM serial_fixture_effect WHERE operation='reserve';"), original)
+        expect(participants["stock"]("SELECT string_agg(operation,',' ORDER BY operation) FROM serial_fixture_effect;"),
+               "reject-shipment,release,reserve")
+        expect(participants["payment"]("SELECT string_agg(operation,',' ORDER BY operation) FROM serial_fixture_effect;"),
+               "capture,refund")
+        print("DC-18 serial Saga disk-full PASS: start and claim roll back; original workflow and recovery lanes complete once")
+
+
 def run(binary):
     if not __debug__:
         raise RuntimeError("run this acceptance without Python -O")
@@ -734,6 +811,7 @@ def run(binary):
                 run_payload_reference(binary, mount, tablespace, pg_log)
                 run_payload_collection(binary, mount, tablespace, pg_log)
                 run_payload_collection(binary, mount, tablespace, pg_log, settlement=True)
+                run_serial_saga_capacity(binary, mount, tablespace, pg_log)
         finally:
             if (work / "pgdata/postmaster.pid").exists():
                 raise RuntimeError(f"scratch PostgreSQL did not stop; preserved fixture at {work}")

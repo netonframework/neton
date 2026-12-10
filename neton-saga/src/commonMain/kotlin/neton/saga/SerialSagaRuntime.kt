@@ -12,6 +12,7 @@ import neton.durable.CommandDecision
 import neton.durable.CommandDenied
 import neton.durable.CommandReceipt
 import neton.durable.DurableCommands
+import neton.durable.DurableStoragePaused
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.time.TimeSource
 
@@ -32,7 +33,7 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
     init { require(writerEpoch >= 0) }
 
     private val db = db
-    private val writeDb = if (capacity == null) db else SerialSagaCapacityDb(db, capacity)
+    private val writeDb = SerialSagaCapacityDb(db, capacity)
     private val starts = SagaStarts(SerialSagaWriterDb(writeDb, scope, writerEpoch), scope)
     private val scopeArgs = scope.serialArgs
     private val definitions = definitions.associateBy { it.flow to it.version }.also {
@@ -145,7 +146,11 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
      * [onWorkerFailure] must be non-blocking and should record only safe diagnostics.
      */
     suspend fun runWorker(transport: SagaStepTransport, pollMillis: Long = 50,
-        onWorkerFailure: () -> Unit = {}) {
+        onWorkerFailure: () -> Unit = {}) = runWorker(transport, pollMillis, onWorkerFailure, onWorkerFailure)
+
+    /** Report physical storage pauses separately from ordinary worker failures. */
+    suspend fun runWorker(transport: SagaStepTransport, pollMillis: Long = 50,
+        onStoragePaused: () -> Unit, onWorkerFailure: () -> Unit) {
         boundary()
         require(pollMillis in 10..5_000)
         var backoff = pollMillis
@@ -154,9 +159,9 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
                 runOne(transport)
             } catch (cancelled: CancellationException) {
                 throw cancelled
-            } catch (_: Exception) {
+            } catch (failure: Exception) {
                 try {
-                    onWorkerFailure()
+                    if (failure is DurableStoragePaused) onStoragePaused() else onWorkerFailure()
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (_: Exception) {

@@ -1,12 +1,18 @@
 package neton.saga
 
+import neton.core.annotations.InternalNetonApi
 import neton.database.api.DbContext
+import neton.durable.withDurableStorageBoundary
 
 // Decorate the actual transaction receiver; never switch the coroutine or open another session.
-internal class SerialSagaCapacityDb(private val db: DbContext, private val capacity: SerialSagaCapacity) : DbContext by db {
-    override suspend fun <R> transaction(block: suspend DbContext.() -> R): R = db.transaction {
-        val owner = this
-        capacity.withGate(owner) { block(CapacityTransaction(owner, this)) }
+@OptIn(InternalNetonApi::class)
+internal class SerialSagaCapacityDb(private val db: DbContext, private val capacity: SerialSagaCapacity?) : DbContext by db {
+    override suspend fun <R> transaction(block: suspend DbContext.() -> R): R = withDurableStorageBoundary {
+        db.transaction {
+            val owner = this
+            if (capacity == null) block(owner)
+            else capacity.withGate(owner) { block(CapacityTransaction(owner, this)) }
+        }
     }
 }
 
