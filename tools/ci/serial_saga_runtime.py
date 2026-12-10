@@ -24,7 +24,8 @@ def install(sql):
         sql((ROOT / "neton-saga/sql/postgresql" / migration).read_text())
 
 
-def run(binary, manual=False, migrate=False, takeover=False, automatic=False, claim_expiry=False, capacity_pressure=False):
+def run(binary, manual=False, migrate=False, takeover=False, automatic=False, claim_expiry=False, capacity_pressure=False,
+        capacity_expiry=False):
     with ExitStack() as stack:
         token = secrets.token_hex(32)
         operator = secrets.token_hex(32)
@@ -102,7 +103,8 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                     with lock:
                         key = (self.path, operation)
                         traffic[key] += 1
-                        expect(wires.setdefault(operation, raw), raw)
+                        identity = intent["ref"]["invocationId"] if capacity_expiry else operation
+                        expect(wires.setdefault(identity, raw), raw)
                         if status == 200:
                             evidence[operation] = {"ref": intent["ref"], "result": json.loads(result)}
                         order.append(key)
@@ -157,6 +159,63 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 UPDATE ns_serial_saga_intent i SET due_ms=0 FROM ns_serial_saga s
                 WHERE s.current_invocation=i.invocation_id;
             """)
+
+        if capacity_expiry:
+            def begin(key):
+                status, body = call("start", json.dumps(dict(key=key, version=1, input=key)))
+                expect(status, 200)
+                return body.decode()
+
+            def schedule(saga, due, deadline=None):
+                coordinator("""
+                    UPDATE ns_serial_saga_intent i SET due_ms=least(CAST(:'due' AS bigint),i.deadline_ms),
+                        deadline_ms=coalesce(nullif(:'deadline','')::bigint,i.deadline_ms)
+                    FROM ns_serial_saga s WHERE s.saga_id=CAST(:'id' AS uuid) AND i.invocation_id=s.current_invocation;
+                """, id=saga, due=due, deadline="" if deadline is None else deadline)
+
+            compensation = begin("capacity-compensation")
+            progress()  # reserve
+            progress()  # capture; lose its response
+            make_due()
+            progress()  # query capture
+            progress()  # shipping fails; refund has a COMPENSATION reservation
+            expect(call("status", compensation), (200, b"COMPENSATING|1|refund"))
+            schedule(compensation, 253_402_300_799_000)
+            expired = begin("capacity-expired")
+            progress()  # reserve; capture now occupies the only RESULT reservation
+            normal = begin("capacity-normal")
+            schedule(normal, 253_402_300_799_000)
+            schedule(expired, 0, deadline=1)
+            expect(coordinator("SELECT lane FROM ns_serial_saga_pending_capacity ORDER BY lane;"),
+                   "COMPENSATION\nNORMAL\nRESULT")
+            expect(call("tick"), (503, b"CAPACITY"))  # Nothing live is due; preserve backpressure and all rows.
+            expect(coordinator("SELECT lane FROM ns_serial_saga_pending_capacity ORDER BY lane;"),
+                   "COMPENSATION\nNORMAL\nRESULT")
+            schedule(compensation, 2)
+            progress()  # The blocked expiry must not stop the refund from draining its pending slot.
+            expect(traffic[("/serial/dispatch", "refund")], 1)
+            expect(call("status", expired), (200, b"WAITING|1|capture"))
+            expect(coordinator("SELECT lane FROM ns_serial_saga_pending_capacity ORDER BY lane;"), "NORMAL\nRESULT")
+            progress()  # Expiry can now reserve a compensation without consuming the protected RESULT slot.
+            expect(call("status", expired), (200, b"COMPENSATING|1|release"))
+            expect(coordinator("SELECT lane FROM ns_serial_saga_pending_capacity ORDER BY lane;"), "COMPENSATION\nNORMAL")
+            expect(traffic[("/serial/dispatch", "capture")], 1)
+            expect(traffic[("/serial/dispatch", "reserve")], 2)
+            schedule(compensation, 253_402_300_799_000)
+            progress()  # Expired flow releases its own reservation.
+            expect(call("status", expired), (200, b"COMPENSATED|1|"))
+            schedule(compensation, 0)
+            progress()  # Original refund is recovered by query, never dispatched twice.
+            progress()  # Release the other reservation.
+            expect(call("status", compensation), (200, b"COMPENSATED|1|"))
+            expect(traffic[("/serial/query", "refund")], 1)
+            expect(traffic[("/serial/dispatch", "refund")], 1)
+            expect(stock("SELECT count(*) FROM serial_fixture_effect WHERE operation='release';"), "2")
+            expect(payment("SELECT count(*) FROM serial_fixture_effect WHERE operation='refund';"), "1")
+            expect(coordinator("SELECT lane FROM ns_serial_saga_pending_capacity;"), "NORMAL")
+            expect(call("status", normal), (200, b"WAITING|1|reserve"))
+            print("DC-18 serial Saga saturation PASS: blocked expiry yields to work that frees recovery capacity")
+            return
 
         start_wire = json.dumps({"key": "original", "version": 1, "input": "order-7"})
         with ThreadPoolExecutor(2) as pool:
@@ -466,5 +525,6 @@ if __name__ == "__main__":
     run(binary, automatic=True)
     run(binary, claim_expiry=True)
     run(binary, capacity_pressure=True)
+    run(binary, capacity_expiry=True)
     if args.native_tests:
         native(args.native_tests.resolve(strict=True))

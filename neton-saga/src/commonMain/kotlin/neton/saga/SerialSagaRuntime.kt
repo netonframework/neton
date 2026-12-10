@@ -111,8 +111,12 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
     /** Poll from a host-owned worker. A fresh claim sends once; every subsequent claim only queries. */
     suspend fun runOne(transport: SagaStepTransport): SagaWorkerOutcome {
         boundary()
-        val work = writeDb.transaction {
-            if (serialSagaWriterAuthorized(scope, writerEpoch)) claim() else null
+        val work = try {
+            claimNext()
+        } catch (paused: SerialSagaPendingCapacityPaused) {
+            // Expiry can require a new compensation reservation. After rolling
+            // back that transition, let one live first claim free a pending slot.
+            claimNext(drainPendingOnly = true) ?: throw paused
         } ?: return SagaWorkerOutcome.IDLE
         if (work is Work.Call) {
             val intent = work.invocation.intent
@@ -129,6 +133,10 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
             }
         }
         return SagaWorkerOutcome.PROGRESSED
+    }
+
+    private suspend fun claimNext(drainPendingOnly: Boolean = false): Work? = writeDb.transaction {
+        if (serialSagaWriterAuthorized(scope, writerEpoch)) claim(drainPendingOnly) else null
     }
 
     private suspend fun transportBudget(call: Work.Call): Long = db.transaction {
@@ -243,7 +251,7 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
         return SagaCancellation(if (write) SerialSagaWriterDb(writeDb, scope, writerEpoch, binding) else db, binding)
     }
 
-    private suspend fun DbContext.claim(): Work? {
+    private suspend fun DbContext.claim(drainPendingOnly: Boolean): Work? {
         val capacity = serialCapacityGate
         val lanes = capacity?.availableWorkerLanes()
         val eligibility = if (lanes == null) "" else """
@@ -251,6 +259,9 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
                  OR CASE WHEN i.attempt>0 THEN :resultLane
                          WHEN i.direction='COMPENSATION' THEN :compensationLane
                          WHEN i.ordinal=0 THEN :normalLane ELSE :resultLane END)
+        """.trimIndent()
+        val livePending = if (!drainPendingOnly) "" else """
+            AND i.attempt=0 AND i.deadline_ms > floor(extract(epoch FROM statement_timestamp())*1000)::bigint
         """.trimIndent()
         val args = if (lanes == null) scopeArgs else scopeArgs + mapOf(
             "resultLane" to (RecoveryQueueLane.RESULT in lanes), "normalLane" to (RecoveryQueueLane.NORMAL in lanes),
@@ -263,12 +274,14 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
               AND i.result_json IS NULL AND NOT i.abandoned
               AND i.due_ms <= floor(extract(epoch FROM statement_timestamp())*1000)::bigint
               $eligibility
+              $livePending
             ORDER BY i.due_ms,i.invocation_id
             LIMIT 1 FOR UPDATE OF s SKIP LOCKED
         """.trimIndent(), args).singleOrNull()?.checkpoint() ?: return null
         val pending = invocation(saga, checkNotNull(saga.current))
         val time = now()
         if (time < pending.due || (pending.leaseUntil ?: 0) > time) return null
+        if (drainPendingOnly && time >= pending.intent.deadlineEpochMillis) return null
         val forward = pending.intent.ref.direction == SagaStepDirection.FORWARD
         if (action(definition(saga), pending) == null) {
             if (pending.attempt == 0) releasePending(pending)
