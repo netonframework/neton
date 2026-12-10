@@ -414,6 +414,24 @@ def run_result(binary, mount, tablespace, pg_log, settlement=False, dispatch_sta
         print("DC-18 RESULT disk-full PASS: background pause leaves RECEIVED; same worker commits and confirms once")
 
 
+def exhaust_upload_write(call, service, fill, mount, pg_log, relation, block, phase):
+    offset = pg_log.stat().st_size
+    signal = "PAYLOAD_UPLOAD_STORAGE_PAUSED reason=DISK_FULL"
+    previous = process_log(service.pid).count(signal)
+    fill_image(mount, fill, block)
+    try:
+        expect(call(), PAUSED)
+        wait_for(lambda: process_log(service.pid).count(signal), lambda count: count > previous,
+                 f"{phase} reports storage exhaustion")
+        with pg_log.open("rb") as log:
+            log.seek(offset)
+            errors = log.read().decode(errors="replace")
+        assert any("53100:" in line and relation in line and "No space left on device" in line
+                   for line in errors.splitlines()), errors
+    finally:
+        fill.unlink()
+
+
 def run_payload_upload(binary, mount, tablespace, pg_log):
     with ExitStack() as stack:
         uri, sql = stack.enter_context(database("payload"))
@@ -441,25 +459,10 @@ def run_payload_upload(binary, mount, tablespace, pg_log):
         def call(route, body):
             return request(port, f"/payload/{route}", body, auth)
 
-        signal = "PAYLOAD_UPLOAD_STORAGE_PAUSED reason=DISK_FULL"
-
         def exhaust(name, route, body):
             relation, block = relations[name]
             fill = mount / f"dc18-enospc-upload-{name}"
-            offset = pg_log.stat().st_size
-            previous = process_log(service.pid).count(signal)
-            fill_image(mount, fill, block)
-            try:
-                expect(call(route, body), PAUSED)
-                wait_for(lambda: process_log(service.pid).count(signal), lambda count: count > previous,
-                         f"upload {name} reports storage exhaustion")
-                with pg_log.open("rb") as log:
-                    log.seek(offset)
-                    errors = log.read().decode(errors="replace")
-                assert any("53100:" in line and relation in line and "No space left on device" in line
-                           for line in errors.splitlines()), errors
-            finally:
-                fill.unlink()
+            exhaust_upload_write(lambda: call(route, body), service, fill, mount, pg_log, relation, block, f"upload {name}")
 
         exhaust("reserve", "begin", "managed")
         expect(sql("SELECT count(*) FROM nd_payload;"), "0")
@@ -482,6 +485,92 @@ def run_payload_upload(binary, mount, tablespace, pg_log):
         expect(sql("SELECT (SELECT count(*) FROM fixture_upload_reserve),(SELECT count(*) FROM fixture_upload_claim),"
                    "(SELECT count(*) FROM fixture_upload_settle);"), "1|1|0")
         print("DC-18/DC-38 managed upload disk-full PASS: no premature reservation or PUT, ambiguous settlement never replays")
+
+
+def run_direct_upload(binary, mount, tablespace, pg_log):
+    with ExitStack() as stack:
+        uri, sql = stack.enter_context(database("payload"))
+        object_store = Minio(stack, Path(stack.enter_context(tempfile.TemporaryDirectory())))
+        sql((ROOT / "neton-durable/sql/postgresql/V038__payload_external_upload_closure.sql").read_text())
+        sql("""
+            CREATE TABLE fixture_external_closure(tenant text NOT NULL, object_key uuid NOT NULL, token uuid NOT NULL,
+                PRIMARY KEY (tenant,object_key,token));
+            CREATE TABLE fixture_direct_reserve(key uuid NOT NULL);
+            CREATE TABLE fixture_direct_claim(key uuid NOT NULL);
+            CREATE TABLE fixture_direct_closure(key uuid NOT NULL);
+            CREATE FUNCTION fixture_record_direct() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                IF TG_OP='INSERT' THEN
+                    INSERT INTO fixture_direct_reserve VALUES (NEW.object_key);
+                ELSIF NEW.upload_phase='EXTERNAL_CLAIMED' THEN
+                    INSERT INTO fixture_direct_claim VALUES (NEW.object_key);
+                ELSIF NEW.upload_phase='EXTERNAL_CLOSED' THEN
+                    INSERT INTO fixture_direct_closure VALUES (NEW.object_key);
+                END IF;
+                RETURN NEW;
+            END $$;
+            CREATE TRIGGER fixture_record_direct AFTER INSERT OR UPDATE OF upload_phase ON nd_payload
+                FOR EACH ROW EXECUTE FUNCTION fixture_record_direct();
+        """)
+        auth = secrets.token_hex(32)
+        tenant = "payload-external-proof"
+
+        def boot():
+            access, secret = object_store.credentials
+            return start(stack, binary, "payload", uri, auth,
+                         payload=dict(ENDPOINT=f"http://127.0.0.1:{object_store.port}", BUCKET="neton-payload-proof",
+                                      ACCESS=access, SECRET=secret, DIRECT="1"))
+
+        service, port = boot()
+
+        def call(route, body="external"):
+            return request(port, f"/payload/direct-{route}", body, auth)
+
+        def exhaust(name, route, body="external"):
+            table = f"fixture_direct_{name}"
+            relation, block = restrict_empty_table(sql, table, mount, tablespace)
+            fill = mount / f"dc18-enospc-direct-{name}"
+            exhaust_upload_write(lambda: call(route, body), service, fill, mount, pg_log, relation, block, f"direct {name}")
+            sql(f"ALTER TABLE {table} SET TABLESPACE pg_default;")
+
+        phase = "SELECT upload_phase,state,cleanup_final FROM nd_payload WHERE object_key=:'key';"
+        exhaust("reserve", "begin")
+        expect(sql("SELECT count(*) FROM nd_payload;"), "0")
+        status, body = call("begin")
+        expect(status, 200)
+        handle = body.decode()
+        key, token = handle.split("|")
+        exhaust("claim", "claim", handle)
+        expect(sql(phase, key=key), "EXTERNAL_RESERVED|UPLOADING|f")
+        expect(object_store.call("exists", key), "missing")
+        expect(call("claim", handle), (200, b"CLAIMED"))
+        expect(call("claim", handle), (409, b"REFUSED"))
+        sql("UPDATE nd_payload SET upload_until=now(),retain_until=now() WHERE object_key=:'key';", key=key)
+        expect(call("collect", key), (409, b"REFUSED"))
+        expect(object_store.call("put", tenant, key, token), "stored")
+        expect(object_store.call("verify", tenant, key, token), "unproved")
+        expect(call("close", handle), (409, b"REFUSED"))
+        expect(object_store.call("rotate"), "rotated")
+        expect(object_store.call("verify", tenant, key, token), "closed")
+        # Only the fixture host records evidence, after independently probing MinIO.
+        sql("INSERT INTO fixture_external_closure VALUES (:'tenant',:'key',:'token');",
+            tenant=tenant, key=key, token=token)
+        stop(service)
+        service, port = boot()
+        exhaust("closure", "close", handle)
+        expect(sql(phase, key=key), "EXTERNAL_CLAIMED|UPLOADING|f")
+        expect(call("collect", key), (409, b"REFUSED"))
+        expect(object_store.call("exists", key), "present")
+        stop(service)
+        service, port = boot()
+        expect(call("close", f"{key}|{uuid.uuid4()}"), (409, b"REFUSED"))
+        expect(call("close", handle), (200, b"CLOSED"))
+        expect(call("close", handle), (200, b"CLOSED"))
+        expect(call("collect", key), (200, b"COLLECTED"))
+        expect(sql(phase, key=key), "EXTERNAL_CLOSED|DELETED|t")
+        expect(object_store.call("exists", key), "missing")
+        expect(sql("SELECT count(*) FROM fixture_direct_closure;"), "1")
+        print("DC-18/DC-38 direct upload disk-full PASS: no premature grant or collection; original closure recovers once")
 
 
 def run_multipart_upload(binary, mount, tablespace, pg_log):
@@ -537,21 +626,7 @@ def run_multipart_upload(binary, mount, tablespace, pg_log):
             table = f"fixture_multipart_{name}"
             relation, block = restrict_empty_table(sql, table, mount, tablespace)
             fill = mount / f"dc18-enospc-multipart-{name}"
-            offset = pg_log.stat().st_size
-            signal = "PAYLOAD_UPLOAD_STORAGE_PAUSED reason=DISK_FULL"
-            previous = process_log(service.pid).count(signal)
-            fill_image(mount, fill, block)
-            try:
-                expect(call(route, body), PAUSED)
-                wait_for(lambda: process_log(service.pid).count(signal), lambda count: count > previous,
-                         f"multipart {name} reports storage exhaustion")
-                with pg_log.open("rb") as log:
-                    log.seek(offset)
-                    errors = log.read().decode(errors="replace")
-                assert any("53100:" in line and relation in line and "No space left on device" in line
-                           for line in errors.splitlines()), errors
-            finally:
-                fill.unlink()
+            exhaust_upload_write(lambda: call(route, body), service, fill, mount, pg_log, relation, block, f"multipart {name}")
             sql(f"ALTER TABLE {table} SET TABLESPACE pg_default;")
 
         exhaust("reserve", "begin")
@@ -1133,6 +1208,7 @@ def run(binary):
                 run_event_dispatch(binary, mount, tablespace, pg_log)
                 run_event_dispatch(binary, mount, tablespace, pg_log, settlement=True)
                 run_payload_upload(binary, mount, tablespace, pg_log)
+                run_direct_upload(binary, mount, tablespace, pg_log)
                 run_multipart_upload(binary, mount, tablespace, pg_log)
                 run_payload_reference(binary, mount, tablespace, pg_log)
                 run_payload_collection(binary, mount, tablespace, pg_log)

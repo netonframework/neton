@@ -24,6 +24,7 @@ import neton.durable.PayloadIntegrityProblem
 import neton.durable.PayloadLeaseExpired
 import neton.durable.PayloadReferencePaused
 import neton.durable.PayloadUpload
+import neton.durable.PayloadUploadClosureVerifier
 import neton.durable.PayloadUploadUnavailable
 import neton.durable.transaction
 import neton.http.client.HttpClient
@@ -59,6 +60,14 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
     val drainEnabled = getEnv("DC03_PAYLOAD_IO_DRAIN") == "1"
     val catalog = PayloadCatalog(db, "local", drainEnabled)
     val multipart = if (getEnv("DC03_PAYLOAD_MULTIPART") == "1") catalog.multipart(storage as S3MultipartStorage) else null
+    val direct = if (getEnv("DC03_PAYLOAD_DIRECT") == "1") {
+        PayloadCatalog(db, "payload-external-proof", PayloadUploadClosureVerifier { tenant, upload ->
+            db.fetchAll("""
+                SELECT 1 FROM fixture_external_closure WHERE tenant=:tenant
+                  AND object_key=CAST(:key AS uuid) AND token=CAST(:token AS uuid)
+            """.trimIndent(), mapOf("tenant" to tenant, "key" to upload.key, "token" to upload.token)).isNotEmpty()
+        })
+    } else null
     var worker: Job? = null
 
     suspend fun delete(key: String) {
@@ -153,7 +162,8 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
                 for (op in listOf("begin", "put", "managed-put", "stage", "attach", "detach", "read", "renew-read",
                     "reference-bridge-check", "read-in-transaction", "prepare-read", "prepare-read-short", "read-prepared", "collect", "sweep",
                     "multipart-begin", "multipart-part", "multipart-complete", "multipart-abort",
-                    "multipart-abort-expired", "multipart-collect")) post("/payload/$op") { ctx ->
+                    "multipart-abort-expired", "multipart-collect",
+                    "direct-begin", "direct-claim", "direct-close", "direct-collect")) post("/payload/$op") { ctx ->
                     if (ctx.request.headers["Authorization"] != auth) {
                         ctx.response.status = HttpStatus.UNAUTHORIZED
                         ctx.response.text("unauthorized")
@@ -169,6 +179,10 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
                             "multipart-abort" -> if (multipart?.abort("owner", PayloadUpload(key, fields[1])) == true) "ABORTED" else null
                             "multipart-abort-expired" -> multipart?.abortExpiredBatch(10)?.toString()
                             "multipart-collect" -> if (multipart?.collect(key) == true) "COLLECTED" else null
+                            "direct-begin" -> direct?.beginExternal(60_000, 60_000)?.let { "${it.key}|${it.token}" }
+                            "direct-claim" -> if (direct?.claimExternalUpload(PayloadUpload(key, fields[1])) == true) "CLAIMED" else null
+                            "direct-close" -> if (direct?.closeExternalUpload(PayloadUpload(key, fields[1])) == true) "CLOSED" else null
+                            "direct-collect" -> if (direct?.collect(key, ::delete) == true) "COLLECTED" else null
                             "begin" -> if (drainEnabled && key != "managed") null
                             else catalog.begin(60_000, 60_000, managed = key == "managed").let { "${it.key}|${it.token}" }
                             "put" -> if (!drainEnabled && db.fetchAll("SELECT 1 FROM nd_payload WHERE tenant='local' AND upload_phase='LEGACY' AND object_key=CAST(:key AS uuid)",
@@ -258,10 +272,10 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
                         catch (_: PayloadReferencePaused) { null }
                         catch (_: DurableStoragePaused) {
                             val phase = when (op) {
-                                "collect", "sweep", "multipart-collect" -> "COLLECTION"
+                                "collect", "sweep", "multipart-collect", "direct-collect" -> "COLLECTION"
                                 "read", "renew-read", "prepare-read", "prepare-read-short", "read-prepared" -> "READER"
                                 "begin", "managed-put", "stage", "multipart-begin", "multipart-part", "multipart-complete",
-                                "multipart-abort", "multipart-abort-expired" -> "UPLOAD"
+                                "multipart-abort", "multipart-abort-expired", "direct-begin", "direct-claim", "direct-close" -> "UPLOAD"
                                 else -> "REFERENCE"
                             }
                             println("PAYLOAD_${phase}_STORAGE_PAUSED reason=DISK_FULL")
