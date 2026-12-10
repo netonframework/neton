@@ -176,7 +176,7 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
                 SELECT :ns,:tenant,:caller,:key,$DIGEST,:retain
                 FROM (SELECT extract(epoch FROM clock_timestamp()) AS now) t
                 WHERE :accept>now AND :retain<=now+2592000
-                  AND (SELECT count(*) FROM nd_submission)<4096 AND (SELECT count(*) FROM nd_result_plan)<64
+                  AND (SELECT count(*) FROM nd_submission)<$MAX_OUTBOX_SUBMISSIONS AND (SELECT count(*) FROM nd_result_plan)<64
                 RETURNING operation_id::text AS id
             """.trimIndent(), keyArgs + mapOf("retain" to retentionUntil, "accept" to fixed.minOf { it.acceptUntil }))
                 .singleOrNull()?.string("id") ?: throw OutboxAdmissionRejected()

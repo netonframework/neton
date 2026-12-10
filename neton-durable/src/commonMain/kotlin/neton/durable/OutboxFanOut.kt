@@ -82,7 +82,7 @@ class OutboxFanOut(private val db: DbContext, private val scope: OutboxScope, wr
                         SELECT gen_random_uuid() AS invocation
                         FROM (SELECT extract(epoch FROM clock_timestamp()) AS now) t
                         WHERE :accept>t.now AND :retain<=t.now+2592000
-                          AND (SELECT count(*) FROM nd_submission)+CAST(:size AS bigint)<=4096
+                          AND (SELECT count(*) FROM nd_submission)+CAST(:size AS bigint)<=$MAX_OUTBOX_SUBMISSIONS
                     ), members AS MATERIALIZED (
                         SELECT invocation, CASE WHEN value->>0='0' THEN invocation ELSE gen_random_uuid() END AS operation,
                             CASE WHEN value->>0='0' THEN CAST(:key AS text)

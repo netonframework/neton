@@ -548,11 +548,80 @@ def expired_delivery_window(binary):
         print("DC-12/DC-28/DC-35 Outbox retention PASS: failed background write retried once, crash-safe redaction, permanent expiry and migrated marker")
 
 
+def independent_recovery_capacity(binary):
+    with ExitStack() as stack:
+        uri, sql = stack.enter_context(database("outbox"))
+        token = secrets.token_hex(32)
+        first, a = start(stack, binary, "outbox", uri, token, outbox_drain=True)
+        second, b = start(stack, binary, "outbox", uri, token, outbox_drain=True)
+        deadline = int(sql("SELECT extract(epoch FROM clock_timestamp())::bigint+600;"))
+        status, operation = request(a, "/outbox/submit", json.dumps(
+            dict(key="original", payload="7", deadline=deadline)), token)
+        expect(status, 200)
+        sql("""
+            UPDATE nd_outbox SET delivery_state='QUARANTINED',attempts=1;
+            INSERT INTO nd_submission(namespace,tenant,caller_scope,submission_key,request_digest,retention_until)
+            SELECT namespace,tenant,caller_scope,'seed-'||n,request_digest,retention_until
+            FROM nd_submission CROSS JOIN generate_series(1,4095) n;
+            INSERT INTO nd_outbox(namespace,tenant,caller_scope,operation_id,destination,target_id,
+                subscription_version,operation_type,schema_version,kind,reply_mode,payload,accept_until,execute_until)
+            SELECT s.namespace,s.tenant,s.caller_scope,s.operation_id,o.destination,o.target_id,
+                o.subscription_version,o.operation_type,o.schema_version,o.kind,o.reply_mode,o.payload,o.accept_until,o.execute_until
+            FROM nd_submission s CROSS JOIN nd_outbox o WHERE s.submission_key<>'original';
+            WITH seeded AS (
+                INSERT INTO nd_management_command(scope,actor,command_id,digest,outcome)
+                SELECT 'outbox-recovery-v1','fixture-operator','seed-'||n,repeat('a',64),'CONFLICT'
+                FROM generate_series(1,4095) n RETURNING receipt_id
+            ), audited AS (
+                INSERT INTO nd_management_audit(receipt_id,outcome) SELECT receipt_id,'CONFLICT' FROM seeded
+            )
+            INSERT INTO nd_outbox_recovery_audit(receipt_id,namespace,tenant,caller_scope,operation_id,expected_attempts,reason_code)
+            SELECT receipt_id,'dc03','local','orders',:'id',1,'OPERATOR_RETRY' FROM seeded;
+        """, id=operation.decode())
+        expect(request(a, "/outbox/submit", json.dumps(dict(key="overflow", payload="7", deadline=deadline)),
+                       token), (409, b"ADMISSION_REJECTED"))
+
+        commands = [json.dumps(dict(commandId=key, operationId=operation.decode(), expectedAttempts=1))
+                    for key in ("last-a", "last-b")]
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            barrier = threading.Barrier(2, timeout=5)
+
+            def compete(port, body):
+                barrier.wait()
+                return request(port, "/outbox/recover", body, token)
+
+            tasks = [pool.submit(compete, port, body) for port, body in zip((a, b), commands)]
+            outcomes = [task.result() for task in tasks]
+        expect(sorted(status for status, _ in outcomes), [200, 409])
+        winner = next(index for index, result in enumerate(outcomes) if result[0] == 200)
+        expect(json.loads(outcomes[winner][1])["decision"], "APPLIED")
+        expect(outcomes[1 - winner], (409, b"ADMISSION_REJECTED"))
+        expect(sql("SELECT count(*) FROM nd_outbox_recovery_history;"), "4096")
+        expect(sql("SELECT count(*) FROM nd_management_command WHERE command_id LIKE 'last-%';"), "1")
+        expect(sql("SELECT delivery_state,replay_limit FROM nd_outbox WHERE operation_id=:'id';",
+                   id=operation.decode()), "READY|2")
+        stop(first)
+        stop(second)
+        _, reopened = start(stack, binary, "outbox", uri, token, outbox_drain=True)
+        for route in ("recover", "recover-status"):
+            expect(request(reopened, f"/outbox/{route}", commands[winner], token), outcomes[winner])
+        expect(request(reopened, "/outbox/recover", commands[1 - winner], token), (409, b"ADMISSION_REJECTED"))
+        expect(request(reopened, "/outbox/drain", "1000", token)[0], 200)
+        expect(request(reopened, "/outbox/freeze", "", token), (200, b"true"))
+        status, digest = request(reopened, "/outbox/manifest", "", token)
+        expect(status, 200)
+        expect(len(bytes.fromhex(digest.decode())), 32)
+        expect(sql("SELECT (SELECT count(*) FROM nd_outbox),(SELECT count(*) FROM nd_outbox_recovery_history);"),
+               "4096|4096")
+        print("DC-18/DC-39 Outbox capacity PASS: independent last recovery slot, original receipt survives restart, full snapshot verifies")
+
+
 def run(binary):
     expiry_between_claim_and_send(binary)
     run_case(binary, manual_first=True)
     run_case(binary, manual_first=False)
     expired_delivery_window(binary)
+    independent_recovery_capacity(binary)
     print("Outbox audit PASS: both recovery/evidence orders, one effect, and original recovery receipts after cutover")
 
 

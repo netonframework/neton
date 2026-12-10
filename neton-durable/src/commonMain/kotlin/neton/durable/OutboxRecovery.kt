@@ -6,6 +6,7 @@ import neton.database.api.DbContext
 import neton.database.sql.PostgresDialect
 
 internal const val outboxRecoveryCommandScope = "outbox-recovery-v1"
+internal const val MAX_OUTBOX_RECOVERY_RECEIPTS = 4096L
 
 /** One authorized retry of the original delivery, never a fresh message or a claim of non-execution. */
 data class OutboxRecoveryCommand(val operationId: String, val commandId: String, val expectedAttempts: Int, val reasonCode: String)
@@ -26,6 +27,11 @@ class OutboxRecovery(private val db: DbContext, private val scope: OutboxScope, 
         if (!authorize()) throw CommandDenied()
         val digest = db.commandDigest(command)
         return commands.executeGuarded(actor, command.commandId, digest, authorize, { gate.fenceManagementWrite() }) { receipt ->
+            // The writer lock serializes this check. Include the new command's uncommitted reservation.
+            val used = fetchAll("""
+                SELECT count(*) AS used FROM nd_management_command WHERE scope='$outboxRecoveryCommandScope'
+            """.trimIndent()).single().long("used")
+            if (used > MAX_OUTBOX_RECOVERY_RECEIPTS) throw OutboxAdmissionRejected()
             val args = outboxOperationKey(scope, command.operationId) + ("attempts" to command.expectedAttempts)
             val updated = if (!lockOutboxOperation(scope, command.operationId)) 0L else execute("""
                 UPDATE nd_outbox o SET delivery_state='READY',next_attempt_at=clock_timestamp(),replay_limit=o.attempts+1

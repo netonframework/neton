@@ -9,7 +9,7 @@ data class OutboxCopyPage(val after: String?, val last: String, val rows: String
 
 internal object OutboxCopy {
     const val MAX_PAGE = 16
-    private const val MAX_RECORDS = 4096L
+    private const val MAX_RECORDS = MAX_OUTBOX_SUBMISSIONS + MAX_OUTBOX_RECOVERY_RECEIPTS
     private const val MAX_BYTES = 2_000_000
     private val uuid = Regex("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
@@ -81,7 +81,8 @@ internal object OutboxCopy {
         val total = row.long("total")
         val history = row.long("history_count")
         val plans = row.long("plan_count")
-        if (total > MAX_RECORDS || total - history != row.long("submitted_count") ||
+        if (total > MAX_RECORDS || history > MAX_OUTBOX_RECOVERY_RECEIPTS ||
+            total - history > MAX_OUTBOX_SUBMISSIONS || total - history != row.long("submitted_count") ||
             total - history - plans != row.long("outbox_count") || history != row.long("command_count") ||
             plans > 64 || plans != row.long("result_plan_count") || row.long("invalid_plans") != 0L ||
             history != row.long("recovery_audit_count") ||
@@ -214,6 +215,9 @@ internal object OutboxCopy {
         val plans = rows.count { it.boolean("planned") }.toLong()
         val submissions = rows.size - history
         val messages = submissions - plans
+        if (checkpoint.long("history_count") + history > MAX_OUTBOX_RECOVERY_RECEIPTS ||
+            checkpoint.long("submitted") + submissions > MAX_OUTBOX_SUBMISSIONS ||
+            checkpoint.long("plans") + plans > 64) throw MigrationBatchConflict()
         if (submissions > 0) {
             check(execute("""
                 INSERT INTO nd_submission SELECT (jsonb_populate_record(NULL::nd_submission,

@@ -170,7 +170,7 @@ class DurableClient(
                 SELECT :ns, :tenant, :caller, :key, $DIGEST, :retain
                 FROM (SELECT extract(epoch FROM clock_timestamp()) AS now) t
                 WHERE :accept > t.now AND :retain <= t.now + 2592000
-                    AND (SELECT count(*) FROM nd_submission) < 4096
+                    AND (SELECT count(*) FROM nd_submission) < $MAX_OUTBOX_SUBMISSIONS
                 RETURNING operation_id, namespace, tenant, caller_scope
             )
             INSERT INTO nd_outbox(namespace, tenant, caller_scope, operation_id, destination, target_id, subscription_version,
@@ -203,5 +203,6 @@ private fun requireOutboxKeys(vararg values: String) {
 }
 
 private const val MAX_PAYLOAD = 16_384
+internal const val MAX_OUTBOX_SUBMISSIONS = 4096L
 private const val SCOPED_KEY = "namespace=:ns AND tenant=:tenant AND caller_scope=:caller AND submission_key=:key"
 private const val DIGEST = "'v1:sha256:' || encode(sha256(convert_to(:input, 'UTF8')), 'hex')"
