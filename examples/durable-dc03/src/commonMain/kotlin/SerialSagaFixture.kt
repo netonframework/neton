@@ -22,6 +22,8 @@ import neton.http.client.HttpClientException
 import neton.http.client.HttpClientMethod
 import neton.http.client.HttpClientRequest
 import neton.http.client.create
+import neton.http.diagnostics.httpTraceContext
+import neton.http.diagnostics.requestWithTraceToTrustedPeer
 import neton.http.http
 import neton.routing.get
 import neton.routing.post
@@ -53,6 +55,7 @@ import neton.saga.SerialSagaRuntime
 import neton.saga.SerialSagaStep
 import neton.saga.SerialSagaWriterFenced
 import neton.saga.authorityProof
+import neton.saga.currentSagaDeliveryTrace
 import neton.durable.DurableStoragePaused
 
 @Serializable
@@ -106,9 +109,12 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
         override suspend fun query(intent: SagaStepIntent) = exchange(intent, "query")
 
         private suspend fun exchange(intent: SagaStepIntent, operation: String): SagaStepResult? = try {
-            val response = httpClient.request(HttpClientRequest(HttpClientMethod.Post,
+            val request = HttpClientRequest(HttpClientMethod.Post,
                 "${peers.getValue(intent.participant)}/serial/$operation", HttpHeaders.of("Authorization" to auth),
-                HttpClientBody.Json(json.encodeToString(intent))))
+                HttpClientBody.Json(json.encodeToString(intent)))
+            val trace = currentSagaDeliveryTrace()
+            val response = if (trace == null) httpClient.request(request)
+                else httpClient.requestWithTraceToTrustedPeer(request, trace.traceId, trace.startSpanId)
             if (response.statusCode == 200) json.decodeFromString<SagaStepResult>(response.body) else null
         } catch (_: HttpClientException) { null }
     } }
@@ -116,6 +122,7 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
     var worker: Job? = null
     try { Neton.run(args) {
         http { this.port = port }
+        if (saga != null && getEnv("DC03_TRACE_SERIAL_PROPAGATE") == "1") httpTraceContext { it == "127.0.0.1" }
         if (saga != null && getEnv("DC03_TRACE_SERIAL_AUTO") == "1") onStart {
             worker = CoroutineScope(Dispatchers.Default).launch {
                 saga.runWorker(checkNotNull(transport), onStoragePaused = {

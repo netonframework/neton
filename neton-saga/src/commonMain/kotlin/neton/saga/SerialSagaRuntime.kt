@@ -1,6 +1,8 @@
 package neton.saga
 
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.yield
 import kotlinx.serialization.KSerializer
@@ -13,8 +15,19 @@ import neton.durable.CommandDenied
 import neton.durable.CommandReceipt
 import neton.durable.DurableCommands
 import neton.durable.DurableStoragePaused
+import neton.http.diagnostics.currentHttpTrace
 import kotlin.coroutines.cancellation.CancellationException
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
 import kotlin.time.TimeSource
+
+/** Trusted correlation of a durable worker attempt, not part of its wire intent. */
+class SagaDeliveryTrace internal constructor(val traceId: String, val startSpanId: String) :
+    AbstractCoroutineContextElement(Key) {
+    internal companion object Key : CoroutineContext.Key<SagaDeliveryTrace>
+}
+
+suspend fun currentSagaDeliveryTrace(): SagaDeliveryTrace? = currentCoroutineContext()[SagaDeliveryTrace]
 
 /**
  * PostgreSQL serial runtime. Bind to an authoritative writer and a trusted scope; authorize public
@@ -44,15 +57,17 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
         boundary()
         require(serialKey(flow) && serialKey(key) && version > 0)
         val payload = jsonText(input)
+        val trace = currentHttpTrace()
         val receipt = starts.start(flow, key, version, db.serialSagaDigest("neton-serial-saga-start-v1:$payload")) { receipt ->
             val definition = requireNotNull(definitions[flow to version]) { "Unsupported Saga flow/version" }
             require(definition.inputSchema.accepts(input)) { "Saga input schema rejected payload" }
             val saga = Checkpoint(receipt.sagaId, flow, version, 0, SerialSagaState.WAITING, null, null, null, input)
             val first = prepare(saga, definition, 0, SagaStepDirection.FORWARD, emptyList(), now())
             check(execute("""
-                INSERT INTO ns_serial_saga(saga_id,input_json,state,current_invocation)
-                VALUES (CAST(:id AS uuid),:input,'WAITING',:inv)
-            """.trimIndent(), saga.args + mapOf("input" to payload, "inv" to first.ref.invocationId)) == 1L)
+                INSERT INTO ns_serial_saga(saga_id,input_json,state,current_invocation,trace_id,start_span_id)
+                VALUES (CAST(:id AS uuid),:input,'WAITING',:inv,:trace,:span)
+            """.trimIndent(), saga.args + mapOf("input" to payload, "inv" to first.ref.invocationId,
+                "trace" to trace?.traceId, "span" to trace?.spanId)) == 1L)
             insert(first, definition.ordered.first().forward.policy, 0)
         }
         if (status(receipt.sagaId) == null) throw SagaStartConflict()
@@ -134,9 +149,14 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
             // The claim can wait in COMMIT. The persisted lease, not its original duration,
             // authorizes the transport; no database transaction is held during the call.
             val started = TimeSource.Monotonic.markNow()
-            val budget = transportBudget(work) - started.elapsedNow().inWholeMilliseconds
+            val transportState = transportState(work)
+            val budget = (transportState?.long("millis") ?: 0L) - started.elapsedNow().inWholeMilliseconds
             val result = if (budget <= 0) null else withTimeoutOrNull(budget) {
-                if (work.invocation.attempt == 1) transport.dispatch(intent) else transport.query(intent)
+                suspend fun exchange() = if (work.invocation.attempt == 1) transport.dispatch(intent) else transport.query(intent)
+                val state = checkNotNull(transportState)
+                val traceId = state.stringOrNull("trace_id")
+                if (traceId == null) exchange()
+                else withContext(SagaDeliveryTrace(traceId, state.string("start_span_id"))) { exchange() }
             }
             val discarded = writeDb.transaction {
                 if (serialSagaWriterAuthorized(scope, writerEpoch, settling = true)) finish(work, result)
@@ -156,14 +176,15 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
         if (serialSagaWriterAuthorized(scope, writerEpoch)) claim(drainPendingOnly) else null
     }
 
-    private suspend fun transportBudget(call: Work.Call): Long = db.transaction {
-        if (!serialSagaWriterAuthorized(scope, writerEpoch)) return@transaction 0L
+    private suspend fun transportState(call: Work.Call): Row? = db.transaction {
+        if (!serialSagaWriterAuthorized(scope, writerEpoch)) return@transaction null
         fetchAll("""
-            SELECT LEAST(i.lease_until_ms,i.deadline_ms)-floor(extract(epoch FROM clock_timestamp())*1000)::bigint AS millis
+            SELECT LEAST(i.lease_until_ms,i.deadline_ms)-floor(extract(epoch FROM clock_timestamp())*1000)::bigint AS millis,
+                s.trace_id,s.start_span_id
             FROM ns_serial_saga_intent i JOIN ns_serial_saga s ON s.current_invocation=i.invocation_id
             WHERE i.invocation_id=:inv AND i.attempt=:attempt AND i.lease_until_ms IS NOT NULL
               AND i.result_json IS NULL AND NOT i.abandoned AND s.state IN ('WAITING','COMPENSATING')
-        """.trimIndent(), call.invocation.args).singleOrNull()?.long("millis") ?: 0L
+        """.trimIndent(), call.invocation.args).singleOrNull()
     }
 
     /** Run in an application-owned lifecycle. Cancel and join before closing the transport or database.

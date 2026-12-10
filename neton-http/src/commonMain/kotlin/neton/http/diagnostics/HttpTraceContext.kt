@@ -39,6 +39,14 @@ suspend fun HttpClient.requestWithTraceToTrustedPeer(request: HttpClientRequest)
     return withContext(attempt) { request(request.copy(headers = headers)) }
 }
 
+/** Resume correlation from trusted durable metadata, never from a business payload. */
+suspend fun HttpClient.requestWithTraceToTrustedPeer(request: HttpClientRequest,
+    traceId: String, parentSpanId: String): HttpClientResponse {
+    require(traceId.length == 32 && traceId.hex(0, 32, requireNonzero = true))
+    require(parentSpanId.length == 16 && parentSpanId.hex(0, 16, requireNonzero = true))
+    return withContext(HttpTraceContext(traceId, parentSpanId, null)) { requestWithTraceToTrustedPeer(request) }
+}
+
 private val propagationHeaders = listOf("traceparent", "tracestate", "baggage")
 
 internal class HttpTraceIngress(private val trust: (String) -> Boolean) {

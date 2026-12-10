@@ -23,7 +23,8 @@ from saga_recovery_capacity import process_log
 def install(sql):
     for migration in ("V011__serial_saga_runtime.sql", "V012__serial_saga_evidence_recovery.sql",
                       "V013__serial_saga_migration.sql", "V014__serial_saga_retention.sql",
-                      "V015__serial_saga_capacity.sql", "V016__serial_saga_result_conflict.sql"):
+                      "V015__serial_saga_capacity.sql", "V016__serial_saga_result_conflict.sql",
+                      "V017__serial_saga_trace.sql"):
         sql((ROOT / "neton-saga/sql/postgresql" / migration).read_text())
 
 
@@ -63,6 +64,8 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             stack.callback(relay.shutdown)
             control = {"MIGRATION_PEER": f"http://127.0.0.1:{relay.server_port}"}
         traffic, wires, evidence = Counter(), {}, {}
+        delivery_traces = []
+        trace_id = "a" * 32
         order = []
         lock = threading.Lock()
         refund_committed = threading.Event()
@@ -106,6 +109,8 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                     if capacity_pressure and operation == "capture":
                         capture_lanes.append(coordinator("SELECT lane FROM ns_serial_saga_worker_capacity ORDER BY lane;"))
                     with lock:
+                        if migrate:
+                            delivery_traces.append((self.path, operation, dict(self.headers)))
                         key = (self.path, operation)
                         traffic[key] += 1
                         identity = intent["ref"]["invocationId"] if capacity_expiry else operation
@@ -155,6 +160,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             proc, started_port = start(stack, binary, "coordinator", database_uri, token, operator=operator, trace={
                 "SERIAL_SAGA": "1", "STOCK": stock_url, "PAYMENT": payment_url,
                 **({"SERIAL_AUTO": "1"} if auto else {}),
+                **({"SERIAL_PROPAGATE": "1"} if migrate else {}),
                 **({"SERIAL_LEASE_MS": "1000"} if claim_expiry else {}),
                 **(dict(control, MIGRATION_ENDPOINT=json.dumps(endpoint)) if migrate or backup else {}),
             })
@@ -164,8 +170,8 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
 
         proc, port = boot()
 
-        def call(operation, body="", auth=token):
-            return request(port, f"/serial/{operation}", body, auth)
+        def call(operation, body="", auth=token, **headers):
+            return request(port, f"/serial/{operation}", body, auth, **headers)
 
         def progress():
             expect(call("tick"), (200, b"PROGRESSED"))
@@ -318,8 +324,11 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             return
 
         start_wire = json.dumps({"key": "original", "version": 1, "input": "order-7"})
+        trace_headers = {"traceparent": f"00-{trace_id}-{'b' * 16}-01"} if migrate else {}
         with ThreadPoolExecutor(2) as pool:
-            first, second = [job.result(timeout=10) for job in (pool.submit(call, "start", start_wire), pool.submit(call, "start", start_wire))]
+            first, second = [job.result(timeout=10) for job in (
+                pool.submit(call, "start", start_wire, **trace_headers),
+                pool.submit(call, "start", start_wire, **trace_headers))]
         expect(first[0], 200)
         expect(second, first)
         expect(call("start", start_wire.replace("order-7", "other")), (409, b"CONFLICT"))
@@ -431,6 +440,8 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
         expect(coordinator("SELECT lane FROM ns_serial_saga_pending_capacity;"), "NORMAL")
         stop(other_process)
         if migrate:
+            original_trace = coordinator("SELECT trace_id,start_span_id FROM ns_serial_saga;")
+            expect(original_trace.split("|")[0], trace_id)
             ports["source"] = port
         archived = {"sagaId": saga, "commandId": "pre-terminal", "expectedRevision": 0}
         pre_terminal = json.loads(call("archive", json.dumps(archived), operator)[1])
@@ -519,6 +530,11 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             expect(target("SELECT count(*) FROM ns_serial_saga_intent;"), "0")
             expect(target("SELECT count(*) FROM ns_serial_saga_cutover WHERE phase='ACTIVE';"), "0")
             target((ROOT / "neton-saga/sql/postgresql/V016__serial_saga_result_conflict.sql").read_text())
+            target("ALTER TABLE ns_serial_saga DROP COLUMN trace_id, DROP COLUMN start_span_id;")
+            expect(request(target_port, "/serial/move-activate", plan, operator)[0], 500)
+            expect(target("SELECT count(*) FROM ns_serial_saga;"), "0")
+            expect(target("SELECT count(*) FROM ns_serial_saga_cutover WHERE phase='ACTIVE';"), "0")
+            target((ROOT / "neton-saga/sql/postgresql/V017__serial_saga_trace.sql").read_text())
             with unread_post(target_port, "/serial/move-activate", plan, operator):
                 deadline = time.monotonic() + 8
                 while not (activation := target("SELECT receipt_id FROM ns_serial_saga_cutover WHERE phase='ACTIVE';")):
@@ -532,8 +548,9 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             expect(call("management-audit", audit_wire), (401, b"UNAUTHORIZED"))
             expect(call("management-audit", audit_wire, operator),
                    (200, f"{pre_terminal['receiptId']}|pre-terminal|CONFLICT".encode()))
-            expect(call("start", start_wire), first)
+            expect(call("start", start_wire, traceparent=f"00-{'c' * 32}-{'d' * 16}-01"), first)
             coordinator = target
+            expect(coordinator("SELECT trace_id,start_span_id FROM ns_serial_saga;"), original_trace)
             expect(coordinator("SELECT conflicting_result_seen,succeeded FROM ns_serial_saga_intent WHERE operation='reserve';"),
                    "t|t")
         elif not automatic:
@@ -714,6 +731,16 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
         elif takeover:
             print("Serial Saga takeover HTTP PASS: refund committed once; second worker queries; old contradictory reply cannot advance")
         elif migrate:
+            spans = []
+            for _, _, headers in delivery_traces:
+                values = {name.lower(): value for name, value in headers.items()}
+                version, observed, span, flags = values["traceparent"].split("-")
+                expect((version, observed, flags), ("00", trace_id, "00"))
+                expect({"baggage", "tracestate"} & values.keys(), set())
+                spans.append(span)
+            expect(len(spans), sum(traffic.values()))
+            expect(len(set(spans + [original_trace.split("|")[1]])), len(spans) + 1)
+            print("N12-05 Serial Saga trace PASS: persisted start trace, fresh spans, no lineage loss on migration or idempotent replay")
             print("Serial Saga migration HTTP PASS: activation reply lost, old writer fenced, restarted target queries the original capture")
         elif manual:
             print("Serial Saga evidence recovery PASS: unauthorized and stale denied; original receipt and audit survive lost reply and restart")

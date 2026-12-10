@@ -312,7 +312,7 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
             "Serial Saga migration exceeds row bound"
         }
         val fields = parts.joinToString(",") {
-            "'${it.key}',COALESCE((SELECT jsonb_agg(to_jsonb(r) ORDER BY ${it.order}) FROM (${it.rows}) r),'[]'::jsonb)"
+            "'${it.key}',COALESCE((SELECT jsonb_agg(${it.record} ORDER BY ${it.order}) FROM (${it.rows}) r),'[]'::jsonb)"
         }
         val row = fetchAll("""
             SELECT CASE WHEN octet_length(body)<=$MAX_BYTES THEN body END AS snapshot
@@ -339,7 +339,11 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
         const val commands = "SELECT c.* FROM nd_management_command c JOIN ($registry) b ON b.command_scope=c.scope"
         val parts = listOf(
             Part("starts", "ns_saga_start", starts, "r.saga_id"),
-            Part("checkpoints", "ns_serial_saga", "SELECT s.* FROM ns_serial_saga s JOIN ($starts) b USING (saga_id)", "r.saga_id"),
+            Part("checkpoints", "ns_serial_saga", "SELECT s.* FROM ns_serial_saga s JOIN ($starts) b USING (saga_id)",
+                "r.saga_id", """
+                    CASE WHEN to_jsonb(r)->>'trace_id' IS NULL
+                    THEN to_jsonb(r)-ARRAY['trace_id','start_span_id'] ELSE to_jsonb(r) END
+                """.trimIndent()),
             Part("intents", "ns_serial_saga_intent", "SELECT i.* FROM ns_serial_saga_intent i JOIN ($starts) b USING (saga_id)",
                 "r.invocation_id COLLATE \"C\""),
             Part("commandScopes", "ns_serial_saga_command_scope", registry, "r.command_scope COLLATE \"C\""),
@@ -357,4 +361,5 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
     }
 }
 
-private data class Part(val key: String, val table: String, val rows: String, val order: String)
+private data class Part(val key: String, val table: String, val rows: String, val order: String,
+    val record: String = "to_jsonb(r)")

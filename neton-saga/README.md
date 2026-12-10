@@ -82,6 +82,16 @@ authority, route `onDiscardedReply` to the host's diagnostic sink. It runs outsi
 the settlement transaction and reports only a reason, not the reply or any Saga or
 participant identifiers. It does not authorize a write from a stale worker.
 
+Apply V017 to the writer before starting this runtime and to both databases
+before moving a traced scope. A traced start stores only the first committed
+trace ID and local start span, not request headers or identity. A duplicate start
+cannot replace them. A worker exposes this metadata only during the transport
+call via `currentSagaDeliveryTrace()`. For a trusted HTTP peer the host may
+call the explicit persisted-trace overload of `requestWithTraceToTrustedPeer`
+to generate a fresh attempt span. There is no automatic header propagation
+or trace-derived authorization. Metadata is not part of the immutable
+invocation or result, and pre-V017 rows with no trace remain untraced.
+
 V013 supports moving a dedicated scope once between fenced writer epochs.
 Install the same retention schema on both databases, reserve the pinned
 target, then freeze the source. The first eligible freeze publishes the drain
@@ -112,7 +122,7 @@ not the roadmap's full distributed acceptance gate and does not provide
 isolation or exactly-once external execution.
 
 The macOS arm64 PostgreSQL tests require a disposable loopback database named
-`neton_serial_saga_test` with the serial Saga migrations through V016 applied. Set
+`neton_serial_saga_test` with the serial Saga migrations through V017 applied. Set
 `NETON_SERIAL_SAGA_TEST_DB=postgresql://USER:PASSWORD@127.0.0.1:PORT/neton_serial_saga_test`
 and run `./gradlew :neton-saga:macosArm64Test` (use the checkout's configured
 Netonstream source path). The tests create isolated scope IDs and leave their
