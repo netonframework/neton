@@ -15,6 +15,7 @@ import neton.core.config.getEnv
 import neton.core.http.HttpHeaders
 import neton.core.http.HttpStatus
 import neton.database.api.DbContext
+import neton.durable.DurableStoragePaused
 import neton.durable.MigrationBatchConflict
 import neton.durable.MigrationPayloadCopyRejected
 import neton.durable.PayloadCatalog
@@ -239,6 +240,12 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
                             else -> if (catalog.collect(key, ::delete)) "DELETED" else null
                         } } catch (_: PayloadLeaseExpired) { null }
                         catch (_: PayloadReferencePaused) { null }
+                        catch (_: DurableStoragePaused) {
+                            println("PAYLOAD_REFERENCE_STORAGE_PAUSED reason=DISK_FULL")
+                            ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                            ctx.response.text("STORAGE_PAUSED:DISK_FULL")
+                            return@post null
+                        }
                         catch (_: PayloadUploadUnavailable) {
                             ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
                             ctx.response.text("PAYLOAD_UPLOAD_PAUSED")

@@ -29,17 +29,19 @@ internal class PayloadReferenceTransaction(private val db: DbContext, private va
             return block(db)
         }
         check(currentCoroutineContext()[Proof] == null) { "Unexpected payload reference transaction scope" }
-        return db.transaction {
-            check(this === db) { "Payload references require their exact bound DbContext" }
-            val id = checkNotNull(db.transactionIdentity())
-            if (!admit(db)) throw PayloadReferencePaused()
-            val proof = Proof(this@PayloadReferenceTransaction, id)
-            withContext(proof) {
-                proof.owner = checkNotNull(currentCoroutineContext()[Job])
-                try {
-                    block(db)
-                } finally {
-                    proof.owner = null
+        return durableStorageBoundary {
+            db.transaction {
+                check(this === db) { "Payload references require their exact bound DbContext" }
+                val id = checkNotNull(db.transactionIdentity())
+                if (!admit(db)) throw PayloadReferencePaused()
+                val proof = Proof(this@PayloadReferenceTransaction, id)
+                withContext(proof) {
+                    proof.owner = checkNotNull(currentCoroutineContext()[Job])
+                    try {
+                        block(db)
+                    } finally {
+                        proof.owner = null
+                    }
                 }
             }
         }

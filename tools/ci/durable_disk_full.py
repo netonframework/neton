@@ -1,6 +1,6 @@
 """DC-18: real PostgreSQL ENOSPC on an isolated Darwin tablespace.
 
-Run with the durable-dc03 binary and hdiutil, initdb, pg_ctl and psql on PATH.
+Run with the durable-dc03 binary and hdiutil, initdb, pg_ctl, psql, minio and aws on PATH.
 The receiver must map SQLSTATE 53100 to 503 STORAGE_PAUSED:DISK_FULL and
 emit DURABLE_STORAGE_PAUSED reason=DISK_FULL sqlstate=53100.
 No existing database is used.
@@ -20,6 +20,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from contextlib import ExitStack, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -27,6 +28,7 @@ from unittest.mock import patch
 
 from durable_dc03 import ROOT, database, expect, request, start, stop
 from durable_outbox_copy import wait_for
+from durable_payload import minio
 from saga_recovery_capacity import process_log
 
 
@@ -410,6 +412,46 @@ def run_result(binary, mount, tablespace, pg_log, settlement=False, dispatch_sta
         print("DC-18 RESULT disk-full PASS: background pause leaves RECEIVED; same worker commits and confirms once")
 
 
+def run_payload_reference(binary, mount, tablespace, pg_log):
+    with ExitStack() as stack:
+        uri, sql = stack.enter_context(database("payload"))
+        sql((ROOT / "neton-durable/sql/postgresql/V027__payload_io_drain.sql").read_text())
+        config, exists = minio(stack)
+        relation, block = restrict_empty_table(sql, "nd_payload_ref", mount, tablespace)
+        auth = secrets.token_hex(32)
+        service, port = start(stack, binary, "payload", uri, auth, payload=dict(config, IO_DRAIN="1"))
+
+        def call(route, body):
+            return request(port, f"/payload/{route}", body, auth)
+
+        status, body = call("begin", "managed")
+        expect(status, 200)
+        key, token = body.decode().split("|")
+        expect(call("managed-put", f"{key}|{token}|original"), (200, b"STORED"))
+        expect(call("stage", f"{key}|{token}"), (200, b"STAGED"))
+        fill = mount / "dc18-enospc-payload-reference"
+        fill_image(mount, fill, block)
+        offset = pg_log.stat().st_size
+        expect(call("attach", f"{key}|owner"), PAUSED)
+        wait_for(lambda: process_log(service.pid), lambda log: "PAYLOAD_REFERENCE_STORAGE_PAUSED reason=DISK_FULL" in log,
+                 "reference admission explicitly reports actual exhaustion")
+        with pg_log.open("rb") as log:
+            log.seek(offset)
+            errors = log.read().decode(errors="replace")
+        assert any("53100:" in line and relation in line and "No space left on device" in line
+                   for line in errors.splitlines()), errors
+        expect(sql("SELECT state FROM nd_payload WHERE object_key=:'key';", key=key), "STAGED")
+        expect(sql("SELECT count(*) FROM nd_payload_ref;"), "0")
+        expect(exists(key), True)
+        fill.unlink()
+        expect(call("attach", f"{key}|owner"), (200, b"ATTACHED"))
+        expect(call("attach", f"{key}|owner"), (200, b"ATTACHED"))
+        expect(sql("SELECT object_key,owner FROM nd_payload_ref;"), f"{key}|owner")
+        expect(sql("SELECT state FROM nd_payload WHERE object_key=:'key';", key=key), "LIVE")
+        expect(call("read", f"{key}|owner|{uuid.uuid4()}"), (200, b"original"))
+        print("DC-18 payload reference disk-full PASS: no partial attachment; original object and owner recover once")
+
+
 def run_event_dispatch(binary, mount, tablespace, pg_log, settlement=False):
     with ExitStack() as stack:
         sender_uri, sender = stack.enter_context(database("outbox"))
@@ -538,6 +580,7 @@ def run(binary):
                 run_query_poll(binary, mount, tablespace, pg_log)
                 run_event_dispatch(binary, mount, tablespace, pg_log)
                 run_event_dispatch(binary, mount, tablespace, pg_log, settlement=True)
+                run_payload_reference(binary, mount, tablespace, pg_log)
         finally:
             if (work / "pgdata/postmaster.pid").exists():
                 raise RuntimeError(f"scratch PostgreSQL did not stop; preserved fixture at {work}")
