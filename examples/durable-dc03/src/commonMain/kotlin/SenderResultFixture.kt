@@ -5,6 +5,7 @@ import neton.core.http.HttpStatus
 import neton.core.interfaces.RequestEngine
 import neton.durable.AsyncInboxReceipt
 import neton.durable.DeliveryIdentity
+import neton.durable.DurableStoragePaused
 import neton.durable.InboxResultTarget
 import neton.durable.InboxScope
 import neton.durable.InboxTargetResult
@@ -57,6 +58,10 @@ internal fun RequestEngine.senderResultFixture(store: SenderTargetResults, clien
             if (result == SenderResultReconciliation.APPLIED || result == SenderResultReconciliation.ALREADY_APPLIED)
                 ctx.response.text(Json.encodeToString(SenderResultPushAck(1, cmd)), "application/json")
             else ctx.response.text(result.name)
+        } catch (_: DurableStoragePaused) {
+            println("RESULT_SETTLEMENT_PAUSED reason=DISK_FULL")
+            ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+            ctx.response.text("STORAGE_PAUSED:DISK_FULL")
         } catch (_: IllegalArgumentException) {
             ctx.response.status = HttpStatus.BAD_REQUEST
             ctx.response.text("INVALID")
@@ -113,6 +118,10 @@ internal fun RequestEngine.senderResultFixture(store: SenderTargetResults, clien
         } catch (_: OutboxWriterUnavailable) {
             ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
             ctx.response.text("UNKNOWN")
+        } catch (_: DurableStoragePaused) {
+            println("RESULT_OPERATION_PAUSED reason=DISK_FULL")
+            ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+            ctx.response.text("STORAGE_PAUSED:DISK_FULL")
         } catch (_: IllegalArgumentException) {
             ctx.response.status = HttpStatus.BAD_REQUEST
             ctx.response.text("INVALID")

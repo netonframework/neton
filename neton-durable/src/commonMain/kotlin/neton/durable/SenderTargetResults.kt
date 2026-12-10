@@ -219,6 +219,7 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
      * its authoritative Async Inbox with the supplied identity and deadline. It must never deliver.
      * Transport and authorization run outside the transaction. Missing or pending evidence never
      * establishes a terminal or authorizes a resend; storage failure is ambiguous.
+     * [DurableStoragePaused] during settlement is an operational pause, not a terminal observation.
      */
     suspend fun reconcile(operationId: String, targetId: String, access: OutboxReadAccess,
         readTrusted: suspend (InboxResultTarget) -> InboxTargetResult): SenderResultReconciliation {
@@ -244,6 +245,7 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
      * Record trusted push evidence without querying or sending to a peer. The host must
      * authenticate the caller and scope [access] to that receiver; the receipt is not a
      * credential. Only APPLIED and ALREADY_APPLIED confirm a durable terminal.
+     * On [DurableStoragePaused], report a retryable failure without acknowledging the RESULT.
      */
     suspend fun observePushedResult(operationId: String, receipt: AsyncInboxReceipt,
         access: SenderResultPushAccess): SenderResultReconciliation {
@@ -267,7 +269,7 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
         if (!receipt.matchesAsyncInboxResult(expected.identity)) return SenderResultReconciliation.CONFLICT
         if (receipt.state == AsyncInboxState.RECEIVED) return SenderResultReconciliation.NON_TERMINAL
 
-        return uncertain(SenderResultReconciliation.UNKNOWN) {
+        return uncertain(SenderResultReconciliation.UNKNOWN, reportStoragePause = true) {
             bridge.settleEvidence {
                 val targetId = expected.identity.target
                 val id = mapOf("id" to operationId, "target" to targetId)
@@ -348,12 +350,13 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
     private fun boundedKey(value: String) = value.isNotBlank() && value.length <= 128 && '\u0000' !in value &&
         value.encodeToByteArray(throwOnInvalidSequence = true).size <= 128
 
-    private suspend fun <T> uncertain(fallback: T, block: suspend () -> T): T = try {
+    private suspend fun <T> uncertain(fallback: T, reportStoragePause: Boolean = false, block: suspend () -> T): T = try {
         block()
     } catch (cancelled: CancellationException) {
         throw cancelled
-    } catch (_: Exception) {
+    } catch (failure: Exception) {
         currentCoroutineContext().ensureActive()
+        if (reportStoragePause && failure is DurableStoragePaused) throw failure
         fallback
     }
 

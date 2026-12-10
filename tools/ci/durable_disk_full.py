@@ -288,7 +288,7 @@ def run_receiver(binary, work, mount, tablespace, pg_log):
         expect(sql("SELECT count(*) FROM nd_dc03_inbox;"), "1")
 
 
-def run_result(binary, mount, tablespace, pg_log):
+def run_result(binary, mount, tablespace, pg_log, settlement=False):
     with ExitStack() as stack:
         sender_uri, sender = stack.enter_context(database("outbox"))
         receiver_uri, receiver = stack.enter_context(database("receiver"))
@@ -298,14 +298,14 @@ def run_result(binary, mount, tablespace, pg_log):
         receiver("""
             CREATE TABLE receipt_gate(id integer PRIMARY KEY);
             INSERT INTO receipt_gate VALUES (1);
-            ALTER TABLE nd_async_result_outbox SET TABLESPACE dc18_disk;
-            CHECKPOINT;
         """)
-        relation, size, block = receiver("""
-            SELECT pg_relation_filepath('nd_async_result_outbox'),pg_relation_size('nd_async_result_outbox'),
+        restricted, table = (sender, "nd_remote_result") if settlement else (receiver, "nd_async_result_outbox")
+        restricted('ALTER TABLE :"table" SET TABLESPACE dc18_disk;\nCHECKPOINT;', table=table)
+        relation, size, block = restricted("""
+            SELECT pg_relation_filepath(:'table'),pg_relation_size(:'table'),
                 current_setting('block_size');
-        """).split("|")
-        heap = (Path(receiver("SHOW data_directory")) / relation).resolve(strict=True)
+        """, table=table).split("|")
+        heap = (Path(restricted("SHOW data_directory")) / relation).resolve(strict=True)
         assert heap.is_relative_to(tablespace) and heap.stat().st_dev == mount.stat().st_dev
         expect(int(size), 0)
         auth, push = secrets.token_hex(32), secrets.token_hex(32)
@@ -316,7 +316,7 @@ def run_result(binary, mount, tablespace, pg_log):
         with patch.dict(os.environ, {"DC03_RESULT_PEER_LEDGER": "http://127.0.0.1:1",
                                      "DC03_RESULT_PEER_AUDIT": "http://127.0.0.1:1",
                                      "DC03_RESULT_PUSH_TOKEN_LEDGER": push}):
-            _, sender_port = start(stack, binary, "outbox", sender_uri, auth)
+            sender_process, sender_port = start(stack, binary, "outbox", sender_uri, auth)
         plan = json.dumps(dict(key="disk-result", retentionUntil=expiry + 600,
                                targets=[dict(identity=identity, acceptUntil=expiry)]))
         status, operation = request(sender_port, "/outbox/results/register", plan, auth)
@@ -334,13 +334,29 @@ def run_result(binary, mount, tablespace, pg_log):
         status, receipt_body = request(receiver_port, "/async/accept", envelope, auth)
         expect(status, 202)
         receipt = json.loads(receipt_body)["receiptId"]
-        wait_for(lambda: process_log(worker.pid), lambda log: "ASYNC_INBOX_STORAGE_PAUSED reason=DISK_FULL" in log,
-                 "background Inbox reports physical RESULT exhaustion")
+        process, signal = (sender_process, "RESULT_SETTLEMENT_PAUSED") if settlement else (worker, "ASYNC_INBOX_STORAGE_PAUSED")
+        wait_for(lambda: process_log(process.pid), lambda log: f"{signal} reason=DISK_FULL" in log,
+                 "physical RESULT exhaustion is reported by the failing side")
         with pg_log.open("rb") as log:
             log.seek(offset)
             errors = log.read().decode(errors="replace")
         assert any("53100:" in line and relation in line and "No space left on device" in line
                    for line in errors.splitlines()), errors
+        if settlement:
+            expect(receiver("SELECT balance,applies FROM ledger;"), "7|1")
+            pending = receiver("SELECT wire FROM nd_async_result_outbox WHERE receipt_id=:'id';", id=receipt)
+            expect(json.loads(pending)["receipt"]["receiptId"], receipt)
+            expect(request(sender_port, "/outbox/results/observe", pending, push), PAUSED)
+            expect(receiver("SELECT state<>'CONFIRMED',attempts>0 FROM nd_async_result_outbox;"), "t|t")
+            expect(sender("SELECT count(*) FROM nd_remote_result;"), "0")
+            fill.unlink()
+            wait_for(lambda: receiver("SELECT state FROM nd_async_result_outbox;"), lambda state: state == "CONFIRMED",
+                     "automatic replay settles the original RESULT once storage recovers")
+            expect(receiver("SELECT wire FROM nd_async_result_outbox;"), pending)
+            expect(receiver("SELECT balance,applies FROM ledger;"), "7|1")
+            expect(sender("SELECT receipt_id,state FROM nd_remote_result;"), f"{receipt}|SUCCEEDED")
+            print("DC-18 RESULT settlement disk-full PASS: no ACK until durable settlement; original wire only")
+            return
         expect(request(receiver_port, "/async/accept", envelope, auth), (202, receipt_body))
         expect(receiver("SELECT balance,applies FROM ledger;"), "0|0")
         expect(receiver("SELECT count(*) FROM nd_async_result_outbox;"), "0")
@@ -367,6 +383,7 @@ def run(binary):
                     admin("CREATE TABLESPACE " + TABLESPACE + " LOCATION :'path';", path=tablespace)
                 run_receiver(binary, work, mount, tablespace, pg_log)
                 run_result(binary, mount, tablespace, pg_log)
+                run_result(binary, mount, tablespace, pg_log, settlement=True)
         finally:
             if (work / "pgdata/postmaster.pid").exists():
                 raise RuntimeError(f"scratch PostgreSQL did not stop; preserved fixture at {work}")
