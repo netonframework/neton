@@ -4,7 +4,7 @@ A restored sender database does not prove which envelopes were already accepted 
 Keep the restore target unreachable by workers. Convert a trusted PostgreSQL archive to SQL
 without creating or reconnecting to a database. Execute
 `prepare_outbox_restore.sql`, the archive SQL, then `quarantine_restored_outbox.sql` in the same
-`psql --single-transaction -v ON_ERROR_STOP=1 -v restored_resource=RESOURCE -v restored_generation=VALUE`
+`psql --single-transaction -v ON_ERROR_STOP=1 -v restored_database=DATABASE -v restored_resource=RESOURCE -v restored_generation=VALUE`
 invocation against the offline target. Do not use the quarantine script on a live primary.
 The script stops on errors, including a missing transaction, but the command-line
 flag is still required to stop on errors in the archive SQL.
@@ -13,10 +13,12 @@ target offline, investigate the conflicting access, and restart from the archive
 do not retry the seal independently of the restore. The archive SQL itself may
 acquire other locks before the quarantine step.
 
-Reserve `VALUE` for `RESOURCE` from an authority outside the backup and pass both
-values from that same reservation. The resource must match the archive writer.
-This validation does not distinguish two databases with the same writer resource;
-the target must still be offline and independently selected. The generation must be newer than every
+Reserve `VALUE` for `RESOURCE` and the offline target `DATABASE` from an authority
+outside the backup. Pass all three values from that reservation independently of the
+connection URI. Preparation rejects a name mismatch before applying the archive.
+The resource must match the archive writer. The database name check does not
+distinguish clusters with the same database name; independently verify the connection target.
+The generation must be newer than every
 previously issued generation for this resource, not just newer than the archive.
 Record the reservation durably and never reuse it for another restore. The script
 requires a value greater than both the existing target and the archive generation,

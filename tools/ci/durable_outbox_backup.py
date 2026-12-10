@@ -65,6 +65,22 @@ def run(binary):
                         "--file", restore_sql, backup], check=True)
         restore = ["psql", "-Xq", "-v", "ON_ERROR_STOP=1", "-v", "restored_generation=2", "--single-transaction",
                    "-d", restored_uri, "-f", PREPARE, "-f", restore_sql]
+        target_name = restored("SELECT current_database();")
+        absent_target = subprocess.run(restore + ["-v", "restored_resource=outbox-fixture", "-f", QUARANTINE],
+                                       capture_output=True, text=True)
+        assert absent_target.returncode and "Missing restored_database" in absent_target.stderr, absent_target.stderr
+        # The source has the same resource and a lower generation. A name mismatch must
+        # stop before loading the archive, even if both of those checks would succeed.
+        wrong_target = restore.copy()
+        wrong_target[wrong_target.index("-d") + 1] = source_uri
+        rejected = subprocess.run(wrong_target + ["-v", f"restored_database={target_name}",
+                                 "-v", "restored_resource=outbox-fixture", "-f", QUARANTINE],
+                                  capture_output=True, text=True)
+        assert rejected.returncode and "Restored Outbox database does not match reservation" in rejected.stderr, rejected.stderr
+        expect(source("SELECT generation,writable FROM nd_outbox_writer;"), "1|t")
+        expect(source("SELECT delivery_state,attempts,receipt_id FROM nd_outbox;"), "HANDED_OFF|1|" + receipt.decode())
+        print("DC-21 restore target PASS: same resource on the wrong database keeps its writer and receipt")
+        restore += ["-v", f"restored_database={target_name}"]
         restored("UPDATE nd_outbox_writer SET writable=false;")
         for config, reason in (([], "Missing restored_resource psql variable"),
                                (["-v", "restored_resource=another-writer"], "resource does not match reservation")):
@@ -316,8 +332,9 @@ def run(binary):
         subprocess.run(["pg_restore", "--clean", "--if-exists", "--no-owner", "--no-privileges",
                         "--file", sealed_sql, sealed_backup], check=True)
         repeated_uri, repeated = stack.enter_context(database("outbox"))
+        repeated_name = repeated("SELECT current_database();")
         repeat_restore = ["psql", "-Xq", "-v", "ON_ERROR_STOP=1", "-v", "restored_resource=outbox-fixture", "--single-transaction",
-                          "-d", repeated_uri, "-f", PREPARE, "-f", sealed_sql]
+                          "-v", f"restored_database={repeated_name}", "-d", repeated_uri, "-f", PREPARE, "-f", sealed_sql]
         stale = subprocess.run(repeat_restore + ["-v", "restored_generation=2", "-f", QUARANTINE],
                                capture_output=True, text=True)
         assert stale.returncode and "Restored generation must exceed the archive generation" in stale.stderr, stale.stderr
@@ -353,6 +370,7 @@ def run(binary):
         assert standalone.returncode and "can only be used in transaction blocks" in standalone.stderr, standalone.stderr
         expect(repeated("SELECT generation,writable FROM nd_outbox_writer;"), "11|f")
         mismatched = subprocess.run(["psql", "-Xq", "-v", "restored_resource=another-writer",
+                                     "-v", f"restored_database={repeated_name}",
                                      "-v", "restored_generation=12", "--single-transaction",
                                      "-d", repeated_uri, "-f", PREPARE, "-f", QUARANTINE], capture_output=True, text=True)
         assert mismatched.returncode and "resource does not match reservation" in mismatched.stderr, mismatched.stderr
@@ -361,6 +379,7 @@ def run(binary):
         with _hold_fixture_lock(repeated, "LOCK TABLE public.nd_outbox_writer IN ACCESS SHARE MODE; SELECT pg_backend_pid();",
                                 "restored writer reader"):
             contended = subprocess.run(["psql", "-Xq", "-v", "VERBOSITY=verbose",
+                                       "-v", f"restored_database={repeated_name}",
                                        "-v", "restored_resource=outbox-fixture", "-v", "restored_generation=12",
                                        "--single-transaction", "-d", repeated_uri,
                                        "-c", "CREATE TABLE public.fixture_restore_step(marker integer)",

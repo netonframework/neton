@@ -1,6 +1,11 @@
 -- Run before applying the archive in the same psql --single-transaction invocation.
 -- The restore target must be offline throughout.
 \set ON_ERROR_STOP on
+\if :{?restored_database}
+SELECT set_config('neton.restored_outbox_database', :'restored_database', true);
+\else
+DO $$ BEGIN RAISE EXCEPTION 'Missing restored_database psql variable'; END; $$;
+\endif
 \if :{?restored_generation}
 SELECT set_config('neton.restored_writer_generation', :'restored_generation', true);
 \else
@@ -18,6 +23,9 @@ DECLARE
     target_generation bigint;
     target_resource text;
 BEGIN
+    IF current_database() IS DISTINCT FROM current_setting('neton.restored_outbox_database') THEN
+        RAISE EXCEPTION 'Restored Outbox database does not match reservation';
+    END IF;
     IF reserved <= 0 THEN
         RAISE EXCEPTION 'Restored Outbox generation must be positive';
     END IF;

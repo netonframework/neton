@@ -1,7 +1,7 @@
 -- DC-21 explicit quarantine. This is a restore step, not a normal schema migration.
 -- Keep the target isolated from application workers. Run after the preparation
 -- and archive in the same psql --single-transaction -v ON_ERROR_STOP=1 invocation.
--- Pass -v restored_resource=RESOURCE and -v restored_generation=VALUE from the same independent reservation.
+-- Pass restored_database, restored_resource and restored_generation from the same independent reservation.
 -- Use a maintenance role distinct from the application role; the latter must not be
 -- able to remove/disable triggers or replace the restored writer table.
 -- Do not use this step on the live primary. It does not fence a different database.

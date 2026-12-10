@@ -275,6 +275,7 @@ def verify_sender_cutover(binary, restore=False):
             subprocess.run(["pg_restore", "--clean", "--if-exists", "--no-owner", "--no-privileges",
                             "--file", restore_sql, archive], check=True)
             subprocess.run(["psql", "-Xq", "-v", "ON_ERROR_STOP=1", "-v", "restored_generation=2",
+                            "-v", "restored_database=" + tgt("SELECT current_database();"),
                             "-v", "restored_resource=outbox-fixture", "--single-transaction",
                             "-d", target, "-f", PREPARE, "-f", restore_sql, "-f", QUARANTINE], check=True)
             expect(tgt(snapshot_sql), snapshot)

@@ -467,6 +467,7 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
             subprocess.run(["pg_restore", "--clean", "--if-exists", "--no-owner", "--no-privileges",
                             "--file", script, archive], check=True)
             subprocess.run(["psql", "-Xq", "-v", "ON_ERROR_STOP=1", "-v", "restored_generation=2",
+                            "-v", "restored_database=" + restored_sql("SELECT current_database();"),
                             "-v", "restored_resource=outbox-fixture", "--single-transaction",
                             "-d", restored_uri, "-f", PREPARE, "-f", script, "-f", QUARANTINE], check=True)
             expect(restored_sql(snapshot_sql), snapshot)
