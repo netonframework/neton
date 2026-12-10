@@ -16,7 +16,7 @@ from pathlib import Path
 from durable_dc03 import database, expect, hold_outbox_row, hold_table, request, start, stop
 
 
-def migrate_recovery_history(stack, binary, token, send_uri, send_sql, sender, receipts):
+def migrate_recovery_history(stack, binary, token, send_uri, send_sql, sender, receipts, *, saturated=False):
     target_uri, target_sql = stack.enter_context(database("outbox_migration"))
     target_sql("UPDATE nd_outbox_writer SET resource_id='recovery-target',generation=2,writable=false;")
     plan = dict(migration="recovery-copy", sourceResource="recovery-source", sourceEpoch=1,
@@ -41,35 +41,63 @@ def migrate_recovery_history(stack, binary, token, send_uri, send_sql, sender, r
         config = {"RESOURCE": resource}
         if peer is not None:
             config["PEER"] = f"http://127.0.0.1:{peer}"
-        return start(stack, binary, "migration", uri, token, cutover=config)[1]
+        return start(stack, binary, "migration", uri, token, cutover=config)
 
-    reservation = launch(target_uri, plan["targetResource"])
-    origin = launch(send_uri, plan["sourceResource"], reservation)
-    importer = launch(target_uri, plan["targetResource"], origin)
+    _, reservation = launch(target_uri, plan["targetResource"])
+    _, origin = launch(send_uri, plan["sourceResource"], reservation)
+    importer_process, importer = launch(target_uri, plan["targetResource"], origin)
 
     def cutover(port, op, body):
         return request(port, f"/migration/cutover/{op}", json.dumps(body), token)
 
     last = None
-    for index, size in enumerate((2, 1)):
+    cursor = 0
+    sizes = [16] * 512 if saturated else [2, 1]
+    for index, size in enumerate(sizes):
         status, wire = request(sender, "/outbox/export", json.dumps(dict(after=last, limit=size)), token)
         expect(status, 200)
         page = json.loads(wire)
         rows = json.loads(page["rows"])
         expect(len(rows), size)
         expect(page.get("after"), last)
-        if index == 0:
+        if saturated:
+            expected_fields = {"submission", "message"} if cursor < 4096 else {"recovery"}
+            expect([set(row) for row in rows], [expected_fields] * size)
+        elif index == 0:
             expect([set(row) for row in rows], [{"submission", "message"}, {"recovery"}])
         else:
             expect([set(row) for row in rows], [{"recovery"}])
-        expect(page["last"], "r:" + rows[-1]["recovery"]["receipt_id"])
-        cursor = 0 if index == 0 else 2
+        tail = rows[-1]
+        expect(page["last"], "r:" + tail["recovery"]["receipt_id"] if "recovery" in tail else tail["message"]["message_id"])
         batch = dict(plan=plan, token=controller, id=f"history-page-{index}", expectedVersion=index,
                      cursor=cursor, nextCursor=cursor + size, page=page)
+        if saturated and index == len(sizes) - 1:
+            connection = http.client.HTTPConnection("127.0.0.1", importer, timeout=10)
+            try:
+                connection.request("POST", "/migration/cutover/copy-outbox", json.dumps(batch), {
+                    "Authorization": "Bearer " + token, "Content-Type": "application/json", "Connection": "close",
+                })
+                deadline = time.monotonic() + 10
+                while target_sql("SELECT cursor_pos,manifest_version FROM nd_migration_control "
+                                 "WHERE migration_id='recovery-copy';") != f"{cursor + size}|{index + 1}":
+                    if time.monotonic() >= deadline:
+                        response = connection.getresponse()
+                        raise AssertionError(f"last batch did not commit: HTTP {response.status} {response.read()!r}")
+                    time.sleep(.03)
+                importer_process.kill()
+                importer_process.wait(timeout=5)
+            finally:
+                connection.close()
+            importer_process, importer = launch(target_uri, plan["targetResource"], origin)
         status, first = cutover(importer, "copy-outbox", batch)
         expect(status, 200)
-        expect(cutover(importer, "copy-outbox", batch), (200, first))
+        if not saturated or index == len(sizes) - 1:
+            expect(cutover(importer, "copy-outbox", batch), (200, first))
+        if saturated and index == len(sizes) - 1:
+            expect(json.loads(first)["receiptId"], target_sql(
+                "SELECT receipt_id::text FROM nd_migration_batch WHERE batch_id=:'id';", id=batch["id"]))
         last = page["last"]
+        cursor += size
     expect(request(sender, "/outbox/export", json.dumps(dict(after=last, limit=1)), token), (404, b"NOT_FOUND"))
 
     def history(sql):
@@ -79,7 +107,7 @@ def migrate_recovery_history(stack, binary, token, send_uri, send_sql, sender, r
 
     frozen_history = history(send_sql)
     expect(history(target_sql), frozen_history)
-    expect(target_sql("SELECT count(*) FROM nd_management_command;"), "2")
+    expect(target_sql("SELECT count(*) FROM nd_management_command;"), "4096" if saturated else "2")
     _, target = start(stack, binary, "outbox", target_uri, token, outbox_drain=True,
                       outbox_binding=(plan["targetResource"], plan["targetEpoch"]))
     expect(request(target, "/outbox/recover", receipts[0][0], token), (503, b"UNKNOWN"))
@@ -87,7 +115,7 @@ def migrate_recovery_history(stack, binary, token, send_uri, send_sql, sender, r
     control = dict(plan=plan, token=controller, version=0, digest=digest.decode())
     expect(cutover(origin, "verify", control), (200, b"VERIFIED"))
     expect(cutover(origin, "retire-outbox", control)[0], 200)
-    control["version"] = 2
+    control["version"] = len(sizes)
     expect(cutover(importer, "verify", control), (200, b"VERIFIED"))
     target_sql("UPDATE nd_management_audit SET decided_at=decided_at+interval '1 second';")
     expect(cutover(importer, "activate-outbox", control), (409, b"CONFLICT"))
@@ -101,7 +129,16 @@ def migrate_recovery_history(stack, binary, token, send_uri, send_sql, sender, r
         expect(request(target, "/outbox/recover-denied", command, token), (403, b"DENIED"))
         expect(request(sender, "/outbox/recover", command, token), (503, b"UNKNOWN"))
     expect(history(target_sql), frozen_history)
-    expect(target_sql("SELECT delivery_state,attempts,replay_limit FROM nd_outbox;"), "HANDED_OFF|3|4")
+    if saturated:
+        original_id = json.loads(receipts[0][0])["operationId"]
+        expect(target_sql("SELECT delivery_state,attempts,replay_limit FROM nd_outbox WHERE operation_id=:'id';",
+                          id=original_id), "READY|1|2")
+        expect(target_sql("SELECT (SELECT count(*) FROM nd_outbox),(SELECT count(*) FROM nd_outbox_recovery_history);"),
+               "4096|4096")
+        expect(send_sql("SELECT writable FROM nd_outbox_writer;"), "f")
+        print("DC-18/DC-39/DC-50 Outbox migration PASS: 8192 records, lost final response, original audit after activation")
+    else:
+        expect(target_sql("SELECT delivery_state,attempts,replay_limit FROM nd_outbox;"), "HANDED_OFF|3|4")
 
 
 def run_case(binary, manual_first):
@@ -550,10 +587,12 @@ def expired_delivery_window(binary):
 
 def independent_recovery_capacity(binary):
     with ExitStack() as stack:
-        uri, sql = stack.enter_context(database("outbox"))
+        uri, sql = stack.enter_context(database("outbox_migration"))
         token = secrets.token_hex(32)
-        first, a = start(stack, binary, "outbox", uri, token, outbox_drain=True)
-        second, b = start(stack, binary, "outbox", uri, token, outbox_drain=True)
+        binding = ("recovery-source", 1)
+        sql("UPDATE nd_outbox_writer SET resource_id='recovery-source';")
+        first, a = start(stack, binary, "outbox", uri, token, outbox_drain=True, outbox_binding=binding)
+        second, b = start(stack, binary, "outbox", uri, token, outbox_drain=True, outbox_binding=binding)
         deadline = int(sql("SELECT extract(epoch FROM clock_timestamp())::bigint+600;"))
         status, operation = request(a, "/outbox/submit", json.dumps(
             dict(key="original", payload="7", deadline=deadline)), token)
@@ -602,7 +641,7 @@ def independent_recovery_capacity(binary):
                    id=operation.decode()), "READY|2")
         stop(first)
         stop(second)
-        _, reopened = start(stack, binary, "outbox", uri, token, outbox_drain=True)
+        _, reopened = start(stack, binary, "outbox", uri, token, outbox_drain=True, outbox_binding=binding)
         for route in ("recover", "recover-status"):
             expect(request(reopened, f"/outbox/{route}", commands[winner], token), outcomes[winner])
         expect(request(reopened, "/outbox/recover", commands[1 - winner], token), (409, b"ADMISSION_REJECTED"))
@@ -614,6 +653,8 @@ def independent_recovery_capacity(binary):
         expect(sql("SELECT (SELECT count(*) FROM nd_outbox),(SELECT count(*) FROM nd_outbox_recovery_history);"),
                "4096|4096")
         print("DC-18/DC-39 Outbox capacity PASS: independent last recovery slot, original receipt survives restart, full snapshot verifies")
+        migrate_recovery_history(stack, binary, token, uri, sql, reopened,
+                                 [(commands[winner], outcomes[winner][1])], saturated=True)
 
 
 def run(binary):
