@@ -15,6 +15,11 @@ does not make receipt or state changes atomic across targets. This is
 `EVENT/NONE`: handoff is not a business result, and the sender does not wait
 for one. `SenderTargetResults` is a separate, query-only profile.
 
+Each EVENT lease is bounded by the original acceptance deadline. If an ACK
+cannot settle under that lease, the worker does not mark delivery confirmed.
+Within retention, independent evidence from the original authenticated
+recipient can still reconcile the original receipt without another send.
+
 Apply V029 before deploying binaries that use the updated Outbox dispatcher or
 copy code. Before enabling fan-out, upgrade all dispatchers and maintenance
 controllers; do not use downgrade or mixed-version migration for a database

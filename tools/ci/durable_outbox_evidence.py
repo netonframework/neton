@@ -14,6 +14,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from durable_dc03 import database, expect, hold_outbox_row, hold_table, request, start, stop
+from durable_outbox_drain import hold_receipt
+from durable_outbox_copy import wait_for
 
 
 def migrate_recovery_history(stack, binary, token, send_uri, send_sql, sender, receipts, *, saturated=False):
@@ -322,6 +324,41 @@ def expiry_between_claim_and_send(binary):
             time.sleep(.025)
         expect(ledger("SELECT balance,applies FROM ledger;"), "0|0")
         print("DC-17 Outbox PASS: a claim crossing the send deadline clears its owned lease without confirming delivery")
+
+
+def ack_waits_past_acceptance_deadline(binary):
+    with ExitStack() as stack:
+        uri, sql = stack.enter_context(database("outbox"))
+        receiver_uri, ledger = stack.enter_context(database("receiver"))
+        auth = secrets.token_hex(32)
+        _, receiver = start(stack, binary, "receiver", receiver_uri, auth)
+        sends = []
+        proxy, committed, release = hold_receipt(stack, receiver, ledger, auth, envelopes=sends)
+        stack.callback(release.set)
+        _, sender = start(stack, binary, "outbox", uri, auth, proxy, outbox_drain=True, outbox_lookup_port=receiver)
+        deadline = int(sql("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint+5;"))
+        status, operation = request(sender, "/outbox/submit", json.dumps(
+            dict(key="handoff-cutoff", payload="7", deadline=deadline, retentionDeadline=deadline+600)), auth)
+        expect(status, 200)
+        receipt = committed.result(timeout=8)
+        with hold_outbox_row(sql, operation.decode()) as blocked:
+            # Release close enough to the cutoff that the receiver's ACK reaches the local
+            # settlement, but the row wait does not trip its independent two-second lock timeout.
+            sql("SELECT pg_sleep_until(to_timestamp(accept_until)-interval '1200 milliseconds') FROM nd_outbox;")
+            release.set()
+            blocked(1)
+            expect(sql("SELECT to_timestamp(accept_until)>clock_timestamp() FROM nd_outbox;"), "t")
+            sql("SELECT pg_sleep_until(to_timestamp(accept_until)+interval '1 millisecond') FROM nd_outbox;")
+        state_sql = "SELECT delivery_state,attempts,receipt_id,lease_token IS NULL,evidence_applied FROM nd_outbox;"
+        wait_for(lambda: sql(state_sql), lambda state: state == "QUARANTINED|1||t|f",
+                 "an expired ACK must not confirm the local delivery")
+        proof = json.dumps(dict(operationId=operation.decode()))
+        expect(request(sender, "/outbox/reconcile", proof, auth), (200, b"APPLIED"))
+        expect(request(sender, "/outbox/reconcile", proof, auth), (200, b"ALREADY_APPLIED"))
+        expect(sql(state_sql), f"HANDED_OFF|1|{receipt['receiptId']}|t|t")
+        expect(len(sends), 1)
+        expect(ledger("SELECT balance,applies FROM ledger;"), "7|1")
+        print("DC-05/DC-17 EVENT cutoff PASS: expired ACK cannot settle; independent evidence confirms once without replay")
 
 
 def expired_delivery_window(binary):
@@ -659,6 +696,7 @@ def independent_recovery_capacity(binary):
 
 def run(binary):
     expiry_between_claim_and_send(binary)
+    ack_waits_past_acceptance_deadline(binary)
     run_case(binary, manual_first=True)
     run_case(binary, manual_first=False)
     expired_delivery_window(binary)

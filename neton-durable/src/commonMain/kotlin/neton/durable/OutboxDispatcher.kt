@@ -147,7 +147,8 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
         execute("""
             WITH expired AS (
                 SELECT message_id FROM nd_outbox WHERE
-                ((delivery_state IN ('READY','RETRY_WAIT')) OR (delivery_state='LEASED' AND lease_until <= clock_timestamp()))
+                ((delivery_state IN ('READY','RETRY_WAIT')) OR (delivery_state='LEASED'
+                  AND LEAST(lease_until,to_timestamp(accept_until))<=clock_timestamp()))
                 AND (attempts >= CASE WHEN replay_limit>0 THEN replay_limit ELSE :attempts END
                     OR accept_until <= extract(epoch FROM clock_timestamp()))
                 ORDER BY next_attempt_at,message_id LIMIT 64 FOR UPDATE SKIP LOCKED
@@ -155,7 +156,10 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
                 last_outcome=CASE WHEN o.attempts=0 THEN 'EXPIRED_UNSENT' ELSE 'UNCONFIRMED' END
             FROM expired WHERE o.message_id=expired.message_id
         """.trimIndent(), mapOf("attempts" to maxAttempts))
-        if (fetchAll("SELECT count(*) AS n FROM nd_outbox WHERE delivery_state='LEASED' AND lease_until>clock_timestamp()")
+        if (fetchAll("""
+            SELECT count(*) AS n FROM nd_outbox WHERE delivery_state='LEASED'
+              AND LEAST(lease_until,to_timestamp(accept_until))>clock_timestamp()
+        """.trimIndent())
             .single().long("n") >= limit) return@transaction null
         val row = fetchAll("""
             WITH dispatcher AS MATERIALIZED (SELECT set_config('neton.outbox_fanout_dispatch','1',true)), due AS (
@@ -165,7 +169,8 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
                     OR (delivery_state='LEASED' AND lease_until <= clock_timestamp()))
                 ORDER BY next_attempt_at,message_id LIMIT 1 FOR UPDATE SKIP LOCKED
             ) UPDATE nd_outbox o SET delivery_state='LEASED', lease_token=gen_random_uuid(),
-                lease_until=clock_timestamp()+CAST(:lease AS bigint)*interval '1 millisecond', attempts=o.attempts+1
+                lease_until=LEAST(clock_timestamp()+CAST(:lease AS bigint)*interval '1 millisecond',
+                    to_timestamp(o.accept_until)), attempts=o.attempts+1
             FROM due CROSS JOIN dispatcher WHERE o.message_id=due.message_id RETURNING o.namespace,o.tenant,o.caller_scope,o.target_id,
               o.message_id::text AS message_id,coalesce(o.fanout_invocation_id,o.operation_id)::text AS wire_invocation_id,
               o.destination,o.subscription_version,
@@ -189,7 +194,7 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
               AND o.message_id=CAST(:message AS uuid) AND o.lease_token=CAST(:token AS uuid)
         """.trimIndent(), binding + key).singleOrNull()?.long("millis") ?: return true
         val permitted = (budget - beforeAuthorization.elapsedNow().inWholeMilliseconds).coerceAtMost(sendMillis)
-        // A claim can cross the send cutoff before I/O starts. Still settle the owned lease below.
+        // A claim can cross the send cutoff before I/O starts. The sweep handles expired claims.
         val ack = if (permitted <= 0) null else withTimeoutOrNull(permitted) {
             val trace = claim.trace
             if (trace == null) transport.deliver(claim.event)
@@ -217,7 +222,8 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
                         ELSE 'RETRY_WAIT' END,
                     next_attempt_at=clock_timestamp()+CAST(:delay AS bigint)*interval '1 millisecond',
                     last_outcome=CASE WHEN CAST(:receipt AS text) IS NULL THEN 'UNCONFIRMED' ELSE NULL END
-                WHERE message_id=CAST(:message AS uuid) AND lease_token=CAST(:token AS uuid) AND lease_until>clock_timestamp()
+                WHERE message_id=CAST(:message AS uuid) AND lease_token=CAST(:token AS uuid)
+                  AND LEAST(lease_until,to_timestamp(accept_until))>clock_timestamp()
                   AND EXISTS (SELECT 1 FROM nd_outbox_writer WHERE singleton AND
                     (drain_deadline IS NULL OR drain_deadline>clock_timestamp()))
             """.trimIndent(), key + mapOf("receipt" to receiptId, "attempts" to maxAttempts, "delay" to jitter))
