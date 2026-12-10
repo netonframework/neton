@@ -338,6 +338,47 @@ def run(binary):
         expect(checkpoint(), "3|3|3|3|3")
         print("DC-21/DC-53 PASS: a sealed PostgreSQL backup cannot return an authoritative migration receipt or start a copy")
 
+        capacity_target, capacity_sql = stack.enter_context(database("migration"))
+        capacity_sql((ROOT / "examples/durable-dc03/sql/payload.sql").read_text())
+        capacity_sql("""
+            INSERT INTO nd_payload(tenant,upload_until,retain_until,upload_phase)
+            SELECT 'migration-target',now()+interval '1 hour',now()+interval '1 hour','UNCLAIMED'
+            FROM generate_series(1,100);
+        """)
+        _, capacity_port = start(stack, binary, "payload", source_uri, auth, payload=dict(config, TARGET_DB=capacity_target))
+        original = inputs()
+        paused = (503, b"PAYLOAD_UPLOAD_PAUSED")
+
+        def capacity_call(op, body=""):
+            return request(capacity_port, "/external-payload/" + op, body, auth)
+
+        with hold_table(source_sql, "payload_read_gate"):
+            expect(capacity_call("copy", original), paused)
+        expect(source_sql("SELECT count(*) FROM nd_payload_reader;"), "0")
+        freed = capacity_sql("""
+            UPDATE nd_payload SET upload_until=now(),retain_until=now()
+            WHERE object_key=(SELECT object_key FROM nd_payload ORDER BY object_key LIMIT 1) RETURNING object_key;
+        """)
+        expect(capacity_call("collect"), (200, b"1"))
+        expect(target_exists(freed), False)
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with hold_table(source_sql, "payload_read_gate") as reading:
+                pending = pool.submit(capacity_call, "copy", original)
+                reading(1)
+                expect(capacity_sql("SELECT count(*) FROM nd_payload WHERE upload_phase='UNCLAIMED' AND NOT cleanup_final;"), "100")
+                expect(capacity_call("copy", inputs(batch="competing")), paused)
+                expect(capacity_sql("SELECT count(*) FROM nd_migration_batch;"), "0")
+            status, raw = pending.result()
+        expect(status, 200)
+        expect(capacity_call("copy", original), (200, raw))
+        winning = json.loads(raw)["bindings"][0]["objectKey"]
+        expect(target_exists(winning), True)
+        expect(capacity_sql("SELECT count(*) FROM nd_payload_ref WHERE object_key=:'key';", key=winning), "1")
+        expect(capacity_sql("SELECT count(*) FROM nd_migration_batch;"), "1")
+        expect(capacity_sql("SELECT count(*) FROM nd_payload WHERE upload_phase='UNCLAIMED' AND NOT cleanup_final;"), "99")
+        print("DC-18/DC-51 PASS: a durable target slot precedes source I/O; capacity recovery uses the original batch")
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)

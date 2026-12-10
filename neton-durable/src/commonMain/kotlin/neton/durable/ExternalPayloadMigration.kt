@@ -1,5 +1,6 @@
 package neton.durable
 
+import kotlinx.coroutines.CancellationException
 import neton.database.api.DbContext
 
 /** Authorized source identity and immutable byte metadata from the migration manifest. */
@@ -45,18 +46,32 @@ class ExternalPayloadMigration(
         require(uuid.matches(readerToken))
         target.outsideTransaction()
         val size = payload.sizeBytes.toInt()
-        val bytes = source.readLeased(payload.objectKey, payload.owner, readerToken, 8_000, 8_000) { key, digest, lease ->
-            if (digest != payload.digest) throw MigrationPayloadCopyRejected("Source catalog digest mismatch")
-            lease.checkLive()
-            readSource(key, size, lease).also {
-                lease.checkLive()
-                if (it.size != size || sha256(it) != digest)
-                    throw MigrationPayloadCopyRejected("Source byte verification failed")
-            }
-        } ?: throw MigrationPayloadCopyRejected("Source read lease unavailable")
-
         val upload = target.begin(60_000, 60_000, managed = true)
-        if (upload.key == payload.objectKey) throw MigrationPayloadCopyRejected("Target key is not independent")
+        val bytes = try {
+            if (upload.key == payload.objectKey) throw MigrationPayloadCopyRejected("Target key is not independent")
+            source.readLeased(payload.objectKey, payload.owner, readerToken, 8_000, 8_000) { key, digest, lease ->
+                if (digest != payload.digest) throw MigrationPayloadCopyRejected("Source catalog digest mismatch")
+                lease.checkLive()
+                readSource(key, size, lease).also {
+                    lease.checkLive()
+                    if (it.size != size || sha256(it) != digest)
+                        throw MigrationPayloadCopyRejected("Source byte verification failed")
+                }
+            } ?: throw MigrationPayloadCopyRejected("Source read lease unavailable")
+        } catch (cancelled: CancellationException) {
+            // The process may already be stopping. The bounded reservation is still reclaimable.
+            throw cancelled
+        } catch (failure: Exception) {
+            try {
+                target.discardUnclaimed(upload)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (cleanupFailure: Exception) {
+                failure.addSuppressed(cleanupFailure)
+            }
+            throw failure
+        }
+
         if (!target.uploadOnce(upload) { key -> putTargetOnce(key, bytes) })
             throw MigrationPayloadCopyRejected("Target upload unavailable")
         val stored = readTarget(upload.key, size)

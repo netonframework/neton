@@ -53,3 +53,7 @@ copy. It checks the original target for a matching committed receipt before
 reading objects. Concurrent misses can create separate staged attempts;
 only the first committed batch binds an object. A quarantined restore cannot
 serve an authoritative receipt or start a copy through this entry point.
+New attempts reserve target cleanup capacity before acquiring a source
+read lease. A rejected source read releases only the internal, unclaimed
+reservation; a process loss leaves it eligible for the ordinary janitor.
+After PUT admission, preserve the existing unknown-outcome cleanup contract.

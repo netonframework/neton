@@ -234,6 +234,19 @@ class PayloadCatalog private constructor(
         """.trimIndent())
     }
 
+    /** Only the internal owner of a never-published reservation may abandon it before claiming I/O. */
+    internal suspend fun discardUnclaimed(upload: PayloadUpload) {
+        outsideTransaction()
+        check(ioDrain == null)
+        storageTransaction {
+            execute("SET LOCAL statement_timeout='5s'")
+            execute("""
+                DELETE FROM nd_payload WHERE $predicate AND upload_token=CAST(:token AS uuid)
+                  AND upload_phase='UNCLAIMED' AND state='UPLOADING'
+            """.trimIndent(), key(upload.key) + ("token" to upload.token))
+        }
+    }
+
     /** Call only after verifying the immutable stored bytes against the supplied digest. */
     suspend fun stageExternal(owner: String, upload: PayloadUpload, digest: String): Boolean {
         outsideTransaction()
