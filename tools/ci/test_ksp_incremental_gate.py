@@ -1,10 +1,13 @@
 import hashlib
 import json
+import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-from ksp_incremental_gate import inspect_generated, snapshot
+from ksp_incremental_gate import build_command, inspect_generated, snapshot
 
 
 class GeneratedContractTest(unittest.TestCase):
@@ -82,6 +85,41 @@ class GeneratedContractTest(unittest.TestCase):
         file.unlink()
         self.manifest([])
         inspect_generated(self.root, "delete")
+
+
+class DependencyThrottleTest(unittest.TestCase):
+    def test_incremental_stages_do_not_invoke_retry(self):
+        command = ["gradle"]
+        for stage in ("no-op", "add", "modify", "delete"):
+            self.assertIs(build_command(command, Path("source"), Path("out"), stage), command)
+
+    @unittest.skipIf(os.name == "nt", "POSIX shell retry")
+    def test_only_pre_task_central_throttling_retries_clean(self):
+        root = Path(__file__).resolve().parents[2]
+        with tempfile.TemporaryDirectory() as temporary:
+            out = Path(temporary)
+            sleep = out / "sleep"
+            sleep.write_text("#!/bin/sh\nexit 0\n")
+            sleep.chmod(0o700)
+            env = dict(os.environ, PATH=str(out) + os.pathsep + os.environ["PATH"], NETON_CENTRAL_MAX_ATTEMPTS="2")
+            retryable = "Could not resolve all dependencies\nCould not GET 'https://repo.maven.apache.org/maven2/probe.pom'. Received status code 429 from server"
+            for suffix in ("", "\n> Task :examples:ksp-incremental:kspKotlinLinuxArm64", "\nwrong repository"):
+                with self.subTest(suffix=suffix):
+                    counter = out / "attempts"
+                    counter.unlink(missing_ok=True)
+                    message = retryable if not suffix.endswith("repository") else retryable.replace("repo.maven.apache.org", "other.example")
+                    code = ("from pathlib import Path\nimport sys\n"
+                            "counter = Path(sys.argv[1])\n"
+                            "if not counter.exists():\n"
+                            "    counter.touch()\n"
+                            "    print(sys.argv[2])\n"
+                            "    sys.exit(7)\n"
+                            "print('second invocation')\n")
+                    command = [sys.executable, "-c", code, str(counter), message + suffix]
+                    result = subprocess.run(build_command(command, root, out, "clean"),
+                                            capture_output=True, text=True, env=env, timeout=10)
+                    self.assertEqual(result.returncode, 7 if suffix else 0, result.stdout + result.stderr)
+                    self.assertEqual("second invocation" in result.stdout, not suffix)
 
 
 if __name__ == "__main__":

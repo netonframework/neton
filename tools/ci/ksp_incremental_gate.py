@@ -24,6 +24,13 @@ def snapshot(directory):
             for p in sorted(directory.rglob("*.kt"))}
 
 
+def build_command(command, root, out, stage):
+    # Never replay a stage whose output must be compared to the immediately preceding state.
+    if os.name != "nt" and stage == "clean":
+        return ["bash", str(root / "tools/ci/retry-gradle-central.sh"), str(out / "clean-central"), *command]
+    return command
+
+
 def inspect_generated(directory, stage):
     files = list(directory.rglob("*.kt"))
     require(any(p.name == "AnchorTable.kt" for p in files), "Anchor table was not generated")
@@ -173,7 +180,8 @@ fun compiledTransient() = TransientTable.toString()
                 entity.unlink()
                 controller.unlink()
             with (out / f"{stage}.log").open("w") as log:
-                result = subprocess.run(command, cwd=root, stdout=log, stderr=subprocess.STDOUT, timeout=1800)
+                result = subprocess.run(build_command(command, root, out, stage), cwd=root,
+                                        stdout=log, stderr=subprocess.STDOUT, timeout=1800)
             require(result.returncode == 0, f"{stage}: Native build failed; see retained log")
             inspect_generated(generated, stage)
             current = snapshot(generated)
