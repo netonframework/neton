@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+binary=${1:?native durable fixture required}
+log=${2:?evidence log path required}
+test -x "$binary"
+
+{
+    minio --version
+    aws --version
+    psql --version
+    python3 -B -u tools/ci/durable_payload_drain.py "$binary"
+    python3 -B -u tools/ci/durable_external_payload_migration.py "$binary"
+    python3 -B -u tools/ci/durable_payload_joint_drain.py "$binary" --with-saga
+} 2>&1 | tee "$log"
+
+grep -Fq 'DC-41 external profile exclusion PASS:' "$log"
+grep -Fq 'DC-44 PASS: controller killed before PUT returned' "$log"
+grep -Fq 'DC-21/DC-33/DC-51 PASS:' "$log"
+grep -Fq 'DC-39/DC-41 joint Saga PASS:' "$log"

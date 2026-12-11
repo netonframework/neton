@@ -463,6 +463,19 @@ jobs:
           distribution: temurin
           java-version: "17"
           cache: gradle
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version: "1.24.8"
+          cache: false
+      - name: Build pinned MinIO for disposable object-store contracts
+        shell: bash
+        env:
+          GOTOOLCHAIN: local
+          GOSUMDB: sum.golang.org
+        run: |
+          export GOBIN="$RUNNER_TEMP/durable-object-tools"
+          go install github.com/minio/minio@v0.0.0-20251015172955-9e49d5e7a648
+          printf '%s\n' "$GOBIN" >> "$GITHUB_PATH"
       - name: Durable HTTP crash and receipt contracts
         shell: bash
         env:
@@ -514,12 +527,24 @@ jobs:
             --native-tests neton-saga/build/bin/linuxX64/debugTest/test.kexe
           python3 tools/ci/durable_saga.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
           python3 -B tools/ci/cqrs_projection_contract.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
+      - name: Real PostgreSQL and MinIO Durable joint cutover (required)
+        shell: bash
+        env:
+          PGUSER: neton_gate
+          PGPASSWORD: disposable_gate_only
+          PGPORT: "16439"
+        run: |
+          bash tools/ci/run-durable-object-contracts.sh \
+            examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe \
+            "$RUNNER_TEMP/durable-object-contracts.log"
       - name: Retain Durable build logs
         if: always()
         uses: actions/upload-artifact@v7.0.2
         with:
           name: durable-gradle-${{ github.sha }}
-          path: ${{ runner.temp }}/durable-gradle-*.log
+          path: |
+            ${{ runner.temp }}/durable-gradle-*.log
+            ${{ runner.temp }}/durable-object-contracts.log
           if-no-files-found: error
 
   redis-contracts:
