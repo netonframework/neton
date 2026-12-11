@@ -43,7 +43,7 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
 
     /**
      * Bind one dedicated Async Inbox scope to a trusted sender operation and deadline.
-     * New canonical acceptances reserve RESULT capacity and pin this operation and deadline (V044 required).
+     * Apply V044 and V045 before enabling this sink. New canonical acceptances reserve capacity and pin the RESULT binding.
      * If Neton HTTP trace context is enabled, the canonical receipt records its first trace (V037 required).
      * Drain legacy pending work before enabling this sink; unbound receipts cannot be implicitly rebound.
      */

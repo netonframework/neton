@@ -36,6 +36,7 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
         failure_schema = (ROOT / "neton-durable/sql/postgresql/V033__async_result_failure.sql").read_text()
         trace_schema = (ROOT / "neton-durable/sql/postgresql/V037__callback_inbox_trace.sql").read_text()
         binding_schema = (ROOT / "neton-durable/sql/postgresql/V044__async_inbox_result_binding.sql").read_text()
+        terminal_fence = (ROOT / "neton-durable/sql/postgresql/V045__async_inbox_result_terminal_fence.sql").read_text()
         for sql in ((receiver_sql, target_sql) if migrate else (receiver_sql,)):
             sql((ROOT / "neton-durable/sql/postgresql/V032__async_result_outbox.sql").read_text())
             sql("CREATE TABLE receipt_gate(id integer PRIMARY KEY); INSERT INTO receipt_gate VALUES (1);")
@@ -43,6 +44,7 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
         receiver_sql(trace_schema)
         if reserved_sink:
             receiver_sql(binding_schema)
+            receiver_sql(terminal_fence)
         token, push_token, status_token = (secrets.token_hex(32) for _ in range(3))
         with patch.dict("os.environ", {
             "DC03_RESULT_PEER_LEDGER": "http://127.0.0.1:1",
@@ -138,17 +140,17 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
         stack.callback(timeout_reply.set)
         stack.callback(second_ack.set)
 
-        def boot(uri=receiver_db, changed_binding=False):
+        def boot(uri=receiver_db, changed_binding=False, legacy_sink=False):
             with patch.dict("os.environ", {
                 "DC03_ASYNC_RESULT_URL": f"http://127.0.0.1:{relay.server_port}/result",
                 "DC03_ASYNC_RESULT_TOKEN": push_token,
                 "DC03_ASYNC_RESULT_OPERATION": str(uuid.uuid4()) if changed_binding else operation,
                 "DC03_ASYNC_RESULT_DEADLINE": str(expiry - 1 if changed_binding else expiry + 600),
                 "DC03_ASYNC_RESULT_STATUS_TOKEN": status_token,
-                "DC03_RECEIVER_RESULT_TRACE": "1" if trace else "0",
+                "DC03_RECEIVER_RESULT_TRACE": "1" if trace and not legacy_sink else "0",
                 "DC03_RESULT_ATTEMPT_DIAGNOSTICS": "1" if trace or exhaust else "0",
                 "DC03_RESULT_CANCEL_FIXTURE": "1" if cancel else "0",
-                "DC03_ASYNC_RESERVE_RESULT": "1" if reserved_sink else "0",
+                "DC03_ASYNC_RESERVE_RESULT": "1" if reserved_sink and not legacy_sink else "0",
             } | ({"DC03_RESULT_HTTP_TIMEOUT_MS": "1000"} if client_timeout else {}) |
                 ({"DC03_CALLBACK_COMMAND": "1", "DC03_CALLBACK_COMMAND_INVOCATION": identity["invocationId"]} if callback else {})):
                 return start(stack, binary, "receiver", uri, token, async_inbox=not callback)
@@ -324,8 +326,24 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                            f"{operation}|{expiry + 600}|t")
                     expect(receiver_sql("SELECT count(*) FROM nd_async_result_outbox;"), "0")
                     stop(receiver)
-                    receiver, port = boot(changed_binding=True)
+                    receiver, port = boot(changed_binding=True, legacy_sink=True)
                     expect(request(port, accept_path, json.dumps(wire), token, traceparent=other_trace), (status, body))
+                wait_for(lambda: "ASYNC_INBOX_WORKER_PAUSED" in process_log(receiver.pid), bool,
+                         "mismatched RESULT sink cannot commit the pending canonical receipt")
+                stop(receiver)
+                expect(receiver_sql("SELECT result IS NULL,rejection IS NULL FROM nd_async_inbox;"), "t|t")
+                expect(receiver_sql("SELECT count(*) FROM nd_async_result_outbox;"), "0")
+                expect(receiver_sql("SELECT balance,applies FROM ledger;"), "0|0")
+                expect(sender_sql("SELECT count(*) FROM nd_remote_result;"), "0")
+                expect(len(wires), 0)
+                legacy, _ = start(stack, binary, "receiver", receiver_db, token, async_inbox=True)
+                wait_for(lambda: "ASYNC_INBOX_WORKER_PAUSED" in process_log(legacy.pid), bool,
+                         "worker without a RESULT sink cannot commit the bound receipt")
+                stop(legacy)
+                expect(receiver_sql("SELECT result IS NULL,rejection IS NULL FROM nd_async_inbox;"), "t|t")
+                expect(receiver_sql("SELECT balance,applies FROM ledger;"), "0|0")
+                receiver, port = boot(changed_binding=True)
+                print("DC-23 ASYNC RESULT fence PASS: absent and mismatched sinks roll back before durable terminal or dispatch")
             else:
                 status, body = request(port, accept_path, json.dumps(wire), token, traceparent=original_trace)
             expect(status, 202)
@@ -484,6 +502,7 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                 expect(target_sql("SELECT count(*) FROM nd_async_inbox;"), "0")
                 expect(target_sql("SELECT count(*) FROM nd_migration_batch;"), "0")
                 target_sql(binding_schema)
+                target_sql(terminal_fence)
             cutover("prepare")
             expect(target_sql("SELECT state,attempts,lease_token IS NULL,last_failure FROM nd_async_result_outbox;"),
                    "PENDING|1|t|UNCONFIRMED")

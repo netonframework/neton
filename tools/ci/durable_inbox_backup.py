@@ -23,7 +23,8 @@ def run(binary):
         dst, target = stack.enter_context(database("receiver"))
         token, status_token, push_token = (secrets.token_hex(32) for _ in range(3))
         for migration in ("V032__async_result_outbox.sql", "V033__async_result_failure.sql",
-                          "V037__callback_inbox_trace.sql"):
+                          "V037__callback_inbox_trace.sql", "V044__async_inbox_result_binding.sql",
+                          "V045__async_inbox_result_terminal_fence.sql"):
             source((ROOT / "neton-durable/sql/postgresql" / migration).read_text())
         source("CREATE TABLE receipt_gate(id integer PRIMARY KEY); INSERT INTO receipt_gate VALUES (1);")
         expiry = int(source("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint+600;"))
@@ -57,6 +58,7 @@ def run(binary):
         result_env = {"DC03_ASYNC_RESULT_URL": f"http://127.0.0.1:{peer.server_port}/result",
                       "DC03_ASYNC_RESULT_TOKEN": push_token, "DC03_ASYNC_RESULT_STATUS_TOKEN": status_token,
                       "DC03_ASYNC_RESULT_DEADLINE": str(expiry + 300), "DC03_RESULT_CANCEL_FIXTURE": "1",
+                      "DC03_ASYNC_RESERVE_RESULT": "1",
                       "DC03_ASYNC_RESULT_OPERATION": "5fea7212-4e7f-4d61-90ab-b21c89610f54"}
 
         def receiver(uri, result=False):
@@ -123,6 +125,8 @@ def run(binary):
         expect(sent.is_set(), False)
         expect(target("SELECT balance,applies FROM ledger;"), "14|2")
         expect(target("SELECT state,attempts FROM nd_async_result_outbox;"), "PENDING|0")
+        expect(target("SELECT result_operation_id,result_send_until FROM nd_async_inbox WHERE message_id='terminal';"),
+               f"{result_env['DC03_ASYNC_RESULT_OPERATION']}|{expiry + 300}")
         expect(target("SELECT receipt_id::text,result IS NULL FROM nd_async_inbox WHERE message_id='queued';"),
                f"{json.loads(receipt)['receiptId']}|t")
         # A worker that ignores the runtime gate still cannot claim the archived RESULT.
