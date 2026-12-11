@@ -6,6 +6,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import neton.database.api.DbContext
 
 class SerialSagaWriterFenced : IllegalStateException("Serial Saga writer is not authoritative for this scope and epoch")
+class SerialSagaMaintenanceBusy : IllegalStateException("Serial Saga maintenance did not acquire the scope lock")
 
 internal val SagaStartScope.serialArgs
     get() = mapOf("ns" to namespace, "tenant" to tenant, "caller" to caller)
@@ -15,12 +16,13 @@ internal const val SERIAL_SCOPE = "namespace=:ns AND tenant=:tenant AND caller_s
 internal suspend fun DbContext.serialSagaScopeLock(scope: SagaStartScope, exclusive: Boolean): Boolean {
     check(inTransaction())
     requireSerialSagaLiveRestoreBoundary()
-    val function = if (exclusive) "pg_advisory_xact_lock" else "pg_advisory_xact_lock_shared"
+    val function = if (exclusive) "pg_try_advisory_xact_lock" else "pg_advisory_xact_lock_shared"
     val row = fetchAll("""
         SELECT $function(hashtextextended(:scope,1852404583))::text AS locked,
                current_setting('transaction_isolation') AS isolation
     """.trimIndent(), mapOf("scope" to Json.encodeToString(scope))).single()
     check(row.string("isolation") == "read committed") { "Serial Saga authority requires READ COMMITTED" }
+    if (exclusive && row.string("locked") != "true") throw SerialSagaMaintenanceBusy()
     // Read the catalog and authority after the scope lock, using a fresh READ COMMITTED snapshot.
     return fetchAll("SELECT to_regclass('ns_serial_saga_cutover') IS NOT NULL AS installed")
         .single().boolean("installed")

@@ -639,7 +639,16 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             expect(request(target_port, "/serial/move-reserve", plan, operator), (200, b"RESERVED"))
             pending = "SELECT invocation_id,lane FROM ns_serial_saga_pending_capacity ORDER BY invocation_id;"
             source_pending = coordinator(pending)
+            fence = """SELECT pg_backend_pid() FROM pg_advisory_xact_lock_shared(hashtextextended(
+                '{"namespace":"serial-fixture","tenant":"local","caller":"checkout"}',1852404583));"""
+            with _hold_fixture_lock(coordinator, fence, "serial saga shared writer"):
+                started = time.monotonic()
+                expect(call("move-freeze", plan, operator), (503, b"MAINTENANCE_BUSY"))
+                assert time.monotonic() - started < 3, "freeze waited for a continuously held shared scope lock"
+                expect(coordinator("SELECT phase,drain_deadline IS NULL FROM ns_serial_saga_cutover;"), "SOURCE|t")
+                expect(coordinator(pending), source_pending)
             expect(call("move-freeze", plan, operator)[0], 200)
+            print("DC-49 serial Saga maintenance PASS: busy scope returns without changing phase; original plan retries")
             expect(coordinator(pending), "")
             audit_wire = json.dumps({"plan": json.loads(plan), "receiptId": pre_terminal["receiptId"]})
             expect(request(target_port, "/serial/management-audit", audit_wire, operator), (503, b"UNKNOWN"))

@@ -59,6 +59,7 @@ import neton.saga.SerialSagaRecoveryCommand
 import neton.saga.SerialSagaRuntime
 import neton.saga.SerialSagaStep
 import neton.saga.SerialSagaWriterFenced
+import neton.saga.SerialSagaMaintenanceBusy
 import neton.saga.authorityProof
 import neton.durable.DurableStoragePaused
 import neton.durable.MigrationActivationReceipt
@@ -186,7 +187,10 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
                                 }
                             })?.let { json.encodeToString(it) }
                         else -> move.activation(plan)?.let { json.encodeToString(it) }
-                    } } catch (_: SerialSagaWriterFenced) { null }
+                    } } catch (_: SerialSagaMaintenanceBusy) {
+                        ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                        return@post ctx.response.text("MAINTENANCE_BUSY")
+                    } catch (_: SerialSagaWriterFenced) { null }
                     if (reply == null) ctx.response.status = HttpStatus.CONFLICT
                     return@post ctx.response.text(reply ?: "FENCED", "application/json")
                 }

@@ -297,8 +297,11 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
         require(plan.capacityPool == capacity?.poolKey) { "Serial Saga migration capacity configuration does not match the plan" }
         return writeDb.transaction {
             if (capacity == null) execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-            execute("SET LOCAL lock_timeout='5s'")
-            execute("SET LOCAL statement_timeout='10s'")
+            fetchAll("""
+                SELECT CASE WHEN setting::integer NOT BETWEEN 1 AND limits.millis
+                    THEN set_config(name, limits.millis::text, true) END AS applied
+                FROM pg_settings JOIN (VALUES ('lock_timeout',5000),('statement_timeout',10000)) AS limits(name,millis) USING (name)
+            """.trimIndent()).also { check(it.size == 2) { "Serial Saga migration requires transaction-local timeouts" } }
             execute("SET LOCAL TIME ZONE 'UTC'")
             check(serialSagaScopeLock(plan.scope, exclusive = true)) { "Serial Saga migration requires Saga V013" }
             work()
