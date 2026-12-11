@@ -1,5 +1,6 @@
 package neton.durable
 
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.serialization.Serializable
 import neton.database.api.DbContext
 import neton.database.api.Row
@@ -21,12 +22,12 @@ class DurableTimers internal constructor(
 
     init { require(db.dialect is PostgresDialect && scope.length in 1..128) }
     private class TimerClaimExpired : Exception()
+    internal val database get() = db
 
     /** Apply the local application change before locking the timer owner, in the same transaction. No external I/O. */
     suspend fun recreate(slot: String, updateOwner: suspend DbContext.() -> Unit = {}): TimerOwner {
         validate(slot)
-        return db.transaction {
-            check(admitted()) { "Timer scope is not writable" }
+        return ownerMutation({ error("Timer scope is not writable") }, { false }) {
             updateOwner()
             val args = args(slot)
             execute("INSERT INTO nd_timer_owner(scope,slot) VALUES (:scope,:slot) ON CONFLICT DO NOTHING", args)
@@ -45,8 +46,8 @@ class DurableTimers internal constructor(
     suspend fun retire(expected: TimerOwner, canArchive: suspend DbContext.() -> Boolean,
         archive: suspend DbContext.() -> Unit): Boolean {
         validate(expected.slot)
-        return db.transaction {
-            if (!admitted() || !canArchive() || owner(expected.slot) != expected) return@transaction false
+        return ownerMutation({ false }, { !it }) {
+            if (!canArchive() || owner(expected.slot) != expected) return@ownerMutation false
             cancelTimer(expected)
             rotateOwner(expected.slot)
             archive()
@@ -74,9 +75,8 @@ class DurableTimers internal constructor(
     private suspend fun change(expected: TimerOwner, nextWork: suspend DbContext.(TimerOwner) -> Unit): TimerOwner? {
         validate(expected.slot)
         require(expected.generation in 0..<Long.MAX_VALUE)
-        return db.transaction {
-            if (!admitted()) return@transaction null
-            if (owner(expected.slot) != expected) return@transaction null
+        return ownerMutation({ null }, { it == null }) {
+            if (owner(expected.slot) != expected) return@ownerMutation null
             cancelTimer(expected)
             val next = expected.copy(generation = expected.generation + 1)
             check(execute("UPDATE nd_timer_owner SET generation=:next WHERE scope=:scope AND slot=:slot",
@@ -177,6 +177,18 @@ class DurableTimers internal constructor(
         if (proof == null) return timerAuthority(scope)
         routedTimerAdmission(proof)
         return true
+    }
+
+    internal suspend fun prepareOwnerWrites() {
+        db.limitTimerWaits()
+        if (proof != null) db.routedTimerAdmission(proof)
+        else if (!db.tryTimerOwnerWrite(scope)) throw TimerTransactionPaused()
+    }
+
+    private suspend fun <R> ownerMutation(unavailable: () -> R, stale: (R) -> Boolean, work: suspend DbContext.() -> R): R {
+        val prepared = currentCoroutineContext()[TimerTransaction]
+        if (prepared != null) return prepared.mutate(this, work, stale)
+        return db.transaction { if (admitted()) work() else unavailable() }
     }
 
     private suspend fun DbContext.finish(claim: TimerClaim, state: String): Boolean =

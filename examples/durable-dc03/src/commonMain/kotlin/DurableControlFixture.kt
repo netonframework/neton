@@ -1,3 +1,5 @@
+import kotlinx.coroutines.async
+import kotlinx.coroutines.supervisorScope
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import neton.core.Neton
@@ -10,6 +12,9 @@ import neton.durable.DurableCommands
 import neton.durable.DurableTimers
 import neton.durable.TimerClaim
 import neton.durable.TimerOwner
+import neton.durable.TimerOwnerChanged
+import neton.durable.TimerTransactionPaused
+import neton.durable.transaction
 import neton.http.http
 import neton.routing.get
 import neton.routing.post
@@ -17,6 +22,22 @@ import neton.routing.routing
 
 @Serializable
 private data class ControlCommand(val id: String, val owner: TimerOwner, val reason: String, val action: String = "cancel")
+
+@Serializable
+private data class PreparedTimerProbe(val owner: TimerOwner, val mode: String = "commit")
+
+@Serializable
+private data class TimerBridgeSession(val pid: Int, val xid: String)
+
+@Serializable
+private data class PreparedTimerReply(val owner: TimerOwner, val outer: TimerBridgeSession, val joined: TimerBridgeSession)
+
+private class PreparedTimerRollback : Exception()
+
+private suspend fun DbContext.timerBridgeSession(): TimerBridgeSession {
+    val row = fetchAll("SELECT pg_backend_pid() AS pid,txid_current()::text AS xid").single()
+    return TimerBridgeSession(row.int("pid"), row.string("xid"))
+}
 
 internal fun durableControlFixture(args: Array<String>, port: Int, auth: String, db: DbContext) {
     val timers = DurableTimers(db, "fixture")
@@ -27,6 +48,96 @@ internal fun durableControlFixture(args: Array<String>, port: Int, auth: String,
         http { this.port = port }
         routing {
             get("/ready") { it.response.text("control") }
+            post("/control/prepared-timer") { ctx ->
+                if (ctx.request.headers["Authorization"] != auth) {
+                    ctx.response.status = HttpStatus.UNAUTHORIZED
+                    return@post ctx.response.text("unauthorized")
+                }
+                var mode = ""
+                var caughtStale = false
+                try {
+                    val probe = Json.decodeFromString<PreparedTimerProbe>(ctx.request.text())
+                    mode = probe.mode
+                    require(mode in setOf("commit", "cancel", "recreate", "retire", "rollback", "catch-stale",
+                        "unprepared", "escaped", "foreign", "child"))
+                    val result = when (mode) {
+                        "unprepared" -> db.transaction {
+                            db.transaction(timers) { throw AssertionError("Unprepared transaction reached its block") }
+                        }
+                        "escaped" -> {
+                            val escaped = db.transaction(timers) { it }
+                            escaped.cancel(probe.owner)
+                            throw AssertionError("Escaped timer capability was accepted")
+                        }
+                        "foreign" -> db.transaction(timers) {
+                            db.transaction(DurableTimers(db, "other")) { throw AssertionError("Foreign timer scope reached its block") }
+                        }
+                        "child" -> db.transaction(timers) { enlisted ->
+                            supervisorScope { async { enlisted.cancel(probe.owner) }.await() }
+                            throw AssertionError("Child coroutine used a timer capability")
+                        }
+                        else -> db.transaction(timers) { enlisted ->
+                            // nextval survives a rollback and proves whether the business block was entered.
+                            fetchAll("SELECT nextval('fixture_timer_bridge_entered')")
+                            check(execute("UPDATE fixture_timer_bridge_owner SET writes=writes+1 WHERE slot=:slot",
+                                mapOf("slot" to probe.owner.slot)) == 1L)
+                            val outer = timerBridgeSession()
+                            val joinedReply = db.transaction(timers) { joined ->
+                                check(enlisted === joined) { "Nested timer bridge replaced its capability" }
+                                val joinedSession = timerBridgeSession()
+                                val next = when (mode) {
+                                    "cancel" -> joined.cancel(probe.owner)
+                                    "recreate" -> joined.recreate(probe.owner.slot)
+                                    "retire" -> {
+                                        joined.retire(probe.owner, canArchive = { true }) {
+                                            check(execute("UPDATE fixture_timer_bridge_owner SET writes=writes+10 WHERE slot=:slot",
+                                                mapOf("slot" to probe.owner.slot)) == 1L)
+                                        }
+                                        val owner = fetchAll("""
+                                            SELECT incarnation::text AS incarnation,generation FROM nd_timer_owner
+                                            WHERE scope='fixture' AND slot=:slot
+                                        """.trimIndent(), mapOf("slot" to probe.owner.slot)).single()
+                                        TimerOwner(probe.owner.slot, owner.string("incarnation"), owner.long("generation"))
+                                    }
+                                    else -> joined.schedule(probe.owner, Long.MAX_VALUE)
+                                }
+                                if (mode == "catch-stale") {
+                                    try {
+                                        joined.cancel(probe.owner)
+                                        throw AssertionError("Stale timer owner was accepted")
+                                    } catch (_: TimerOwnerChanged) {
+                                        caughtStale = true
+                                        fetchAll("SELECT nextval('fixture_timer_bridge_stale_caught')")
+                                    }
+                                }
+                                PreparedTimerReply(next, outer, joinedSession)
+                            }
+                            if (mode == "rollback") throw PreparedTimerRollback()
+                            joinedReply
+                        }
+                    }
+                    if (caughtStale) throw AssertionError("A caught timer mutation failure did not abort the transaction")
+                    ctx.response.text(Json.encodeToString(result))
+                } catch (_: TimerTransactionPaused) {
+                    ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                    ctx.response.text("TIMER_PAUSED")
+                } catch (_: PreparedTimerRollback) {
+                    ctx.response.status = HttpStatus.CONFLICT
+                    ctx.response.text("ROLLBACK")
+                } catch (failure: Exception) {
+                    val reason = when {
+                        caughtStale && (failure is TimerOwnerChanged || failure is IllegalStateException) -> "ROLLBACK_ONLY"
+                        failure is IllegalStateException && mode in setOf("unprepared", "escaped", "foreign", "child") -> "BAD_SCOPE"
+                        failure is IllegalArgumentException -> {
+                            ctx.response.status = HttpStatus.BAD_REQUEST
+                            return@post ctx.response.text("INVALID")
+                        }
+                        else -> throw failure
+                    }
+                    ctx.response.status = HttpStatus.CONFLICT
+                    ctx.response.text(reason)
+                }
+            }
             for (op in listOf("recreate", "restore-owner", "schedule", "claim", "renew", "abandon", "fire", "archive", "command", "lookup")) post("/control/$op") { ctx ->
                 if (ctx.request.headers["Authorization"] != auth) {
                     ctx.response.status = HttpStatus.UNAUTHORIZED

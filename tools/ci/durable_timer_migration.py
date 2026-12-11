@@ -1,12 +1,19 @@
 """Interrupt timer cutover inside the destination transaction and resume by the original plan."""
 import argparse
+import json
 import os
+import secrets
+import socket
 import subprocess
 import tempfile
+import threading
+import time
 from contextlib import ExitStack
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from durable_dc03 import ROOT, _hold_fixture_lock, database, expect, hold_table
+from durable_dc03 import ROOT, _hold_fixture_lock, database, expect, hold_table, request, stop
+from durable_outbox_copy import wait_for
 
 RESTORE_LOCK = "SELECT pg_backend_pid() FROM pg_advisory_xact_lock(hashtextextended('neton:timer:backup-restore',0));"
 
@@ -52,8 +59,155 @@ def restore_timer_archive(entry, env, live_uri, side):
         assert denied.returncode and "Restored timers are quarantined" in denied.stderr, denied.stderr
 
 
+def start_timer_http(stack, entry, env, stage, ready, token, peer=None):
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    work = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+    (work / "config").mkdir()
+    (work / "config/application.conf").write_text(
+        f'[application]\nname = "{ready}"\n[server]\nhost = "127.0.0.1"\nport = {port}\n')
+    service_env = dict(env, DC03_TIMER_STEP=stage, DC03_TIMER_HTTP_TOKEN=token, DC03_TIMER_HTTP_PORT=str(port))
+    if peer is not None:
+        service_env["DC03_TIMER_HTTP_PEER"] = peer
+    log = work / "process.log"
+    with log.open("wb") as output:
+        process = subprocess.Popen(entry, env=service_env, cwd=work, stdout=output, stderr=output)
+    stack.callback(stop, process)
+    deadline = time.monotonic() + 15
+    while process.poll() is None and time.monotonic() < deadline:
+        try:
+            status, raw = request(port, "/ready")
+            if status == 200 and raw.decode().strip('"') == ready:
+                return process, port
+        except OSError:
+            pass
+        time.sleep(.03)
+    raise AssertionError(f"{ready} failed readiness: {log.read_text()}")
+
+
+def routed_timer_bridge(stack, entry, env, origin, destination):
+    token = secrets.token_hex(32)
+    move = json.loads(origin("SELECT plan FROM nd_timer_cutover WHERE phase='RETIRED';"))
+    incarnation, generation, source_due = origin("""
+        SELECT incarnation,generation,due_ms FROM nd_timer WHERE slot='future';
+    """).split("|")
+    earlier = dict(slot="future", incarnation=incarnation, generation=int(generation))
+    next_owner = dict(earlier, generation=int(generation) + 1)
+    due = int(source_due) - 5
+    for sql in (origin, destination):
+        sql("CREATE TABLE fixture_routed_timer_write(write_key text PRIMARY KEY,due_ms bigint NOT NULL);")
+    _, proof_port = start_timer_http(stack, entry, env, "routed-proof-http", "timer-proof", token)
+    observations = []
+    mode = "valid"
+
+    class ProofRelay(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_POST(self):
+            expect(self.path, "/timer-routed/retirement")
+            expect(self.headers["Authorization"], "Bearer " + token)
+            wire = self.rfile.read(int(self.headers["Content-Length"]))
+            expect(json.loads(wire), move)
+            status, body = request(proof_port, self.path, wire, token)
+            expect(status, 200)
+            actual = json.loads(body)
+            expect(actual["move"], move)
+            observations.append(actual)
+            if mode == "missing":
+                status, body = 404, b"NOT_FOUND"
+            elif mode == "wrong":
+                bad = "0" * 64 if actual["digest"] != "0" * 64 else "f" * 64
+                body = json.dumps(dict(actual, digest=bad)).encode()
+            self.send_response(status)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    relay = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), ProofRelay))
+    serving = threading.Thread(target=relay.serve_forever, daemon=True)
+    serving.start()
+    stack.callback(serving.join, 5)
+    stack.callback(relay.shutdown)
+    peer = f"http://127.0.0.1:{relay.server_port}"
+
+    def boot():
+        return start_timer_http(stack, entry, env, "routed-write-http", "timer-write", token, peer)
+
+    process, port = boot()
+    write_path = "/timer-routed/write"
+
+    def body(key, **overrides):
+        return json.dumps(dict(dict(key=key, expected=earlier, dueMs=due), **overrides)).encode()
+
+    def business_rows(sql):
+        return sql("SELECT write_key,due_ms FROM fixture_routed_timer_write ORDER BY write_key;")
+
+    def timers(sql):
+        return sql("SELECT generation,due_ms,state FROM nd_timer WHERE slot='future' ORDER BY generation;")
+
+    expect(request(port, write_path, body("standby"), token), (503, b"UNKNOWN"))
+    expect(business_rows(destination), "")
+    expect(timers(destination), "")
+
+    def after_activation():
+        nonlocal process, port, mode
+        original = f"{generation}|{source_due}|SCHEDULED"
+        expect(timers(destination), original)
+        for mode in ("missing", "wrong"):
+            before = len(observations)
+            expect(request(port, write_path, body(mode), token), (503, b"UNKNOWN"))
+            expect(len(observations) - before, 1)
+            expect(business_rows(destination), "")
+            expect(timers(destination), original)
+        mode = "valid"
+        before = len(observations)
+        expect(request(port, write_path, body("rollback", rollback=True), token), (409, b"ROLLED_BACK"))
+        expect(len(observations) - before, 1)
+        expect(business_rows(destination), "")
+        expect(timers(destination), original)
+
+        # Discard the HTTP response. The independent observer sees SQL business and
+        # timer effects in one committed snapshot before killing the serving process.
+        payload = body("ambiguous")
+        before = len(observations)
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as conn:
+            headers = (f"POST {write_path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n"
+                       f"Content-Type: application/json\r\nContent-Length: {len(payload)}\r\nConnection: close\r\n\r\n")
+            conn.sendall(headers.encode() + payload)
+            wait_for(lambda: destination("""
+                SET statement_timeout='5s';
+                SELECT t.generation,b.due_ms,t.state FROM fixture_routed_timer_write b
+                JOIN nd_timer t ON t.slot='future' AND t.incarnation=:'incarnation'
+                  AND t.generation=:'generation' AND t.due_ms=b.due_ms
+                WHERE b.write_key='ambiguous';
+            """, incarnation=incarnation, generation=next_owner["generation"]),
+                lambda result: result == f"{next_owner['generation']}|{due}|SCHEDULED",
+                "timer and business transaction did not commit together")
+            expect(len(observations) - before, 1)
+            process.kill()
+            process.wait(timeout=5)
+        process, port = boot()
+        before = len(observations)
+        status, raw = request(port, "/timer-routed/lookup", json.dumps(next_owner), token)
+        expect(status, 200)
+        expect(json.loads(raw), dict(timer=next_owner, dueMs=due, state="SCHEDULED"))
+        expect(len(observations) - before, 1)
+        before = len(observations)
+        expect(request(port, write_path, body("stale"), token), (409, b"STALE_OWNER"))
+        expect(len(observations) - before, 1)
+        expect(business_rows(destination), f"ambiguous|{due}")
+        expect(business_rows(origin), "")
+        expect(timers(origin), original)
+        expect(timers(destination), f"{generation}|{source_due}|CANCELLED\n{next_owner['generation']}|{due}|SCHEDULED")
+        print("DC-54 routed timer bridge PASS: one proof per transaction, target-only atomic write, exact key after lost reply")
+
+    return after_activation
+
+
 def run(binary):
-    with database("control") as (source, origin), database("control") as (target, destination):
+    with database("control") as (source, origin), database("control") as (target, destination), ExitStack() as http:
         env = dict(os.environ, DC03_INBOX_SOURCE=source, DC03_INBOX_TARGET=target)
         entry = [binary, "--verify-timer-migration"]
 
@@ -91,6 +245,7 @@ def run(binary):
         expect(origin("SELECT slot,state FROM nd_timer ORDER BY slot;"),
                "draining|FIRED\nfinished|FIRED\nfuture|SCHEDULED\npending|SCHEDULED\nreceipt-key|SCHEDULED")
         step("standby")
+        verify_routed = routed_timer_bridge(http, entry, env, origin, destination)
         destination("""
             CREATE FUNCTION hold_cutover() RETURNS trigger LANGUAGE plpgsql AS $$
             BEGIN PERFORM 1 FROM timer_fire_gate WHERE id=1 FOR UPDATE; RETURN NEW; END $$;
@@ -131,6 +286,7 @@ def run(binary):
         expect(origin("SELECT generation,state FROM nd_timer WHERE slot='receipt-key';"), "1|SCHEDULED")
         expect(destination("SELECT generation,state FROM nd_timer WHERE slot='receipt-key' ORDER BY generation;"),
                "1|CANCELLED\n2|CANCELLED")
+        verify_routed()
         print("Timer cutover PASS: interrupted import rolls back, same plan and owner resume, stale token and duplicate effect rejected")
         print("Timer authority PASS: original generation lookup after lost ack; no fallback on absent, mismatched, or busy authority;"
               " target-only writes; bounded schedule/freeze, tighter host limits preserved, and no lock upgrade")

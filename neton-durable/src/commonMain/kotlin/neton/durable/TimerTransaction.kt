@@ -1,0 +1,112 @@
+package neton.durable
+
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
+import neton.database.api.DbContext
+import neton.database.api.DbTransactionBridgeApi
+import neton.database.api.transactionIdentity
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
+
+class TimerTransactionPaused : IllegalStateException("Timer scope cannot be prepared for writing")
+class TimerOwnerChanged : IllegalStateException("Timer owner no longer matches")
+
+/** Owner writes on the exact timer resource enlisted in the current transaction. */
+class EnlistedTimers internal constructor(private val transaction: TimerTransaction) {
+    suspend fun recreate(slot: String, updateOwner: suspend DbContext.() -> Unit = {}): TimerOwner =
+        transaction.use { recreate(slot, updateOwner) }
+
+    suspend fun schedule(expected: TimerOwner, dueMs: Long): TimerOwner =
+        transaction.use { checkNotNull(schedule(expected, dueMs)) }
+
+    suspend fun cancel(expected: TimerOwner): TimerOwner =
+        transaction.use { checkNotNull(cancel(expected)) }
+
+    /** Archive a matching owner or roll back. Neither callback may do external I/O. */
+    suspend fun retire(expected: TimerOwner, canArchive: suspend DbContext.() -> Boolean,
+        archive: suspend DbContext.() -> Unit) {
+        transaction.use { check(retire(expected, canArchive, archive)) }
+    }
+}
+
+/** Open the local timer fence before the application block locks or updates its owner. */
+suspend fun <R> DbContext.transaction(timers: DurableTimers, block: suspend DbContext.(EnlistedTimers) -> R): R =
+    TimerTransaction.open(this, timers.database, timers, { timers }, block)
+
+/** Resolve the pinned source evidence before opening the target write transaction. */
+suspend fun <R> DbContext.transaction(authority: TimerAuthority, block: suspend DbContext.(EnlistedTimers) -> R): R =
+    authority.prepare(this, block)
+
+@OptIn(DbTransactionBridgeApi::class)
+internal class TimerTransaction(
+    private val db: DbContext,
+    private val binding: Any,
+    private val identity: Any,
+    private val timers: DurableTimers,
+) : AbstractCoroutineContextElement(Key) {
+    private val capability = EnlistedTimers(this)
+    private var owner: Job? = null
+    private var failure: Throwable? = null
+
+    private suspend fun requireOwner() {
+        val context = currentCoroutineContext()
+        context.ensureActive()
+        check(context[Key] === this && owner != null && context[Job] === owner &&
+            db.transactionIdentity() === identity) { "Timer writes require their prepared transaction and owning coroutine" }
+        check(failure == null) { "Timer transaction must roll back" }
+    }
+
+    suspend fun <R> use(block: suspend DurableTimers.() -> R): R {
+        requireOwner()
+        return rollbackOnFailure { block(timers) }
+    }
+
+    suspend fun <R> mutate(resource: DurableTimers, block: suspend DbContext.() -> R, stale: (R) -> Boolean): R {
+        requireOwner()
+        check(resource === timers) { "Cannot use another timer resource in a prepared transaction" }
+        return rollbackOnFailure { block(db).also { if (stale(it)) throw TimerOwnerChanged() } }
+    }
+
+    private inline fun <R> rollbackOnFailure(block: () -> R): R = try {
+        block()
+    } catch (problem: Throwable) {
+        if (failure == null) failure = problem
+        throw problem
+    }
+
+    companion object Key : CoroutineContext.Key<TimerTransaction> {
+        suspend fun <R> open(context: DbContext, db: DbContext, binding: Any,
+            resolve: suspend () -> DurableTimers, block: suspend DbContext.(EnlistedTimers) -> R): R {
+            check(context === db) { "Timer writes require their exact bound DbContext" }
+            val joined = currentCoroutineContext()[Key]
+            if (db.transactionIdentity() != null) {
+                check(joined != null && joined.binding === binding) { "Timer writes require a prepared timer transaction" }
+                joined.requireOwner()
+                return joined.rollbackOnFailure { block(db, joined.capability) }
+            }
+            check(joined == null) { "Unexpected timer transaction scope" }
+            val timers = resolve()
+            return durableStorageBoundary {
+                db.transaction {
+                    check(this === db)
+                    val active = checkNotNull(db.transactionIdentity())
+                    execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+                    timers.prepareOwnerWrites()
+                    val scope = TimerTransaction(db, binding, active, timers)
+                    withContext(scope) {
+                        scope.owner = checkNotNull(currentCoroutineContext()[Job])
+                        try {
+                            val value = block(db, scope.capability)
+                            scope.failure?.let { throw it }
+                            value
+                        } finally {
+                            scope.owner = null
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

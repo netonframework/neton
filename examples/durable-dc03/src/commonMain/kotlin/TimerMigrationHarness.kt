@@ -1,8 +1,12 @@
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import neton.core.Neton
 import neton.core.annotations.InternalNetonApi
 import neton.core.config.getEnv
+import neton.core.http.HttpHeaders
+import neton.core.http.HttpStatus
 import neton.database.adapter.sqlx.isPostgresLockUnavailable
 import neton.database.api.DbContext
 import neton.durable.AuthorityLookup
@@ -13,8 +17,20 @@ import neton.durable.TimerClaim
 import neton.durable.TimerMigration
 import neton.durable.TimerMove
 import neton.durable.TimerOwner
+import neton.durable.TimerOwnerChanged
+import neton.durable.TimerRetirementReceipt
 import neton.durable.TimerState
 import neton.durable.TimerStatus
+import neton.durable.transaction
+import neton.http.client.HttpClient
+import neton.http.client.HttpClientBody
+import neton.http.client.HttpClientMethod
+import neton.http.client.HttpClientRequest
+import neton.http.client.create
+import neton.http.http
+import neton.routing.get
+import neton.routing.post
+import neton.routing.routing
 
 @OptIn(InternalNetonApi::class)
 internal suspend fun verifyTimerMigration(source: DbContext, target: DbContext) {
@@ -44,6 +60,8 @@ internal suspend fun verifyTimerMigration(source: DbContext, target: DbContext) 
         check(routed.lookup(timer) == AuthorityLookup.Found(TimerStatus(timer, due, state)))
     }
     when (checkNotNull(getEnv("DC03_TIMER_STEP"))) {
+        "routed-proof-http" -> routedTimerProofHttp(plan, from)
+        "routed-write-http" -> routedTimerWriteHttp(target, plan)
         "prepare" -> {
             check(to.reserve(plan))
             check(!to.reserve(wrongMove))
@@ -164,6 +182,110 @@ internal suspend fun verifyTimerMigration(source: DbContext, target: DbContext) 
             expectActive(live.owner, 0, TimerState.FIRED)
         }
         else -> error("Unknown timer migration step")
+    }
+}
+
+private fun routedTimerProofHttp(plan: TimerMove, from: TimerMigration) {
+    val auth = "Bearer " + checkNotNull(getEnv("DC03_TIMER_HTTP_TOKEN"))
+    val port = checkNotNull(getEnv("DC03_TIMER_HTTP_PORT")).toInt()
+    Neton.run(emptyArray()) {
+        http { this.port = port }
+        routing {
+            get("/ready") { it.response.text("timer-proof") }
+            post("/timer-routed/retirement") { ctx ->
+                if (ctx.request.headers["Authorization"] != auth) {
+                    ctx.response.status = HttpStatus.UNAUTHORIZED
+                    return@post ctx.response.text("unauthorized")
+                }
+                val move = Json.decodeFromString<TimerMove>(ctx.request.text())
+                val receipt = if (move == plan) from.retirementReceipt(move) else null
+                if (receipt == null) {
+                    ctx.response.status = HttpStatus.NOT_FOUND
+                    ctx.response.text("NOT_FOUND")
+                } else ctx.response.text(Json.encodeToString(receipt))
+            }
+        }
+    }
+}
+
+@Serializable
+private data class RoutedTimerWrite(val key: String, val expected: TimerOwner, val dueMs: Long, val rollback: Boolean = false)
+
+@Serializable
+private data class RoutedTimerView(val timer: TimerOwner, val dueMs: Long, val state: String)
+
+private class FixtureRoutedTimerRollback : Exception()
+
+private suspend fun routedTimerWriteHttp(target: DbContext, plan: TimerMove) {
+    val auth = "Bearer " + checkNotNull(getEnv("DC03_TIMER_HTTP_TOKEN"))
+    val port = checkNotNull(getEnv("DC03_TIMER_HTTP_PORT")).toInt()
+    val peer = checkNotNull(getEnv("DC03_TIMER_HTTP_PEER"))
+    val client = HttpClient.create { }
+    val authority = TimerAuthority(target, plan) { move ->
+        check(!target.inTransaction()) { "Retirement proof requested from inside the business transaction" }
+        val response = client.request(HttpClientRequest(HttpClientMethod.Post, "$peer/timer-routed/retirement",
+            HttpHeaders.of("Authorization" to auth), HttpClientBody.Json(Json.encodeToString(move))))
+        when (response.statusCode) {
+            200 -> Json.decodeFromString<TimerRetirementReceipt>(response.body)
+            404 -> null
+            else -> error("Pinned timer source unavailable")
+        }
+    }
+    try {
+        Neton.run(emptyArray()) {
+            http { this.port = port }
+            routing {
+                get("/ready") { it.response.text("timer-write") }
+                post("/timer-routed/write") { ctx ->
+                    if (ctx.request.headers["Authorization"] != auth) {
+                        ctx.response.status = HttpStatus.UNAUTHORIZED
+                        return@post ctx.response.text("unauthorized")
+                    }
+                    val input = Json.decodeFromString<RoutedTimerWrite>(ctx.request.text())
+                    try {
+                        val owner = target.transaction(authority) {
+                            check(execute("INSERT INTO fixture_routed_timer_write(write_key,due_ms) VALUES (:key,:due)",
+                                mapOf("key" to input.key, "due" to input.dueMs)) == 1L)
+                            val scheduled = transaction(authority) { timers -> timers.schedule(input.expected, input.dueMs) }
+                            if (input.rollback) throw FixtureRoutedTimerRollback()
+                            scheduled
+                        }
+                        ctx.response.text(Json.encodeToString(owner))
+                    } catch (_: FixtureRoutedTimerRollback) {
+                        ctx.response.status = HttpStatus.CONFLICT
+                        ctx.response.text("ROLLED_BACK")
+                    } catch (_: TimerOwnerChanged) {
+                        ctx.response.status = HttpStatus.CONFLICT
+                        ctx.response.text("STALE_OWNER")
+                    } catch (_: TimerAuthorityUnavailable) {
+                        ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                        ctx.response.text("UNKNOWN")
+                    }
+                }
+                post("/timer-routed/lookup") { ctx ->
+                    if (ctx.request.headers["Authorization"] != auth) {
+                        ctx.response.status = HttpStatus.UNAUTHORIZED
+                        return@post ctx.response.text("unauthorized")
+                    }
+                    when (val result = authority.lookup(Json.decodeFromString<TimerOwner>(ctx.request.text()))) {
+                        is AuthorityLookup.Found -> {
+                            val timer = result.value
+                            ctx.response.text(Json.encodeToString(RoutedTimerView(timer.timer, timer.dueMs, timer.state.name)))
+                        }
+                        AuthorityLookup.NotFound -> {
+                            ctx.response.status = HttpStatus.NOT_FOUND
+                            ctx.response.text("NOT_FOUND")
+                        }
+                        AuthorityLookup.Unknown -> {
+                            ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                            ctx.response.text("UNKNOWN")
+                        }
+                    }
+                }
+            }
+        }
+    } finally {
+        client.close()
     }
 }
 

@@ -1,4 +1,4 @@
-"""DC-31/DC-32/DC-36/DC-37: real Neton HTTP and PostgreSQL."""
+"""DC-31/DC-32/DC-36/DC-37/DC-42/DC-54: real Neton HTTP and PostgreSQL."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
@@ -304,9 +304,104 @@ def archive_owner(binary):
         print("DC-12/DC-28 timer owner PASS: active archive denied, crash rolls back, committed archive fences queued and recreated-owner stale work")
 
 
+def prepared_timer(binary):
+    with ExitStack() as stack:
+        uri, sql = stack.enter_context(database("control"))
+        auth = secrets.token_hex(32)
+        sql("""
+            CREATE TABLE fixture_timer_bridge_owner (slot text PRIMARY KEY, writes integer NOT NULL);
+            INSERT INTO fixture_timer_bridge_owner VALUES ('prepared-timer',0);
+            CREATE SEQUENCE fixture_timer_bridge_entered;
+            CREATE SEQUENCE fixture_timer_bridge_stale_caught;
+        """)
+        _, port = start(stack, binary, "control", uri, auth)
+
+        def call(op, body):
+            return request(port, f"/control/{op}", json.dumps(body) if isinstance(body, dict) else body, auth)
+
+        def mutation(mode, owner):
+            return call("prepared-timer", dict(owner=owner, mode=mode))
+
+        def state():
+            return sql("""
+                SELECT b.writes,o.incarnation,o.generation,
+                    (SELECT count(*) FROM nd_timer t WHERE t.scope=o.scope AND t.slot=o.slot)
+                FROM fixture_timer_bridge_owner b JOIN nd_timer_owner o USING(slot)
+                WHERE o.scope='fixture' AND b.slot='prepared-timer';
+            """)
+
+        status, raw = call("recreate", "prepared-timer")
+        expect(status, 200)
+        owner = json.loads(raw)
+        unchanged = f"0|{owner['incarnation']}|{owner['generation']}|0"
+        expect(state(), unchanged)
+
+        # Hold the exact exclusive scope gate that conflicts with the prepared admission.
+        # nextval is not rolled back, so the sequence proves the block never reached its owner UPDATE.
+        with _hold_fixture_lock(
+            sql, "SELECT pg_backend_pid() FROM pg_advisory_xact_lock(hashtextextended('fixture',72669234));",
+            "prepared timer scope",
+        ):
+            expect(mutation("commit", owner), (503, b"TIMER_PAUSED"))
+            expect(sql("SELECT is_called FROM fixture_timer_bridge_entered;"), "f")
+            expect(state(), unchanged)
+
+        expect(mutation("unprepared", owner), (409, b"BAD_SCOPE"))
+        expect(mutation("escaped", owner), (409, b"BAD_SCOPE"))
+        expect(mutation("foreign", owner), (409, b"BAD_SCOPE"))
+        expect(mutation("child", owner), (409, b"BAD_SCOPE"))
+        expect(sql("SELECT is_called FROM fixture_timer_bridge_entered;"), "f")
+        expect(state(), unchanged)
+
+        expect(mutation("rollback", owner), (409, b"ROLLBACK"))
+        expect(sql("SELECT last_value,is_called FROM fixture_timer_bridge_entered;"), "1|t")
+        expect(state(), unchanged)
+        expect(mutation("catch-stale", owner), (409, b"ROLLBACK_ONLY"))
+        expect(sql("SELECT last_value FROM fixture_timer_bridge_entered;"), "2")
+        expect(sql("SELECT last_value,is_called FROM fixture_timer_bridge_stale_caught;"), "1|t")
+        expect(state(), unchanged)
+
+        def committed(mode, previous):
+            status, raw = mutation(mode, previous)
+            expect(status, 200)
+            reply = json.loads(raw)
+            expect(reply["joined"], reply["outer"])
+            assert reply["outer"]["pid"] > 0 and int(reply["outer"]["xid"]) > 0, reply
+            advanced = dict(previous, generation=previous["generation"] + 1)
+            expect(reply["owner"], advanced)
+            return advanced
+
+        scheduled = committed("commit", owner)
+        expect(state(), f"1|{owner['incarnation']}|{scheduled['generation']}|1")
+        timer = """
+            SELECT state,due_ms FROM nd_timer WHERE scope='fixture' AND slot='prepared-timer' AND generation=:'generation';
+        """
+        expect(sql(timer, generation=scheduled["generation"]), "SCHEDULED|9223372036854775807")
+        cancelled = committed("cancel", scheduled)
+        expect(state(), f"2|{owner['incarnation']}|{cancelled['generation']}|1")
+        expect(sql(timer, generation=scheduled["generation"]), "CANCELLED|9223372036854775807")
+        status, raw = mutation("recreate", cancelled)
+        expect(status, 200)
+        recreated = json.loads(raw)["owner"]
+        expect(recreated["generation"], 0)
+        assert recreated["incarnation"] != cancelled["incarnation"]
+        expect(state(), f"3|{recreated['incarnation']}|0|1")
+        status, raw = mutation("retire", recreated)
+        expect(status, 200)
+        retired = json.loads(raw)["owner"]
+        expect(retired["generation"], 0)
+        assert retired["incarnation"] != recreated["incarnation"]
+        expect(state(), f"14|{retired['incarnation']}|0|1")
+        print("DC-42/DC-54 timer bridge PASS: admission before owner SQL, nested JOIN, atomic rollback and stale rollback-only")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
-    binary = parser.parse_args().binary.resolve(strict=True)
-    run(binary)
-    archive_owner(binary)
+    parser.add_argument("--prepared-timer-only", action="store_true")
+    args = parser.parse_args()
+    binary = args.binary.resolve(strict=True)
+    if not args.prepared_timer_only:
+        run(binary)
+        archive_owner(binary)
+    prepared_timer(binary)

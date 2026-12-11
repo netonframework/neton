@@ -222,6 +222,18 @@ internal suspend fun DbContext.timerAuthority(scope: String): Boolean {
     check(inTransaction())
     if (!timerRestoreAvailable()) return false
     timerLock(scope, exclusive = false)
+    return timerWriterPhaseOpen(scope)
+}
+
+internal suspend fun DbContext.tryTimerOwnerWrite(scope: String): Boolean {
+    check(inTransaction())
+    if (!timerRestoreAvailable()) return false
+    if (!fetchAll("SELECT pg_try_advisory_xact_lock_shared($TIMER_LOCK_KEY) AS held",
+            mapOf("scope" to scope)).single().boolean("held")) return false
+    return timerWriterPhaseOpen(scope)
+}
+
+private suspend fun DbContext.timerWriterPhaseOpen(scope: String): Boolean {
     val phase = fetchAll("SELECT phase FROM nd_timer_cutover WHERE scope=:scope",
         mapOf("scope" to scope)).singleOrNull()?.string("phase")
     return phase == null || phase == "ACTIVE"

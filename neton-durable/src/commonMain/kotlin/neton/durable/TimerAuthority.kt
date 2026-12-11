@@ -73,12 +73,19 @@ class TimerAuthority(
 
     private suspend fun <T> write(mutate: suspend DurableTimers.() -> T): T {
         checkBoundary()
+        return resolveWriteAuthority().mutate()
+    }
+
+    internal suspend fun <R> prepare(context: DbContext, block: suspend DbContext.(EnlistedTimers) -> R): R =
+        TimerTransaction.open(context, targetDb, this, ::resolveWriteAuthority, block)
+
+    private suspend fun resolveWriteAuthority(): DurableTimers {
         val receipt = authorityRead {
             if (!localAvailable()) return@authorityRead AuthorityLookup.Unknown
             retirement()?.let { AuthorityLookup.Found(it) } ?: AuthorityLookup.Unknown
         }
         if (receipt !is AuthorityLookup.Found) throw TimerAuthorityUnavailable()
         // A proof deadline must never wrap a mutation; a write failure may have committed.
-        return timers(receipt.value).mutate()
+        return timers(receipt.value)
     }
 }
