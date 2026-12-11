@@ -304,7 +304,7 @@ def restrict_empty_table(sql, table, mount, tablespace):
     return relation, int(block)
 
 
-def run_result(binary, mount, tablespace, pg_log, settlement=False, dispatch_state=None):
+def run_result(binary, mount, tablespace, pg_log, settlement=False, dispatch_state=None, admission=False):
     with ExitStack() as stack:
         sender_uri, sender = stack.enter_context(database("outbox"))
         receiver_uri, receiver = stack.enter_context(database("receiver"))
@@ -315,7 +315,22 @@ def run_result(binary, mount, tablespace, pg_log, settlement=False, dispatch_sta
             CREATE TABLE receipt_gate(id integer PRIMARY KEY);
             INSERT INTO receipt_gate VALUES (1);
         """)
-        if dispatch_state:
+        if admission:
+            for migration in ("V044__async_inbox_result_binding.sql", "V045__async_inbox_result_terminal_fence.sql"):
+                receiver((ROOT / "neton-durable/sql/postgresql" / migration).read_text())
+            receiver("""
+                CREATE TABLE fixture_result_binding(receipt_id uuid NOT NULL);
+                CREATE FUNCTION fixture_result_binding() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    INSERT INTO fixture_result_binding VALUES (NEW.receipt_id);
+                    RETURN NEW;
+                END $$;
+                CREATE TRIGGER fixture_result_binding AFTER UPDATE OF result_operation_id ON nd_async_inbox
+                    FOR EACH ROW WHEN (OLD.result_operation_id IS NULL AND NEW.result_operation_id IS NOT NULL)
+                    EXECUTE FUNCTION fixture_result_binding();
+            """)
+            relation, block = restrict_empty_table(receiver, "fixture_result_binding", mount, tablespace)
+        elif dispatch_state:
             receiver(f"""
                 CREATE TABLE fixture_result_write(receipt_id uuid NOT NULL);
                 CREATE FUNCTION fixture_record_result_write() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -343,17 +358,53 @@ def run_result(binary, mount, tablespace, pg_log, settlement=False, dispatch_sta
                                targets=[dict(identity=identity, acceptUntil=expiry)]))
         status, operation = request(sender_port, "/outbox/results/register", plan, auth)
         expect(status, 200)
-        with patch.dict(os.environ, {
+        receiver_config = {
             "DC03_ASYNC_RESULT_URL": f"http://127.0.0.1:{sender_port}/outbox/results/observe",
             "DC03_ASYNC_RESULT_TOKEN": push, "DC03_ASYNC_RESULT_OPERATION": operation.decode(),
             "DC03_ASYNC_RESULT_DEADLINE": str(expiry + 600),
-        }):
-            worker, receiver_port = start(stack, binary, "receiver", receiver_uri, auth, async_inbox=True)
+            "DC03_ASYNC_RESERVE_RESULT": "1" if admission else "0",
+        }
+        def boot_receiver():
+            with patch.dict(os.environ, receiver_config):
+                return start(stack, binary, "receiver", receiver_uri, auth, async_inbox=True)
+        worker, receiver_port = boot_receiver()
         fill = mount / "dc18-enospc-result"
         fill_image(mount, fill, block)
         offset = pg_log.stat().st_size
         envelope = json.dumps(dict(identity=identity, amount=7, expiresAt=expiry))
         status, receipt_body = request(receiver_port, "/async/accept", envelope, auth)
+        if admission:
+            expect((status, receipt_body), PAUSED)
+            wait_for(lambda: process_log(worker.pid), lambda log: "ASYNC_ADMISSION_PAUSED reason=DISK_FULL" in log,
+                     "physical RESULT reservation exhaustion is reported at admission")
+            with pg_log.open("rb") as log:
+                log.seek(offset)
+                errors = log.read().decode(errors="replace")
+            assert any("53100:" in line and relation in line and "No space left on device" in line
+                       for line in errors.splitlines()), errors
+            expect(request(receiver_port, "/async/result", envelope, auth), (404, b"UNKNOWN"))
+            for table in ("nd_async_inbox", "nd_async_result_outbox", "fixture_result_binding"):
+                expect(receiver(f"SELECT count(*) FROM {table};"), "0")
+            expect(sender("SELECT count(*) FROM nd_remote_result;"), "0")
+            expect(receiver("SELECT balance,applies FROM ledger;"), "0|0")
+            stop(worker)
+            fill.unlink()
+            _, receiver_port = boot_receiver()
+            status, accepted = request(receiver_port, "/async/accept", envelope, auth)
+            expect(status, 202)
+            receipt = json.loads(accepted)["receiptId"]
+            wait_for(lambda: receiver("SELECT state,attempts FROM nd_async_result_outbox;"),
+                     lambda state: state == "CONFIRMED|1", "the original admission and RESULT complete exactly once")
+            expect(sender("SELECT receipt_id,state FROM nd_remote_result;"), f"{receipt}|SUCCEEDED")
+            expect(receiver("SELECT receipt_id FROM fixture_result_binding;"), receipt)
+            expect(receiver("SELECT receipt_id,result_operation_id,result_send_until FROM nd_async_inbox;"),
+                   f"{receipt}|{operation.decode()}|{expiry + 600}")
+            replay_status, replay = request(receiver_port, "/async/accept", envelope, auth)
+            expect(replay_status, 200)
+            expect(json.loads(replay)["receiptId"], receipt)
+            expect(receiver("SELECT balance,applies FROM ledger;"), "7|1")
+            print("DC-18 RESULT reservation disk-full PASS: no false acceptance; original key and binding recover once")
+            return
         expect(status, 202)
         receipt = json.loads(receipt_body)["receiptId"]
         process, signal = (sender_process, "RESULT_SETTLEMENT_PAUSED") if settlement else (worker, "ASYNC_INBOX_STORAGE_PAUSED")
@@ -1276,6 +1327,7 @@ def run(binary):
                     admin("CREATE TABLESPACE " + TABLESPACE + " LOCATION :'path';", path=tablespace)
                 run_receiver(binary, work, mount, tablespace, pg_log)
                 run_result(binary, mount, tablespace, pg_log)
+                run_result(binary, mount, tablespace, pg_log, admission=True)
                 run_result(binary, mount, tablespace, pg_log, settlement=True)
                 run_result(binary, mount, tablespace, pg_log, dispatch_state="LEASED")
                 run_result(binary, mount, tablespace, pg_log, dispatch_state="CONFIRMED")

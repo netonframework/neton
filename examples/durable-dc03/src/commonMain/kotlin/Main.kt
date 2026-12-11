@@ -409,6 +409,10 @@ fun main(args: Array<String>) {
                             if (receipt.state == AsyncInboxState.RECEIVED) ctx.response.status = HttpStatus.ACCEPTED
                             ctx.response.text(Json.encodeToString(receipt), "application/json")
                         }
+                    } catch (_: DurableStoragePaused) {
+                        println("ASYNC_ADMISSION_PAUSED reason=DISK_FULL")
+                        ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                        ctx.response.text("STORAGE_PAUSED:DISK_FULL")
                     } catch (_: ResultOutboxUnavailable) {
                         ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
                         ctx.response.text("RESULT_CAPACITY")
