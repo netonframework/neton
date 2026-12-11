@@ -272,7 +272,7 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
             execute("SET LOCAL lock_timeout='5s'")
             execute("SET LOCAL statement_timeout='10s'")
             execute("SET LOCAL TIME ZONE 'UTC'")
-            requireLiveRestoreBoundary()
+            requireSerialSagaLiveRestoreBoundary()
             check(serialSagaScopeLock(plan.scope, exclusive = true)) { "Serial Saga migration requires Saga V013" }
             work()
         }
@@ -287,16 +287,9 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
         return db.transaction {
             execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
             execute("SET LOCAL statement_timeout='5s'")
-            requireLiveRestoreBoundary()
+            requireSerialSagaLiveRestoreBoundary()
             read()
         }
-    }
-
-    private suspend fun DbContext.requireLiveRestoreBoundary() {
-        val live = fetchAll("""
-            SELECT pg_try_advisory_xact_lock_shared(hashtextextended('neton:serial-saga:backup-restore',0)) AS acquired
-        """.trimIndent()).single().boolean("acquired")
-        if (!live || serialSagaRestoreQuarantined()) throw SerialSagaWriterFenced()
     }
 
     private suspend fun DbContext.emptyTarget(plan: SerialSagaMigrationPlan): Boolean {

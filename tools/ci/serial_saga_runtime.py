@@ -45,6 +45,8 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
         if dependency:
             target_endpoint["resource"] = "saga-target"
         dependency_reads = []
+        control_reads = Counter()
+        hold_retirement, retirement_ready, release_retirement = (threading.Event() for _ in range(3))
         control = {}
         if migrate:
             target_uri, target = stack.enter_context(database("coordinator"))
@@ -56,6 +58,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
 
                 def do_POST(self):
                     expect(self.headers["Authorization"], "Bearer " + operator)
+                    control_reads[self.path] += 1
                     wire = self.rfile.read(int(self.headers["Content-Length"]))
                     if self.path == "/serial/move-dependency" and dependency:
                         expect(json.loads(wire), dependency[0])
@@ -64,6 +67,10 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                     else:
                         destination = {"/serial/move-reservation": "target", "/serial/move-retirement": "source"}[self.path]
                         status, reply = request(ports[destination], self.path, wire, operator)
+                        if self.path == "/serial/move-retirement" and hold_retirement.is_set():
+                            expect(status, 200)
+                            retirement_ready.set()
+                            assert release_retirement.wait(5), "retirement proof was not released"
                     self.send_response(status)
                     self.send_header("Content-Length", str(len(reply)))
                     self.end_headers()
@@ -910,11 +917,14 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                                 "--file", sql, archive], check=True)
                 scripts = ROOT / "neton-saga/sql/postgresql/backup"
                 name = target("SELECT current_database();")
-                with subprocess.Popen([
+                with ThreadPoolExecutor(1) as pool, subprocess.Popen([
                     "psql", "-XqAt", "-v", "ON_ERROR_STOP=1", "-d", target_uri,
                     "-v", f"restored_database={name}", "-v", "restored_epoch=2",
                 ], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as restoring:
                     try:
+                        hold_retirement.set()
+                        waiting_audit = pool.submit(call, "management-audit", audit_wire, operator)
+                        assert retirement_ready.wait(3), "audit did not reach the real retirement proof"
                         restoring.stdin.write(f"BEGIN;\n\\i '{scripts / 'prepare_serial_saga_restore.sql'}'\n"
                                               "\\echo RESTORE_LOCKED\n")
                         restoring.stdin.flush()
@@ -927,17 +937,26 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                         expect(target(cutover), saved_cutover)
                         for route in ("move-activation", "move-activate", "move-reservation"):
                             expect(call(route, plan, operator), (409, b"FENCED"))
+                        hold_retirement.clear()
+                        release_retirement.set()
+                        expect(waiting_audit.result(timeout=5), (503, b"UNKNOWN"))
+                        proof_reads = control_reads.copy()
+                        expect(call("management-audit", audit_wire, operator), (503, b"UNKNOWN"))
+                        expect(control_reads, proof_reads)
                         _, errors = restoring.communicate(
                             f"\\i '{sql}'\n\\i '{scripts / 'quarantine_restored_serial_saga.sql'}'\nCOMMIT;\n",
                             timeout=12)
                         assert restoring.returncode == 0, errors
                     finally:
+                        release_retirement.set()
                         if restoring.poll() is None:
                             restoring.kill()
                 expect(target(cutover), saved_cutover)
                 expect(target("SELECT restore_epoch FROM ns_serial_saga_restore_quarantine;"), "2")
                 for route in ("move-activation", "move-activate"):
                     expect(call(route, plan, operator), (409, b"FENCED"))
+                expect(call("management-audit", audit_wire, operator), (503, b"UNKNOWN"))
+                expect(control_reads, proof_reads)
                 expect(call("tick"), (409, b"FENCED"))
                 expect(call("start", start_wire), (409, b"FENCED"))
                 expect(traffic, seen_traffic)

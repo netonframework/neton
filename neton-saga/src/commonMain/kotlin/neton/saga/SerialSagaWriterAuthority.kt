@@ -33,6 +33,15 @@ internal suspend fun DbContext.serialSagaRestoreQuarantined(): Boolean =
     fetchAll("SELECT to_regclass('public.ns_serial_saga_restore_quarantine') IS NOT NULL AS quarantined")
         .single().boolean("quarantined")
 
+/** Share the restore script's lock only with local transactions, never across peer I/O. */
+internal suspend fun DbContext.requireSerialSagaLiveRestoreBoundary() {
+    check(inTransaction())
+    val acquired = fetchAll("""
+        SELECT pg_try_advisory_xact_lock_shared(hashtextextended('neton:serial-saga:backup-restore',0)) AS acquired
+    """.trimIndent()).single().boolean("acquired")
+    if (!acquired || serialSagaRestoreQuarantined()) throw SerialSagaWriterFenced()
+}
+
 internal suspend fun DbContext.serialSagaCutover(scope: SagaStartScope) = fetchAll("""
     SELECT plan,phase,writer_epoch,retention_enabled,receipt_id::text AS receipt,source_receipt_id::text AS source_receipt,
            digest,coalesce(drain_deadline>clock_timestamp(),false) AS drain_live
