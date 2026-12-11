@@ -221,8 +221,10 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
             // Verify the original snapshot, but never activate a lease issued on the source clock.
             // Keep attempt and due time intact so a claimed invocation remains query-only.
             execute("""
-                UPDATE ns_serial_saga_intent i SET lease_until_ms=NULL
-                FROM ($starts) b WHERE i.saga_id=b.saga_id AND i.lease_until_ms IS NOT NULL
+                UPDATE ns_serial_saga_intent i SET lease_until_ms=NULL,
+                    due_ms=CASE WHEN to_jsonb(i)->>'drain_result_json' IS NOT NULL THEN 0 ELSE i.due_ms END
+                FROM ($starts) b WHERE i.saga_id=b.saga_id
+                  AND (i.lease_until_ms IS NOT NULL OR to_jsonb(i)->>'drain_result_json' IS NOT NULL)
             """.trimIndent(), plan.scope.serialArgs)
             val row = fetchAll("""
                 UPDATE ns_serial_saga_cutover SET phase='ACTIVE',receipt_id=gen_random_uuid(),
@@ -428,7 +430,10 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
                     THEN to_jsonb(r)-ARRAY['trace_id','start_span_id'] ELSE to_jsonb(r) END
                 """.trimIndent()),
             Part("intents", "ns_serial_saga_intent", "SELECT i.* FROM ns_serial_saga_intent i JOIN ($starts) b USING (saga_id)",
-                "r.invocation_id COLLATE \"C\""),
+                "r.invocation_id COLLATE \"C\"", """
+                    CASE WHEN to_jsonb(r)->>'drain_result_json' IS NULL
+                    THEN to_jsonb(r)-'drain_result_json' ELSE to_jsonb(r) END
+                """.trimIndent()),
             Part("commandScopes", "ns_serial_saga_command_scope", registry, "r.command_scope COLLATE \"C\""),
             Part("commands", "nd_management_command", commands, "r.receipt_id"),
             Part("audit", "nd_management_audit", "SELECT a.* FROM nd_management_audit a JOIN ($commands) c USING (receipt_id)", "r.receipt_id"),

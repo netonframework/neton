@@ -11,6 +11,7 @@ test -x "$binary"
     psql --version
     python3 -B -u tools/ci/durable_payload_drain.py "$binary"
     python3 -B -u tools/ci/durable_external_payload_migration.py "$binary"
+    python3 -B -u tools/ci/serial_saga_runtime.py "$binary" --drain-evidence-only
     python3 -B -u tools/ci/durable_payload_joint_drain.py "$binary" --with-saga
 } 2>&1 | tee "$log"
 
@@ -21,4 +22,5 @@ grep -Fq 'DC-38 direct HTTP PASS:' "$log"
 grep -Fq 'DC-21/DC-38 direct restore PASS:' "$log"
 grep -Fq 'DC-39/DC-41 joint Saga PASS:' "$log"
 grep -Fq 'DC-49 serial Saga maintenance PASS:' "$log"
+grep -Fq 'DC-49 late Saga RESULT PASS:' "$log"
 grep -Fq 'DC-34 scoped claim PASS:' "$log"

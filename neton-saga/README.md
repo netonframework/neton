@@ -101,8 +101,18 @@ and lookup permission from trusted authentication. An unknown audit is not a
 missing receipt or authorization to retry a command. With V015, bind both
 migration instances to the same pool key from the plan; the target must reserve imported pending slots
 before it opens. Live source leases must drain; old lease timestamps are removed
-on activation, without changing attempts, due times or invocation identities.
+on activation, without changing attempts, ordinary due times or invocation identities.
 The move admits up to 4,096 records and 2 MB per scope.
+
+Apply V020 on both databases before allowing late RESULT intake during cutover.
+Once the pinned drain deadline has elapsed, authenticated `recordResult` can
+return `RECORDED` for an already dispatched invocation: only the evidence was
+committed, not the Saga step or business completion. A busy or retired source
+does not acknowledge new evidence. Retry through trusted authority routing; do
+not redispatch the business operation. Retirement includes committed evidence in
+the snapshot. Activation makes that local evidence eligible for the target worker
+without authorizing another network attempt. A target that cannot retain the
+evidence does not activate.
 
 For disaster recovery, restore only to an isolated PostgreSQL database under
 a maintenance role. In one `psql --single-transaction -v ON_ERROR_STOP=1` call,

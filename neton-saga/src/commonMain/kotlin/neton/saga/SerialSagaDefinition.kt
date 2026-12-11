@@ -110,7 +110,8 @@ interface SagaStepTransport {
 
 @Serializable
 enum class SerialSagaState { WAITING, COMPENSATING, SUCCEEDED, COMPENSATED, NEEDS_ATTENTION }
-enum class SagaResultDisposition { APPLIED, DUPLICATE, CONFLICT, NOT_MATCHED, INVALID, DEFINITION_UNAVAILABLE }
+/** RECORDED is durable evidence only; it does not mean the Saga applied or completed the step. */
+enum class SagaResultDisposition { APPLIED, DUPLICATE, CONFLICT, NOT_MATCHED, INVALID, DEFINITION_UNAVAILABLE, RECORDED }
 enum class SagaWorkerOutcome { IDLE, PROGRESSED }
 enum class SagaDiscardedReplyReason { STALE_CLAIM, FENCED_WRITER }
 

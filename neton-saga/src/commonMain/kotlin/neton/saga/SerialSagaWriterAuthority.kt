@@ -13,16 +13,20 @@ internal val SagaStartScope.serialArgs
 
 internal const val SERIAL_SCOPE = "namespace=:ns AND tenant=:tenant AND caller_scope=:caller"
 
-internal suspend fun DbContext.serialSagaScopeLock(scope: SagaStartScope, exclusive: Boolean): Boolean {
+internal suspend fun DbContext.serialSagaScopeLock(scope: SagaStartScope, exclusive: Boolean, tryShared: Boolean = false): Boolean {
     check(inTransaction())
     requireSerialSagaLiveRestoreBoundary()
-    val function = if (exclusive) "pg_try_advisory_xact_lock" else "pg_advisory_xact_lock_shared"
+    val function = when {
+        exclusive -> "pg_try_advisory_xact_lock"
+        tryShared -> "pg_try_advisory_xact_lock_shared"
+        else -> "pg_advisory_xact_lock_shared"
+    }
     val row = fetchAll("""
         SELECT $function(hashtextextended(:scope,1852404583))::text AS locked,
                current_setting('transaction_isolation') AS isolation
     """.trimIndent(), mapOf("scope" to Json.encodeToString(scope))).single()
     check(row.string("isolation") == "read committed") { "Serial Saga authority requires READ COMMITTED" }
-    if (exclusive && row.string("locked") != "true") throw SerialSagaMaintenanceBusy()
+    if ((exclusive || tryShared) && row.string("locked") != "true") throw SerialSagaMaintenanceBusy()
     // Read the catalog and authority after the scope lock, using a fresh READ COMMITTED snapshot.
     return fetchAll("SELECT to_regclass('ns_serial_saga_cutover') IS NOT NULL AS installed")
         .single().boolean("installed")
@@ -52,6 +56,22 @@ internal suspend fun DbContext.serialSagaWriterAuthorized(scope: SagaStartScope,
     settling: Boolean = false): Boolean {
     val installed = serialSagaScopeLock(scope, exclusive = false)
     return serialSagaWriterAuthorizedUnderLock(scope, writerEpoch, installed, settling)
+}
+
+internal enum class SerialSagaResultAdmission { ACTIVE, EVIDENCE_ONLY, FENCED }
+
+/** The shared lock orders evidence commit against the exclusive retirement snapshot. */
+internal suspend fun DbContext.serialSagaResultAdmission(scope: SagaStartScope, writerEpoch: Long): SerialSagaResultAdmission {
+    val installed = try { serialSagaScopeLock(scope, exclusive = false, tryShared = true) }
+    catch (_: SerialSagaMaintenanceBusy) { return SerialSagaResultAdmission.FENCED }
+    val cutover = if (installed) serialSagaCutover(scope) else null
+    if (cutover == null) return if (writerEpoch == 0L) SerialSagaResultAdmission.ACTIVE else SerialSagaResultAdmission.FENCED
+    if (cutover.long("writer_epoch") != writerEpoch) return SerialSagaResultAdmission.FENCED
+    return when (cutover.string("phase")) {
+        "SOURCE", "ACTIVE" -> SerialSagaResultAdmission.ACTIVE
+        "DRAINING" -> if (cutover.boolean("drain_live")) SerialSagaResultAdmission.FENCED else SerialSagaResultAdmission.EVIDENCE_ONLY
+        else -> SerialSagaResultAdmission.FENCED
+    }
 }
 
 private suspend fun DbContext.serialSagaWriterAuthorizedUnderLock(
