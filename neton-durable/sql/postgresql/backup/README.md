@@ -55,11 +55,11 @@ Authoritative cutover proof reads and control writes are also rejected on the
 sealed database. A historic retirement or activation receipt remains inspectable
 in the archive but cannot authorize another controller to continue a migration.
 Updated payload janitors also reject batch and single-key deletion claims on a
-database carrying either restore seal. A snapshot can show a staged object as
+database carrying an Inbox, Outbox, or payload restore seal. A snapshot can show a staged object as
 unreferenced even though the original database later bound it. Keep old
 janitors and their object-store credentials away from restored databases;
 the database seal cannot stop an older process from sending an external DELETE.
-Updated catalogs refuse upload admission on either seal. Old handles cannot
+Updated catalogs refuse upload admission on any of those seals. Old handles cannot
 claim a managed PUT or direct grant, and the multipart broker cannot mutate
 parts, complete an upload, or issue an explicit or scheduled abort. The seal
 does not revoke credentials or outstanding grants held outside the database.
@@ -68,9 +68,27 @@ Updated catalogs reject new or prepared reads and reference changes on a
 sealed database. Use the original authoritative catalog to recheck current
 ownership before serving object contents.
 
-The integration entry point is `tools/ci/durable_outbox_backup.py <native-fixture>`.
+## Restoring a payload catalog
+
+For a database with an external payload catalog, including a standalone catalog
+without Inbox or Outbox tables, use `prepare_payload_restore.sql`, the trusted archive
+SQL, then `quarantine_restored_payload.sql` in the same
+`psql --single-transaction -v ON_ERROR_STOP=1 -v restored_database=DATABASE`
+invocation against an offline target. Apply the other restore profiles as well
+when their resources are present; the payload seal does not seal other workers'
+tables. Keep the target out of authority routing and do not grant the runtime
+role ownership of the sealed relations. The snapshot remains readable for
+reconciliation, but the sealed catalog cannot authorize object I/O, drain, or
+migration. Workers must also be isolated at the object store: an already issued
+direct grant is not revoked by a PostgreSQL seal.
+
+## Integration tests
+
+The Outbox integration entry point is `tools/ci/durable_outbox_backup.py <native-fixture>`.
 Use a disposable PostgreSQL instance whose fixture administrator can create databases
 and the temporary runtime login; the fixture drops both after the test.
+The payload profile is also required by `tools/ci/run-durable-object-contracts.sh`,
+which exercises the sealed catalog against disposable PostgreSQL and MinIO.
 
 ## Restoring an Inbox database
 

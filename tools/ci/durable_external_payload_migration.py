@@ -22,24 +22,36 @@ from durable_payload import minio
 from durable_payload_external_closure import Minio
 
 
-def archive_target(original, sql, archive):
-    # Use the same restore boundary as an Inbox participating in the target database.
-    migrations = ROOT / "neton-durable/sql/postgresql"
-    sql((migrations / "V001__dc03_inbox.sql").read_text())
-    subprocess.run(["pg_dump", "--format=custom", "--file", archive, original], check=True)
+def archive_target(original, sql, archive, profile="inbox"):
+    if profile == "inbox":
+        migrations = ROOT / "neton-durable/sql/postgresql"
+        sql((migrations / "V001__dc03_inbox.sql").read_text())
+    subprocess.run(["pg_dump", "-h", "127.0.0.1", "--format=custom", "--file", archive, original], check=True)
 
 
-def restore_quarantined_target(stack, archive):
+def restore_quarantined_target(stack, archive, profile="inbox"):
     migrations = ROOT / "neton-durable/sql/postgresql"
     restored, restored_sql = stack.enter_context(database("migration"))
     with TemporaryDirectory() as work:
         statements = Path(work) / "restore.sql"
         subprocess.run(["pg_restore", "--clean", "--if-exists", "--no-owner", "--no-privileges",
                         "--file", statements, archive], check=True)
-        result = subprocess.run(["psql", "-Xq", "-v", "ON_ERROR_STOP=1", "--single-transaction", "-d", restored,
+        command = ["psql", "-h", "127.0.0.1", "-Xq", "-v", "ON_ERROR_STOP=1", "--single-transaction", "-d", restored]
+        prepare = migrations / f"backup/prepare_{profile}_restore.sql"
+        seal = migrations / f"backup/quarantine_restored_{profile}.sql"
+        if profile == "payload":
+            checks = (
+                (["-f", statements, "-f", seal], "must be prepared"),
+                (["-v", "restored_database=not_the_target", "-f", prepare, "-f", statements, "-f", seal],
+                 "does not match reservation"),
+            )
+            for args, message in checks:
+                rejected = subprocess.run(command + args, capture_output=True, text=True)
+                assert rejected.returncode and message in rejected.stderr, rejected.stderr
+                expect(restored_sql("SELECT to_regclass('public.fixture_external_closure') IS NULL;"), "t")
+        result = subprocess.run(command + [
                         "-v", f"restored_database={restored_sql('SELECT current_database();')}",
-                        "-v", "restored_generation=1", "-f", migrations / "backup/prepare_inbox_restore.sql",
-                        "-f", statements, "-f", migrations / "backup/quarantine_restored_inbox.sql"],
+                        "-v", "restored_generation=1", "-f", prepare, "-f", statements, "-f", seal],
                        capture_output=True, text=True)
         if result.returncode:
             raise AssertionError(f"Quarantined fixture restore failed: {result.stderr.strip()}")
@@ -461,10 +473,26 @@ def run_upload_restore(binary):
         expect(ok(live, "attach", f"{read_key}|owner"), "ATTACHED")
         prepared = f"{read_key}|owner|{uuid.uuid4()}"
         expect(ok(live, "prepare-read", prepared), "PREPARED")
+        sql("""
+            UPDATE nd_payload_reader SET expires_at=clock_timestamp()+interval '1 minute',
+                hard_until=clock_timestamp()+interval '2 minutes' WHERE object_key=:'key';
+        """, key=read_key)
+        original_deadlines = sql("SELECT upload_until,retain_until FROM nd_payload WHERE object_key=:'key';", key=key)
+        upload_until, retain_until = original_deadlines.split("|")
+        sql("UPDATE nd_payload SET upload_until=now(),retain_until=now() WHERE object_key=:'key';", key=key)
         archive = work / "upload.dump"
-        archive_target(original, sql, archive)
+        archive_target(original, sql, archive, profile="payload")
+        sql("""
+            UPDATE nd_payload SET upload_until=:'upload_until',retain_until=:'retain_until' WHERE object_key=:'key';
+        """, key=key, upload_until=upload_until, retain_until=retain_until)
         expect(ok(live, "detach", f"{read_key}|owner"), "DETACHED")
-        restored, restored_sql = restore_quarantined_target(stack, archive)
+        restored, restored_sql = restore_quarantined_target(stack, archive, profile="payload")
+        expect(restored_sql("""
+            SELECT to_regclass('public.nd_payload_restore_quarantine') IS NOT NULL
+              AND to_regclass('public.nd_dc03_inbox') IS NULL
+              AND to_regclass('public.nd_inbox_restore_quarantine') IS NULL
+              AND to_regprocedure('public.nd_reject_restored_outbox_writer_change()') IS NULL;
+        """), "t")
         restored_process, clone = start(stack, binary, "payload", restored, auth, payload=config)
         paused, refused = (503, b"PAYLOAD_UPLOAD_PAUSED"), (409, b"REFUSED")
 
@@ -474,10 +502,13 @@ def run_upload_restore(binary):
                          ("multipart-abort", part), ("direct-claim", direct), ("managed-put", f"{managed}|replacement")):
             expect(call(clone, op, body), refused)
 
-        restored_sql("""
-            UPDATE nd_payload_reader SET expires_at=clock_timestamp()+interval '30 seconds',
-                hard_until=clock_timestamp()+interval '1 minute' WHERE object_key=:'key';
-        """, key=read_key)
+        for statement in ("UPDATE nd_payload_reader SET expires_at=clock_timestamp();",
+                          "DELETE FROM nd_payload_ref;", "TRUNCATE nd_payload_reader;"):
+            attempt = subprocess.run(
+                ["psql", "-h", "127.0.0.1", "-Xq", "-v", "ON_ERROR_STOP=1", "-d", restored,
+                 "-c", "SET session_replication_role=replica;", "-c", statement],
+                capture_output=True, text=True)
+            assert attempt.returncode and "Restored payload catalog is quarantined" in attempt.stderr, attempt.stderr
         read_state = "SELECT token,version,available FROM nd_payload_reader WHERE object_key=:'key';"
         original_reader = restored_sql(read_state, key=read_key)
         expect(original_reader.split("|")[-1], "t")
@@ -496,7 +527,6 @@ def run_upload_restore(binary):
         expect(ok(live, "read", fresh), "original-read")
         print("DC-21/DC-35/DC-43 PASS: restored references cannot authorize reads or reference changes")
 
-        restored_sql("UPDATE nd_payload SET upload_until=now(),retain_until=now() WHERE object_key=:'key';", key=key)
         stop(restored_process)
         _, clone = start(stack, binary, "payload", restored, auth, payload=config)
         expect(call(clone, "multipart-abort-expired"), (200, b"0"))
@@ -513,7 +543,7 @@ def run_upload_restore(binary):
         output = work / "completed"
         store.aws("get-object", "--key", key, str(output), check=True)
         expect(output.read_bytes(), b"original")
-        print("DC-21/DC-38 PASS: restored upload handles cannot mutate MinIO; the original broker can still finish")
+        print("DC-21/DC-38 standalone restore PASS: restored handles cannot mutate MinIO; the original broker can still finish")
 
 
 def run_direct_http_closure(binary):

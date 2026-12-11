@@ -461,4 +461,5 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
 
 // The reserved Outbox seal function is present even in backups made before control-table sealing.
 internal const val migrationRestoreOpen = """to_regclass('public.nd_inbox_restore_quarantine') IS NULL
+    AND to_regclass('public.nd_payload_restore_quarantine') IS NULL
     AND to_regprocedure('public.nd_reject_restored_outbox_writer_change()') IS NULL"""

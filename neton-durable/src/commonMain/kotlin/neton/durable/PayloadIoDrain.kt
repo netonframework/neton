@@ -10,7 +10,10 @@ internal class PayloadIoDrain(private val db: DbContext, private val tenant: Str
 
     private suspend fun DbContext.gate(shared: Boolean): Boolean {
         val lock = if (shared) "pg_try_advisory_xact_lock_shared" else "pg_try_advisory_xact_lock"
-        return fetchAll("SELECT $lock(hashtextextended('neton-payload-io-drain:'||:tenant,0)) AS held", scoped)
+        return fetchAll("""
+            SELECT CASE WHEN $migrationRestoreOpen
+                THEN $lock(hashtextextended('neton-payload-io-drain:'||:tenant,0)) ELSE false END AS held
+        """.trimIndent(), scoped)
             .single().boolean("held")
     }
 
@@ -80,7 +83,7 @@ internal class PayloadIoDrain(private val db: DbContext, private val tenant: Str
 
     private suspend fun hasSeal(context: DbContext, args: Map<String, String>): Boolean = context.fetchAll("""
         SELECT 1 FROM nd_payload_migration_quiescence
-        WHERE retirement_id=CAST(:receipt AS uuid) AND tenant=:tenant AND drain_id=:id
+        WHERE retirement_id=CAST(:receipt AS uuid) AND tenant=:tenant AND drain_id=:id AND $migrationRestoreOpen
     """.trimIndent(), args).isNotEmpty()
 
     private suspend fun status(context: DbContext, id: String, timeoutMillis: Long?): PayloadIoDrainStatus? {
