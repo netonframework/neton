@@ -332,7 +332,8 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
     suspend fun findEvidenceRecovery(commandScope: String, command: SerialSagaRecoveryCommand, actor: String,
         authorize: suspend () -> Boolean): CommandReceipt? {
         val (scope, fingerprint) = recoveryBinding(commandScope, command, actor, authorize)
-        return DurableCommands(db, scope).lookup(actor, command.commandId, fingerprint, authorize)
+        return DurableCommands(SerialSagaWriterDb(db, this.scope, writerEpoch, receiptRead = true), scope)
+            .lookup(actor, command.commandId, fingerprint, authorize)
     }
 
     private suspend fun recoveryBinding(commandScope: String, command: SerialSagaRecoveryCommand, actor: String,
@@ -350,7 +351,8 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
         boundary()
         require(serialKey(commandScope))
         val binding = db.serialSagaCommandScope(scope, "cancel", commandScope)
-        return SagaCancellation(if (write) SerialSagaWriterDb(writeDb, scope, writerEpoch, binding) else db, binding)
+        return SagaCancellation(if (write) SerialSagaWriterDb(writeDb, scope, writerEpoch, binding)
+            else SerialSagaWriterDb(db, scope, writerEpoch, receiptRead = true), binding)
     }
 
     private suspend fun DbContext.claim(drainPendingOnly: Boolean): Work? {

@@ -101,9 +101,23 @@ internal class SerialSagaWriterDb(
     private val scope: SagaStartScope,
     private val epoch: Long,
     private val commandScope: String? = null,
+    private val receiptRead: Boolean = false,
 ) : DbContext by db {
     override suspend fun <R> transaction(block: suspend DbContext.() -> R): R = db.transaction {
-        val installed = serialSagaScopeLock(scope, exclusive = false)
+        if (receiptRead) {
+            check(commandScope == null)
+            execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED, READ ONLY")
+            fetchAll("""
+                SELECT CASE WHEN setting::integer NOT BETWEEN 1 AND 1000
+                    THEN set_config(name,'1s',true) END AS capped
+                FROM pg_settings WHERE name IN ('lock_timeout','statement_timeout')
+            """.trimIndent()).also { check(it.size == 2) }
+        }
+        val installed = try {
+            serialSagaScopeLock(scope, exclusive = false, tryShared = receiptRead)
+        } catch (_: SerialSagaMaintenanceBusy) {
+            throw SerialSagaWriterFenced()
+        }
         if (!serialSagaWriterAuthorizedUnderLock(scope, epoch, installed)) throw SerialSagaWriterFenced()
         if (commandScope != null && installed) execute("""
             INSERT INTO ns_serial_saga_command_scope(namespace,tenant,caller_scope,command_scope)

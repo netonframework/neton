@@ -60,7 +60,7 @@ class DurableCommands(private val db: DbContext, private val scope: String) {
 
     suspend fun lookup(actor: String, commandId: String, digest: String, authorize: suspend () -> Boolean): CommandReceipt? {
         val key = preflight(actor, commandId, digest, authorize)
-        return deliverAuthorized(authorize) { find(key, digest) }
+        return deliverAuthorized(authorize) { db.transaction { find(key, digest) } }
     }
 
     private suspend fun <T> deliverAuthorized(authorize: suspend () -> Boolean, observe: suspend () -> T): T {
@@ -81,8 +81,8 @@ class DurableCommands(private val db: DbContext, private val scope: String) {
         return mapOf("scope" to scope, "actor" to actor, "id" to id)
     }
 
-    private suspend fun find(key: Map<String, String>, digest: String): CommandReceipt? {
-        val row = db.fetchAll("SELECT digest,receipt_id::text AS receipt,outcome FROM nd_management_command WHERE $where",
+    private suspend fun DbContext.find(key: Map<String, String>, digest: String): CommandReceipt? {
+        val row = fetchAll("SELECT digest,receipt_id::text AS receipt,outcome FROM nd_management_command WHERE $where",
             key).singleOrNull() ?: return null
         if (row.string("digest") != digest) throw CommandIdentityConflict()
         return CommandReceipt(row.string("receipt"), CommandDecision.valueOf(row.string("outcome")))

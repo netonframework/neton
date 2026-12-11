@@ -66,7 +66,8 @@ class SerialSagaArchive(private val db: DbContext, private val scope: SagaStartS
     suspend fun findArchive(command: SerialSagaArchiveCommand, actor: String,
         authorize: suspend () -> Boolean): CommandReceipt? {
         val (domain, fingerprint) = binding(command, actor, authorize)
-        return DurableCommands(db, domain).lookup(actor, command.commandId, fingerprint, authorize)
+        return DurableCommands(SerialSagaWriterDb(db, scope, writerEpoch, receiptRead = true), domain)
+            .lookup(actor, command.commandId, fingerprint, authorize)
     }
 
     private suspend fun binding(command: SerialSagaArchiveCommand, actor: String, authorize: suspend () -> Boolean): Pair<String, String> {

@@ -512,6 +512,10 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
         expect(call("start", start_wire.replace("order-7", "other")), (409, b"CONFLICT"))
         saga = first[1].decode()
         if backup:
+            command = json.dumps(dict(sagaId=saga, commandId="archived-conflict", expectedRevision=0))
+            archived_receipt = call("archive", command, operator)
+            expect(archived_receipt[0], 200)
+            expect(call("archive-status", command, operator), archived_receipt)
             restored_uri, restored = stack.enter_context(database("coordinator"))
             install(restored)
             work = Path(stack.enter_context(tempfile.TemporaryDirectory()))
@@ -601,6 +605,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                     legacyCommandScopes=["checkout"], capacityPool="serial-fixture"))
                 expect(request(restored_port, "/serial/tick", "", token), (409, b"FENCED"))
                 expect(request(restored_port, "/serial/start", start_wire, token), (409, b"FENCED"))
+                expect(request(restored_port, "/serial/archive-status", command, operator), (409, b"FENCED"))
                 expect(request(restored_port, "/serial/result", json.dumps(evidence["reserve"]), token), (409, b"FENCED"))
                 expect(request(restored_port, "/serial/move-prepare", plan, operator), (409, b"FENCED"))
                 expect(request(restored_port, "/serial/move-retirement", plan, operator), (409, b"FENCED"))
@@ -721,10 +726,28 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             target_proc, target_port = boot(target_uri, target_endpoint)
             expect(call("move-prepare", plan, operator), (200, b"PREPARED"))
             expect(request(target_port, "/serial/move-reserve", plan, operator), (200, b"RESERVED"))
+            receipt_checks = []
+            if not late_drain:
+                cancel_wire = json.dumps(dict(sagaId=saga, commandId="stale-cancel", expectedVersion=9999, reason="test"))
+                recovery_wire = json.dumps(dict(evidence["capture"], commandId="stale-recovery",
+                                                expectedRevision=9999, evidenceId="original-capture"))
+                for route, wire in (("archive", json.dumps(archived)), ("cancel", cancel_wire), ("recover", recovery_wire)):
+                    reply = call(route, wire, operator)
+                    expect(reply[0], 200)
+                    expect(json.loads(reply[1])["decision"], "CONFLICT")
+                    expect(call(route + "-status", wire, operator), reply)
+                    expect(request(target_port, f"/serial/{route}-status", wire, operator), (409, b"FENCED"))
+                    receipt_checks.append((route + "-status", wire, reply))
             pending = "SELECT invocation_id,lane FROM ns_serial_saga_pending_capacity ORDER BY invocation_id;"
             source_pending = coordinator(pending)
             fence = """SELECT pg_backend_pid() FROM pg_advisory_xact_lock_shared(hashtextextended(
                 '{"namespace":"serial-fixture","tenant":"local","caller":"checkout"}',1852404583));"""
+            if receipt_checks:
+                with _hold_fixture_lock(coordinator, fence.replace("_lock_shared", "_lock"), "Saga lookup contention"):
+                    for route, wire, _ in receipt_checks:
+                        expect(call(route, wire, operator), (409, b"FENCED"))
+                for route, wire, reply in receipt_checks:
+                    expect(call(route, wire, operator), reply)
             with _hold_fixture_lock(coordinator, fence, "serial saga shared writer"):
                 started = time.monotonic()
                 expect(call("move-freeze", plan, operator), (503, b"MAINTENANCE_BUSY"))
@@ -813,6 +836,8 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             audit_wire = json.dumps({"plan": json.loads(plan), "receiptId": pre_terminal["receiptId"]})
             expect(request(target_port, "/serial/management-audit", audit_wire, operator), (503, b"UNKNOWN"))
             expect(call("management-audit", audit_wire, operator), (503, b"UNKNOWN"))
+            for route, wire, _ in receipt_checks:
+                expect(call(route, wire, operator), (409, b"FENCED"))
             expect(call("tick"), (200, b"IDLE"))
             expect(call("start", start_wire), (409, b"FENCED"))
             expect(call("result", json.dumps(evidence["capture"])), (503, b"RETRY_AUTHORITY"))
@@ -913,6 +938,11 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             expect(call("management-audit", audit_wire), (401, b"UNAUTHORIZED"))
             expect(call("management-audit", audit_wire, operator),
                    (200, f"{pre_terminal['receiptId']}|pre-terminal|CONFLICT".encode()))
+            for route, wire, reply in receipt_checks:
+                expect(call(route, wire, operator), reply)
+                expect(request(ports["source"], f"/serial/{route}", wire, operator), (409, b"FENCED"))
+            if receipt_checks:
+                print("DC-39 Saga command lookup PASS: standby and retired deny; activated target returns original decisions")
             expect(call("start", start_wire, traceparent=f"00-{'c' * 32}-{'d' * 16}-01"), first)
             coordinator = target
             expect(coordinator("SELECT trace_id,start_span_id FROM ns_serial_saga;"), original_trace)
