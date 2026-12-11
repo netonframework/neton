@@ -28,6 +28,14 @@ enum class ResultDeliveryFailure { UNCONFIRMED, ATTEMPTS_EXHAUSTED, DEADLINE_ELA
 data class ResultDeliveryStatus(val state: ResultDeliveryState, val attempts: Int, val sendUntil: Long,
     val lastFailure: ResultDeliveryFailure? = null)
 
+@Serializable
+data class ResultEvidenceCommand(val receiptId: String, val commandId: String, val expectedAttempts: Int, val reasonCode: String)
+
+/** One accepted decision per original RESULT. The trusted actor is not taken from the command body. */
+@Serializable
+data class ResultEvidenceAudit(val auditId: String, val command: ResultEvidenceCommand, val actor: String,
+    val operationId: String, val decidedAtEpochMillis: Long)
+
 /**
  * A single committed snapshot of the bounded scope. Lease counts describe stored states.
  * Backlog age starts at the earliest canonical Inbox acceptance among unconfirmed RESULTs;
@@ -175,6 +183,79 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
                 row.longOrNull("oldest_unconfirmed_age"), row.long("awaiting_result"))
         }
     }
+
+    /**
+     * Confirm an exhausted, intact RESULT only against the original sender's independently read
+     * durable proof (V047). [readTrusted] must not push or settle anything, and runs outside SQL.
+     * [authorize] must be bounded and side-effect-free; it is also checked after waits and before commit.
+     * No proof or a stale command returns null; a committed replay returns its original audit.
+     */
+    suspend fun reconcileEvidence(command: ResultEvidenceCommand, actor: String, authorize: suspend () -> Boolean,
+        readTrusted: suspend (SenderResultProofRequest) -> SenderResultPushAck?): ResultEvidenceAudit? {
+        require(outboxUuid.matches(command.receiptId) && command.expectedAttempts in 0..8)
+        require(listOf(actor, command.commandId).all { it.length in 1..128 && '\u0000' !in it })
+        require(command.reasonCode.matches(Regex("[A-Z][A-Z0-9_]{0,63}")))
+        suspend fun requireAccess() { if (!authorize()) throw CommandDenied() }
+        fun Row.replay(): ResultEvidenceAudit? {
+            val audit = stringOrNull("recovery_audit")?.let { Json.decodeFromString<ResultEvidenceAudit>(it) }
+            return audit?.takeIf { it.actor == actor && it.command == command }
+        }
+        fun Row.candidate() = string("state") == "NEEDS_ATTENTION" &&
+            int("attempts") == command.expectedAttempts && stringOrNull("last_failure") != "INVALID_ENVELOPE"
+        requireAccess()
+        val initial = db.inboxTransaction(scope, InboxProfile.ASYNC) {
+            val row = recoveryRow(command.receiptId, lock = false)
+            requireAccess()
+            row
+        }
+        requireAccess()
+        if (initial == null) return null
+        if (initial.stringOrNull("recovery_audit") != null) return initial.replay()
+        if (!initial.candidate()) return null
+        val original = initial.readStoredResult(bound = true) ?: return null
+        val proof = SenderResultProofRequest(original.operationId, original.receipt.identity, command.receiptId)
+        val evidence = withTimeoutOrNull(5_000) { readTrusted(proof) }
+        requireAccess()
+        if (evidence != SenderResultPushAck(1, original)) return null
+        val result = db.inboxTransaction(scope, InboxProfile.ASYNC) {
+            fetchAll("""
+                SELECT CASE WHEN setting::integer NOT BETWEEN 1 AND 5000
+                    THEN set_config('lock_timeout','5s',true) END
+                FROM pg_settings WHERE name='lock_timeout'
+            """.trimIndent())
+            val row = recoveryRow(command.receiptId, lock = true)
+            requireAccess()
+            if (row == null) return@inboxTransaction null
+            if (row.stringOrNull("recovery_audit") != null) return@inboxTransaction row.replay()
+            if (!row.candidate() || row.string("wire") != initial.string("wire") || row.readStoredResult(true) != original)
+                return@inboxTransaction null
+            val clock = fetchAll("""
+                SELECT gen_random_uuid()::text AS id,
+                    floor(extract(epoch FROM clock_timestamp())*1000)::bigint AS millis
+            """.trimIndent()).single()
+            val audit = ResultEvidenceAudit(clock.string("id"), command, actor, proof.operationId, clock.long("millis"))
+            check(execute("""
+                UPDATE nd_async_result_outbox SET state='CONFIRMED',last_failure=NULL,recovery_audit=CAST(:audit AS jsonb)
+                WHERE $inboxWhere AND receipt_id=CAST(:id AS uuid) AND state='NEEDS_ATTENTION'
+            """.trimIndent(), args + mapOf("id" to command.receiptId, "audit" to Json.encodeToString(audit))) == 1L)
+            requireAccess()
+            audit
+        }
+        requireAccess()
+        return result
+    }
+
+    private suspend fun DbContext.recoveryRow(receiptId: String, lock: Boolean): Row? = fetchAll("""
+        SELECT q.receipt_id::text AS id,q.state,q.attempts,q.last_failure,q.wire,q.send_until,q.recovery_audit::text AS recovery_audit,
+            i.message_id,i.invocation_id,i.digest,i.result,i.rejection,
+            to_jsonb(i)->>'result_operation_id' AS bound_operation,
+            CAST(to_jsonb(i)->>'result_send_until' AS bigint) AS bound_deadline
+        FROM nd_async_result_outbox q JOIN nd_async_inbox i USING (receipt_id)
+        WHERE q.namespace=:ns AND q.tenant=:tenant AND q.source_id=:src AND q.target_id=:dst
+          AND i.namespace=q.namespace AND i.tenant=q.tenant AND i.source_id=q.source_id AND i.target_id=q.target_id
+          AND q.receipt_id=CAST(:id AS uuid)
+        ${if (lock) "FOR UPDATE OF q" else ""}
+    """.trimIndent(), args + ("id" to receiptId)).singleOrNull()
 
     /**
      * Run in an owned coroutine; cancel and join before closing the transport or database.

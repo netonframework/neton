@@ -24,7 +24,7 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
         settle_wait=False, pending_reserve=False, send_cutoff=False, client_timeout=False, reserved_sink=False,
         compete=False, corrupt=None, proof_mode=False):
     assert not compete or (reserved_sink and not callback and capacity == 256 and not pending_reserve)
-    trace = (callback or reserved_sink) and (migrate or cancel)
+    trace = (callback or reserved_sink) and (migrate or cancel) and not proof_mode
     original_trace_id = "1" * 32
     original_trace = f"00-{original_trace_id}-{'2' * 16}-00" if trace else None
     other_trace = f"00-{'a' * 32}-{'b' * 16}-00" if trace else None
@@ -41,6 +41,7 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
         binding_schema = (ROOT / "neton-durable/sql/postgresql/V044__async_inbox_result_binding.sql").read_text()
         terminal_fence = (ROOT / "neton-durable/sql/postgresql/V045__async_inbox_result_terminal_fence.sql").read_text()
         invalid_schema = (ROOT / "neton-durable/sql/postgresql/V046__async_result_invalid_envelope.sql").read_text()
+        audit_schema = (ROOT / "neton-durable/sql/postgresql/V047__async_result_recovery_audit.sql").read_text()
         for sql in ((receiver_sql, target_sql) if migrate else (receiver_sql,)):
             sql((ROOT / "neton-durable/sql/postgresql/V032__async_result_outbox.sql").read_text())
             sql("CREATE TABLE receipt_gate(id integer PRIMARY KEY); INSERT INTO receipt_gate VALUES (1);")
@@ -51,6 +52,8 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
             receiver_sql(terminal_fence)
         if corrupt and corrupt != "legacy":
             receiver_sql(invalid_schema)
+        if proof_mode:
+            receiver_sql(audit_schema)
         token, push_token, status_token = (secrets.token_hex(32) for _ in range(3))
         def boot_sender():
             with patch.dict("os.environ", {
@@ -89,6 +92,7 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
         first_push = threading.Event()
         forward_push = threading.Event()
         corrupt_proof = threading.Event()
+        corrupt_terminal = threading.Event()
         observations = queue.Queue()
         lock = threading.Lock()
         wires = []
@@ -104,9 +108,12 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                     raw = self.rfile.read(int(self.headers["Content-Length"]))
                     if self.path == "/proof":
                         status, body = request(sender, "/outbox/results/proof", raw, push_token)
-                        if status == 200 and corrupt_proof.is_set():
+                        if status == 200 and (corrupt_proof.is_set() or corrupt_terminal.is_set()):
                             invalid = json.loads(body)
-                            invalid["result"]["operationId"] = str(uuid.uuid4())
+                            if corrupt_proof.is_set():
+                                invalid["result"]["operationId"] = str(uuid.uuid4())
+                            else:
+                                invalid["result"]["receipt"]["result"] = "not-the-persisted-terminal"
                             body = json.dumps(invalid).encode()
                         self.send_response(status)
                         self.send_header("Content-Length", str(len(body)))
@@ -424,7 +431,7 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
             if trace:
                 expect(request(port, accept_path, json.dumps(wire), traceparent=other_trace)[0], 401)
                 expect(receiver_sql("SELECT count(*) FROM nd_async_inbox;"), "0")
-            if reserved_sink and migrate:
+            if reserved_sink and migrate and not proof_mode:
                 with _hold_fixture_lock(receiver_sql, "SELECT pg_backend_pid() FROM ledger FOR UPDATE;",
                                         "canonical RESULT accepted before the effect can commit") as blocked:
                     status, body = request(port, accept_path, json.dumps(wire), token, traceparent=original_trace)
@@ -549,6 +556,58 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
             expect(receiver_sql("SELECT balance,applies FROM ledger;"), "7|1")
             expect(len(wires), 1)
             print("DC-23/DC-39 RESULT proof PASS: independently read exact committed evidence after restart without settlement or resend")
+            stop(receiver)
+            wake.set()
+            receiver_sql("UPDATE nd_async_result_outbox SET attempts=8,lease_until=clock_timestamp()-interval '1 second';")
+            active, active_port = boot()
+            wait_for(lambda: receiver_sql("SELECT state FROM nd_async_result_outbox;"), lambda s: s == "NEEDS_ATTENTION",
+                     "exhausted RESULT is visible before audited settlement")
+            reconcile = "/async/delivery-reconcile"
+            command = dict(receiptId=receipt, commandId="lost-ack", expectedAttempts=8, reasonCode="MATCHED_PROOF")
+            expect(request(active_port, reconcile, json.dumps(command), token)[0], 401)
+            stale = dict(command, expectedAttempts=7)
+            expect(request(active_port, reconcile, json.dumps(stale), status_token), (409, b"UNRESOLVED"))
+            corrupt_proof.set()
+            expect(request(active_port, reconcile, json.dumps(command), status_token), (409, b"UNRESOLVED"))
+            corrupt_proof.clear()
+            corrupt_terminal.set()
+            expect(request(active_port, reconcile, json.dumps(command), status_token), (409, b"UNRESOLVED"))
+            corrupt_terminal.clear()
+            expect(receiver_sql("SELECT state,recovery_audit IS NULL FROM nd_async_result_outbox;"), "NEEDS_ATTENTION|t")
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                jobs = [pool.submit(request, active_port, reconcile, json.dumps(command), status_token) for _ in range(2)]
+                one, two = [job.result(timeout=8) for job in jobs]
+            expect(one[0], 200)
+            expect(one, two)
+            audit = json.loads(one[1])
+            expect(audit["command"], command)
+            expect(audit["operationId"], operation)
+            expect(audit["actor"], "fixture-result-operator")
+            expect(receiver_sql("SELECT state,attempts,last_failure IS NULL FROM nd_async_result_outbox;"), "CONFIRMED|8|t")
+            expect(json.loads(receiver_sql("SELECT recovery_audit FROM nd_async_result_outbox;")), audit)
+            expect(request(active_port, reconcile, json.dumps(dict(command, reasonCode="CHANGED")), status_token),
+                   (409, b"UNRESOLVED"))
+            stop(active)
+            stop(sender_process)
+            if migrate:
+                for schema in (failure_schema, trace_schema, binding_schema, terminal_fence):
+                    target_sql(schema)
+                cutover("prepare", schema_conflict=True)
+                expect(target_sql("SELECT count(*) FROM nd_async_inbox;"), "0")
+                expect(target_sql("SELECT count(*) FROM nd_async_result_outbox;"), "0")
+                expect(target_sql("SELECT count(*) FROM nd_migration_batch;"), "0")
+                expect(target_sql("SELECT cursor_pos FROM nd_migration_control;"), "0")
+                target_sql(audit_schema)
+                cutover("prepare")
+                cutover("activate")
+                _, retired = boot()
+                expect(request(retired, reconcile, json.dumps(command), status_token), (503, b"UNKNOWN"))
+            _, active_port = boot(target_db)
+            expect(request(active_port, reconcile, json.dumps(command), status_token), one)
+            expect(json.loads(target_sql("SELECT recovery_audit FROM nd_async_result_outbox;")), audit)
+            expect(receiver_sql("SELECT balance,applies FROM ledger;"), "7|1")
+            expect(len(wires), 1)
+            print("DC-23/DC-39 RESULT audited settlement PASS: concurrent replay and cutover retain the original audit without resend")
             return
         original = next_wire()
         if corrupt:
@@ -893,4 +952,4 @@ if __name__ == "__main__":
     run(binary, reserved_sink=True, corrupt="binding")
     run(binary, reserved_sink=True, corrupt="legacy")
     run(binary, migrate=True, reserved_sink=True, corrupt="malformed")
-    run(binary, reserved_sink=True, proof_mode=True)
+    run(binary, migrate=True, reserved_sink=True, proof_mode=True)

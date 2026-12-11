@@ -8,7 +8,7 @@ internal object InboxSnapshot {
     private const val maxBytes = 3_200_000
 
     private class Shape(profile: InboxProfile, val returns: Boolean, val traced: Boolean, val bound: Boolean = false,
-        val resultFence: Boolean = false, val invalidFailure: Boolean = false) {
+        val resultFence: Boolean = false, val invalidFailure: Boolean = false, val recoveryAudit: Boolean = false) {
         private val async = profile == InboxProfile.ASYNC
         val table = if (async) "nd_async_inbox" else "nd_dc03_inbox"
         val other = if (async) "nd_dc03_inbox" else "nd_async_inbox"
@@ -33,11 +33,13 @@ internal object InboxSnapshot {
             """.trimIndent().let { " $it" } else "") +
             if (returns) """
                 || coalesce((SELECT jsonb_build_object('result_delivery',
-                    to_jsonb(q) - 'lease_token' - 'lease_until' - 'last_failure' || jsonb_build_object(
+                    to_jsonb(q) - 'lease_token' - 'lease_until' - 'last_failure' - 'recovery_audit' || jsonb_build_object(
                         'state',CASE WHEN q.state='LEASED' THEN 'PENDING' ELSE q.state END,
                         'next_attempt_at',to_char(q.next_attempt_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"'))
                         || CASE WHEN to_jsonb(q)->>'last_failure' IS NULL THEN '{}'::jsonb
-                                ELSE jsonb_build_object('last_failure',to_jsonb(q)->'last_failure') END)
+                                ELSE jsonb_build_object('last_failure',to_jsonb(q)->'last_failure') END
+                        || CASE WHEN to_jsonb(q)->>'recovery_audit' IS NULL THEN '{}'::jsonb
+                                ELSE jsonb_build_object('recovery_audit',to_jsonb(q)->'recovery_audit') END)
                     FROM nd_async_result_outbox q WHERE q.receipt_id=i.receipt_id AND $resultScopeMatch), '{}'::jsonb)
             """.trimIndent() else ""
         val canonicalMatch = "c.namespace=i.namespace AND c.tenant=i.tenant AND c.source_id=i.source_id AND c.target_id=i.target_id" +
@@ -124,7 +126,8 @@ internal object InboxSnapshot {
                    count(*) FILTER (WHERE jsonb_exists(doc->'result_delivery','last_failure')) AS failures,
                    count(*) FILTER (WHERE doc->'result_delivery'->>'last_failure'='INVALID_ENVELOPE') AS invalid,
                    count(*) FILTER (WHERE doc->'result_delivery'->>'last_failure'='INVALID_ENVELOPE'
-                        AND doc->'result_delivery'->>'state' IS DISTINCT FROM 'NEEDS_ATTENTION') AS unsafe
+                        AND doc->'result_delivery'->>'state' IS DISTINCT FROM 'NEEDS_ATTENTION') AS unsafe,
+                   count(*) FILTER (WHERE jsonb_exists(doc->'result_delivery','recovery_audit')) AS audited
             FROM jsonb_array_elements(CAST(CAST(:rows AS text) AS jsonb)) AS x(doc)
         """.trimIndent(), mapOf("rows" to page.rows)).single()
         val declared = delivery.long("n")
@@ -135,18 +138,20 @@ internal object InboxSnapshot {
         if (!shape.returns) throw MigrationBatchConflict()
         if (delivery.long("unsafe") != 0L || (delivery.long("invalid") != 0L && !shape.invalidFailure))
             throw MigrationBatchConflict()
+        val audited = delivery.long("audited") != 0L
+        if (audited && !shape.recoveryAudit) throw MigrationBatchConflict()
         val hasFailures = delivery.long("failures") != 0L
         if (hasFailures && !db.fetchAll("""
             SELECT EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('nd_async_result_outbox')
                 AND attname='last_failure' AND NOT attisdropped) AS installed
         """.trimIndent()).single().boolean("installed")) throw MigrationBatchConflict()
-        val failureColumn = if (hasFailures) ",last_failure" else ""
-        val failureValue = if (hasFailures) ",q.last_failure" else ""
+        val extraColumns = (if (hasFailures) ",last_failure" else "") + (if (audited) ",recovery_audit" else "")
+        val extraValues = (if (hasFailures) ",q.last_failure" else "") + (if (audited) ",q.recovery_audit" else "")
         val copied = db.execute("""
             INSERT INTO nd_async_result_outbox(receipt_id,namespace,tenant,source_id,target_id,wire,
-                send_until,state,attempts,next_attempt_at$failureColumn)
+                send_until,state,attempts,next_attempt_at$extraColumns)
             SELECT q.receipt_id,q.namespace,q.tenant,q.source_id,q.target_id,q.wire,
-                q.send_until,q.state,q.attempts,q.next_attempt_at$failureValue
+                q.send_until,q.state,q.attempts,q.next_attempt_at$extraValues
             FROM jsonb_array_elements(CAST(CAST(:rows AS text) AS jsonb)) AS x(doc)
             CROSS JOIN LATERAL jsonb_populate_record(NULL::nd_async_result_outbox,doc->'result_delivery') AS q
             JOIN nd_async_inbox i ON i.receipt_id=q.receipt_id AND $resultScopeMatch
@@ -188,10 +193,12 @@ internal object InboxSnapshot {
                        AND tgname='nd_async_inbox_result_terminal_fence' AND tgenabled IN ('O','A')
                        AND NOT tgisinternal) AS result_fence,
                    EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid=to_regclass('nd_async_result_outbox')
-                       AND conname='nd_async_result_outbox_failure_kind') AS invalid_failure
+                       AND conname='nd_async_result_outbox_failure_kind') AS invalid_failure,
+                   EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('nd_async_result_outbox')
+                       AND attname='recovery_audit' AND NOT attisdropped) AS recovery_audit
         """.trimIndent()).single()
         return Shape(move.profile, schema.boolean("delivery"), schema.boolean("traced"), schema.boolean("bound"),
-            schema.boolean("result_fence"), schema.boolean("invalid_failure"))
+            schema.boolean("result_fence"), schema.boolean("invalid_failure"), schema.boolean("recovery_audit"))
     }
 
     private const val resultScopeMatch = "q.namespace=i.namespace AND q.tenant=i.tenant AND q.source_id=i.source_id AND q.target_id=i.target_id"

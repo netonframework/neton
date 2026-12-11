@@ -46,16 +46,24 @@ internal suspend fun resultInboxCutover(source: DbContext, target: DbContext, ac
             SELECT receipt_id::text AS receipt_id,state,attempts,last_failure FROM nd_async_result_outbox
         """.trimIndent()).single()
         val original = sourceResult.string("receipt_id")
-        val quarantined = sourceResult.string("state") == "NEEDS_ATTENTION"
-        val expectedState = if (quarantined) ResultDeliveryState.NEEDS_ATTENTION else ResultDeliveryState.PENDING
-        val expectedSummary = if (quarantined) ResultDeliverySummary(0, 0, 0, 1) else ResultDeliverySummary(1, 0, 0, 0)
+        val expectedState = when (sourceResult.string("state")) {
+            "NEEDS_ATTENTION" -> ResultDeliveryState.NEEDS_ATTENTION
+            "CONFIRMED" -> ResultDeliveryState.CONFIRMED
+            else -> ResultDeliveryState.PENDING
+        }
+        val expectedSummary = when (expectedState) {
+            ResultDeliveryState.NEEDS_ATTENTION -> ResultDeliverySummary(0, 0, 0, 1)
+            ResultDeliveryState.CONFIRMED -> ResultDeliverySummary(0, 0, 1, 0)
+            else -> ResultDeliverySummary(1, 0, 0, 0)
+        }
         val missing = "00000000-0000-4000-8000-000000000000"
         val routed = InboxAuthorityRead(target, plan, 1, from::retirement)
         suspend fun checkSummary() {
             val found = routed.lookupResultSummary()
             check(found is AuthorityLookup.Found)
             val summary = found.value
-            check(checkNotNull(summary.oldestUnconfirmedAgeMillis) >= 0)
+            if (expectedState == ResultDeliveryState.CONFIRMED) check(summary.oldestUnconfirmedAgeMillis == null)
+            else check(checkNotNull(summary.oldestUnconfirmedAgeMillis) >= 0)
             check(summary.copy(oldestUnconfirmedAgeMillis = null) == expectedSummary)
         }
         check(routed.lookupResultDelivery(original) == AuthorityLookup.Unknown)

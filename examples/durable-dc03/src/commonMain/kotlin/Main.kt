@@ -507,6 +507,32 @@ fun main(args: Array<String>) {
                         ctx.response.text("INVALID")
                     }
                 }
+                if (resultQueue != null && resultTransport != null && resultProofUrl != null && resultStatusAuth != null)
+                    post("/async/delivery-reconcile") { ctx ->
+                        try {
+                            val authorized = { ctx.request.headers["Authorization"] == resultStatusAuth }
+                            if (!authorized()) throw CommandDenied()
+                            val command = Json.decodeFromString<ResultEvidenceCommand>(ctx.request.text())
+                            val outcome = resultQueue.reconcileEvidence(command, "fixture-result-operator",
+                                authorize = authorized, readTrusted = resultTransport::lookupProof)
+                            if (outcome == null) {
+                                ctx.response.status = HttpStatus.CONFLICT
+                                ctx.response.text("UNRESOLVED")
+                            } else ctx.response.text(Json.encodeToString(outcome), "application/json")
+                        } catch (_: CommandDenied) {
+                            ctx.response.status = HttpStatus.UNAUTHORIZED
+                            ctx.response.text("unauthorized")
+                        } catch (_: InboxUnavailable) {
+                            ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                            ctx.response.text("UNKNOWN")
+                        } catch (_: DurableStoragePaused) {
+                            ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                            ctx.response.text("STORAGE_PAUSED:DISK_FULL")
+                        } catch (_: IllegalArgumentException) {
+                            ctx.response.status = HttpStatus.BAD_REQUEST
+                            ctx.response.text("INVALID")
+                        }
+                    }
                 if (resultQueue != null && resultStatusAuth != null) get("/async/delivery-summary") { ctx ->
                     if (ctx.request.headers["Authorization"] != resultStatusAuth) {
                         ctx.response.status = HttpStatus.UNAUTHORIZED
