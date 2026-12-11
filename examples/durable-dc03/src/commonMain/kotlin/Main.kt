@@ -546,6 +546,7 @@ fun main(args: Array<String>) {
                             ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
                             ctx.response.text("UNKNOWN")
                         } catch (_: DurableStoragePaused) {
+                            println("RESULT_RECONCILIATION_PAUSED reason=DISK_FULL")
                             ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
                             ctx.response.text("STORAGE_PAUSED:DISK_FULL")
                         } catch (_: IllegalArgumentException) {

@@ -304,7 +304,9 @@ def restrict_empty_table(sql, table, mount, tablespace):
     return relation, int(block)
 
 
-def run_result(binary, mount, tablespace, pg_log, settlement=False, dispatch_state=None, admission=False):
+def run_result(binary, mount, tablespace, pg_log, settlement=False, dispatch_state=None, admission=False,
+               audited=False):
+    assert not audited or (dispatch_state == "CONFIRMED" and not settlement and not admission)
     with ExitStack() as stack:
         sender_uri, sender = stack.enter_context(database("outbox"))
         receiver_uri, receiver = stack.enter_context(database("receiver"))
@@ -315,9 +317,12 @@ def run_result(binary, mount, tablespace, pg_log, settlement=False, dispatch_sta
             CREATE TABLE receipt_gate(id integer PRIMARY KEY);
             INSERT INTO receipt_gate VALUES (1);
         """)
-        if admission:
+        if admission or audited:
             for migration in ("V044__async_inbox_result_binding.sql", "V045__async_inbox_result_terminal_fence.sql"):
                 receiver((ROOT / "neton-durable/sql/postgresql" / migration).read_text())
+        if audited:
+            receiver((ROOT / "neton-durable/sql/postgresql/V047__async_result_recovery_audit.sql").read_text())
+        if admission:
             receiver("""
                 CREATE TABLE fixture_result_binding(receipt_id uuid NOT NULL);
                 CREATE FUNCTION fixture_result_binding() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -362,8 +367,14 @@ def run_result(binary, mount, tablespace, pg_log, settlement=False, dispatch_sta
             "DC03_ASYNC_RESULT_URL": f"http://127.0.0.1:{sender_port}/outbox/results/observe",
             "DC03_ASYNC_RESULT_TOKEN": push, "DC03_ASYNC_RESULT_OPERATION": operation.decode(),
             "DC03_ASYNC_RESULT_DEADLINE": str(expiry + 600),
-            "DC03_ASYNC_RESERVE_RESULT": "1" if admission else "0",
+            "DC03_ASYNC_RESERVE_RESULT": "1" if admission or audited else "0",
         }
+        operator = secrets.token_hex(32)
+        if audited:
+            receiver_config.update(
+                DC03_ASYNC_RESULT_STATUS_TOKEN=operator,
+                DC03_ASYNC_RESULT_PROOF_URL=f"http://127.0.0.1:{sender_port}/outbox/results/proof",
+            )
         def boot_receiver():
             with patch.dict(os.environ, receiver_config):
                 return start(stack, binary, "receiver", receiver_uri, auth, async_inbox=True)
@@ -426,6 +437,42 @@ def run_result(binary, mount, tablespace, pg_log, settlement=False, dispatch_sta
             expect(json.loads(pending)["receipt"]["receiptId"], receipt)
             terminal = sender("SELECT receipt_id,state FROM nd_remote_result;")
             expect(terminal, f"{receipt}|SUCCEEDED" if confirmed_remotely else "")
+            if audited:
+                stop(worker)
+                receiver("UPDATE nd_async_result_outbox SET attempts=8, lease_until=clock_timestamp()-interval '1 second';")
+                worker, receiver_port = boot_receiver()
+                state = "SELECT state,attempts,recovery_audit IS NULL FROM nd_async_result_outbox;"
+                wait_for(lambda: receiver(state), lambda value: value == "NEEDS_ATTENTION|8|t",
+                         "original RESULT exhausted before manual reconciliation")
+                path = "/async/delivery-reconcile"
+                body = json.dumps(dict(receiptId=receipt, commandId="disk-full-settlement",
+                                       expectedAttempts=8, reasonCode="MATCHED_PROOF"))
+                offset = pg_log.stat().st_size
+                expect(request(receiver_port, path, body, operator), PAUSED)
+                wait_for(lambda: process_log(worker.pid), lambda log: "RESULT_RECONCILIATION_PAUSED reason=DISK_FULL" in log,
+                         "physical exhaustion during RESULT audit raises the reconciliation alert")
+                with pg_log.open("rb") as log:
+                    log.seek(offset)
+                    errors = log.read().decode(errors="replace")
+                assert any("53100:" in line and relation in line and "No space left on device" in line
+                           for line in errors.splitlines()), errors
+                expect(receiver(state), "NEEDS_ATTENTION|8|t")
+                expect(receiver("SELECT wire FROM nd_async_result_outbox;"), pending)
+                expect(receiver("SELECT count(*) FROM fixture_result_write;"), "0")
+                stop(worker)
+                fill.unlink()
+                worker, receiver_port = boot_receiver()
+                response = request(receiver_port, path, body, operator)
+                expect(response[0], 200)
+                expect(request(receiver_port, path, body, operator), response)
+                expect(json.loads(receiver("SELECT recovery_audit FROM nd_async_result_outbox;")), json.loads(response[1]))
+                expect(receiver(state), "CONFIRMED|8|f")
+                expect(receiver("SELECT wire FROM nd_async_result_outbox;"), pending)
+                expect(receiver("SELECT receipt_id FROM fixture_result_write;"), receipt)
+                expect(receiver("SELECT balance,applies FROM ledger;"), "7|1")
+                expect(sender("SELECT receipt_id,state FROM nd_remote_result;"), terminal)
+                print("DC-18/DC-39 RESULT audit disk-full PASS: no false settlement; original command commits once after restart")
+                return
             fill.unlink()
             if confirmed_remotely:
                 receiver("SELECT pg_sleep_until(lease_until + interval '1 millisecond') FROM nd_async_result_outbox;")
@@ -1331,6 +1378,7 @@ def run(binary):
                 run_result(binary, mount, tablespace, pg_log, settlement=True)
                 run_result(binary, mount, tablespace, pg_log, dispatch_state="LEASED")
                 run_result(binary, mount, tablespace, pg_log, dispatch_state="CONFIRMED")
+                run_result(binary, mount, tablespace, pg_log, dispatch_state="CONFIRMED", audited=True)
                 run_query_poll(binary, mount, tablespace, pg_log)
                 run_query_poll(binary, mount, tablespace, pg_log, dispatch_state="LEASED")
                 run_query_poll(binary, mount, tablespace, pg_log, dispatch_state="HANDED_OFF")
