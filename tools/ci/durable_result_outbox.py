@@ -22,7 +22,7 @@ from saga_recovery_capacity import process_log
 
 def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callback=False, cancel=False, gate_timeout=False,
         settle_wait=False, pending_reserve=False, send_cutoff=False, client_timeout=False, reserved_sink=False,
-        compete=False):
+        compete=False, corrupt=None):
     assert not compete or (reserved_sink and not callback and capacity == 256 and not pending_reserve)
     trace = (callback or reserved_sink) and (migrate or cancel)
     original_trace_id = "1" * 32
@@ -48,6 +48,8 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
         if reserved_sink:
             receiver_sql(binding_schema)
             receiver_sql(terminal_fence)
+        if corrupt and corrupt != "legacy":
+            receiver_sql((ROOT / "neton-durable/sql/postgresql/V046__async_result_invalid_envelope.sql").read_text())
         token, push_token, status_token = (secrets.token_hex(32) for _ in range(3))
         with patch.dict("os.environ", {
             "DC03_RESULT_PEER_LEDGER": "http://127.0.0.1:1",
@@ -481,6 +483,49 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
             print(f"Automatic RESULT capacity PASS ({capacity} rows): full queue rolls back effect, original receipt resumes once")
             return
         original = next_wire()
+        if corrupt:
+            stop(receiver)
+            wake.set()
+            modified = "{"
+            if corrupt == "binding":
+                wrong = json.loads(original)
+                wrong["operationId"] = str(uuid.uuid4())
+                modified = json.dumps(wrong)
+            receiver_sql("""
+                UPDATE nd_async_result_outbox SET wire=:'wire',lease_until=clock_timestamp()-interval '1 second'
+                WHERE receipt_id=:'id';
+            """, wire=modified, id=receipt)
+            other_id = dict(identity, messageId="after-invalid", invocationId="after-invalid")
+            status, second_operation = request(sender, "/outbox/results/register", json.dumps(dict(
+                key="after-invalid", retentionUntil=expiry + 600,
+                targets=[dict(identity=other_id, acceptUntil=expiry)])), token)
+            expect(status, 200)
+            restarted_process, restarted = boot(operation_pin=second_operation.decode())
+            status, accepted = request(restarted, accept_path, json.dumps(dict(wire, identity=other_id)), token)
+            expect(status, 202)
+            second_receipt = json.loads(accepted)["receiptId"]
+            observed = json.loads(next_wire())
+            expect(observed["operationId"], second_operation.decode())
+            expect(observed["receipt"]["receiptId"], second_receipt)
+            failure = "" if corrupt == "legacy" else "INVALID_ENVELOPE"
+            expect(receiver_sql("""
+                SELECT state,attempts,lease_token IS NULL,coalesce(last_failure,'') FROM nd_async_result_outbox
+                WHERE receipt_id=:'id';
+            """, id=receipt), f"NEEDS_ATTENTION|2|t|{failure}")
+            expect(receiver_sql("SELECT wire FROM nd_async_result_outbox WHERE receipt_id=:'id';", id=receipt), modified)
+            status, view = delivery_status(restarted)
+            expect(status, 200)
+            expect(json.loads(view).get("lastFailure"), failure or None)
+            wait_for(lambda: process_log(restarted_process.pid).count("ASYNC_RESULT_WORKER_ATTENTION"),
+                     lambda n: n == 1, "invalid saved RESULT alerts once")
+            wait_for(lambda: receiver_sql("SELECT state,attempts FROM nd_async_result_outbox WHERE receipt_id=:'id';",
+                                           id=second_receipt),
+                     lambda state: state == "CONFIRMED|1", "healthy RESULT confirms despite the quarantined record")
+            expect(receiver_sql("SELECT balance,applies FROM ledger;"), "14|2")
+            expect(sender_sql("SELECT count(*) FROM nd_remote_result WHERE state='SUCCEEDED';"), "2")
+            expect(len(wires), 2)
+            print(f"DC-11/DC-23 RESULT invalid {corrupt} PASS: no network replay of damaged evidence; next result confirms")
+            return
         expect(json.loads(original), dict(operationId=operation, receipt=dict(
             identity=identity, receiptId=receipt, state="SUCCEEDED", result="credited:7")))
         expect(receiver_sql("SELECT state,attempts FROM nd_async_result_outbox;"), "LEASED|1")
@@ -739,3 +784,6 @@ if __name__ == "__main__":
     run(binary, callback=True, cancel=True)
     run(binary, migrate=True, callback=True)
     run(binary, migrate=True, reserved_sink=True)
+    run(binary, reserved_sink=True, corrupt="malformed")
+    run(binary, reserved_sink=True, corrupt="binding")
+    run(binary, reserved_sink=True, corrupt="legacy")

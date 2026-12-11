@@ -9,6 +9,7 @@ import kotlinx.serialization.json.Json
 import neton.core.annotations.InternalNetonApi
 import neton.database.adapter.sqlx.isPostgresLockUnavailable
 import neton.database.api.DbContext
+import neton.database.api.Row
 import neton.database.sql.PostgresDialect
 import kotlin.random.Random
 import kotlin.time.TimeSource
@@ -20,7 +21,7 @@ class ResultOutboxUnavailable : IllegalStateException("Durable RESULT queue unav
 enum class ResultDeliveryState { PENDING, LEASED, CONFIRMED, NEEDS_ATTENTION }
 
 @Serializable
-enum class ResultDeliveryFailure { UNCONFIRMED, ATTEMPTS_EXHAUSTED, DEADLINE_ELAPSED }
+enum class ResultDeliveryFailure { UNCONFIRMED, ATTEMPTS_EXHAUSTED, DEADLINE_ELAPSED, INVALID_ENVELOPE }
 
 /** Delivery metadata only: no payload, credentials, or worker ownership. */
 @Serializable
@@ -170,10 +171,18 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
         check(!db.inTransaction()) { "RESULT worker cannot join a caller transaction" }
         db.fetchAll("SELECT state,lease_until,last_failure FROM nd_async_result_outbox LIMIT 0")
         db.fetchAll("SELECT receiver_trace_id,receiver_parent_span_id FROM nd_async_inbox LIMIT 0")
+        val schema = db.fetchAll("""
+            SELECT EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('nd_async_inbox')
+                AND attname='result_operation_id' AND NOT attisdropped) AS bound,
+              EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid=to_regclass('nd_async_result_outbox')
+                AND conname='nd_async_result_outbox_failure_kind') AS invalid_failure
+        """.trimIndent()).single()
+        val bound = schema.boolean("bound")
+        val invalidFailure = if (schema.boolean("invalid_failure")) "INVALID_ENVELOPE" else null
         var idle = 50L
         while (true) {
             try {
-                if (!dispatch(transport, onWorkerFailure)) delay(50)
+                if (!dispatch(transport, onWorkerFailure, bound, invalidFailure)) delay(50)
                 idle = 50
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -216,8 +225,10 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
     private suspend fun <R> dispatchTransaction(block: suspend DbContext.() -> R): R =
         durableStorageBoundary { db.transaction(block) }
 
-    private suspend fun dispatch(transport: NetonHttpResultTransport, onAttention: () -> Unit): Boolean {
+    private suspend fun dispatch(transport: NetonHttpResultTransport, onAttention: () -> Unit, bound: Boolean,
+        invalidFailure: String?): Boolean {
         var swept = 0L
+        val binding = if (bound) ",i.result_operation_id::text AS bound_operation,i.result_send_until AS bound_deadline" else ""
         val row = dispatchTransaction {
             inboxAdmission(scope, InboxProfile.ASYNC)
             if (!queueGate()) return@dispatchTransaction null
@@ -248,13 +259,29 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
                     attempts=o.attempts+1
                 FROM due JOIN nd_async_inbox i USING (receipt_id) WHERE o.receipt_id=due.receipt_id
                 RETURNING o.receipt_id::text AS id,o.lease_token::text AS token,o.wire,o.attempts,
-                    i.receiver_trace_id,i.receiver_parent_span_id
+                    i.receiver_trace_id,i.receiver_parent_span_id,i.message_id,i.invocation_id,
+                    i.digest,i.result,i.rejection,o.send_until$binding
             """.trimIndent(), args).singleOrNull()
         }
         if (swept > 0) reportWorkerFailure(onAttention)
         if (row == null) return false
         val key = mapOf("receipt" to row.string("id"), "token" to row.string("token"))
         val owned = "receipt_id=CAST(:receipt AS uuid) AND lease_token=CAST(:token AS uuid)"
+        val push = row.readStoredResult(bound)
+        if (push == null) {
+            val quarantined = dispatchTransaction {
+                inboxAdmission(scope, InboxProfile.ASYNC)
+                if (fetchAll("SELECT 1 FROM nd_async_result_outbox WHERE $owned FOR UPDATE", key).isEmpty())
+                    return@dispatchTransaction false
+                execute("""
+                    UPDATE nd_async_result_outbox SET state='NEEDS_ATTENTION',lease_token=NULL,lease_until=NULL,
+                        last_failure=CAST(:failure AS text)
+                    WHERE $owned AND LEAST(lease_until,to_timestamp(send_until))>clock_timestamp()
+                """.trimIndent(), key + ("failure" to invalidFailure)) == 1L
+            }
+            if (quarantined) reportWorkerFailure(onAttention)
+            return true
+        }
         val clock = TimeSource.Monotonic.markNow()
         val budget = db.fetchAll("""
             SELECT floor(extract(epoch FROM LEAST(lease_until,to_timestamp(send_until))-clock_timestamp())*1000)::bigint AS millis
@@ -262,7 +289,6 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
         """.trimIndent(), key).singleOrNull()?.long("millis") ?: return true
         val remaining = (budget - clock.elapsedNow().inWholeMilliseconds).coerceAtMost(5_000)
         val confirmed = remaining > 0 && withTimeoutOrNull(remaining) {
-            val push = Json.decodeFromString<SenderResultPush>(row.string("wire"))
             val trace = row.stringOrNull("receiver_trace_id")
             if (trace == null) transport.deliver(push)
             else withContext(OutboxDeliveryTrace(trace, row.string("receiver_parent_span_id"))) { transport.deliver(push) }
@@ -291,6 +317,25 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
         }
         if (state == "NEEDS_ATTENTION") reportWorkerFailure(onAttention)
         return true
+    }
+
+    private fun Row.readStoredResult(bound: Boolean): SenderResultPush? {
+        val push = try {
+            Json.decodeFromString<SenderResultPush>(string("wire"))
+        } catch (_: IllegalArgumentException) {
+            return null
+        }
+        val receipt = push.receipt
+        val expected = DeliveryIdentity(1, scope.namespace, scope.tenant, scope.source, scope.target,
+            string("message_id"), string("invocation_id"), string("digest"))
+        if (!outboxUuid.matches(push.operationId) || receipt.receiptId != string("id") ||
+            receipt.state == AsyncInboxState.RECEIVED || !receipt.matchesAsyncInboxResult(expected) ||
+            receipt.result != stringOrNull("result") || receipt.rejection != stringOrNull("rejection")) return null
+        if (bound) {
+            val operation = stringOrNull("bound_operation")
+            if (operation != null && (push.operationId != operation || long("bound_deadline") != long("send_until"))) return null
+        }
+        return push
     }
 }
 
