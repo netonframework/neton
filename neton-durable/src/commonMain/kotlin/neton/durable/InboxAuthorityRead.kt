@@ -82,6 +82,8 @@ internal suspend fun <T : Any> authorityRead(read: suspend () -> AuthorityLookup
     throw cancelled
 } catch (conflict: DeliveryConflict) {
     throw conflict
+} catch (denied: CommandDenied) {
+    throw denied
 } catch (_: Exception) {
     currentCoroutineContext().ensureActive()
     AuthorityLookup.Unknown

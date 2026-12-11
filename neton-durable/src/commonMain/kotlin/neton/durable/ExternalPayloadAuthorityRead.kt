@@ -4,7 +4,8 @@ import neton.database.api.DbContext
 
 /**
  * Read one migrated payload by its original batch and slot from a deployment-pinned PostgreSQL target
- * and catalog tenant. The caller authorizes that key before entry. This is for the generic external
+ * and catalog tenant. The caller authorizes that key before entry, or supplies the revocable policy
+ * to the guarded lookup. This is for the generic external
  * payload migration profile, not arbitrary catalog keys or an Outbox writer.
  *
  * [readTarget] must use the pinned target store, enforce the byte limit as it reads and honor cancellation.
@@ -30,22 +31,38 @@ class ExternalPayloadAuthorityRead(
         readSourceRetirement, MigrationBatches(targetDb, plan.targetResource)::activation)
 
     /** A catalog/lease/store failure is Unknown, never evidence that the original slot did not exist. */
-    suspend fun lookup(batchId: String, slot: String, readerToken: String): AuthorityLookup<ByteArray> {
+    suspend fun lookup(batchId: String, slot: String, readerToken: String): AuthorityLookup<ByteArray> =
+        lookup(batchId, slot, readerToken) { true }
+
+    /** [authorize] must be bounded and side-effect-free. Revocation withholds bytes and existence information. */
+    suspend fun lookup(batchId: String, slot: String, readerToken: String,
+        authorize: suspend () -> Boolean): AuthorityLookup<ByteArray> {
         require(listOf(batchId, slot).all { it.length in 1..128 && '\u0000' !in it } && uuid.matches(readerToken))
         check(!targetDb.inTransaction()) { "An authority lookup must not join a caller transaction" }
         return authorityRead {
-            val activation = resolver.resolve() ?: return@authorityRead AuthorityLookup.Unknown
-            val bound = binding(activation, batchId, slot) ?: return@authorityRead AuthorityLookup.NotFound
+            suspend fun checkAccess() { if (!authorize()) throw CommandDenied() }
+            checkAccess()
+            val activation = resolver.resolve()
+            checkAccess()
+            if (activation == null) return@authorityRead AuthorityLookup.Unknown
+            val bound = binding(activation, batchId, slot)
+            checkAccess()
+            if (bound == null) return@authorityRead AuthorityLookup.NotFound
             val bytes = catalog.readLeased(bound.key, "neton-migration:${bound.receipt}", readerToken,
                 AUTHORITY_READ_MILLIS, AUTHORITY_READ_MILLIS) { key, digest, lease ->
                 if (digest != bound.digest || binding(activation, batchId, slot) != bound) throw MigrationBatchConflict()
+                checkAccess()
                 lease.checkLive()
                 val result = readTarget(key, bound.size, lease)
                 lease.checkLive()
                 if (result.size != bound.size || sha256(result) != bound.digest) throw MigrationBatchConflict()
                 result
-            } ?: return@authorityRead AuthorityLookup.Unknown
-            if (binding(activation, batchId, slot) != bound) AuthorityLookup.Unknown else AuthorityLookup.Found(bytes)
+            }
+            checkAccess()
+            val result = if (bytes != null && binding(activation, batchId, slot) == bound)
+                AuthorityLookup.Found(bytes) else AuthorityLookup.Unknown
+            checkAccess()
+            result
         }
     }
 

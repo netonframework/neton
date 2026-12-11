@@ -321,6 +321,18 @@ def run(binary, exhaust=None, with_saga=False):
         expect(lookup(), (200, value.encode()))
         expect(lookup(slot="missing"), (404, b"NOT_FOUND"))
         expect(target_sql("SELECT count(*) FROM nd_payload_reader;"), "0")
+        with ThreadPoolExecutor(1) as pool:
+            with _hold_fixture_lock(target_sql, "SELECT pg_backend_pid() FROM payload_renew_gate FOR UPDATE;",
+                                    "completed bounded MinIO read") as blocked:
+                in_flight = pool.submit(lookup)
+                blocked(1)
+                expect(target_sql("SELECT count(*) FROM nd_payload_reader;"), "1")
+                target_sql("UPDATE fixture_payload_lookup_policy SET allowed=false;")
+            expect(in_flight.result(timeout=5), (403, b"FORBIDDEN"))
+        expect(target_sql("SELECT count(*) FROM nd_payload_reader;"), "0")
+        expect(lookup(slot="missing"), (403, b"FORBIDDEN"))
+        target_sql("UPDATE fixture_payload_lookup_policy SET allowed=true;")
+        expect(lookup(), (200, value.encode()))
         if with_saga:
             expect(json.loads(ok("external-payload/copy", logical_copy)), copied)
             target_sql("UPDATE nd_payload SET retain_until=now(),upload_until=now() WHERE object_key=:'key';",
@@ -331,6 +343,7 @@ def run(binary, exhaust=None, with_saga=False):
             expect(target_sql("SELECT count(*) FROM nd_payload_ref WHERE object_key=:'key';", key=target_key), "1")
             expect(lookup(), (200, value.encode()))
         print("DC-29/DC-35 payload authority PASS: original batch and slot read only from the active target")
+        print("DC-35/DC-43 payload authority revocation PASS: bytes and existence withheld; reader released")
         print("DC-41 joint activation PASS: old MinIO credentials rejected; rollback and restart retain one target activation")
         if with_saga:
             print("DC-39/DC-41 serial Saga + payload PASS: original dependency receipt gates recovery, with no duplicate effect")

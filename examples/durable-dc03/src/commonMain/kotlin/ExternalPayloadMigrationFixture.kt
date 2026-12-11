@@ -50,6 +50,7 @@ internal class ExternalPayloadMigrationFixture(private val db: DbContext, source
                 }
             }
             require(size == limit)
+            db.fetchAll("SELECT id FROM payload_renew_gate WHERE id=1 FOR UPDATE")
             bytes
         }, sha256 = ::digest) else null
     private val migration = ExternalPayloadMigration(source, "origin", db, "target", "migration-target",
@@ -72,7 +73,9 @@ internal class ExternalPayloadMigrationFixture(private val db: DbContext, source
             mapOf("hex" to bytes.toHexString())).single().string("digest")
 
     suspend fun lookup(batchId: String, slot: String, token: String): AuthorityLookup<ByteArray> =
-        requireNotNull(reader).lookup(batchId, slot, token)
+        requireNotNull(reader).lookup(batchId, slot, token) {
+            db.fetchAll("SELECT allowed FROM fixture_payload_lookup_policy").single().boolean("allowed")
+        }
 
     suspend fun call(operation: String, input: String): String {
         if (operation == "collect") return target.cleanupBatch(10, 500) { key -> targetStore.delete(key) }.toString()

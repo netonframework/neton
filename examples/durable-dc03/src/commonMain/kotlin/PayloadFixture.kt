@@ -16,6 +16,7 @@ import neton.core.http.HttpHeaders
 import neton.core.http.HttpStatus
 import neton.database.api.DbContext
 import neton.durable.AuthorityLookup
+import neton.durable.CommandDenied
 import neton.durable.DurableStoragePaused
 import neton.durable.MigrationBatchConflict
 import neton.durable.MigrationPayloadCopyRejected
@@ -154,6 +155,9 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
                     val result = try {
                         require(fields.size == 3)
                         migration.lookup(fields[0], fields[1], fields[2])
+                    } catch (_: CommandDenied) {
+                        ctx.response.status = HttpStatus.FORBIDDEN
+                        return@post ctx.response.text("FORBIDDEN")
                     } catch (_: IllegalArgumentException) {
                         ctx.response.status = HttpStatus.BAD_REQUEST
                         return@post ctx.response.text("INVALID")
