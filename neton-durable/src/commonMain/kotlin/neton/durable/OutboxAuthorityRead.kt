@@ -90,21 +90,23 @@ class OutboxAuthorityRead(
         return SenderTargetResults(targetDb, scope, writer).write()
     }
 
-    internal suspend fun <R> prepareCommands(context: DbContext, scope: OutboxScope,
-        block: suspend DbContext.(EnlistedSenderCommands) -> R): R {
+    internal suspend fun <R> prepareOutbox(context: DbContext, scope: OutboxScope,
+        block: suspend DbContext.(EnlistedRoutedOutbox) -> R): R {
         check(context === targetDb && !context.inTransaction()) {
-            "Resolve COMMAND authority before starting the exact target transaction"
+            "Resolve Outbox authority before starting the exact target transaction"
         }
         if (boundedResolver.resolve() == null) throw OutboxWriterUnavailable()
-        return SenderTargetResults(targetDb, scope, writer).prepareCommands(context, block)
+        val events = DurableClient(targetDb, scope, writer)
+        val commands = SenderTargetResults(targetDb, scope, writer)
+        val fanOut = OutboxFanOut(targetDb, scope, writer)
+        return context.transaction(events) {
+            block(EnlistedRoutedOutbox(events, EnlistedSenderCommands(commands), OutboxFanOutEnlistment(fanOut)))
+        }
     }
 
     /** Prove the fixed target before opening a fan-out transaction. Resolve an ambiguous commit by its original key. */
-    suspend fun <R> fanOutTransaction(scope: OutboxScope, block: suspend DbContext.(OutboxFanOutEnlistment) -> R): R {
-        check(!targetDb.inTransaction()) { "Resolve fan-out authority before starting the target transaction" }
-        if (boundedResolver.resolve() == null) throw OutboxWriterUnavailable()
-        return targetDb.transaction(OutboxFanOut(targetDb, scope, writer), block)
-    }
+    suspend fun <R> fanOutTransaction(scope: OutboxScope, block: suspend DbContext.(OutboxFanOutEnlistment) -> R): R =
+        prepareOutbox(targetDb, scope) { block(it.fanOut) }
 
     /**
      * Read an exact recovery audit only on the proven target. Supply the caller scope and actor from
@@ -126,9 +128,15 @@ class OutboxAuthorityRead(
     }
 }
 
+/** Scoped enqueue capabilities, usable only by the owner of the prepared target transaction. */
+class EnlistedRoutedOutbox internal constructor(private val events: DurableClient,
+    val commands: EnlistedSenderCommands, val fanOut: OutboxFanOutEnlistment) {
+    suspend fun enqueueEvent(submission: Submission): EnlistedMessage = events.enqueueComposed(submission)
+}
+
 /** Prove the routed target before opening the application transaction. No peer call is made inside it. */
 suspend fun <R> DbContext.transaction(authority: OutboxAuthorityRead, scope: OutboxScope,
-    block: suspend DbContext.(EnlistedSenderCommands) -> R): R = authority.prepareCommands(this, scope, block)
+    block: suspend DbContext.(EnlistedRoutedOutbox) -> R): R = authority.prepareOutbox(this, scope, block)
 
 /** Give the existing activation lookup a server-side deadline without changing other authority paths. */
 private class BoundedActivationRead(private val db: DbContext) : DbContext by db {

@@ -1,6 +1,7 @@
 """DC-30 EVENT/NONE: lose one committed HTTP receipt, restart, and retry its original envelope."""
 
 import argparse
+import hashlib
 import json
 import os
 import queue
@@ -12,7 +13,7 @@ from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from durable_dc03 import database, expect, request, start, stop
+from durable_dc03 import ROOT, database, expect, request, start, stop
 from durable_outbox_copy import wait_for as wait_until
 from durable_outbox_trace import OTHER, PARENT, TRACE, WIRE, post
 from durable_query_command import cutover_single_plan
@@ -231,6 +232,7 @@ def verify_prepared_cutover(binary):
         tgt("UPDATE nd_outbox_writer SET resource_id=:'id',generation=2,writable=false;", id=binding[0])
         for sql in (src, tgt):
             sql("CREATE TABLE fixture_fanout_effect(invocation_id uuid PRIMARY KEY);")
+        tgt((ROOT / "neton-durable/sql/postgresql/V034__sender_query_command_intent.sql").read_text())
         _, origin = start(stack, binary, "outbox", source, token, outbox_drain=True, outbox_fanout=True)
         deadline = int(src("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint+600;"))
         request_data = dict(key="prepared-fanout", deadline=deadline, payload="7", prepared=True)
@@ -279,9 +281,33 @@ def verify_prepared_cutover(binary):
         expect(tgt("SELECT invocation_id FROM fixture_fanout_effect;"), invocation)
         expect(src("SELECT count(*) FROM nd_outbox;"), "2")
         expect(src("SELECT count(*) FROM fixture_fanout_effect;"), "1")
+        identity = dict(protocolVersion=1, namespace="dc03", tenant="local", source="orders", target="ledger",
+                        messageId="composed-query", invocationId="composed-query",
+                        requestDigest=hashlib.sha256(b'["neton-command-query-v1", "credit", 1, "7"]').hexdigest())
+        query = dict(identity=identity, operationType="credit", schemaVersion=1, acceptUntil=deadline,
+                     payload="7", kind="COMMAND", replyMode="QUERY")
+        mixed = dict(key="composed-fanout", payload="7", deadline=deadline, query=query)
+        # The final EVENT conflicts after the fan-out effect and QUERY intent both ran.
+        expect(request(port, routed_path, json.dumps(dict(mixed, eventKey="prepared-fanout")), token),
+               (409, b"CONFLICT"))
+        expect(tgt("SELECT count(*) FROM nd_outbox;"), "4")
+        expect(tgt("SELECT count(*) FROM fixture_fanout_effect;"), "1")
+        expect(tgt("SELECT count(*) FROM nd_result_target;"), "0")
+        for key in ("composed-fanout", "composed-fanout-query"):
+            expect(request(port, "/outbox/authority-find", json.dumps(dict(key=key)), token), (404, b"NOT_FOUND"))
+        composed = json.dumps(dict(mixed, eventKey="composed-event"))
+        status, accepted = request(port, routed_path, composed, token)
+        expect(status, 200)
+        expect(request(port, routed_path, composed, token), (200, accepted))
+        expect(tgt("SELECT count(*) FROM nd_result_target WHERE query_wire IS NOT NULL;"), "1")
+        expect(tgt("SELECT count(*) FROM fixture_fanout_effect;"), "2")
+        expect(tgt("SELECT count(*) FROM nd_outbox;"), "7")
+        expect(src("SELECT count(*) FROM nd_result_target;"), "0")
+        expect(src("SELECT count(*) FROM nd_outbox;"), "2")
+        print("DC-29/DC-54 composed Outbox PASS: fan-out, QUERY and EVENT share one target transaction")
         tgt("UPDATE nd_outbox_writer SET writable=false;")
         expect(request(port, routed_path, json.dumps(next_input), token), (503, b"UNKNOWN"))
-        expect(tgt("SELECT count(*) FROM nd_outbox;"), "4")
+        expect(tgt("SELECT count(*) FROM nd_outbox;"), "7")
         print("DC-29/DC-54 fan-out transaction PASS: atomic local effect, original migrated members and lost reply recovery")
 
 

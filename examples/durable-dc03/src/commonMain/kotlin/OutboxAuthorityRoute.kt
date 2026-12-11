@@ -6,6 +6,7 @@ import neton.core.http.HttpStatus
 import neton.core.interfaces.RequestEngine
 import neton.database.api.DbContext
 import neton.durable.EnlistedSenderCommands
+import neton.durable.DurableQueryCommand
 import neton.durable.OutboxAuthorityRead
 import neton.durable.OutboxAdmissionRejected
 import neton.durable.OutboxFanOutReceipt
@@ -35,6 +36,11 @@ private data class AuthoritySubmission(val key: String, val payload: String, val
 @Serializable
 private data class AuthoritySubmissionKey(val key: String)
 
+@Serializable
+private data class AuthorityFanOutInput(val key: String, val payload: String, val deadline: Long,
+    val prepared: Boolean = false, val rollBack: Boolean = false,
+    val query: DurableQueryCommand? = null, val eventKey: String? = null)
+
 private class AuthorityQueryRollback : Exception()
 
 /** Fixture registration only; applications provide their own current scope and permission policy. */
@@ -48,17 +54,23 @@ internal fun RequestEngine.outboxAuthorityStatusRoute(db: DbContext, read: Outbo
             return@post null
         }
         val (status, body) = try {
-            val input = Json.decodeFromString<FanOutInput>(ctx.request.text())
+            val input = Json.decodeFromString<AuthorityFanOutInput>(ctx.request.text())
             val targets = listOf("audit", "ledger").map { OutboxFanOutTarget(it, "notifications") }
-            val reference = read.fanOutTransaction(scope) { enlisted ->
+            val reference = db.transaction(read, scope) { enlisted ->
                 try {
-                    enlisted.enqueue(input.key, targets, "order-created", 1, input.payload,
+                    val group = enlisted.fanOut.enqueue(input.key, targets, "order-created", 1, input.payload,
                         input.deadline, input.deadline, input.deadline) { id ->
                         check(execute("INSERT INTO fixture_fanout_effect VALUES (CAST(:id AS uuid))",
                             mapOf("id" to id)) == 1L)
                         if (input.rollBack) throw AuthorityQueryRollback()
                     }
+                    input.query?.let { enlisted.commands.enqueue(input.key + "-query", listOf(it), input.deadline) }
+                    input.eventKey?.let { enlisted.enqueueEvent(AuthoritySubmission(it, input.payload, input.deadline).submission()) }
+                    group
                 } catch (_: AuthorityQueryRollback) {
+                    null
+                } catch (_: SubmissionConflict) {
+                    // An earlier enlisted mutation must not commit if application code catches this conflict.
                     null
                 }
             }
@@ -94,9 +106,9 @@ internal fun RequestEngine.outboxAuthorityStatusRoute(db: DbContext, read: Outbo
                 "callback" -> Json.decodeFromString<CallbackCommandInput>(raw).let { input ->
                     if (!input.localEffect) read.enqueueCallbackCommands(scope, input.operationId, input.commands)
                     else {
-                        val id = db.transaction(read, scope) { enlisted ->
+                        val id = db.transaction(read, scope) { outbox ->
                             try {
-                                enlisted.enqueueCallback(input.operationId, input.commands) { operation ->
+                                outbox.commands.enqueueCallback(input.operationId, input.commands) { operation ->
                                     check(execute("INSERT INTO fixture_callback_effect VALUES (CAST(:id AS uuid))",
                                         mapOf("id" to operation)) == 1L)
                                     if (input.rollBack) throw AuthorityQueryRollback()
@@ -111,7 +123,8 @@ internal fun RequestEngine.outboxAuthorityStatusRoute(db: DbContext, read: Outbo
                 "query-transaction" -> {
                     val input = Json.decodeFromString<QueryCommandInput>(raw)
                     var escaped: EnlistedSenderCommands? = null
-                    val id = db.transaction(read, scope) { enlisted ->
+                    val id = db.transaction(read, scope) { outbox ->
+                        val enlisted = outbox.commands
                         escaped = enlisted
                         check(runCatching { read.findSubmission(scope, input.key) }.exceptionOrNull() is IllegalStateException)
                         coroutineScope {

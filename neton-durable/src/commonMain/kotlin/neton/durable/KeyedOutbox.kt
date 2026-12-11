@@ -145,6 +145,9 @@ class DurableClient(
         return EnlistedMessage(append(submission))
     }
 
+    internal suspend fun enqueueComposed(submission: Submission): EnlistedMessage =
+        bridge.enlistedMutation { EnlistedMessage(append(submission)) }
+
     internal suspend fun <R> transaction(context: DbContext, block: suspend DbContext.() -> R): R =
         bridge.transaction(context, block)
 
