@@ -101,8 +101,19 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
     val epoch = endpoint?.epoch ?: 0L
     val limits = SerialSagaCapacityLimits(3, 1, 1)
     val capacity = SerialSagaCapacity("serial-fixture", limits, limits)
-    val saga = client?.let { SerialSagaRuntime(db, scope,
-        listOf(SerialSagaDefinition("checkout", 1, schema, steps)), epoch, capacity) }
+    val saga = client?.let {
+        val versions = getEnv("DC03_TRACE_SERIAL_VERSIONS") ?: "1"
+        val v1 = SerialSagaDefinition("checkout", 1, schema, steps)
+        val v2 = SerialSagaDefinition("checkout", 2, schema,
+            listOf(SerialSagaStep("capture-v2", action("payment", "capture-v2"), null)))
+        val definitions = when (versions) {
+            "1" -> listOf(v1)
+            "2" -> listOf(v2)
+            "1,2" -> listOf(v1, v2)
+            else -> error("Unsupported fixture version set")
+        }
+        SerialSagaRuntime(db, scope, definitions, epoch, capacity)
+    }
     val archive = client?.let { SerialSagaArchive(db, scope, 60_000, epoch) }
     val migration = endpoint?.let { SerialSagaMigration(db, it, capacity) }
     val controlOrigin = getEnv("DC03_TRACE_MIGRATION_PEER")
@@ -267,7 +278,8 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
                     else -> {
                         val intent = json.decodeFromString<SagaStepIntent>(raw)
                         require(intent.participant == role && intent.operation in
-                            if (role == "stock") setOf("reserve", "release", "reject-shipment") else setOf("capture", "refund"))
+                            if (role == "stock") setOf("reserve", "release", "reject-shipment")
+                            else setOf("capture", "capture-v2", "refund"))
                         val wire = json.encodeToString(intent)
                         val proposal = SagaStepResult(1, intent.operation != "reject-shipment", JsonPrimitive(intent.operation))
                         db.transaction {

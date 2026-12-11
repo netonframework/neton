@@ -34,7 +34,7 @@ def install(sql):
 
 def run(binary, manual=False, migrate=False, takeover=False, automatic=False, claim_expiry=False, capacity_pressure=False,
         capacity_expiry=False, result_race=None, backup=False, interruption=None, dependencies=(), timer_dependency=None,
-        late_drain=None):
+        late_drain=None, version_rollout=False):
     assert not dependencies or migrate
     assert not timer_dependency or dependencies
     assert not late_drain or (migrate and not dependencies)
@@ -208,9 +208,10 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
         stock_url, stock = peer("stock")
         payment_url, payment = peer("payment")
 
-        def boot(database_uri=uri, endpoint=source_endpoint, auto=False):
+        def boot(database_uri=uri, endpoint=source_endpoint, auto=False, versions=None):
             proc, started_port = start(stack, binary, "coordinator", database_uri, token, operator=operator, trace={
                 "SERIAL_SAGA": "1", "STOCK": stock_url, "PAYMENT": payment_url,
+                **({"SERIAL_VERSIONS": versions} if versions else {}),
                 **({"SERIAL_AUTO": "1"} if auto else {}),
                 **({"SERIAL_PROPAGATE": "1", "SERIAL_ATTEMPTS": "1"} if migrate or interruption else {}),
                 **({"SERIAL_LEASE_MS": "2000" if interruption == "TIMEOUT" else "30000",
@@ -237,6 +238,58 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 UPDATE ns_serial_saga_intent i SET due_ms=0 FROM ns_serial_saga s
                 WHERE s.current_invocation=i.invocation_id;
             """)
+
+        if version_rollout:
+            v1 = json.dumps(dict(key="original-v1", version=1, input="order-v1"))
+            v2 = json.dumps(dict(key="new-v2", version=2, input="order-v2"))
+            status, old_key = call("start", v1)
+            expect(status, 200)
+            progress()
+            progress()  # Capture commits; the relay's mismatched reply cannot settle it.
+            original_result = json.dumps(evidence["capture"])
+            pending = "SELECT invocation_id,attempt,result_json IS NULL FROM ns_serial_saga_intent WHERE operation='capture';"
+            original = evidence["capture"]["ref"]["invocationId"]
+            expect(coordinator(pending), f"{original}|1|t")
+            stop(proc)
+
+            proc, port = boot(versions="2")
+            expect(call("start", v1), (200, old_key))
+            expect(call("start", v1.replace('"version": 1', '"version": 2')), (409, b"CONFLICT"))
+            make_due()
+            prior_traffic = traffic.copy()
+            progress()
+            expect(call("status", old_key), (200, b"NEEDS_ATTENTION|1|capture"))
+            expect(call("result", original_result), (503, b"DEFINITION_UNAVAILABLE"))
+            expect(coordinator(pending), f"{original}|1|t")
+            expect(traffic, prior_traffic)
+
+            status, new_key = call("start", v2)
+            expect(status, 200)
+            progress()
+            expect(call("status", new_key), (200, b"SUCCEEDED|2|"))
+            expect(traffic, prior_traffic + Counter({("/serial/dispatch", "capture-v2"): 1}))
+            stop(proc)
+
+            proc, port = boot(versions="1,2")
+            expect(call("start", v1), (200, old_key))
+            expect(call("start", v2), (200, new_key))
+            before_settle = traffic.copy()
+            expect(call("result", original_result), (200, b"APPLIED"))
+            expect(traffic, before_settle)
+            expect(call("status", old_key), (200, b"COMPENSATING|1|refund"))
+            for _ in range(3):
+                make_due()
+                progress()
+            expect(call("result", original_result), (200, b"DUPLICATE"))
+            expect(call("status", old_key), (200, b"COMPENSATED|1|"))
+            expect(order[-3:], [("/serial/dispatch", "refund"), ("/serial/query", "refund"),
+                                ("/serial/dispatch", "release")])
+            expect(payment("SELECT operation,count(*) FROM serial_fixture_effect GROUP BY operation ORDER BY operation;"),
+                   "capture|1\ncapture-v2|1\nrefund|1")
+            expect(stock("SELECT operation,count(*) FROM serial_fixture_effect GROUP BY operation ORDER BY operation;"),
+                   "release|1\nreserve|1")
+            print("DC-10 serial Saga version rollout PASS: missing v1 fences transport; v2 completes; restored v1 settles original capture")
+            return
 
         if interruption:
             status, saga = call("start", json.dumps(dict(key="transport-interruption", version=1, input="order-7")),
@@ -1192,14 +1245,19 @@ if __name__ == "__main__":
     parser.add_argument("binary", type=Path)
     parser.add_argument("--native-tests", type=Path)
     parser.add_argument("--drain-evidence-only", action="store_true")
+    parser.add_argument("--version-rollout-only", action="store_true")
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
+    if args.version_rollout_only:
+        run(binary, version_rollout=True)
+        raise SystemExit(0)
     if args.drain_evidence_only:
         for order in ("evidence-first", "freeze-first", "attention-evidence", "attention-freeze-first",
                       "exhausted-evidence", "exhausted-freeze-first"):
             run(binary, migrate=True, late_drain=order)
         raise SystemExit(0)
     run(binary)
+    run(binary, version_rollout=True)
     run(binary, manual=True)
     run(binary, migrate=True)
     run(binary, takeover=True)
