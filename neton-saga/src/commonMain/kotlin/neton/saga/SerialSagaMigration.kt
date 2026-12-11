@@ -59,6 +59,7 @@ data class SerialSagaActivation(
     val receiptId: String,
     val retirementId: String,
     val digest: String,
+    val dependencyEvidence: List<MigrationActivationReceipt> = emptyList(),
 )
 
 /**
@@ -151,19 +152,21 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
         if (proof.plan != plan || !uuid.matches(proof.receiptId) || !hash.matches(proof.digest) ||
             proof.snapshot.length > MAX_BYTES || proof.snapshot.encodeToByteArray().size > MAX_BYTES ||
             db.transferDigest(plan, proof.receiptId, proof.snapshot) != proof.digest) return null
-        val ready = withTimeoutOrNull(8_000) {
+        val evidence = withTimeoutOrNull(8_000) {
             val receiptIds = mutableSetOf(proof.receiptId)
+            val matched = mutableListOf<MigrationActivationReceipt>()
             for (member in plan.dependencies) {
-                val dependency = trustedActivation(member) ?: return@withTimeoutOrNull false
+                val dependency = trustedActivation(member) ?: return@withTimeoutOrNull null
                 if (dependency.plan != member.plan || dependency.manifestVersion != member.manifestVersion ||
                     dependency.manifestDigest != member.manifestDigest || !uuid.matches(dependency.receiptId) ||
-                    !uuid.matches(dependency.retirementId) || !receiptIds.add(dependency.receiptId)) {
-                    return@withTimeoutOrNull false
+                    !uuid.matches(dependency.retirementId) || !receiptIds.add(dependency.receiptId) ||
+                    !receiptIds.add(dependency.retirementId)) {
+                    return@withTimeoutOrNull null
                 }
+                matched.add(dependency)
             }
-            true
-        }
-        if (ready != true) return activation(plan)
+            matched.toList()
+        } ?: return activation(plan)
         return maintenance(plan, plan.target) {
             readActivation(plan)?.let { return@maintenance it }
             if (reserved(plan) != standby || !emptyTarget(plan)) return@maintenance null
@@ -210,7 +213,11 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
                     source_receipt_id=CAST(:retirement AS uuid),digest=:digest
                 WHERE $SERIAL_SCOPE RETURNING receipt_id::text AS id
             """.trimIndent(), plan.scope.serialArgs + mapOf("retirement" to proof.receiptId, "digest" to proof.digest)).single()
-            SerialSagaActivation(plan, row.string("id"), proof.receiptId, proof.digest)
+            if (evidence.isNotEmpty()) check(execute("""
+                UPDATE ns_serial_saga_cutover SET dependency_evidence=CAST(:evidence AS jsonb)
+                WHERE $SERIAL_SCOPE AND phase='ACTIVE'
+            """.trimIndent(), plan.scope.serialArgs + ("evidence" to Json.encodeToString(evidence))) == 1L)
+            SerialSagaActivation(plan, row.string("id"), proof.receiptId, proof.digest, evidence)
         }
     }
 
@@ -250,10 +257,16 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
     """.trimIndent(), plan.scope.serialArgs + mapOf("plan" to canonical(plan), "epoch" to endpoint.epoch))
         .singleOrNull()?.let { SerialSagaRetirement(plan, it.string("receipt"), it.string("digest"), it.string("snapshot")) }
 
-    private suspend fun DbContext.readActivation(plan: SerialSagaMigrationPlan): SerialSagaActivation? =
-        serialSagaCutover(plan.scope)?.takeIf { it.string("plan") == canonical(plan) &&
-            it.long("writer_epoch") == endpoint.epoch && it.string("phase") == "ACTIVE" }?.let {
-            SerialSagaActivation(plan, it.string("receipt"), it.string("source_receipt"), it.string("digest"))
+    private suspend fun DbContext.readActivation(plan: SerialSagaMigrationPlan): SerialSagaActivation? = fetchAll("""
+        SELECT receipt_id::text AS receipt,source_receipt_id::text AS source_receipt,digest,
+            to_jsonb(c)->>'dependency_evidence' AS evidence
+        FROM ns_serial_saga_cutover c
+        WHERE $SERIAL_SCOPE AND plan=:plan AND writer_epoch=:epoch AND phase='ACTIVE'
+    """.trimIndent(), plan.scope.serialArgs + mapOf("plan" to canonical(plan), "epoch" to endpoint.epoch))
+        .singleOrNull()?.let {
+            val evidence = it.stringOrNull("evidence")?.let { raw -> Json.decodeFromString<List<MigrationActivationReceipt>>(raw) }
+                .orEmpty()
+            SerialSagaActivation(plan, it.string("receipt"), it.string("source_receipt"), it.string("digest"), evidence)
         }
 
     private suspend fun <T> maintenance(plan: SerialSagaMigrationPlan, expected: SerialSagaMigrationEndpoint,

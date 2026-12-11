@@ -27,7 +27,7 @@ def install(sql):
     for migration in ("V011__serial_saga_runtime.sql", "V012__serial_saga_evidence_recovery.sql",
                       "V013__serial_saga_migration.sql", "V014__serial_saga_retention.sql",
                       "V015__serial_saga_capacity.sql", "V016__serial_saga_result_conflict.sql",
-                      "V017__serial_saga_trace.sql"):
+                      "V017__serial_saga_trace.sql", "V018__serial_saga_dependency_evidence.sql"):
         sql((ROOT / "neton-saga/sql/postgresql" / migration).read_text())
 
 
@@ -655,6 +655,17 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             expect(target("SELECT count(*) FROM ns_serial_saga;"), "0")
             expect(target("SELECT count(*) FROM ns_serial_saga_cutover WHERE phase='ACTIVE';"), "0")
             target((ROOT / "neton-saga/sql/postgresql/V017__serial_saga_trace.sql").read_text())
+            if dependency:
+                evidence_schema = ROOT / "neton-saga/sql/postgresql/V018__serial_saga_dependency_evidence.sql"
+                target("ALTER TABLE ns_serial_saga_cutover DROP COLUMN dependency_evidence;")
+                expect(request(target_port, "/serial/move-activate", plan, operator)[0], 500)
+                expect(target("SELECT phase FROM ns_serial_saga_cutover;"), "STANDBY")
+                expect(target("SELECT count(*) FROM ns_serial_saga_intent;"), "0")
+                expect(target(pending), "")
+                target(evidence_schema.read_text())
+            else:
+                # V018 is not required for an already supported standalone cutover.
+                target("ALTER TABLE ns_serial_saga_cutover DROP COLUMN dependency_evidence;")
             with unread_post(target_port, "/serial/move-activate", plan, operator):
                 deadline = time.monotonic() + 8
                 while not (activation := target("SELECT receipt_id FROM ns_serial_saga_cutover WHERE phase='ACTIVE';")):
@@ -667,6 +678,12 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             expect(status, 200)
             expect(len(dependency_reads), proof_count)
             expect(json.loads(receipt)["receiptId"], activation)
+            if dependency:
+                saved = json.loads(target("SELECT dependency_evidence FROM ns_serial_saga_cutover;"))
+                expect(saved, json.loads(receipt)["dependencyEvidence"])
+                expect(saved, [json.loads(dependency[1](json.dumps(dependency[0]))[1])])
+                expect(call("move-activation", plan, operator), (status, receipt))
+                print("DC-39/DC-41 dependency audit PASS: evidence and Saga writer activation commit together")
             expect(target(pending), source_pending)
             expect(call("management-audit", audit_wire), (401, b"UNAUTHORIZED"))
             expect(call("management-audit", audit_wire, operator),
