@@ -102,3 +102,21 @@ databases or old credentials. No automatic unlock or replay is provided.
 
 Run `tools/ci/durable_inbox_backup.py <native-fixture>` against a disposable
 PostgreSQL instance to verify the restore boundary.
+
+## Restoring timers
+
+Keep the target isolated and independently verify its cluster and database.
+Include `prepare_timer_restore.sql` before the archive and
+`quarantine_restored_timer.sql` after it in the same
+`psql --single-transaction -v ON_ERROR_STOP=1 -v restored_database=DATABASE` invocation.
+Use this pair in addition to the preparation and seal steps for any other
+profiles in the archive. Timer preparation rejects a concurrent restore.
+A restored timer database is never a new timer authority. The seal preserves
+historical owner, timer and migration rows for inspection but does not
+authorize claims, migration or proof reads. Use a non-owner runtime role and
+do not expose old proof readers, which do not recognize the marker. This
+procedure cannot stop a timer transaction on the independent original primary.
+There is no automatic unseal or replay.
+
+Run `tools/ci/durable_timer_migration.py <native-fixture>` against disposable
+PostgreSQL to verify restoration of both retired and activated timer archives.

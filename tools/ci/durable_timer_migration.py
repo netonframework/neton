@@ -2,10 +2,54 @@
 import argparse
 import os
 import subprocess
+import tempfile
 from contextlib import ExitStack
 from pathlib import Path
 
-from durable_dc03 import _hold_fixture_lock, database, expect, hold_table
+from durable_dc03 import ROOT, _hold_fixture_lock, database, expect, hold_table
+
+RESTORE_LOCK = "SELECT pg_backend_pid() FROM pg_advisory_xact_lock(hashtextextended('neton:timer:backup-restore',0));"
+
+
+def restore_timer_archive(entry, env, live_uri, side):
+    scripts = ROOT / "neton-durable/sql/postgresql/backup"
+    with database("control") as (uri, restored), tempfile.TemporaryDirectory() as work:
+        dump, archive = Path(work) / "timer.dump", Path(work) / "timer.sql"
+        subprocess.run(["pg_dump", "--format=custom", "--file", dump, live_uri], check=True)
+        subprocess.run(["pg_restore", "--clean", "--if-exists", "--no-owner", "--no-privileges",
+                        "--file", archive, dump], check=True)
+
+        def restore(name, *, prepared=True):
+            command = ["psql", "-Xqw", "-v", "ON_ERROR_STOP=1", "--single-transaction", "-d", uri,
+                       "-v", f"restored_database={name}"]
+            if prepared:
+                command += ["-f", scripts / "prepare_timer_restore.sql"]
+            return subprocess.run(command + ["-f", archive, "-f", scripts / "quarantine_restored_timer.sql"],
+                                  capture_output=True, text=True, timeout=20)
+
+        name = restored("SELECT current_database();")
+        wrong = restore("wrong-target")
+        assert wrong.returncode and "does not match reservation" in wrong.stderr, wrong.stderr
+        unprepared = restore(name, prepared=False)
+        assert unprepared.returncode and "must be prepared" in unprepared.stderr, unprepared.stderr
+        expect(restored("SELECT count(*) FROM nd_timer;"), "0")
+        expect(restored("SELECT to_regclass('public.nd_timer_restore_quarantine') IS NULL;"), "t")
+        with _hold_fixture_lock(restored, RESTORE_LOCK, "competing timer restore"):
+            busy = restore(name)
+            assert busy.returncode and "already being restored" in busy.stderr, busy.stderr
+        first = restore(name)
+        assert first.returncode == 0, first.stderr
+        expect(restored("SELECT phase FROM nd_timer_cutover;"), "ACTIVE" if side == "target" else "RETIRED")
+        snapshot_sql = "SELECT slot,state,version FROM nd_timer ORDER BY slot,generation;"
+        snapshot = restored(snapshot_sql)
+        assert "pending|SCHEDULED|" in snapshot, snapshot
+        for _ in range(2):
+            subprocess.run(entry, env=dict(env, **{f"DC03_INBOX_{side.upper()}": uri},
+                                          DC03_TIMER_STEP=f"restore-{side}"), check=True, timeout=20)
+            expect(restored(snapshot_sql), snapshot)
+        denied = subprocess.run(["psql", "-Xqw", "-v", "ON_ERROR_STOP=1", "-d", uri,
+                                 "-c", "UPDATE nd_timer SET state='FIRED';"], capture_output=True, text=True)
+        assert denied.returncode and "Restored timers are quarantined" in denied.stderr, denied.stderr
 
 
 def run(binary):
@@ -69,6 +113,13 @@ def run(binary):
         expect(destination("SELECT source_receipt_id FROM nd_timer_cutover;"),
                origin("SELECT receipt_id FROM nd_timer_cutover;"))
         env.update(DC03_TIMER_RECEIPT=receipt)
+        with _hold_fixture_lock(origin, RESTORE_LOCK, "timer restore preparation on source"):
+            step("restore-source", timeout=5)
+        with _hold_fixture_lock(destination, RESTORE_LOCK, "timer restore preparation on target"):
+            step("restore-target", timeout=5)
+        restore_timer_archive(entry, env, source, "source")
+        restore_timer_archive(entry, env, target, "target")
+        print("DC-21 timer backup PASS: both copied proofs fenced, pending timer unchanged, original target still authoritative")
         with _hold_fixture_lock(destination, "SELECT pg_backend_pid() FROM "
                                 f"pg_advisory_xact_lock({timer_lock});", "timer exclusive"):
             step("busy", timeout=5)

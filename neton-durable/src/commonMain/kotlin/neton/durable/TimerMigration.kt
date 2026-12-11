@@ -40,7 +40,7 @@ private const val TIMER_LOCK_KEY = "hashtextextended(:scope,72669234)"
 class TimerMigration(private val db: DbContext, private val resource: String) {
     init { require(db.dialect is PostgresDialect && resource.length in 1..128) }
 
-    suspend fun reserve(move: TimerMove): Boolean = maintenance(move, move.target) {
+    suspend fun reserve(move: TimerMove): Boolean = maintenance(move, move.target, false) {
         val row = timerFence(move.scope)
         if (row != null) return@maintenance row.string("plan") == plan(move) && row.string("phase") != "RETIRED"
         if (!empty(move.scope)) return@maintenance false
@@ -50,15 +50,19 @@ class TimerMigration(private val db: DbContext, private val resource: String) {
 
     suspend fun reservation(move: TimerMove): TimerMove? {
         check(!db.inTransaction() && resource == move.target)
-        return db.timerFence(move.scope)?.takeIf {
-            it.string("plan") == plan(move) && it.string("phase") in setOf("STANDBY", "ACTIVE")
-        }?.let { move }
+        return proofRead {
+            timerFence(move.scope)?.takeIf {
+                it.string("plan") == plan(move) && it.string("phase") in setOf("STANDBY", "ACTIVE")
+            }?.let { move }
+        }?.value
     }
 
     suspend fun freeze(move: TimerMove, reservation: suspend (TimerMove) -> TimerMove?): TimerTransfer? {
-        retirement(move)?.let { return it }
+        check(!db.inTransaction() && resource == move.source)
+        val local = proofRead { retirementInTransaction(move) } ?: return null
+        local.value?.let { return it }
         if (withTimeoutOrNull(8_000) { reservation(move) } != move) return null
-        return maintenance(move, move.source) {
+        return maintenance(move, move.source, null) {
             retirementInTransaction(move)?.let { return@maintenance it }
             if (timerFence(move.scope) != null) return@maintenance null
             require(countRows("nd_timer_owner", move.scope) + countRows("nd_timer", move.scope) <= 4096)
@@ -80,46 +84,43 @@ class TimerMigration(private val db: DbContext, private val resource: String) {
 
     suspend fun retirement(move: TimerMove): TimerTransfer? {
         check(!db.inTransaction() && resource == move.source)
-        return db.retirementInTransaction(move)
+        return proofRead { retirementInTransaction(move) }?.value
     }
 
     /** Read committed evidence on the pinned source outside the caller's transaction. */
     suspend fun retirementReceipt(move: TimerMove): TimerRetirementReceipt? {
         check(!db.inTransaction() && resource == move.source)
-        return db.transaction {
-            execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED, READ ONLY")
-            limitTimerWaits(lockMillis = 1_000, statementMillis = AUTHORITY_READ_MILLIS.toInt())
+        return proofRead {
             fetchAll("""
                 SELECT receipt_id::text AS receipt,digest FROM nd_timer_cutover
                 WHERE scope=:scope AND plan=:plan AND phase='RETIRED'
             """.trimIndent(), move.args()).singleOrNull()?.let {
                 TimerRetirementReceipt(move, it.string("receipt"), it.string("digest"))
             }
-        }
+        }?.value
     }
 
     /** Read committed evidence on the pinned target without activating it or contacting the source. */
     suspend fun activationReceipt(move: TimerMove): TimerActivationReceipt? {
         check(!db.inTransaction() && resource == move.target)
-        return db.transaction {
-            execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED, READ ONLY")
-            limitTimerWaits(lockMillis = 1_000, statementMillis = AUTHORITY_READ_MILLIS.toInt())
+        return proofRead {
             fetchAll("""
                 SELECT receipt_id::text AS receipt,source_receipt_id::text AS retirement,digest
                 FROM nd_timer_cutover WHERE scope=:scope AND plan=:plan AND phase='ACTIVE'
             """.trimIndent(), move.args()).singleOrNull()?.let {
                 TimerActivationReceipt(move, it.string("receipt"), it.string("retirement"), it.string("digest"))
             }
-        }
+        }?.value
     }
 
     suspend fun activate(move: TimerMove, retired: suspend (TimerMove) -> TimerTransfer?): String? {
         check(!db.inTransaction() && resource == move.target)
-        db.activation(move)?.let { return it }
+        val local = proofRead { activation(move) } ?: return null
+        local.value?.let { return it }
         val proof = withTimeoutOrNull(8_000) { retired(move) } ?: return null
         if (!TimerRetirementReceipt(proof.move, proof.retirementId, proof.digest).matches(move) ||
             !bounded(proof.snapshot) || db.digest(move, proof.snapshot) != proof.digest) return null
-        return maintenance(move, move.target) {
+        return maintenance(move, move.target, null) {
             activation(move)?.let { return@maintenance it }
             val row = timerFence(move.scope)
             if (row?.string("plan") != plan(move) || row.string("phase") != "STANDBY" ||
@@ -143,11 +144,21 @@ class TimerMigration(private val db: DbContext, private val resource: String) {
         }
     }
 
-    private suspend fun <T> maintenance(move: TimerMove, expected: String, work: suspend DbContext.() -> T): T {
+    private class ProofRead<T>(val value: T)
+
+    private suspend fun <T> proofRead(work: suspend DbContext.() -> T): ProofRead<T>? = db.transaction {
+        execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED, READ ONLY")
+        limitTimerWaits(lockMillis = 1_000, statementMillis = AUTHORITY_READ_MILLIS.toInt())
+        if (!timerRestoreAvailable()) return@transaction null
+        ProofRead(work())
+    }
+
+    private suspend fun <T> maintenance(move: TimerMove, expected: String, denied: T, work: suspend DbContext.() -> T): T {
         check(!db.inTransaction() && resource == expected)
         return db.transaction {
             execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
             limitTimerWaits()
+            if (!timerRestoreAvailable()) return@transaction denied
             timerLock(move.scope, exclusive = true)
             work()
         }
@@ -209,6 +220,7 @@ internal suspend fun DbContext.limitTimerWaits(lockMillis: Int = 5_000, statemen
 
 internal suspend fun DbContext.timerAuthority(scope: String): Boolean {
     check(inTransaction())
+    if (!timerRestoreAvailable()) return false
     timerLock(scope, exclusive = false)
     val phase = fetchAll("SELECT phase FROM nd_timer_cutover WHERE scope=:scope",
         mapOf("scope" to scope)).singleOrNull()?.string("phase")
@@ -221,6 +233,7 @@ internal suspend fun DbContext.routedTimerAdmission(proof: TimerRetirementReceip
     val scope = mapOf("scope" to proof.move.scope)
     check(fetchAll("SELECT current_setting('transaction_isolation') AS level").single().string("level") ==
         "read committed") { "Timer admission requires a fresh snapshot after the migration lock" }
+    if (!timerRestoreAvailable()) throw TimerAuthorityUnavailable()
     if (!fetchAll("SELECT pg_try_advisory_xact_lock_shared($TIMER_LOCK_KEY) AS held",
             scope).single().boolean("held")) throw TimerAuthorityUnavailable()
     if (fetchAll("""
@@ -229,4 +242,16 @@ internal suspend fun DbContext.routedTimerAdmission(proof: TimerRetirementReceip
           AND source_receipt_id=CAST(:receipt AS uuid) AND digest=:digest
     """.trimIndent(), proof.move.args() + mapOf("receipt" to proof.retirementId, "digest" to proof.digest)).isEmpty())
         throw TimerAuthorityUnavailable()
+}
+
+internal suspend fun DbContext.timerRestoreAvailable(): Boolean {
+    val gate = fetchAll("""
+        SELECT current_setting('transaction_isolation') AS isolation,
+            pg_try_advisory_xact_lock_shared(hashtextextended('neton:timer:backup-restore',0)) AS held
+    """.trimIndent()).single()
+    check(gate.string("isolation") == "read committed") { "Timer restore admission requires READ COMMITTED" }
+    if (!gate.boolean("held")) return false
+    // Take a fresh snapshot after the lock; the marker is private to the restore owner.
+    return fetchAll("SELECT to_regclass('public.nd_timer_restore_quarantine') IS NULL AS writable")
+        .single().boolean("writable")
 }

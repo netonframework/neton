@@ -99,6 +99,19 @@ internal suspend fun verifyTimerMigration(source: DbContext, target: DbContext) 
             println(checkNotNull(to.activate(plan, from::retirement)))
         }
         "activation-proof" -> println(to.activationReceipt(plan)?.let { Json.encodeToString(it) } ?: "NOT_FOUND")
+        "restore-target" -> {
+            val original = claimFromEnv("pending").owner
+            val sealed = TimerAuthority(target, plan) { error("sealed target polled source") }
+            assertClosed(sealed, original)
+            check(targetTimers.claimSlot(original.slot, 30_000) == null)
+            check(to.activationReceipt(plan) == null && to.reservation(plan) == null && !to.reserve(plan))
+            check(to.activate(plan) { error("sealed target polled source") } == null)
+        }
+        "restore-source" -> {
+            check(from.retirementReceipt(plan) == null && from.retirement(plan) == null)
+            check(from.freeze(plan) { error("sealed source polled target") } == null)
+            check(sourceTimers.claim(30_000) == null)
+        }
         "busy" -> assertClosed(routed, claimFromEnv("pending").owner)
         "write-without-ack" -> {
             val previous = TimerOwner("receipt-key", checkNotNull(getEnv("DC03_TIMER_WRITE_KEY")), 1)

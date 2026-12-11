@@ -35,6 +35,7 @@ class TimerAuthority(
             timerUuid.matches(timer.incarnation))
         checkBoundary()
         return authorityRead {
+            if (!localAvailable()) return@authorityRead AuthorityLookup.Unknown
             val proof = retirement() ?: return@authorityRead AuthorityLookup.Unknown
             timers(proof).lookup(timer)?.let { AuthorityLookup.Found(it) } ?: AuthorityLookup.NotFound
         }
@@ -62,11 +63,18 @@ class TimerAuthority(
 
     private suspend fun retirement() = readSourceRetirement(move)?.takeIf { it.matches(move) }
 
+    private suspend fun localAvailable() = targetDb.transaction {
+        execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED, READ ONLY")
+        limitTimerWaits(lockMillis = 1_000, statementMillis = AUTHORITY_READ_MILLIS.toInt())
+        timerRestoreAvailable()
+    }
+
     private fun timers(proof: TimerRetirementReceipt) = DurableTimers(targetDb, move.scope, proof)
 
     private suspend fun <T> write(mutate: suspend DurableTimers.() -> T): T {
         checkBoundary()
         val receipt = authorityRead {
+            if (!localAvailable()) return@authorityRead AuthorityLookup.Unknown
             retirement()?.let { AuthorityLookup.Found(it) } ?: AuthorityLookup.Unknown
         }
         if (receipt !is AuthorityLookup.Found) throw TimerAuthorityUnavailable()
