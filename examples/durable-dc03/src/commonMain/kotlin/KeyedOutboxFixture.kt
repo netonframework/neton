@@ -75,7 +75,8 @@ internal data class QueryCommandInput(val key: String, val commands: List<Durabl
     val localEffect: Boolean = false, val rollBack: Boolean = false, val prepared: Boolean = false)
 
 @Serializable
-internal data class CallbackCommandInput(val operationId: String, val commands: List<DurableCommand>)
+internal data class CallbackCommandInput(val operationId: String, val commands: List<DurableCommand>,
+    val localEffect: Boolean = false, val rollBack: Boolean = false)
 
 @Serializable
 private data class OutboxInput(
@@ -294,7 +295,17 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
                         ctx.response.text("unauthorized")
                     } else try {
                         val input = Json.decodeFromString<CallbackCommandInput>(ctx.request.text())
-                        ctx.response.text(callbackCommands.enqueueCallbackCommands(input.operationId, input.commands).operationId)
+                        val id = if (input.localEffect) db.transaction(callbackCommands) { enlisted ->
+                            enlisted.enqueueCallback(input.operationId, input.commands) { operation ->
+                                check(execute("INSERT INTO fixture_callback_effect VALUES (CAST(:id AS uuid))",
+                                    mapOf("id" to operation)) == 1L)
+                                if (input.rollBack) throw FixtureOutboxRollback()
+                            }.operationId
+                        } else callbackCommands.enqueueCallbackCommands(input.operationId, input.commands).operationId
+                        ctx.response.text(id)
+                    } catch (_: FixtureOutboxRollback) {
+                        ctx.response.status = HttpStatus.CONFLICT
+                        ctx.response.text("ROLLED_BACK")
                     } catch (_: SubmissionConflict) {
                         ctx.response.status = HttpStatus.CONFLICT
                         ctx.response.text("ID_CONFLICT")

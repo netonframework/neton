@@ -5,7 +5,7 @@ import kotlinx.serialization.json.Json
 import neton.core.http.HttpStatus
 import neton.core.interfaces.RequestEngine
 import neton.database.api.DbContext
-import neton.durable.EnlistedQueryCommands
+import neton.durable.EnlistedSenderCommands
 import neton.durable.OutboxAuthorityRead
 import neton.durable.OutboxAdmissionRejected
 import neton.durable.OutboxOperationStatus
@@ -51,12 +51,26 @@ internal fun RequestEngine.outboxAuthorityStatusRoute(db: DbContext, read: Outbo
                 "register" -> Json.decodeFromString<FixtureResultRegistration>(raw).let {
                     read.registerCommandResults(scope, it.key, it.targets, it.retentionUntil)
                 }
-                "callback" -> Json.decodeFromString<CallbackCommandInput>(raw).let {
-                    read.enqueueCallbackCommands(scope, it.operationId, it.commands)
+                "callback" -> Json.decodeFromString<CallbackCommandInput>(raw).let { input ->
+                    if (!input.localEffect) read.enqueueCallbackCommands(scope, input.operationId, input.commands)
+                    else {
+                        val id = db.transaction(read, scope) { enlisted ->
+                            try {
+                                enlisted.enqueueCallback(input.operationId, input.commands) { operation ->
+                                    check(execute("INSERT INTO fixture_callback_effect VALUES (CAST(:id AS uuid))",
+                                        mapOf("id" to operation)) == 1L)
+                                    if (input.rollBack) throw AuthorityQueryRollback()
+                                }.operationId
+                            } catch (_: AuthorityQueryRollback) {
+                                "uncommitted"
+                            }
+                        }
+                        SubmissionReceipt(id)
+                    }
                 }
                 "query-transaction" -> {
                     val input = Json.decodeFromString<QueryCommandInput>(raw)
-                    var escaped: EnlistedQueryCommands? = null
+                    var escaped: EnlistedSenderCommands? = null
                     val id = db.transaction(read, scope) { enlisted ->
                         escaped = enlisted
                         check(runCatching { read.findSubmission(scope, input.key) }.exceptionOrNull() is IllegalStateException)

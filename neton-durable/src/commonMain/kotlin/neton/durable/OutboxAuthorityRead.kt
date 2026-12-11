@@ -90,13 +90,13 @@ class OutboxAuthorityRead(
         return SenderTargetResults(targetDb, scope, writer).write()
     }
 
-    internal suspend fun <R> prepareQuery(context: DbContext, scope: OutboxScope,
-        block: suspend DbContext.(EnlistedQueryCommands) -> R): R {
+    internal suspend fun <R> prepareCommands(context: DbContext, scope: OutboxScope,
+        block: suspend DbContext.(EnlistedSenderCommands) -> R): R {
         check(context === targetDb && !context.inTransaction()) {
-            "Resolve QUERY authority before starting the exact target transaction"
+            "Resolve COMMAND authority before starting the exact target transaction"
         }
         if (boundedResolver.resolve() == null) throw OutboxWriterUnavailable()
-        return SenderTargetResults(targetDb, scope, writer).prepareQuery(context, block)
+        return SenderTargetResults(targetDb, scope, writer).prepareCommands(context, block)
     }
 
     /**
@@ -121,7 +121,7 @@ class OutboxAuthorityRead(
 
 /** Prove the routed target before opening the application transaction. No peer call is made inside it. */
 suspend fun <R> DbContext.transaction(authority: OutboxAuthorityRead, scope: OutboxScope,
-    block: suspend DbContext.(EnlistedQueryCommands) -> R): R = authority.prepareQuery(this, scope, block)
+    block: suspend DbContext.(EnlistedSenderCommands) -> R): R = authority.prepareCommands(this, scope, block)
 
 /** Give the existing activation lookup a server-side deadline without changing other authority paths. */
 private class BoundedActivationRead(private val db: DbContext) : DbContext by db {

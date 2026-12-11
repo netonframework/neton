@@ -45,17 +45,22 @@ fun interface SenderResultPushAccess {
     suspend fun allowed(scope: OutboxScope, operationId: String, identity: DeliveryIdentity): Boolean
 }
 
-/** A QUERY enqueue capability for the owning prepared DbContext transaction only. */
-class EnlistedQueryCommands internal constructor(private val sender: SenderTargetResults) {
+/** A COMMAND enqueue capability for the owning prepared DbContext transaction only. */
+class EnlistedSenderCommands internal constructor(private val sender: SenderTargetResults) {
     /** Effect runs only for the first acceptance. The reference does not imply commit. */
     suspend fun enqueue(key: String, commands: List<DurableQueryCommand>, retentionUntil: Long,
         effect: (suspend DbContext.(operationId: String) -> Unit)? = null): EnlistedMessage =
         sender.enqueuePrepared(key, commands, retentionUntil, effect)
+
+    /** Attach to the registered operation. Apply V049 before using a local effect. */
+    suspend fun enqueueCallback(operationId: String, commands: List<DurableCommand>,
+        effect: (suspend DbContext.(operationId: String) -> Unit)? = null): EnlistedMessage =
+        sender.enqueueCallbackPrepared(operationId, commands, effect)
 }
 
 /** Prepare the local writer before any business SQL; nested calls can only join that prepared writer. */
 suspend fun <R> DbContext.transaction(sender: SenderTargetResults,
-    block: suspend DbContext.(EnlistedQueryCommands) -> R): R = sender.prepareQuery(this, block)
+    block: suspend DbContext.(EnlistedSenderCommands) -> R): R = sender.prepareCommands(this, block)
 
 /**
  * Result observation for externally managed commands on the authoritative Outbox writer.
@@ -78,13 +83,21 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
      * Queue all CALLBACK wires for an existing plan after the host provisions the receiver binding.
      * A retry can only prove the same stored wires; it never edits or reopens a queued plan.
      */
-    suspend fun enqueueCallbackCommands(operationId: String, commands: List<DurableCommand>): SubmissionReceipt {
-        boundary(operationId)
+    suspend fun enqueueCallbackCommands(operationId: String, commands: List<DurableCommand>): SubmissionReceipt =
+        attachCallback(operationId, commands, null, enlisted = false)
+
+    internal suspend fun enqueueCallbackPrepared(operationId: String, commands: List<DurableCommand>,
+        effect: (suspend DbContext.(String) -> Unit)?): EnlistedMessage =
+        EnlistedMessage(attachCallback(operationId, commands, effect, enlisted = true).operationId)
+
+    private suspend fun attachCallback(operationId: String, commands: List<DurableCommand>,
+        effect: (suspend DbContext.(String) -> Unit)?, enlisted: Boolean): SubmissionReceipt {
+        if (!enlisted) boundary(operationId) else require(outboxUuid.matches(operationId))
         require(commands.size in 1..16 && commands.all { it.replyMode == "CALLBACK" && it.callbackOperationId == operationId })
         val ordered = commands.sortedBy { it.identity.target }
         require(ordered.zipWithNext().none { (a, b) -> a.identity.target == b.identity.target })
         val wires = ordered.map { Json.encodeToString(it) }
-        return bridge.standalone(write = true) {
+        val attach: suspend DbContext.() -> SubmissionReceipt = attach@{
             val plan = when (val status = readPlan(operationId)) {
                 is SenderResultPlanStatus.Found -> status
                 SenderResultPlanStatus.Expired -> throw SubmissionExpired()
@@ -99,7 +112,12 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
             """.trimIndent(), id).associate { it.string("target_id") to it.stringOrNull("query_wire") }
             if (current.values.any { it != null }) {
                 if (ordered.indices.any { current[ordered[it].identity.target] != wires[it] }) throw SubmissionConflict()
-                return@standalone SubmissionReceipt(operationId)
+                val local = fetchAll("""
+                    SELECT coalesce((to_jsonb(p)->>'callback_local_effect')::boolean,false) AS local
+                    FROM nd_result_plan p WHERE operation_id=$OP
+                """.trimIndent(), id).single().boolean("local")
+                if (local != (effect != null)) throw SubmissionConflict()
+                return@attach SubmissionReceipt(operationId)
             }
             val trace = currentHttpTrace()
             val traceUpdate = if (trace == null) "" else ",command_trace_id=:trace,command_parent_span_id=:parent"
@@ -112,8 +130,13 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
                 """.trimIndent(), id + traceArgs + mapOf("wire" to wires[index], "target" to command.identity.target)) != 1L)
                     throw SubmissionExpired()
             }
+            if (effect != null) {
+                check(execute("UPDATE nd_result_plan SET callback_local_effect=true WHERE operation_id=$OP", id) == 1L)
+                effect(operationId)
+            }
             SubmissionReceipt(operationId)
         }
+        return if (enlisted) bridge.enlistedMutation(attach) else bridge.standalone(write = true, attach)
     }
 
     /** Save every QUERY wire with its original identity and the result plan. Does not send or claim. */
@@ -139,9 +162,9 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
         effect: (suspend DbContext.(String) -> Unit)?): EnlistedMessage =
         EnlistedMessage(enqueueQueryCommandsImpl(key, commands, retentionUntil, effect, enlisted = true).operationId)
 
-    internal suspend fun <R> prepareQuery(context: DbContext,
-        block: suspend DbContext.(EnlistedQueryCommands) -> R): R =
-        bridge.transaction(context) { block(EnlistedQueryCommands(this@SenderTargetResults)) }
+    internal suspend fun <R> prepareCommands(context: DbContext,
+        block: suspend DbContext.(EnlistedSenderCommands) -> R): R =
+        bridge.transaction(context) { block(EnlistedSenderCommands(this@SenderTargetResults)) }
 
     private suspend fun reserve(key: String, targets: List<InboxResultTarget>, retentionUntil: Long,
         commands: Map<String, DurableQueryCommand>, effect: (suspend DbContext.(String) -> Unit)? = null,

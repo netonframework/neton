@@ -161,7 +161,7 @@ def verify_intent(binary):
 
 
 def cutover_single_plan(stack, binary, source, target, src, target_sql, origin, token, target_binding,
-                        check_standby=None):
+                        check_standby=None, upgrade_plan_schema=None):
     status, digest = request(origin, "/outbox/manifest", "", token)
     expect(status, 200)
     plan = dict(migration="query-result-worker", sourceResource="outbox-fixture", sourceEpoch=1,
@@ -197,6 +197,13 @@ def cutover_single_plan(stack, binary, source, target, src, target_sql, origin, 
     expect(status, 200)
     batch = dict(plan=plan, token=controller, id="query-page", expectedVersion=0, cursor=0, nextCursor=1,
                  page=json.loads(page))
+    if upgrade_plan_schema is not None:
+        expect(request(importer, "/migration/cutover/copy-outbox", json.dumps(batch), token)[0], 409)
+        for table in ("nd_submission", "nd_result_plan", "nd_result_target", "nd_migration_batch"):
+            expect(target_sql(f"SELECT count(*) FROM {table};"), "0")
+        expect(target_sql("SELECT cursor_pos FROM nd_migration_control WHERE resource_id=:'resource';",
+                          resource=plan["targetResource"]), "0")
+        target_sql(upgrade_plan_schema)
     expect(request(importer, "/migration/cutover/copy-outbox", json.dumps(batch), token)[0], 200)
     expect(control(retire, "verify", 0), (200, b"VERIFIED"))
     expect(control(retire, "retire-outbox", 0)[0], 200)

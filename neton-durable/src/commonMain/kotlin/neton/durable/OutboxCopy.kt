@@ -45,7 +45,7 @@ internal object OutboxCopy {
         FROM nd_outbox_recovery_history h
         UNION ALL
         SELECT ('s:' || p.operation_id::text) COLLATE "C",jsonb_build_object(
-          'submission',to_jsonb(s), 'result_plan',to_jsonb(p), 'targets',
+          'submission',to_jsonb(s), 'result_plan',jsonb_strip_nulls(to_jsonb(p)), 'targets',
           (SELECT coalesce(jsonb_agg(jsonb_build_object('target',jsonb_strip_nulls(to_jsonb(t)),'terminal',
                CASE WHEN a.receipt_id IS NOT NULL THEN to_jsonb(a) || jsonb_build_object(
                  'observed_at',to_char(a.observed_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"')) END)
@@ -233,6 +233,12 @@ internal object OutboxCopy {
             """.trimIndent(), args) == messages)
         }
         if (plans > 0) {
+            if (fetchAll("""
+                SELECT 1 $intake WHERE jsonb_exists($resultPlan,'callback_local_effect')
+                  AND NOT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('nd_result_plan')
+                    AND attname='callback_local_effect' AND NOT attisdropped)
+                LIMIT 1
+            """.trimIndent(), args).isNotEmpty()) throw MigrationBatchConflict()
             if (fetchAll("""
                 SELECT 1 $intake $targetIntake
                 CROSS JOIN (VALUES ('query_wire'), ('query_dispatch'), ('command_trace_id'), ('command_parent_span_id'))
