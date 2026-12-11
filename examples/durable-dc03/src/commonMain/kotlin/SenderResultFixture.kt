@@ -15,6 +15,7 @@ import neton.durable.OutboxWriterUnavailable
 import neton.durable.SenderResultPlanStatus
 import neton.durable.SenderResultPush
 import neton.durable.SenderResultPushAck
+import neton.durable.SenderResultProofRequest
 import neton.durable.SenderResultReconciliation
 import neton.durable.SenderTargetResults
 import neton.durable.SubmissionConflict
@@ -36,6 +37,27 @@ internal fun RequestEngine.senderResultFixture(store: SenderTargetResults, clien
     peers: Map<String, String>, pushAuth: Map<String, String>, pushUrls: Map<String, String>) {
     require(peers.keys == setOf("ledger", "audit"))
     require(pushAuth.values.toSet().size == pushAuth.size && auth !in pushAuth.values)
+    if (pushAuth.isNotEmpty()) post("/outbox/results/proof") { ctx ->
+        val authorization = ctx.request.headers["Authorization"]
+        if (authorization !in pushAuth.values) {
+            ctx.response.status = HttpStatus.UNAUTHORIZED
+            return@post ctx.response.text("unauthorized")
+        }
+        try {
+            val proof = Json.decodeFromString<SenderResultProofRequest>(ctx.request.text())
+            val result = store.proveObservedResult(proof) { scope, _, identity ->
+                identity.namespace == scope.namespace && identity.tenant == scope.tenant &&
+                    identity.source == scope.caller && pushAuth[identity.target] == authorization
+            }
+            if (result == null) {
+                ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                ctx.response.text("UNKNOWN")
+            } else ctx.response.text(Json.encodeToString(result), "application/json")
+        } catch (_: IllegalArgumentException) {
+            ctx.response.status = HttpStatus.BAD_REQUEST
+            ctx.response.text("INVALID")
+        }
+    }
     if (pushAuth.isNotEmpty()) post("/outbox/results/observe") { ctx ->
         val authorization = ctx.request.headers["Authorization"]
         if (authorization !in pushAuth.values) {

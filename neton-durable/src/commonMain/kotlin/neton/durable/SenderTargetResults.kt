@@ -214,6 +214,17 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
         return if (access.allowed(scope, operationId)) value else SenderResultPlanStatus.Forbidden
     }
 
+    /** Read only an exact, already committed RESULT on the authoritative writer. Null is not proof of non-delivery. */
+    suspend fun proveObservedResult(proof: SenderResultProofRequest, access: SenderResultPushAccess): SenderResultPushAck? {
+        require(outboxUuid.matches(proof.receiptId) && boundedKey(proof.identity.target))
+        val plan = status(proof.operationId) { scope, id -> access.allowed(scope, id, proof.identity) }
+        val terminal = (plan as? SenderResultPlanStatus.Found)?.targets
+            ?.firstOrNull { it.target.identity == proof.identity }?.terminal ?: return null
+        if (terminal.receiptId != proof.receiptId || terminal.state == AsyncInboxState.RECEIVED ||
+            !terminal.matchesAsyncInboxResult(proof.identity)) return null
+        return SenderResultPushAck(1, SenderResultPush(proof.operationId, terminal))
+    }
+
     /**
      * [readTrusted] must use the authenticated, preconfigured peer for the original target and query
      * its authoritative Async Inbox with the supplied identity and deadline. It must never deliver.

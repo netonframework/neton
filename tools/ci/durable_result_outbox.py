@@ -22,7 +22,7 @@ from saga_recovery_capacity import process_log
 
 def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callback=False, cancel=False, gate_timeout=False,
         settle_wait=False, pending_reserve=False, send_cutoff=False, client_timeout=False, reserved_sink=False,
-        compete=False, corrupt=None):
+        compete=False, corrupt=None, proof_mode=False):
     assert not compete or (reserved_sink and not callback and capacity == 256 and not pending_reserve)
     trace = (callback or reserved_sink) and (migrate or cancel)
     original_trace_id = "1" * 32
@@ -52,13 +52,15 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
         if corrupt and corrupt != "legacy":
             receiver_sql(invalid_schema)
         token, push_token, status_token = (secrets.token_hex(32) for _ in range(3))
-        with patch.dict("os.environ", {
-            "DC03_RESULT_PEER_LEDGER": "http://127.0.0.1:1",
-            "DC03_RESULT_PEER_AUDIT": "http://127.0.0.1:1",
-            "DC03_RESULT_PUSH_TOKEN_LEDGER": push_token,
-            "DC03_EXPORT_RESULT_TRACE": "1" if trace else "0",
-        }):
-            _, sender = start(stack, binary, "outbox", sender_db, token)
+        def boot_sender():
+            with patch.dict("os.environ", {
+                "DC03_RESULT_PEER_LEDGER": "http://127.0.0.1:1",
+                "DC03_RESULT_PEER_AUDIT": "http://127.0.0.1:1",
+                "DC03_RESULT_PUSH_TOKEN_LEDGER": push_token,
+                "DC03_EXPORT_RESULT_TRACE": "1" if trace else "0",
+            }):
+                return start(stack, binary, "outbox", sender_db, token)
+        sender_process, sender = boot_sender()
         def exported_result_spans():
             status, body = request(sender, "/fixture/result-route-exports", token=token)
             expect(status, 200)
@@ -84,6 +86,9 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
         wake = threading.Event()
         timeout_reply = threading.Event()
         second_ack = threading.Event()
+        first_push = threading.Event()
+        forward_push = threading.Event()
+        corrupt_proof = threading.Event()
         observations = queue.Queue()
         lock = threading.Lock()
         wires = []
@@ -95,15 +100,29 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
 
             def do_POST(self):
                 try:
-                    expect(self.path, "/result")
                     expect(self.headers["Authorization"], "Bearer " + push_token)
                     raw = self.rfile.read(int(self.headers["Content-Length"]))
+                    if self.path == "/proof":
+                        status, body = request(sender, "/outbox/results/proof", raw, push_token)
+                        if status == 200 and corrupt_proof.is_set():
+                            invalid = json.loads(body)
+                            invalid["result"]["operationId"] = str(uuid.uuid4())
+                            body = json.dumps(invalid).encode()
+                        self.send_response(status)
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                        return
+                    expect(self.path, "/result")
                     with lock:
                         wires.append(raw)
                         trace_headers.append(self.headers["traceparent"])
                         attempt = len(wires)
                     expect(self.headers["tracestate"], None)
                     expect(self.headers["baggage"], None)
+                    if proof_mode and attempt == 1:
+                        first_push.set()
+                        expect(forward_push.wait(8), True)
                     status, acknowledgment = request(sender, "/outbox/results/observe", raw, push_token,
                                                      traceparent=self.headers["traceparent"])
                     expect(status, 200)
@@ -145,6 +164,7 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
         stack.callback(wake.set)
         stack.callback(timeout_reply.set)
         stack.callback(second_ack.set)
+        stack.callback(forward_push.set)
 
         def boot(uri=receiver_db, changed_binding=False, legacy_sink=False, operation_pin=None):
             with patch.dict("os.environ", {
@@ -155,9 +175,10 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                 "DC03_ASYNC_RESULT_STATUS_TOKEN": status_token,
                 "DC03_RECEIVER_RESULT_TRACE": "1" if trace and not legacy_sink else "0",
                 "DC03_RESULT_ATTEMPT_DIAGNOSTICS": "1" if trace or exhaust else "0",
-                "DC03_RESULT_CANCEL_FIXTURE": "1" if cancel else "0",
+                "DC03_RESULT_CANCEL_FIXTURE": "1" if cancel or proof_mode else "0",
                 "DC03_ASYNC_RESERVE_RESULT": "1" if reserved_sink and not legacy_sink else "0",
             } | ({"DC03_RESULT_HTTP_TIMEOUT_MS": "1000"} if client_timeout else {}) |
+                ({"DC03_ASYNC_RESULT_PROOF_URL": f"http://127.0.0.1:{relay.server_port}/proof"} if proof_mode else {}) |
                 ({"DC03_CALLBACK_COMMAND": "1", "DC03_CALLBACK_COMMAND_INVOCATION": identity["invocationId"]} if callback else {})):
                 return start(stack, binary, "receiver", uri, token, async_inbox=not callback)
 
@@ -497,6 +518,37 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                 expect_summary(port, pending=255, confirmed=2)
             expect(len(wires), 1)
             print(f"Automatic RESULT capacity PASS ({capacity} rows): full queue rolls back effect, original receipt resumes once")
+            return
+        if proof_mode:
+            proof = dict(operationId=operation, identity=identity, receiptId=receipt)
+            path = "/async/delivery-proof"
+            expect(first_push.wait(5), True)
+            expect(request(port, path, json.dumps(proof), token)[0], 401)
+            expect(request(sender, "/outbox/results/proof", json.dumps(proof), token)[0], 401)
+            expect(request(port, path, json.dumps(proof), status_token), (503, b"UNKNOWN"))
+            expect(sender_sql("SELECT count(*) FROM nd_remote_result;"), "0")
+            forward_push.set()
+            original = next_wire()
+            expect(request(port, "/fixture/result-worker/stop", "", status_token), (200, b"stopped"))
+            before = receiver_sql("SELECT state,attempts,lease_token,lease_until,wire FROM nd_async_result_outbox;")
+            expect(before.split("|")[:2], ["LEASED", "1"])
+            stop(sender_process)
+            sender_process, sender = boot_sender()
+            for change in (dict(receiptId=str(uuid.uuid4())), dict(operationId=str(uuid.uuid4())),
+                           dict(identity=dict(identity, tenant="other"))):
+                expect(request(port, path, json.dumps(dict(proof, **change)), status_token), (503, b"UNKNOWN"))
+            corrupt_proof.set()
+            expect(request(port, path, json.dumps(proof), status_token), (503, b"UNKNOWN"))
+            corrupt_proof.clear()
+            for _ in range(2):
+                status, evidence = request(port, path, json.dumps(proof), status_token)
+                expect(status, 200)
+                expect(json.loads(evidence), dict(protocolVersion=1, result=json.loads(original)))
+            expect(receiver_sql("SELECT state,attempts,lease_token,lease_until,wire FROM nd_async_result_outbox;"), before)
+            expect(sender_sql("SELECT receipt_id,state FROM nd_remote_result;"), f"{receipt}|SUCCEEDED")
+            expect(receiver_sql("SELECT balance,applies FROM ledger;"), "7|1")
+            expect(len(wires), 1)
+            print("DC-23/DC-39 RESULT proof PASS: independently read exact committed evidence after restart without settlement or resend")
             return
         original = next_wire()
         if corrupt:
@@ -841,3 +893,4 @@ if __name__ == "__main__":
     run(binary, reserved_sink=True, corrupt="binding")
     run(binary, reserved_sink=True, corrupt="legacy")
     run(binary, migrate=True, reserved_sink=True, corrupt="malformed")
+    run(binary, reserved_sink=True, proof_mode=True)

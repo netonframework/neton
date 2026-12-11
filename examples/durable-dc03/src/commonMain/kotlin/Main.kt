@@ -197,6 +197,7 @@ fun main(args: Array<String>) {
         return
     }
     val resultUrl = getEnv("DC03_ASYNC_RESULT_URL")
+    val resultProofUrl = getEnv("DC03_ASYNC_RESULT_PROOF_URL")
     val callbackCommand = getEnv("DC03_CALLBACK_COMMAND") == "1"
     val reserveAsyncResult = getEnv("DC03_ASYNC_RESERVE_RESULT") == "1"
     val traceResult = (callbackCommand || reserveAsyncResult) && getEnv("DC03_RECEIVER_RESULT_TRACE") == "1"
@@ -245,6 +246,7 @@ fun main(args: Array<String>) {
             }
         NetonHttpResultTransport(instrumented,
             mapOf(it to OutboxHttpPeer(checkNotNull(resultUrl), "Bearer " + env("ASYNC_RESULT_TOKEN"),
+                lookupUrl = resultProofUrl,
                 propagateDeliveryTrace = traceResult)), attemptLogger)
     }
     val async = if (role == "receiver" && getEnv("DC03_ASYNC_INBOX") == "1") {
@@ -484,6 +486,22 @@ fun main(args: Array<String>) {
                     } catch (_: InboxUnavailable) {
                         ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
                         ctx.response.text("UNKNOWN")
+                    } catch (_: IllegalArgumentException) {
+                        ctx.response.status = HttpStatus.BAD_REQUEST
+                        ctx.response.text("INVALID")
+                    }
+                }
+                if (resultTransport != null && resultProofUrl != null && resultStatusAuth != null) post("/async/delivery-proof") { ctx ->
+                    if (ctx.request.headers["Authorization"] != resultStatusAuth) {
+                        ctx.response.status = HttpStatus.UNAUTHORIZED
+                        ctx.response.text("unauthorized")
+                    } else try {
+                        val proof = Json.decodeFromString<SenderResultProofRequest>(ctx.request.text())
+                        val evidence = resultTransport.lookupProof(proof)
+                        if (evidence == null) {
+                            ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                            ctx.response.text("UNKNOWN")
+                        } else ctx.response.text(Json.encodeToString(evidence), "application/json")
                     } catch (_: IllegalArgumentException) {
                         ctx.response.status = HttpStatus.BAD_REQUEST
                         ctx.response.text("INVALID")

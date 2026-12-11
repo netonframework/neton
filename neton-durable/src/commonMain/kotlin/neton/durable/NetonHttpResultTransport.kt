@@ -5,6 +5,7 @@ import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import neton.core.annotations.InternalNetonApi
 import neton.core.http.HttpHeaders
 import neton.http.client.HttpClient
 import neton.http.client.HttpClientBody
@@ -25,12 +26,35 @@ data class SenderResultPush(val operationId: String, val receipt: AsyncInboxRece
 @Serializable
 data class SenderResultPushAck(val protocolVersion: Int, val result: SenderResultPush)
 
+/** Names the original RESULT without submitting business content or asking the sender to settle it. */
+@Serializable
+data class SenderResultProofRequest(val operationId: String, val identity: DeliveryIdentity, val receiptId: String)
+
 /** One attempt to a pinned route. An optional nonblocking logger reports the exchange, never durable settlement. */
 class NetonHttpResultTransport(private val client: HttpClient, routes: Map<InboxScope, OutboxHttpPeer>,
     private val attemptLogger: Logger?) {
     constructor(client: HttpClient, routes: Map<InboxScope, OutboxHttpPeer>) : this(client, routes, null)
 
     private val routes = routes.toMap()
+
+    /** A missing or mismatched response is unknown; it cannot authorize re-delivery or local settlement. */
+    @OptIn(InternalNetonApi::class)
+    suspend fun lookupProof(proof: SenderResultProofRequest): SenderResultPushAck? {
+        val id = proof.identity
+        if (!outboxUuid.matches(proof.operationId) || !outboxUuid.matches(proof.receiptId) || id.protocolVersion != 1)
+            return null
+        val peer = routes[InboxScope(id.namespace, id.tenant, id.source, id.target)] ?: return null
+        val url = peer.lookupUrl ?: return null
+        val request = HttpClientRequest(HttpClientMethod.Post, url, HttpHeaders.of("Authorization" to peer.authorization),
+            HttpClientBody.Json(Json.encodeToString(proof)))
+        val body = client.readDurableReceiptText(request, 64 * 1024) ?: return null
+        val evidence = try { Json.decodeFromString<SenderResultPushAck>(body) }
+        catch (_: IllegalArgumentException) { return null }
+        val receipt = evidence.result.receipt
+        return evidence.takeIf { it.protocolVersion == 1 && it.result.operationId == proof.operationId &&
+            receipt.receiptId == proof.receiptId && receipt.state != AsyncInboxState.RECEIVED &&
+            receipt.matchesAsyncInboxResult(id) }
+    }
 
     @OptIn(ExperimentalUuidApi::class)
     suspend fun deliver(result: SenderResultPush): Boolean {
