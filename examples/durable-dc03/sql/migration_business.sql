@@ -28,5 +28,14 @@ CREATE TRIGGER fixture_business_gate_transition BEFORE UPDATE OR DELETE ON fixtu
 CREATE TABLE fixture_business_reservation (
     reservation_key text PRIMARY KEY CHECK (reservation_key ~ '^[A-Za-z0-9_.:-]{1,128}$'),
     amount bigint NOT NULL CHECK (amount > 0),
+    receipt_id uuid NOT NULL UNIQUE DEFAULT gen_random_uuid(),
+    legacy_scope text NOT NULL,
+    legacy_id bigint NOT NULL CHECK (legacy_id > 0),
+    target_id uuid UNIQUE,
+    UNIQUE (legacy_scope,legacy_id)
+);
+
+CREATE TABLE fixture_business_claim (
+    reservation_key text PRIMARY KEY REFERENCES fixture_business_reservation(reservation_key),
     receipt_id uuid NOT NULL UNIQUE DEFAULT gen_random_uuid()
 );
