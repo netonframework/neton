@@ -21,10 +21,11 @@ def run(binary):
     with ExitStack() as stack:
         src, source = stack.enter_context(database("receiver"))
         dst, target = stack.enter_context(database("receiver"))
+        sender_db, sender_sql = stack.enter_context(database("outbox"))
         token, status_token, push_token = (secrets.token_hex(32) for _ in range(3))
         for migration in ("V032__async_result_outbox.sql", "V033__async_result_failure.sql",
                           "V037__callback_inbox_trace.sql", "V044__async_inbox_result_binding.sql",
-                          "V045__async_inbox_result_terminal_fence.sql"):
+                          "V045__async_inbox_result_terminal_fence.sql", "V047__async_result_recovery_audit.sql"):
             source((ROOT / "neton-durable/sql/postgresql" / migration).read_text())
         source("CREATE TABLE receipt_gate(id integer PRIMARY KEY); INSERT INTO receipt_gate VALUES (1);")
         expiry = int(source("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint+600;"))
@@ -40,13 +41,33 @@ def run(binary):
             return json.dumps(dict(identity=dict(wire_identity, messageId=key, invocationId=key,
                 requestDigest=hashlib.sha256(b"credit:v1:7").hexdigest()), amount=7, expiresAt=expiry))
 
+        audited = credit("audited")
+        with patch.dict("os.environ", {"DC03_RESULT_PEER_LEDGER": "http://127.0.0.1:1",
+                                      "DC03_RESULT_PEER_AUDIT": "http://127.0.0.1:1",
+                                      "DC03_RESULT_PUSH_TOKEN_LEDGER": push_token}):
+            _, sender_port = start(stack, binary, "outbox", sender_db, token)
+        status, operation = request(sender_port, "/outbox/results/register", json.dumps(dict(
+            key="backup-audit", retentionUntil=expiry + 300,
+            targets=[dict(identity=json.loads(audited)["identity"], acceptUntil=expiry)])), token)
+        expect(status, 200)
+
         sent = threading.Event()
+        proof_read = threading.Event()
 
         class Peer(BaseHTTPRequestHandler):
             def log_message(self, *args):
                 pass
 
             def do_POST(self):
+                if self.path == "/proof":
+                    proof_read.set()
+                    status, body = request(sender_port, "/outbox/results/proof",
+                                           self.rfile.read(int(self.headers["Content-Length"])), push_token)
+                    self.send_response(status)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
                 sent.set()
                 self.send_error(503)
 
@@ -59,7 +80,8 @@ def run(binary):
                       "DC03_ASYNC_RESULT_TOKEN": push_token, "DC03_ASYNC_RESULT_STATUS_TOKEN": status_token,
                       "DC03_ASYNC_RESULT_DEADLINE": str(expiry + 300), "DC03_RESULT_CANCEL_FIXTURE": "1",
                       "DC03_ASYNC_RESERVE_RESULT": "1",
-                      "DC03_ASYNC_RESULT_OPERATION": "5fea7212-4e7f-4d61-90ab-b21c89610f54"}
+                      "DC03_ASYNC_RESULT_OPERATION": operation.decode(),
+                      "DC03_ASYNC_RESULT_PROOF_URL": f"http://127.0.0.1:{peer.server_port}/proof"}
 
         def receiver(uri, result=False):
             if not result:
@@ -78,6 +100,24 @@ def run(binary):
         wait_for(lambda: request(port, "/async/result", terminal, token)[0], lambda code: code == 200,
                  "terminal receipt before backup")
         expect(source("SELECT state,attempts FROM nd_async_result_outbox;"), "PENDING|0")
+        status, accepted = request(port, "/async/accept", audited, token)
+        expect(status, 202)
+        audited_id = json.loads(accepted)["receiptId"]
+        wait_for(lambda: request(port, "/async/result", audited, token)[0], lambda code: code == 200,
+                 "audited receipt before backup")
+        result_wire = source("SELECT wire FROM nd_async_result_outbox WHERE receipt_id=:'id';", id=audited_id)
+        expect(request(sender_port, "/outbox/results/observe", result_wire, push_token)[0], 200)
+        source("UPDATE nd_async_result_outbox SET state='NEEDS_ATTENTION',attempts=8 WHERE receipt_id=:'id';",
+               id=audited_id)
+        reconcile = "/async/delivery-reconcile"
+        recovery = json.dumps(dict(receiptId=audited_id, commandId="before-backup", expectedAttempts=8,
+                                   reasonCode="MATCHED_PROOF"))
+        response = request(port, reconcile, recovery, status_token)
+        expect(response[0], 200)
+        expect(proof_read.is_set(), True)
+        proof_read.clear()
+        audit = json.loads(response[1])
+        expect(sender_sql("SELECT receipt_id,state FROM nd_remote_result;"), f"{audited_id}|SUCCEEDED")
         stop(worker)
         with hold_table(source, "receipt_gate") as blocked:
             worker, port = receiver(src)
@@ -94,7 +134,7 @@ def run(binary):
         worker, port = receiver(src)
         wait_for(lambda: request(port, "/async/result", queued, token)[0], lambda code: code == 200,
                  "original database completed the queued effect after backup")
-        expect(source("SELECT balance,applies FROM ledger;"), "21|3")
+        expect(source("SELECT balance,applies FROM ledger;"), "28|4")
         stop(worker)
 
         scripts = ROOT / "neton-durable/sql/postgresql/backup"
@@ -121,10 +161,15 @@ def run(binary):
         wait_for(lambda: int(target(rollbacks)), lambda n: n >= before + 2, "closed restored worker transactions")
         for route, wire in (("accept", terminal), ("result", queued), ("accept", queued), ("result", terminal)):
             expect(request(at, f"/async/{route}", wire, token), (503, b"UNKNOWN"))
+        expect(request(at, reconcile, recovery, status_token), (503, b"UNKNOWN"))
         stop(worker)
         expect(sent.is_set(), False)
-        expect(target("SELECT balance,applies FROM ledger;"), "14|2")
-        expect(target("SELECT state,attempts FROM nd_async_result_outbox;"), "PENDING|0")
+        expect(proof_read.is_set(), False)
+        expect(target("SELECT balance,applies FROM ledger;"), "21|3")
+        expect(target("SELECT state,attempts FROM nd_async_result_outbox ORDER BY state;"), "CONFIRMED|8\nPENDING|0")
+        expect(json.loads(target("SELECT recovery_audit FROM nd_async_result_outbox WHERE receipt_id=:'id';",
+                                 id=audited_id)), audit)
+        expect(sender_sql("SELECT receipt_id,state FROM nd_remote_result;"), f"{audited_id}|SUCCEEDED")
         expect(target("SELECT result_operation_id,result_send_until FROM nd_async_inbox WHERE message_id='terminal';"),
                f"{result_env['DC03_ASYNC_RESULT_OPERATION']}|{expiry + 300}")
         expect(target("SELECT receipt_id::text,result IS NULL FROM nd_async_inbox WHERE message_id='queued';"),
@@ -135,6 +180,7 @@ def run(binary):
             capture_output=True, text=True)
         assert old_claim.returncode and "Restored Inbox is quarantined" in old_claim.stderr, old_claim.stderr
         print("DC-21 Inbox backup PASS: no authoritative ACK, pending business/RESULT unchanged, generation cannot roll back")
+        print("DC-21/DC-39 RESULT audit backup PASS: original audit preserved but not returned as authoritative")
 
 
 if __name__ == "__main__":
