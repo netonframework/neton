@@ -28,9 +28,14 @@ enum class ResultDeliveryFailure { UNCONFIRMED, ATTEMPTS_EXHAUSTED, DEADLINE_ELA
 data class ResultDeliveryStatus(val state: ResultDeliveryState, val attempts: Int, val sendUntil: Long,
     val lastFailure: ResultDeliveryFailure? = null)
 
-/** A single committed snapshot of the bounded scope; lease counts describe stored states. */
+/**
+ * A single committed snapshot of the bounded scope. Lease counts describe stored states.
+ * Backlog age starts at the earliest canonical Inbox acceptance among unconfirmed RESULTs;
+ * it includes business processing time and is null when there is no such RESULT.
+ */
 @Serializable
-data class ResultDeliverySummary(val pending: Long, val leased: Long, val confirmed: Long, val needsAttention: Long)
+data class ResultDeliverySummary(val pending: Long, val leased: Long, val confirmed: Long, val needsAttention: Long,
+    val oldestUnconfirmedAgeMillis: Long? = null)
 
 /**
  * Opt-in bounded local RESULT queue. Resolve the sender operation ID and send window from trusted,
@@ -151,10 +156,19 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
                 SELECT count(*) FILTER (WHERE state='PENDING') AS pending,
                        count(*) FILTER (WHERE state='LEASED') AS leased,
                        count(*) FILTER (WHERE state='CONFIRMED') AS confirmed,
-                       count(*) FILTER (WHERE state='NEEDS_ATTENTION') AS attention
-                FROM nd_async_result_outbox WHERE $inboxWhere
+                       count(*) FILTER (WHERE state='NEEDS_ATTENTION') AS attention,
+                       CASE WHEN min(input.received_at) IS NOT NULL THEN
+                           greatest(0,floor(extract(epoch FROM statement_timestamp()-min(input.received_at))*1000))::bigint
+                       END AS oldest_unconfirmed_age
+                FROM nd_async_result_outbox q
+                LEFT JOIN LATERAL (
+                    SELECT i.received_at FROM nd_async_inbox i
+                    WHERE q.state<>'CONFIRMED' AND i.receipt_id=q.receipt_id
+                ) input ON true
+                WHERE $inboxWhere
             """.trimIndent(), args).single()
-            ResultDeliverySummary(row.long("pending"), row.long("leased"), row.long("confirmed"), row.long("attention"))
+            ResultDeliverySummary(row.long("pending"), row.long("leased"), row.long("confirmed"), row.long("attention"),
+                row.longOrNull("oldest_unconfirmed_age"))
         }
     }
 

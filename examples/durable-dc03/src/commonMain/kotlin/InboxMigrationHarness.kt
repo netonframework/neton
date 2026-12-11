@@ -51,6 +51,13 @@ internal suspend fun resultInboxCutover(source: DbContext, target: DbContext, ac
         val expectedSummary = if (quarantined) ResultDeliverySummary(0, 0, 0, 1) else ResultDeliverySummary(1, 0, 0, 0)
         val missing = "00000000-0000-4000-8000-000000000000"
         val routed = InboxAuthorityRead(target, plan, 1, from::retirement)
+        suspend fun checkSummary() {
+            val found = routed.lookupResultSummary()
+            check(found is AuthorityLookup.Found)
+            val summary = found.value
+            check(checkNotNull(summary.oldestUnconfirmedAgeMillis) >= 0)
+            check(summary.copy(oldestUnconfirmedAgeMillis = null) == expectedSummary)
+        }
         check(routed.lookupResultDelivery(original) == AuthorityLookup.Unknown)
         check(routed.lookupResultSummary() == AuthorityLookup.Unknown)
         val retirement = from.retire(sourceOwner, plan, to::reservation)
@@ -63,7 +70,7 @@ internal suspend fun resultInboxCutover(source: DbContext, target: DbContext, ac
             result.value.attempts == sourceResult.int("attempts") &&
             result.value.lastFailure?.name == sourceResult.stringOrNull("last_failure"))
         check(routed.lookupResultDelivery(missing) == AuthorityLookup.NotFound)
-        check(routed.lookupResultSummary() == AuthorityLookup.Found(expectedSummary))
+        checkSummary()
         check(InboxAuthorityRead(target, plan, 2, from::retirement).lookupResultSummary() == AuthorityLookup.Unknown)
         coroutineScope {
             val held = CompletableDeferred<Unit>()
@@ -89,7 +96,7 @@ internal suspend fun resultInboxCutover(source: DbContext, target: DbContext, ac
             }
             locker.await()
         }
-        check(routed.lookupResultSummary() == AuthorityLookup.Found(expectedSummary))
+        checkSummary()
         val unavailable = InboxAuthorityRead(target, plan, 1) { null }
         check(unavailable.lookupResultDelivery(original) == AuthorityLookup.Unknown)
         check(unavailable.lookupResultSummary() == AuthorityLookup.Unknown)
@@ -290,7 +297,9 @@ private suspend fun verifyExpiredSuccessClaim(db: DbContext, deadline: Long, aft
     })
     val recovered = checkNotNull(inbox.lookup(identity, deadline))
     check(recovered.receiptId == receipt.receiptId && recovered.state == AsyncInboxState.SUCCEEDED)
-    check(queue.summary() == ResultDeliverySummary(1, 0, 0, 0))
+    val summary = queue.summary()
+    check(checkNotNull(summary.oldestUnconfirmedAgeMillis) >= 0)
+    check(summary.copy(oldestUnconfirmedAgeMillis = null) == ResultDeliverySummary(1, 0, 0, 0))
     check(applies() == before + 1)
     val point = if (afterEnqueue) "after RESULT enqueue" else "after business SQL"
     println("Async Inbox claim expiry PASS ($point): stale success rolls back; original receipt resumes once")

@@ -419,10 +419,17 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
         def summary(port, auth=status_token):
             return request(port, "/async/delivery-summary", token=auth)
 
-        def expect_summary(port, pending=0, leased=0, confirmed=0, attention=0):
+        def expect_summary(port, pending=0, leased=0, confirmed=0, attention=0, min_age=0):
             status, payload = summary(port)
             expect(status, 200)
-            expect(json.loads(payload), dict(pending=pending, leased=leased, confirmed=confirmed, needsAttention=attention))
+            data = json.loads(payload)
+            age = data.pop("oldestUnconfirmedAgeMillis", None)
+            expect(data, dict(pending=pending, leased=leased, confirmed=confirmed, needsAttention=attention))
+            if pending or leased or attention:
+                assert type(age) is int and age >= min_age, age
+            else:
+                expect(age, None)
+            return age
 
         if gate_timeout:
             expect(json.loads(next_wire()), dict(operationId=operation, receipt=dict(
@@ -513,6 +520,8 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                 assert failure
                 wait_for(lambda: quarantine_state(receiver_sql), lambda state: state == isolated,
                          "source quarantines before migration")
+                receiver_sql("UPDATE nd_async_inbox SET received_at=clock_timestamp()-interval '8 minutes';")
+                original_age = expect_summary(restarted, attention=1, min_age=480_000)
                 wait_for(lambda: process_log(restarted_process.pid).count("ASYNC_RESULT_WORKER_ATTENTION"),
                          lambda n: n == 1, "source announces quarantined result once")
                 stop(restarted_process)
@@ -530,7 +539,9 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                 cutover("activate")
                 _, retired = boot(operation_pin=second_operation.decode())
                 expect(delivery_status(retired)[0], 503)
+                expect(summary(retired), (503, b"UNKNOWN"))
                 restarted_process, restarted = boot(target_db, operation_pin=second_operation.decode())
+                expect_summary(restarted, attention=1, min_age=original_age)
             status, accepted = request(restarted, accept_path, json.dumps(dict(wire, identity=other_id)), token)
             expect(status, 202)
             second_receipt = json.loads(accepted)["receiptId"]
@@ -549,7 +560,9 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                 expect(process_log(restarted_process.pid).count("ASYNC_RESULT_WORKER_ATTENTION"), 0)
                 expect(receiver_sql("SELECT balance,applies FROM ledger;"), "7|1")
                 expect(target_sql("SELECT balance,applies FROM ledger;"), "7|1")
+                expect_summary(restarted, attention=1, confirmed=1, min_age=original_age)
                 print("DC-23/DC-50 invalid RESULT cutover PASS: target preserves evidence without reopening dispatch")
+                print("N12-05 RESULT backlog age PASS: original acceptance time survives cutover without a stale-source summary")
             else:
                 wait_for(lambda: process_log(restarted_process.pid).count("ASYNC_RESULT_WORKER_ATTENTION"),
                          lambda n: n == 1, "invalid saved RESULT alerts once")
