@@ -60,6 +60,7 @@ import neton.saga.SerialSagaRuntime
 import neton.saga.SerialSagaStep
 import neton.saga.SerialSagaWriterFenced
 import neton.saga.SerialSagaMaintenanceBusy
+import neton.saga.SagaResultDisposition
 import neton.saga.authorityProof
 import neton.durable.DurableStoragePaused
 import neton.durable.MigrationActivationReceipt
@@ -207,7 +208,16 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
                     "tick" -> checkNotNull(saga).runOne(checkNotNull(transport)) {
                         println("SERIAL_SAGA_REPLY_DISCARDED reason=${it.name}")
                     }.name
-                    "result" -> json.decodeFromString<SerialEvidence>(raw).let { checkNotNull(saga).recordResult(it.ref, it.result).name }
+                    "result" -> json.decodeFromString<SerialEvidence>(raw).let {
+                        val disposition = checkNotNull(saga).recordResult(it.ref, it.result)
+                        ctx.response.status = when (disposition) {
+                            SagaResultDisposition.APPLIED, SagaResultDisposition.DUPLICATE, SagaResultDisposition.RECORDED -> HttpStatus.OK
+                            SagaResultDisposition.NOT_MATCHED, SagaResultDisposition.CONFLICT -> HttpStatus.CONFLICT
+                            SagaResultDisposition.INVALID -> HttpStatus.BAD_REQUEST
+                            SagaResultDisposition.RETRY_AUTHORITY, SagaResultDisposition.DEFINITION_UNAVAILABLE -> HttpStatus.SERVICE_UNAVAILABLE
+                        }
+                        disposition.name
+                    }
                     "management-audit" -> {
                         val query = json.decodeFromString<SerialAuditQuery>(raw)
                         if (query.plan.scope != scope || query.plan.target != endpoint) {

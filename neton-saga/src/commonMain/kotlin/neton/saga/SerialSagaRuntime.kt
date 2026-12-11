@@ -46,6 +46,7 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
     init { require(writerEpoch >= 0) }
 
     private val db = db
+    private val capacityEnabled = capacity != null
     private val writeDb = SerialSagaCapacityDb(db, capacity)
     private val starts = SagaStarts(SerialSagaWriterDb(writeDb, scope, writerEpoch), scope)
     private val scopeArgs = scope.serialArgs
@@ -112,21 +113,29 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
      */
     suspend fun recordResult(ref: SagaInvocationRef, result: SagaStepResult, routedEpoch: Long): SagaResultDisposition {
         boundary()
-        if (routedEpoch != writerEpoch || !serialKey(ref.invocationId)) return SagaResultDisposition.NOT_MATCHED
+        if (routedEpoch != writerEpoch) return SagaResultDisposition.RETRY_AUTHORITY
+        if (!serialKey(ref.invocationId)) return SagaResultDisposition.NOT_MATCHED
+        if (capacityEnabled) {
+            // A shrinking drain needs neither a worker permit nor a continuation reservation.
+            // Do not retain the capacity gate while holding the shared evidence fence.
+            val settled = writeDb.evidenceTransaction {
+                when (serialSagaResultAdmission(scope, writerEpoch)) {
+                    SerialSagaResultAdmission.EVIDENCE_ONLY -> settleDrainResult(ref, result)
+                    SerialSagaResultAdmission.FENCED -> SagaResultDisposition.RETRY_AUTHORITY
+                    SerialSagaResultAdmission.ACTIVE -> null
+                }
+            }
+            if (settled != null) return settled
+        }
         return writeDb.transaction {
             val admission = serialSagaResultAdmission(scope, writerEpoch)
-            if (admission == SerialSagaResultAdmission.FENCED) return@transaction SagaResultDisposition.NOT_MATCHED
-            val evidenceOnly = admission == SerialSagaResultAdmission.EVIDENCE_ONLY
-            if (evidenceOnly) fetchAll("""
-                SELECT CASE WHEN setting::integer NOT BETWEEN 1 AND limits.millis
-                    THEN set_config(name,limits.millis::text,true) END AS applied
-                FROM pg_settings JOIN (VALUES ('lock_timeout',500),('statement_timeout',2000)) AS limits(name,millis) USING (name)
-            """.trimIndent()).also { check(it.size == 2) { "Saga drain evidence requires transaction-local timeouts" } }
-            val saga = lock(ref.sagaId, skipLocked = evidenceOnly) ?: return@transaction SagaResultDisposition.NOT_MATCHED
+            if (admission == SerialSagaResultAdmission.FENCED) return@transaction SagaResultDisposition.RETRY_AUTHORITY
+            if (admission == SerialSagaResultAdmission.EVIDENCE_ONLY) return@transaction (
+                if (capacityEnabled) SagaResultDisposition.RETRY_AUTHORITY else settleDrainResult(ref, result))
+            val saga = lock(ref.sagaId) ?: return@transaction SagaResultDisposition.NOT_MATCHED
             val invocation = findInvocation(saga, ref.invocationId)
                 ?: return@transaction SagaResultDisposition.NOT_MATCHED
             if (invocation.intent.ref != ref) return@transaction SagaResultDisposition.NOT_MATCHED
-            if (evidenceOnly) return@transaction recordDrainResult(saga, invocation, result)
             val disposition = applyResult(saga, invocation, result, now())
             // Authenticated ingress on the active writer may leave one bounded
             // diagnostic. A stale worker never enters this path.
@@ -136,6 +145,18 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
             """.trimIndent(), mapOf("inv" to ref.invocationId))
             disposition
         }
+    }
+
+    private suspend fun DbContext.settleDrainResult(ref: SagaInvocationRef, result: SagaStepResult): SagaResultDisposition {
+        fetchAll("""
+            SELECT CASE WHEN setting::integer NOT BETWEEN 1 AND limits.millis
+                THEN set_config(name,limits.millis::text,true) END AS applied
+            FROM pg_settings JOIN (VALUES ('lock_timeout',500),('statement_timeout',2000)) AS limits(name,millis) USING (name)
+        """.trimIndent()).also { check(it.size == 2) { "Saga drain evidence requires transaction-local timeouts" } }
+        val saga = lock(ref.sagaId, skipLocked = true) ?: return SagaResultDisposition.RETRY_AUTHORITY
+        val invocation = findInvocation(saga, ref.invocationId) ?: return SagaResultDisposition.NOT_MATCHED
+        if (invocation.intent.ref != ref) return SagaResultDisposition.NOT_MATCHED
+        return recordDrainResult(saga, invocation, result)
     }
 
     private suspend fun DbContext.recordDrainResult(saga: Checkpoint, row: Invocation, result: SagaStepResult): SagaResultDisposition {
@@ -148,8 +169,8 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
         val stored = fetchAll("""
             SELECT jsonb_exists(to_jsonb(i),'drain_result_json') AS installed, to_jsonb(i)->>'drain_result_json' AS evidence
             FROM ns_serial_saga_intent i WHERE invocation_id=:inv AND attempt=:attempt FOR UPDATE SKIP LOCKED
-        """.trimIndent(), row.args).singleOrNull() ?: return SagaResultDisposition.NOT_MATCHED
-        if (!stored.boolean("installed")) return SagaResultDisposition.NOT_MATCHED
+        """.trimIndent(), row.args).singleOrNull() ?: return SagaResultDisposition.RETRY_AUTHORITY
+        if (!stored.boolean("installed")) return SagaResultDisposition.RETRY_AUTHORITY
         stored.stringOrNull("evidence")?.let {
             return if (Json.decodeFromString<SagaStepResult>(it) == result) SagaResultDisposition.DUPLICATE else SagaResultDisposition.CONFLICT
         }

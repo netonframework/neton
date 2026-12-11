@@ -107,8 +107,9 @@ The move admits up to 4,096 records and 2 MB per scope.
 Apply V020 on both databases before allowing late RESULT intake during cutover.
 Once the pinned drain deadline has elapsed, authenticated `recordResult` can
 return `RECORDED` for an already dispatched invocation: only the evidence was
-committed, not the Saga step or business completion. A busy or retired source
-does not acknowledge new evidence. Retry through trusted authority routing; do
+committed, not the Saga step or business completion. `RETRY_AUTHORITY` means
+no acknowledgement; an HTTP adapter should return a retryable non-success status
+(for example, 503), not a 2xx. Retry through trusted authority routing; do
 not redispatch the business operation. Retirement includes committed evidence in
 the snapshot. Activation makes that local evidence eligible for the target worker
 without authorizing another network attempt. A target that cannot retain the
