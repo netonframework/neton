@@ -45,6 +45,18 @@ fun interface SenderResultPushAccess {
     suspend fun allowed(scope: OutboxScope, operationId: String, identity: DeliveryIdentity): Boolean
 }
 
+/** A QUERY enqueue capability for the owning prepared DbContext transaction only. */
+class EnlistedQueryCommands internal constructor(private val sender: SenderTargetResults) {
+    /** Effect runs only for the first acceptance. The reference does not imply commit. */
+    suspend fun enqueue(key: String, commands: List<DurableQueryCommand>, retentionUntil: Long,
+        effect: (suspend DbContext.(operationId: String) -> Unit)? = null): EnlistedMessage =
+        sender.enqueuePrepared(key, commands, retentionUntil, effect)
+}
+
+/** Prepare the local writer before any business SQL; nested calls can only join that prepared writer. */
+suspend fun <R> DbContext.transaction(sender: SenderTargetResults,
+    block: suspend DbContext.(EnlistedQueryCommands) -> R): R = sender.prepareQuery(this, block)
+
 /**
  * Result observation for externally managed commands on the authoritative Outbox writer.
  * Register trusted original identities before any external send, or enqueue QUERY commands locally.
@@ -117,14 +129,23 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
         enqueueQueryCommandsImpl(key, commands, retentionUntil, effect)
 
     private suspend fun enqueueQueryCommandsImpl(key: String, commands: List<DurableQueryCommand>, retentionUntil: Long,
-        effect: (suspend DbContext.(String) -> Unit)?): SubmissionReceipt {
+        effect: (suspend DbContext.(String) -> Unit)?, enlisted: Boolean = false): SubmissionReceipt {
         require(commands.all { it.replyMode == "QUERY" })
         return reserve(key, commands.map { InboxResultTarget(it.identity, it.acceptUntil) }, retentionUntil,
-            commands.associateBy { it.identity.target }, effect)
+            commands.associateBy { it.identity.target }, effect, enlisted)
     }
 
+    internal suspend fun enqueuePrepared(key: String, commands: List<DurableQueryCommand>, retentionUntil: Long,
+        effect: (suspend DbContext.(String) -> Unit)?): EnlistedMessage =
+        EnlistedMessage(enqueueQueryCommandsImpl(key, commands, retentionUntil, effect, enlisted = true).operationId)
+
+    internal suspend fun <R> prepareQuery(context: DbContext,
+        block: suspend DbContext.(EnlistedQueryCommands) -> R): R =
+        bridge.transaction(context) { block(EnlistedQueryCommands(this@SenderTargetResults)) }
+
     private suspend fun reserve(key: String, targets: List<InboxResultTarget>, retentionUntil: Long,
-        commands: Map<String, DurableQueryCommand>, effect: (suspend DbContext.(String) -> Unit)? = null): SubmissionReceipt {
+        commands: Map<String, DurableQueryCommand>, effect: (suspend DbContext.(String) -> Unit)? = null,
+        enlisted: Boolean = false): SubmissionReceipt {
         require(boundedKey(key) && targets.size in 1..16 && retentionUntil in 1..253_402_300_799L)
         val fixed = targets.sortedBy { it.identity.target }
         val invocation = fixed.first().identity.invocationId
@@ -145,7 +166,7 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
             JsonArray(listOf(JsonPrimitive(id.target), JsonPrimitive(id.messageId), JsonPrimitive(id.requestDigest),
                 JsonPrimitive(deadline)) + listOfNotNull(wires[id.target]?.let(::JsonPrimitive)))
         }).toString()
-        return bridge.standalone(write = true) {
+        val persist: suspend DbContext.() -> SubmissionReceipt = persist@{
             val keyArgs = args + mapOf("key" to key, "input" to input)
             val existing = fetchAll("""
                 SELECT operation_id::text AS id,request_digest=$DIGEST AS matches,
@@ -157,7 +178,7 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
                 val id = existing.string("id")
                 if (!existing.boolean("matches") || !existing.boolean("planned")) throw SubmissionConflict()
                 if (existing.boolean("expired")) throw SubmissionExpired()
-                return@standalone SubmissionReceipt(id)
+                return@persist SubmissionReceipt(id)
             }
             for (command in commands.values) require(command.identity.requestDigest == queryCommandDigest(command))
             if (fetchAll("SELECT 1 FROM nd_result_plan WHERE $SCOPE AND invocation_id=:inv",
@@ -202,6 +223,7 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
             effect?.invoke(this, id)
             SubmissionReceipt(id)
         }
+        return if (enlisted) bridge.enlistedMutation(persist) else bridge.standalone(write = true, persist)
     }
 
     /** One SQL snapshot of the fixed local plan and all previously recorded terminals. */

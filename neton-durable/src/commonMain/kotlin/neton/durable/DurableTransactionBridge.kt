@@ -110,6 +110,19 @@ internal class DurableTransactionBridge(private val db: DbContext, private val w
         }
     }
 
+    /** A multi-statement enlistment must not leave partial writes when its caller catches a failure. */
+    suspend fun <R> enlistedMutation(block: suspend DbContext.() -> R): R {
+        requireEnlisted()
+        val proof = checkNotNull(currentCoroutineContext()[Enlistment])
+        check(proof.failure == null) { "Durable transaction must roll back" }
+        return try {
+            block(db)
+        } catch (failure: Throwable) {
+            proof.failure = failure
+            throw failure
+        }
+    }
+
     private suspend fun <R> open(write: Boolean, block: suspend DbContext.() -> R, rejectDrain: Boolean = write): R =
         enlisted(write) {
             lockWriter(write, rejectDrain)
@@ -126,7 +139,9 @@ internal class DurableTransactionBridge(private val db: DbContext, private val w
                 withContext(proof) {
                     proof.owner = checkNotNull(currentCoroutineContext()[Job])
                     try {
-                        block(db)
+                        val value = block(db)
+                        proof.failure?.let { throw it }
+                        value
                     } finally {
                         proof.owner = null
                     }
@@ -164,6 +179,7 @@ internal class DurableTransactionBridge(private val db: DbContext, private val w
     private class Enlistment(val db: DbContext, val writer: OutboxWriter, val identity: Any, val write: Boolean) :
         AbstractCoroutineContextElement(Enlistment) {
         var owner: Job? = null
+        var failure: Throwable? = null
         companion object Key : CoroutineContext.Key<Enlistment>
     }
 }

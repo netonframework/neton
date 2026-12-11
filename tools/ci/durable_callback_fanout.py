@@ -193,7 +193,7 @@ def run(binary):
             expect(request(port, status_path, "", auth)[0], 503)
             expect(request(port, key_path, key_wire, auth), (503, b"UNKNOWN"))
             for kind, wire in (("register", prior_registration), ("callback", request_body),
-                               ("query", json.dumps(query_payload))):
+                               ("query", json.dumps(query_payload)), ("query-transaction", json.dumps(query_payload))):
                 expect(request(port, command_path + kind, wire, auth), (503, b"UNKNOWN"))
 
         config = cutover_single_plan(stack, binary, sender_db, target_db, sender_sql, target_sql,
@@ -219,18 +219,19 @@ def run(binary):
 
         expect(request(port, command_path + "register", prior_registration, auth), (200, op))
         expect(request(port, command_path + "callback", request_body, auth), (200, op))
-        expect(request(port, command_path + "query", json.dumps(dict(query_payload, rollBack=True)), auth),
+        expect(request(port, command_path + "query-transaction", json.dumps(dict(query_payload, rollBack=True)), auth),
                (409, b"ROLLED_BACK"))
         query_lookup = json.dumps(dict(key=query_key))
         expect(request(port, key_path, query_lookup, auth), (404, b"NOT_FOUND"))
         expect(target_sql("SELECT count(*) FROM fixture_query_effect;"), "0")
-        with unread_post(port, command_path + "query", json.dumps(query_payload), auth):
+        with unread_post(port, command_path + "query-transaction", json.dumps(query_payload), auth):
             query_id = wait_for(lambda: target_sql("SELECT operation_id FROM fixture_query_effect;"), bool,
                                 "routed QUERY effect and command plan committed together")
         stop(authority_process)
         _, port = start(stack, binary, "migration", target_db, auth, cutover=config)
         expect(request(port, key_path, query_lookup, auth), (200, query_id.encode()))
         expect(request(port, command_path + "query", json.dumps(query_payload), auth), (200, query_id.encode()))
+        expect(request(port, command_path + "query-transaction", json.dumps(query_payload), auth), (200, query_id.encode()))
         changed = dict(query_payload, retentionUntil=expiry + 599)
         expect(request(port, command_path + "query", json.dumps(changed), auth), (409, b"CONFLICT"))
         expect(target_sql("SELECT operation_id FROM fixture_query_effect;"), query_id)
@@ -259,7 +260,7 @@ def run(binary):
         standby(port)
         expect(target_sql("SELECT count(*) FROM nd_submission;"), "3")
         expect(target_sql("SELECT operation_id FROM fixture_query_effect;"), query_id)
-        print("DC-29/DC-54 COMMAND write authority PASS: rollback and lost ACK recover the original target key, no source writes")
+        print("DC-29/DC-54 COMMAND write authority PASS: caught failure rolls back; original key survives lost ACK and JOIN")
 
 
 def verify_sender_cutover(binary, restore=False):

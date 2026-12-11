@@ -90,6 +90,15 @@ class OutboxAuthorityRead(
         return SenderTargetResults(targetDb, scope, writer).write()
     }
 
+    internal suspend fun <R> prepareQuery(context: DbContext, scope: OutboxScope,
+        block: suspend DbContext.(EnlistedQueryCommands) -> R): R {
+        check(context === targetDb && !context.inTransaction()) {
+            "Resolve QUERY authority before starting the exact target transaction"
+        }
+        if (boundedResolver.resolve() == null) throw OutboxWriterUnavailable()
+        return SenderTargetResults(targetDb, scope, writer).prepareQuery(context, block)
+    }
+
     /**
      * Read an exact recovery audit only on the proven target. Supply the caller scope and actor from
      * trusted authentication; [authorize] must check current access to this command in that scope.
@@ -109,6 +118,10 @@ class OutboxAuthorityRead(
         return audit
     }
 }
+
+/** Prove the routed target before opening the application transaction. No peer call is made inside it. */
+suspend fun <R> DbContext.transaction(authority: OutboxAuthorityRead, scope: OutboxScope,
+    block: suspend DbContext.(EnlistedQueryCommands) -> R): R = authority.prepareQuery(this, scope, block)
 
 /** Give the existing activation lookup a server-side deadline without changing other authority paths. */
 private class BoundedActivationRead(private val db: DbContext) : DbContext by db {

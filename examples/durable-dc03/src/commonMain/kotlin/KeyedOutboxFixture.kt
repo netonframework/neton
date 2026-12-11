@@ -72,7 +72,7 @@ import neton.routing.routing
 
 @Serializable
 internal data class QueryCommandInput(val key: String, val commands: List<DurableQueryCommand>, val retentionUntil: Long,
-    val localEffect: Boolean = false, val rollBack: Boolean = false)
+    val localEffect: Boolean = false, val rollBack: Boolean = false, val prepared: Boolean = false)
 
 @Serializable
 internal data class CallbackCommandInput(val operationId: String, val commands: List<DurableCommand>)
@@ -312,13 +312,21 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
                         ctx.response.text("unauthorized")
                     } else try {
                         val input = Json.decodeFromString<QueryCommandInput>(ctx.request.text())
-                        val receipt = if (input.localEffect) {
-                            queryCommands.enqueueQueryCommands(input.key, input.commands, input.retentionUntil) { id ->
-                                check(execute("INSERT INTO fixture_query_effect VALUES (CAST(:id AS uuid))", mapOf("id" to id)) == 1L)
-                                if (input.rollBack) throw FixtureOutboxRollback()
+                        val effect: suspend DbContext.(String) -> Unit = { id ->
+                            check(execute("INSERT INTO fixture_query_effect VALUES (CAST(:id AS uuid))", mapOf("id" to id)) == 1L)
+                            if (input.rollBack) throw FixtureOutboxRollback()
+                        }
+                        val operationId = if (input.prepared) {
+                            db.transaction(queryCommands) {
+                                transaction(queryCommands) { enlisted ->
+                                    enlisted.enqueue(input.key, input.commands, input.retentionUntil,
+                                        effect.takeIf { input.localEffect }).operationId
+                                }
                             }
-                        } else queryCommands.enqueueQueryCommands(input.key, input.commands, input.retentionUntil)
-                        ctx.response.text(receipt.operationId)
+                        } else if (input.localEffect) {
+                            queryCommands.enqueueQueryCommands(input.key, input.commands, input.retentionUntil, effect).operationId
+                        } else queryCommands.enqueueQueryCommands(input.key, input.commands, input.retentionUntil).operationId
+                        ctx.response.text(operationId)
                     } catch (_: FixtureOutboxRollback) {
                         ctx.response.status = HttpStatus.CONFLICT
                         ctx.response.text("ROLLED_BACK")

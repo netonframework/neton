@@ -123,9 +123,9 @@ def verify_intent(binary):
         second = dict(first, identity=dict(identity, target="other", messageId="command-b"))
         commands = [first, second]
 
-        def enqueue(port, commands=commands, roll_back=False, local_effect=True):
+        def enqueue(port, commands=commands, roll_back=False, local_effect=True, prepared=False):
             body = json.dumps(dict(key="original", commands=commands, retentionUntil=deadline + 600,
-                                   localEffect=local_effect, rollBack=roll_back))
+                                   localEffect=local_effect, rollBack=roll_back, prepared=prepared))
             return request(port, "/outbox/query-commands", body, token)
 
         sql("""
@@ -136,14 +136,14 @@ def verify_intent(binary):
             END $$;
             CREATE TRIGGER fail_other BEFORE INSERT ON nd_result_target FOR EACH ROW EXECUTE FUNCTION fail_other();
         """)
-        expect(enqueue(port)[0], 500)
+        expect(enqueue(port, prepared=True)[0], 500)
         for table in ("nd_submission", "nd_result_plan", "nd_result_target"):
             expect(sql(f"SELECT count(*) FROM {table};"), "0")
         sql("DROP TRIGGER fail_other ON nd_result_target;")
-        expect(enqueue(port, roll_back=True), (409, b"ROLLED_BACK"))
+        expect(enqueue(port, roll_back=True, prepared=True), (409, b"ROLLED_BACK"))
         for table in ("fixture_query_effect", "nd_submission", "nd_result_plan", "nd_result_target"):
             expect(sql(f"SELECT count(*) FROM {table};"), "0")
-        status, original = enqueue(port)
+        status, original = enqueue(port, prepared=True)
         expect(status, 200)
         expect(sql("SELECT operation_id::text FROM nd_result_plan;"), original.decode())
         saved = json.loads(sql("SELECT json_agg(query_wire::json ORDER BY target_id) FROM nd_result_target;"))

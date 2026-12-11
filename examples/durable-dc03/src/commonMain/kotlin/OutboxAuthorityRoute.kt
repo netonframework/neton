@@ -1,7 +1,11 @@
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import neton.core.http.HttpStatus
 import neton.core.interfaces.RequestEngine
+import neton.database.api.DbContext
+import neton.durable.EnlistedQueryCommands
 import neton.durable.OutboxAuthorityRead
 import neton.durable.OutboxAdmissionRejected
 import neton.durable.OutboxOperationStatus
@@ -13,6 +17,8 @@ import neton.durable.Submission
 import neton.durable.SubmissionConflict
 import neton.durable.SubmissionExpired
 import neton.durable.SubmissionLookup
+import neton.durable.SubmissionReceipt
+import neton.durable.transaction
 import neton.routing.post
 import kotlin.coroutines.cancellation.CancellationException
 
@@ -30,9 +36,9 @@ private data class AuthoritySubmissionKey(val key: String)
 private class AuthorityQueryRollback : Exception()
 
 /** Fixture registration only; applications provide their own current scope and permission policy. */
-internal fun RequestEngine.outboxAuthorityStatusRoute(read: OutboxAuthorityRead, scope: OutboxScope, auth: String) {
+internal fun RequestEngine.outboxAuthorityStatusRoute(db: DbContext, read: OutboxAuthorityRead, scope: OutboxScope, auth: String) {
     require(auth.isNotBlank())
-    for (kind in listOf("register", "callback", "query")) post("/outbox/authority-command/$kind") { ctx ->
+    for (kind in listOf("register", "callback", "query", "query-transaction")) post("/outbox/authority-command/$kind") { ctx ->
         ctx.response.header("Cache-Control", "no-store")
         if (ctx.request.headers["Authorization"] != auth) {
             ctx.response.status = HttpStatus.UNAUTHORIZED
@@ -47,6 +53,35 @@ internal fun RequestEngine.outboxAuthorityStatusRoute(read: OutboxAuthorityRead,
                 }
                 "callback" -> Json.decodeFromString<CallbackCommandInput>(raw).let {
                     read.enqueueCallbackCommands(scope, it.operationId, it.commands)
+                }
+                "query-transaction" -> {
+                    val input = Json.decodeFromString<QueryCommandInput>(raw)
+                    var escaped: EnlistedQueryCommands? = null
+                    val id = db.transaction(read, scope) { enlisted ->
+                        escaped = enlisted
+                        check(runCatching { read.findSubmission(scope, input.key) }.exceptionOrNull() is IllegalStateException)
+                        coroutineScope {
+                            check(async {
+                                runCatching { enlisted.enqueue(input.key, input.commands, input.retentionUntil) }
+                                    .exceptionOrNull() is IllegalStateException
+                            }.await())
+                        }
+                        transaction {
+                            try {
+                                enlisted.enqueue(input.key, input.commands, input.retentionUntil) { id ->
+                                    check(execute("INSERT INTO fixture_query_effect VALUES (CAST(:id AS uuid))",
+                                        mapOf("id" to id)) == 1L)
+                                    if (input.rollBack) throw AuthorityQueryRollback()
+                                }.operationId
+                            } catch (_: AuthorityQueryRollback) {
+                                // The original exception was caught; the prepared outer transaction must still roll back.
+                                "uncommitted"
+                            }
+                        }
+                    }
+                    check(runCatching { checkNotNull(escaped).enqueue(input.key, input.commands, input.retentionUntil) }
+                        .exceptionOrNull() is IllegalStateException)
+                    SubmissionReceipt(id)
                 }
                 else -> Json.decodeFromString<QueryCommandInput>(raw).let {
                     if (it.localEffect) read.enqueueQueryCommands(scope, it.key, it.commands, it.retentionUntil) { id ->
