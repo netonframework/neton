@@ -38,9 +38,11 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
     assert not dependencies or migrate
     assert not timer_dependency or dependencies
     assert not late_drain or (migrate and not dependencies)
-    assert late_drain in (None, "evidence-first", "freeze-first", "attention-evidence", "attention-freeze-first")
-    evidence_first = late_drain in ("evidence-first", "attention-evidence")
-    attention_evidence = late_drain in ("attention-evidence", "attention-freeze-first")
+    assert late_drain in (None, "evidence-first", "freeze-first", "attention-evidence", "attention-freeze-first",
+                          "exhausted-evidence", "exhausted-freeze-first")
+    evidence_first = late_drain in ("evidence-first", "attention-evidence", "exhausted-evidence")
+    exhausted = late_drain in ("exhausted-evidence", "exhausted-freeze-first")
+    attention_evidence = exhausted or late_drain in ("attention-evidence", "attention-freeze-first")
     members = sorted(dependencies, key=lambda entry: entry[0]["plan"]["sourceResource"])
     with ExitStack() as stack:
         token = secrets.token_hex(32)
@@ -181,6 +183,10 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                         receipt = json.loads(result)
                         receipt["ref"]["invocationId"] = str(uuid.uuid4())
                         result = json.dumps(receipt).encode()
+                    elif exhausted and self.path == "/serial/query" and operation == "capture":
+                        # The real participant has the result, but its evidence relay is unavailable.
+                        self.send_error(503)
+                        return
                     elif self.path == "/serial/dispatch" and operation == "refund":
                         # The participant already committed, but the caller receives no proof.
                         self.send_error(503)
@@ -633,7 +639,20 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             expect(call("result", conflicting_reserve), (409, b"CONFLICT"))
             expect(coordinator("SELECT conflicting_result_seen,succeeded FROM ns_serial_saga_intent WHERE operation='reserve';"),
                    "t|t")
-            if attention_evidence:
+            capture_attempt = 1
+            if exhausted:
+                for capture_attempt in range(2, 6):
+                    make_due()
+                    progress()
+                    expect(coordinator("SELECT attempt,result_json IS NULL FROM ns_serial_saga_intent WHERE operation='capture';"),
+                           f"{capture_attempt}|t")
+                make_due()
+                progress()
+                expect(call("status", saga), (200, b"NEEDS_ATTENTION|1|capture"))
+                expect(coordinator("SELECT attention_reason FROM ns_serial_saga;"), "ATTEMPTS_EXHAUSTED")
+                expect(traffic[("/serial/dispatch", "capture")], 1)
+                expect(traffic[("/serial/query", "capture")], 4)
+            elif attention_evidence:
                 coordinator("""
                     UPDATE ns_serial_saga_intent SET deadline_ms=0,due_ms=0,lease_until_ms=NULL WHERE operation='capture';
                 """)
@@ -859,8 +878,20 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 expect(traffic, traffic_before)
                 expect(call("status", saga), (200, b"COMPENSATING|1|refund" if attention_evidence else b"WAITING|1|reject-shipment"))
                 expect(call("result", capture_wire), (200, b"DUPLICATE"))
-                expect(coordinator("SELECT attempt,succeeded,drain_result_json IS NULL FROM ns_serial_saga_intent WHERE operation='capture';"), "1|t|t")
+                expect(coordinator("SELECT attempt,succeeded,drain_result_json IS NULL FROM ns_serial_saga_intent WHERE operation='capture';"),
+                       f"{capture_attempt}|t|t")
                 expect(payment("SELECT count(*) FROM serial_fixture_effect WHERE operation='capture';"), "1")
+                if exhausted:
+                    progress()  # The refund is committed; the relay drops its first reply.
+                    make_due()
+                    progress()  # Recover the original refund with a query, not another dispatch.
+                    progress()  # Release stock after the refund.
+                    expect(call("status", saga), (200, b"COMPENSATED|1|"))
+                    expect(payment("SELECT operation,count(*) FROM serial_fixture_effect GROUP BY operation ORDER BY operation;"),
+                           "capture|1\nrefund|1")
+                    expect(traffic[("/serial/dispatch", "capture")], 1)
+                    expect(traffic[("/serial/dispatch", "refund")], 1)
+                    expect(traffic[("/serial/query", "refund")], 1)
                 print(f"DC-49 late Saga RESULT {late_drain} PASS: active target advances once without transport")
                 return
         elif not automatic:
@@ -1164,7 +1195,8 @@ if __name__ == "__main__":
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
     if args.drain_evidence_only:
-        for order in ("evidence-first", "freeze-first", "attention-evidence", "attention-freeze-first"):
+        for order in ("evidence-first", "freeze-first", "attention-evidence", "attention-freeze-first",
+                      "exhausted-evidence", "exhausted-freeze-first"):
             run(binary, migrate=True, late_drain=order)
         raise SystemExit(0)
     run(binary)
