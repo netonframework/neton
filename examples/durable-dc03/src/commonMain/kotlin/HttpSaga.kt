@@ -187,7 +187,7 @@ internal class HttpSaga(private val db: DbContext, private val role: String, pri
         val command = SagaCancelCommand(saga, id, version, reason)
         val actor = CheckoutCancellationSnapshot.ACTOR
         if (lookup) return cancellation.findCancel(command, actor) { true }
-        return cancellation.cancel(command, actor, { true }) {
+        return cancellation.cancel(command, actor, timers, { true }) { _, enlistedTimers ->
             val params = mapOf("id" to saga)
             val row = fetchAll("SELECT state,version,cancel_requested FROM saga_state WHERE id=:id FOR UPDATE", params).singleOrNull()
                 ?: throw CommandIdentityConflict()
@@ -204,8 +204,8 @@ internal class HttpSaga(private val db: DbContext, private val role: String, pri
             val next = if (attempted) state else if (state == "RESERVING") "CANCELLED" else "COMPENSATING"
             check(execute("UPDATE saga_state SET state=:next,cancel_requested=true,version=version+1 WHERE id=:id", params + ("next" to next)) == 1L)
             if (attempted) {
-                val owner = timers.recreate("$saga:$action")
-                checkNotNull(timers.schedule(owner, 0))
+                val owner = enlistedTimers.recreate("$saga:$action")
+                enlistedTimers.schedule(owner, 0)
             } else if (next == "COMPENSATING") {
                 val release = wire(saga, "release", "", Json.decodeFromString<SagaWire>(pending.string("wire")).expiry, flowVersion)
                 enqueue(release)

@@ -13,7 +13,7 @@ from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from durable_dc03 import database, expect, request, start
+from durable_dc03 import _hold_fixture_lock, database, expect, request, start
 
 
 def run(binary, mode):
@@ -102,6 +102,25 @@ def run(binary, mode):
                 try:
                     cancel = f"{saga}|cancel-01|0|client requested cancellation"
                     expect(call("cancel", cancel), (403, b"FORBIDDEN"))
+                    expect(ledger("SELECT attempted FROM saga_queue WHERE message_id=:'key';", key=f"{saga}:reserve:command"),
+                           "t")
+                    # The root lock is deliberately held too. Returning TIMER_PAUSED before
+                    # either lock is released proves the command did not wait for the Saga row.
+                    timer_and_saga = f"""
+                        DO $$ BEGIN
+                            PERFORM pg_advisory_xact_lock(hashtextextended('checkout-reconcile',72669234));
+                        END $$;
+                        SELECT pg_backend_pid() FROM saga_state WHERE id='{uuid.UUID(saga).hex}' FOR UPDATE;
+                    """
+                    before = state()
+                    expect(before, "RESERVING|0|f")
+                    with _hold_fixture_lock(ledger, timer_and_saga, "Checkout timer gate and Saga root"):
+                        expect(call("cancel", cancel, operator), (503, b"TIMER_PAUSED"))
+                        expect(call("cancel-status", cancel, operator), (404, b"UNKNOWN"))
+                        expect(state(), before)
+                        for table in ("nd_management_command", "nd_management_audit", "saga_cancel_receipt",
+                                      "nd_timer_owner", "nd_timer"):
+                            expect(ledger(f"SELECT count(*) FROM {table};"), "0")
                     raw = cancel.encode()
                     with socket.create_connection(("127.0.0.1", port), timeout=5) as conn:
                         head = (f"POST /saga/cancel HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {operator}\r\n"
@@ -113,14 +132,24 @@ def run(binary, mode):
                         """)):
                             assert time.monotonic() < until, "cancellation did not commit before the reply was abandoned"
                             time.sleep(.025)
-                    status, receipt = call("cancel", cancel, operator)
-                    expect(status, 200)
-                    expect(json.loads(receipt), {"receiptId": committed, "decision": "APPLIED"})
+                    with _hold_fixture_lock(ledger, timer_and_saga, "Checkout timer gate and Saga root on replay"):
+                        status, receipt = call("cancel", cancel, operator)
+                        expect(status, 200)
+                        expect(json.loads(receipt), {"receiptId": committed, "decision": "APPLIED"})
+                        expect(call("cancel-status", cancel, operator), (200, receipt))
+                        expect(call("cancel", cancel, auth), (403, b"FORBIDDEN"))
+                        expect(call("cancel", cancel + " changed", operator), (409, b"ID_CONFLICT"))
                     expect(ledger("""
                         SELECT c.digest=encode(sha256(convert_to(:'input','UTF8')),'hex'),count(a.*)
                         FROM nd_management_command c JOIN nd_management_audit a USING(receipt_id)
                         WHERE c.command_id='cancel-01' GROUP BY c.digest;
                     """, input=f"cancel:v1:{saga}:0:client requested cancellation"), "t|1")
+                    expect(ledger("SELECT count(*) FROM saga_cancel_receipt WHERE saga_id=:'id';", id=saga), "1")
+                    expect(ledger("""
+                        SELECT o.generation,t.generation,t.due_ms,t.state
+                        FROM nd_timer_owner o JOIN nd_timer t USING (scope,slot,incarnation)
+                        WHERE o.scope='checkout-reconcile' AND o.slot=:'slot';
+                    """, slot=f"{saga}:reserve"), "1|1|0|SCHEDULED")
                     expect(call("cancel", cancel, operator), (200, receipt))
                     expect(call("cancel", cancel + " changed", operator), (409, b"ID_CONFLICT"))
                     expect(state(), "RESERVING|1|t")
@@ -158,6 +187,7 @@ def run(binary, mode):
             expect(call("cancel", f"{new_id}|new-cancel|0|no I/O issued", operator)[0], 200)
             expect(call("dispatch", f"{new_id}:reserve:command"), (200, b"RECONCILE_ONLY"))
             expect(ledger("SELECT state FROM saga_state WHERE id=:'id';", id=new_id), "CANCELLED")
+            print("DC-54 Checkout cancel gate PASS: fresh command paused before root lock; original key resumed once and replay bypassed timer gate")
             print("Saga cancel/timer PASS: 404 stays unknown, timer recovers by original query after restart, one compensation and no charge")
             return
 

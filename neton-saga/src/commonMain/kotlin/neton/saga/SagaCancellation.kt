@@ -5,6 +5,8 @@ import neton.durable.CommandDecision
 import neton.durable.CommandDenied
 import neton.durable.CommandReceipt
 import neton.durable.DurableCommands
+import neton.durable.DurableTimers
+import neton.durable.EnlistedTimers
 
 data class SagaCancelCommand(val sagaId: String, val commandId: String, val expectedVersion: Int, val reason: String)
 
@@ -20,6 +22,13 @@ class SagaCancellation(private val db: DbContext, commandScope: String) {
         decide: suspend DbContext.(SagaCancelCommand) -> CommandDecision): CommandReceipt {
         val digest = authorizedDigest(command, actor, authorize)
         return commands.execute(actor, command.commandId, digest, authorize) { decide(command) }
+    }
+
+    /** Use when the cancellation owns timer changes in the same transaction as its checkpoint. */
+    suspend fun cancel(command: SagaCancelCommand, actor: String, timers: DurableTimers, authorize: suspend () -> Boolean,
+        decide: suspend DbContext.(SagaCancelCommand, EnlistedTimers) -> CommandDecision): CommandReceipt {
+        val digest = authorizedDigest(command, actor, authorize)
+        return commands.execute(actor, command.commandId, digest, timers, authorize) { decide(command, it) }
     }
 
     /** Resolve a missing reply by the exact command inputs, independently of current Saga state. */

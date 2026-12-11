@@ -216,6 +216,67 @@ def run(binary):
         expect(call("command", revoked), resumed)
         expect(timer_state(recovered_owner).split("|")[0], "CANCELLED")
         expect(sql("SELECT count(*) FROM nd_management_audit;"), "4")
+
+        gate_owner = value("schedule", value("recreate", "command-gate"))
+        gate_command = dict(id="gate-busy", owner=gate_owner, reason="release after timer gate")
+        old_state = timer_state(gate_owner)
+        # The command may reserve its key before admission. Only owner writes must never be attempted.
+        sql("""
+            CREATE SEQUENCE fixture_timer_command_owner_update;
+            CREATE FUNCTION fixture_witness_timer_command() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                PERFORM nextval('fixture_timer_command_owner_update');
+                RETURN NEW;
+            END $$;
+            CREATE TRIGGER fixture_timer_command_owner_update BEFORE UPDATE ON nd_timer_owner
+            FOR EACH ROW WHEN (OLD.scope='fixture' AND OLD.slot='command-gate') EXECUTE FUNCTION fixture_witness_timer_command();
+        """)
+
+        def witness():
+            return sql("SELECT last_value,is_called FROM fixture_timer_command_owner_update;")
+
+        def command_counts():
+            return sql("SELECT count(*),count(*) FILTER (WHERE outcome IS NULL) FROM nd_management_command;")
+
+        # Also hold the owner row, so the new command must return without trying to lock it.
+        exclusive = """
+            DO $$ BEGIN PERFORM pg_advisory_xact_lock(hashtextextended('fixture',72669234)); END $$;
+            SELECT pg_backend_pid() FROM nd_timer_owner
+            WHERE scope='fixture' AND slot='command-gate' FOR UPDATE;
+        """
+        with _hold_fixture_lock(sql, exclusive, "timer command admission"):
+            expect(call("command", gate_command, other), (503, b"TIMER_PAUSED"))
+            expect(witness(), "1|f")
+            expect(call("lookup", gate_command, other), (404, b"UNKNOWN"))
+            expect(sql("SELECT count(*) FROM nd_management_command WHERE command_id='gate-busy';"), "0")
+            expect(command_counts(), "4|0")
+            expect(call("command", revoked, other), resumed)
+            expect(call("command", conflict, other), (409, conflict_body))
+            expect(call("command", dict(revoked, reason="changed under gate"), other), (409, b"ID_CONFLICT"))
+            expect(timer_state(gate_owner), old_state)
+            expect(command_counts(), "4|0")
+            expect(sql("SELECT count(*) FROM nd_management_audit;"), "4")
+
+        committed = call("command", gate_command, other)
+        expect(committed[0], 200)
+        gate_receipt = json.loads(committed[1])
+        expect(gate_receipt["decision"], "APPLIED")
+        expect(witness(), "1|t")
+        cancelled_state = timer_state(gate_owner)
+        expect(cancelled_state.split("|")[0], "CANCELLED")
+        expect(sql("SELECT count(*) FROM nd_management_audit WHERE receipt_id=:'receipt';",
+                   receipt=gate_receipt["receiptId"]), "1")
+        with _hold_fixture_lock(sql, exclusive, "timer command replay"):
+            expect(call("command", gate_command, other), committed)
+            expect(call("lookup", gate_command, other), committed)
+            sql("UPDATE fixture_operator SET allowed=false;")
+            expect(call("command", gate_command, other), (403, b"FORBIDDEN"))
+            sql("UPDATE fixture_operator SET allowed=true;")
+            expect(witness(), "1|t")
+            expect(timer_state(gate_owner), cancelled_state)
+            expect(command_counts(), "5|0")
+            expect(sql("SELECT count(*) FROM nd_management_audit;"), "5")
+        print("DC-42/DC-54 timer command PASS: pause rolls back key reservation without an owner write; existing receipt replays under gate")
         print("DC-36 authorization PASS: revocation rolls back the action and audit; a newly authorized retry commits once")
         print("DC-31/DC-36 PASS: first-command concurrency, one audit, durable conflict replay and reauthorization")
         print("DC-32/DC-37 PASS: owner fence, renewal, reclaim and generation reuse; rollback before fire commit and restart")
@@ -398,10 +459,14 @@ def prepared_timer(binary):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
-    parser.add_argument("--prepared-timer-only", action="store_true")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--prepared-timer-only", action="store_true")
+    group.add_argument("--timer-command-only", action="store_true")
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
     if not args.prepared_timer_only:
         run(binary)
+    if not (args.prepared_timer_only or args.timer_command_only):
         archive_owner(binary)
-    prepared_timer(binary)
+    if not args.timer_command_only:
+        prepared_timer(binary)

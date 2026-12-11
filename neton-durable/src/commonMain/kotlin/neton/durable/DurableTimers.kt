@@ -185,6 +185,12 @@ class DurableTimers internal constructor(
         else if (!db.tryTimerOwnerWrite(scope)) throw TimerTransactionPaused()
     }
 
+    internal suspend fun lockExpectedOwner(expected: TimerOwner): Boolean {
+        validate(expected.slot)
+        val prepared = checkNotNull(currentCoroutineContext()[TimerTransaction])
+        return prepared.mutate(this, { owner(expected.slot) == expected }, { false })
+    }
+
     private suspend fun <R> ownerMutation(unavailable: () -> R, stale: (R) -> Boolean, work: suspend DbContext.() -> R): R {
         val prepared = currentCoroutineContext()[TimerTransaction]
         if (prepared != null) return prepared.mutate(this, work, stale)

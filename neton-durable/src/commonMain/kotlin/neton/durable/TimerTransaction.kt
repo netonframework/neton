@@ -15,6 +15,9 @@ class TimerOwnerChanged : IllegalStateException("Timer owner no longer matches")
 
 /** Owner writes on the exact timer resource enlisted in the current transaction. */
 class EnlistedTimers internal constructor(private val transaction: TimerTransaction) {
+    /** Lock and compare before any owner effects, when a mismatch is a permanent command decision. */
+    suspend fun matchesOwner(expected: TimerOwner): Boolean = transaction.use { lockExpectedOwner(expected) }
+
     suspend fun recreate(slot: String, updateOwner: suspend DbContext.() -> Unit = {}): TimerOwner =
         transaction.use { recreate(slot, updateOwner) }
 
@@ -91,20 +94,31 @@ internal class TimerTransaction(
             return durableStorageBoundary {
                 db.transaction {
                     check(this === db)
-                    val active = checkNotNull(db.transactionIdentity())
                     execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-                    timers.prepareOwnerWrites()
-                    val scope = TimerTransaction(db, binding, active, timers)
-                    withContext(scope) {
-                        scope.owner = checkNotNull(currentCoroutineContext()[Job])
-                        try {
-                            val value = block(db, scope.capability)
-                            scope.failure?.let { throw it }
-                            value
-                        } finally {
-                            scope.owner = null
-                        }
-                    }
+                    enlist(db, binding, timers, block)
+                }
+            }
+        }
+
+        /** For a command's first decision, after reserving its key but before it takes business locks. */
+        suspend fun <R> enlistCommand(context: DbContext, timers: DurableTimers,
+            block: suspend DbContext.(EnlistedTimers) -> R): R =
+            enlist(context, timers, timers, block)
+
+        private suspend fun <R> enlist(db: DbContext, binding: Any, timers: DurableTimers,
+            block: suspend DbContext.(EnlistedTimers) -> R): R {
+            check(db === timers.database && currentCoroutineContext()[Key] == null)
+            val active = checkNotNull(db.transactionIdentity())
+            timers.prepareOwnerWrites()
+            val scope = TimerTransaction(db, binding, active, timers)
+            return withContext(scope) {
+                scope.owner = checkNotNull(currentCoroutineContext()[Job])
+                try {
+                    val value = block(db, scope.capability)
+                    scope.failure?.let { throw it }
+                    value
+                } finally {
+                    scope.owner = null
                 }
             }
         }

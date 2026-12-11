@@ -26,6 +26,20 @@ class DurableCommands(private val db: DbContext, private val scope: String) {
         decide: suspend DbContext.() -> CommandDecision): CommandReceipt =
         executeGuarded(actor, commandId, digest, authorize, {}) { decide() }
 
+    /**
+     * Prepare the timer fence before the first decision takes application locks. Replays return
+     * their original receipt without requiring a writable timer scope. A pause leaves no command key.
+     */
+    suspend fun execute(actor: String, commandId: String, digest: String, timers: DurableTimers,
+        authorize: suspend () -> Boolean, decide: suspend DbContext.(EnlistedTimers) -> CommandDecision): CommandReceipt {
+        check(timers.database === db) { "Command and timer scope require the same bound DbContext" }
+        return durableStorageBoundary {
+            executeGuarded(actor, commandId, digest, authorize, {}) {
+                TimerTransaction.enlistCommand(this, timers, decide)
+            }
+        }
+    }
+
     internal suspend fun executeGuarded(actor: String, commandId: String, digest: String, authorize: suspend () -> Boolean,
         fence: suspend DbContext.() -> Unit, decide: suspend DbContext.(String) -> CommandDecision): CommandReceipt {
         val key = preflight(actor, commandId, digest, authorize)

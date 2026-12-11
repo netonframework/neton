@@ -180,10 +180,15 @@ internal fun durableControlFixture(args: Array<String>, port: Int, auth: String,
                             val digest = db.fetchAll("SELECT encode(sha256(convert_to(:wire,'UTF8')),'hex') AS digest",
                                 mapOf("wire" to canonical)).single().string("digest")
                             val receipt = if (op == "lookup") commands.lookup("operator", command.id, digest, ::allowed)
-                            else commands.execute("operator", command.id, digest, ::allowed) {
-                                val next = if (command.action == "cancel") timers.cancel(command.owner) else timers.schedule(command.owner, 0)
+                            else commands.execute("operator", command.id, digest, timers, ::allowed) { enlisted ->
+                                val decision = if (!enlisted.matchesOwner(command.owner)) CommandDecision.CONFLICT
+                                else {
+                                    if (command.action == "cancel") enlisted.cancel(command.owner)
+                                    else enlisted.schedule(command.owner, 0)
+                                    CommandDecision.APPLIED
+                                }
                                 fetchAll("SELECT id FROM command_commit_gate WHERE id=1 FOR UPDATE")
-                                if (next == null) CommandDecision.CONFLICT else CommandDecision.APPLIED
+                                decision
                             }
                             if (receipt == null) ctx.response.status = HttpStatus.NOT_FOUND
                             else if (receipt.decision == CommandDecision.CONFLICT) ctx.response.status = HttpStatus.CONFLICT
@@ -192,6 +197,9 @@ internal fun durableControlFixture(args: Array<String>, port: Int, auth: String,
                     }
                     if (response == null) ctx.response.status = HttpStatus.CONFLICT
                     ctx.response.text(response ?: "FENCED")
+                } catch (_: TimerTransactionPaused) {
+                    ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                    ctx.response.text("TIMER_PAUSED")
                 } catch (_: CommandDenied) {
                     ctx.response.status = HttpStatus.FORBIDDEN
                     ctx.response.text("FORBIDDEN")

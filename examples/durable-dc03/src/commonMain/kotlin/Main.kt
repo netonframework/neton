@@ -618,6 +618,9 @@ fun main(args: Array<String>) {
                             }
                         } catch (error: CheckoutRecoveryQueueUnavailable) {
                             ctx.recoveryQueuePaused(error)
+                        } catch (_: TimerTransactionPaused) {
+                            ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                            ctx.response.text("TIMER_PAUSED")
                         } catch (_: CommandIdentityConflict) {
                             ctx.response.status = HttpStatus.CONFLICT
                             ctx.response.text("ID_CONFLICT")
