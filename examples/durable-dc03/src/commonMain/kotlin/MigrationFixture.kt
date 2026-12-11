@@ -44,13 +44,19 @@ private data class OutboxCopyRequest(
     val expectedVersion: Long, val cursor: Long, val nextCursor: Long, val page: OutboxCopyPage,
 )
 
-private class CutoverPeerUnavailable : IllegalStateException()
+internal class CutoverPeerUnavailable : IllegalStateException()
 
 internal fun migrationFixture(args: Array<String>, port: Int, auth: String, db: DbContext,
     resource: String = "target", cutoverPeer: String? = null,
 ) {
     val batches = MigrationBatches(db, resource)
     val catalog = PayloadCatalog(db, "migration-target")
+    val business = getEnv("DC03_MIGRATION_BUSINESS")?.let { side ->
+        BusinessMigrationFixture(db, resource, side).also { runBlocking { it.initialize() } }
+    }
+    check(business != null || !runBlocking { BusinessMigrationFixture.isPinned(db) }) {
+        "Pinned business migration requires DC03_MIGRATION_BUSINESS"
+    }
     val client = cutoverPeer?.let { HttpClient.create { } }
     suspend fun lookup(operation: String, plan: MigrationCutoverPlan): String? {
         if (cutoverPeer == null || client == null) throw CutoverPeerUnavailable()
@@ -79,12 +85,14 @@ internal fun migrationFixture(args: Array<String>, port: Int, auth: String, db: 
         http { this.port = port }
         routing {
             get("/ready") { it.response.text("migration") }
+            business?.routes(this, auth, ::trustedRetirement)
             if (authorityRead != null) outboxAuthorityStatusRoute(authorityRead, OutboxScope("dc03", "local", "orders"), auth)
             post("/migration/cutover/copy-outbox") { ctx ->
                 if (ctx.request.headers["Authorization"] != auth) {
                     ctx.response.status = HttpStatus.UNAUTHORIZED
                     ctx.response.text("unauthorized")
                 } else try {
+                    if (business != null) throw MigrationBatchConflict()
                     val req = Json.decodeFromString<OutboxCopyRequest>(ctx.request.text())
                     val authority = MigrationAuthority(req.plan.migration, req.plan.planDigest, req.token)
                     val batch = MigrationBatch(req.id, req.page.digest, req.expectedVersion, req.cursor, req.nextCursor)
@@ -104,9 +112,13 @@ internal fun migrationFixture(args: Array<String>, port: Int, auth: String, db: 
                         ctx.response.status = HttpStatus.UNAUTHORIZED
                         ctx.response.text("unauthorized")
                     } else try {
+                        if (business != null && !business.allowsCutover(operation)) throw MigrationBatchConflict()
                         val req = Json.decodeFromString<CutoverRequest>(ctx.request.text())
                         val (plan, token, version, digest) = req
                         val authority = MigrationAuthority(plan.migration, plan.planDigest, token)
+                        if (operation == "verify" || operation == "retire") {
+                            business?.requireFrozenSource(plan, digest.takeIf { operation == "verify" })
+                        }
                         val result = when (operation) {
                             "reservation" -> batches.reservation(plan)?.let { Json.encodeToString(it) }
                             "verify" -> {
@@ -142,6 +154,7 @@ internal fun migrationFixture(args: Array<String>, port: Int, auth: String, db: 
                     ctx.response.status = HttpStatus.UNAUTHORIZED
                     ctx.response.text("unauthorized")
                 } else try {
+                    if (business != null) throw MigrationBatchConflict()
                     val fields = ctx.request.text().split('|')
                     val authority = MigrationAuthority("plan", "a".repeat(64), fields[0])
                     val result = when (operation) {

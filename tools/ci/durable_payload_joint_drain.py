@@ -273,6 +273,7 @@ def run(binary, exhaust=None, with_saga=False):
         before = len(verified)
         if with_saga:
             from serial_saga_runtime import run as serial_saga
+            from saga_joint_business import prepare_business
             from saga_joint_inbox import prepare_inbox
             from saga_joint_outbox import prepare_outbox
             from saga_joint_timer import prepare_timer
@@ -301,15 +302,19 @@ def run(binary, exhaust=None, with_saga=False):
                 stack, binary, member["plan"]["migration"])
             outbox_member, read_outbox, activate_outbox, verify_outbox = prepare_outbox(
                 stack, binary, member["plan"]["migration"])
+            business_member, read_business, activate_business, verify_business = prepare_business(
+                stack, binary, member["plan"]["migration"])
             timer_move, read_timer, activate_timer, verify_timer = prepare_timer(
                 stack, binary, member["plan"]["migration"])
             serial_saga(binary, migrate=True, dependencies=(
                 (member, read_dependency, activate_dependency),
                 (inbox_member, read_inbox, activate_inbox),
                 (outbox_member, read_outbox, activate_outbox),
+                (business_member, read_business, activate_business),
             ), timer_dependency=(timer_move, read_timer, activate_timer))
             verify_inbox()
             verify_outbox()
+            verify_business()
             verify_timer()
             activation = json.loads(ok(endpoint("activation"), json.dumps(member)))["receiptId"]
         else:
@@ -379,7 +384,7 @@ def run(binary, exhaust=None, with_saga=False):
             expect(target_exists(target_key), True)
             print("DC-19 payload authority integrity PASS: corrupted bytes quarantine the original target without repeat GET")
         if with_saga:
-            print("DC-39/DC-41 serial Saga + Inbox + Outbox + payload + timer PASS: original dependency receipts gate recovery")
+            print("DC-39/DC-41 joint Saga PASS: Inbox, Outbox, business rows, payload and timer receipts gate recovery")
 
 
 if __name__ == "__main__":
