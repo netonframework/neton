@@ -484,6 +484,16 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
             receiver_sql("UPDATE nd_async_result_outbox SET send_until=1;")
         if migrate:
             receiver_sql("UPDATE nd_async_result_outbox SET last_failure='UNCONFIRMED';")
+            if reserved_sink:
+                send_until = str(expiry + 600)
+                source_gate = receiver_sql("SELECT opened FROM nd_inbox_cutover;")
+                receiver_sql("UPDATE nd_async_result_outbox SET send_until=send_until-1;")
+                cutover("prepare", schema_conflict=True)
+                expect(receiver_sql("SELECT opened FROM nd_inbox_cutover;"), source_gate)
+                expect(target_sql("SELECT count(*) FROM nd_async_inbox;"), "0")
+                expect(target_sql("SELECT count(*) FROM nd_migration_batch;"), "0")
+                receiver_sql("UPDATE nd_async_result_outbox SET send_until=:'deadline';", deadline=send_until)
+                expect(receiver_sql("SELECT send_until FROM nd_async_result_outbox;"), send_until)
             cutover("prepare", schema_conflict=True)
             expect(target_sql("SELECT count(*) FROM nd_async_inbox;"), "0")
             expect(target_sql("SELECT count(*) FROM nd_async_result_outbox;"), "0")
@@ -502,6 +512,10 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                 expect(target_sql("SELECT count(*) FROM nd_async_inbox;"), "0")
                 expect(target_sql("SELECT count(*) FROM nd_migration_batch;"), "0")
                 target_sql(binding_schema)
+                cutover("prepare", schema_conflict=True)
+                expect(target_sql("SELECT count(*) FROM nd_async_inbox;"), "0")
+                expect(target_sql("SELECT count(*) FROM nd_migration_batch;"), "0")
+                expect(target_sql("SELECT cursor_pos FROM nd_migration_control;"), "0")
                 target_sql(terminal_fence)
             cutover("prepare")
             expect(target_sql("SELECT state,attempts,lease_token IS NULL,last_failure FROM nd_async_result_outbox;"),
@@ -634,6 +648,7 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                 print("DC-30/DC-41 CALLBACK cutover PASS: original operation binding and lost RESULT ACK survive receiver migration")
             if reserved_sink:
                 print("DC-23/DC-50 ASYNC RESULT binding PASS: changed worker config and migration retain the original operation and deadline")
+                print("DC-50 ASYNC RESULT migration fence PASS: inconsistent source or unfenced target cannot commit a batch")
         elif callback:
             expect(json.loads(sender_sql("SELECT query_wire FROM nd_result_target;")), wire)
             print("DC-30 CALLBACK worker PASS: registered wire dispatches automatically; lost RESULT ACK resumes exactly once")

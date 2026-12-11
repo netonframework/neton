@@ -7,7 +7,8 @@ internal object InboxSnapshot {
     private const val maxPage = 4
     private const val maxBytes = 3_200_000
 
-    private class Shape(profile: InboxProfile, val returns: Boolean, val traced: Boolean, val bound: Boolean = false) {
+    private class Shape(profile: InboxProfile, val returns: Boolean, val traced: Boolean, val bound: Boolean = false,
+        val resultFence: Boolean = false) {
         private val async = profile == InboxProfile.ASYNC
         val table = if (async) "nd_async_inbox" else "nd_dc03_inbox"
         val other = if (async) "nd_dc03_inbox" else "nd_async_inbox"
@@ -53,6 +54,7 @@ internal object InboxSnapshot {
     suspend fun manifest(db: DbContext, move: InboxMove): String {
         val shape = shape(db, move)
         if (count(db, move, shape.table) > maxRows || count(db, move, shape.other) != 0L) throw MigrationBatchConflict()
+        requireBoundResults(db, move, shape)
         if (shape.returns && db.fetchAll("""
             SELECT 1 FROM nd_async_result_outbox q WHERE $inboxWhere AND
                 (q.lease_until>clock_timestamp() OR NOT EXISTS(
@@ -101,12 +103,13 @@ internal object InboxSnapshot {
         val shape = shape(db, move)
         if (count(db, move, shape.table) != page.cursor) throw MigrationBatchConflict()
         val args = move.scope.params() + ("rows" to page.rows)
-        if ((!shape.traced || !shape.bound) && db.fetchAll("""
+        val canImportBinding = shape.bound && shape.returns && shape.resultFence
+        if ((!shape.traced || !canImportBinding) && db.fetchAll("""
             SELECT 1 FROM jsonb_array_elements(CAST(CAST(:rows AS text) AS jsonb)) AS x(doc)
             WHERE (NOT :traced AND (jsonb_exists(doc,'receiver_trace_id') OR jsonb_exists(doc,'receiver_parent_span_id')))
                OR (NOT :bound AND (jsonb_exists(doc,'result_operation_id') OR jsonb_exists(doc,'result_send_until')))
             LIMIT 1
-        """.trimIndent(), mapOf("rows" to page.rows, "traced" to shape.traced, "bound" to shape.bound)).isNotEmpty())
+        """.trimIndent(), mapOf("rows" to page.rows, "traced" to shape.traced, "bound" to canImportBinding)).isNotEmpty())
             throw MigrationBatchConflict()
         // Scoped explicit columns exclude worker ownership, while foreign keys preserve async alias references.
         val inserted = db.execute("""
@@ -121,7 +124,10 @@ internal object InboxSnapshot {
             FROM jsonb_array_elements(CAST(CAST(:rows AS text) AS jsonb)) AS x(doc)
         """.trimIndent(), mapOf("rows" to page.rows)).single()
         val declared = delivery.long("n")
-        if (declared == 0L) return
+        if (declared == 0L) {
+            requireBoundResults(db, move, shape)
+            return
+        }
         if (!shape.returns) throw MigrationBatchConflict()
         val hasFailures = delivery.long("failures") != 0L
         if (hasFailures && !db.fetchAll("""
@@ -145,6 +151,22 @@ internal object InboxSnapshot {
               AND q.lease_token IS NULL AND q.lease_until IS NULL AND q.state<>'LEASED'
         """.trimIndent(), args)
         if (copied != declared) throw MigrationBatchConflict()
+        requireBoundResults(db, move, shape)
+    }
+
+    private suspend fun requireBoundResults(db: DbContext, move: InboxMove, shape: Shape) {
+        if (!shape.bound) return
+        val inconsistent = if (!shape.resultFence || !shape.returns) "TRUE" else """
+            (i.result IS NOT NULL OR i.rejection IS NOT NULL) AND NOT EXISTS (
+                SELECT 1 FROM nd_async_result_outbox q WHERE q.receipt_id=i.receipt_id AND $resultScopeMatch
+                  AND q.send_until=i.result_send_until
+                  AND CASE WHEN q.wire IS JSON OBJECT THEN q.wire::jsonb->>'operationId' END=i.result_operation_id::text
+            )
+        """.trimIndent()
+        if (db.fetchAll("""
+            SELECT 1 FROM nd_async_inbox i WHERE $inboxWhere AND i.result_operation_id IS NOT NULL
+                AND ($inconsistent) LIMIT 1
+        """.trimIndent(), move.scope.params()).isNotEmpty()) throw MigrationBatchConflict()
     }
 
     private suspend fun shape(db: DbContext, move: InboxMove): Shape {
@@ -154,9 +176,13 @@ internal object InboxSnapshot {
                    EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('nd_async_inbox')
                        AND attname='receiver_trace_id' AND NOT attisdropped) AS traced,
                    EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('nd_async_inbox')
-                       AND attname='result_operation_id' AND NOT attisdropped) AS bound
+                       AND attname='result_operation_id' AND NOT attisdropped) AS bound,
+                   EXISTS(SELECT 1 FROM pg_trigger WHERE tgrelid=to_regclass('nd_async_inbox')
+                       AND tgname='nd_async_inbox_result_terminal_fence' AND tgenabled IN ('O','A')
+                       AND NOT tgisinternal) AS result_fence
         """.trimIndent()).single()
-        return Shape(move.profile, schema.boolean("delivery"), schema.boolean("traced"), schema.boolean("bound"))
+        return Shape(move.profile, schema.boolean("delivery"), schema.boolean("traced"), schema.boolean("bound"),
+            schema.boolean("result_fence"))
     }
 
     private const val resultScopeMatch = "q.namespace=i.namespace AND q.tenant=i.tenant AND q.source_id=i.source_id AND q.target_id=i.target_id"
