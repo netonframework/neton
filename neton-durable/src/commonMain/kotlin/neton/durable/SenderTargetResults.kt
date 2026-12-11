@@ -205,11 +205,23 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
     }
 
     /** One SQL snapshot of the fixed local plan and all previously recorded terminals. */
-    suspend fun status(operationId: String, access: OutboxReadAccess): SenderResultPlanStatus {
+    suspend fun status(operationId: String, access: OutboxReadAccess): SenderResultPlanStatus =
+        statusAt(operationId, access, null)
+
+    internal suspend fun statusAt(operationId: String, access: OutboxReadAccess,
+        verifyAuthority: (suspend () -> Boolean)?): SenderResultPlanStatus {
         boundary(operationId)
         if (!access.allowed(scope, operationId)) return SenderResultPlanStatus.Forbidden
-        val value = uncertain(SenderResultPlanStatus.Unknown) {
-            bridge.standalone(write = false) { readPlan(operationId) }
+        val value = if (verifyAuthority == null) {
+            uncertain(SenderResultPlanStatus.Unknown) { bridge.standalone(write = false) { readPlan(operationId) } }
+        } else {
+            val observation = authorityRead {
+                if (!verifyAuthority()) return@authorityRead AuthorityLookup.Unknown
+                if (!access.allowed(scope, operationId))
+                    return@authorityRead AuthorityLookup.Found(SenderResultPlanStatus.Forbidden)
+                AuthorityLookup.Found(bridge.readAudit { readPlan(operationId) })
+            }
+            (observation as? AuthorityLookup.Found)?.value ?: SenderResultPlanStatus.Unknown
         }
         return if (access.allowed(scope, operationId)) value else SenderResultPlanStatus.Forbidden
     }

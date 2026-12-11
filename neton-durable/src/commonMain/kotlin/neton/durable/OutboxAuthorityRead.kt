@@ -60,6 +60,10 @@ class OutboxAuthorityRead(
     suspend fun fanOutStatus(scope: OutboxScope, invocationId: String, access: OutboxReadAccess): OutboxFanOutStatus =
         OutboxFanOut(targetDb, scope, writer).status(invocationId, access) { boundedResolver.resolve() != null }
 
+    /** Read the fixed COMMAND targets and their committed results at the verified target only. */
+    suspend fun senderResultStatus(scope: OutboxScope, operationId: String, access: OutboxReadAccess): SenderResultPlanStatus =
+        SenderTargetResults(targetDb, scope, writer).statusAt(operationId, access) { boundedResolver.resolve() != null }
+
     /**
      * Read an exact recovery audit only on the proven target. Supply the caller scope and actor from
      * trusted authentication; [authorize] must check current access to this command in that scope.

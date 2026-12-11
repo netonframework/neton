@@ -8,6 +8,7 @@ import neton.durable.OutboxOperationStatus
 import neton.durable.OutboxReadAccess
 import neton.durable.OutboxScope
 import neton.durable.OutboxWriterUnavailable
+import neton.durable.SenderResultPlanStatus
 import neton.durable.Submission
 import neton.durable.SubmissionConflict
 import neton.durable.SubmissionExpired
@@ -29,6 +30,31 @@ private data class AuthoritySubmissionKey(val key: String)
 /** Fixture registration only; applications provide their own current scope and permission policy. */
 internal fun RequestEngine.outboxAuthorityStatusRoute(read: OutboxAuthorityRead, scope: OutboxScope, auth: String) {
     require(auth.isNotBlank())
+    post("/outbox/authority-result-status/{operationId}") { ctx ->
+        ctx.response.header("Cache-Control", "no-store")
+        if (ctx.request.headers["Authorization"] != auth) {
+            ctx.response.status = HttpStatus.UNAUTHORIZED
+            ctx.response.text("unauthorized")
+            return@post null
+        }
+        val id = ctx.request.pathParam("operationId")
+        if (id == null || !authorityOperationUuid.matches(id)) {
+            ctx.response.status = HttpStatus.BAD_REQUEST
+            ctx.response.text("invalid operation id")
+            return@post null
+        }
+        val observation = read.senderResultStatus(scope, id) { observedScope, observedId ->
+            observedScope == scope && observedId == id && ctx.request.headers["Authorization"] == auth
+        }
+        ctx.response.status = when (observation) {
+            is SenderResultPlanStatus.Found -> HttpStatus.OK
+            SenderResultPlanStatus.Unknown -> HttpStatus.SERVICE_UNAVAILABLE
+            SenderResultPlanStatus.NotFound -> HttpStatus.NOT_FOUND
+            SenderResultPlanStatus.Expired -> HttpStatus.GONE
+            SenderResultPlanStatus.Forbidden -> HttpStatus.FORBIDDEN
+        }
+        ctx.response.text(Json.encodeToString<SenderResultPlanStatus>(observation), "application/json; charset=utf-8")
+    }
     post("/outbox/authority-status/{operationId}") { ctx ->
         ctx.response.header("Cache-Control", "no-store")
         if (ctx.request.headers["Authorization"] != auth) {

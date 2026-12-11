@@ -23,11 +23,15 @@ from saga_recovery_capacity import process_log
 
 def run(binary):
     with ExitStack() as stack:
-        sender_db, sender_sql = stack.enter_context(database("outbox"))
+        sender_db, sender_sql = stack.enter_context(database("outbox_migration"))
+        target_db, target_sql = stack.enter_context(database("outbox_migration"))
+        target_binding = ("fanout-standby", 2)
+        target_sql("UPDATE nd_outbox_writer SET resource_id=:'id',generation=2,writable=false;", id=target_binding[0])
         receivers = {name: stack.enter_context(database("receiver")) for name in ("audit", "ledger")}
         for migration in ("V034__sender_query_command_intent.sql", "V035__sender_query_dispatch.sql",
                           "V036__sender_command_trace.sql"):
-            sender_sql((ROOT / "neton-durable/sql/postgresql" / migration).read_text())
+            for sql in (sender_sql, target_sql):
+                sql((ROOT / "neton-durable/sql/postgresql" / migration).read_text())
         for _, sql in receivers.values():
             for migration in ("V032__async_result_outbox.sql", "V033__async_result_failure.sql",
                               "V037__callback_inbox_trace.sql"):
@@ -113,7 +117,7 @@ def run(binary):
             "DC03_QUERY_DISPATCH_URL": f"http://127.0.0.1:{ledger_port}/command/accept",
             "DC03_QUERY_DISPATCH_URL_AUDIT": f"http://127.0.0.1:{audit_port}/command/accept",
         }):
-            _, worker = start(stack, binary, "outbox", sender_db, auth)
+            _, worker = start(stack, binary, "outbox", sender_db, auth, outbox_drain=True)
         request_body = json.dumps(dict(operationId=op.decode(), commands=commands))
         audit_sql = receivers["audit"][1]
         audit_sql("""
@@ -165,6 +169,36 @@ def run(binary):
         expect(receivers["ledger"][1]("SELECT balance,applies FROM ledger;"), "7|1")
         print("DC-30 CALLBACK fanout PASS: independent targets, ordered settlement and rejected effect rollback")
         print("DC-30 CALLBACK rejection gate PASS: short contention does not wait for the durable claim to expire")
+        expect(request(worker, "/outbox/drain", "1000", auth)[0], 200)
+        expect(request(worker, "/outbox/freeze", "", auth), (200, b"true"))
+        status_path = f"/outbox/authority-result-status/{op.decode()}"
+        key_path = "/outbox/authority-find"
+        key_wire = json.dumps(dict(key=invocation))
+
+        def standby(port):
+            expect(request(port, status_path, "", auth)[0], 503)
+            expect(request(port, key_path, key_wire, auth), (503, b"UNKNOWN"))
+
+        config = cutover_single_plan(stack, binary, sender_db, target_db, sender_sql, target_sql,
+                                     worker, auth, target_binding, check_standby=standby)
+        _, port = start(stack, binary, "migration", target_db, auth, cutover=config)
+        expect(request(port, status_path, "", peer_auth["audit"])[0], 401)
+        expect(request(port, key_path, key_wire, auth), (200, op))
+        with _hold_fixture_lock(target_sql, "SELECT pg_backend_pid() FROM nd_outbox_writer FOR UPDATE;",
+                                "authority status writer fence"):
+            expect(request(port, status_path, "", auth)[0], 503)
+        status, body = request(port, status_path, "", auth)
+        expect(status, 200)
+        observations = json.loads(body)["targets"]
+        expect([(item["target"]["identity"], item["terminal"]["state"]) for item in observations],
+               [(identities["audit"], "FAILED"), (identities["ledger"], "SUCCEEDED")])
+        for name, observation in zip(("audit", "ledger"), observations):
+            expect(observation["terminal"], json.loads(wires[name][-1])["receipt"])
+        _, unproven = start(stack, binary, "migration", target_db, auth,
+                            cutover=dict(config, PEER="http://127.0.0.1:1"))
+        standby(unproven)
+        expect(request(port, "/outbox/authority-result-status/00000000-0000-4000-8000-000000000000", "", auth)[0], 404)
+        print("DC-29/DC-35 COMMAND authority PASS: same key, both original results, no stale or unproven reads")
 
 
 def verify_sender_cutover(binary, restore=False):

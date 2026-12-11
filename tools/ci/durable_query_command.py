@@ -160,7 +160,8 @@ def verify_intent(binary):
         print("DC-30 QUERY intent PASS: local effect, original wires and result plan commit once with the original key")
 
 
-def cutover_single_plan(stack, binary, source, target, src, target_sql, origin, token, target_binding):
+def cutover_single_plan(stack, binary, source, target, src, target_sql, origin, token, target_binding,
+                        check_standby=None):
     status, digest = request(origin, "/outbox/manifest", "", token)
     expect(status, 200)
     plan = dict(migration="query-result-worker", sourceResource="outbox-fixture", sourceEpoch=1,
@@ -200,9 +201,15 @@ def cutover_single_plan(stack, binary, source, target, src, target_sql, origin, 
     expect(control(retire, "verify", 0), (200, b"VERIFIED"))
     expect(control(retire, "retire-outbox", 0)[0], 200)
     expect(control(importer, "verify", 1), (200, b"VERIFIED"))
+    authority = dict(RESOURCE=plan["targetResource"], PEER=f"http://127.0.0.1:{retire}",
+                     AUTHORITY_PLAN=json.dumps(plan), AUTHORITY_VERSION="1")
+    if check_standby is not None:
+        _, standby = start(stack, binary, "migration", target, token, cutover=authority)
+        check_standby(standby)
     status, receipt = control(importer, "activate-outbox", 1)
     expect(status, 200)
     expect(control(importer, "activate-outbox", 1), (200, receipt))
+    return authority
 
 
 def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=False, interrupt=None, restore=False,
