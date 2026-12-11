@@ -63,6 +63,8 @@ import neton.saga.authorityProof
 import neton.durable.DurableStoragePaused
 import neton.durable.MigrationActivationReceipt
 import neton.durable.MigrationGroupMember
+import neton.durable.TimerActivationReceipt
+import neton.durable.TimerMove
 
 @Serializable
 private data class SerialStart(val key: String, val version: Int, val input: JsonElement)
@@ -177,7 +179,12 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
                         "move-retirement" -> move.retirement(plan)?.let { json.encodeToString(it) }
                         "move-activate" -> move.activateAfterDependencies(plan,
                             trustedRetirement = { proof("move-retirement", it)?.let { body -> json.decodeFromString<SerialSagaRetirement>(body) } },
-                            trustedActivation = ::activationProof)?.let { json.encodeToString(it) }
+                            trustedActivation = ::activationProof,
+                            trustedTimerActivation = { timer: TimerMove ->
+                                controlRead("move-timer-dependency", json.encodeToString(timer))?.let {
+                                    json.decodeFromString<TimerActivationReceipt>(it)
+                                }
+                            })?.let { json.encodeToString(it) }
                         else -> move.activation(plan)?.let { json.encodeToString(it) }
                     } } catch (_: SerialSagaWriterFenced) { null }
                     if (reply == null) ctx.response.status = HttpStatus.CONFLICT

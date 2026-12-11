@@ -24,6 +24,10 @@ data class TimerRetirementReceipt(val move: TimerMove, val retirementId: String,
         move == expected && timerUuid.matches(retirementId) && timerDigest.matches(digest)
 }
 
+/** Committed target activation, bound to the original source retirement and snapshot digest. */
+@Serializable
+data class TimerActivationReceipt(val move: TimerMove, val receiptId: String, val retirementId: String, val digest: String)
+
 internal val timerUuid = Regex("[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 private val timerDigest = Regex("[0-9a-f]{64}")
 private const val TIMER_LOCK_KEY = "hashtextextended(:scope,72669234)"
@@ -90,6 +94,21 @@ class TimerMigration(private val db: DbContext, private val resource: String) {
                 WHERE scope=:scope AND plan=:plan AND phase='RETIRED'
             """.trimIndent(), move.args()).singleOrNull()?.let {
                 TimerRetirementReceipt(move, it.string("receipt"), it.string("digest"))
+            }
+        }
+    }
+
+    /** Read committed evidence on the pinned target without activating it or contacting the source. */
+    suspend fun activationReceipt(move: TimerMove): TimerActivationReceipt? {
+        check(!db.inTransaction() && resource == move.target)
+        return db.transaction {
+            execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED, READ ONLY")
+            limitTimerWaits(lockMillis = 1_000, statementMillis = AUTHORITY_READ_MILLIS.toInt())
+            fetchAll("""
+                SELECT receipt_id::text AS receipt,source_receipt_id::text AS retirement,digest
+                FROM nd_timer_cutover WHERE scope=:scope AND plan=:plan AND phase='ACTIVE'
+            """.trimIndent(), move.args()).singleOrNull()?.let {
+                TimerActivationReceipt(move, it.string("receipt"), it.string("retirement"), it.string("digest"))
             }
         }
     }

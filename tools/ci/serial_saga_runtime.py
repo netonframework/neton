@@ -27,13 +27,15 @@ def install(sql):
     for migration in ("V011__serial_saga_runtime.sql", "V012__serial_saga_evidence_recovery.sql",
                       "V013__serial_saga_migration.sql", "V014__serial_saga_retention.sql",
                       "V015__serial_saga_capacity.sql", "V016__serial_saga_result_conflict.sql",
-                      "V017__serial_saga_trace.sql", "V018__serial_saga_dependency_evidence.sql"):
+                      "V017__serial_saga_trace.sql", "V018__serial_saga_dependency_evidence.sql",
+                      "V019__serial_saga_timer_dependency_evidence.sql"):
         sql((ROOT / "neton-saga/sql/postgresql" / migration).read_text())
 
 
 def run(binary, manual=False, migrate=False, takeover=False, automatic=False, claim_expiry=False, capacity_pressure=False,
-        capacity_expiry=False, result_race=None, backup=False, interruption=None, dependencies=()):
+        capacity_expiry=False, result_race=None, backup=False, interruption=None, dependencies=(), timer_dependency=None):
     assert not dependencies or migrate
+    assert not timer_dependency or dependencies
     members = sorted(dependencies, key=lambda entry: entry[0]["plan"]["sourceResource"])
     with ExitStack() as stack:
         token = secrets.token_hex(32)
@@ -66,6 +68,10 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                         member, lookup, _ = next(item for item in members if item[0] == candidate)
                         status, reply = lookup(wire)
                         dependency_reads.append((member["plan"]["sourceResource"], status))
+                    elif self.path == "/serial/move-timer-dependency" and timer_dependency:
+                        expect(json.loads(wire), timer_dependency[0])
+                        status, reply = timer_dependency[1](wire)
+                        dependency_reads.append((timer_dependency[0]["source"], status))
                     else:
                         destination = {"/serial/move-reservation": "target", "/serial/move-retirement": "source"}[self.path]
                         status, reply = request(ports[destination], self.path, wire, operator)
@@ -626,7 +632,8 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                                "scope": {"namespace": "serial-fixture", "tenant": "local", "caller": "checkout"},
                                "source": source_endpoint, "target": target_endpoint, "legacyCommandScopes": ["checkout"],
                                "capacityPool": "serial-fixture",
-                               **({"dependencies": [member for member, _, _ in members]} if members else {})})
+                               **({"dependencies": [member for member, _, _ in members]} if members else {}),
+                               **({"timerDependencies": [timer_dependency[0]]} if timer_dependency else {})})
             target_proc, target_port = boot(target_uri, target_endpoint)
             expect(call("move-prepare", plan, operator), (200, b"PREPARED"))
             expect(request(target_port, "/serial/move-reserve", plan, operator), (200, b"RESERVED"))
@@ -664,6 +671,15 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                         reduced = dict(json.loads(plan), dependencies=[entry[0] for entry in members[:index + 1]])
                         expect(request(target_port, activate, json.dumps(reduced), operator), (409, b"FENCED"))
                         expect(len(dependency_reads), reads)
+                if timer_dependency:
+                    expect(request(target_port, activate, plan, operator), (409, b"FENCED"))
+                    expect(dependency_reads[-1][0], timer_dependency[0]["source"])
+                    assert dependency_reads[-1][1] in (404, 409), dependency_reads
+                    expect(target("SELECT phase FROM ns_serial_saga_cutover;"), "STANDBY")
+                    expect(target(pending), "")
+                    reduced = dict(json.loads(plan), timerDependencies=[])
+                    expect(request(target_port, activate, json.dumps(reduced), operator), (409, b"FENCED"))
+                    timer_dependency[2]()
             # A target without V016 must not silently discard the durable diagnostic.
             target("ALTER TABLE ns_serial_saga_intent DROP COLUMN conflicting_result_seen;")
             expect(request(target_port, "/serial/move-activate", plan, operator)[0], 500)
@@ -683,6 +699,14 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 expect(target("SELECT count(*) FROM ns_serial_saga_intent;"), "0")
                 expect(target(pending), "")
                 target(evidence_schema.read_text())
+                if timer_dependency:
+                    timer_schema = ROOT / "neton-saga/sql/postgresql/V019__serial_saga_timer_dependency_evidence.sql"
+                    target("ALTER TABLE ns_serial_saga_cutover DROP COLUMN timer_dependency_evidence;")
+                    expect(request(target_port, "/serial/move-activate", plan, operator)[0], 500)
+                    expect(target("SELECT phase,dependency_evidence IS NULL FROM ns_serial_saga_cutover;"), "STANDBY|t")
+                    expect(target("SELECT count(*) FROM ns_serial_saga_intent;"), "0")
+                    expect(target(pending), "")
+                    target(timer_schema.read_text())
             else:
                 # V018 is not required for an already supported standalone cutover.
                 target("ALTER TABLE ns_serial_saga_cutover DROP COLUMN dependency_evidence;")
@@ -703,6 +727,10 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 expect(saved, json.loads(receipt)["dependencyEvidence"])
                 expect(saved, [json.loads(lookup(json.dumps(member))[1]) for member, lookup, _ in members])
                 expect(call("move-activation", plan, operator), (status, receipt))
+                if timer_dependency:
+                    saved_timers = json.loads(target("SELECT timer_dependency_evidence FROM ns_serial_saga_cutover;"))
+                    expect(saved_timers, json.loads(receipt)["timerDependencyEvidence"])
+                    expect(saved_timers, [json.loads(timer_dependency[1](json.dumps(timer_dependency[0]))[1])])
                 print("DC-39/DC-41 dependency audit PASS: evidence and Saga writer activation commit together")
             expect(target(pending), source_pending)
             expect(call("management-audit", audit_wire), (401, b"UNAUTHORIZED"))
@@ -919,7 +947,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             print("N12-05 Serial Saga HTTP diagnostics PASS: redacted outcomes and exact wire spans survive worker replacement")
             print("Serial Saga migration HTTP PASS: activation reply lost, old writer fenced, restarted target queries the original capture")
             if members:
-                cutover = "SELECT receipt_id,dependency_evidence FROM ns_serial_saga_cutover;"
+                cutover = "SELECT receipt_id,dependency_evidence,timer_dependency_evidence FROM ns_serial_saga_cutover;"
                 saved_cutover = target(cutover)
                 seen_traffic, seen_reads = traffic.copy(), list(dependency_reads)
                 expect(call("move-activate", plan, operator), (status, receipt))

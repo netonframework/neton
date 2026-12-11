@@ -1,5 +1,6 @@
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
+import kotlinx.serialization.json.Json
 import neton.core.annotations.InternalNetonApi
 import neton.core.config.getEnv
 import neton.database.adapter.sqlx.isPostgresLockUnavailable
@@ -17,7 +18,9 @@ import neton.durable.TimerStatus
 
 @OptIn(InternalNetonApi::class)
 internal suspend fun verifyTimerMigration(source: DbContext, target: DbContext) {
-    val plan = TimerMove("transfer", "timer-move-1", "timer-source-1", "timer-target-1")
+    val plan = TimerMove("transfer", getEnv("DC03_TIMER_MIGRATION_ID") ?: "timer-move-1",
+        "timer-source-1", "timer-target-1")
+    val wrongMove = plan.copy(id = if (plan.id == "other") "wrong" else "other")
     val from = TimerMigration(source, plan.source)
     val to = TimerMigration(target, plan.target)
     val sourceTimers = DurableTimers(source, plan.scope)
@@ -43,7 +46,7 @@ internal suspend fun verifyTimerMigration(source: DbContext, target: DbContext) 
     when (checkNotNull(getEnv("DC03_TIMER_STEP"))) {
         "prepare" -> {
             check(to.reserve(plan))
-            check(!to.reserve(plan.copy(id = "other")))
+            check(!to.reserve(wrongMove))
             check(targetTimers.claim(30_000) == null)
             checkNotNull(sourceTimers.schedule(sourceTimers.recreate("finished"), 0))
             check(sourceTimers.fire(checkNotNull(sourceTimers.claim(30_000))) {})
@@ -91,9 +94,11 @@ internal suspend fun verifyTimerMigration(source: DbContext, target: DbContext) 
             assertClosed(TimerAuthority(target, unprovisioned) { proof.copy(move = it) }, old)
         }
         "activate" -> {
-            check(to.activate(plan) { from.retirement(it)?.copy(digest = "0".repeat(64)) } == null)
+            if (to.activationReceipt(plan) == null)
+                check(to.activate(plan) { from.retirement(it)?.copy(digest = "0".repeat(64)) } == null)
             println(checkNotNull(to.activate(plan, from::retirement)))
         }
+        "activation-proof" -> println(to.activationReceipt(plan)?.let { Json.encodeToString(it) } ?: "NOT_FOUND")
         "busy" -> assertClosed(routed, claimFromEnv("pending").owner)
         "write-without-ack" -> {
             val previous = TimerOwner("receipt-key", checkNotNull(getEnv("DC03_TIMER_WRITE_KEY")), 1)
@@ -103,10 +108,9 @@ internal suspend fun verifyTimerMigration(source: DbContext, target: DbContext) 
         "verify" -> {
             val receipt = checkNotNull(getEnv("DC03_TIMER_RECEIPT"))
             check(to.activate(plan) { error("original activation is already committed") } == receipt)
-            check(!to.reserve(plan.copy(id = "wrong")))
+            check(!to.reserve(wrongMove))
             val stale = claimFromEnv("pending")
             val proof = checkNotNull(from.retirementReceipt(plan))
-            val wrongMove = plan.copy(id = "wrong")
             assertClosed(TimerAuthority(target, wrongMove) { proof.copy(move = it) }, stale.owner)
             assertClosed(TimerAuthority(target, plan) { proof.copy(move = wrongMove) }, stale.owner)
             assertClosed(TimerAuthority(target, plan) { proof.copy(retirementId = "00000000-0000-0000-0000-000000000000") }, stale.owner)
