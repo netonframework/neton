@@ -24,6 +24,10 @@ import neton.http.client.HttpClientRequest
 import neton.http.client.create
 import neton.http.diagnostics.httpTraceContext
 import neton.http.http
+import neton.logging.Fields
+import neton.logging.LogLevel
+import neton.logging.Logger
+import neton.logging.defaultLoggerFactory
 import neton.routing.get
 import neton.routing.post
 import neton.routing.routing
@@ -104,10 +108,21 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
     val transport = client?.let { httpClient ->
         val peers = mapOf("stock" to checkNotNull(getEnv("DC03_TRACE_STOCK")),
             "payment" to checkNotNull(getEnv("DC03_TRACE_PAYMENT")))
+        val attemptLogger = if (getEnv("DC03_TRACE_SERIAL_ATTEMPTS") != "1") null else
+            object : Logger by defaultLoggerFactory().get("dc03.serial.saga") {
+                override fun isEnabled(level: LogLevel) = level == LogLevel.DEBUG
+                override fun debug(msg: String, fields: Fields) {
+                    check(msg in setOf("saga.http.dispatch", "saga.http.query"))
+                    check(fields.keys.all { it in setOf("outcome", "durationMillis", "traceId", "spanId") })
+                    println("SERIAL_HTTP_END ${msg.substringAfterLast('.')} ${fields["outcome"]} " +
+                        "${fields["durationMillis"]} ${fields["traceId"]} ${fields["spanId"]}")
+                    if (fields["outcome"] == "MATCHED") error("fixture Saga attempt logger failed")
+                }
+            }
         NetonHttpSagaStepTransport(httpClient, peers.mapValues { (_, origin) ->
             SagaHttpPeer("$origin/serial/dispatch", "$origin/serial/query", auth,
                 propagateDeliveryTrace = getEnv("DC03_TRACE_SERIAL_PROPAGATE") == "1")
-        })
+        }, attemptLogger)
     }
 
     var worker: Job? = null

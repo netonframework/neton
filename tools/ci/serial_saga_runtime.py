@@ -17,6 +17,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from durable_dc03 import ROOT, _hold_fixture_lock, database, expect, request, start, stop
+from saga_recovery_capacity import process_log, process_log_path
 from saga_forward_cutover import kill, unread_post
 from saga_recovery_capacity import process_log
 
@@ -66,6 +67,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             control = {"MIGRATION_PEER": f"http://127.0.0.1:{relay.server_port}"}
         traffic, wires, evidence = Counter(), {}, {}
         delivery_traces = []
+        attempt_logs = []
         trace_id = "a" * 32
         order = []
         lock = threading.Lock()
@@ -170,12 +172,13 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             proc, started_port = start(stack, binary, "coordinator", database_uri, token, operator=operator, trace={
                 "SERIAL_SAGA": "1", "STOCK": stock_url, "PAYMENT": payment_url,
                 **({"SERIAL_AUTO": "1"} if auto else {}),
-                **({"SERIAL_PROPAGATE": "1"} if migrate else {}),
+                **({"SERIAL_PROPAGATE": "1", "SERIAL_ATTEMPTS": "1"} if migrate else {}),
                 **({"SERIAL_LEASE_MS": "1000"} if claim_expiry else {}),
                 **(dict(control, MIGRATION_ENDPOINT=json.dumps(endpoint)) if migrate or backup else {}),
             })
             if migrate:
                 ports[endpoint["resource"]] = started_port
+                attempt_logs.append(process_log_path(proc.pid))
             return proc, started_port
 
         proc, port = boot()
@@ -516,6 +519,9 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
         expect(coordinator("SELECT count(*) FROM ns_serial_saga_pending_capacity;"), "0")
         expect(payment("SELECT count(*) FROM serial_fixture_effect WHERE operation='capture';"), "1")
         if migrate:
+            source_attempts = [line for line in process_log(proc.pid).splitlines() if line.startswith("SERIAL_HTTP_END ")]
+            expect([line.split()[1:3] for line in source_attempts],
+                   [["dispatch", "MATCHED"], ["dispatch", "MISMATCHED"]])
             reserve = evidence["reserve"]
             conflicting_reserve = json.dumps(dict(reserve, result=dict(reserve["result"], succeeded=False)))
             expect(call("result", conflicting_reserve), (200, b"CONFLICT"))
@@ -742,15 +748,31 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             print("Serial Saga takeover HTTP PASS: refund committed once; second worker queries; old contradictory reply cannot advance")
         elif migrate:
             spans = []
-            for _, _, headers in delivery_traces:
+            wire_methods = {}
+            for path, _, headers in delivery_traces:
                 values = {name.lower(): value for name, value in headers.items()}
                 version, observed, span, flags = values["traceparent"].split("-")
                 expect((version, observed, flags), ("00", trace_id, "00"))
                 expect({"baggage", "tracestate"} & values.keys(), set())
                 spans.append(span)
+                wire_methods[span] = path.rsplit("/", 1)[-1]
+            attempts = [line for path in attempt_logs for line in path.read_text().splitlines()
+                        if line.startswith("SERIAL_HTTP_END ")]
+            expect(len(attempts), len(spans))
+            recorded = {}
+            for line in attempts:
+                _, method, outcome, duration, observed, span = line.split()
+                expect(observed, trace_id)
+                assert int(duration) >= 0
+                expect(method, wire_methods[span])
+                expect(span in recorded, False)
+                recorded[span] = (method, outcome)
+            assert ("query", "MATCHED") in recorded.values(), recorded
+            assert ("dispatch", "MISMATCHED") in recorded.values(), recorded
             expect(len(spans), sum(traffic.values()))
             expect(len(set(spans + [original_trace.split("|")[1]])), len(spans) + 1)
             print("N12-05 Serial Saga trace PASS: persisted start trace, fresh spans, no lineage loss on migration or idempotent replay")
+            print("N12-05 Serial Saga HTTP diagnostics PASS: redacted outcomes and exact wire spans survive worker replacement")
             print("Serial Saga migration HTTP PASS: activation reply lost, old writer fenced, restarted target queries the original capture")
         elif manual:
             print("Serial Saga evidence recovery PASS: unauthorized and stale denied; original receipt and audit survive lost reply and restart")

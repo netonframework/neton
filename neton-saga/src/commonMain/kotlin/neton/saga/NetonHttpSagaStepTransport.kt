@@ -1,5 +1,7 @@
 package neton.saga
 
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -11,6 +13,9 @@ import neton.http.client.HttpClientBody
 import neton.http.client.HttpClientMethod
 import neton.http.client.HttpClientRequest
 import neton.logging.LogContext
+import neton.logging.LogLevel
+import neton.logging.Logger
+import kotlin.time.TimeSource
 import kotlin.uuid.ExperimentalUuidApi
 import kotlin.uuid.Uuid
 
@@ -38,35 +43,80 @@ data class SagaHttpReceipt(
     val result: SagaStepResult,
 )
 
-/** One bounded exchange. Unknown or mismatched evidence does not authorize a second dispatch. */
-class NetonHttpSagaStepTransport(private val client: HttpClient, participants: Map<String, SagaHttpPeer>) : SagaStepTransport {
+/** One bounded exchange. The optional non-blocking logger observes transport, never durable settlement. */
+class NetonHttpSagaStepTransport(private val client: HttpClient, participants: Map<String, SagaHttpPeer>,
+    private val attemptLogger: Logger?) : SagaStepTransport {
+    constructor(client: HttpClient, participants: Map<String, SagaHttpPeer>) : this(client, participants, null)
+
     private val participants = participants.toMap()
 
     override suspend fun dispatch(intent: SagaStepIntent): SagaStepResult? = exchange(intent, query = false)
 
     override suspend fun query(intent: SagaStepIntent): SagaStepResult? = exchange(intent, query = true)
 
-    @OptIn(InternalNetonApi::class, ExperimentalUuidApi::class)
+    @OptIn(ExperimentalUuidApi::class)
     private suspend fun exchange(intent: SagaStepIntent, query: Boolean): SagaStepResult? {
         val peer = participants[intent.participant] ?: return null
         val request = HttpClientRequest(HttpClientMethod.Post, if (query) peer.queryUrl else peer.dispatchUrl,
             HttpHeaders.of("Authorization" to peer.authorization), HttpClientBody.Json(Json.encodeToString(intent)))
         val trace = currentSagaDeliveryTrace()
-        val body = if (trace != null && peer.propagateDeliveryTrace) {
+        val logger = attemptLogger?.takeIf { runCatching { it.isEnabled(LogLevel.DEBUG) }.getOrDefault(false) }
+        if (trace != null && (peer.propagateDeliveryTrace || logger != null)) {
             val span = Uuid.random().toHexString().take(16)
-            val headers = request.headers.set("traceparent", "00-${trace.traceId}-$span-00")
-            withContext(LogContext(traceId = trace.traceId, spanId = span)) {
-                client.readDurableReceiptText(request.copy(headers = headers), 64 * 1024)
+            val traced = if (peer.propagateDeliveryTrace)
+                request.copy(headers = request.headers.set("traceparent", "00-${trace.traceId}-$span-00")) else request
+            return withContext(LogContext(traceId = trace.traceId, spanId = span)) {
+                if (logger == null) readReceipt(traced, intent)
+                else observedExchange(logger, traced, intent, query, trace.traceId, span)
             }
-        } else client.readDurableReceiptText(request, 64 * 1024)
-        val receipt = try {
-            Json.decodeFromString<SagaHttpReceipt>(body ?: return null)
-        } catch (_: IllegalArgumentException) {
+        }
+        return if (logger == null) readReceipt(request, intent) else observedExchange(logger, request, intent, query, null, null)
+    }
+
+    private enum class Outcome { MATCHED, MISMATCHED, NO_VALID_RESPONSE, MALFORMED, TIMEOUT, CANCELLED, ERROR }
+
+    private suspend fun observedExchange(logger: Logger, request: HttpClientRequest, intent: SagaStepIntent,
+        query: Boolean, traceId: String?, spanId: String?): SagaStepResult? {
+        val started = TimeSource.Monotonic.markNow()
+        var outcome = Outcome.ERROR
+        try {
+            return readReceipt(request, intent) { outcome = it }
+        } catch (timeout: TimeoutCancellationException) {
+            outcome = Outcome.TIMEOUT
+            throw timeout
+        } catch (cancelled: CancellationException) {
+            outcome = Outcome.CANCELLED
+            throw cancelled
+        } finally {
+            runCatching {
+                val fields = mutableMapOf<String, Any?>("outcome" to outcome.name,
+                    "durationMillis" to started.elapsedNow().inWholeMilliseconds)
+                if (traceId != null) {
+                    fields["traceId"] = traceId
+                    fields["spanId"] = spanId
+                }
+                logger.debug(if (query) "saga.http.query" else "saga.http.dispatch", fields)
+            }
+        }
+    }
+
+    @OptIn(InternalNetonApi::class)
+    private suspend fun readReceipt(request: HttpClientRequest, intent: SagaStepIntent,
+        observe: ((Outcome) -> Unit)? = null): SagaStepResult? {
+        val body = client.readDurableReceiptText(request, 64 * 1024)
+        if (body == null) {
+            observe?.invoke(Outcome.NO_VALID_RESPONSE)
             return null
         }
-        return receipt.result.takeIf {
-            receipt.protocolVersion == 1 && receipt.ref == intent.ref && receipt.participant == intent.participant &&
-                receipt.operation == intent.operation && it.schemaVersion == intent.resultSchemaVersion
+        val receipt = try {
+            Json.decodeFromString<SagaHttpReceipt>(body)
+        } catch (_: IllegalArgumentException) {
+            observe?.invoke(Outcome.MALFORMED)
+            return null
         }
+        val matches = receipt.protocolVersion == 1 && receipt.ref == intent.ref && receipt.participant == intent.participant &&
+            receipt.operation == intent.operation && receipt.result.schemaVersion == intent.resultSchemaVersion
+        observe?.invoke(if (matches) Outcome.MATCHED else Outcome.MISMATCHED)
+        return receipt.result.takeIf { matches }
     }
 }

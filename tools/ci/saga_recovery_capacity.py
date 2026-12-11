@@ -13,12 +13,16 @@ import time
 from durable_dc03 import _hold_fixture_lock, database, expect, hold_table, request, start, stop
 
 
-def process_log(pid):
+def process_log_path(pid):
     cwd = Path(f"/proc/{pid}/cwd")
     if not cwd.exists():
         lines = subprocess.check_output(["lsof", "-a", "-p", str(pid), "-d", "cwd", "-Fn"], text=True).splitlines()
         cwd = Path(next(line[1:] for line in lines if line.startswith("n")))
-    return (cwd / "process.log").read_text()
+    return (cwd / "process.log").resolve()
+
+
+def process_log(pid):
+    return process_log_path(pid).read_text()
 
 
 def run(binary):

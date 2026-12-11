@@ -257,3 +257,9 @@ work. The client checks the invocation, participant, operation and result
 schema; missing, malformed, oversized or mismatched replies are unknown.
 Opt into trace propagation only for trusted peers. The Saga runtime, not the
 HTTP client, decides when to query the original invocation.
+
+An optional non-blocking logger reports one dispatch or query outcome per HTTP
+attempt. It includes only the transport outcome, duration, and when available
+the persisted trace ID and fresh attempt span. These logs are not confirmation
+of settlement. Trace headers remain opt-in per peer, and logger exceptions
+do not change the outcome or cancel the workflow.
