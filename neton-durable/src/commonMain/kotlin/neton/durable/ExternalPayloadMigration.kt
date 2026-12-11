@@ -95,10 +95,14 @@ class ExternalPayloadMigration(
         require(prepared.scope === this)
         target.outsideTransaction()
         val snapshot = records.toList()
-        return batches.commit(authority, batch.copy(requestDigest = logicalDigest(batch, prepared.source, snapshot)),
-            listOf(prepared.binding), snapshot) { mappings ->
-            apply(prepared.binding, mappings)
-        }
+        return commitPrepared(authority, resolvedBatch(batch, prepared.source, snapshot), prepared, snapshot, apply)
+    }
+
+    private suspend fun commitPrepared(authority: MigrationAuthority, batch: MigrationBatch, prepared: Prepared,
+        records: List<MigrationSourceRecord>,
+        apply: suspend DbContext.(MigrationPayloadBinding, List<MigrationRecordMapping>) -> Unit,
+    ): MigrationBatchReceipt = batches.commit(authority, batch, listOf(prepared.binding), records) { mappings ->
+        apply(prepared.binding, mappings)
     }
 
     /** Check the original target before copying. A committed replay never reads either object store.
@@ -109,9 +113,12 @@ class ExternalPayloadMigration(
         apply: suspend DbContext.(MigrationPayloadBinding, List<MigrationRecordMapping>) -> Unit,
     ): MigrationBatchReceipt {
         val snapshot = records.toList()
+        target.outsideTransaction()
         require(uuid.matches(readerToken))
-        return recover(authority, batch, payload, snapshot, requireCurrentCursor = true)
-            ?: commit(authority, batch, prepare(payload, readerToken), snapshot, apply)
+        validateLookup(authority, batch)
+        val resolved = resolvedBatch(batch, payload, snapshot)
+        return recoverResolved(authority, resolved, payload, requireCurrentCursor = true)
+            ?: commitPrepared(authority, resolved, prepare(payload, readerToken), snapshot, apply)
     }
 
     /**
@@ -122,16 +129,20 @@ class ExternalPayloadMigration(
      * controller can recover while frozen (with a live lease) or after target activation.
      */
     suspend fun recover(authority: MigrationAuthority, batch: MigrationBatch, payload: MigrationPayloadSource,
-        records: List<MigrationSourceRecord> = emptyList()): MigrationBatchReceipt? =
-        recover(authority, batch, payload, records.toList(), requireCurrentCursor = false)
-
-    private suspend fun recover(authority: MigrationAuthority, batch: MigrationBatch, payload: MigrationPayloadSource,
-        records: List<MigrationSourceRecord>, requireCurrentCursor: Boolean): MigrationBatchReceipt? {
+        records: List<MigrationSourceRecord> = emptyList()): MigrationBatchReceipt? {
         target.outsideTransaction()
+        validateLookup(authority, batch)
+        return recoverResolved(authority, resolvedBatch(batch, payload, records.toList()), payload, requireCurrentCursor = false)
+    }
+
+    private fun validateLookup(authority: MigrationAuthority, batch: MigrationBatch) {
         require(authority.migration.length in 1..128 && hash(authority.planDigest) &&
             authority.controllerToken.length in 1..128 && batch.id.length in 1..128 &&
             batch.cursor >= 0 && batch.nextCursor > batch.cursor && batch.expectedVersion in 0..<Long.MAX_VALUE)
-        val digest = logicalDigest(batch, payload, records)
+    }
+
+    private suspend fun recoverResolved(authority: MigrationAuthority, batch: MigrationBatch, payload: MigrationPayloadSource,
+        requireCurrentCursor: Boolean): MigrationBatchReceipt? {
         // One snapshot observes the control row, committed receipt and immutable binding together.
         val row = targetDb.fetchAll("""
             SELECT c.phase,c.cursor_pos,c.manifest_version AS current_version,
@@ -155,7 +166,7 @@ class ExternalPayloadMigration(
                     row.long("current_version") != batch.expectedVersion)) throw MigrationBatchConflict()
             return null
         }
-        if (row.string("request_digest") != digest || row.long("cursor_before") != batch.cursor ||
+        if (row.string("request_digest") != batch.requestDigest || row.long("cursor_before") != batch.cursor ||
             row.long("cursor_after") != batch.nextCursor || row.long("manifest_version") != batch.expectedVersion + 1 ||
             row.stringOrNull("slot") != payload.slot || row.stringOrNull("tenant") != targetTenant ||
             row.stringOrNull("digest") != payload.digest || row.long("size_bytes") != payload.sizeBytes)
@@ -163,6 +174,10 @@ class ExternalPayloadMigration(
         return MigrationBatchReceipt(batch.id, receipt, row.long("cursor_after"), row.long("manifest_version"),
             listOf(MigrationPayloadBinding(payload.slot, targetTenant, row.string("object_key"), payload.digest, payload.sizeBytes)))
     }
+
+    private suspend fun resolvedBatch(batch: MigrationBatch, source: MigrationPayloadSource,
+        records: List<MigrationSourceRecord>): MigrationBatch =
+        batch.copy(requestDigest = logicalDigest(batch, source, records))
 
     private suspend fun logicalDigest(batch: MigrationBatch, source: MigrationPayloadSource,
         records: List<MigrationSourceRecord>): String {

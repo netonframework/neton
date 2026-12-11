@@ -103,10 +103,50 @@ def run(binary, exhaust=None):
         expect(ok("payload/stage", f"{key}|{upload}"), "STAGED")
         expect(ok("payload/attach", f"{key}|owner"), "ATTACHED")
         digest = hashlib.sha256(value.encode()).hexdigest()
-        copied = json.loads(ok("external-payload/copy", f"controller|first|0|0|1|{key}|owner|{digest}|{len(value)}|{uuid.uuid4()}"))
+        logical_copy = f"controller|first|0|0|1|{key}|owner|{digest}|{len(value)}"
+        failed_copies = []
+        if exhaust is not None:
+            target_sql("""
+                CREATE TABLE fixture_batch_checkpoint(version bigint NOT NULL);
+                CREATE FUNCTION fixture_record_batch_checkpoint() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    INSERT INTO fixture_batch_checkpoint VALUES (NEW.manifest_version);
+                    RETURN NEW;
+                END $$;
+                CREATE TRIGGER fixture_batch_checkpoint AFTER UPDATE OF manifest_version ON nd_migration_control
+                    FOR EACH ROW WHEN (OLD.manifest_version<>NEW.manifest_version)
+                    EXECUTE FUNCTION fixture_record_batch_checkpoint();
+            """)
+            for table in ("nd_migration_batch_payload", "fixture_batch_checkpoint"):
+                exhaust(target_sql, proc, table, "MIGRATION",
+                        lambda: call("external-payload/copy", f"{logical_copy}|{uuid.uuid4()}"))
+                expect(ok("external-payload/copy", logical_copy), "null")
+                expect(target_sql("""
+                    SELECT cursor_pos,manifest_version,phase,(SELECT count(*) FROM nd_migration_batch),
+                        (SELECT count(*) FROM fixture_import),(SELECT count(*) FROM nd_payload_ref)
+                    FROM nd_migration_control;
+                """), "0|0|FROZEN|0|0|0")
+                failed_copies = target_sql("SELECT object_key FROM nd_payload WHERE state='STAGED';").splitlines()
+                expect(len(failed_copies), 1 if table == "nd_migration_batch_payload" else 2)
+                for orphan in failed_copies:
+                    expect(target_exists(orphan), True)
+            stop(proc)
+            proc, port = service()
+        copied = json.loads(ok("external-payload/copy", f"{logical_copy}|{uuid.uuid4()}"))
         target_key = copied["bindings"][0]["objectKey"]
         expect(source_exists(key), True)
         expect(target_exists(target_key), True)
+        if exhaust is not None:
+            expect(target_sql("SELECT version FROM fixture_batch_checkpoint;"), "1")
+            expect(json.loads(ok("external-payload/copy", logical_copy)), copied)
+            assert target_key not in failed_copies
+            for orphan in failed_copies:
+                target_sql("UPDATE nd_payload SET retain_until=now(),upload_until=now() WHERE object_key=:'key';", key=orphan)
+            expect(ok("external-payload/collect"), "2")
+            for orphan in failed_copies:
+                expect(target_exists(orphan), False)
+            expect(target_exists(target_key), True)
+            print("DC-18/DC-50/DC-53 payload batch disk-full PASS: original batch commits once; only failed copy attempts are collected")
         target_sql("UPDATE nd_migration_control SET verified_version=1,verified_digest=repeat('d',64);")
 
         def assert_closed():
