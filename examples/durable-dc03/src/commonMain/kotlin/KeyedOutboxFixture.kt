@@ -173,7 +173,11 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
     }.toMap()
     val commandNamespace = getEnv("DC03_COMMAND_SCOPE") ?: "dc03-command"
     val commandLog = getEnv("DC03_TRACE_COMMAND_LOG") == "1"
-    val httpClient = if (peerUrl != null || lookupUrl != null || resultPeers.isNotEmpty() || commandPeers.isNotEmpty()) HttpClient.create {} else null
+    val httpClient = if (peerUrl != null || lookupUrl != null || resultPeers.isNotEmpty() || commandPeers.isNotEmpty()) {
+        HttpClient.create {
+            getEnv("DC03_COMMAND_HTTP_TIMEOUT_MS")?.toLong()?.let { requestMillis = it }
+        }
+    } else null
     val lookupLogger = if (getEnv("DC03_TRACE_LOOKUP_LOG") != "1") null else
         object : Logger by defaultLoggerFactory().get("dc03.outbox.lookup.fixture") {
             override fun isEnabled(level: LogLevel) = level == LogLevel.DEBUG

@@ -191,9 +191,11 @@ class NetonHttpCommandTransport(private val client: HttpClient, peers: Map<Inbox
 
     private suspend fun readReceipt(request: HttpClientRequest, command: DurableCommand,
         observe: ((Outcome) -> Unit)? = null): AsyncInboxReceipt? {
-        val response = client.readDurableHttpBody(request, 64 * 1024) { it == 200 || it == 202 }
+        var missingReceipt = Outcome.NO_VALID_RESPONSE
+        val onTimeout: (() -> Unit)? = if (observe == null) null else ({ missingReceipt = Outcome.TIMEOUT })
+        val response = client.readDurableHttpBody(request, 64 * 1024, onTimeout) { it == 200 || it == 202 }
         if (response == null) {
-            observe?.invoke(Outcome.NO_VALID_RESPONSE)
+            observe?.invoke(missingReceipt)
             return null
         }
         val receipt = try {

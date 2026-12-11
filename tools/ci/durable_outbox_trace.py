@@ -54,7 +54,7 @@ def run(binary):
         _, receiver_port = start(stack, binary, "receiver", receiver_uri, token, trace={"FIXTURE": "1"})
         observations = queue.Queue()
         release_dropped_ack = threading.Event()
-        held_attempts = {2: release_dropped_ack, 7: threading.Event(), 9: threading.Event()}
+        held_attempts = {2: release_dropped_ack, 7: threading.Event(), 9: threading.Event(), 11: threading.Event()}
         count_lock = threading.Lock()
         count = 0
 
@@ -113,13 +113,13 @@ def run(binary):
         for gate in held_attempts.values():
             stack.callback(gate.set)
 
-        def sender(propagate, fail_observer=False, allow_stop=False):
+        def sender(propagate, fail_observer=False, allow_stop=False, client_timeout=False):
             return start(stack, binary, "outbox", sender_uri, token, trace={
                 "FIXTURE": "1", "PROPAGATE": str(int(propagate)),
                 "FAIL_OBSERVER": str(int(fail_observer)),
                 "ALLOW_STOP": str(int(allow_stop)),
                 "PEER": f"http://127.0.0.1:{relay.server_port}/trace-receive",
-            })
+            } | ({"HTTP_TIMEOUT_MS": "2000"} if client_timeout else {}))
 
         def submit(port, payload, trace):
             status, body = post(port, "/trace-submit", payload, token, {
@@ -279,7 +279,19 @@ def run(binary):
         delivered(cancelled, 2, cancelled_receipt)
         expect(attempt_logs(proc), [("MATCHED", TRACE, trace_span(cancel_retry_trace))])
         expect(receiver_sql("SELECT balance,applies FROM ledger"), "28|4")
-        expect(count, 10)
+        stop(proc)
+        proc, port = sender(True, client_timeout=True)
+        client_expired, _ = submit(port, json.dumps({"key": "client-timed-out", "deadline": deadline}), TRACE)
+        eleventh, client_timeout_trace, client_receipt = observed(11)
+        twelfth, client_retry_trace, recovered_client = observed(12)
+        expect(twelfth, eleventh)
+        expect(recovered_client, client_receipt)
+        delivered(client_expired, 2, client_receipt)
+        expect(attempt_logs(proc), [("TIMEOUT", TRACE, trace_span(client_timeout_trace)),
+                                    ("MATCHED", TRACE, trace_span(client_retry_trace))])
+        expect(receiver_sql("SELECT balance,applies FROM ledger"), "35|5")
+        held_attempts[11].set()
+        expect(count, 12)
     print("N12-05 Outbox trace PASS: stable trace, restart, opt-out, classified logs, timeout and cancellation recovery")
 
 

@@ -45,7 +45,9 @@ internal fun outboxTraceFixture(args: Array<String>, role: String, port: Int, au
     require(role == "outbox" || role == "receiver")
     val peer = getEnv("DC03_TRACE_PEER")
     val allowWorkerStop = getEnv("DC03_TRACE_ALLOW_STOP") == "1"
-    val client = if (role == "outbox") HttpClient.create {} else null
+    val client = if (role == "outbox") HttpClient.create {
+        getEnv("DC03_TRACE_HTTP_TIMEOUT_MS")?.toLong()?.let { requestMillis = it }
+    } else null
     val writer = OutboxWriter("outbox-fixture", 1)
     val durable = DurableClient(db, OutboxScope("dc03", "local", "orders"), writer)
     var relay: Job? = null

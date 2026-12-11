@@ -302,7 +302,8 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
                                            "DC03_RESULT_PEER_AUDIT": f"http://127.0.0.1:{relay.server_port}",
                                            "DC03_RESULT_PUSH_TOKEN_LEDGER": evidence_token}
                             | ({"DC03_QUERY_DISPATCH_URL": f"http://127.0.0.1:{relay.server_port}/command/accept"} if dispatch else {})
-                            | ({"DC03_COMMAND_STOP_TOKEN": stop_token} if interrupt == "CANCELLED" else {})):
+                            | ({"DC03_COMMAND_STOP_TOKEN": stop_token} if interrupt == "CANCELLED" else {})
+                            | ({"DC03_COMMAND_HTTP_TIMEOUT_MS": "2500"} if interrupt == "CLIENT_TIMEOUT" else {})):
                 return start(stack, binary, "outbox", uri, send_token, outbox_drain=migrate, outbox_binding=binding,
                              trace={"COMMAND_LOG": "1"})
 
@@ -419,7 +420,8 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
                 expect(src("SELECT query_dispatch FROM nd_result_target;"), claimed)
                 expect(len(wires), 1)
             first_log = wait_for(lambda: attempt_logs(sender), bool, f"command attempt {interrupt}")[0]
-            expect((first_log[0], first_log[1], first_log[3]), ("attempt", interrupt, trace_id))
+            outcome = "TIMEOUT" if interrupt == "CLIENT_TIMEOUT" else interrupt
+            expect((first_log[0], first_log[1], first_log[3]), ("attempt", outcome, trace_id))
             release.set()
             if interrupt == "CANCELLED":
                 sender.kill()
@@ -621,5 +623,6 @@ if __name__ == "__main__":
     verify_dispatch(executable, migrate=True, retention_cutoff=True)
     verify_dispatch(executable, locked_expired=True)
     verify_dispatch(executable, interrupt="TIMEOUT")
+    verify_dispatch(executable, interrupt="CLIENT_TIMEOUT")
     verify_dispatch(executable, interrupt="CANCELLED")
     verify_dispatch(executable, restore=True)

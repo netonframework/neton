@@ -91,9 +91,10 @@ class NetonHttpOutboxTransport(private val client: HttpClient, peers: Map<Outbox
         val started = TimeSource.Monotonic.markNow()
         var outcome = Outcome.ERROR
         try {
-            val receipt = readReceipt(request)
+            var missingReceipt = Outcome.NO_VALID_RESPONSE
+            val receipt = readReceipt(request) { missingReceipt = Outcome.TIMEOUT }
             outcome = when {
-                receipt == null -> Outcome.NO_VALID_RESPONSE
+                receipt == null -> missingReceipt
                 receipt.confirmsHandoff(expected) -> Outcome.MATCHED
                 else -> Outcome.MISMATCHED
             }
@@ -117,8 +118,8 @@ class NetonHttpOutboxTransport(private val client: HttpClient, peers: Map<Outbox
         }
     }
 
-    private suspend fun readReceipt(request: HttpClientRequest): DeliveryReceipt? {
-        val response = client.readDurableHttpBody(request, 8192) { it == 200 || it == 202 } ?: return null
+    private suspend fun readReceipt(request: HttpClientRequest, onTimeout: (() -> Unit)? = null): DeliveryReceipt? {
+        val response = client.readDurableHttpBody(request, 8192, onTimeout) { it == 200 || it == 202 } ?: return null
         return try {
             Json.decodeFromString<DeliveryReceipt>(response.text).takeIf { (response.status == 202) == (it.state == "RECEIVED") }
         } catch (_: IllegalArgumentException) {
