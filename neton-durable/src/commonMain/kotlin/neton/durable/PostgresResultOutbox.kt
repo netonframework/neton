@@ -59,7 +59,8 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
 
     /**
      * Bind one dedicated Async Inbox scope to a trusted sender operation and deadline.
-     * Apply V044 and V045 before enabling this sink. New canonical acceptances reserve capacity and pin the RESULT binding.
+     * Apply V044, V045 and V048 on every writer and standby before enabling this sink.
+     * New canonical acceptances reserve capacity and pin the RESULT binding.
      * If Neton HTTP trace context is enabled, the canonical receipt records its first trace (V037 required).
      * Drain legacy pending work before enabling this sink; unbound receipts cannot be implicitly rebound.
      */
@@ -76,6 +77,8 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
 
         suspend fun reserve(transaction: DbContext, receiptId: String, acceptUntil: Long) {
             require(acceptUntil <= sendUntil) { "Inbox acceptance cannot outlive its RESULT deadline" }
+            if (!transaction.fetchAll("SELECT $resultReservationFence AS installed").single().boolean("installed"))
+                throw ResultOutboxUnavailable()
             reserveAccepted(transaction, acceptUntil)
             check(transaction.execute("""
                 UPDATE nd_async_inbox SET result_operation_id=CAST(:operation AS uuid),result_send_until=:deadline
@@ -441,3 +444,10 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
 private const val resultQueueLimit = 4096L
 private const val resultOutstandingLimit = 256L
 private const val awaitingResultPredicate = "canonical_message_id IS NULL AND result IS NULL AND rejection IS NULL"
+
+internal const val resultReservationFence = """
+    EXISTS(SELECT 1 FROM pg_trigger WHERE tgrelid=to_regclass('nd_async_result_outbox')
+        AND tgname='nd_async_result_reservation_capacity' AND tgenabled IN ('O','A')
+        AND tgtype=7 AND tgqual IS NULL AND NOT tgisinternal
+        AND tgfoid=to_regprocedure('nd_preserve_async_result_reservations()'))
+"""

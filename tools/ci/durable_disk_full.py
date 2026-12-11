@@ -318,7 +318,8 @@ def run_result(binary, mount, tablespace, pg_log, settlement=False, dispatch_sta
             INSERT INTO receipt_gate VALUES (1);
         """)
         if admission or audited:
-            for migration in ("V044__async_inbox_result_binding.sql", "V045__async_inbox_result_terminal_fence.sql"):
+            for migration in ("V044__async_inbox_result_binding.sql", "V045__async_inbox_result_terminal_fence.sql",
+                              "V048__async_result_reservation_capacity.sql"):
                 receiver((ROOT / "neton-durable/sql/postgresql" / migration).read_text())
         if audited:
             receiver((ROOT / "neton-durable/sql/postgresql/V047__async_result_recovery_audit.sql").read_text())

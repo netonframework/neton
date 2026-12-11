@@ -28,6 +28,7 @@ def prepare_inbox(stack, binary, migration_id):
             "V037__callback_inbox_trace.sql",
             "V044__async_inbox_result_binding.sql",
             "V045__async_inbox_result_terminal_fence.sql",
+            "V048__async_result_reservation_capacity.sql",
         ):
             sql((schema / name).read_text())
         sql("CREATE TABLE receipt_gate(id integer PRIMARY KEY); INSERT INTO receipt_gate VALUES (1);")

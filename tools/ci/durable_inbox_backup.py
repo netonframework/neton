@@ -25,7 +25,8 @@ def run(binary):
         token, status_token, push_token = (secrets.token_hex(32) for _ in range(3))
         for migration in ("V032__async_result_outbox.sql", "V033__async_result_failure.sql",
                           "V037__callback_inbox_trace.sql", "V044__async_inbox_result_binding.sql",
-                          "V045__async_inbox_result_terminal_fence.sql", "V047__async_result_recovery_audit.sql"):
+                          "V045__async_inbox_result_terminal_fence.sql", "V047__async_result_recovery_audit.sql",
+                          "V048__async_result_reservation_capacity.sql"):
             source((ROOT / "neton-durable/sql/postgresql" / migration).read_text())
         source("CREATE TABLE receipt_gate(id integer PRIMARY KEY); INSERT INTO receipt_gate VALUES (1);")
         expiry = int(source("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint+600;"))

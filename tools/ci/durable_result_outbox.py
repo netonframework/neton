@@ -22,8 +22,9 @@ from saga_recovery_capacity import process_log
 
 def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callback=False, cancel=False, gate_timeout=False,
         settle_wait=False, pending_reserve=False, send_cutoff=False, client_timeout=False, reserved_sink=False,
-        compete=False, corrupt=None, proof_mode=False):
+        compete=False, corrupt=None, proof_mode=False, mixed=False):
     assert not compete or (reserved_sink and not callback and capacity == 256 and not pending_reserve)
+    assert not mixed or (reserved_sink and not callback and capacity in (256, 4096))
     trace = (callback or reserved_sink) and (migrate or cancel) and not proof_mode
     original_trace_id = "1" * 32
     original_trace = f"00-{original_trace_id}-{'2' * 16}-00" if trace else None
@@ -40,6 +41,7 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
         trace_schema = (ROOT / "neton-durable/sql/postgresql/V037__callback_inbox_trace.sql").read_text()
         binding_schema = (ROOT / "neton-durable/sql/postgresql/V044__async_inbox_result_binding.sql").read_text()
         terminal_fence = (ROOT / "neton-durable/sql/postgresql/V045__async_inbox_result_terminal_fence.sql").read_text()
+        reservation_schema = (ROOT / "neton-durable/sql/postgresql/V048__async_result_reservation_capacity.sql").read_text()
         invalid_schema = (ROOT / "neton-durable/sql/postgresql/V046__async_result_invalid_envelope.sql").read_text()
         audit_schema = (ROOT / "neton-durable/sql/postgresql/V047__async_result_recovery_audit.sql").read_text()
         for sql in ((receiver_sql, target_sql) if migrate else (receiver_sql,)):
@@ -50,6 +52,7 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
         if reserved_sink:
             receiver_sql(binding_schema)
             receiver_sql(terminal_fence)
+            receiver_sql(reservation_schema)
         if corrupt and corrupt != "legacy":
             receiver_sql(invalid_schema)
         if proof_mode:
@@ -245,10 +248,11 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                     RETURNING receipt_id,namespace,tenant,source_id,target_id,accept_until
                 )
                 INSERT INTO nd_async_result_outbox(receipt_id,namespace,tenant,source_id,target_id,
-                    wire,send_until,next_attempt_at)
+                    wire,send_until,next_attempt_at,state)
                 SELECT receipt_id,namespace,tenant,source_id,target_id,'{}',accept_until,
-                       to_timestamp(accept_until) FROM slots;
-            """, slots=capacity - int(pending_reserve or compete))
+                       to_timestamp(accept_until),:'filler_state' FROM slots;
+            """, slots=capacity - int(pending_reserve or compete or mixed),
+                 filler_state="CONFIRMED" if capacity == 4096 else "PENDING")
             if pending_reserve:
                 receiver_sql("""
                     INSERT INTO nd_async_inbox(namespace,tenant,source_id,target_id,message_id,invocation_id,digest,
@@ -256,8 +260,6 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                     VALUES ('dc03','local','orders','ledger','fixture-reservation','fixture-reservation',
                         repeat('a',64),:'expiry','fixture',gen_random_uuid(),clock_timestamp()+interval '1 hour');
                 """, expiry=expiry)
-            if capacity == 4096:
-                receiver_sql("UPDATE nd_async_result_outbox SET state='CONFIRMED';")
             receiver_sql("""
                 CREATE SEQUENCE capacity_business_attempt;
                 CREATE FUNCTION witness_capacity_attempt() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -278,11 +280,66 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                 CREATE TRIGGER fixture_result_send_cutoff BEFORE INSERT ON nd_async_result_outbox
                     FOR EACH ROW EXECUTE FUNCTION fixture_result_send_cutoff();
             """)
-        receiver, port = boot()
         accept_path = "/command/accept" if callback else "/async/accept"
         wire = (dict(identity=identity, operationType="credit", schemaVersion=1, acceptUntil=expiry, payload="7",
                      kind="COMMAND", replyMode="CALLBACK", callbackOperationId=operation)
                 if callback else dict(identity=identity, amount=7, expiresAt=expiry))
+        if mixed:
+            unbound = dict(identity, invocationId="unbound-result", messageId="unbound-result")
+            status, second = request(sender, "/outbox/results/register", json.dumps(dict(
+                key="unbound-result", retentionUntil=expiry + 600,
+                targets=[dict(identity=unbound, acceptUntil=expiry)])), token)
+            expect(status, 200)
+            legacy_wire = json.dumps(dict(wire, identity=unbound))
+            with _hold_fixture_lock(receiver_sql, "SELECT pg_backend_pid() FROM receipt_gate FOR UPDATE;",
+                                    "bound acceptance before dispatch"):
+                receiver, port = boot()
+                status, accepted = request(port, accept_path, json.dumps(wire), token)
+                expect(status, 202)
+                reserved_id = json.loads(accepted)["receiptId"]
+                receiver_sql("""
+                    UPDATE nd_async_inbox SET owner_token=gen_random_uuid(),owner_until=clock_timestamp()+interval '1 hour'
+                    WHERE receipt_id=:'id';
+                """, id=reserved_id)
+            stop(receiver)
+            legacy, port = boot(legacy_sink=True, operation_pin=second.decode())
+            status, accepted = request(port, accept_path, legacy_wire, token)
+            expect(status, 202)
+            legacy_id = json.loads(accepted)["receiptId"]
+            wait_for(lambda: process_log(legacy.pid), lambda log: "ASYNC_INBOX_WORKER_PAUSED" in log,
+                     "legacy business transaction rejected by reserved capacity")
+            expect(receiver_sql("SELECT count(*) FROM nd_async_result_outbox;"), str(capacity - 1))
+            expect(receiver_sql("SELECT balance,applies FROM ledger;"), "0|0")
+            expect(request(port, "/async/result", legacy_wire, token), (202, accepted))
+            expect(len(wires), 0)
+            stop(legacy)
+            receiver_sql("""
+                UPDATE nd_async_inbox SET owner_token=gen_random_uuid(),owner_until=clock_timestamp()+interval '1 hour'
+                WHERE receipt_id=:'id';
+            """, id=legacy_id)
+            receiver_sql("UPDATE nd_async_inbox SET owner_token=NULL,owner_until=NULL WHERE receipt_id=:'id';",
+                         id=reserved_id)
+            receiver, _ = boot()
+            expect(json.loads(next_wire())["receipt"]["receiptId"], reserved_id)
+            wait_for(lambda: receiver_sql("SELECT state FROM nd_async_result_outbox WHERE receipt_id=:'id';", id=reserved_id),
+                     lambda state: state == "CONFIRMED", "reserved RESULT must complete using its own slot")
+            expect(receiver_sql("SELECT balance,applies FROM ledger;"), "7|1")
+            stop(receiver)
+            if capacity == 4096:
+                receiver_sql("DELETE FROM nd_async_result_outbox WHERE receipt_id=(SELECT receipt_id FROM nd_async_inbox "
+                             "WHERE message_id='fixture-1') AND state='CONFIRMED';")
+            receiver_sql("UPDATE nd_async_inbox SET owner_token=NULL,owner_until=NULL WHERE receipt_id=:'id';", id=legacy_id)
+            _, port = boot(legacy_sink=True, operation_pin=second.decode())
+            expect(json.loads(next_wire())["receipt"]["receiptId"], legacy_id)
+            wait_for(lambda: receiver_sql("SELECT state FROM nd_async_result_outbox WHERE receipt_id=:'id';", id=legacy_id),
+                     lambda state: state == "CONFIRMED", "legacy RESULT resumes once space is available")
+            expect(request(port, "/async/result", legacy_wire, token)[0], 200)
+            expect(receiver_sql("SELECT balance,applies FROM ledger;"), "14|2")
+            expect(sender_sql("SELECT count(*) FROM nd_remote_result WHERE state='SUCCEEDED';"), "2")
+            expect(len(wires), 2)
+            print(f"DC-18 RESULT mixed producer PASS ({capacity} rows): legacy worker cannot consume the bound slot")
+            return
+        receiver, port = boot()
         if compete:
             other_id = dict(identity, messageId="result-competitor", invocationId="result-competitor")
             second_status, second_operation = request(sender, "/outbox/results/register", json.dumps(dict(
@@ -622,7 +679,7 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
             stop(active)
             stop(sender_process)
             if migrate:
-                for schema in (failure_schema, trace_schema, binding_schema, terminal_fence):
+                for schema in (failure_schema, trace_schema, binding_schema, terminal_fence, reservation_schema):
                     target_sql(schema)
                 cutover("prepare", schema_conflict=True)
                 expect(target_sql("SELECT count(*) FROM nd_async_inbox;"), "0")
@@ -677,7 +734,7 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                          lambda n: n == 1, "source announces quarantined result once")
                 stop(restarted_process)
                 expect(len(wires), 1)
-                for schema in (failure_schema, trace_schema, binding_schema, terminal_fence):
+                for schema in (failure_schema, trace_schema, binding_schema, terminal_fence, reservation_schema):
                     target_sql(schema)
                 cutover("prepare", schema_conflict=True)
                 expect(target_sql("SELECT count(*) FROM nd_async_inbox;"), "0")
@@ -819,6 +876,11 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                 expect(target_sql("SELECT count(*) FROM nd_migration_batch;"), "0")
                 expect(target_sql("SELECT cursor_pos FROM nd_migration_control;"), "0")
                 target_sql(terminal_fence)
+                cutover("prepare", schema_conflict=True)
+                expect(target_sql("SELECT count(*) FROM nd_async_inbox;"), "0")
+                expect(target_sql("SELECT count(*) FROM nd_migration_batch;"), "0")
+                expect(target_sql("SELECT cursor_pos FROM nd_migration_control;"), "0")
+                target_sql(reservation_schema)
             cutover("prepare")
             expect(target_sql("SELECT state,attempts,lease_token IS NULL,last_failure FROM nd_async_result_outbox;"),
                    "PENDING|1|t|UNCONFIRMED")
@@ -973,6 +1035,8 @@ if __name__ == "__main__":
     run(binary, capacity=256, reserved_sink=True, pending_reserve=True)
     run(binary, capacity=4096, reserved_sink=True)
     run(binary, capacity=256, reserved_sink=True, compete=True)
+    run(binary, capacity=256, reserved_sink=True, mixed=True)
+    run(binary, capacity=4096, reserved_sink=True, mixed=True)
     run(binary, gate_timeout=True)
     run(binary, settle_wait=True)
     run(binary, send_cutoff=True)

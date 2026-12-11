@@ -8,7 +8,9 @@ internal object InboxSnapshot {
     private const val maxBytes = 3_200_000
 
     private class Shape(profile: InboxProfile, val returns: Boolean, val traced: Boolean, val bound: Boolean = false,
-        val resultFence: Boolean = false, val invalidFailure: Boolean = false, val recoveryAudit: Boolean = false) {
+        val resultFence: Boolean = false, val invalidFailure: Boolean = false, val recoveryAudit: Boolean = false,
+        val reservationFence: Boolean = false) {
+        val canImportBinding = bound && returns && resultFence && reservationFence
         private val async = profile == InboxProfile.ASYNC
         val table = if (async) "nd_async_inbox" else "nd_dc03_inbox"
         val other = if (async) "nd_dc03_inbox" else "nd_async_inbox"
@@ -106,7 +108,7 @@ internal object InboxSnapshot {
         val shape = shape(db, move)
         if (count(db, move, shape.table) != page.cursor) throw MigrationBatchConflict()
         val args = move.scope.params() + ("rows" to page.rows)
-        val canImportBinding = shape.bound && shape.returns && shape.resultFence
+        val canImportBinding = shape.canImportBinding
         if ((!shape.traced || !canImportBinding) && db.fetchAll("""
             SELECT 1 FROM jsonb_array_elements(CAST(CAST(:rows AS text) AS jsonb)) AS x(doc)
             WHERE (NOT :traced AND (jsonb_exists(doc,'receiver_trace_id') OR jsonb_exists(doc,'receiver_parent_span_id')))
@@ -167,7 +169,7 @@ internal object InboxSnapshot {
 
     private suspend fun requireBoundResults(db: DbContext, move: InboxMove, shape: Shape) {
         if (!shape.bound) return
-        val inconsistent = if (!shape.resultFence || !shape.returns) "TRUE" else """
+        val inconsistent = if (!shape.canImportBinding) "TRUE" else """
             (i.result IS NOT NULL OR i.rejection IS NOT NULL) AND NOT EXISTS (
                 SELECT 1 FROM nd_async_result_outbox q WHERE q.receipt_id=i.receipt_id AND $resultScopeMatch
                   AND ((q.state='NEEDS_ATTENTION' AND to_jsonb(q)->>'last_failure'='INVALID_ENVELOPE')
@@ -195,10 +197,12 @@ internal object InboxSnapshot {
                    EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid=to_regclass('nd_async_result_outbox')
                        AND conname='nd_async_result_outbox_failure_kind') AS invalid_failure,
                    EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('nd_async_result_outbox')
-                       AND attname='recovery_audit' AND NOT attisdropped) AS recovery_audit
+                       AND attname='recovery_audit' AND NOT attisdropped) AS recovery_audit,
+                   $resultReservationFence AS reservation_fence
         """.trimIndent()).single()
         return Shape(move.profile, schema.boolean("delivery"), schema.boolean("traced"), schema.boolean("bound"),
-            schema.boolean("result_fence"), schema.boolean("invalid_failure"), schema.boolean("recovery_audit"))
+            schema.boolean("result_fence"), schema.boolean("invalid_failure"), schema.boolean("recovery_audit"),
+            schema.boolean("reservation_fence"))
     }
 
     private const val resultScopeMatch = "q.namespace=i.namespace AND q.tenant=i.tenant AND q.source_id=i.source_id AND q.target_id=i.target_id"
