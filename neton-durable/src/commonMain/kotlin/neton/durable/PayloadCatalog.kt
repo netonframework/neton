@@ -1,6 +1,7 @@
 package neton.durable
 
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.CancellationException
 import neton.core.annotations.InternalNetonApi
 import neton.database.adapter.sqlx.isPostgresLockUnavailable
 import neton.database.api.DbContext
@@ -23,6 +24,7 @@ fun interface PayloadUploadClosureVerifier {
 }
 
 private const val PAYLOAD_CLEANUP_BUDGET = 100
+private const val EXTERNAL_PROOF_TIMEOUT_MILLIS = 10_000L
 class PayloadUploadUnavailable : IllegalStateException("Payload upload admission paused")
 class PayloadLeaseExpired : IllegalStateException("Payload read lease expired")
 enum class PayloadIntegrityProblem { MISSING, DIGEST_MISMATCH }
@@ -182,7 +184,7 @@ class PayloadCatalog private constructor(
 
     suspend fun closeExternalUpload(owner: String, upload: PayloadUpload): Boolean = closeDirect(owner, upload)
 
-    private suspend fun closeDirect(owner: String?, upload: PayloadUpload): Boolean {
+    private suspend fun closeDirect(owner: String?, upload: PayloadUpload, onVerifierFailure: (() -> Unit)? = null): Boolean {
         outsideTransaction()
         val verifier = externalClosureVerifier ?: return false
         val params = directParams(owner, upload)
@@ -195,11 +197,51 @@ class PayloadCatalog private constructor(
             "EXTERNAL_CLAIMED" -> Unit
             else -> return false
         }
-        if (withTimeoutOrNull(10_000) { verifier.verifyClosed(tenant, upload) } != true) return false
+        val proof = try {
+            withTimeoutOrNull(EXTERNAL_PROOF_TIMEOUT_MILLIS) { verifier.verifyClosed(tenant, upload) }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            if (onVerifierFailure == null) throw error
+            reportWorkerFailure(onVerifierFailure)
+            return false
+        }
+        if (proof == null && onVerifierFailure != null) reportWorkerFailure(onVerifierFailure)
+        if (proof != true) return false
         return updateCurrentUpload(params, """
             UPDATE nd_payload SET upload_phase='EXTERNAL_CLOSED',next_cleanup_at=clock_timestamp()
             WHERE $scope AND upload_phase='EXTERNAL_CLAIMED'
         """.trimIndent(), lockPredicate = scope) || phase() == "EXTERNAL_CLOSED"
+    }
+
+    /** Trusted janitor for this catalog's direct upload profile. Each probe must be safe to retry.
+     * Reserve its next attempt before I/O; an unproved upload keeps its cleanup obligation.
+     * Proven uploads become eligible for the ordinary [cleanupBatch] without a client callback.
+     */
+    suspend fun reconcileExpiredExternalUploads(limit: Int, retryMillis: Long, onVerifierFailure: () -> Unit = {}): Int {
+        outsideTransaction()
+        checkNotNull(externalClosureVerifier) { "External uploads require a deployment closure verifier" }
+        require(limit in 1..100 && retryMillis in 100..60_000)
+        var closed = 0
+        repeat(limit) {
+            val candidate = storageTransaction {
+                execute("SET LOCAL statement_timeout='5s'")
+                fetchAll("""
+                    WITH due AS (
+                        SELECT object_key FROM nd_payload WHERE tenant=:tenant AND $migrationRestoreOpen
+                          AND $unboundUpload AND upload_phase='EXTERNAL_CLAIMED' AND state='UPLOADING'
+                          AND upload_until<=clock_timestamp() AND next_cleanup_at<=clock_timestamp()
+                        ORDER BY next_cleanup_at,object_key LIMIT 1 FOR UPDATE SKIP LOCKED
+                    ) UPDATE nd_payload SET next_cleanup_at=clock_timestamp()+CAST(:delay AS bigint)*interval '1 millisecond'
+                    FROM due WHERE nd_payload.tenant=:tenant AND nd_payload.object_key=due.object_key
+                    RETURNING nd_payload.object_key::text AS key,upload_token::text AS token,$directOwner AS owner
+                """.trimIndent(), mapOf("tenant" to tenant, "delay" to retryMillis + EXTERNAL_PROOF_TIMEOUT_MILLIS)).singleOrNull()
+            } ?: return closed
+            val upload = PayloadUpload(candidate.string("key"), candidate.string("token"))
+            val owner = candidate.stringOrNull("owner")
+            if (closeDirect(owner, upload, onVerifierFailure)) closed++
+        }
+        return closed
     }
 
     /**

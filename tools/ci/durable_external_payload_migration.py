@@ -526,10 +526,10 @@ def run_direct_http_closure(binary):
         tenant = "payload-external-proof"
         auth = secrets.token_hex(32)
 
-        def boot():
+        def boot(auto=False):
             access, secret = store.credentials
             config = dict(ENDPOINT=f"http://127.0.0.1:{store.port}", BUCKET="neton-payload-proof",
-                          ACCESS=access, SECRET=secret, DIRECT="1", DIRECT_TENANT=tenant)
+                          ACCESS=access, SECRET=secret, DIRECT="1", DIRECT_TENANT=tenant, AUTO=str(int(auto)))
             return start(stack, binary, "payload", uri, auth, payload=config)
 
         def call(op, body="", credential=auth):
@@ -548,7 +548,17 @@ def run_direct_http_closure(binary):
         fresh_key, fresh_token = fresh.split("|")
         expect(call("claim", fresh), (200, b"CLAIMED"))
         expect(store.call("put", tenant, fresh_key, fresh_token), "stored")
+        status, body = call("begin")
+        expect(status, 200)
+        unproved = body.decode()
+        unproved_key, unproved_token = unproved.split("|")
+        expect(call("claim", unproved), (200, b"CLAIMED"))
+        expect(store.call("put", tenant, unproved_key, unproved_token), "stored")
         sql("UPDATE nd_payload SET upload_until=now(),retain_until=now() WHERE object_key=:'key';", key=key)
+        sql("""
+            UPDATE nd_payload SET upload_until=now(),retain_until=now(),next_cleanup_at='-infinity' WHERE object_key=:'unproved';
+            UPDATE nd_payload SET next_cleanup_at=now() WHERE object_key=:'key';
+        """, unproved=unproved_key, key=key)
         expect(store.call("put", tenant, key, token), "stored")
         expect(call("close", handle), (409, b"REFUSED"))
         expect(call("collect", key), (409, b"REFUSED"))
@@ -557,18 +567,31 @@ def run_direct_http_closure(binary):
         expect(live.wait(timeout=10), -signal.SIGKILL)
 
         expect(store.call("rotate"), "rotated")
-        _, port = boot()
+        _, port = boot(auto=True)
         expect(call("close", handle), (409, b"REFUSED"))
+        row = "SELECT upload_phase,cleanup_final FROM nd_payload WHERE object_key=:'key';"
+        deadline = time.monotonic() + 10
+        while sql("SELECT next_cleanup_at>clock_timestamp() FROM nd_payload WHERE object_key=:'key';", key=key) != "t":
+            assert time.monotonic() < deadline, "restarted worker did not reserve a closure probe"
+            time.sleep(.05)
+        expect(sql(row, key=key), "EXTERNAL_CLAIMED|f")
+        expect(sql("SELECT next_cleanup_at>clock_timestamp() FROM nd_payload WHERE object_key=:'key';", key=unproved_key), "t")
+        expect(call("collect", key), (409, b"REFUSED"))
+        expect(store.call("exists", key), "present")
         for object_key, upload_token in ((key, token), (fresh_key, fresh_token)):
             expect(store.call("verify", tenant, object_key, upload_token), "closed")
             sql("INSERT INTO fixture_external_closure VALUES (:'tenant',:'key',:'token');",
                 tenant=tenant, key=object_key, token=upload_token)
-        expect(call("close", handle), (200, b"CLOSED"))
-        expect(call("stage", handle), (409, b"REFUSED"))
         expect(call("attach", handle), (409, b"REFUSED"))
-        expect(call("collect", key), (200, b"COLLECTED"))
+        deadline = time.monotonic() + 20
+        while sql(row, key=key) != "EXTERNAL_CLOSED|t":
+            assert time.monotonic() < deadline, "restarted worker did not close and reclaim the proved upload"
+            time.sleep(.05)
+        expect(call("close", handle), (200, b"CLOSED"))
         expect(call("collect", key), (200, b"COLLECTED"))
         expect(store.call("exists", key), "missing")
+        expect(sql(row, key=unproved_key), "EXTERNAL_CLAIMED|f")
+        expect(store.call("exists", unproved_key), "present")
         expect(sql("SELECT state, cleanup_final FROM nd_payload WHERE object_key=:'key';", key=key), "DELETED|t")
         expect(sql("SELECT count(*) FROM nd_payload_ref WHERE object_key=:'key';", key=key), "0")
         expect(call("close", fresh), (200, b"CLOSED"))

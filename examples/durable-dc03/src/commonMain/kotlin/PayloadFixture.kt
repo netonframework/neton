@@ -112,7 +112,10 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
             if (auto) onStart {
                 worker = CoroutineScope(Dispatchers.Default).launch {
                     while (isActive) {
-                        try { catalog.cleanupBatch(1, 500, ::delete) }
+                        try {
+                            direct?.reconcileExpiredExternalUploads(1, 500) { println("PAYLOAD_EXTERNAL_PROOF_FAILED") }
+                            (direct ?: catalog).cleanupBatch(1, 500, ::delete)
+                        }
                         catch (error: CancellationException) { throw error }
                         catch (_: DurableStoragePaused) { println("PAYLOAD_COLLECTION_STORAGE_PAUSED reason=DISK_FULL") }
                         catch (error: Exception) { println("Payload sweep failed: ${error::class.simpleName}") }
