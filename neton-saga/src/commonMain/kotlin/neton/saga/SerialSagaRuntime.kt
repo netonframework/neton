@@ -162,6 +162,8 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
     private suspend fun DbContext.recordDrainResult(saga: Checkpoint, row: Invocation, result: SagaStepResult): SagaResultDisposition {
         if (row.result != null) return if (row.result == result) SagaResultDisposition.DUPLICATE else SagaResultDisposition.CONFLICT
         if (saga.current != row.intent.ref.invocationId || row.attempt == 0 || row.abandoned) return SagaResultDisposition.NOT_MATCHED
+        if (saga.state == SerialSagaState.NEEDS_ATTENTION && saga.attention !in setOf("DEADLINE", "ATTEMPTS_EXHAUSTED"))
+            return SagaResultDisposition.RETRY_AUTHORITY
         val body = boundedJson(SagaStepResult.serializer(), result) ?: return SagaResultDisposition.INVALID
         val action = action(definition(saga), row) ?: return SagaResultDisposition.DEFINITION_UNAVAILABLE
         if (result.schemaVersion != row.intent.resultSchemaVersion || planned { action.resultSchema.accepts(result.payload) } != true)
@@ -354,7 +356,11 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
     private suspend fun DbContext.claim(drainPendingOnly: Boolean): Work? {
         val capacity = serialCapacityGate
         val lanes = capacity?.availableWorkerLanes()
-        val evidenceEligible = if (writerEpoch == 0L) "" else "OR (i.attempt>0 AND to_jsonb(i)->>'drain_result_json' IS NOT NULL)"
+        val recordedEvidence = "i.attempt>0 AND to_jsonb(i)->>'drain_result_json' IS NOT NULL"
+        val evidenceEligible = if (writerEpoch == 0L) "" else "OR ($recordedEvidence)"
+        val attentionEligible = if (writerEpoch == 0L) "" else """
+            OR (s.state='NEEDS_ATTENTION' AND s.attention_reason IN ('DEADLINE','ATTEMPTS_EXHAUSTED') AND $recordedEvidence)
+        """.trimIndent()
         val eligibility = if (lanes == null) "" else """
             AND (i.deadline_ms <= floor(extract(epoch FROM statement_timestamp())*1000)::bigint OR i.attempt >= i.attempt_limit
                  OR CASE WHEN i.attempt>0 THEN :resultLane
@@ -371,7 +377,7 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
         val saga = fetchAll("""
             $CHECKPOINT
             JOIN ns_serial_saga_intent i ON i.invocation_id=s.current_invocation
-            WHERE $SCOPE AND s.state IN ('WAITING','COMPENSATING')
+            WHERE $SCOPE AND (s.state IN ('WAITING','COMPENSATING') $attentionEligible)
               AND i.result_json IS NULL AND NOT i.abandoned
               AND i.due_ms <= floor(extract(epoch FROM statement_timestamp())*1000)::bigint
               $eligibility
@@ -388,6 +394,7 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
             check(applied == SagaResultDisposition.APPLIED || applied == SagaResultDisposition.DEFINITION_UNAVAILABLE)
             return Work.Advanced
         }
+        if (saga.state == SerialSagaState.NEEDS_ATTENTION) return null
         val forward = pending.intent.ref.direction == SagaStepDirection.FORWARD
         if (action(definition(saga), pending) == null) {
             if (pending.attempt == 0) releasePending(pending)

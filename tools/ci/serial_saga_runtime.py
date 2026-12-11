@@ -38,7 +38,9 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
     assert not dependencies or migrate
     assert not timer_dependency or dependencies
     assert not late_drain or (migrate and not dependencies)
-    assert late_drain in (None, "evidence-first", "freeze-first")
+    assert late_drain in (None, "evidence-first", "freeze-first", "attention-evidence", "attention-freeze-first")
+    evidence_first = late_drain in ("evidence-first", "attention-evidence")
+    attention_evidence = late_drain in ("attention-evidence", "attention-freeze-first")
     members = sorted(dependencies, key=lambda entry: entry[0]["plan"]["sourceResource"])
     with ExitStack() as stack:
         token = secrets.token_hex(32)
@@ -631,6 +633,13 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             expect(call("result", conflicting_reserve), (409, b"CONFLICT"))
             expect(coordinator("SELECT conflicting_result_seen,succeeded FROM ns_serial_saga_intent WHERE operation='reserve';"),
                    "t|t")
+            if attention_evidence:
+                coordinator("""
+                    UPDATE ns_serial_saga_intent SET deadline_ms=0,due_ms=0,lease_until_ms=NULL WHERE operation='capture';
+                """)
+                progress()
+                expect(call("status", saga), (200, b"NEEDS_ATTENTION|1|capture"))
+                expect(coordinator("SELECT attention_reason FROM ns_serial_saga;"), "DEADLINE")
             plan = json.dumps({"migrationId": members[0][0]["plan"]["migration"] if members else "serial-move",
                                "scope": {"namespace": "serial-fixture", "tenant": "local", "caller": "checkout"},
                                "source": source_endpoint, "target": target_endpoint, "legacyCommandScopes": ["checkout"],
@@ -685,7 +694,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                         RETURN NEW;
                     END $$;
                 """)
-                if late_drain == "evidence-first":
+                if evidence_first:
                     coordinator("""
                         CREATE CONSTRAINT TRIGGER hold_serial_drain_evidence AFTER UPDATE ON ns_serial_saga_intent
                         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.drain_result_json IS NOT NULL)
@@ -699,7 +708,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 barrier = "LOCK TABLE fixture_serial_drain_commit IN EXCLUSIVE MODE; SELECT pg_backend_pid();"
                 with ThreadPoolExecutor(max_workers=1) as pool:
                     with _hold_fixture_lock(coordinator, barrier, "serial Saga drain commit") as blocked:
-                        if late_drain == "evidence-first":
+                        if evidence_first:
                             first_result = pool.submit(call, "result", capture_wire)
                             blocked(1)
                             expect(call("move-freeze", plan, operator), (503, b"MAINTENANCE_BUSY"))
@@ -710,7 +719,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                         expect(coordinator("SELECT phase FROM ns_serial_saga_cutover;"), "DRAINING")
                         expect(coordinator("SELECT drain_result_json IS NULL FROM ns_serial_saga_intent WHERE operation='capture';"), "t")
                     reply = first_result.result(timeout=8)
-                if late_drain == "evidence-first":
+                if evidence_first:
                     expect(reply, (200, b"RECORDED"))
                     expect(call("result", capture_wire), (200, b"DUPLICATE"))
                     wire = json.dumps(dict(capture, result=dict(capture["result"], succeeded=False)))
@@ -719,12 +728,12 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                     expect(reply[0], 200)
                     expect(call("move-retirement", plan, operator), reply)
                 expect(coordinator(state), before)
-                staged = "t|t" if late_drain == "evidence-first" else "t|f"
+                staged = "t|t" if evidence_first else "t|f"
                 expect(coordinator("SELECT result_json IS NULL,drain_result_json IS NOT NULL FROM ns_serial_saga_intent WHERE operation='capture';"), staged)
                 expect(call("tick"), (200, b"IDLE"))
                 kill(proc)
                 proc, port = boot()
-                expect(call("result", capture_wire), (200, b"DUPLICATE") if late_drain == "evidence-first"
+                expect(call("result", capture_wire), (200, b"DUPLICATE") if evidence_first
                        else (503, b"RETRY_AUTHORITY"))
             expect(call("move-freeze", plan, operator)[0], 200)
             print("DC-49 serial Saga maintenance PASS: busy scope returns without changing phase; original plan retries")
@@ -781,7 +790,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             expect(target("SELECT count(*) FROM ns_serial_saga;"), "0")
             expect(target("SELECT count(*) FROM ns_serial_saga_cutover WHERE phase='ACTIVE';"), "0")
             target((ROOT / "neton-saga/sql/postgresql/V017__serial_saga_trace.sql").read_text())
-            if late_drain == "evidence-first":
+            if evidence_first:
                 target("ALTER TABLE ns_serial_saga_intent DROP COLUMN drain_result_json;")
                 expect(request(target_port, "/serial/move-activate", plan, operator)[0], 500)
                 expect(target("SELECT phase FROM ns_serial_saga_cutover;"), "STANDBY")
@@ -838,15 +847,17 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             expect(coordinator("SELECT conflicting_result_seen,succeeded FROM ns_serial_saga_intent WHERE operation='reserve';"),
                    "t|t")
             if late_drain:
-                expect(call("status", saga), (200, b"WAITING|1|capture"))
+                expect(call("status", saga), (200, b"NEEDS_ATTENTION|1|capture" if attention_evidence else b"WAITING|1|capture"))
                 expect(coordinator("SELECT result_json IS NULL,drain_result_json IS NOT NULL FROM ns_serial_saga_intent WHERE operation='capture';"), staged)
                 traffic_before = traffic.copy()
-                if late_drain == "evidence-first":
+                if evidence_first:
                     progress()
                 else:
+                    if attention_evidence:
+                        expect(call("tick"), (200, b"IDLE"))
                     expect(call("result", capture_wire), (200, b"APPLIED"))
                 expect(traffic, traffic_before)
-                expect(call("status", saga), (200, b"WAITING|1|reject-shipment"))
+                expect(call("status", saga), (200, b"COMPENSATING|1|refund" if attention_evidence else b"WAITING|1|reject-shipment"))
                 expect(call("result", capture_wire), (200, b"DUPLICATE"))
                 expect(coordinator("SELECT attempt,succeeded,drain_result_json IS NULL FROM ns_serial_saga_intent WHERE operation='capture';"), "1|t|t")
                 expect(payment("SELECT count(*) FROM serial_fixture_effect WHERE operation='capture';"), "1")
@@ -1153,7 +1164,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
     if args.drain_evidence_only:
-        for order in ("evidence-first", "freeze-first"):
+        for order in ("evidence-first", "freeze-first", "attention-evidence", "attention-freeze-first"):
             run(binary, migrate=True, late_drain=order)
         raise SystemExit(0)
     run(binary)
