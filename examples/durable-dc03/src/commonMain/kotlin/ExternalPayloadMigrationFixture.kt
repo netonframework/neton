@@ -50,6 +50,7 @@ internal class ExternalPayloadMigrationFixture(private val db: DbContext, source
                 }
             }
             require(size == limit)
+            db.execute("INSERT INTO fixture_verified_get(object_key) VALUES (CAST(:key AS uuid))", mapOf("key" to key))
             db.fetchAll("SELECT id FROM payload_renew_gate WHERE id=1 FOR UPDATE")
             bytes
         }, sha256 = ::digest) else null

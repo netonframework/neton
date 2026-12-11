@@ -20,7 +20,7 @@ def run(binary, exhaust=None, with_saga=False):
     assert not (exhaust and with_saga)
     with ExitStack() as stack:
         source, source_exists, rotate = minio(stack, credential_rotation=True)
-        target, target_exists = minio(stack)
+        target, target_exists, overwrite_target = minio(stack, fault_writer=True)
         source_uri, source_sql = stack.enter_context(database("payload"))
         target_uri, target_sql = stack.enter_context(database("migration"))
         migrations = ROOT / "neton-durable/sql/postgresql"
@@ -302,7 +302,7 @@ def run(binary, exhaust=None, with_saga=False):
         expect(target_sql("SELECT receipt_id,retirement_id FROM nd_migration_activation;"), f"{activation}|{retirement}")
         expect(target_sql("SELECT phase FROM nd_migration_control;"), "ACTIVATED")
         stop(proc)
-        _, port = service()
+        proc, port = service()
         verify_store = None
         expect(ok(endpoint("activate"), "controller"), activation)
         expect(len(verified), before + 1)
@@ -345,6 +345,23 @@ def run(binary, exhaust=None, with_saga=False):
         print("DC-29/DC-35 payload authority PASS: original batch and slot read only from the active target")
         print("DC-35/DC-43 payload authority revocation PASS: bytes and existence withheld; reader released")
         print("DC-41 joint activation PASS: old MinIO credentials rejected; rollback and restart retain one target activation")
+        if exhaust is None:
+            gets = "SELECT count(*) FROM fixture_verified_get;"
+            before_bad = int(target_sql(gets))
+            overwrite_target(target_key, b"x" * len(value))
+            expect(lookup(), (503, b"UNKNOWN"))
+            expect(target_sql("SELECT integrity_problem FROM nd_payload WHERE object_key=:'key';", key=target_key),
+                   "DIGEST_MISMATCH")
+            expect(int(target_sql(gets)), before_bad + 1)
+            stop(proc)
+            proc, port = service()
+            overwrite_target(target_key, value.encode())
+            expect(lookup(), (503, b"UNKNOWN"))
+            expect(int(target_sql(gets)), before_bad + 1)
+            expect(target_sql("SELECT count(*) FROM nd_payload_reader;"), "0")
+            expect(target_sql("SELECT count(*) FROM nd_payload_ref WHERE object_key=:'key';", key=target_key), "1")
+            expect(target_exists(target_key), True)
+            print("DC-19 payload authority integrity PASS: corrupted bytes quarantine the original target without repeat GET")
         if with_saga:
             print("DC-39/DC-41 serial Saga + payload PASS: original dependency receipt gates recovery, with no duplicate effect")
 

@@ -55,7 +55,12 @@ class ExternalPayloadAuthorityRead(
                 lease.checkLive()
                 val result = readTarget(key, bound.size, lease)
                 lease.checkLive()
-                if (result.size != bound.size || sha256(result) != bound.digest) throw MigrationBatchConflict()
+                checkAccess()
+                if (result.size != bound.size || sha256(result) != bound.digest) {
+                    if (binding(activation, batchId, slot) != bound) throw MigrationBatchConflict()
+                    checkAccess()
+                    throw PayloadIntegrityFailure(PayloadIntegrityProblem.DIGEST_MISMATCH)
+                }
                 result
             }
             checkAccess()

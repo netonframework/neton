@@ -153,9 +153,6 @@ internal suspend fun verifyExternalPayloadAuthority(source: DbContext, target: D
     sourceAvailable = false
     check(restarted.originalSlot() == AuthorityLookup.Unknown && gets == 1)
     sourceAvailable = true
-    corrupt = true
-    check(restarted.originalSlot() == AuthorityLookup.Unknown && gets == 2)
-    corrupt = false
     coroutineScope {
         val entered = CompletableDeferred<Unit>()
         val resume = CompletableDeferred<Unit>()
@@ -172,6 +169,11 @@ internal suspend fun verifyExternalPayloadAuthority(source: DbContext, target: D
             readBarrier = null
         }
     }
+    check(gets == 2)
+    corrupt = true
+    check(restarted.originalSlot() == AuthorityLookup.Unknown && gets == 3)
+    corrupt = false
+    check(route().originalSlot() == AuthorityLookup.Unknown && gets == 3)
     check(target.transaction {
         PayloadCatalog(this, tenant).detach(committed.bindings.single().objectKey, "neton-migration:${committed.receiptId}")
     })
