@@ -25,10 +25,10 @@ import neton.durable.ResultDeliverySummary
 import neton.durable.SenderResultPush
 
 /** Control the real HTTP fixture's existing Inbox and queue; never rewrite its business data. */
-internal suspend fun resultInboxCutover(source: DbContext, target: DbContext, activate: Boolean) {
+internal suspend fun resultInboxCutover(source: DbContext, target: DbContext, activate: Boolean, migrationId: String? = null) {
     val scope = InboxScope("dc03", "local", "orders", "ledger")
     val incarnation = "e213037c-4599-4f31-9dae-1a1ec4a26d0c"
-    val move = InboxMove(scope, InboxProfile.ASYNC, "result-http-cutover", "result-source", 1,
+    val move = InboxMove(scope, InboxProfile.ASYNC, migrationId ?: "result-http-cutover", "result-source", 1,
         "result-target", 2, incarnation)
     val from = InboxMigration(source, move.sourceResource, move.sourceEpoch)
     val to = InboxMigration(target, move.targetResource, move.targetEpoch, incarnation)

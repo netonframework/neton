@@ -117,7 +117,8 @@ fun main(args: Array<String>) {
                         "--verify-timer-migration" -> verifyTimerMigration(from, to)
                         "--verify-inbox-authority" -> verifyInboxAuthority(from, to)
                         "--prepare-result-cutover", "--activate-result-cutover" ->
-                            resultInboxCutover(from, to, activate = args[0] == "--activate-result-cutover")
+                            resultInboxCutover(from, to, activate = args[0] == "--activate-result-cutover",
+                                migrationId = getEnv("DC03_RESULT_MIGRATION_ID"))
                         "--verify-payload-authority" -> {
                             val storeClient = HttpClient.create { }
                             fun storage(prefix: String) = StorageOperatorFactory.create(

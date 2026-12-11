@@ -273,6 +273,7 @@ def run(binary, exhaust=None, with_saga=False):
         before = len(verified)
         if with_saga:
             from serial_saga_runtime import run as serial_saga
+            from saga_joint_inbox import prepare_inbox
             member = verified[-1]["second"]
             corrupt_next = False
 
@@ -294,7 +295,13 @@ def run(binary, exhaust=None, with_saga=False):
                 verify_store = None
                 corrupt_next = True
 
-            serial_saga(binary, migrate=True, dependency=(member, read_dependency, activate_dependency))
+            inbox_member, read_inbox, activate_inbox, verify_inbox = prepare_inbox(
+                stack, binary, member["plan"]["migration"])
+            serial_saga(binary, migrate=True, dependencies=(
+                (member, read_dependency, activate_dependency),
+                (inbox_member, read_inbox, activate_inbox),
+            ))
+            verify_inbox()
             activation = json.loads(ok(endpoint("activation"), json.dumps(member)))["receiptId"]
         else:
             activation = ok(endpoint("activate"), "controller")
@@ -363,7 +370,7 @@ def run(binary, exhaust=None, with_saga=False):
             expect(target_exists(target_key), True)
             print("DC-19 payload authority integrity PASS: corrupted bytes quarantine the original target without repeat GET")
         if with_saga:
-            print("DC-39/DC-41 serial Saga + payload PASS: original dependency receipt gates recovery, with no duplicate effect")
+            print("DC-39/DC-41 serial Saga + Inbox + payload PASS: original dependency receipts gate recovery, with no duplicate effect")
 
 
 if __name__ == "__main__":
