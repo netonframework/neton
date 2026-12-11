@@ -19,7 +19,7 @@ from saga_recovery_capacity import process_log
 
 
 def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callback=False, cancel=False, gate_timeout=False,
-        settle_wait=False, pending_reserve=False, send_cutoff=False, client_timeout=False):
+        settle_wait=False, pending_reserve=False, send_cutoff=False, client_timeout=False, reserved_sink=False):
     trace = callback and (migrate or cancel)
     original_trace_id = "1" * 32
     original_trace = f"00-{original_trace_id}-{'2' * 16}-00" if trace else None
@@ -143,6 +143,7 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                 "DC03_CALLBACK_TRACE": "1" if trace else "0",
                 "DC03_RESULT_ATTEMPT_DIAGNOSTICS": "1" if trace or exhaust else "0",
                 "DC03_RESULT_CANCEL_FIXTURE": "1" if cancel else "0",
+                "DC03_ASYNC_RESERVE_RESULT": "1" if reserved_sink else "0",
             } | ({"DC03_RESULT_HTTP_TIMEOUT_MS": "1000"} if client_timeout else {}) |
                 ({"DC03_CALLBACK_COMMAND": "1", "DC03_CALLBACK_COMMAND_INVOCATION": identity["invocationId"]} if callback else {})):
                 return start(stack, binary, "receiver", uri, token, async_inbox=not callback)
@@ -217,10 +218,14 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
         wire = (dict(identity=identity, operationType="credit", schemaVersion=1, acceptUntil=expiry, payload="7",
                      kind="COMMAND", replyMode="CALLBACK", callbackOperationId=operation)
                 if callback else dict(identity=identity, amount=7, expiresAt=expiry))
-        if callback and capacity:
+        if (callback or reserved_sink) and capacity:
             body = json.dumps(wire)
+            lookup_path = "/command/query" if callback else "/async/result"
+            if reserved_sink:
+                beyond_send = json.dumps(dict(wire, expiresAt=expiry + 601))
+                expect(request(port, accept_path, beyond_send, token)[0], 400)
             expect(request(port, accept_path, body, token), (503, b"RESULT_CAPACITY"))
-            expect(request(port, "/command/query", body, token), (404, b"UNKNOWN"))
+            expect(request(port, lookup_path, body, token), (404, b"UNKNOWN"))
             expect(receiver_sql("SELECT count(*) FROM nd_async_inbox WHERE message_id='result-dispatch';"), "0")
             expect(receiver_sql("SELECT balance,applies FROM ledger;"), "0|0")
             expect(receiver_sql("SELECT is_called FROM capacity_business_attempt;"), "f")
@@ -252,9 +257,10 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
             expect(receiver_sql("SELECT balance,applies FROM ledger;"), "7|1")
             expect(sender_sql("SELECT receipt_id,state FROM nd_remote_result;"), f"{receipt}|SUCCEEDED")
             expect(len(wires), 1)
-            print(f"DC-18 CALLBACK admission PASS ({capacity} rows): no 202 without capacity; original key completes and replays")
+            lane = "CALLBACK" if callback else "ASYNC RESULT"
+            print(f"DC-18 {lane} admission PASS ({capacity} rows): no 202 without capacity; original key completes and replays")
             if pending_reserve:
-                print("DC-18 CALLBACK reservation PASS: a pending canonical receipt occupies the last future RESULT slot")
+                print(f"DC-18 {lane} reservation PASS: a pending canonical receipt occupies the last future RESULT slot")
             return
         if callback:
             if trace:
@@ -595,6 +601,8 @@ if __name__ == "__main__":
     run(binary, capacity=256, callback=True)
     run(binary, capacity=256, callback=True, pending_reserve=True)
     run(binary, capacity=4096, callback=True)
+    run(binary, capacity=256, reserved_sink=True, pending_reserve=True)
+    run(binary, capacity=4096, reserved_sink=True)
     run(binary, gate_timeout=True)
     run(binary, settle_wait=True)
     run(binary, send_cutoff=True)

@@ -41,7 +41,12 @@ class AsyncInboxRejected(val code: String) : Exception("Async Inbox effect rejec
  */
 class AsyncInbox(private val db: DbContext, private val scope: InboxScope,
     private val terminalSink: AsyncInboxTerminalSink? = null) {
-    init { require(db.dialect is PostgresDialect) }
+    private val reservedSink = terminalSink as? PostgresResultOutbox.ReservedTerminalSink
+
+    init {
+        require(db.dialect is PostgresDialect)
+        reservedSink?.requireOwner(db, scope)
+    }
 
     private val where = "namespace=:ns AND tenant=:tenant AND source_id=:src AND target_id=:dst"
     private class HandlerRejection(val rejection: AsyncInboxRejected) : Exception()
@@ -91,6 +96,7 @@ class AsyncInbox(private val db: DbContext, private val scope: InboxScope,
         trace: OutboxDeliveryTrace?, resultQueue: PostgresResultOutbox? = null): AsyncInboxReceipt {
         validate(id)
         requireInline(canonicalPayload)
+        reservedSink?.requireWindow(acceptUntil)
         val params = scope.params() + mapOf("msg" to id.messageId, "inv" to id.invocationId,
             "digest" to id.requestDigest, "deadline" to acceptUntil, "payload" to canonicalPayload)
         val traceColumns = if (trace == null) "" else ",receiver_trace_id,receiver_parent_span_id"
@@ -105,7 +111,10 @@ class AsyncInbox(private val db: DbContext, private val scope: InboxScope,
             """.trimIndent(), params + traceArgs).singleOrNull()
             // The row can wait in INSERT after the input filter has already passed.
             if (inserted?.boolean("in_window") == false) throw DeliveryExpired()
-            if (inserted != null) resultQueue?.reserveAccepted(this, acceptUntil)
+            if (inserted != null) {
+                if (reservedSink != null) reservedSink.reserve(this, acceptUntil)
+                else resultQueue?.reserveAccepted(this, acceptUntil)
+            }
             val row = find(id) ?: run {
                 val canonical = fetchAll("""
                     SELECT message_id,digest,accept_until,payload FROM nd_async_inbox

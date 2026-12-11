@@ -41,6 +41,33 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
 
     private val args = scope.params()
 
+    /**
+     * Bind one dedicated Async Inbox scope to a trusted sender operation and deadline.
+     * New canonical acceptances reserve RESULT capacity before their RECEIVED receipt can commit.
+     * All accepting instances for this scope must use the same binding, including during rollouts.
+     */
+    fun reservedTerminalSink(operationId: String, sendUntil: Long): AsyncInboxTerminalSink =
+        ReservedTerminalSink(operationId, sendUntil)
+
+    internal inner class ReservedTerminalSink(private val operationId: String,
+        private val sendUntil: Long) : AsyncInboxTerminalSink {
+        init { require(outboxUuid.matches(operationId) && sendUntil in 1..253_402_300_799L) }
+
+        fun requireOwner(ownerDb: DbContext, ownerScope: InboxScope) {
+            require(ownerDb === db && ownerScope == scope) { "RESULT sink must share its Inbox database and scope" }
+        }
+
+        fun requireWindow(acceptUntil: Long) {
+            require(acceptUntil <= sendUntil) { "Inbox acceptance cannot outlive its RESULT deadline" }
+        }
+
+        suspend fun reserve(transaction: DbContext, acceptUntil: Long) =
+            reserveAccepted(transaction, acceptUntil)
+
+        override suspend fun enqueue(transaction: DbContext, receipt: AsyncInboxReceipt) =
+            this@PostgresResultOutbox.enqueue(transaction, SenderResultPush(operationId, receipt), sendUntil)
+    }
+
     /** Called after inserting a canonical Inbox row, while both the record and its reservation are uncommitted. */
     internal suspend fun reserveAccepted(transaction: DbContext, acceptUntil: Long) {
         check(transaction === db && db.inTransaction()) { "RESULT reservation needs its Inbox transaction" }

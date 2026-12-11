@@ -250,7 +250,8 @@ fun main(args: Array<String>) {
         val sink = if (resultQueue != null) {
             val operation = env("ASYNC_RESULT_OPERATION")
             val deadline = env("ASYNC_RESULT_DEADLINE").toLong()
-            AsyncInboxTerminalSink { transaction, receipt ->
+            if (getEnv("DC03_ASYNC_RESERVE_RESULT") == "1") resultQueue.reservedTerminalSink(operation, deadline)
+            else AsyncInboxTerminalSink { transaction, receipt ->
                 resultQueue.enqueue(transaction, SenderResultPush(operation, receipt), deadline)
             }
         } else if (getEnv("DC03_ASYNC_TERMINAL_INTENT") == "1") AsyncInboxTerminalSink { transaction, receipt ->
@@ -407,6 +408,9 @@ fun main(args: Array<String>) {
                             if (receipt.state == AsyncInboxState.RECEIVED) ctx.response.status = HttpStatus.ACCEPTED
                             ctx.response.text(Json.encodeToString(receipt), "application/json")
                         }
+                    } catch (_: ResultOutboxUnavailable) {
+                        ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                        ctx.response.text("RESULT_CAPACITY")
                     } catch (_: InboxUnavailable) {
                         ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
                         ctx.response.text("UNKNOWN")
