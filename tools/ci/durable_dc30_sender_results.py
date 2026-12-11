@@ -28,6 +28,7 @@ def run(binary):
         push_tokens = {name: secrets.token_hex(32) for name in ("ledger", "audit")}
         bindings = (("results-origin", 1), ("results-standby", 2))
         intent_schema = (ROOT / "neton-durable/sql/postgresql/V034__sender_query_command_intent.sql").read_text()
+        conflict_schema = (ROOT / "neton-durable/sql/postgresql/V050__sender_terminal_conflict.sql").read_text()
         src(intent_schema)
         for sql, binding, opened in ((src, bindings[0], "true"), (dst, bindings[1], "false")):
             sql("UPDATE nd_outbox_writer SET resource_id=:'resource', generation=:'epoch', writable=:'opened';",
@@ -64,7 +65,7 @@ def run(binary):
             with patch.dict("os.environ", {
                 f"DC03_RESULT_PEER_{name.upper()}": f"http://127.0.0.1:{relay.server_port}" for name in push_tokens
             } | {f"DC03_RESULT_PUSH_TOKEN_{name.upper()}": proof for name, proof in push_tokens.items()}
-                | {"DC03_QUERY_COMMAND_ENQUEUE": "1"} | outbound):
+                | {"DC03_QUERY_COMMAND_ENQUEUE": "1", "DC03_SENDER_EVIDENCE_POLICY": "1"} | outbound):
                 return start(stack, binary, "outbox", uri, token, outbox_drain=True, outbox_binding=binding)
 
         def call(port, route, value):
@@ -111,6 +112,12 @@ def run(binary):
         def ack(receipt):
             return dict(protocolVersion=1, result=dict(q, receipt=json.loads(receipt)))
 
+        def diagnostic(sql, target_name):
+            return sql("""
+                SELECT terminal_conflict_digest,terminal_conflict_at_ms FROM nd_result_target
+                WHERE operation_id=:'id' AND target_id=:'target';
+            """, id=operation, target=target_name)
+
         def read_remote(name, code):
             _, body = wait_for(lambda: call(peers[name], "/async/result", envelopes[name]),
                                lambda pair: pair[0] == code, f"{name} receipt")
@@ -147,10 +154,46 @@ def run(binary):
                 expect(pushed[0], 200)
                 expect(json.loads(pushed[1]), ack(failure))
             reconcile(origin, "audit", "ALREADY_APPLIED")
+            contradiction = json.dumps(dict(json.loads(failure), rejection="CONTRADICTORY_TERMINAL"),
+                                       separators=(",", ":")).encode()
+            # Old schemas continue serving exact outcomes, but cannot claim to have retained evidence.
+            expect(push(origin, "audit", contradiction), (503, b"UNKNOWN"))
+            expect(push(origin, "audit", failure)[0], 200)
+            src(conflict_schema)
+            expect(push(origin, "ledger", contradiction), (403, b"FORBIDDEN"))
+            mismatched = json.dumps(dict(json.loads(contradiction), receiptId=str(uuid.uuid4())))
+            expect(push(origin, "audit", mismatched), (409, b"CONFLICT"))
+            expect(diagnostic(src, "audit"), "|")
+            lock = f"""
+                SELECT pg_backend_pid() FROM nd_result_target
+                WHERE operation_id='{uuid.UUID(operation)}' AND target_id='audit' FOR UPDATE;
+            """.strip()
+            policy = "/fixture/sender-evidence-policy"
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                with _hold_fixture_lock(src, lock, "sender terminal conflict revocation") as waiting:
+                    revoked = pool.submit(push, origin, "audit", contradiction)
+                    waiting(1)
+                    expect(request(origin, policy, "deny", token), (200, b"updated"))
+                expect(revoked.result(), (403, b"FORBIDDEN"))
+                expect(diagnostic(src, "audit"), "|")
+                expect(request(origin, policy, "allow", token), (200, b"updated"))
+                with _hold_fixture_lock(src, lock, "sender terminal conflict") as waiting:
+                    observations = [pool.submit(push, origin, "audit", contradiction) for _ in range(2)]
+                    waiting(2)
+                for observed in observations:
+                    expect(observed.result(), (409, b"CONFLICT"))
+            original_diagnostic = diagnostic(src, "audit")
+            fingerprint, at_ms = original_diagnostic.split("|")
+            expect(fingerprint, hashlib.sha256(b"neton-sender-terminal-conflict-v1:" + contradiction).hexdigest())
+            assert int(at_ms) > 0, original_diagnostic
+            again = json.dumps(dict(json.loads(contradiction), rejection="ANOTHER_CONTRADICTION"))
+            expect(push(origin, "audit", again), (409, b"CONFLICT"))
+            expect(diagnostic(src, "audit"), original_diagnostic)
             overrides["ledger"] = (200, failure)
             reconcile(origin, "ledger", "CONFLICT")
             del overrides["ledger"]
             before = view(origin)
+            expect(before["targets"][0]["terminalConflict"], dict(digest=fingerprint, observedAtEpochMillis=int(at_ms)))
             expect([item["terminal"]["state"] if item.get("terminal") else None for item in before["targets"]],
                    ["FAILED", None])
         success = read_remote("ledger", 200)
@@ -179,6 +222,8 @@ def run(binary):
         expect(request(origin, "/outbox/freeze", "", token), (200, b"true"))
         reconcile(origin, "ledger", "UNKNOWN")
         expect(push(origin, "ledger", success), (503, b"UNKNOWN"))
+        expect(push(origin, "audit", again), (503, b"UNKNOWN"))
+        expect(diagnostic(src, "audit"), original_diagnostic)
         expect(src("SELECT count(*) FROM nd_remote_result;"), "1")
 
         result_code, frozen = request(origin, "/outbox/manifest", "", token)
@@ -237,6 +282,13 @@ def run(binary):
         expect(control(dest_control, "activate-outbox", 1), (409, b"CONFLICT"))
         expect(dst("SELECT writable FROM nd_outbox_writer;"), "f")
         for index, page in enumerate((second, third), start=1):
+            if page["last"] == "s:" + operation:
+                before_fail = dst("SELECT cursor_pos,manifest_version FROM nd_migration_control;")
+                expect(copy(dest_control, index, page), (409, b"CONFLICT"))
+                expect(dst("SELECT cursor_pos,manifest_version FROM nd_migration_control;"), before_fail)
+                expect(dst("SELECT count(*) FROM nd_result_target WHERE operation_id=:'id';", id=operation), "0")
+                expect(dst("SELECT count(*) FROM nd_migration_batch WHERE batch_id=:'id';", id=f"page-{index}"), "0")
+                dst(conflict_schema)
             if page["last"] == intent_cursor:
                 before_fail = dst("SELECT cursor_pos,manifest_version FROM nd_migration_control;")
                 expect(copy(dest_control, index, page), (409, b"CONFLICT"))
@@ -252,6 +304,7 @@ def run(binary):
 
         worker, destination = observer(target, bindings[1])
         expect(view(destination), before)
+        expect(diagnostic(dst, "audit"), original_diagnostic)
         expect(result(destination, "register", register), (200, raw))
         expect(call(destination, "/outbox/query-commands", intent_input), (200, intent_id))
         expect(dst("SELECT json_agg(query_wire ORDER BY target_id) FROM nd_result_target WHERE query_wire IS NOT NULL;"), saved_wires)
@@ -308,11 +361,19 @@ def run(binary):
         overrides["ledger"] = (200, json.dumps(dict(json.loads(success), result="different")).encode())
         reconcile(destination, "ledger", "CONFLICT")
         expect(push(destination, "ledger", overrides["ledger"][1]), (409, b"CONFLICT"))
+        assert diagnostic(dst, "ledger").split("|")[0], "trusted query contradiction must record evidence"
+        expect(push(destination, "audit", again), (409, b"CONFLICT"))
+        expect(diagnostic(dst, "audit"), original_diagnostic)
+        expect(diagnostic(src, "audit"), original_diagnostic)
         after = view(destination)["targets"]
         expect(after[0], before["targets"][0])
         expect(after[1]["terminal"], json.loads(success))
+        expect(after[1]["terminalConflict"]["digest"], diagnostic(dst, "ledger").split("|")[0])
         expect(src("SELECT count(*) FROM nd_remote_result;"), "1")
         expect(dst("SELECT count(*) FROM nd_remote_result;"), "2")
+        expect(ledger_sql("SELECT balance,applies FROM ledger;"), "7|1")
+        expect(audit_sql("SELECT balance,applies FROM ledger;"), "0|0")
+        print("DC-39 sender terminal evidence PASS: authenticated contradiction is durable, bounded and survives cutover")
         print("DC-23 RESULT HTTP PASS: lost and mismatched ACK stay unknown; only exact committed reply confirms")
         print("DC-30 push result PASS: receiver-bound auth, shared settlement with queries, frozen source and restart replay")
         print("DC-30 sender results PASS: terminal-only matching, original key, ordered independent facts, resumable cutover")

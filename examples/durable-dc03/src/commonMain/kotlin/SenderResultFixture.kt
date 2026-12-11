@@ -1,3 +1,4 @@
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import neton.core.http.HttpHeaders
@@ -37,6 +38,16 @@ internal fun RequestEngine.senderResultFixture(store: SenderTargetResults, clien
     peers: Map<String, String>, pushAuth: Map<String, String>, pushUrls: Map<String, String>) {
     require(peers.keys == setOf("ledger", "audit"))
     require(pushAuth.values.toSet().size == pushAuth.size && auth !in pushAuth.values)
+    val resultEvidenceAllowed = MutableStateFlow(true)
+    if (neton.core.config.getEnv("DC03_SENDER_EVIDENCE_POLICY") == "1") post("/fixture/sender-evidence-policy") { ctx ->
+        if (ctx.request.headers["Authorization"] != auth) {
+            ctx.response.status = HttpStatus.UNAUTHORIZED
+            ctx.response.text("unauthorized")
+        } else {
+            resultEvidenceAllowed.value = ctx.request.text() == "allow"
+            ctx.response.text("updated")
+        }
+    }
     if (pushAuth.isNotEmpty()) post("/outbox/results/proof") { ctx ->
         val authorization = ctx.request.headers["Authorization"]
         if (authorization !in pushAuth.values) {
@@ -66,8 +77,8 @@ internal fun RequestEngine.senderResultFixture(store: SenderTargetResults, clien
         }
         try {
             val cmd = Json.decodeFromString<SenderResultPush>(ctx.request.text())
-            val result = store.observePushedResult(cmd.operationId, cmd.receipt) { scope, _, identity ->
-                identity.namespace == scope.namespace && identity.tenant == scope.tenant &&
+            val result = store.observePushedResult(cmd.operationId, cmd.receipt, { resultEvidenceAllowed.value }) { scope, _, identity ->
+                resultEvidenceAllowed.value && identity.namespace == scope.namespace && identity.tenant == scope.tenant &&
                     identity.source == scope.caller && pushAuth[identity.target] == authorization
             }
             ctx.response.status = when (result) {

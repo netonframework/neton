@@ -23,10 +23,14 @@ sealed interface InboxTargetResult {
 }
 
 @Serializable
+data class SenderTerminalConflict(val digest: String, val observedAtEpochMillis: Long)
+
+@Serializable
 data class SenderTargetObservation(
     val target: InboxResultTarget,
     val terminal: AsyncInboxReceipt?,
     val observedAtEpochMillis: Long?,
+    val terminalConflict: SenderTerminalConflict? = null,
 )
 
 @Serializable
@@ -285,11 +289,17 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
     /**
      * [readTrusted] must use the authenticated, preconfigured peer for the original target and query
      * its authoritative Async Inbox with the supplied identity and deadline. It must never deliver.
-     * Transport and authorization run outside the transaction. Missing or pending evidence never
+     * Transport and suspend authorization run outside the transaction. Missing or pending evidence never
      * establishes a terminal or authorizes a resend; storage failure is ambiguous.
      * [DurableStoragePaused] during settlement is an operational pause, not a terminal observation.
      */
     suspend fun reconcile(operationId: String, targetId: String, access: OutboxReadAccess,
+        readTrusted: suspend (InboxResultTarget) -> InboxTargetResult): SenderResultReconciliation =
+        reconcile(operationId, targetId, access, { true }, readTrusted)
+
+    /** [localConflictAccess] is a nonblocking in-memory revocation check; no I/O or locks. */
+    suspend fun reconcile(operationId: String, targetId: String, access: OutboxReadAccess,
+        localConflictAccess: () -> Boolean,
         readTrusted: suspend (InboxResultTarget) -> InboxTargetResult): SenderResultReconciliation {
         require(boundedKey(targetId))
         val expected = when (val plan = status(operationId, access)) {
@@ -306,7 +316,7 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
         if (!access.allowed(scope, operationId)) return SenderResultReconciliation.FORBIDDEN
         if (proof == InboxTargetResult.Conflict) return SenderResultReconciliation.CONFLICT
         val receipt = (proof as? InboxTargetResult.Observed)?.receipt ?: return SenderResultReconciliation.UNKNOWN
-        return settle(operationId, expected, receipt)
+        return settle(operationId, expected, receipt, authorizeConflict = localConflictAccess)
     }
 
     /**
@@ -316,7 +326,12 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
      * On [DurableStoragePaused], report a retryable failure without acknowledging the RESULT.
      */
     suspend fun observePushedResult(operationId: String, receipt: AsyncInboxReceipt,
-        access: SenderResultPushAccess): SenderResultReconciliation {
+        access: SenderResultPushAccess): SenderResultReconciliation =
+        observePushedResult(operationId, receipt, { true }, access)
+
+    /** [localConflictAccess] is checked under the target lock and must not block or do I/O. */
+    suspend fun observePushedResult(operationId: String, receipt: AsyncInboxReceipt,
+        localConflictAccess: () -> Boolean, access: SenderResultPushAccess): SenderResultReconciliation {
         val identity = receipt.identity
         require(boundedKey(identity.target))
         val expected = when (val plan = status(operationId) { scope, id -> access.allowed(scope, id, identity) }) {
@@ -326,14 +341,15 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
             SenderResultPlanStatus.Forbidden -> return SenderResultReconciliation.FORBIDDEN
             else -> return SenderResultReconciliation.UNKNOWN
         }
-        return settle(operationId, expected, receipt)
+        return settle(operationId, expected, receipt, authorizeConflict = localConflictAccess)
     }
 
     internal suspend fun settlePolled(operationId: String, expected: InboxResultTarget,
         receipt: AsyncInboxReceipt, token: String): SenderResultReconciliation = settle(operationId, expected, receipt, token)
 
     private suspend fun settle(operationId: String, expected: InboxResultTarget,
-        receipt: AsyncInboxReceipt, pollToken: String? = null): SenderResultReconciliation {
+        receipt: AsyncInboxReceipt, pollToken: String? = null,
+        authorizeConflict: () -> Boolean = { true }): SenderResultReconciliation {
         if (!receipt.matchesAsyncInboxResult(expected.identity)) return SenderResultReconciliation.CONFLICT
         if (receipt.state == AsyncInboxState.RECEIVED) return SenderResultReconciliation.NON_TERMINAL
 
@@ -348,35 +364,63 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
                 val knownReceipt = locked.stringOrNull("handoff_receipt")
                 if (knownReceipt != null && receipt.receiptId != knownReceipt)
                     return@settleEvidence SenderResultReconciliation.CONFLICT
-                // Take a fresh snapshot after any lock wait; no candidate may win past retention.
-                when (val plan = readPlan(operationId)) {
-                    SenderResultPlanStatus.Expired -> return@settleEvidence SenderResultReconciliation.EXPIRED
-                    is SenderResultPlanStatus.Found -> {
-                        val saved = plan.targets.firstOrNull { it.target.identity.target == targetId }
-                        if (saved?.target != expected) return@settleEvidence SenderResultReconciliation.CONFLICT
-                        if (saved.terminal != null) return@settleEvidence if (saved.terminal == receipt)
-                            SenderResultReconciliation.ALREADY_APPLIED else SenderResultReconciliation.CONFLICT
-                    }
-                    else -> return@settleEvidence SenderResultReconciliation.UNKNOWN
-                }
                 val pollGuard = if (pollToken == null) "" else """
                       AND EXISTS (SELECT 1 FROM nd_result_target WHERE operation_id=$OP AND target_id=:target
                         AND query_dispatch->>'state'='HANDED_OFF' AND query_dispatch->>'token'=:poll
                         AND query_dispatch->>'receiptId'=:receipt
                         AND (query_dispatch->>'leaseUntil')::bigint>floor(extract(epoch FROM clock_timestamp())*1000)::bigint)
                 """.trimIndent()
-                val outcome = id + mapOf("receipt" to receipt.receiptId, "state" to receipt.state.name,
-                    "result" to receipt.result, "rejection" to receipt.rejection)
-                val inserted = execute("""
-                    INSERT INTO nd_remote_result(operation_id,target_id,receipt_id,result_version,state,result,rejection)
-                    SELECT $OP,:target,CAST(CAST(:receipt AS text) AS uuid),1,:state,CAST(:result AS text),CAST(:rejection AS text)
-                    WHERE EXISTS (SELECT 1 FROM nd_submission WHERE operation_id=$OP
+                val fenced = """
+                    EXISTS (SELECT 1 FROM nd_submission WHERE operation_id=$OP
                         AND retention_until>extract(epoch FROM clock_timestamp()) AND NOT details_compacted)
                       AND EXISTS (SELECT 1 FROM nd_outbox_writer WHERE singleton AND writable
                         AND (drain_deadline IS NULL OR drain_deadline>clock_timestamp()))
                       $pollGuard
+                """.trimIndent()
+                val proof = if (pollToken == null) id else id + mapOf("poll" to pollToken, "receipt" to receipt.receiptId)
+                // Take a fresh snapshot after any lock wait; no candidate may win past retention.
+                when (val plan = readPlan(operationId)) {
+                    SenderResultPlanStatus.Expired -> return@settleEvidence SenderResultReconciliation.EXPIRED
+                    is SenderResultPlanStatus.Found -> {
+                        val saved = plan.targets.firstOrNull { it.target.identity.target == targetId }
+                        if (saved?.target != expected) return@settleEvidence SenderResultReconciliation.CONFLICT
+                        val terminal = saved.terminal
+                        if (terminal != null) {
+                            if (terminal == receipt) return@settleEvidence SenderResultReconciliation.ALREADY_APPLIED
+                            // A mismatched receipt does not establish provenance for the same terminal fact.
+                            if (terminal.receiptId != receipt.receiptId) return@settleEvidence SenderResultReconciliation.CONFLICT
+                            if (!authorizeConflict()) return@settleEvidence SenderResultReconciliation.FORBIDDEN
+                            val diagnostic = fetchAll("""
+                                SELECT to_jsonb(t)->>'terminal_conflict_digest' AS digest,
+                                  jsonb_exists_all(to_jsonb(t),ARRAY['terminal_conflict_digest','terminal_conflict_at_ms']) AS installed
+                                FROM nd_result_target t WHERE operation_id=$OP AND target_id=:target
+                            """.trimIndent(), id).single()
+                            if (diagnostic.stringOrNull("digest") != null)
+                                return@settleEvidence SenderResultReconciliation.CONFLICT
+                            if (!diagnostic.boolean("installed"))
+                                return@settleEvidence SenderResultReconciliation.UNKNOWN
+                            val fingerprint = "neton-sender-terminal-conflict-v1:" + Json.encodeToString(receipt)
+                            val recorded = execute("""
+                                UPDATE nd_result_target SET
+                                  terminal_conflict_digest=encode(sha256(convert_to(:fingerprint,'UTF8')),'hex'),
+                                  terminal_conflict_at_ms=floor(extract(epoch FROM clock_timestamp())*1000)::bigint
+                                WHERE operation_id=$OP AND target_id=:target AND terminal_conflict_digest IS NULL
+                                  AND $fenced
+                            """.trimIndent(), proof + ("fingerprint" to fingerprint))
+                            return@settleEvidence if (recorded == 1L) SenderResultReconciliation.CONFLICT
+                                else SenderResultReconciliation.UNKNOWN
+                        }
+                    }
+                    else -> return@settleEvidence SenderResultReconciliation.UNKNOWN
+                }
+                val outcome = proof + mapOf("receipt" to receipt.receiptId, "state" to receipt.state.name,
+                    "result" to receipt.result, "rejection" to receipt.rejection)
+                val inserted = execute("""
+                    INSERT INTO nd_remote_result(operation_id,target_id,receipt_id,result_version,state,result,rejection)
+                    SELECT $OP,:target,CAST(CAST(:receipt AS text) AS uuid),1,:state,CAST(:result AS text),CAST(:rejection AS text)
+                    WHERE $fenced
                     ON CONFLICT (operation_id,target_id) DO NOTHING
-                """.trimIndent(), if (pollToken == null) outcome else outcome + ("poll" to pollToken))
+                """.trimIndent(), outcome)
                 if (inserted == 1L) SenderResultReconciliation.APPLIED
                 else SenderResultReconciliation.UNKNOWN
             }
@@ -388,7 +432,9 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
             SELECT p.invocation_id,t.target_id,t.message_id,t.request_digest,t.accept_until,
               (s.details_compacted OR s.retention_until<=extract(epoch FROM statement_timestamp())) AS expired,
               r.receipt_id::text AS receipt_id,r.state,r.result,r.rejection,
-              (extract(epoch FROM r.observed_at)*1000)::bigint AS observed
+              (extract(epoch FROM r.observed_at)*1000)::bigint AS observed,
+              to_jsonb(t)->>'terminal_conflict_digest' AS conflict_digest,
+              CAST(to_jsonb(t)->>'terminal_conflict_at_ms' AS bigint) AS conflict_at
             FROM nd_submission s JOIN nd_result_plan p USING (operation_id,namespace,tenant,caller_scope)
             JOIN nd_result_target t USING (operation_id)
             LEFT JOIN nd_remote_result r USING (operation_id,target_id)
@@ -407,7 +453,8 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
             AsyncInboxReceipt(identity, it, AsyncInboxState.valueOf(string("state")),
                 stringOrNull("result"), stringOrNull("rejection"))
         }
-        return SenderTargetObservation(InboxResultTarget(identity, long("accept_until")), terminal, longOrNull("observed"))
+        val conflict = stringOrNull("conflict_digest")?.let { SenderTerminalConflict(it, long("conflict_at")) }
+        return SenderTargetObservation(InboxResultTarget(identity, long("accept_until")), terminal, longOrNull("observed"), conflict)
     }
 
     private suspend fun boundary(id: String) {

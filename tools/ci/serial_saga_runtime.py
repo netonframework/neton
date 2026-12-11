@@ -34,7 +34,7 @@ def install(sql):
 
 def run(binary, manual=False, migrate=False, takeover=False, automatic=False, claim_expiry=False, capacity_pressure=False,
         capacity_expiry=False, result_race=None, backup=False, interruption=None, dependencies=(), timer_dependency=None,
-        late_drain=None, version_rollout=False):
+        late_drain=None, version_rollout=False, compensation_query_reserve=False):
     assert not dependencies or migrate
     assert not timer_dependency or dependencies
     assert not late_drain or (migrate and not dependencies)
@@ -110,6 +110,10 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
         capture_committed, query_replied = threading.Event(), threading.Event()
         release_capture, release_query = threading.Event(), threading.Event()
         capture_lanes = []
+        reserve_holds = {
+            path: (threading.Event(), threading.Event())
+            for path in ("normal-dispatch", "forward-query", "compensation-query")
+        } if compensation_query_reserve else {}
 
         def peer(role):
             peer_uri, sql = stack.enter_context(database(role))
@@ -148,11 +152,27 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                             delivery_traces.append((self.path, operation, dict(self.headers)))
                         key = (self.path, operation)
                         traffic[key] += 1
-                        identity = intent["ref"]["invocationId"] if capacity_expiry else operation
+                        identity = intent["ref"]["invocationId"] if capacity_expiry or compensation_query_reserve else operation
                         expect(wires.setdefault(identity, raw), raw)
                         if status == 200:
                             evidence[operation] = {"ref": intent["ref"], "result": json.loads(result)["result"]}
                         order.append(key)
+                    if compensation_query_reserve:
+                        if key == ("/serial/dispatch", "release"):
+                            # The business effect is committed. Keep the original intent query-only.
+                            self.send_error(503)
+                            return
+                        hold = None
+                        if key == ("/serial/dispatch", "reserve") and intent["payload"] == "normal-blocker":
+                            hold = "normal-dispatch"
+                        elif key == ("/serial/query", "capture"):
+                            hold = "forward-query"
+                        elif key == ("/serial/query", "release"):
+                            hold = "compensation-query"
+                        if hold:
+                            entered, release = reserve_holds[hold]
+                            entered.set()
+                            expect(release.wait(timeout=8), True)
                     if interruption and operation == "capture" and self.path == "/serial/dispatch":
                         capture_committed.set()
                         expect(release_capture.wait(timeout=8), True)
@@ -203,6 +223,8 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             stack.callback(relay.shutdown)
             stack.callback(release_capture.set)
             stack.callback(release_query.set)
+            for _, release in reserve_holds.values():
+                stack.callback(release.set)
             return f"http://127.0.0.1:{relay.server_port}", sql
 
         stock_url, stock = peer("stock")
@@ -218,6 +240,8 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                     "SERIAL_STOP_CONTROL": "1"} if interruption else {}),
                 **({"SERIAL_HTTP_TIMEOUT_MS": "2000"} if interruption == "CLIENT_TIMEOUT" else {}),
                 **({"SERIAL_LEASE_MS": "1000"} if claim_expiry else {}),
+                **({"SERIAL_LEASE_MS": "30000", "SERIAL_HTTP_TIMEOUT_MS": "10000"}
+                   if compensation_query_reserve else {}),
                 **(dict(control, MIGRATION_ENDPOINT=json.dumps(endpoint)) if migrate or backup else {}),
             })
             if migrate:
@@ -442,6 +466,126 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                    "release,reserve" if cancelled else "reject-shipment,release,reserve")
             expect(coordinator("SELECT count(*) FROM ns_serial_saga_worker_capacity;"), "0")
             print(f"DC-16 serial Saga {result_race} PASS: exactly one capture result despite four concurrent paths")
+            return
+
+        if compensation_query_reserve:
+            def begin(key):
+                status, body = call("start", json.dumps(dict(key=key, version=1, input=key)))
+                expect(status, 200)
+                return body.decode()
+
+            def intent(saga, operation):
+                return coordinator("""
+                    SELECT invocation_id FROM ns_serial_saga_intent
+                    WHERE saga_id=CAST(:'saga' AS uuid) AND operation=:'operation';
+                """, saga=saga, operation=operation)
+
+            def schedule(invocation, due):
+                # Move only the original unsettled intent's due time, never synthesize a lease.
+                expect(coordinator("""
+                    UPDATE ns_serial_saga_intent
+                    SET due_ms=CASE WHEN :'due'='now' THEN 0 ELSE deadline_ms END
+                    WHERE invocation_id=:'invocation' AND attempt=1
+                      AND lease_until_ms IS NULL AND result_json IS NULL AND NOT abandoned
+                      AND deadline_ms > floor(extract(epoch FROM clock_timestamp())*1000)::bigint
+                    RETURNING invocation_id;
+                """, invocation=invocation, due=due), invocation)
+
+            def permits():
+                snapshot = coordinator("""
+                    SELECT lane,invocation_id,attempt,token,lease_until_ms,
+                           lease_until_ms > floor(extract(epoch FROM statement_timestamp())*1000)::bigint
+                    FROM ns_serial_saga_worker_capacity WHERE scope='serial-fixture' ORDER BY lane;
+                """)
+                return {values[0]: values[1:] for values in (line.split("|") for line in snapshot.splitlines())}
+
+            def revision():
+                return int(coordinator("SELECT revision FROM ns_serial_saga WHERE saga_id=CAST(:'id' AS uuid);",
+                                       id=compensation))
+
+            _, normal_port = boot()
+            _, forward_port = boot()
+            compensation = begin("compensation-original")
+            progress()  # Reserve succeeds; capture has not been dispatched.
+            cancellation = json.dumps(dict(sagaId=compensation, commandId="cancel-before-capture",
+                                           expectedVersion=1, reason="reserve only"))
+            status, receipt = call("cancel", cancellation, operator)
+            expect(status, 200)
+            expect(json.loads(receipt)["decision"], "APPLIED")
+            expect(call("status", compensation), (200, b"COMPENSATING|1|release"))
+            progress()  # Release commits on the participant; the relay drops the result.
+            undo = intent(compensation, "release")
+            expect(json.loads(wires[undo])["ref"]["invocationId"], undo)
+            schedule(undo, "parked")
+
+            forward = begin("forward-blocker")
+            progress()  # Reserve.
+            progress()  # Capture commits, but the default mismatched response is not accepted.
+            capture = intent(forward, "capture")
+            schedule(capture, "parked")
+            normal = begin("normal-blocker")
+            reserve = intent(normal, "reserve")
+
+            with ThreadPoolExecutor(3) as pool:
+                def tick(at):
+                    return pool.submit(request, at, "/serial/tick", "", token)
+
+                def barrier(name):
+                    expect(reserve_holds[name][0].wait(timeout=6), True)
+
+                try:
+                    normal_call = tick(normal_port)
+                    barrier("normal-dispatch")
+                    schedule(capture, "now")
+                    forward_call = tick(forward_port)
+                    barrier("forward-query")
+
+                    pinned = permits()
+                    expect(set(pinned), {"NORMAL", "RESULT"})
+                    expect(pinned["NORMAL"][:2], [reserve, "1"])
+                    expect(pinned["RESULT"][:2], [capture, "2"])
+                    expect([row[-1] for row in pinned.values()], ["t", "t"])
+                    before = revision()
+                    schedule(undo, "now")
+                    compensation_call = tick(port)
+                    entered, release = reserve_holds["compensation-query"]
+                    wait_for(lambda: entered.is_set() or compensation_call.done(), bool,
+                             "Compensation query did not reach its participant")
+                    if not entered.is_set():
+                        raise AssertionError(f"Compensation blocked despite a free reserve: {compensation_call.result()!r}")
+
+                    during_query = permits()
+                    used = during_query.pop("COMPENSATION")
+                    expect(used[:2], [undo, "2"])
+                    expect(used[-1], "t")
+                    expect(during_query, pinned)
+                    expect(call("status", compensation), (200, b"COMPENSATING|1|release"))
+                    release.set()
+                    expect(compensation_call.result(timeout=8), (200, b"PROGRESSED"))
+                    expect(call("status", compensation), (200, b"COMPENSATED|1|"))
+                    expect(revision(), before + 1)
+                    expect(coordinator("""
+                        SELECT attempt,succeeded,lease_until_ms IS NULL FROM ns_serial_saga_intent
+                        WHERE invocation_id=:'invocation';
+                    """, invocation=undo), "2|t|t")
+                    expect(call("result", json.dumps(evidence["release"])), (200, b"DUPLICATE"))
+                    expect(call("status", compensation), (200, b"COMPENSATED|1|"))
+                    expect(revision(), before + 1)
+                    expect(permits(), pinned)
+                    expect((normal_call.done(), forward_call.done()), (False, False))
+                    expect(traffic[("/serial/dispatch", "release")], 1)
+                    expect(traffic[("/serial/query", "release")], 1)
+                    expect(stock("""
+                        SELECT invocation_id,count(*) FROM serial_fixture_effect
+                        WHERE operation='release' GROUP BY invocation_id;
+                    """), f"{undo}|1")
+                finally:
+                    for _, release in reserve_holds.values():
+                        release.set()
+                expect(normal_call.result(timeout=8), (200, b"PROGRESSED"))
+                expect(forward_call.result(timeout=8), (200, b"PROGRESSED"))
+            expect(permits(), {})
+            print("DC-18 serial Saga compensation query PASS: original invocation uses its reserve while NORMAL and RESULT remain held")
             return
 
         if capacity_expiry:
@@ -1292,8 +1436,12 @@ if __name__ == "__main__":
     parser.add_argument("--native-tests", type=Path)
     parser.add_argument("--drain-evidence-only", action="store_true")
     parser.add_argument("--version-rollout-only", action="store_true")
+    parser.add_argument("--compensation-query-reserve-only", action="store_true")
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
+    if args.compensation_query_reserve_only:
+        run(binary, compensation_query_reserve=True)
+        raise SystemExit(0)
     if args.version_rollout_only:
         run(binary, version_rollout=True)
         raise SystemExit(0)
@@ -1310,6 +1458,7 @@ if __name__ == "__main__":
     run(binary, automatic=True)
     run(binary, claim_expiry=True)
     run(binary, capacity_pressure=True)
+    run(binary, compensation_query_reserve=True)
     run(binary, capacity_expiry=True)
     run(binary, result_race="cancel-first")
     run(binary, result_race="callback-first")

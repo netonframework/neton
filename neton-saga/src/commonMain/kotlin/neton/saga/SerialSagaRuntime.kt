@@ -376,9 +376,8 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
         """.trimIndent()
         val eligibility = if (lanes == null) "" else """
             AND (i.deadline_ms <= floor(extract(epoch FROM statement_timestamp())*1000)::bigint OR i.attempt >= i.attempt_limit
-                 OR CASE WHEN i.attempt>0 THEN :resultLane
-                         WHEN i.direction='COMPENSATION' THEN :compensationLane
-                         WHEN i.ordinal=0 THEN :normalLane ELSE :resultLane END $evidenceEligible)
+                 OR CASE WHEN i.direction='COMPENSATION' THEN :compensationLane
+                         WHEN i.attempt=0 AND i.ordinal=0 THEN :normalLane ELSE :resultLane END $evidenceEligible)
         """.trimIndent()
         val livePending = if (!drainPendingOnly) "" else """
             AND i.attempt=0 AND i.deadline_ms > floor(extract(epoch FROM statement_timestamp())*1000)::bigint
@@ -424,9 +423,11 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
             return Work.Advanced
         }
         val lease = minOf(time + pending.leaseMillis, pending.intent.deadlineEpochMillis)
+        val lane = initialLane(pending.intent, pending.ordinal)
+        // Lost replies must not move a compensation out of its reserved worker lane.
+        val workerLane = if (lane == RecoveryQueueLane.NORMAL && pending.attempt > 0) RecoveryQueueLane.RESULT else lane
         val permit = if (capacity == null) null else capacity.tryAcquireWorker(pending.intent.ref.invocationId,
-            pending.attempt + 1, if (pending.attempt > 0) RecoveryQueueLane.RESULT
-            else initialLane(pending.intent, pending.ordinal), lease) ?: return null
+            pending.attempt + 1, workerLane, lease) ?: return null
         if (pending.attempt == 0) releasePending(pending)
         check(execute("""
             UPDATE ns_serial_saga_intent SET attempt=attempt+1,lease_until_ms=:lease,due_ms=:lease

@@ -180,6 +180,13 @@ internal object OutboxCopy {
                     AND (member->'target'->>'accept_until')::bigint<=($submission->>'retention_until')::bigint
                     AND coalesce(member->'target'->'query_dispatch'->>'state','')<>'LEASED'
                     AND NOT coalesce(jsonb_exists(member->'target'->'query_dispatch','token'),false)
+                    AND ((NOT jsonb_exists(member->'target','terminal_conflict_digest') AND
+                          NOT jsonb_exists(member->'target','terminal_conflict_at_ms')) OR
+                         (jsonb_typeof(member->'terminal')='object'
+                          AND jsonb_typeof(member->'target'->'terminal_conflict_digest')='string'
+                          AND member->'target'->>'terminal_conflict_digest' ~ '^[0-9a-f]{64}$'
+                          AND jsonb_typeof(member->'target'->'terminal_conflict_at_ms')='number'
+                          AND member->'target'->>'terminal_conflict_at_ms' ~ '^[0-9]{1,19}$'))
                     AND (member->'terminal'='null'::jsonb OR
                         (member->'terminal'->>'operation_id')=$resultPlan->>'operation_id'
                         AND (member->'terminal'->>'target_id')=(member->'target'->>'target_id'))) IS NOT TRUE
@@ -241,7 +248,8 @@ internal object OutboxCopy {
             """.trimIndent(), args).isNotEmpty()) throw MigrationBatchConflict()
             if (fetchAll("""
                 SELECT 1 $intake $targetIntake
-                CROSS JOIN (VALUES ('query_wire'), ('query_dispatch'), ('command_trace_id'), ('command_parent_span_id'))
+                CROSS JOIN (VALUES ('query_wire'), ('query_dispatch'), ('command_trace_id'), ('command_parent_span_id'),
+                    ('terminal_conflict_digest'), ('terminal_conflict_at_ms'))
                     AS schema_column(name)
                 WHERE jsonb_exists(member->'target',schema_column.name)
                   AND NOT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('nd_result_target')
