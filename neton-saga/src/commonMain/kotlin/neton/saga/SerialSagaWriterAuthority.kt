@@ -14,19 +14,16 @@ internal const val SERIAL_SCOPE = "namespace=:ns AND tenant=:tenant AND caller_s
 
 internal suspend fun DbContext.serialSagaScopeLock(scope: SagaStartScope, exclusive: Boolean): Boolean {
     check(inTransaction())
+    requireSerialSagaLiveRestoreBoundary()
     val function = if (exclusive) "pg_advisory_xact_lock" else "pg_advisory_xact_lock_shared"
     val row = fetchAll("""
         SELECT $function(hashtextextended(:scope,1852404583))::text AS locked,
                current_setting('transaction_isolation') AS isolation
     """.trimIndent(), mapOf("scope" to Json.encodeToString(scope))).single()
     check(row.string("isolation") == "read committed") { "Serial Saga authority requires READ COMMITTED" }
-    // Read the catalog and authority after the lock, using a fresh READ COMMITTED snapshot.
-    val schema = fetchAll("""
-        SELECT to_regclass('ns_serial_saga_cutover') IS NOT NULL AS installed,
-               to_regclass('public.ns_serial_saga_restore_quarantine') IS NOT NULL AS quarantined
-    """.trimIndent()).single()
-    if (schema.boolean("quarantined")) throw SerialSagaWriterFenced()
-    return schema.boolean("installed")
+    // Read the catalog and authority after the scope lock, using a fresh READ COMMITTED snapshot.
+    return fetchAll("SELECT to_regclass('ns_serial_saga_cutover') IS NOT NULL AS installed")
+        .single().boolean("installed")
 }
 
 internal suspend fun DbContext.serialSagaRestoreQuarantined(): Boolean =

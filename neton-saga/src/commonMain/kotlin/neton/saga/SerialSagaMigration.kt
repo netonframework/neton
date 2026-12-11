@@ -272,7 +272,6 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
             execute("SET LOCAL lock_timeout='5s'")
             execute("SET LOCAL statement_timeout='10s'")
             execute("SET LOCAL TIME ZONE 'UTC'")
-            requireSerialSagaLiveRestoreBoundary()
             check(serialSagaScopeLock(plan.scope, exclusive = true)) { "Serial Saga migration requires Saga V013" }
             work()
         }

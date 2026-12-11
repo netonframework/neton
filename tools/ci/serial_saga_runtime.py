@@ -910,6 +910,11 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 saved_cutover = target(cutover)
                 seen_traffic, seen_reads = traffic.copy(), list(dependency_reads)
                 expect(call("move-activate", plan, operator), (status, receipt))
+                queued = json.dumps({"key": "not-yet-claimed", "version": 1, "input": "order-8"})
+                expect(call("start", queued)[0], 200)
+                pending = "SELECT invocation_id,lane FROM ns_serial_saga_pending_capacity;"
+                saved_pending = target(pending)
+                assert saved_pending.endswith("|NORMAL"), saved_pending
                 work = Path(stack.enter_context(tempfile.TemporaryDirectory()))
                 archive, sql = work / "activated.dump", work / "activated.sql"
                 subprocess.run(["pg_dump", "--format=custom", "--file", archive, target_uri], check=True)
@@ -937,6 +942,11 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                         expect(target(cutover), saved_cutover)
                         for route in ("move-activation", "move-activate", "move-reservation"):
                             expect(call(route, plan, operator), (409, b"FENCED"))
+                        expect(call("tick"), (409, b"FENCED"))
+                        expect(call("start", start_wire.replace('"original"', '"blocked-by-restore"')), (409, b"FENCED"))
+                        expect(call("result", json.dumps(capture)), (409, b"FENCED"))
+                        expect(target(pending), saved_pending)
+                        expect(traffic, seen_traffic)
                         hold_retirement.clear()
                         release_retirement.set()
                         expect(waiting_audit.result(timeout=5), (503, b"UNKNOWN"))
@@ -953,6 +963,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                             restoring.kill()
                 expect(target(cutover), saved_cutover)
                 expect(target("SELECT restore_epoch FROM ns_serial_saga_restore_quarantine;"), "2")
+                expect(target(pending), saved_pending)
                 for route in ("move-activation", "move-activate"):
                     expect(call(route, plan, operator), (409, b"FENCED"))
                 expect(call("management-audit", audit_wire, operator), (503, b"UNKNOWN"))
@@ -962,6 +973,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 expect(traffic, seen_traffic)
                 expect(dependency_reads, seen_reads)
                 print("DC-21/DC-39 dependency audit restore PASS: committed evidence preserved but never authoritative")
+                print("DC-21/DC-18 active restore PASS: an eligible Saga intent keeps its slot without claiming or dispatching")
         elif manual:
             print("Serial Saga evidence recovery PASS: unauthorized and stale denied; original receipt and audit survive lost reply and restart")
         else:
