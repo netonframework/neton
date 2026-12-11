@@ -7,6 +7,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -208,6 +209,8 @@ fun main(args: Array<String>) {
     val resultScope = resultUrl?.let { InboxScope("dc03", "local", "orders", env("TARGET")) }
     val resultQueue = resultScope?.takeUnless { callbackCommand }?.let { PostgresResultOutbox(db, it) }
     val resultStatusAuth = getEnv("DC03_ASYNC_RESULT_STATUS_TOKEN")?.let { "Bearer $it" }
+    val resultPolicyAuth = getEnv("DC03_RESULT_POLICY_TOKEN")?.let { "Bearer $it" }
+    val resultRecoveryAllowed = MutableStateFlow(true)
     val commandScope = InboxScope("dc03-command", "local", "orders", env("TARGET"))
     val callbackInbox = if (role == "receiver" && callbackCommand)
         PostgresCallbackCommandInbox(db, checkNotNull(resultScope), "credit", 1, env("CALLBACK_COMMAND_INVOCATION"),
@@ -507,10 +510,27 @@ fun main(args: Array<String>) {
                         ctx.response.text("INVALID")
                     }
                 }
+                if (resultProofUrl != null && resultPolicyAuth != null) post("/fixture/result-policy") { ctx ->
+                    if (ctx.request.headers["Authorization"] != resultPolicyAuth) {
+                        ctx.response.status = HttpStatus.UNAUTHORIZED
+                        ctx.response.text("unauthorized")
+                    } else when (val action = ctx.request.text()) {
+                        "allow", "deny" -> {
+                            resultRecoveryAllowed.value = action == "allow"
+                            ctx.response.text(action)
+                        }
+                        else -> {
+                            ctx.response.status = HttpStatus.BAD_REQUEST
+                            ctx.response.text("INVALID")
+                        }
+                    }
+                }
                 if (resultQueue != null && resultTransport != null && resultProofUrl != null && resultStatusAuth != null)
                     post("/async/delivery-reconcile") { ctx ->
                         try {
-                            val authorized = { ctx.request.headers["Authorization"] == resultStatusAuth }
+                            val authorized = {
+                                ctx.request.headers["Authorization"] == resultStatusAuth && resultRecoveryAllowed.value
+                            }
                             if (!authorized()) throw CommandDenied()
                             val command = Json.decodeFromString<ResultEvidenceCommand>(ctx.request.text())
                             val outcome = resultQueue.reconcileEvidence(command, "fixture-result-operator",

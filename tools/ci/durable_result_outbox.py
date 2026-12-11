@@ -93,6 +93,10 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
         forward_push = threading.Event()
         corrupt_proof = threading.Event()
         corrupt_terminal = threading.Event()
+        hold_proof = threading.Event()
+        proof_waiting = threading.Event()
+        release_proof = threading.Event()
+        policy_token = uuid.uuid4().hex
         observations = queue.Queue()
         lock = threading.Lock()
         wires = []
@@ -108,6 +112,9 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                     raw = self.rfile.read(int(self.headers["Content-Length"]))
                     if self.path == "/proof":
                         status, body = request(sender, "/outbox/results/proof", raw, push_token)
+                        if status == 200 and hold_proof.is_set():
+                            proof_waiting.set()
+                            assert release_proof.wait(5), "timed out waiting to release authoritative RESULT proof"
                         if status == 200 and (corrupt_proof.is_set() or corrupt_terminal.is_set()):
                             invalid = json.loads(body)
                             if corrupt_proof.is_set():
@@ -185,7 +192,8 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                 "DC03_RESULT_CANCEL_FIXTURE": "1" if cancel or proof_mode else "0",
                 "DC03_ASYNC_RESERVE_RESULT": "1" if reserved_sink and not legacy_sink else "0",
             } | ({"DC03_RESULT_HTTP_TIMEOUT_MS": "1000"} if client_timeout else {}) |
-                ({"DC03_ASYNC_RESULT_PROOF_URL": f"http://127.0.0.1:{relay.server_port}/proof"} if proof_mode else {}) |
+                ({"DC03_ASYNC_RESULT_PROOF_URL": f"http://127.0.0.1:{relay.server_port}/proof",
+                  "DC03_RESULT_POLICY_TOKEN": policy_token} if proof_mode else {}) |
                 ({"DC03_CALLBACK_COMMAND": "1", "DC03_CALLBACK_COMMAND_INVOCATION": identity["invocationId"]} if callback else {})):
                 return start(stack, binary, "receiver", uri, token, async_inbox=not callback)
 
@@ -574,6 +582,30 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
             expect(request(active_port, reconcile, json.dumps(command), status_token), (409, b"UNRESOLVED"))
             corrupt_terminal.clear()
             expect(receiver_sql("SELECT state,recovery_audit IS NULL FROM nd_async_result_outbox;"), "NEEDS_ATTENTION|t")
+            policy = "/fixture/result-policy"
+            expect(request(active_port, policy, "deny", status_token)[0], 401)
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                hold_proof.set()
+                pending = pool.submit(request, active_port, reconcile, json.dumps(command), status_token)
+                try:
+                    assert proof_waiting.wait(5), "authoritative proof did not reach the relay"
+                    expect(request(active_port, policy, "deny", policy_token), (200, b"deny"))
+                finally:
+                    hold_proof.clear()
+                    release_proof.set()
+                expect(pending.result(timeout=8)[0], 401)
+                expect(receiver_sql("SELECT state,recovery_audit IS NULL FROM nd_async_result_outbox;"), "NEEDS_ATTENTION|t")
+                expect(request(active_port, policy, "allow", policy_token), (200, b"allow"))
+                with _hold_fixture_lock(receiver_sql, "SELECT pg_backend_pid() FROM nd_async_result_outbox FOR UPDATE;",
+                                        "RESULT recovery settlement row") as blocked:
+                    pending = pool.submit(request, active_port, reconcile, json.dumps(command), status_token)
+                    blocked(1)
+                    expect(request(active_port, policy, "deny", policy_token), (200, b"deny"))
+                expect(pending.result(timeout=8)[0], 401)
+                expect(receiver_sql("SELECT state,recovery_audit IS NULL FROM nd_async_result_outbox;"), "NEEDS_ATTENTION|t")
+                expect(len(wires), 1)
+                expect(request(active_port, policy, "allow", policy_token), (200, b"allow"))
+            print("DC-39 RESULT authorization PASS: revocation during proof or PostgreSQL lock wait prevents settlement")
             with ThreadPoolExecutor(max_workers=2) as pool:
                 jobs = [pool.submit(request, active_port, reconcile, json.dumps(command), status_token) for _ in range(2)]
                 one, two = [job.result(timeout=8) for job in jobs]
