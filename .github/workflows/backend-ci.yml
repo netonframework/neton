@@ -537,6 +537,18 @@ jobs:
           bash tools/ci/run-durable-object-contracts.sh \
             examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe \
             "$RUNNER_TEMP/durable-object-contracts.log"
+      - name: Real PostgreSQL and MinIO multipart crash recovery (required)
+        shell: bash
+        env:
+          PGUSER: neton_gate
+          PGPASSWORD: disposable_gate_only
+          PGPORT: "16439"
+        run: |
+          set -o pipefail
+          python3 -B -u tools/ci/durable_payload_multipart.py linuxX64Test \
+            --no-daemon -I tools/ci/require-published-dependencies.init.gradle \
+            -Pnetonstream.local=false -Pneton.database.driver=postgres \
+            2>&1 | tee "$RUNNER_TEMP/durable-multipart.log"
       - name: Retain Durable build logs
         if: always()
         uses: actions/upload-artifact@v7.0.2
@@ -545,6 +557,7 @@ jobs:
           path: |
             ${{ runner.temp }}/durable-gradle-*.log
             ${{ runner.temp }}/durable-object-contracts.log
+            ${{ runner.temp }}/durable-multipart.log
           if-no-files-found: error
 
   redis-contracts:
