@@ -6,6 +6,7 @@ import kotlinx.serialization.Serializable
 import neton.database.api.DbContext
 import neton.database.api.Row
 import neton.database.sql.PostgresDialect
+import neton.http.diagnostics.currentHttpTrace
 
 @Serializable
 data class InboxScope(val namespace: String, val tenant: String, val source: String, val target: String) {
@@ -89,8 +90,10 @@ class AsyncInbox(private val db: DbContext, private val scope: InboxScope,
         }
     }
 
-    suspend fun accept(id: DeliveryIdentity, acceptUntil: Long, canonicalPayload: String): AsyncInboxReceipt =
-        acceptAt(id, acceptUntil, canonicalPayload, null)
+    suspend fun accept(id: DeliveryIdentity, acceptUntil: Long, canonicalPayload: String): AsyncInboxReceipt {
+        val trace = if (reservedSink == null) null else currentHttpTrace()?.let { OutboxDeliveryTrace(it.traceId, it.spanId) }
+        return acceptAt(id, acceptUntil, canonicalPayload, trace)
+    }
 
     internal suspend fun acceptAt(id: DeliveryIdentity, acceptUntil: Long, canonicalPayload: String,
         trace: OutboxDeliveryTrace?, resultQueue: PostgresResultOutbox? = null): AsyncInboxReceipt {

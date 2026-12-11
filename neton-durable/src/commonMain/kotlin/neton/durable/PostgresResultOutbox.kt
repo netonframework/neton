@@ -44,6 +44,7 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
     /**
      * Bind one dedicated Async Inbox scope to a trusted sender operation and deadline.
      * New canonical acceptances reserve RESULT capacity before their RECEIVED receipt can commit.
+     * If Neton HTTP trace context is enabled, the canonical receipt records its first trace (V037 required).
      * All accepting instances for this scope must use the same binding, including during rollouts.
      */
     fun reservedTerminalSink(operationId: String, sendUntil: Long): AsyncInboxTerminalSink =

@@ -198,7 +198,8 @@ fun main(args: Array<String>) {
     }
     val resultUrl = getEnv("DC03_ASYNC_RESULT_URL")
     val callbackCommand = getEnv("DC03_CALLBACK_COMMAND") == "1"
-    val traceCallback = callbackCommand && getEnv("DC03_CALLBACK_TRACE") == "1"
+    val reserveAsyncResult = getEnv("DC03_ASYNC_RESERVE_RESULT") == "1"
+    val traceResult = (callbackCommand || reserveAsyncResult) && getEnv("DC03_RECEIVER_RESULT_TRACE") == "1"
     val client = if (role != "receiver" || resultUrl != null) HttpClient.create {
         if (resultUrl != null) getEnv("DC03_RESULT_HTTP_TIMEOUT_MS")?.toLong()?.let { requestMillis = it }
     } else null
@@ -221,7 +222,7 @@ fun main(args: Array<String>) {
     }
     val resultTransport = resultScope?.let {
         val resultClient = checkNotNull(client)
-        val instrumented = if (!traceCallback) resultClient else object : HttpClient by resultClient {
+        val instrumented = if (!traceResult) resultClient else object : HttpClient by resultClient {
             override fun stream(request: HttpClientRequest) = flow {
                 val attempt = checkNotNull(currentOutboxHttpAttempt())
                 val log = checkNotNull(currentCoroutineContext()[LogContext])
@@ -244,13 +245,13 @@ fun main(args: Array<String>) {
             }
         NetonHttpResultTransport(instrumented,
             mapOf(it to OutboxHttpPeer(checkNotNull(resultUrl), "Bearer " + env("ASYNC_RESULT_TOKEN"),
-                propagateDeliveryTrace = traceCallback)), attemptLogger)
+                propagateDeliveryTrace = traceResult)), attemptLogger)
     }
     val async = if (role == "receiver" && getEnv("DC03_ASYNC_INBOX") == "1") {
         val sink = if (resultQueue != null) {
             val operation = env("ASYNC_RESULT_OPERATION")
             val deadline = env("ASYNC_RESULT_DEADLINE").toLong()
-            if (getEnv("DC03_ASYNC_RESERVE_RESULT") == "1") resultQueue.reservedTerminalSink(operation, deadline)
+            if (reserveAsyncResult) resultQueue.reservedTerminalSink(operation, deadline)
             else AsyncInboxTerminalSink { transaction, receipt ->
                 resultQueue.enqueue(transaction, SenderResultPush(operation, receipt), deadline)
             }
@@ -294,7 +295,7 @@ fun main(args: Array<String>) {
     try {
         Neton.run(args) {
             http { port = env("PORT").toInt() }
-            if (traceCallback) httpTraceContext { it == "127.0.0.1" }
+            if (traceResult) httpTraceContext { it == "127.0.0.1" }
             if (saga != null && auto) onStart {
                 worker = CoroutineScope(Dispatchers.Default).launch { saga.runDispatcher() }
             }

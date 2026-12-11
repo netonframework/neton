@@ -20,7 +20,7 @@ from saga_recovery_capacity import process_log
 
 def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callback=False, cancel=False, gate_timeout=False,
         settle_wait=False, pending_reserve=False, send_cutoff=False, client_timeout=False, reserved_sink=False):
-    trace = callback and (migrate or cancel)
+    trace = (callback or reserved_sink) and (migrate or cancel)
     original_trace_id = "1" * 32
     original_trace = f"00-{original_trace_id}-{'2' * 16}-00" if trace else None
     other_trace = f"00-{'a' * 32}-{'b' * 16}-00" if trace else None
@@ -140,7 +140,7 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                 "DC03_ASYNC_RESULT_TOKEN": push_token, "DC03_ASYNC_RESULT_OPERATION": operation,
                 "DC03_ASYNC_RESULT_DEADLINE": str(expiry + 600),
                 "DC03_ASYNC_RESULT_STATUS_TOKEN": status_token,
-                "DC03_CALLBACK_TRACE": "1" if trace else "0",
+                "DC03_RECEIVER_RESULT_TRACE": "1" if trace else "0",
                 "DC03_RESULT_ATTEMPT_DIAGNOSTICS": "1" if trace or exhaust else "0",
                 "DC03_RESULT_CANCEL_FIXTURE": "1" if cancel else "0",
                 "DC03_ASYNC_RESERVE_RESULT": "1" if reserved_sink else "0",
@@ -306,7 +306,10 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                 expect(sender_sql("SELECT count(*) FROM nd_remote_result;"), "0")
                 expect(request(port, accept_path, json.dumps(wire), token), (202, body))
         else:
-            status, body = request(port, accept_path, json.dumps(wire), token)
+            if trace:
+                expect(request(port, accept_path, json.dumps(wire), traceparent=other_trace)[0], 401)
+                expect(receiver_sql("SELECT count(*) FROM nd_async_inbox;"), "0")
+            status, body = request(port, accept_path, json.dumps(wire), token, traceparent=original_trace)
             expect(status, 202)
         receipt = json.loads(body)["receiptId"]
 
@@ -424,7 +427,8 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
             root, parent = receiver_trace.split("|")
             assert re.fullmatch(r"[0-9a-f]{32}", root) and int(root, 16) != 0
             assert re.fullmatch(r"[0-9a-f]{16}", parent) and int(parent, 16) != 0
-            expect(root, sender_sql("SELECT command_trace_id FROM nd_result_target;"))
+            if callback:
+                expect(root, sender_sql("SELECT command_trace_id FROM nd_result_target;"))
             expect(root, original_trace_id)
             expect(len(wait_for(exported_result_spans, bool, "first RESULT route export")), 1)
             first_log = re.findall(r"^RESULT_ATTEMPT_LOG (.+)$", process_log(receiver.pid), re.MULTILINE)
@@ -562,8 +566,9 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
             expect([row[0] for row in exports], [root, root])
             exported_ids = {row[1] for row in exports}
             assert len(exported_ids) == 2 and exported_ids.isdisjoint(spans) and parent not in exported_ids
-            print("CALLBACK RESULT trace PASS: immutable Inbox trace survives restart and lost ACK; attempts use distinct spans")
-            print("CALLBACK RESULT route export PASS: both committed observations correlate to the original trace")
+            lane = "CALLBACK RESULT" if callback else "ASYNC RESULT"
+            print(f"{lane} trace PASS: immutable Inbox trace survives restart and lost ACK; attempts use distinct spans")
+            print(f"{lane} route export PASS: both committed observations correlate to the original trace")
         else:
             expect(trace_headers, [None, None])
         if migrate:
@@ -609,3 +614,4 @@ if __name__ == "__main__":
     run(binary, callback=True)
     run(binary, callback=True, cancel=True)
     run(binary, migrate=True, callback=True)
+    run(binary, migrate=True, reserved_sink=True)
