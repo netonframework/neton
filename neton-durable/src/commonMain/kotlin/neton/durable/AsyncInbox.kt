@@ -99,7 +99,6 @@ class AsyncInbox(private val db: DbContext, private val scope: InboxScope,
         trace: OutboxDeliveryTrace?, resultQueue: PostgresResultOutbox? = null): AsyncInboxReceipt {
         validate(id)
         requireInline(canonicalPayload)
-        reservedSink?.requireWindow(acceptUntil)
         val params = scope.params() + mapOf("msg" to id.messageId, "inv" to id.invocationId,
             "digest" to id.requestDigest, "deadline" to acceptUntil, "payload" to canonicalPayload)
         val traceColumns = if (trace == null) "" else ",receiver_trace_id,receiver_parent_span_id"
@@ -110,12 +109,12 @@ class AsyncInbox(private val db: DbContext, private val scope: InboxScope,
                 INSERT INTO nd_async_inbox(namespace,tenant,source_id,target_id,message_id,invocation_id,digest,accept_until,payload$traceColumns)
                 SELECT :ns,:tenant,:src,:dst,:msg,:inv,:digest,:deadline,:payload$traceValues
                 WHERE :deadline > extract(epoch FROM clock_timestamp()) ON CONFLICT DO NOTHING
-                RETURNING accept_until>extract(epoch FROM clock_timestamp()) AS in_window
+                RETURNING accept_until>extract(epoch FROM clock_timestamp()) AS in_window,receipt_id::text AS rid
             """.trimIndent(), params + traceArgs).singleOrNull()
             // The row can wait in INSERT after the input filter has already passed.
             if (inserted?.boolean("in_window") == false) throw DeliveryExpired()
             if (inserted != null) {
-                if (reservedSink != null) reservedSink.reserve(this, acceptUntil)
+                if (reservedSink != null) reservedSink.reserve(this, inserted.string("rid"), acceptUntil)
                 else resultQueue?.reserveAccepted(this, acceptUntil)
             }
             val row = find(id) ?: run {

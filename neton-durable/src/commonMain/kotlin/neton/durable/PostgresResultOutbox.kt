@@ -43,9 +43,9 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
 
     /**
      * Bind one dedicated Async Inbox scope to a trusted sender operation and deadline.
-     * New canonical acceptances reserve RESULT capacity before their RECEIVED receipt can commit.
+     * New canonical acceptances reserve RESULT capacity and pin this operation and deadline (V044 required).
      * If Neton HTTP trace context is enabled, the canonical receipt records its first trace (V037 required).
-     * All accepting instances for this scope must use the same binding, including during rollouts.
+     * Drain legacy pending work before enabling this sink; unbound receipts cannot be implicitly rebound.
      */
     fun reservedTerminalSink(operationId: String, sendUntil: Long): AsyncInboxTerminalSink =
         ReservedTerminalSink(operationId, sendUntil)
@@ -58,15 +58,25 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
             require(ownerDb === db && ownerScope == scope) { "RESULT sink must share its Inbox database and scope" }
         }
 
-        fun requireWindow(acceptUntil: Long) {
+        suspend fun reserve(transaction: DbContext, receiptId: String, acceptUntil: Long) {
             require(acceptUntil <= sendUntil) { "Inbox acceptance cannot outlive its RESULT deadline" }
+            reserveAccepted(transaction, acceptUntil)
+            check(transaction.execute("""
+                UPDATE nd_async_inbox SET result_operation_id=CAST(:operation AS uuid),result_send_until=:deadline
+                WHERE $inboxWhere AND receipt_id=CAST(:receipt AS uuid) AND result_operation_id IS NULL
+            """.trimIndent(), args + mapOf("operation" to operationId, "deadline" to sendUntil, "receipt" to receiptId)) == 1L)
         }
 
-        suspend fun reserve(transaction: DbContext, acceptUntil: Long) =
-            reserveAccepted(transaction, acceptUntil)
-
-        override suspend fun enqueue(transaction: DbContext, receipt: AsyncInboxReceipt) =
-            this@PostgresResultOutbox.enqueue(transaction, SenderResultPush(operationId, receipt), sendUntil)
+        override suspend fun enqueue(transaction: DbContext, receipt: AsyncInboxReceipt) {
+            check(transaction === db)
+            db.requireInboxTerminal(scope, receipt)
+            val binding = transaction.fetchAll("""
+                SELECT result_operation_id::text AS operation,result_send_until AS deadline FROM nd_async_inbox
+                WHERE $inboxWhere AND receipt_id=CAST(:receipt AS uuid) AND result_operation_id IS NOT NULL
+            """.trimIndent(), args + ("receipt" to receipt.receiptId)).singleOrNull() ?: throw ResultOutboxUnavailable()
+            this@PostgresResultOutbox.enqueue(transaction, SenderResultPush(binding.string("operation"), receipt),
+                binding.long("deadline"))
+        }
     }
 
     /** Called after inserting a canonical Inbox row, while both the record and its reservation are uncommitted. */

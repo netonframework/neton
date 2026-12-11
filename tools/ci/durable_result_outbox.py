@@ -8,6 +8,7 @@ import secrets
 import subprocess
 import sys
 import threading
+import uuid
 from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -34,11 +35,14 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
         target_db, target_sql = stack.enter_context(database("receiver")) if migrate else (receiver_db, receiver_sql)
         failure_schema = (ROOT / "neton-durable/sql/postgresql/V033__async_result_failure.sql").read_text()
         trace_schema = (ROOT / "neton-durable/sql/postgresql/V037__callback_inbox_trace.sql").read_text()
+        binding_schema = (ROOT / "neton-durable/sql/postgresql/V044__async_inbox_result_binding.sql").read_text()
         for sql in ((receiver_sql, target_sql) if migrate else (receiver_sql,)):
             sql((ROOT / "neton-durable/sql/postgresql/V032__async_result_outbox.sql").read_text())
             sql("CREATE TABLE receipt_gate(id integer PRIMARY KEY); INSERT INTO receipt_gate VALUES (1);")
         receiver_sql(failure_schema)
         receiver_sql(trace_schema)
+        if reserved_sink:
+            receiver_sql(binding_schema)
         token, push_token, status_token = (secrets.token_hex(32) for _ in range(3))
         with patch.dict("os.environ", {
             "DC03_RESULT_PEER_LEDGER": "http://127.0.0.1:1",
@@ -134,11 +138,12 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
         stack.callback(timeout_reply.set)
         stack.callback(second_ack.set)
 
-        def boot(uri=receiver_db):
+        def boot(uri=receiver_db, changed_binding=False):
             with patch.dict("os.environ", {
                 "DC03_ASYNC_RESULT_URL": f"http://127.0.0.1:{relay.server_port}/result",
-                "DC03_ASYNC_RESULT_TOKEN": push_token, "DC03_ASYNC_RESULT_OPERATION": operation,
-                "DC03_ASYNC_RESULT_DEADLINE": str(expiry + 600),
+                "DC03_ASYNC_RESULT_TOKEN": push_token,
+                "DC03_ASYNC_RESULT_OPERATION": str(uuid.uuid4()) if changed_binding else operation,
+                "DC03_ASYNC_RESULT_DEADLINE": str(expiry - 1 if changed_binding else expiry + 600),
                 "DC03_ASYNC_RESULT_STATUS_TOKEN": status_token,
                 "DC03_RECEIVER_RESULT_TRACE": "1" if trace else "0",
                 "DC03_RESULT_ATTEMPT_DIAGNOSTICS": "1" if trace or exhaust else "0",
@@ -309,7 +314,20 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
             if trace:
                 expect(request(port, accept_path, json.dumps(wire), traceparent=other_trace)[0], 401)
                 expect(receiver_sql("SELECT count(*) FROM nd_async_inbox;"), "0")
-            status, body = request(port, accept_path, json.dumps(wire), token, traceparent=original_trace)
+            if reserved_sink and migrate:
+                with _hold_fixture_lock(receiver_sql, "SELECT pg_backend_pid() FROM ledger FOR UPDATE;",
+                                        "canonical RESULT accepted before the effect can commit") as blocked:
+                    status, body = request(port, accept_path, json.dumps(wire), token, traceparent=original_trace)
+                    expect(status, 202)
+                    blocked(1)
+                    expect(receiver_sql("SELECT result_operation_id,result_send_until,result IS NULL FROM nd_async_inbox;"),
+                           f"{operation}|{expiry + 600}|t")
+                    expect(receiver_sql("SELECT count(*) FROM nd_async_result_outbox;"), "0")
+                    stop(receiver)
+                    receiver, port = boot(changed_binding=True)
+                    expect(request(port, accept_path, json.dumps(wire), token, traceparent=other_trace), (status, body))
+            else:
+                status, body = request(port, accept_path, json.dumps(wire), token, traceparent=original_trace)
             expect(status, 202)
         receipt = json.loads(body)["receiptId"]
 
@@ -461,10 +479,18 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                 expect(target_sql("SELECT count(*) FROM nd_async_inbox;"), "0")
                 expect(target_sql("SELECT count(*) FROM nd_migration_batch;"), "0")
             target_sql(trace_schema)
+            if reserved_sink:
+                cutover("prepare", schema_conflict=True)
+                expect(target_sql("SELECT count(*) FROM nd_async_inbox;"), "0")
+                expect(target_sql("SELECT count(*) FROM nd_migration_batch;"), "0")
+                target_sql(binding_schema)
             cutover("prepare")
             expect(target_sql("SELECT state,attempts,lease_token IS NULL,last_failure FROM nd_async_result_outbox;"),
                    "PENDING|1|t|UNCONFIRMED")
             expect(target_sql("SELECT opened FROM nd_inbox_cutover;"), "f")
+            if reserved_sink:
+                expect(target_sql("SELECT result_operation_id,result_send_until FROM nd_async_inbox;"),
+                       f"{operation}|{expiry + 600}")
             source_probe, reopened_source = boot()
             target_probe, standby = boot(target_db)
             envelope = json.dumps(wire)
@@ -587,6 +613,8 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                 wrong = dict(wire, callbackOperationId="00000000-0000-4000-8000-000000000000")
                 expect(request(restarted, lookup_path, json.dumps(wrong), token)[0], 400)
                 print("DC-30/DC-41 CALLBACK cutover PASS: original operation binding and lost RESULT ACK survive receiver migration")
+            if reserved_sink:
+                print("DC-23/DC-50 ASYNC RESULT binding PASS: changed worker config and migration retain the original operation and deadline")
         elif callback:
             expect(json.loads(sender_sql("SELECT query_wire FROM nd_result_target;")), wire)
             print("DC-30 CALLBACK worker PASS: registered wire dispatches automatically; lost RESULT ACK resumes exactly once")
