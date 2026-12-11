@@ -36,11 +36,13 @@ def restore_quarantined_target(stack, archive):
         statements = Path(work) / "restore.sql"
         subprocess.run(["pg_restore", "--clean", "--if-exists", "--no-owner", "--no-privileges",
                         "--file", statements, archive], check=True)
-        subprocess.run(["psql", "-Xq", "-v", "ON_ERROR_STOP=1", "--single-transaction", "-d", restored,
+        result = subprocess.run(["psql", "-Xq", "-v", "ON_ERROR_STOP=1", "--single-transaction", "-d", restored,
                         "-v", f"restored_database={restored_sql('SELECT current_database();')}",
                         "-v", "restored_generation=1", "-f", migrations / "backup/prepare_inbox_restore.sql",
                         "-f", statements, "-f", migrations / "backup/quarantine_restored_inbox.sql"],
-                       check=True, capture_output=True, text=True)
+                       capture_output=True, text=True)
+        if result.returncode:
+            raise AssertionError(f"Quarantined fixture restore failed: {result.stderr.strip()}")
     return restored, restored_sql
 
 
@@ -516,8 +518,10 @@ def run_upload_restore(binary):
 
 def run_direct_http_closure(binary):
     with ExitStack() as stack:
-        store = Minio(stack, Path(stack.enter_context(TemporaryDirectory())))
-        uri, sql = stack.enter_context(database("payload"))
+        work = Path(stack.enter_context(TemporaryDirectory()))
+        store = Minio(stack, work)
+        uri, sql = stack.enter_context(database("migration"))
+        sql((ROOT / "examples/durable-dc03/sql/payload.sql").read_text())
         migrations = ROOT / "neton-durable/sql/postgresql"
         for migration in ("V038__payload_external_upload_closure.sql", "V040__payload_multipart_fence.sql",
                           "V041__payload_multipart_part_receipts.sql", "V042__payload_direct_owner.sql"):
@@ -526,11 +530,11 @@ def run_direct_http_closure(binary):
         tenant = "payload-external-proof"
         auth = secrets.token_hex(32)
 
-        def boot(auto=False):
+        def boot(auto=False, database_uri=uri):
             access, secret = store.credentials
             config = dict(ENDPOINT=f"http://127.0.0.1:{store.port}", BUCKET="neton-payload-proof",
                           ACCESS=access, SECRET=secret, DIRECT="1", DIRECT_TENANT=tenant, AUTO=str(int(auto)))
-            return start(stack, binary, "payload", uri, auth, payload=config)
+            return start(stack, binary, "payload", database_uri, auth, payload=config)
 
         def call(op, body="", credential=auth):
             return request(port, f"/payload/direct-{op}", body, credential)
@@ -567,7 +571,7 @@ def run_direct_http_closure(binary):
         expect(live.wait(timeout=10), -signal.SIGKILL)
 
         expect(store.call("rotate"), "rotated")
-        _, port = boot(auto=True)
+        active, port = boot(auto=True)
         expect(call("close", handle), (409, b"REFUSED"))
         row = "SELECT upload_phase,cleanup_final FROM nd_payload WHERE object_key=:'key';"
         deadline = time.monotonic() + 10
@@ -578,10 +582,28 @@ def run_direct_http_closure(binary):
         expect(sql("SELECT next_cleanup_at>clock_timestamp() FROM nd_payload WHERE object_key=:'key';", key=unproved_key), "t")
         expect(call("collect", key), (409, b"REFUSED"))
         expect(store.call("exists", key), "present")
+        stop(active)
         for object_key, upload_token in ((key, token), (fresh_key, fresh_token)):
             expect(store.call("verify", tenant, object_key, upload_token), "closed")
             sql("INSERT INTO fixture_external_closure VALUES (:'tenant',:'key',:'token');",
                 tenant=tenant, key=object_key, token=upload_token)
+        archive = work / "direct.dump"
+        archive_target(uri, sql, archive)
+        restored, restored_sql = restore_quarantined_target(stack, archive)
+        # Make the copied record due without waiting for the original's probe cooldown.
+        restored_sql("UPDATE nd_payload SET next_cleanup_at='-infinity' WHERE object_key=:'key';", key=key)
+        _, port = boot(database_uri=restored)
+        expect(restored_sql("SELECT count(*) FROM fixture_external_closure WHERE object_key=:'key' AND token=:'token';",
+                            key=key, token=token), "1")
+        expect(call("reconcile"), (200, b"0"))
+        expect(call("close", handle), (409, b"REFUSED"))
+        expect(call("collect", key), (409, b"REFUSED"))
+        expect(restored_sql(row, key=key), "EXTERNAL_CLAIMED|f")
+        expect(restored_sql("SELECT next_cleanup_at FROM nd_payload WHERE object_key=:'key';", key=key), "-infinity")
+        expect(store.call("exists", key), "present")
+        print("DC-21/DC-38 direct restore PASS: copied closure proof cannot schedule a probe or delete from sealed PostgreSQL")
+
+        _, port = boot(auto=True)
         expect(call("attach", handle), (409, b"REFUSED"))
         deadline = time.monotonic() + 20
         while sql(row, key=key) != "EXTERNAL_CLOSED|t":

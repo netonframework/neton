@@ -209,7 +209,8 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
                     "reference-bridge-check", "read-in-transaction", "prepare-read", "prepare-read-short", "read-prepared", "collect", "sweep",
                     "multipart-begin", "multipart-part", "multipart-complete", "multipart-abort",
                     "multipart-abort-expired", "multipart-collect",
-                    "direct-begin", "direct-claim", "direct-close", "direct-stage", "direct-attach", "direct-collect")) post("/payload/$op") { ctx ->
+                    "direct-begin", "direct-claim", "direct-close", "direct-stage", "direct-attach", "direct-collect",
+                    "direct-reconcile")) post("/payload/$op") { ctx ->
                     if (ctx.request.headers["Authorization"] != auth) {
                         ctx.response.status = HttpStatus.UNAUTHORIZED
                         ctx.response.text("unauthorized")
@@ -237,6 +238,7 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
                                 }
                             }
                             "direct-collect" -> if (direct?.collect(key, ::delete) == true) "COLLECTED" else null
+                            "direct-reconcile" -> direct?.reconcileExpiredExternalUploads(10, 500)?.toString()
                             "begin" -> if (drainEnabled && key != "managed") null
                             else catalog.begin(60_000, 60_000, managed = key == "managed").let { "${it.key}|${it.token}" }
                             "put" -> if (!drainEnabled && db.fetchAll("SELECT 1 FROM nd_payload WHERE tenant='local' AND upload_phase='LEGACY' AND object_key=CAST(:key AS uuid)",
@@ -326,7 +328,7 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
                         catch (_: PayloadReferencePaused) { null }
                         catch (_: DurableStoragePaused) {
                             val phase = when (op) {
-                                "collect", "sweep", "multipart-collect", "direct-collect" -> "COLLECTION"
+                                "collect", "sweep", "multipart-collect", "direct-collect", "direct-reconcile" -> "COLLECTION"
                                 "read", "renew-read", "prepare-read", "prepare-read-short", "read-prepared" -> "READER"
                                 "begin", "managed-put", "stage", "multipart-begin", "multipart-part", "multipart-complete",
                                 "multipart-abort", "multipart-abort-expired", "direct-begin", "direct-claim", "direct-close", "direct-stage" -> "UPLOAD"
