@@ -76,14 +76,24 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
     }
 
     suspend fun findStart(flow: String, key: String): SagaStartReceipt? {
+        boundary()
         require(serialKey(flow) && serialKey(key))
-        val receipt = starts.findStart(flow, key) ?: return null
-        return receipt.takeIf { status(it.sagaId)?.flow == flow }
+        return db.transaction {
+            requireSerialSagaLocalRead(scope, writerEpoch)
+            fetchAll("""
+                SELECT replace(b.saga_id::text,'-','') AS saga_id,b.flow_version
+                FROM ns_saga_start b JOIN ns_serial_saga s USING (saga_id)
+                WHERE $SCOPE AND b.flow_name=:flow AND b.start_key=:key
+            """.trimIndent(), scopeArgs + mapOf("flow" to flow, "key" to key)).singleOrNull()?.let {
+                SagaStartReceipt(it.string("saga_id"), it.int("flow_version"))
+            }
+        }
     }
 
     suspend fun status(sagaId: String): SerialSagaStatus? {
         boundary()
         return db.transaction {
+            requireSerialSagaLocalRead(scope, writerEpoch)
             val saga = lock(sagaId) ?: return@transaction null
             SerialSagaStatus(saga.id, saga.flow, saga.version, saga.revision, saga.state,
                 saga.current?.let { invocation(saga, it).intent }, saga.stop, saga.attention)
@@ -94,6 +104,7 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
     suspend fun history(sagaId: String): List<SerialSagaInvocation>? {
         boundary()
         return db.transaction {
+            requireSerialSagaLocalRead(scope, writerEpoch)
             val saga = lock(sagaId) ?: return@transaction null
             fetchAll("$INTENT WHERE saga_id=CAST(:id AS uuid) ORDER BY direction DESC, " +
                 "CASE WHEN direction='FORWARD' THEN ordinal ELSE -ordinal END", saga.args).map {

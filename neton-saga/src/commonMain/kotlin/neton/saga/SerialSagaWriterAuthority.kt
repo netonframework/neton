@@ -58,6 +58,27 @@ internal suspend fun DbContext.serialSagaWriterAuthorized(scope: SagaStartScope,
     return serialSagaWriterAuthorizedUnderLock(scope, writerEpoch, installed, settling)
 }
 
+internal suspend fun DbContext.requireSerialSagaLocalRead(scope: SagaStartScope, epoch: Long) {
+    limitSerialSagaReadWaits()
+    val installed = try {
+        serialSagaScopeLock(scope, exclusive = false, tryShared = true)
+    } catch (_: SerialSagaMaintenanceBusy) {
+        throw SerialSagaWriterFenced()
+    }
+    val row = if (installed) serialSagaCutover(scope) else null
+    val allowed = if (row == null) epoch == 0L
+        else row.long("writer_epoch") == epoch && row.string("phase") in setOf("SOURCE", "DRAINING", "ACTIVE")
+    if (!allowed) throw SerialSagaWriterFenced()
+}
+
+private suspend fun DbContext.limitSerialSagaReadWaits() {
+    fetchAll("""
+        SELECT CASE WHEN setting::integer NOT BETWEEN 1 AND 1000
+            THEN set_config(name,'1s',true) END AS capped
+        FROM pg_settings WHERE name IN ('lock_timeout','statement_timeout')
+    """.trimIndent()).also { check(it.size == 2) }
+}
+
 internal enum class SerialSagaResultAdmission { ACTIVE, EVIDENCE_ONLY, FENCED }
 
 /** The shared lock orders evidence commit against the exclusive retirement snapshot. */
@@ -107,11 +128,7 @@ internal class SerialSagaWriterDb(
         if (receiptRead) {
             check(commandScope == null)
             execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED, READ ONLY")
-            fetchAll("""
-                SELECT CASE WHEN setting::integer NOT BETWEEN 1 AND 1000
-                    THEN set_config(name,'1s',true) END AS capped
-                FROM pg_settings WHERE name IN ('lock_timeout','statement_timeout')
-            """.trimIndent()).also { check(it.size == 2) }
+            limitSerialSagaReadWaits()
         }
         val installed = try {
             serialSagaScopeLock(scope, exclusive = false, tryShared = receiptRead)

@@ -85,13 +85,13 @@ class SerialSagaMigrationPostgresTest {
         assertNull(replacement.activation(retargeted))
         assertNull(b.activate(plan) { proof.copy(receiptId = "00000000-0000-0000-0000-000000000000") })
         assertNull(b.activate(plan) { proof.copy(snapshot = proof.snapshot + " ") })
-        assertNull(to.findStart("flow", "recover"))
+        assertFailsWith<SerialSagaWriterFenced> { to.findStart("flow", "recover") }
 
         // A digest-valid but noncanonical transfer must roll back every import and keep standby closed.
         val malformed = proof.snapshot.dropLast(1) + ",\"unexpected\":[]}"
         val digest = target.serialSagaDigest("neton-serial-saga-move-v1:${Json.encodeToString(plan)}:${proof.receiptId}:$malformed")
         assertFailsWith<IllegalStateException> { b.activate(plan) { proof.copy(snapshot = malformed, digest = digest) } }
-        assertNull(to.findStart("flow", "recover"))
+        assertFailsWith<SerialSagaWriterFenced> { to.findStart("flow", "recover") }
         assertEquals(plan, b.reservation(plan)?.plan)
         val activation = assertNotNull(SerialSagaMigration(target, plan.target).activate(plan, a::retirement))
         assertEquals(proof.receiptId, activation.retirementId)
@@ -195,7 +195,9 @@ class SerialSagaMigrationPostgresTest {
             assertEquals(SagaWorkerOutcome.PROGRESSED, worker.await())
         }
         assertEquals(listOf(SagaDiscardedReplyReason.FENCED_WRITER), discarded)
-        assertNull(from.history(id)?.single()?.result)
+        assertFailsWith<SerialSagaWriterFenced> { from.history(id) }
+        val unsettled = "SELECT result_json IS NULL AS unsettled FROM ns_serial_saga_intent WHERE invocation_id=:inv"
+        assertTrue(source.fetchAll(unsettled, args).single().boolean("unsettled"))
         assertEquals(1, to.history(id)?.single()?.attempts)
         assertFalse(source.transaction { serialSagaWriterAuthorized(plan.scope, plan.source.epoch) })
         assertTrue(target.transaction { serialSagaWriterAuthorized(plan.scope, plan.target.epoch) })
@@ -203,7 +205,7 @@ class SerialSagaMigrationPostgresTest {
         assertEquals(2, to.history(id)?.single()?.attempts)
         assertEquals(SagaResultDisposition.APPLIED, to.recordResult(original.ref, success, plan.target.epoch))
         assertEquals(SagaResultDisposition.CONFLICT, to.recordResult(original.ref, failed, plan.target.epoch))
-        assertNull(from.history(id)?.single()?.result)
+        assertTrue(source.fetchAll(unsettled, args).single().boolean("unsettled"))
     }
 
     @Test
@@ -269,7 +271,7 @@ class SerialSagaMigrationPostgresTest {
         assertFailsWith<SerialSagaWriterFenced> { oldArchive.archive(archive, "operator") { true } }
         assertFailsWith<SerialSagaPendingCapacityPaused> { b.activate(plan, a::retirement) }
         assertNull(b.activation(plan))
-        assertNull(to.findStart("flow", "pending"))
+        assertFailsWith<SerialSagaWriterFenced> { to.findStart("flow", "pending") }
         val otherReceipt = other.cancel("ops", SagaCancelCommand(blocker.sagaId, "cancel", 0, "release capacity"), "operator") { true }
         val activation = assertNotNull(b.activate(plan, a::retirement))
         assertEquals(activation, b.activate(plan) { error("Activation already committed") })

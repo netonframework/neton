@@ -164,7 +164,7 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
         }
         routing {
             get("/ready") { it.response.text(role) }
-            val routes = if (saga != null) listOf("start", "status", "tick", "result", "cancel", "cancel-status", "recover", "recover-status", "archive", "archive-status")
+            val routes = if (saga != null) listOf("start", "start-status", "status", "tick", "result", "cancel", "cancel-status", "recover", "recover-status", "archive", "archive-status")
             else listOf("dispatch", "query")
             val cutoverRoutes = if (migration != null) listOf("move-prepare", "move-reserve", "move-reservation", "move-freeze",
                 "move-retirement", "move-activate", "move-activation") else emptyList()
@@ -211,6 +211,7 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
                         val start = json.decodeFromString<SerialStart>(raw)
                         checkNotNull(saga).start("checkout", start.key, start.version, start.input).sagaId
                     }
+                    "start-status" -> checkNotNull(saga).findStart("checkout", raw)?.sagaId
                     "status" -> checkNotNull(saga).status(raw)?.let { "${it.state}|${it.flowVersion}|${it.current?.operation.orEmpty()}" }
                     "worker-stop" -> {
                         worker?.cancelAndJoin()

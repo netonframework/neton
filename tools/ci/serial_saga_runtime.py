@@ -605,6 +605,8 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                     legacyCommandScopes=["checkout"], capacityPool="serial-fixture"))
                 expect(request(restored_port, "/serial/tick", "", token), (409, b"FENCED"))
                 expect(request(restored_port, "/serial/start", start_wire, token), (409, b"FENCED"))
+                expect(request(restored_port, "/serial/start-status", "original", token), (409, b"FENCED"))
+                expect(request(restored_port, "/serial/status", saga, token), (409, b"FENCED"))
                 expect(request(restored_port, "/serial/archive-status", command, operator), (409, b"FENCED"))
                 expect(request(restored_port, "/serial/result", json.dumps(evidence["reserve"]), token), (409, b"FENCED"))
                 expect(request(restored_port, "/serial/move-prepare", plan, operator), (409, b"FENCED"))
@@ -726,6 +728,10 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             target_proc, target_port = boot(target_uri, target_endpoint)
             expect(call("move-prepare", plan, operator), (200, b"PREPARED"))
             expect(request(target_port, "/serial/move-reserve", plan, operator), (200, b"RESERVED"))
+            expect(call("start-status", "original"), first)
+            expect(call("start-status", "missing"), (404, b"UNKNOWN"))
+            expect(request(target_port, "/serial/start-status", "original", token), (409, b"FENCED"))
+            expect(request(target_port, "/serial/status", saga, token), (409, b"FENCED"))
             receipt_checks = []
             if not late_drain:
                 cancel_wire = json.dumps(dict(sagaId=saga, commandId="stale-cancel", expectedVersion=9999, reason="test"))
@@ -746,6 +752,8 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 with _hold_fixture_lock(coordinator, fence.replace("_lock_shared", "_lock"), "Saga lookup contention"):
                     for route, wire, _ in receipt_checks:
                         expect(call(route, wire, operator), (409, b"FENCED"))
+                    expect(call("start-status", "original"), (409, b"FENCED"))
+                    expect(call("status", saga), (409, b"FENCED"))
                 for route, wire, reply in receipt_checks:
                     expect(call(route, wire, operator), reply)
             with _hold_fixture_lock(coordinator, fence, "serial saga shared writer"):
@@ -762,6 +770,8 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                     WHERE operation='capture';
                 """)
                 expect(call("move-freeze", plan, operator), (409, b"FENCED"))
+                expect(call("start-status", "original"), first)
+                expect(call("status", saga)[0], 200)
                 expect(call("result", capture_wire), (503, b"RETRY_AUTHORITY"))
                 coordinator("""
                     UPDATE ns_serial_saga_cutover SET drain_deadline=clock_timestamp()-interval '1 second';
@@ -836,6 +846,8 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             audit_wire = json.dumps({"plan": json.loads(plan), "receiptId": pre_terminal["receiptId"]})
             expect(request(target_port, "/serial/management-audit", audit_wire, operator), (503, b"UNKNOWN"))
             expect(call("management-audit", audit_wire, operator), (503, b"UNKNOWN"))
+            expect(call("start-status", "original"), (409, b"FENCED"))
+            expect(call("status", saga), (409, b"FENCED"))
             for route, wire, _ in receipt_checks:
                 expect(call(route, wire, operator), (409, b"FENCED"))
             expect(call("tick"), (200, b"IDLE"))
@@ -935,6 +947,10 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                     expect(saved_timers, [json.loads(timer_dependency[1](json.dumps(timer_dependency[0]))[1])])
                 print("DC-39/DC-41 dependency audit PASS: evidence and Saga writer activation commit together")
             expect(target(pending), source_pending)
+            expect(call("start-status", "original"), first)
+            expect(call("start-status", "missing"), (404, b"UNKNOWN"))
+            expect(call("status", saga)[0], 200)
+            print("DC-35 Saga local lookup PASS: original key and status only from the current database authority")
             expect(call("management-audit", audit_wire), (401, b"UNAUTHORIZED"))
             expect(call("management-audit", audit_wire, operator),
                    (200, f"{pre_terminal['receiptId']}|pre-terminal|CONFLICT".encode()))
