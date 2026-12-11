@@ -87,7 +87,9 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
         SerialSagaStep("capture", action("payment", "capture"), action("payment", "refund")),
         SerialSagaStep("ship", action("stock", "reject-shipment"), null),
     )
-    val client = if (role == "coordinator") HttpClient.create {} else null
+    val client = if (role == "coordinator") HttpClient.create {
+        getEnv("DC03_TRACE_SERIAL_HTTP_TIMEOUT_MS")?.toLong()?.let { requestMillis = it }
+    } else null
     val scope = SagaStartScope("serial-fixture", "local", "checkout")
     val endpoint = getEnv("DC03_TRACE_MIGRATION_ENDPOINT")?.let { json.decodeFromString<SerialSagaMigrationEndpoint>(it) }
     val epoch = endpoint?.epoch ?: 0L

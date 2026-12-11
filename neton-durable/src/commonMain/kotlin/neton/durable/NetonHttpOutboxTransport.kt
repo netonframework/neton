@@ -9,6 +9,7 @@ import neton.core.annotations.InternalNetonApi
 import neton.core.http.HttpHeaders
 import neton.http.client.HttpClient
 import neton.http.client.HttpClientBody
+import neton.http.client.HttpClientError
 import neton.http.client.HttpClientException
 import neton.http.client.HttpClientMethod
 import neton.http.client.HttpClientRequest
@@ -131,12 +132,13 @@ private class BadReceipt : Exception()
 
 /** Shared bounded reader for Neton protocols that only accept a complete HTTP 200 receipt. */
 @InternalNetonApi
-suspend fun HttpClient.readDurableReceiptText(request: HttpClientRequest, limit: Int): String? =
-    readDurableHttpBody(request, limit) { it == 200 }?.text
+suspend fun HttpClient.readDurableReceiptText(request: HttpClientRequest, limit: Int,
+    onTimeout: (() -> Unit)? = null): String? =
+    readDurableHttpBody(request, limit, onTimeout) { it == 200 }?.text
 
 /** Accept one complete bounded response; cancellation continues to belong to the caller. */
 internal suspend fun HttpClient.readDurableHttpBody(request: HttpClientRequest, limit: Int,
-    accepts: (Int) -> Boolean): DurableHttpBody? {
+    onTimeout: (() -> Unit)? = null, accepts: (Int) -> Boolean): DurableHttpBody? {
     val body = ByteArray(limit)
     var size = 0
     var status: Int? = null
@@ -167,7 +169,8 @@ internal suspend fun HttpClient.readDurableHttpBody(request: HttpClientRequest, 
         val code = status ?: return null
         if (!ended) return null
         DurableHttpBody(code, body.decodeToString(endIndex = size, throwOnInvalidSequence = true))
-    } catch (_: HttpClientException) {
+    } catch (failure: HttpClientException) {
+        if (failure.error is HttpClientError.Timeout) onTimeout?.invoke()
         null
     } catch (_: BadReceipt) {
         null

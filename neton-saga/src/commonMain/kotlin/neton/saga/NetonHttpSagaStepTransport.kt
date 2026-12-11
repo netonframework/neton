@@ -103,9 +103,12 @@ class NetonHttpSagaStepTransport(private val client: HttpClient, participants: M
     @OptIn(InternalNetonApi::class)
     private suspend fun readReceipt(request: HttpClientRequest, intent: SagaStepIntent,
         observe: ((Outcome) -> Unit)? = null): SagaStepResult? {
-        val body = client.readDurableReceiptText(request, 64 * 1024)
+        var failure = Outcome.NO_VALID_RESPONSE
+        val body = client.readDurableReceiptText(request, 64 * 1024, if (observe == null) null else {
+            { failure = Outcome.TIMEOUT }
+        })
         if (body == null) {
-            observe?.invoke(Outcome.NO_VALID_RESPONSE)
+            observe?.invoke(failure)
             return null
         }
         val receipt = try {

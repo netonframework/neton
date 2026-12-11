@@ -180,6 +180,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 **({"SERIAL_PROPAGATE": "1", "SERIAL_ATTEMPTS": "1"} if migrate or interruption else {}),
                 **({"SERIAL_LEASE_MS": "2000" if interruption == "TIMEOUT" else "30000",
                     "SERIAL_STOP_CONTROL": "1"} if interruption else {}),
+                **({"SERIAL_HTTP_TIMEOUT_MS": "2000"} if interruption == "CLIENT_TIMEOUT" else {}),
                 **({"SERIAL_LEASE_MS": "1000"} if claim_expiry else {}),
                 **(dict(control, MIGRATION_ENDPOINT=json.dumps(endpoint)) if migrate or backup else {}),
             })
@@ -219,7 +220,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             invocation = """SELECT invocation_id,attempt,due_ms,lease_until_ms,result_json IS NULL
                             FROM ns_serial_saga_intent WHERE operation='capture';"""
             with ThreadPoolExecutor(max_workers=1) as pool:
-                tick = pool.submit(progress) if interruption == "TIMEOUT" else None
+                tick = pool.submit(progress) if interruption != "CANCELLED" else None
                 try:
                     expect(capture_committed.wait(timeout=6), True)
                     before = coordinator(invocation)
@@ -228,7 +229,8 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                     if interruption == "CANCELLED":
                         expect(call("worker-stop"), (401, b"UNAUTHORIZED"))
                         expect(call("worker-stop", auth=operator), (200, b"STOPPED"))
-                    event = wait_for(lambda: diagnostics(proc.pid, "dispatch", interruption), bool,
+                    expected = "TIMEOUT" if interruption == "CLIENT_TIMEOUT" else interruption
+                    event = wait_for(lambda: diagnostics(proc.pid, "dispatch", expected), bool,
                                      f"Saga HTTP reports {interruption}")
                     if tick is not None:
                         tick.result(timeout=8)
@@ -241,6 +243,9 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             expect(observed, trace_id)
             expect(call("status", saga), (200, b"WAITING|1|capture"))
             expect(coordinator(invocation).split("|")[-1], "t")
+            if interruption == "CLIENT_TIMEOUT":
+                now = int(coordinator("SELECT (extract(epoch FROM clock_timestamp()) * 1000)::bigint;"))
+                assert now < int(before.split("|")[3]), "Saga lease expired before the client-local timeout"
             expect(order.count(("/serial/dispatch", "capture")), 1)
             expect(order.count(("/serial/query", "capture")), 0)
             stop(proc)
@@ -883,6 +888,7 @@ if __name__ == "__main__":
     run(binary, result_race="callback-first")
     run(binary, backup=True)
     run(binary, interruption="TIMEOUT")
+    run(binary, interruption="CLIENT_TIMEOUT")
     run(binary, interruption="CANCELLED")
     if args.native_tests:
         native(args.native_tests.resolve(strict=True))
