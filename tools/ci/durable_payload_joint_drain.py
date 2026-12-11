@@ -10,7 +10,7 @@ from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from durable_dc03 import ROOT, database, expect, hold_table, request, start, stop
+from durable_dc03 import ROOT, _hold_fixture_lock, database, expect, hold_table, request, start, stop
 from durable_payload import minio
 from saga_forward_cutover import kill, unread_post
 from durable_outbox_copy import wait_for
@@ -137,6 +137,9 @@ def run(binary, exhaust=None, with_saga=False):
             proc, port = service()
         copied = json.loads(ok("external-payload/copy", f"{logical_copy}|{uuid.uuid4()}"))
         target_key = copied["bindings"][0]["objectKey"]
+        def lookup(batch="first", slot="body"):
+            return call(endpoint("lookup"), f"{batch}|{slot}|{uuid.uuid4()}")
+        expect(lookup(), (503, b"UNKNOWN"))
         expect(source_exists(key), True)
         expect(target_exists(target_key), True)
         if with_saga:
@@ -309,6 +312,15 @@ def run(binary, exhaust=None, with_saga=False):
         expect(source_sql("SELECT phase FROM nd_migration_control;"), "RETIRED")
         expect(sealed(), proof)
         expect(target_exists(target_key), True)
+        expect(request(port, "/" + endpoint("lookup"), f"first|body|{uuid.uuid4()}")[0], 401)
+        with _hold_fixture_lock(target_sql,
+                                "SELECT pg_backend_pid() FROM pg_advisory_xact_lock(hashtextextended('neton-durable:target',0));",
+                                "payload target authority fence"):
+            expect(lookup(), (503, b"UNKNOWN"))
+            expect(target_sql("SELECT count(*) FROM nd_payload_reader;"), "0")
+        expect(lookup(), (200, value.encode()))
+        expect(lookup(slot="missing"), (404, b"NOT_FOUND"))
+        expect(target_sql("SELECT count(*) FROM nd_payload_reader;"), "0")
         if with_saga:
             expect(json.loads(ok("external-payload/copy", logical_copy)), copied)
             target_sql("UPDATE nd_payload SET retain_until=now(),upload_until=now() WHERE object_key=:'key';",
@@ -317,6 +329,8 @@ def run(binary, exhaust=None, with_saga=False):
             expect(target_exists(orphan), False)
             expect(target_exists(target_key), True)
             expect(target_sql("SELECT count(*) FROM nd_payload_ref WHERE object_key=:'key';", key=target_key), "1")
+            expect(lookup(), (200, value.encode()))
+        print("DC-29/DC-35 payload authority PASS: original batch and slot read only from the active target")
         print("DC-41 joint activation PASS: old MinIO credentials rejected; rollback and restart retain one target activation")
         if with_saga:
             print("DC-39/DC-41 serial Saga + payload PASS: original dependency receipt gates recovery, with no duplicate effect")

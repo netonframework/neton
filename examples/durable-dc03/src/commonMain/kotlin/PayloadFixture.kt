@@ -15,6 +15,7 @@ import neton.core.config.getEnv
 import neton.core.http.HttpHeaders
 import neton.core.http.HttpStatus
 import neton.database.api.DbContext
+import neton.durable.AuthorityLookup
 import neton.durable.DurableStoragePaused
 import neton.durable.MigrationBatchConflict
 import neton.durable.MigrationPayloadCopyRejected
@@ -97,7 +98,7 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
                 region = "us-east-1", bucket = bucket, accessKey = env("TARGET_ACCESS"),
                 secretKey = env("TARGET_SECRET"), pathStyle = true), client)
             val verifier = getEnv("DC03_PAYLOAD_ISOLATION_VERIFIER")
-            ExternalPayloadMigrationFixture(migrationDb, db, catalog, storage, target, drainEnabled) { member, tenant ->
+            ExternalPayloadMigrationFixture(migrationDb, db, catalog, storage, target, client, drainEnabled) { member, tenant ->
                 if (verifier == null) false else try {
                     val response = client.request(HttpClientRequest(HttpClientMethod.Post, verifier,
                         HttpHeaders.of("Authorization" to auth), HttpClientBody.Json(Json.encodeToString(tenant to member))))
@@ -144,6 +145,31 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
                 }
                 val jointOps = if (drainEnabled) listOf("joint-profile", "joint-retire", "joint-activate",
                     "joint-activate-rollback", "joint-generic", "joint-activation") else emptyList()
+                if (migration != null && drainEnabled) post("/external-payload/joint-lookup") { ctx ->
+                    if (ctx.request.headers["Authorization"] != auth) {
+                        ctx.response.status = HttpStatus.UNAUTHORIZED
+                        return@post ctx.response.text("unauthorized")
+                    }
+                    val fields = ctx.request.text().split('|')
+                    val result = try {
+                        require(fields.size == 3)
+                        migration.lookup(fields[0], fields[1], fields[2])
+                    } catch (_: IllegalArgumentException) {
+                        ctx.response.status = HttpStatus.BAD_REQUEST
+                        return@post ctx.response.text("INVALID")
+                    }
+                    when (result) {
+                        is AuthorityLookup.Found -> ctx.response.text(result.value.decodeToString())
+                        AuthorityLookup.NotFound -> {
+                            ctx.response.status = HttpStatus.NOT_FOUND
+                            ctx.response.text("NOT_FOUND")
+                        }
+                        AuthorityLookup.Unknown -> {
+                            ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                            ctx.response.text("UNKNOWN")
+                        }
+                    }
+                }
                 if (migration != null) for (op in listOf("prepare", "copy", "rollback", "takeover", "collect", "collect-key") + jointOps)
                     post("/external-payload/$op") { ctx ->
                         if (ctx.request.headers["Authorization"] != auth) {

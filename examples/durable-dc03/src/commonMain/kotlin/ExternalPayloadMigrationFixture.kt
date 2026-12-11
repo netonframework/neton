@@ -1,6 +1,8 @@
 import kotlinx.serialization.json.Json
 import neton.database.api.DbContext
+import neton.durable.AuthorityLookup
 import neton.durable.ExternalPayloadMigration
+import neton.durable.ExternalPayloadAuthorityRead
 import neton.durable.MigrationAuthority
 import neton.durable.MigrationBatch
 import neton.durable.MigrationBatches
@@ -10,11 +12,16 @@ import neton.durable.MigrationPayloadCopyRejected
 import neton.durable.MigrationPayloadSource
 import neton.durable.PayloadCatalog
 import neton.durable.PayloadMigrationCutover
+import neton.http.client.HttpClient
+import neton.http.client.HttpClientMethod
+import neton.http.client.HttpClientRequest
+import neton.http.client.HttpClientStreamChunk
 import neton.storage.StorageOperator
 import neton.storage.WriteOptions
+import kotlin.time.Duration.Companion.seconds
 
 internal class ExternalPayloadMigrationFixture(private val db: DbContext, sourceDb: DbContext, source: PayloadCatalog,
-    sourceStore: StorageOperator, private val targetStore: StorageOperator, jointDrain: Boolean,
+    sourceStore: StorageOperator, private val targetStore: StorageOperator, client: HttpClient, jointDrain: Boolean,
     verifyExternalIsolation: suspend (MigrationGroupMember, String) -> Boolean) {
     private val target = PayloadCatalog(db, "migration-target")
     private val batches = MigrationBatches(db, "target")
@@ -22,6 +29,29 @@ internal class ExternalPayloadMigrationFixture(private val db: DbContext, source
     private val member = MigrationGroupMember(MigrationCutoverPlan("plan", "a".repeat(64), "origin", 1,
         "target", "8ccaab66-2096-4d8b-9e70-e4116257b588", 2, "c".repeat(64)), 1, "d".repeat(64))
     private val cutover = if (jointDrain) PayloadMigrationCutover(sourceDb, db, member, "local", verifyExternalIsolation) else null
+    private val reader = if (jointDrain) ExternalPayloadAuthorityRead(db, member.plan, member.manifestVersion,
+        member.manifestDigest, "migration-target", origin::retirement,
+        readTarget = { key, limit, lease ->
+            val url = targetStore.presignRead(key, 5.seconds)
+            val bytes = ByteArray(limit)
+            var size = 0
+            lease.checkLive()
+            client.stream(HttpClientRequest(HttpClientMethod.Get, url)).collect { chunk ->
+                lease.checkLive()
+                val part = when (chunk) {
+                    is HttpClientStreamChunk.Bytes -> chunk.bytes
+                    is HttpClientStreamChunk.Text -> chunk.text.encodeToByteArray()
+                    else -> null
+                }
+                if (part != null) {
+                    require(part.size <= limit - size)
+                    part.copyInto(bytes, size)
+                    size += part.size
+                }
+            }
+            require(size == limit)
+            bytes
+        }, sha256 = ::digest) else null
     private val migration = ExternalPayloadMigration(source, "origin", db, "target", "migration-target",
         readSource = { key, limit, lease ->
             sourceDb.fetchAll("SELECT id FROM payload_read_gate WHERE id=1 FOR UPDATE")
@@ -35,10 +65,14 @@ internal class ExternalPayloadMigrationFixture(private val db: DbContext, source
             db.fetchAll("SELECT id FROM payload_renew_gate WHERE id=1 FOR UPDATE")
             require(targetStore.stat(key).size == limit.toLong())
             targetStore.read(key)
-        }, sha256 = { bytes ->
-            db.fetchAll("SELECT encode(sha256(decode(:hex,'hex')),'hex') AS digest",
-                mapOf("hex" to bytes.toHexString())).single().string("digest")
-        })
+        }, sha256 = ::digest)
+
+    private suspend fun digest(bytes: ByteArray) =
+        db.fetchAll("SELECT encode(sha256(decode(:hex,'hex')),'hex') AS digest",
+            mapOf("hex" to bytes.toHexString())).single().string("digest")
+
+    suspend fun lookup(batchId: String, slot: String, token: String): AuthorityLookup<ByteArray> =
+        requireNotNull(reader).lookup(batchId, slot, token)
 
     suspend fun call(operation: String, input: String): String {
         if (operation == "collect") return target.cleanupBatch(10, 500) { key -> targetStore.delete(key) }.toString()
