@@ -206,7 +206,7 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
                     "reference-bridge-check", "read-in-transaction", "prepare-read", "prepare-read-short", "read-prepared", "collect", "sweep",
                     "multipart-begin", "multipart-part", "multipart-complete", "multipart-abort",
                     "multipart-abort-expired", "multipart-collect",
-                    "direct-begin", "direct-claim", "direct-close", "direct-collect")) post("/payload/$op") { ctx ->
+                    "direct-begin", "direct-claim", "direct-close", "direct-stage", "direct-attach", "direct-collect")) post("/payload/$op") { ctx ->
                     if (ctx.request.headers["Authorization"] != auth) {
                         ctx.response.status = HttpStatus.UNAUTHORIZED
                         ctx.response.text("unauthorized")
@@ -225,6 +225,14 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
                             "direct-begin" -> direct?.beginExternal("owner", 60_000, 60_000)?.let { "${it.key}|${it.token}" }
                             "direct-claim" -> if (direct?.claimExternalUpload("owner", PayloadUpload(key, fields[1])) == true) "CLAIMED" else null
                             "direct-close" -> if (direct?.closeExternalUpload("owner", PayloadUpload(key, fields[1])) == true) "CLOSED" else null
+                            "direct-stage" -> if (direct?.stageExternal("owner", PayloadUpload(key, fields[1]),
+                                    digest(storage.read(key).decodeToString(throwOnInvalidSequence = true))) == true) "STAGED" else null
+                            "direct-attach" -> direct?.let { external ->
+                                db.transaction(external) {
+                                    if (fetchAll("SELECT id FROM fixture_payload_owner WHERE id='owner' FOR UPDATE").isEmpty()) null
+                                    else if (external.attachExternal("owner", PayloadUpload(key, fields[1]))) "ATTACHED" else null
+                                }
+                            }
                             "direct-collect" -> if (direct?.collect(key, ::delete) == true) "COLLECTED" else null
                             "begin" -> if (drainEnabled && key != "managed") null
                             else catalog.begin(60_000, 60_000, managed = key == "managed").let { "${it.key}|${it.token}" }
@@ -318,7 +326,7 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
                                 "collect", "sweep", "multipart-collect", "direct-collect" -> "COLLECTION"
                                 "read", "renew-read", "prepare-read", "prepare-read-short", "read-prepared" -> "READER"
                                 "begin", "managed-put", "stage", "multipart-begin", "multipart-part", "multipart-complete",
-                                "multipart-abort", "multipart-abort-expired", "direct-begin", "direct-claim", "direct-close" -> "UPLOAD"
+                                "multipart-abort", "multipart-abort-expired", "direct-begin", "direct-claim", "direct-close", "direct-stage" -> "UPLOAD"
                                 else -> "REFERENCE"
                             }
                             println("PAYLOAD_${phase}_STORAGE_PAUSED reason=DISK_FULL")

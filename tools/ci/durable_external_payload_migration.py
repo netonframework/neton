@@ -5,6 +5,7 @@ import hashlib
 import http.client
 import json
 import secrets
+import signal
 import subprocess
 import time
 import uuid
@@ -513,9 +514,76 @@ def run_upload_restore(binary):
         print("DC-21/DC-38 PASS: restored upload handles cannot mutate MinIO; the original broker can still finish")
 
 
+def run_direct_http_closure(binary):
+    with ExitStack() as stack:
+        store = Minio(stack, Path(stack.enter_context(TemporaryDirectory())))
+        uri, sql = stack.enter_context(database("payload"))
+        migrations = ROOT / "neton-durable/sql/postgresql"
+        for migration in ("V038__payload_external_upload_closure.sql", "V040__payload_multipart_fence.sql",
+                          "V041__payload_multipart_part_receipts.sql", "V042__payload_direct_owner.sql"):
+            sql((migrations / migration).read_text())
+        sql("CREATE TABLE fixture_external_closure(tenant text, object_key uuid, token uuid);")
+        tenant = "payload-external-proof"
+        auth = secrets.token_hex(32)
+
+        def boot():
+            access, secret = store.credentials
+            config = dict(ENDPOINT=f"http://127.0.0.1:{store.port}", BUCKET="neton-payload-proof",
+                          ACCESS=access, SECRET=secret, DIRECT="1", DIRECT_TENANT=tenant)
+            return start(stack, binary, "payload", uri, auth, payload=config)
+
+        def call(op, body="", credential=auth):
+            return request(port, f"/payload/direct-{op}", body, credential)
+
+        live, port = boot()
+        status, body = call("begin")
+        expect(status, 200)
+        handle = body.decode()
+        key, token = handle.split("|")
+        expect(call("claim", handle, "wrong"), (401, b"unauthorized"))
+        expect(call("claim", handle), (200, b"CLAIMED"))
+        status, body = call("begin")
+        expect(status, 200)
+        fresh = body.decode()
+        fresh_key, fresh_token = fresh.split("|")
+        expect(call("claim", fresh), (200, b"CLAIMED"))
+        expect(store.call("put", tenant, fresh_key, fresh_token), "stored")
+        sql("UPDATE nd_payload SET upload_until=now(),retain_until=now() WHERE object_key=:'key';", key=key)
+        expect(store.call("put", tenant, key, token), "stored")
+        expect(call("close", handle), (409, b"REFUSED"))
+        expect(call("collect", key), (409, b"REFUSED"))
+        expect(store.call("exists", key), "present")
+        live.kill()
+        expect(live.wait(timeout=10), -signal.SIGKILL)
+
+        expect(store.call("rotate"), "rotated")
+        _, port = boot()
+        expect(call("close", handle), (409, b"REFUSED"))
+        for object_key, upload_token in ((key, token), (fresh_key, fresh_token)):
+            expect(store.call("verify", tenant, object_key, upload_token), "closed")
+            sql("INSERT INTO fixture_external_closure VALUES (:'tenant',:'key',:'token');",
+                tenant=tenant, key=object_key, token=upload_token)
+        expect(call("close", handle), (200, b"CLOSED"))
+        expect(call("stage", handle), (409, b"REFUSED"))
+        expect(call("attach", handle), (409, b"REFUSED"))
+        expect(call("collect", key), (200, b"COLLECTED"))
+        expect(call("collect", key), (200, b"COLLECTED"))
+        expect(store.call("exists", key), "missing")
+        expect(sql("SELECT state, cleanup_final FROM nd_payload WHERE object_key=:'key';", key=key), "DELETED|t")
+        expect(sql("SELECT count(*) FROM nd_payload_ref WHERE object_key=:'key';", key=key), "0")
+        expect(call("close", fresh), (200, b"CLOSED"))
+        expect(call("stage", fresh), (200, b"STAGED"))
+        expect(call("attach", fresh), (200, b"ATTACHED"))
+        expect(call("attach", fresh), (200, b"ATTACHED"))
+        expect(sql("SELECT count(*) FROM nd_payload_ref WHERE object_key=:'key' AND owner='owner';", key=fresh_key), "1")
+        expect(store.call("exists", fresh_key), "present")
+        print("DC-38 direct HTTP PASS: late owner-bound PUT stays fenced across restart and is reclaimed only after closure")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     binary = parser.parse_args().binary.resolve(strict=True)
     run(binary)
     run_upload_restore(binary)
+    run_direct_http_closure(binary)
