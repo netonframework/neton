@@ -63,6 +63,10 @@ Updated catalogs refuse upload admission on either seal. Old handles cannot
 claim a managed PUT or direct grant, and the multipart broker cannot mutate
 parts, complete an upload, or issue an explicit or scheduled abort. The seal
 does not revoke credentials or outstanding grants held outside the database.
+Old payload references and prepared read tokens are not authority either.
+Updated catalogs reject new or prepared reads and reference changes on a
+sealed database. Use the original authoritative catalog to recheck current
+ownership before serving object contents.
 
 The integration entry point is `tools/ci/durable_outbox_backup.py <native-fixture>`.
 Use a disposable PostgreSQL instance whose fixture administrator can create databases

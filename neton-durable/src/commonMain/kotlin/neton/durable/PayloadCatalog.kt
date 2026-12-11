@@ -325,7 +325,7 @@ class PayloadCatalog private constructor(
         checkNotNull(directReferences).requireEnlisted()
         return db.fetchAll("""
             SELECT integrity_problem FROM nd_payload WHERE ${directScope(owner)}
-              AND upload_phase='EXTERNAL_CLOSED' AND state IN ('STAGED','LIVE') FOR UPDATE
+              AND upload_phase='EXTERNAL_CLOSED' AND state IN ('STAGED','LIVE') AND $migrationRestoreOpen FOR UPDATE
         """.trimIndent(), directParams(owner, upload)).singleOrNull()
     }
 
@@ -444,7 +444,8 @@ class PayloadCatalog private constructor(
     internal suspend fun attachMultipart(params: Map<String, String>): Boolean {
         check(db.inTransaction())
         val row = db.fetchAll("""
-            SELECT state,integrity_problem FROM nd_payload WHERE $multipartScope AND multipart_step='VERIFIED' FOR UPDATE
+            SELECT state,integrity_problem FROM nd_payload WHERE $multipartScope AND multipart_step='VERIFIED'
+              AND $migrationRestoreOpen FOR UPDATE
         """.trimIndent(), params).singleOrNull() ?: return false
         if (row.string("state") !in setOf("STAGED", "LIVE") || row.integrityProblem() != null) return false
         return attachLocked(params.getValue("key"), params.getValue("owner"))
@@ -452,7 +453,7 @@ class PayloadCatalog private constructor(
 
     internal suspend fun detachMultipart(params: Map<String, String>): Boolean {
         check(db.inTransaction())
-        if (db.fetchAll("SELECT 1 FROM nd_payload WHERE $multipartScope AND multipart_step='VERIFIED' FOR UPDATE",
+        if (db.fetchAll("SELECT 1 FROM nd_payload WHERE $multipartScope AND multipart_step='VERIFIED' AND $migrationRestoreOpen FOR UPDATE",
                 params).isEmpty()) return false
         return detachLocked(params.getValue("key"), params.getValue("owner"))
     }
@@ -591,6 +592,7 @@ class PayloadCatalog private constructor(
         var observed: PayloadIntegrityFailure? = null
         var quarantined: PayloadIntegrityProblem?
         var drainDeliveryDeadline: TimeMark? = null
+        var deliveryClosed = false
         fun requireTime() { if (started.elapsedNow() >= budget.milliseconds) throw PayloadLeaseExpired() }
         fun requireLive() {
             if (!callbackActive) throw PayloadLeaseExpired()
@@ -607,7 +609,7 @@ class PayloadCatalog private constructor(
                         execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
                         if (!ioDrain.admit(this)) throw PayloadLeaseExpired()
                     }
-                    (lock(objectKey) ?: error("Missing payload")).requireHealthy()
+                    (lock(objectKey) ?: throw PayloadLeaseExpired()).requireHealthy()
                     if (!lockReader(params)) throw PayloadLeaseExpired()
                     if (!readerBudgetGate()) throw PayloadLeaseExpired()
                     fetchAll("""
@@ -634,6 +636,10 @@ class PayloadCatalog private constructor(
                 // Acquire the write admission before the payload/reader locks only on the failure path.
                 val recordIntegrity = observed != null && ioDrain?.admit(this) != false
                 val row = lock(objectKey)
+                if (row == null) {
+                    deliveryClosed = true
+                    return@storageTransaction null
+                }
                 observed?.takeIf { recordIntegrity }?.let { failure ->
                     execute("UPDATE nd_payload SET integrity_problem=:problem WHERE $predicate AND state='LIVE' AND digest=:digest AND integrity_problem IS NULL",
                         key(objectKey) + mapOf("problem" to failure.problem.name, "digest" to digest))
@@ -645,11 +651,11 @@ class PayloadCatalog private constructor(
                     val checked = TimeSource.Monotonic.markNow()
                     drainDeliveryDeadline = ioDrain.remainingDeliveryMillis(this)?.let { checked + it.milliseconds }
                 }
-                row?.integrityProblem()
+                row.integrityProblem()
             }
         }
         quarantined?.let { throw PayloadIntegrityFailure(it) }
-        if (drainDeliveryDeadline?.hasPassedNow() == true) throw PayloadLeaseExpired()
+        if (deliveryClosed || drainDeliveryDeadline?.hasPassedNow() == true) throw PayloadLeaseExpired()
         requireTime()
         return result
     }
@@ -675,7 +681,7 @@ class PayloadCatalog private constructor(
             if (ioDrain != null) {
                 if (!ioDrain.admit(this)) return@storageTransaction null
             }
-            val row = lock(objectKey, requireRestoreOpen = true) ?: return@storageTransaction null
+            val row = lock(objectKey) ?: return@storageTransaction null
             if (row.stringOrNull("multipart_store") != store) return@storageTransaction null
             if (row.integrityProblem() != null) return@storageTransaction null
             if (row.long("finalized") == 1L) return@storageTransaction "FINAL"
@@ -753,12 +759,12 @@ class PayloadCatalog private constructor(
 
     private fun key(objectKey: String) = mapOf("tenant" to tenant, "key" to objectKey)
 
-    private suspend fun lock(objectKey: String, requireRestoreOpen: Boolean = false): Row? = db.fetchAll(
+    private suspend fun lock(objectKey: String): Row? = db.fetchAll(
         """SELECT state,digest,upload_phase,integrity_problem,cleanup_final::int::bigint AS finalized,
             to_jsonb(nd_payload)->>'multipart_owner' AS multipart_owner,
             $directOwner AS direct_owner,
             to_jsonb(nd_payload)->>'multipart_store' AS multipart_store FROM nd_payload
-            WHERE $predicate ${if (requireRestoreOpen) "AND $migrationRestoreOpen" else ""} FOR UPDATE""",
+            WHERE $predicate AND $migrationRestoreOpen FOR UPDATE""",
         key(objectKey)).singleOrNull()
 
     private fun Row.integrityProblem(): PayloadIntegrityProblem? = stringOrNull("integrity_problem")?.let(PayloadIntegrityProblem::valueOf)

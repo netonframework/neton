@@ -451,8 +451,16 @@ def run_upload_restore(binary):
         upload_id = sql("SELECT multipart_id FROM nd_payload WHERE object_key=:'key';", key=key)
         direct = ok(live, "direct-begin")
         managed = ok(live, "begin", "managed")
+        readable = ok(live, "begin", "managed")
+        read_key, _ = readable.split("|")
+        expect(ok(live, "managed-put", f"{readable}|original-read"), "STORED")
+        expect(ok(live, "stage", readable), "STAGED")
+        expect(ok(live, "attach", f"{read_key}|owner"), "ATTACHED")
+        prepared = f"{read_key}|owner|{uuid.uuid4()}"
+        expect(ok(live, "prepare-read", prepared), "PREPARED")
         archive = work / "upload.dump"
         archive_target(original, sql, archive)
+        expect(ok(live, "detach", f"{read_key}|owner"), "DETACHED")
         restored, restored_sql = restore_quarantined_target(stack, archive)
         restored_process, clone = start(stack, binary, "payload", restored, auth, payload=config)
         paused, refused = (503, b"PAYLOAD_UPLOAD_PAUSED"), (409, b"REFUSED")
@@ -462,6 +470,28 @@ def run_upload_restore(binary):
         for op, body in (("multipart-part", f"{part}|replacement"), ("multipart-complete", f"{part}|{etag}"),
                          ("multipart-abort", part), ("direct-claim", direct), ("managed-put", f"{managed}|replacement")):
             expect(call(clone, op, body), refused)
+
+        restored_sql("""
+            UPDATE nd_payload_reader SET expires_at=clock_timestamp()+interval '30 seconds',
+                hard_until=clock_timestamp()+interval '1 minute' WHERE object_key=:'key';
+        """, key=read_key)
+        read_state = "SELECT token,version,available FROM nd_payload_reader WHERE object_key=:'key';"
+        original_reader = restored_sql(read_state, key=read_key)
+        expect(original_reader.split("|")[-1], "t")
+        expect(restored_sql("SELECT owner FROM nd_payload_ref WHERE object_key=:'key';", key=read_key), "owner")
+        fresh = f"{read_key}|owner|{uuid.uuid4()}"
+        with hold_table(restored_sql, "payload_read_gate"), hold_table(restored_sql, "payload_renew_gate"):
+            for op, body in (("read", fresh), ("renew-read", fresh), ("prepare-read", fresh),
+                             ("read-prepared", prepared), ("attach", f"{read_key}|owner"),
+                             ("detach", f"{read_key}|owner")):
+                expect(call(clone, op, body), refused)
+        expect(restored_sql(read_state, key=read_key), original_reader)
+        expect(restored_sql("SELECT count(*) FROM fixture_verified_get;"), "0")
+        expect(restored_sql("SELECT owner FROM nd_payload_ref WHERE object_key=:'key';", key=read_key), "owner")
+        expect(call(live, "read", fresh), refused)
+        expect(ok(live, "attach", f"{read_key}|owner"), "ATTACHED")
+        expect(ok(live, "read", fresh), "original-read")
+        print("DC-21/DC-35/DC-43 PASS: restored references cannot authorize reads or reference changes")
 
         restored_sql("UPDATE nd_payload SET upload_until=now(),retain_until=now() WHERE object_key=:'key';", key=key)
         stop(restored_process)
