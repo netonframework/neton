@@ -9,6 +9,7 @@ import subprocess
 import sys
 import threading
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -20,7 +21,9 @@ from saga_recovery_capacity import process_log
 
 
 def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callback=False, cancel=False, gate_timeout=False,
-        settle_wait=False, pending_reserve=False, send_cutoff=False, client_timeout=False, reserved_sink=False):
+        settle_wait=False, pending_reserve=False, send_cutoff=False, client_timeout=False, reserved_sink=False,
+        compete=False):
+    assert not compete or (reserved_sink and not callback and capacity == 256 and not pending_reserve)
     trace = (callback or reserved_sink) and (migrate or cancel)
     original_trace_id = "1" * 32
     original_trace = f"00-{original_trace_id}-{'2' * 16}-00" if trace else None
@@ -140,11 +143,11 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
         stack.callback(timeout_reply.set)
         stack.callback(second_ack.set)
 
-        def boot(uri=receiver_db, changed_binding=False, legacy_sink=False):
+        def boot(uri=receiver_db, changed_binding=False, legacy_sink=False, operation_pin=None):
             with patch.dict("os.environ", {
                 "DC03_ASYNC_RESULT_URL": f"http://127.0.0.1:{relay.server_port}/result",
                 "DC03_ASYNC_RESULT_TOKEN": push_token,
-                "DC03_ASYNC_RESULT_OPERATION": str(uuid.uuid4()) if changed_binding else operation,
+                "DC03_ASYNC_RESULT_OPERATION": str(uuid.uuid4()) if changed_binding else (operation_pin or operation),
                 "DC03_ASYNC_RESULT_DEADLINE": str(expiry - 1 if changed_binding else expiry + 600),
                 "DC03_ASYNC_RESULT_STATUS_TOKEN": status_token,
                 "DC03_RECEIVER_RESULT_TRACE": "1" if trace and not legacy_sink else "0",
@@ -190,7 +193,7 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                     wire,send_until,next_attempt_at)
                 SELECT receipt_id,namespace,tenant,source_id,target_id,'{}',accept_until,
                        to_timestamp(accept_until) FROM slots;
-            """, slots=capacity - int(pending_reserve))
+            """, slots=capacity - int(pending_reserve or compete))
             if pending_reserve:
                 receiver_sql("""
                     INSERT INTO nd_async_inbox(namespace,tenant,source_id,target_id,message_id,invocation_id,digest,
@@ -225,6 +228,64 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
         wire = (dict(identity=identity, operationType="credit", schemaVersion=1, acceptUntil=expiry, payload="7",
                      kind="COMMAND", replyMode="CALLBACK", callbackOperationId=operation)
                 if callback else dict(identity=identity, amount=7, expiresAt=expiry))
+        if compete:
+            other_id = dict(identity, messageId="result-competitor", invocationId="result-competitor")
+            second_status, second_operation = request(sender, "/outbox/results/register", json.dumps(dict(
+                key="auto-result-competitor", retentionUntil=expiry + 600,
+                targets=[dict(identity=other_id, acceptUntil=expiry)])), token)
+            expect(second_status, 200)
+            competitor, other_port = boot(operation_pin=second_operation.decode())
+            inputs = ((port, operation, wire), (other_port, second_operation.decode(), dict(wire, identity=other_id)))
+
+            def accept(index, selected_port=None):
+                initial_port, _, payload = inputs[index]
+                return request(selected_port or initial_port, accept_path, json.dumps(payload), token)
+
+            with _hold_fixture_lock(receiver_sql, "SELECT pg_backend_pid() FROM ledger FOR UPDATE;",
+                                    "business effect must not free the final slot"):
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    with _hold_fixture_lock(receiver_sql, """
+                        SELECT pg_backend_pid() FROM pg_advisory_xact_lock(hashtextextended(jsonb_build_array(
+                            'neton-result-outbox-v1','dc03','local','orders','ledger')::text,0));
+                    """.strip(), "two canonical reservations competing for the final slot") as blocked:
+                        jobs = [pool.submit(accept, index) for index in range(2)]
+                        blocked(2)
+                    replies = [job.result(timeout=8) for job in jobs]
+                expect(sorted(code for code, _ in replies), [202, 503])
+                winner = next(index for index, (code, _) in enumerate(replies) if code == 202)
+                loser = 1 - winner
+                expect(replies[loser], (503, b"RESULT_CAPACITY"))
+                _, winner_operation, winner_payload = inputs[winner]
+                _, loser_operation, loser_payload = inputs[loser]
+                winner_receipt = json.loads(replies[winner][1])["receiptId"]
+                expect(receiver_sql("SELECT receipt_id,result_operation_id FROM nd_async_inbox WHERE result IS NULL;"),
+                       f"{winner_receipt}|{winner_operation}")
+                expect(receiver_sql("SELECT balance,applies FROM ledger;"), "0|0")
+                expect(len(wires), 0)
+
+            def confirm(operation_id, payload, expected_receipt):
+                pushed = json.loads(next_wire())
+                expect((pushed["operationId"], pushed["receipt"]["identity"], pushed["receipt"]["receiptId"]),
+                       (operation_id, payload["identity"], expected_receipt))
+                wait_for(lambda: receiver_sql(
+                    "SELECT state,attempts FROM nd_async_result_outbox WHERE receipt_id=:'id';", id=expected_receipt),
+                    lambda value: value == "CONFIRMED|1", "the reserved result confirms once")
+
+            confirm(winner_operation, winner_payload, winner_receipt)
+            expect(receiver_sql("SELECT balance,applies FROM ledger;"), "7|1")
+            stop(receiver)
+            stop(competitor)
+            _, restarted = boot(operation_pin=loser_operation)
+            expect(request(restarted, "/async/result", json.dumps(loser_payload), token), (404, b"UNKNOWN"))
+            status, accepted = accept(loser, restarted)
+            expect(status, 202)
+            loser_receipt = json.loads(accepted)["receiptId"]
+            confirm(loser_operation, loser_payload, loser_receipt)
+            expect(receiver_sql("SELECT balance,applies FROM ledger;"), "14|2")
+            expect(sender_sql("SELECT count(*) FROM nd_remote_result WHERE state='SUCCEEDED';"), "2")
+            expect(len(wires), 2)
+            print("DC-18 ASYNC RESULT concurrency PASS: two instances share the last reservation; original rejected key recovers")
+            return
         if (callback or reserved_sink) and capacity:
             body = json.dumps(wire)
             lookup_path = "/command/query" if callback else "/async/result"
@@ -670,6 +731,7 @@ if __name__ == "__main__":
     run(binary, capacity=4096, callback=True)
     run(binary, capacity=256, reserved_sink=True, pending_reserve=True)
     run(binary, capacity=4096, reserved_sink=True)
+    run(binary, capacity=256, reserved_sink=True, compete=True)
     run(binary, gate_timeout=True)
     run(binary, settle_wait=True)
     run(binary, send_cutoff=True)
