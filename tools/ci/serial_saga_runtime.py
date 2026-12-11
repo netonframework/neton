@@ -667,6 +667,8 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                         assert dependency_reads[-1][1] in (404, 409), dependency_reads
                         expect(target("SELECT phase FROM ns_serial_saga_cutover;"), "STANDBY")
                         expect(target(pending), "")
+                        expect(request(target_port, "/serial/tick", "", token), (200, b"IDLE"))
+                        expect(request(target_port, "/serial/start", start_wire, token), (409, b"FENCED"))
                         reads = len(dependency_reads)
                         reduced = dict(json.loads(plan), dependencies=[entry[0] for entry in members[:index + 1]])
                         expect(request(target_port, activate, json.dumps(reduced), operator), (409, b"FENCED"))
