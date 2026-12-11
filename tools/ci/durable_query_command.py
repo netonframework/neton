@@ -161,7 +161,7 @@ def verify_intent(binary):
 
 
 def cutover_single_plan(stack, binary, source, target, src, target_sql, origin, token, target_binding,
-                        check_standby=None, upgrade_plan_schema=None):
+                        check_standby=None, upgrade_plan_schema=None, page_size=1):
     status, digest = request(origin, "/outbox/manifest", "", token)
     expect(status, 200)
     plan = dict(migration="query-result-worker", sourceResource="outbox-fixture", sourceEpoch=1,
@@ -193,10 +193,11 @@ def cutover_single_plan(stack, binary, source, target, src, target_sql, origin, 
         envelope = dict(plan=plan, token=controller, version=version, digest=digest.decode())
         return request(port, f"/migration/cutover/{action}", json.dumps(envelope), token)
 
-    status, page = request(origin, "/outbox/export", json.dumps(dict(after=None, limit=1)), token)
+    status, page = request(origin, "/outbox/export", json.dumps(dict(after=None, limit=page_size)), token)
     expect(status, 200)
-    batch = dict(plan=plan, token=controller, id="query-page", expectedVersion=0, cursor=0, nextCursor=1,
-                 page=json.loads(page))
+    page = json.loads(page)
+    expect(len(json.loads(page["rows"])), page_size)
+    batch = dict(plan=plan, token=controller, id="query-page", expectedVersion=0, cursor=0, nextCursor=page_size, page=page)
     if upgrade_plan_schema is not None:
         expect(request(importer, "/migration/cutover/copy-outbox", json.dumps(batch), token)[0], 409)
         for table in ("nd_submission", "nd_result_plan", "nd_result_target", "nd_migration_batch"):

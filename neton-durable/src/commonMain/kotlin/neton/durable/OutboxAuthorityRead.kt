@@ -99,6 +99,13 @@ class OutboxAuthorityRead(
         return SenderTargetResults(targetDb, scope, writer).prepareCommands(context, block)
     }
 
+    /** Prove the fixed target before opening a fan-out transaction. Resolve an ambiguous commit by its original key. */
+    suspend fun <R> fanOutTransaction(scope: OutboxScope, block: suspend DbContext.(OutboxFanOutEnlistment) -> R): R {
+        check(!targetDb.inTransaction()) { "Resolve fan-out authority before starting the target transaction" }
+        if (boundedResolver.resolve() == null) throw OutboxWriterUnavailable()
+        return targetDb.transaction(OutboxFanOut(targetDb, scope, writer), block)
+    }
+
     /**
      * Read an exact recovery audit only on the proven target. Supply the caller scope and actor from
      * trusted authentication; [authorize] must check current access to this command in that scope.

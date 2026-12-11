@@ -13,10 +13,6 @@ import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.add
-import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.put
-import kotlinx.serialization.json.putJsonArray
 import neton.core.Neton
 import neton.core.config.getEnv
 import neton.core.http.HttpStatus
@@ -29,6 +25,7 @@ import neton.durable.NetonHttpOutboxTransport
 import neton.durable.NetonHttpQueryCommandTransport
 import neton.durable.OutboxDispatcher
 import neton.durable.OutboxFanOut
+import neton.durable.OutboxFanOutReceipt
 import neton.durable.OutboxFanOutTarget
 import neton.durable.OutboxHttpPeer
 import neton.http.diagnostics.httpRouteDiagnostics
@@ -93,7 +90,8 @@ private data class OutboxInput(
 private data class OutboxExportRequest(val after: String? = null, val limit: Int)
 
 @Serializable
-private data class FanOutInput(val key: String, val payload: String, val deadline: Long)
+internal data class FanOutInput(val key: String, val payload: String, val deadline: Long,
+    val prepared: Boolean = false, val rollBack: Boolean = false)
 
 @Serializable
 private data class OutboxStatusRequest(
@@ -364,18 +362,24 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
                     ctx.response.text("unauthorized")
                 } else try {
                     val input = Json.decodeFromString<FanOutInput>(ctx.request.text())
-                    val receipt = fanOut.submit(input.key, targets, "order-created", 1, input.payload,
-                        input.deadline, input.deadline, input.deadline)
-                    ctx.response.text(buildJsonObject {
-                        put("invocationId", receipt.invocationId)
-                        putJsonArray("members") {
-                            for (member in receipt.members) add(buildJsonObject {
-                                put("targetId", member.targetId)
-                                put("operationId", member.operationId)
-                                put("messageId", member.messageId)
-                            })
+                    val receipt = if (input.prepared) {
+                        val result = db.transaction(fanOut) {
+                            transaction(fanOut) { enlisted ->
+                                enlisted.enqueue(input.key, targets, "order-created", 1, input.payload,
+                                    input.deadline, input.deadline, input.deadline) { id ->
+                                    check(execute("INSERT INTO fixture_fanout_effect VALUES (CAST(:id AS uuid))",
+                                        mapOf("id" to id)) == 1L)
+                                    if (input.rollBack) throw FixtureOutboxRollback()
+                                }
+                            }
                         }
-                    }.toString(), "application/json")
+                        OutboxFanOutReceipt(result.invocationId, result.members)
+                    } else fanOut.submit(input.key, targets, "order-created", 1, input.payload,
+                        input.deadline, input.deadline, input.deadline)
+                    ctx.response.text(Json.encodeToString(receipt), "application/json")
+                } catch (_: FixtureOutboxRollback) {
+                    ctx.response.status = HttpStatus.CONFLICT
+                    ctx.response.text("ROLLED_BACK")
                 } catch (_: SubmissionConflict) {
                     ctx.response.status = HttpStatus.CONFLICT
                     ctx.response.text("CONFLICT")

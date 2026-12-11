@@ -10,9 +10,27 @@ import neton.http.diagnostics.currentHttpTrace
 data class OutboxFanOutTarget(val targetId: String, val destination: String, val subscriptionVersion: Int = 1)
 
 /** [operationId] addresses this target's handoff, recovery and retention. */
+@Serializable
 data class OutboxFanOutMember(val targetId: String, val operationId: String, val messageId: String)
 
+@Serializable
 data class OutboxFanOutReceipt(val invocationId: String, val members: List<OutboxFanOutMember>)
+
+/** An identity only, not a committed receipt. */
+class EnlistedFanOut internal constructor(val invocationId: String, val members: List<OutboxFanOutMember>)
+
+/** Only the owning prepared transaction can use this capability. */
+class OutboxFanOutEnlistment internal constructor(private val fanOut: OutboxFanOut) {
+    suspend fun enqueue(key: String, targets: List<OutboxFanOutTarget>, operationType: String, schemaVersion: Int,
+        payload: String, acceptUntil: Long, executeUntil: Long, retentionUntil: Long,
+        effect: (suspend DbContext.(invocationId: String) -> Unit)? = null): EnlistedFanOut =
+        fanOut.enqueuePrepared(key, targets, operationType, schemaVersion, payload, acceptUntil, executeUntil,
+            retentionUntil, effect)
+}
+
+/** Prepare the writer before business SQL; a nested call can only join an already prepared writer. */
+suspend fun <R> DbContext.transaction(fanOut: OutboxFanOut, block: suspend DbContext.(OutboxFanOutEnlistment) -> R): R =
+    fanOut.prepare(this, block)
 
 /** One observation of the local delivery group. Handoff does not imply a business result. */
 @Serializable
@@ -48,7 +66,23 @@ class OutboxFanOut(private val db: DbContext, private val scope: OutboxScope, wr
         reader.fanOutStatus(invocationId, access, proveAuthority)
 
     suspend fun submit(key: String, targets: List<OutboxFanOutTarget>, operationType: String, schemaVersion: Int,
-        payload: String, acceptUntil: Long, executeUntil: Long, retentionUntil: Long): OutboxFanOutReceipt {
+        payload: String, acceptUntil: Long, executeUntil: Long, retentionUntil: Long): OutboxFanOutReceipt =
+        append(key, targets, operationType, schemaVersion, payload, acceptUntil, executeUntil, retentionUntil, null, false)
+
+    internal suspend fun <R> prepare(context: DbContext, block: suspend DbContext.(OutboxFanOutEnlistment) -> R): R =
+        bridge.transaction(context) { block(OutboxFanOutEnlistment(this@OutboxFanOut)) }
+
+    internal suspend fun enqueuePrepared(key: String, targets: List<OutboxFanOutTarget>, operationType: String, schemaVersion: Int,
+        payload: String, acceptUntil: Long, executeUntil: Long, retentionUntil: Long,
+        effect: (suspend DbContext.(String) -> Unit)?): EnlistedFanOut {
+        val enlisted = append(key, targets, operationType, schemaVersion, payload, acceptUntil, executeUntil, retentionUntil,
+            effect, true)
+        return EnlistedFanOut(enlisted.invocationId, enlisted.members)
+    }
+
+    private suspend fun append(key: String, targets: List<OutboxFanOutTarget>, operationType: String, schemaVersion: Int,
+        payload: String, acceptUntil: Long, executeUntil: Long, retentionUntil: Long,
+        effect: (suspend DbContext.(String) -> Unit)?, enlisted: Boolean): OutboxFanOutReceipt {
         require(targets.size in 2..MAX_OUTBOX_FANOUT_TARGETS)
         val ordered = targets.sortedBy { it.targetId }
         require(ordered.zipWithNext().none { (first, second) -> first.targetId == second.targetId })
@@ -58,12 +92,13 @@ class OutboxFanOut(private val db: DbContext, private val scope: OutboxScope, wr
             JsonArray(listOf(JsonPrimitive(index), JsonPrimitive(target.targetId), JsonPrimitive(target.destination),
                 JsonPrimitive(target.subscriptionVersion)))
         })
-        val input = JsonArray(listOf(JsonPrimitive("neton-outbox-fanout-v1"), rows, JsonPrimitive(operationType),
+        val profile = if (effect == null) "neton-outbox-fanout-v1" else "neton-outbox-fanout-local-v1"
+        val input = JsonArray(listOf(JsonPrimitive(profile), rows, JsonPrimitive(operationType),
             JsonPrimitive(schemaVersion), JsonPrimitive(payload), JsonPrimitive(acceptUntil), JsonPrimitive(executeUntil),
             JsonPrimitive(retentionUntil))).toString()
         val lookup = mapOf("ns" to scope.namespace, "tenant" to scope.tenant, "caller" to scope.caller,
             "key" to key, "input" to input)
-        return bridge.standalone(write = true) {
+        val persist: suspend DbContext.() -> OutboxFanOutReceipt = {
             val prior = fetchAll("""
                 SELECT operation_id::text AS id, request_digest=$FANOUT_DIGEST AS matches,
                     retention_until<=extract(epoch FROM clock_timestamp()) AS expired
@@ -118,8 +153,10 @@ class OutboxFanOut(private val db: DbContext, private val scope: OutboxScope, wr
                 OutboxFanOutMember(it.string("target_id"), it.string("operation"), it.string("message"))
             }.sortedBy { it.targetId }
             check(members.map { it.targetId } == ordered.map { it.targetId }) { "Incomplete durable fan-out" }
+            if (prior == null) effect?.invoke(this, invocation)
             OutboxFanOutReceipt(invocation, members)
         }
+        return if (enlisted) bridge.enlistedMutation(persist) else bridge.standalone(write = true, persist)
     }
 }
 

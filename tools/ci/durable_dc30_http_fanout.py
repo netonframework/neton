@@ -12,8 +12,11 @@ from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from durable_dc03 import database, expect, request, start
+from durable_dc03 import database, expect, request, start, stop
+from durable_outbox_copy import wait_for as wait_until
 from durable_outbox_trace import OTHER, PARENT, TRACE, WIRE, post
+from durable_query_command import cutover_single_plan
+from saga_forward_cutover import unread_post
 
 
 def wait_for(read, expected):
@@ -219,6 +222,69 @@ def run(binary):
         print("DC-35 fan-out status PASS: both targets observed together; scope, authority and expiration fail closed")
 
 
+def verify_prepared_cutover(binary):
+    with ExitStack() as stack:
+        token = secrets.token_hex(32)
+        source, src = stack.enter_context(database("outbox_migration"))
+        target, tgt = stack.enter_context(database("outbox_migration"))
+        binding = ("fanout-prepared-target", 2)
+        tgt("UPDATE nd_outbox_writer SET resource_id=:'id',generation=2,writable=false;", id=binding[0])
+        for sql in (src, tgt):
+            sql("CREATE TABLE fixture_fanout_effect(invocation_id uuid PRIMARY KEY);")
+        _, origin = start(stack, binary, "outbox", source, token, outbox_drain=True, outbox_fanout=True)
+        deadline = int(src("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint+600;"))
+        request_data = dict(key="prepared-fanout", deadline=deadline, payload="7", prepared=True)
+        wire = json.dumps(request_data)
+        initial_path = "/outbox/submit-fanout"
+        expect(request(origin, initial_path, json.dumps(dict(request_data, rollBack=True)), token),
+               (409, b"ROLLED_BACK"))
+        for table in ("fixture_fanout_effect", "nd_submission", "nd_outbox"):
+            expect(src(f"SELECT count(*) FROM {table};"), "0")
+        status, first = request(origin, initial_path, wire, token)
+        expect(status, 200)
+        first = json.loads(first)
+        expect(src("SELECT invocation_id FROM fixture_fanout_effect;"), first["invocationId"])
+        expect(request(origin, initial_path, json.dumps(dict(request_data, prepared=False)), token), (409, b"CONFLICT"))
+        expect(request(origin, "/outbox/drain", "1000", token)[0], 200)
+        expect(request(origin, "/outbox/freeze", "", token), (200, b"true"))
+        routed_path = "/outbox/authority-fanout"
+
+        def standby(port):
+            expect(request(port, routed_path, wire, token), (503, b"UNKNOWN"))
+            expect(tgt("SELECT count(*) FROM fixture_fanout_effect;"), "0")
+
+        config = cutover_single_plan(stack, binary, source, target, src, tgt, origin, token, binding,
+                                     page_size=2, check_standby=standby)
+        proc, port = start(stack, binary, "migration", target, token, cutover=config)
+        status, replay = request(port, routed_path, wire, token)
+        expect(status, 200)
+        expect(json.loads(replay), first)
+        expect(tgt("SELECT count(*) FROM fixture_fanout_effect;"), "0")
+        next_input = dict(request_data, key="new-fanout")
+        expect(request(port, routed_path, json.dumps(dict(next_input, rollBack=True)), token), (409, b"ROLLED_BACK"))
+        expect(tgt("SELECT count(*) FROM fixture_fanout_effect;"), "0")
+        expect(tgt("SELECT count(*) FROM nd_outbox;"), "2")
+        with unread_post(port, routed_path, json.dumps(next_input), token):
+            invocation = wait_until(lambda: tgt("SELECT invocation_id FROM fixture_fanout_effect;"), bool,
+                                    "fan-out and local effect committed before reply")
+        stop(proc)
+        _, port = start(stack, binary, "migration", target, token, cutover=config)
+        expect(request(port, "/outbox/authority-find", json.dumps(dict(key="new-fanout")), token),
+               (200, invocation.encode()))
+        status, result = request(port, routed_path, json.dumps(next_input), token)
+        expect(status, 200)
+        expect(json.loads(result)["invocationId"], invocation)
+        expect(len(json.loads(result)["members"]), 2)
+        expect(tgt("SELECT count(*) FROM nd_outbox WHERE fanout_invocation_id=:'id';", id=invocation), "2")
+        expect(tgt("SELECT invocation_id FROM fixture_fanout_effect;"), invocation)
+        expect(src("SELECT count(*) FROM nd_outbox;"), "2")
+        expect(src("SELECT count(*) FROM fixture_fanout_effect;"), "1")
+        tgt("UPDATE nd_outbox_writer SET writable=false;")
+        expect(request(port, routed_path, json.dumps(next_input), token), (503, b"UNKNOWN"))
+        expect(tgt("SELECT count(*) FROM nd_outbox;"), "4")
+        print("DC-29/DC-54 fan-out transaction PASS: atomic local effect, original migrated members and lost reply recovery")
+
+
 def run_native(binary):
     with ExitStack() as stack:
         fixtures = (("DELIVERY", "outbox"), ("DELIVERY_RECEIVER", "receiver"),
@@ -239,5 +305,6 @@ if __name__ == "__main__":
     parser.add_argument("--native-tests", type=Path)
     args = parser.parse_args()
     run(args.binary.resolve(strict=True))
+    verify_prepared_cutover(args.binary.resolve(strict=True))
     if args.native_tests is not None:
         run_native(args.native_tests.resolve(strict=True))

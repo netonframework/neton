@@ -8,6 +8,8 @@ import neton.database.api.DbContext
 import neton.durable.EnlistedSenderCommands
 import neton.durable.OutboxAuthorityRead
 import neton.durable.OutboxAdmissionRejected
+import neton.durable.OutboxFanOutReceipt
+import neton.durable.OutboxFanOutTarget
 import neton.durable.OutboxOperationStatus
 import neton.durable.OutboxReadAccess
 import neton.durable.OutboxScope
@@ -38,6 +40,44 @@ private class AuthorityQueryRollback : Exception()
 /** Fixture registration only; applications provide their own current scope and permission policy. */
 internal fun RequestEngine.outboxAuthorityStatusRoute(db: DbContext, read: OutboxAuthorityRead, scope: OutboxScope, auth: String) {
     require(auth.isNotBlank())
+    post("/outbox/authority-fanout") { ctx ->
+        ctx.response.header("Cache-Control", "no-store")
+        if (ctx.request.headers["Authorization"] != auth) {
+            ctx.response.status = HttpStatus.UNAUTHORIZED
+            ctx.response.text("unauthorized")
+            return@post null
+        }
+        val (status, body) = try {
+            val input = Json.decodeFromString<FanOutInput>(ctx.request.text())
+            val targets = listOf("audit", "ledger").map { OutboxFanOutTarget(it, "notifications") }
+            val reference = read.fanOutTransaction(scope) { enlisted ->
+                try {
+                    enlisted.enqueue(input.key, targets, "order-created", 1, input.payload,
+                        input.deadline, input.deadline, input.deadline) { id ->
+                        check(execute("INSERT INTO fixture_fanout_effect VALUES (CAST(:id AS uuid))",
+                            mapOf("id" to id)) == 1L)
+                        if (input.rollBack) throw AuthorityQueryRollback()
+                    }
+                } catch (_: AuthorityQueryRollback) {
+                    null
+                }
+            }
+            val receipt = checkNotNull(reference)
+            HttpStatus.OK to Json.encodeToString(OutboxFanOutReceipt(receipt.invocationId, receipt.members))
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: OutboxWriterUnavailable) {
+            HttpStatus.SERVICE_UNAVAILABLE to "UNKNOWN"
+        } catch (_: AuthorityQueryRollback) {
+            HttpStatus.CONFLICT to "ROLLED_BACK"
+        } catch (_: SubmissionConflict) {
+            HttpStatus.CONFLICT to "CONFLICT"
+        } catch (_: Exception) {
+            HttpStatus.SERVICE_UNAVAILABLE to "COMMIT_UNKNOWN"
+        }
+        ctx.response.status = status
+        ctx.response.text(body)
+    }
     for (kind in listOf("register", "callback", "query", "query-transaction")) post("/outbox/authority-command/$kind") { ctx ->
         ctx.response.header("Cache-Control", "no-store")
         if (ctx.request.headers["Authorization"] != auth) {
