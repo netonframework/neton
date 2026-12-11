@@ -17,6 +17,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from durable_dc03 import ROOT, _hold_fixture_lock, database, expect, request, start, stop
+from durable_outbox_copy import wait_for
 from saga_recovery_capacity import process_log, process_log_path
 from saga_forward_cutover import kill, unread_post
 from saga_recovery_capacity import process_log
@@ -31,7 +32,7 @@ def install(sql):
 
 
 def run(binary, manual=False, migrate=False, takeover=False, automatic=False, claim_expiry=False, capacity_pressure=False,
-        capacity_expiry=False, result_race=None, backup=False):
+        capacity_expiry=False, result_race=None, backup=False, interruption=None):
     with ExitStack() as stack:
         token = secrets.token_hex(32)
         operator = secrets.token_hex(32)
@@ -112,7 +113,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                     if capacity_pressure and operation == "capture":
                         capture_lanes.append(coordinator("SELECT lane FROM ns_serial_saga_worker_capacity ORDER BY lane;"))
                     with lock:
-                        if migrate:
+                        if migrate or interruption:
                             delivery_traces.append((self.path, operation, dict(self.headers)))
                         key = (self.path, operation)
                         traffic[key] += 1
@@ -121,6 +122,10 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                         if status == 200:
                             evidence[operation] = {"ref": intent["ref"], "result": json.loads(result)["result"]}
                         order.append(key)
+                    if interruption and operation == "capture" and self.path == "/serial/dispatch":
+                        capture_committed.set()
+                        expect(release_capture.wait(timeout=8), True)
+                        return
                     if result_race and operation == "capture":
                         if self.path == "/serial/dispatch":
                             capture_committed.set()
@@ -172,7 +177,9 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             proc, started_port = start(stack, binary, "coordinator", database_uri, token, operator=operator, trace={
                 "SERIAL_SAGA": "1", "STOCK": stock_url, "PAYMENT": payment_url,
                 **({"SERIAL_AUTO": "1"} if auto else {}),
-                **({"SERIAL_PROPAGATE": "1", "SERIAL_ATTEMPTS": "1"} if migrate else {}),
+                **({"SERIAL_PROPAGATE": "1", "SERIAL_ATTEMPTS": "1"} if migrate or interruption else {}),
+                **({"SERIAL_LEASE_MS": "2000" if interruption == "TIMEOUT" else "30000",
+                    "SERIAL_STOP_CONTROL": "1"} if interruption else {}),
                 **({"SERIAL_LEASE_MS": "1000"} if claim_expiry else {}),
                 **(dict(control, MIGRATION_ENDPOINT=json.dumps(endpoint)) if migrate or backup else {}),
             })
@@ -194,6 +201,71 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 UPDATE ns_serial_saga_intent i SET due_ms=0 FROM ns_serial_saga s
                 WHERE s.current_invocation=i.invocation_id;
             """)
+
+        if interruption:
+            status, saga = call("start", json.dumps(dict(key="transport-interruption", version=1, input="order-7")),
+                                traceparent=f"00-{trace_id}-{'b' * 16}-01")
+            expect(status, 200)
+            progress()  # Complete inventory before starting the capture exchange.
+            if interruption == "CANCELLED":
+                stop(proc)
+                proc, port = boot(auto=True)
+
+            def diagnostics(pid, method, outcome):
+                prefix = f"SERIAL_HTTP_END {method} {outcome} "
+                rows = [line.split() for line in process_log(pid).splitlines() if line.startswith(prefix)]
+                return rows[-1] if rows else None
+
+            invocation = """SELECT invocation_id,attempt,due_ms,lease_until_ms,result_json IS NULL
+                            FROM ns_serial_saga_intent WHERE operation='capture';"""
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                tick = pool.submit(progress) if interruption == "TIMEOUT" else None
+                try:
+                    expect(capture_committed.wait(timeout=6), True)
+                    before = coordinator(invocation)
+                    expect(before.split("|")[-1], "t")
+                    expect(payment("SELECT count(*) FROM serial_fixture_effect WHERE operation='capture';"), "1")
+                    if interruption == "CANCELLED":
+                        expect(call("worker-stop"), (401, b"UNAUTHORIZED"))
+                        expect(call("worker-stop", auth=operator), (200, b"STOPPED"))
+                    event = wait_for(lambda: diagnostics(proc.pid, "dispatch", interruption), bool,
+                                     f"Saga HTTP reports {interruption}")
+                    if tick is not None:
+                        tick.result(timeout=8)
+                    if interruption == "CANCELLED":
+                        expect(coordinator(invocation), before)
+                finally:
+                    release_capture.set()
+            _, _, _, duration, observed, first_span = event
+            assert int(duration) >= 0
+            expect(observed, trace_id)
+            expect(call("status", saga), (200, b"WAITING|1|capture"))
+            expect(coordinator(invocation).split("|")[-1], "t")
+            expect(order.count(("/serial/dispatch", "capture")), 1)
+            expect(order.count(("/serial/query", "capture")), 0)
+            stop(proc)
+            proc, port = boot()
+            if interruption == "CANCELLED":
+                expect(call("tick"), (200, b"IDLE"))
+                expect(coordinator(invocation), before)
+            coordinator("""UPDATE ns_serial_saga_intent SET due_ms=1,lease_until_ms=1 WHERE operation='capture';
+                           UPDATE ns_serial_saga_worker_capacity SET lease_until_ms=1;""")
+            progress()
+            after = diagnostics(proc.pid, "query", "MATCHED")
+            assert after is not None
+            expect(after[-2], trace_id)
+            assert after[-1] != first_span
+            for index, (_, operation, headers) in enumerate(item for item in delivery_traces if item[1] == "capture"):
+                expect(operation, "capture")
+                expect({name.lower(): value for name, value in headers.items()}["traceparent"].split("-")[2],
+                       first_span if index == 0 else after[-1])
+            expect(order.count(("/serial/dispatch", "capture")), 1)
+            expect(order.count(("/serial/query", "capture")), 1)
+            expect(coordinator("SELECT attempt,succeeded FROM ns_serial_saga_intent WHERE operation='capture';"), "2|t")
+            expect(payment("SELECT count(*) FROM serial_fixture_effect WHERE operation='capture';"), "1")
+            expect(coordinator("SELECT count(*) FROM ns_serial_saga_worker_capacity;"), "0")
+            print(f"DC-05/N12-05 Saga HTTP {interruption} PASS: original capture queried once after restart")
+            return
 
         if result_race:
             start_wire = json.dumps(dict(key="four-way-result-race", version=1, input="order-7"))
@@ -810,5 +882,7 @@ if __name__ == "__main__":
     run(binary, result_race="cancel-first")
     run(binary, result_race="callback-first")
     run(binary, backup=True)
+    run(binary, interruption="TIMEOUT")
+    run(binary, interruption="CANCELLED")
     if args.native_tests:
         native(args.native_tests.resolve(strict=True))

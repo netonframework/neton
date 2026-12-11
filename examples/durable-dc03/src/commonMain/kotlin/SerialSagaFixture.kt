@@ -144,8 +144,11 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
             val cutoverRoutes = if (migration != null) listOf("move-prepare", "move-reserve", "move-reservation", "move-freeze",
                 "move-retirement", "move-activate", "move-activation") else emptyList()
             val auditRoutes = if (migration != null) listOf("management-audit") else emptyList()
-            for (operation in routes + cutoverRoutes + auditRoutes) post("/serial/$operation") { ctx ->
-                val managing = operation.startsWith("cancel") || operation.startsWith("recover") || operation.startsWith("archive") || operation.startsWith("move-")
+            val workerRoutes = if (saga != null && getEnv("DC03_TRACE_SERIAL_STOP_CONTROL") == "1")
+                listOf("worker-stop") else emptyList()
+            for (operation in routes + cutoverRoutes + auditRoutes + workerRoutes) post("/serial/$operation") { ctx ->
+                val managing = operation.startsWith("cancel") || operation.startsWith("recover") || operation.startsWith("archive") ||
+                    operation.startsWith("move-") || operation in workerRoutes
                 val expected = if (managing || operation in auditRoutes) operator else auth
                 if (expected == null || ctx.request.headers["Authorization"] != expected) {
                     ctx.response.status = HttpStatus.UNAUTHORIZED
@@ -175,6 +178,10 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
                         checkNotNull(saga).start("checkout", start.key, start.version, start.input).sagaId
                     }
                     "status" -> checkNotNull(saga).status(raw)?.let { "${it.state}|${it.flowVersion}|${it.current?.operation.orEmpty()}" }
+                    "worker-stop" -> {
+                        worker?.cancelAndJoin()
+                        "STOPPED"
+                    }
                     "tick" -> checkNotNull(saga).runOne(checkNotNull(transport)) {
                         println("SERIAL_SAGA_REPLY_DISCARDED reason=${it.name}")
                     }.name
