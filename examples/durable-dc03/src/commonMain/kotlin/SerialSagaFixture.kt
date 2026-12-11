@@ -61,6 +61,8 @@ import neton.saga.SerialSagaStep
 import neton.saga.SerialSagaWriterFenced
 import neton.saga.authorityProof
 import neton.durable.DurableStoragePaused
+import neton.durable.MigrationActivationReceipt
+import neton.durable.MigrationGroupMember
 
 @Serializable
 private data class SerialStart(val key: String, val version: Int, val input: JsonElement)
@@ -101,12 +103,18 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
     val migration = endpoint?.let { SerialSagaMigration(db, it, capacity) }
     val controlOrigin = getEnv("DC03_TRACE_MIGRATION_PEER")
 
-    suspend fun proof(operation: String, plan: SerialSagaMigrationPlan): String? = try {
+    suspend fun controlRead(operation: String, body: String): String? = try {
         val response = checkNotNull(client).request(HttpClientRequest(HttpClientMethod.Post,
             "${checkNotNull(controlOrigin)}/serial/$operation", HttpHeaders.of("Authorization" to checkNotNull(operator)),
-            HttpClientBody.Json(json.encodeToString(plan))))
+            HttpClientBody.Json(body)))
         response.body.takeIf { response.statusCode == 200 }
     } catch (_: HttpClientException) { null }
+    suspend fun proof(operation: String, plan: SerialSagaMigrationPlan) =
+        controlRead(operation, json.encodeToString(plan))
+    suspend fun activationProof(member: MigrationGroupMember): MigrationActivationReceipt? =
+        controlRead("move-dependency", json.encodeToString(member))?.let {
+            json.decodeFromString<MigrationActivationReceipt>(it)
+        }
     val transport = client?.let { httpClient ->
         val peers = mapOf("stock" to checkNotNull(getEnv("DC03_TRACE_STOCK")),
             "payment" to checkNotNull(getEnv("DC03_TRACE_PAYMENT")))
@@ -167,8 +175,9 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
                         "move-freeze" -> move.freeze(plan) { proof("move-reservation", it)?.let { body -> json.decodeFromString<SerialSagaReservation>(body) } }
                             ?.let { json.encodeToString(it) }
                         "move-retirement" -> move.retirement(plan)?.let { json.encodeToString(it) }
-                        "move-activate" -> move.activate(plan) { proof("move-retirement", it)?.let { body -> json.decodeFromString<SerialSagaRetirement>(body) } }
-                            ?.let { json.encodeToString(it) }
+                        "move-activate" -> move.activateAfterDependencies(plan,
+                            trustedRetirement = { proof("move-retirement", it)?.let { body -> json.decodeFromString<SerialSagaRetirement>(body) } },
+                            trustedActivation = ::activationProof)?.let { json.encodeToString(it) }
                         else -> move.activation(plan)?.let { json.encodeToString(it) }
                     } } catch (_: SerialSagaWriterFenced) { null }
                     if (reply == null) ctx.response.status = HttpStatus.CONFLICT

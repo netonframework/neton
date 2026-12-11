@@ -51,6 +51,12 @@ internal class ExternalPayloadMigrationFixture(private val db: DbContext, source
             val authority = MigrationAuthority("plan", "a".repeat(64), input)
             return when (operation) {
                 "joint-profile" -> joint.profileDigest()
+                "joint-activation" -> {
+                    if (Json.decodeFromString<MigrationGroupMember>(input) != member)
+                        throw MigrationPayloadCopyRejectedForFixture()
+                    Json.encodeToString(batches.activation(member.plan, member.manifestVersion, member.manifestDigest)
+                        ?: throw MigrationPayloadCopyRejectedForFixture())
+                }
                 "joint-retire" -> origin.retire(authority, member.plan, batches::reservation).receiptId
                 "joint-activate", "joint-activate-rollback" -> joint.activate(authority) {
                     check(execute("INSERT INTO fixture_import(source_id,value) VALUES (0,'activated')") == 1L)

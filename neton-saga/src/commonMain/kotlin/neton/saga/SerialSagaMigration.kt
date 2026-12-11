@@ -5,6 +5,8 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import neton.database.api.DbContext
 import neton.database.sql.PostgresDialect
+import neton.durable.MigrationActivationReceipt
+import neton.durable.MigrationGroupMember
 
 @Serializable
 data class SerialSagaMigrationEndpoint(val resource: String, val incarnation: String, val epoch: Long) {
@@ -20,12 +22,23 @@ data class SerialSagaMigrationPlan(
     // Complete inventory of commandScope values used before V013; old cancellation digests are opaque.
     val legacyCommandScopes: List<String>,
     val capacityPool: String? = null,
+    val dependencies: List<MigrationGroupMember> = emptyList(),
 ) {
     init {
         require(serialKey(migrationId) && source.resource != target.resource && source.epoch < target.epoch)
         require(legacyCommandScopes.size <= 64 && legacyCommandScopes.all(::serialKey) &&
             legacyCommandScopes == legacyCommandScopes.distinct().sorted())
         require(capacityPool == null || serialKey(capacityPool))
+        val endpoints = dependencies.flatMap { listOf(it.plan.sourceResource, it.plan.targetResource) }
+        require(dependencies.size <= 16 && endpoints.distinct().size == endpoints.size &&
+            endpoints.all { serialKey(it) && it != source.resource && it != target.resource })
+        require(dependencies == dependencies.sortedBy { it.plan.sourceResource })
+        require(dependencies.all {
+            it.plan.migration == migrationId && it.plan.sourceEpoch >= 0 &&
+                it.plan.sourceEpoch < it.plan.targetEpoch && it.manifestVersion >= 0 &&
+                listOf(it.plan.planDigest, it.plan.sourceSnapshotDigest, it.manifestDigest)
+                    .all { digest -> digest.matches(Regex("[0-9a-f]{64}")) }
+        })
     }
 }
 
@@ -121,13 +134,36 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
     }
 
     suspend fun activate(plan: SerialSagaMigrationPlan,
-        trustedRetirement: suspend (SerialSagaMigrationPlan) -> SerialSagaRetirement?): SerialSagaActivation? {
+        trustedRetirement: suspend (SerialSagaMigrationPlan) -> SerialSagaRetirement?): SerialSagaActivation? =
+        activateAfterDependencies(plan, trustedRetirement) { null }
+
+    /**
+     * A grouped coordinator opens last. Each callback reads a committed activation from the pinned,
+     * authenticated target of that member. Activation is irreversible, so no transaction spans I/O.
+     * Replaying a committed coordinator activation needs no remote reads.
+     */
+    suspend fun activateAfterDependencies(plan: SerialSagaMigrationPlan,
+        trustedRetirement: suspend (SerialSagaMigrationPlan) -> SerialSagaRetirement?,
+        trustedActivation: suspend (MigrationGroupMember) -> MigrationActivationReceipt?): SerialSagaActivation? {
         activation(plan)?.let { return it }
         val standby = reservation(plan) ?: return activation(plan)
         val proof = withTimeoutOrNull(8_000) { trustedRetirement(plan) } ?: return activation(plan)
         if (proof.plan != plan || !uuid.matches(proof.receiptId) || !hash.matches(proof.digest) ||
             proof.snapshot.length > MAX_BYTES || proof.snapshot.encodeToByteArray().size > MAX_BYTES ||
             db.transferDigest(plan, proof.receiptId, proof.snapshot) != proof.digest) return null
+        val ready = withTimeoutOrNull(8_000) {
+            val receiptIds = mutableSetOf(proof.receiptId)
+            for (member in plan.dependencies) {
+                val dependency = trustedActivation(member) ?: return@withTimeoutOrNull false
+                if (dependency.plan != member.plan || dependency.manifestVersion != member.manifestVersion ||
+                    dependency.manifestDigest != member.manifestDigest || !uuid.matches(dependency.receiptId) ||
+                    !uuid.matches(dependency.retirementId) || !receiptIds.add(dependency.receiptId)) {
+                    return@withTimeoutOrNull false
+                }
+            }
+            true
+        }
+        if (ready != true) return activation(plan)
         return maintenance(plan, plan.target) {
             readActivation(plan)?.let { return@maintenance it }
             if (reserved(plan) != standby || !emptyTarget(plan)) return@maintenance null

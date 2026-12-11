@@ -32,7 +32,8 @@ def install(sql):
 
 
 def run(binary, manual=False, migrate=False, takeover=False, automatic=False, claim_expiry=False, capacity_pressure=False,
-        capacity_expiry=False, result_race=None, backup=False, interruption=None):
+        capacity_expiry=False, result_race=None, backup=False, interruption=None, dependency=None):
+    assert not dependency or migrate
     with ExitStack() as stack:
         token = secrets.token_hex(32)
         operator = secrets.token_hex(32)
@@ -41,6 +42,9 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
         ports = {}
         source_endpoint = {"resource": "source", "incarnation": "source-db", "epoch": 0}
         target_endpoint = {"resource": "target", "incarnation": "target-db", "epoch": 1}
+        if dependency:
+            target_endpoint["resource"] = "saga-target"
+        dependency_reads = []
         control = {}
         if migrate:
             target_uri, target = stack.enter_context(database("coordinator"))
@@ -52,9 +56,14 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
 
                 def do_POST(self):
                     expect(self.headers["Authorization"], "Bearer " + operator)
-                    destination = {"/serial/move-reservation": "target", "/serial/move-retirement": "source"}[self.path]
                     wire = self.rfile.read(int(self.headers["Content-Length"]))
-                    status, reply = request(ports[destination], self.path, wire, operator)
+                    if self.path == "/serial/move-dependency" and dependency:
+                        expect(json.loads(wire), dependency[0])
+                        status, reply = dependency[1](wire)
+                        dependency_reads.append(status)
+                    else:
+                        destination = {"/serial/move-reservation": "target", "/serial/move-retirement": "source"}[self.path]
+                        status, reply = request(ports[destination], self.path, wire, operator)
                     self.send_response(status)
                     self.send_header("Content-Length", str(len(reply)))
                     self.end_headers()
@@ -185,7 +194,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 **(dict(control, MIGRATION_ENDPOINT=json.dumps(endpoint)) if migrate or backup else {}),
             })
             if migrate:
-                ports[endpoint["resource"]] = started_port
+                ports["target" if endpoint == target_endpoint else "source"] = started_port
                 attempt_logs.append(process_log_path(proc.pid))
             return proc, started_port
 
@@ -604,19 +613,37 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             expect(call("result", conflicting_reserve), (200, b"CONFLICT"))
             expect(coordinator("SELECT conflicting_result_seen,succeeded FROM ns_serial_saga_intent WHERE operation='reserve';"),
                    "t|t")
-            plan = json.dumps({"migrationId": "serial-move", "scope": {"namespace": "serial-fixture", "tenant": "local", "caller": "checkout"},
+            plan = json.dumps({"migrationId": dependency[0]["plan"]["migration"] if dependency else "serial-move",
+                               "scope": {"namespace": "serial-fixture", "tenant": "local", "caller": "checkout"},
                                "source": source_endpoint, "target": target_endpoint, "legacyCommandScopes": ["checkout"],
-                               "capacityPool": "serial-fixture"})
+                               "capacityPool": "serial-fixture",
+                               **({"dependencies": [dependency[0]]} if dependency else {})})
             target_proc, target_port = boot(target_uri, target_endpoint)
             expect(call("move-prepare", plan, operator), (200, b"PREPARED"))
             expect(request(target_port, "/serial/move-reserve", plan, operator), (200, b"RESERVED"))
+            pending = "SELECT invocation_id,lane FROM ns_serial_saga_pending_capacity ORDER BY invocation_id;"
+            source_pending = coordinator(pending)
             expect(call("move-freeze", plan, operator)[0], 200)
+            expect(coordinator(pending), "")
             audit_wire = json.dumps({"plan": json.loads(plan), "receiptId": pre_terminal["receiptId"]})
             expect(request(target_port, "/serial/management-audit", audit_wire, operator), (503, b"UNKNOWN"))
             expect(call("management-audit", audit_wire, operator), (503, b"UNKNOWN"))
             expect(call("tick"), (200, b"IDLE"))
             expect(call("start", start_wire), (409, b"FENCED"))
             expect(call("result", json.dumps(evidence["capture"])), (200, b"NOT_MATCHED"))
+            if dependency:
+                activate = "/serial/move-activate"
+                expect(request(target_port, activate, plan, operator), (409, b"FENCED"))
+                expect(dependency_reads, [409])
+                expect(target("SELECT phase FROM ns_serial_saga_cutover;"), "STANDBY")
+                expect(target("SELECT count(*) FROM ns_serial_saga_pending_capacity;"), "0")
+                expect(request(target_port, activate, json.dumps(dict(json.loads(plan), dependencies=[])), operator),
+                       (409, b"FENCED"))
+                dependency[2]()
+                # The first read after activation deliberately returns a different manifest.
+                expect(request(target_port, activate, plan, operator), (409, b"FENCED"))
+                expect(dependency_reads, [409, 200])
+                expect(target("SELECT phase FROM ns_serial_saga_cutover;"), "STANDBY")
             # A target without V016 must not silently discard the durable diagnostic.
             target("ALTER TABLE ns_serial_saga_intent DROP COLUMN conflicting_result_seen;")
             expect(request(target_port, "/serial/move-activate", plan, operator)[0], 500)
@@ -635,9 +662,12 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                     time.sleep(.025)
                 kill(target_proc)
             proc, port = boot(target_uri, target_endpoint)
+            proof_count = len(dependency_reads)
             status, receipt = call("move-activate", plan, operator)
             expect(status, 200)
+            expect(len(dependency_reads), proof_count)
             expect(json.loads(receipt)["receiptId"], activation)
+            expect(target(pending), source_pending)
             expect(call("management-audit", audit_wire), (401, b"UNAUTHORIZED"))
             expect(call("management-audit", audit_wire, operator),
                    (200, f"{pre_terminal['receiptId']}|pre-terminal|CONFLICT".encode()))

@@ -12,9 +12,12 @@ from pathlib import Path
 
 from durable_dc03 import ROOT, database, expect, hold_table, request, start, stop
 from durable_payload import minio
+from saga_forward_cutover import kill, unread_post
+from durable_outbox_copy import wait_for
 
 
-def run(binary, exhaust=None):
+def run(binary, exhaust=None, with_saga=False):
+    assert not (exhaust and with_saga)
     with ExitStack() as stack:
         source, source_exists, rotate = minio(stack, credential_rotation=True)
         target, target_exists = minio(stack)
@@ -136,6 +139,10 @@ def run(binary, exhaust=None):
         target_key = copied["bindings"][0]["objectKey"]
         expect(source_exists(key), True)
         expect(target_exists(target_key), True)
+        if with_saga:
+            orphan = json.loads(ok("external-payload/prepare", f"{logical_copy}|{uuid.uuid4()}"))["objectKey"]
+            assert orphan != target_key
+            expect(target_exists(orphan), True)
         if exhaust is not None:
             expect(target_sql("SELECT version FROM fixture_batch_checkpoint;"), "1")
             expect(json.loads(ok("external-payload/copy", logical_copy)), copied)
@@ -261,7 +268,33 @@ def run(binary, exhaust=None):
                 stop(proc)
                 proc, port = service()
         before = len(verified)
-        activation = ok(endpoint("activate"), "controller")
+        if with_saga:
+            from serial_saga_runtime import run as serial_saga
+            member = verified[-1]["second"]
+            corrupt_next = False
+
+            def read_dependency(wire):
+                nonlocal corrupt_next
+                status, body = call(endpoint("activation"), wire)
+                if status == 200 and corrupt_next:
+                    corrupt_next = False
+                    body = json.dumps(dict(json.loads(body), manifestDigest="0" * 64)).encode()
+                return status, body
+
+            def activate_dependency():
+                nonlocal proc, port, corrupt_next, verify_store
+                with unread_post(port, "/" + endpoint("activate"), "controller", token):
+                    wait_for(lambda: target_sql("SELECT phase FROM nd_migration_control;"),
+                             lambda state: state == "ACTIVATED", "payload commits without a consumed activation reply")
+                    kill(proc)
+                proc, port = service()
+                verify_store = None
+                corrupt_next = True
+
+            serial_saga(binary, migrate=True, dependency=(member, read_dependency, activate_dependency))
+            activation = json.loads(ok(endpoint("activation"), json.dumps(member)))["receiptId"]
+        else:
+            activation = ok(endpoint("activate"), "controller")
         expect(len(verified), before + 1)
         expect(target_sql("SELECT receipt_id,retirement_id FROM nd_migration_activation;"), f"{activation}|{retirement}")
         expect(target_sql("SELECT phase FROM nd_migration_control;"), "ACTIVATED")
@@ -276,10 +309,22 @@ def run(binary, exhaust=None):
         expect(source_sql("SELECT phase FROM nd_migration_control;"), "RETIRED")
         expect(sealed(), proof)
         expect(target_exists(target_key), True)
+        if with_saga:
+            expect(json.loads(ok("external-payload/copy", logical_copy)), copied)
+            target_sql("UPDATE nd_payload SET retain_until=now(),upload_until=now() WHERE object_key=:'key';",
+                       key=orphan)
+            expect(ok("external-payload/collect-key", orphan), "COLLECTED")
+            expect(target_exists(orphan), False)
+            expect(target_exists(target_key), True)
+            expect(target_sql("SELECT count(*) FROM nd_payload_ref WHERE object_key=:'key';", key=target_key), "1")
         print("DC-41 joint activation PASS: old MinIO credentials rejected; rollback and restart retain one target activation")
+        if with_saga:
+            print("DC-39/DC-41 serial Saga + payload PASS: original dependency receipt gates recovery, with no duplicate effect")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
-    run(parser.parse_args().binary.resolve(strict=True))
+    parser.add_argument("--with-saga", action="store_true")
+    args = parser.parse_args()
+    run(args.binary.resolve(strict=True), with_saga=args.with_saga)

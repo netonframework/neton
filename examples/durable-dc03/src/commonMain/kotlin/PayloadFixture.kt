@@ -143,7 +143,7 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
                     }
                 }
                 val jointOps = if (drainEnabled) listOf("joint-profile", "joint-retire", "joint-activate",
-                    "joint-activate-rollback", "joint-generic") else emptyList()
+                    "joint-activate-rollback", "joint-generic", "joint-activation") else emptyList()
                 if (migration != null) for (op in listOf("prepare", "copy", "rollback", "takeover", "collect", "collect-key") + jointOps)
                     post("/external-payload/$op") { ctx ->
                         if (ctx.request.headers["Authorization"] != auth) {
