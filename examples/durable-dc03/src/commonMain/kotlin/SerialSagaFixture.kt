@@ -23,12 +23,14 @@ import neton.http.client.HttpClientMethod
 import neton.http.client.HttpClientRequest
 import neton.http.client.create
 import neton.http.diagnostics.httpTraceContext
-import neton.http.diagnostics.requestWithTraceToTrustedPeer
 import neton.http.http
 import neton.routing.get
 import neton.routing.post
 import neton.routing.routing
 import neton.saga.SagaInvocationRef
+import neton.saga.NetonHttpSagaStepTransport
+import neton.saga.SagaHttpPeer
+import neton.saga.SagaHttpReceipt
 import neton.saga.SagaCancelCommand
 import neton.saga.SagaPayloadSchema
 import neton.saga.SagaStartConflict
@@ -36,7 +38,6 @@ import neton.saga.SagaStartScope
 import neton.saga.SagaStepIntent
 import neton.saga.SagaStepPolicy
 import neton.saga.SagaStepResult
-import neton.saga.SagaStepTransport
 import neton.saga.SerialSagaAction
 import neton.saga.SerialSagaArchive
 import neton.saga.SerialSagaArchiveCommand
@@ -55,7 +56,6 @@ import neton.saga.SerialSagaRuntime
 import neton.saga.SerialSagaStep
 import neton.saga.SerialSagaWriterFenced
 import neton.saga.authorityProof
-import neton.saga.currentSagaDeliveryTrace
 import neton.durable.DurableStoragePaused
 
 @Serializable
@@ -101,23 +101,14 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
             HttpClientBody.Json(json.encodeToString(plan))))
         response.body.takeIf { response.statusCode == 200 }
     } catch (_: HttpClientException) { null }
-    val transport = client?.let { httpClient -> object : SagaStepTransport {
-        private val peers = mapOf("stock" to checkNotNull(getEnv("DC03_TRACE_STOCK")),
+    val transport = client?.let { httpClient ->
+        val peers = mapOf("stock" to checkNotNull(getEnv("DC03_TRACE_STOCK")),
             "payment" to checkNotNull(getEnv("DC03_TRACE_PAYMENT")))
-
-        override suspend fun dispatch(intent: SagaStepIntent) = exchange(intent, "dispatch")
-        override suspend fun query(intent: SagaStepIntent) = exchange(intent, "query")
-
-        private suspend fun exchange(intent: SagaStepIntent, operation: String): SagaStepResult? = try {
-            val request = HttpClientRequest(HttpClientMethod.Post,
-                "${peers.getValue(intent.participant)}/serial/$operation", HttpHeaders.of("Authorization" to auth),
-                HttpClientBody.Json(json.encodeToString(intent)))
-            val trace = currentSagaDeliveryTrace()
-            val response = if (trace == null) httpClient.request(request)
-                else httpClient.requestWithTraceToTrustedPeer(request, trace.traceId, trace.startSpanId)
-            if (response.statusCode == 200) json.decodeFromString<SagaStepResult>(response.body) else null
-        } catch (_: HttpClientException) { null }
-    } }
+        NetonHttpSagaStepTransport(httpClient, peers.mapValues { (_, origin) ->
+            SagaHttpPeer("$origin/serial/dispatch", "$origin/serial/query", auth,
+                propagateDeliveryTrace = getEnv("DC03_TRACE_SERIAL_PROPAGATE") == "1")
+        })
+    }
 
     var worker: Job? = null
     try { Neton.run(args) {
@@ -237,7 +228,8 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
                             fetchAll("SELECT wire,result FROM serial_fixture_effect WHERE invocation_id=:id", key)
                                 .singleOrNull()?.let {
                                     require(it.string("wire") == wire)
-                                    it.string("result")
+                                    json.encodeToString(SagaHttpReceipt(1, intent.ref, intent.participant, intent.operation,
+                                        json.decodeFromString<SagaStepResult>(it.string("result"))))
                                 }
                         }
                     }

@@ -1146,7 +1146,7 @@ def run_serial_saga_settlement(binary, mount, tablespace, pg_log):
                     refund_wires.append((self.path, body))
                     if len(refund_wires) == 1:
                         expect(self.path, "/serial/dispatch")
-                        evidence.append(json.dumps(dict(ref=intent["ref"], result=json.loads(result))))
+                        evidence.append(json.dumps(dict(ref=intent["ref"], result=json.loads(result)["result"])))
                         committed.set()
                         expect(reply.wait(8), True)
                 self.send_response(status)

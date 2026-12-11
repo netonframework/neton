@@ -246,3 +246,14 @@ under the admission gate. The PostgreSQL gate waits for at most two seconds
 requires rolling back the owner transaction; retry with the original key.
 There is no live profile resize. Changing bounds
 requires all producers to be stopped and pending capacity reconciled first.
+## Neton HTTP participants
+
+Use `NetonHttpSagaStepTransport` with a borrowed client and a fixed
+`SagaHttpPeer` per participant. Supply separate dispatch and query URLs,
+authenticate the peer, and disable client retries and redirects. Return a
+`SagaHttpReceipt` with protocol version 1 only after the exact invocation's
+terminal result is authoritative. The query route must never execute business
+work. The client checks the invocation, participant, operation and result
+schema; missing, malformed, oversized or mismatched replies are unknown.
+Opt into trace propagation only for trusted peers. The Saga runtime, not the
+HTTP client, decides when to query the original invocation.

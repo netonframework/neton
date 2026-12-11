@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import uuid
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
@@ -116,13 +117,15 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                         identity = intent["ref"]["invocationId"] if capacity_expiry else operation
                         expect(wires.setdefault(identity, raw), raw)
                         if status == 200:
-                            evidence[operation] = {"ref": intent["ref"], "result": json.loads(result)}
+                            evidence[operation] = {"ref": intent["ref"], "result": json.loads(result)["result"]}
                         order.append(key)
                     if result_race and operation == "capture":
                         if self.path == "/serial/dispatch":
                             capture_committed.set()
                             expect(release_capture.wait(timeout=8), True)
-                            result = json.dumps(dict(json.loads(result), succeeded=False)).encode()
+                            receipt = json.loads(result)
+                            receipt["result"]["succeeded"] = False
+                            result = json.dumps(receipt).encode()
                         else:
                             expect(self.path, "/serial/query")
                             query_replied.set()
@@ -130,12 +133,19 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                     elif takeover and self.path == "/serial/dispatch" and operation == "refund":
                         refund_committed.set()
                         expect(release_old_reply.wait(timeout=8), True)
-                        result = json.dumps(dict(json.loads(result), succeeded=False)).encode()
+                        receipt = json.loads(result)
+                        receipt["result"]["succeeded"] = False
+                        result = json.dumps(receipt).encode()
                     elif automatic and self.path == "/serial/dispatch" and operation == "refund":
                         refund_committed.set()
                         expect(release_old_reply.wait(timeout=8), True)
                         return
-                    elif self.path == "/serial/dispatch" and operation in ("capture", "refund"):
+                    elif self.path == "/serial/dispatch" and operation == "capture":
+                        # A valid terminal payload for a different invocation cannot settle this one.
+                        receipt = json.loads(result)
+                        receipt["ref"]["invocationId"] = str(uuid.uuid4())
+                        result = json.dumps(receipt).encode()
+                    elif self.path == "/serial/dispatch" and operation == "refund":
                         # The participant already committed, but the caller receives no proof.
                         self.send_error(503)
                         return

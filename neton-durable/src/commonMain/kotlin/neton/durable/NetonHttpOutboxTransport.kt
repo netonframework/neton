@@ -5,6 +5,7 @@ import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
+import neton.core.annotations.InternalNetonApi
 import neton.core.http.HttpHeaders
 import neton.http.client.HttpClient
 import neton.http.client.HttpClientBody
@@ -127,6 +128,11 @@ class NetonHttpOutboxTransport(private val client: HttpClient, peers: Map<Outbox
 
 internal data class DurableHttpBody(val status: Int, val text: String)
 private class BadReceipt : Exception()
+
+/** Shared bounded reader for Neton protocols that only accept a complete HTTP 200 receipt. */
+@InternalNetonApi
+suspend fun HttpClient.readDurableReceiptText(request: HttpClientRequest, limit: Int): String? =
+    readDurableHttpBody(request, limit) { it == 200 }?.text
 
 /** Accept one complete bounded response; cancellation continues to belong to the caller. */
 internal suspend fun HttpClient.readDurableHttpBody(request: HttpClientRequest, limit: Int,
