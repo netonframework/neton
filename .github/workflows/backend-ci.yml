@@ -549,6 +549,22 @@ jobs:
             --no-daemon -I tools/ci/require-published-dependencies.init.gradle \
             -Pnetonstream.local=false -Pneton.database.driver=postgres \
             2>&1 | tee "$RUNNER_TEMP/durable-multipart.log"
+      - name: Real PostgreSQL and MinIO direct upload closure (required)
+        shell: bash
+        env:
+          PGUSER: neton_gate
+          PGPASSWORD: disposable_gate_only
+          PGPORT: "16439"
+        run: |
+          set -o pipefail
+          python3 -B -u tools/ci/durable_payload_external_closure.py \
+            :neton-durable:linuxX64Test --no-daemon --console=plain \
+            -I tools/ci/require-published-dependencies.init.gradle \
+            -Pnetonstream.local=false -Pneton.database.driver=postgres \
+            --tests neton.durable.PayloadExternalReclamationTest \
+            2>&1 | tee "$RUNNER_TEMP/durable-direct-upload.log"
+          grep -Fq NETON_PAYLOAD_EXTERNAL_MINIO_EXECUTED \
+            neton-durable/build/test-results/linuxX64Test/TEST-linuxX64Test.neton.durable.PayloadExternalReclamationTest.xml
       - name: Retain Durable build logs
         if: always()
         uses: actions/upload-artifact@v7.0.2
@@ -558,6 +574,7 @@ jobs:
             ${{ runner.temp }}/durable-gradle-*.log
             ${{ runner.temp }}/durable-object-contracts.log
             ${{ runner.temp }}/durable-multipart.log
+            ${{ runner.temp }}/durable-direct-upload.log
           if-no-files-found: error
 
   redis-contracts:

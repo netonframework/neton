@@ -28,16 +28,18 @@ class PayloadExternalReclamationTest {
         val uri = getEnv("NETON_PAYLOAD_TEST_URI") ?: return@runBlocking
         require(Regex("postgresql://[^:@/]+:[^@/]+@127\\.0\\.0\\.1:[0-9]+/dc03_payload_[a-f0-9]{32}").matches(uri))
         val config = DatabaseConfig(DatabaseDriver.POSTGRESQL, uri)
-        val (late, live, owned) = SqlxDatabase.withIsolatedContext(config) { db ->
+        val uploads = SqlxDatabase.withIsolatedContext(config) { db ->
             val minio = Fixture(db)
             val catalog = PayloadCatalog(db, TENANT, minio.verifier)
             val late = catalog.beginExternal(60_000, 60_000)
             val live = catalog.beginExternal(60_000, 60_000)
             val owned = catalog.beginExternal("owner", 60_000, 60_000)
+            val expiredOwned = catalog.beginExternal("owner", 60_000, 60_000)
             assertFalse(catalog.claimExternalUpload(owned))
             assertFalse(catalog.claimExternalUpload("other", owned))
             assertFalse(PayloadCatalog(db, "other-tenant", minio.verifier).claimExternalUpload("owner", owned))
             assertTrue(catalog.claimExternalUpload("owner", owned))
+            assertTrue(catalog.claimExternalUpload("owner", expiredOwned))
             assertFalse(catalog.claimExternalUpload("owner", owned))
             assertEquals("stored", minio.call("put", TENANT, owned.key, owned.token))
             assertFalse(catalog.closeExternalUpload(late))
@@ -58,15 +60,27 @@ class PayloadExternalReclamationTest {
             assertEquals("stored", minio.call("put", TENANT, late.key, late.token))
             assertFalse(catalog.closeExternalUpload(late))
             assertEquals("present", minio.call("exists", late.key))
-            Triple(late, live, owned)
+            db.expire(expiredOwned.key)
+            assertEquals("stored", minio.call("put", TENANT, expiredOwned.key, expiredOwned.token))
+            assertFalse(catalog.closeExternalUpload("owner", expiredOwned))
+            assertFalse(catalog.collect(expiredOwned.key) { error("Expired owner-bound PUT has not drained") })
+            listOf(late, live, owned, expiredOwned)
         }
 
         SqlxDatabase.withIsolatedContext(config) { db ->
+            val (late, live, owned, expiredOwned) = uploads
             val minio = Fixture(db)
             val catalog = PayloadCatalog(db, TENANT, minio.verifier)
             assertFalse(PayloadCatalog(db, TENANT).closeExternalUpload(late))
             assertFalse(catalog.collect(late.key) { error("Restart lost the closure obligation") })
             assertEquals("rotated", minio.call("rotate"))
+            assertFalse(catalog.closeExternalUpload(expiredOwned))
+            assertFalse(catalog.closeExternalUpload("other", expiredOwned))
+            assertTrue(catalog.closeExternalUpload("owner", expiredOwned))
+            assertFalse(catalog.stageExternal("owner", expiredOwned, minio.call("digest", expiredOwned.key)))
+            assertFalse(db.transaction(catalog) { catalog.attachExternal("owner", expiredOwned) })
+            assertTrue(catalog.collect(expiredOwned.key) { assertEquals("deleted", minio.call("delete", it)) })
+            assertEquals("missing", minio.call("exists", expiredOwned.key))
             assertFalse(catalog.closeExternalUpload(owned))
             assertFalse(catalog.closeExternalUpload("other", owned))
             assertTrue(catalog.closeExternalUpload("owner", owned))
