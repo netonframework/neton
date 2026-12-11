@@ -40,6 +40,7 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
         trace_schema = (ROOT / "neton-durable/sql/postgresql/V037__callback_inbox_trace.sql").read_text()
         binding_schema = (ROOT / "neton-durable/sql/postgresql/V044__async_inbox_result_binding.sql").read_text()
         terminal_fence = (ROOT / "neton-durable/sql/postgresql/V045__async_inbox_result_terminal_fence.sql").read_text()
+        invalid_schema = (ROOT / "neton-durable/sql/postgresql/V046__async_result_invalid_envelope.sql").read_text()
         for sql in ((receiver_sql, target_sql) if migrate else (receiver_sql,)):
             sql((ROOT / "neton-durable/sql/postgresql/V032__async_result_outbox.sql").read_text())
             sql("CREATE TABLE receipt_gate(id integer PRIMARY KEY); INSERT INTO receipt_gate VALUES (1);")
@@ -49,7 +50,7 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
             receiver_sql(binding_schema)
             receiver_sql(terminal_fence)
         if corrupt and corrupt != "legacy":
-            receiver_sql((ROOT / "neton-durable/sql/postgresql/V046__async_result_invalid_envelope.sql").read_text())
+            receiver_sql(invalid_schema)
         token, push_token, status_token = (secrets.token_hex(32) for _ in range(3))
         with patch.dict("os.environ", {
             "DC03_RESULT_PEER_LEDGER": "http://127.0.0.1:1",
@@ -501,27 +502,58 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                 targets=[dict(identity=other_id, acceptUntil=expiry)])), token)
             expect(status, 200)
             restarted_process, restarted = boot(operation_pin=second_operation.decode())
+            failure = "" if corrupt == "legacy" else "INVALID_ENVELOPE"
+            def quarantine_state(sql):
+                return sql("""
+                    SELECT state,attempts,lease_token IS NULL,coalesce(last_failure,'') FROM nd_async_result_outbox
+                    WHERE receipt_id=:'id';
+                """, id=receipt)
+            isolated = f"NEEDS_ATTENTION|2|t|{failure}"
+            if migrate:
+                assert failure
+                wait_for(lambda: quarantine_state(receiver_sql), lambda state: state == isolated,
+                         "source quarantines before migration")
+                wait_for(lambda: process_log(restarted_process.pid).count("ASYNC_RESULT_WORKER_ATTENTION"),
+                         lambda n: n == 1, "source announces quarantined result once")
+                stop(restarted_process)
+                expect(len(wires), 1)
+                for schema in (failure_schema, trace_schema, binding_schema, terminal_fence):
+                    target_sql(schema)
+                cutover("prepare", schema_conflict=True)
+                expect(target_sql("SELECT count(*) FROM nd_async_inbox;"), "0")
+                expect(target_sql("SELECT count(*) FROM nd_async_result_outbox;"), "0")
+                expect(target_sql("SELECT count(*) FROM nd_migration_batch;"), "0")
+                expect(target_sql("SELECT cursor_pos FROM nd_migration_control;"), "0")
+                target_sql(invalid_schema)
+                cutover("prepare")
+                expect(quarantine_state(target_sql), isolated)
+                cutover("activate")
+                _, retired = boot(operation_pin=second_operation.decode())
+                expect(delivery_status(retired)[0], 503)
+                restarted_process, restarted = boot(target_db, operation_pin=second_operation.decode())
             status, accepted = request(restarted, accept_path, json.dumps(dict(wire, identity=other_id)), token)
             expect(status, 202)
             second_receipt = json.loads(accepted)["receiptId"]
             observed = json.loads(next_wire())
             expect(observed["operationId"], second_operation.decode())
             expect(observed["receipt"]["receiptId"], second_receipt)
-            failure = "" if corrupt == "legacy" else "INVALID_ENVELOPE"
-            expect(receiver_sql("""
-                SELECT state,attempts,lease_token IS NULL,coalesce(last_failure,'') FROM nd_async_result_outbox
-                WHERE receipt_id=:'id';
-            """, id=receipt), f"NEEDS_ATTENTION|2|t|{failure}")
-            expect(receiver_sql("SELECT wire FROM nd_async_result_outbox WHERE receipt_id=:'id';", id=receipt), modified)
+            expect(quarantine_state(target_sql), isolated)
+            expect(target_sql("SELECT wire FROM nd_async_result_outbox WHERE receipt_id=:'id';", id=receipt), modified)
             status, view = delivery_status(restarted)
             expect(status, 200)
             expect(json.loads(view).get("lastFailure"), failure or None)
-            wait_for(lambda: process_log(restarted_process.pid).count("ASYNC_RESULT_WORKER_ATTENTION"),
-                     lambda n: n == 1, "invalid saved RESULT alerts once")
-            wait_for(lambda: receiver_sql("SELECT state,attempts FROM nd_async_result_outbox WHERE receipt_id=:'id';",
-                                           id=second_receipt),
+            wait_for(lambda: target_sql("SELECT state,attempts FROM nd_async_result_outbox WHERE receipt_id=:'id';",
+                                         id=second_receipt),
                      lambda state: state == "CONFIRMED|1", "healthy RESULT confirms despite the quarantined record")
-            expect(receiver_sql("SELECT balance,applies FROM ledger;"), "14|2")
+            if migrate:
+                expect(process_log(restarted_process.pid).count("ASYNC_RESULT_WORKER_ATTENTION"), 0)
+                expect(receiver_sql("SELECT balance,applies FROM ledger;"), "7|1")
+                expect(target_sql("SELECT balance,applies FROM ledger;"), "7|1")
+                print("DC-23/DC-50 invalid RESULT cutover PASS: target preserves evidence without reopening dispatch")
+            else:
+                wait_for(lambda: process_log(restarted_process.pid).count("ASYNC_RESULT_WORKER_ATTENTION"),
+                         lambda n: n == 1, "invalid saved RESULT alerts once")
+                expect(receiver_sql("SELECT balance,applies FROM ledger;"), "14|2")
             expect(sender_sql("SELECT count(*) FROM nd_remote_result WHERE state='SUCCEEDED';"), "2")
             expect(len(wires), 2)
             print(f"DC-11/DC-23 RESULT invalid {corrupt} PASS: no network replay of damaged evidence; next result confirms")
@@ -787,3 +819,4 @@ if __name__ == "__main__":
     run(binary, reserved_sink=True, corrupt="malformed")
     run(binary, reserved_sink=True, corrupt="binding")
     run(binary, reserved_sink=True, corrupt="legacy")
+    run(binary, migrate=True, reserved_sink=True, corrupt="malformed")

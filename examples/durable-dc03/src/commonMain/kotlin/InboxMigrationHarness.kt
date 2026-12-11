@@ -42,8 +42,13 @@ internal suspend fun resultInboxCutover(source: DbContext, target: DbContext, ac
     val copied = to.copy(targetOwner, plan, batch, page)
     check(copied.manifestVersion == 1L && copied.cursor == 1L && to.verify(targetOwner, plan, 1))
     if (activate) {
-        val original = source.fetchAll("SELECT receipt_id::text AS receipt_id FROM nd_async_result_outbox")
-            .single().string("receipt_id")
+        val sourceResult = source.fetchAll("""
+            SELECT receipt_id::text AS receipt_id,state,attempts,last_failure FROM nd_async_result_outbox
+        """.trimIndent()).single()
+        val original = sourceResult.string("receipt_id")
+        val quarantined = sourceResult.string("state") == "NEEDS_ATTENTION"
+        val expectedState = if (quarantined) ResultDeliveryState.NEEDS_ATTENTION else ResultDeliveryState.PENDING
+        val expectedSummary = if (quarantined) ResultDeliverySummary(0, 0, 0, 1) else ResultDeliverySummary(1, 0, 0, 0)
         val missing = "00000000-0000-4000-8000-000000000000"
         val routed = InboxAuthorityRead(target, plan, 1, from::retirement)
         check(routed.lookupResultDelivery(original) == AuthorityLookup.Unknown)
@@ -54,9 +59,11 @@ internal suspend fun resultInboxCutover(source: DbContext, target: DbContext, ac
         val receipt = to.activate(targetOwner, plan, 1, from::retirement)
         check(receipt.retirementId == retirement.receiptId && to.activate(targetOwner, plan, 1, from::retirement) == receipt)
         val result = routed.lookupResultDelivery(original)
-        check(result is AuthorityLookup.Found && result.value.state == ResultDeliveryState.PENDING && result.value.attempts == 1)
+        check(result is AuthorityLookup.Found && result.value.state == expectedState &&
+            result.value.attempts == sourceResult.int("attempts") &&
+            result.value.lastFailure?.name == sourceResult.stringOrNull("last_failure"))
         check(routed.lookupResultDelivery(missing) == AuthorityLookup.NotFound)
-        check(routed.lookupResultSummary() == AuthorityLookup.Found(ResultDeliverySummary(1, 0, 0, 0)))
+        check(routed.lookupResultSummary() == AuthorityLookup.Found(expectedSummary))
         check(InboxAuthorityRead(target, plan, 2, from::retirement).lookupResultSummary() == AuthorityLookup.Unknown)
         coroutineScope {
             val held = CompletableDeferred<Unit>()
@@ -82,11 +89,11 @@ internal suspend fun resultInboxCutover(source: DbContext, target: DbContext, ac
             }
             locker.await()
         }
-        check(routed.lookupResultSummary() == AuthorityLookup.Found(ResultDeliverySummary(1, 0, 0, 0)))
+        check(routed.lookupResultSummary() == AuthorityLookup.Found(expectedSummary))
         val unavailable = InboxAuthorityRead(target, plan, 1) { null }
         check(unavailable.lookupResultDelivery(original) == AuthorityLookup.Unknown)
         check(unavailable.lookupResultSummary() == AuthorityLookup.Unknown)
-        println("RESULT authority summary PASS: pending on active target only; missing or stale proof remains UNKNOWN")
+        println("RESULT authority summary PASS: active target preserves delivery state; missing or stale proof remains UNKNOWN")
         println("RESULT authority contention PASS: valid receipt cannot bypass exclusive Inbox gate; original backlog becomes visible again")
     }
 }

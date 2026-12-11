@@ -8,7 +8,7 @@ internal object InboxSnapshot {
     private const val maxBytes = 3_200_000
 
     private class Shape(profile: InboxProfile, val returns: Boolean, val traced: Boolean, val bound: Boolean = false,
-        val resultFence: Boolean = false) {
+        val resultFence: Boolean = false, val invalidFailure: Boolean = false) {
         private val async = profile == InboxProfile.ASYNC
         val table = if (async) "nd_async_inbox" else "nd_dc03_inbox"
         val other = if (async) "nd_dc03_inbox" else "nd_async_inbox"
@@ -57,7 +57,8 @@ internal object InboxSnapshot {
         requireBoundResults(db, move, shape)
         if (shape.returns && db.fetchAll("""
             SELECT 1 FROM nd_async_result_outbox q WHERE $inboxWhere AND
-                (q.lease_until>clock_timestamp() OR NOT EXISTS(
+                (q.lease_until>clock_timestamp() OR
+                 (to_jsonb(q)->>'last_failure'='INVALID_ENVELOPE' AND q.state<>'NEEDS_ATTENTION') OR NOT EXISTS(
                     SELECT 1 FROM nd_async_inbox i WHERE i.receipt_id=q.receipt_id
                       AND $resultScopeMatch AND i.canonical_message_id IS NULL
                       AND (i.result IS NOT NULL OR i.rejection IS NOT NULL)))
@@ -120,7 +121,10 @@ internal object InboxSnapshot {
         if (inserted != page.rowCount.toLong()) throw MigrationBatchConflict()
         val delivery = db.fetchAll("""
             SELECT count(*) FILTER (WHERE jsonb_exists(doc,'result_delivery')) AS n,
-                   count(*) FILTER (WHERE jsonb_exists(doc->'result_delivery','last_failure')) AS failures
+                   count(*) FILTER (WHERE jsonb_exists(doc->'result_delivery','last_failure')) AS failures,
+                   count(*) FILTER (WHERE doc->'result_delivery'->>'last_failure'='INVALID_ENVELOPE') AS invalid,
+                   count(*) FILTER (WHERE doc->'result_delivery'->>'last_failure'='INVALID_ENVELOPE'
+                        AND doc->'result_delivery'->>'state' IS DISTINCT FROM 'NEEDS_ATTENTION') AS unsafe
             FROM jsonb_array_elements(CAST(CAST(:rows AS text) AS jsonb)) AS x(doc)
         """.trimIndent(), mapOf("rows" to page.rows)).single()
         val declared = delivery.long("n")
@@ -129,6 +133,8 @@ internal object InboxSnapshot {
             return
         }
         if (!shape.returns) throw MigrationBatchConflict()
+        if (delivery.long("unsafe") != 0L || (delivery.long("invalid") != 0L && !shape.invalidFailure))
+            throw MigrationBatchConflict()
         val hasFailures = delivery.long("failures") != 0L
         if (hasFailures && !db.fetchAll("""
             SELECT EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('nd_async_result_outbox')
@@ -159,8 +165,9 @@ internal object InboxSnapshot {
         val inconsistent = if (!shape.resultFence || !shape.returns) "TRUE" else """
             (i.result IS NOT NULL OR i.rejection IS NOT NULL) AND NOT EXISTS (
                 SELECT 1 FROM nd_async_result_outbox q WHERE q.receipt_id=i.receipt_id AND $resultScopeMatch
-                  AND q.send_until=i.result_send_until
-                  AND CASE WHEN q.wire IS JSON OBJECT THEN q.wire::jsonb->>'operationId' END=i.result_operation_id::text
+                  AND ((q.state='NEEDS_ATTENTION' AND to_jsonb(q)->>'last_failure'='INVALID_ENVELOPE')
+                       OR (q.send_until=i.result_send_until AND
+                           CASE WHEN q.wire IS JSON OBJECT THEN q.wire::jsonb->>'operationId' END=i.result_operation_id::text))
             )
         """.trimIndent()
         if (db.fetchAll("""
@@ -179,10 +186,12 @@ internal object InboxSnapshot {
                        AND attname='result_operation_id' AND NOT attisdropped) AS bound,
                    EXISTS(SELECT 1 FROM pg_trigger WHERE tgrelid=to_regclass('nd_async_inbox')
                        AND tgname='nd_async_inbox_result_terminal_fence' AND tgenabled IN ('O','A')
-                       AND NOT tgisinternal) AS result_fence
+                       AND NOT tgisinternal) AS result_fence,
+                   EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid=to_regclass('nd_async_result_outbox')
+                       AND conname='nd_async_result_outbox_failure_kind') AS invalid_failure
         """.trimIndent()).single()
         return Shape(move.profile, schema.boolean("delivery"), schema.boolean("traced"), schema.boolean("bound"),
-            schema.boolean("result_fence"))
+            schema.boolean("result_fence"), schema.boolean("invalid_failure"))
     }
 
     private const val resultScopeMatch = "q.namespace=i.namespace AND q.tenant=i.tenant AND q.source_id=i.source_id AND q.target_id=i.target_id"
