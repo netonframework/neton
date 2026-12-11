@@ -19,7 +19,7 @@ from saga_recovery_capacity import process_log
 
 
 def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callback=False, cancel=False, gate_timeout=False,
-        settle_wait=False, pending_reserve=False, send_cutoff=False):
+        settle_wait=False, pending_reserve=False, send_cutoff=False, client_timeout=False):
     trace = callback and (migrate or cancel)
     original_trace_id = "1" * 32
     original_trace = f"00-{original_trace_id}-{'2' * 16}-00" if trace else None
@@ -143,7 +143,8 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                 "DC03_CALLBACK_TRACE": "1" if trace else "0",
                 "DC03_RESULT_ATTEMPT_DIAGNOSTICS": "1" if trace or exhaust else "0",
                 "DC03_RESULT_CANCEL_FIXTURE": "1" if cancel else "0",
-            } | ({"DC03_CALLBACK_COMMAND": "1", "DC03_CALLBACK_COMMAND_INVOCATION": identity["invocationId"]} if callback else {})):
+            } | ({"DC03_RESULT_HTTP_TIMEOUT_MS": "1000"} if client_timeout else {}) |
+                ({"DC03_CALLBACK_COMMAND": "1", "DC03_CALLBACK_COMMAND_INVOCATION": identity["invocationId"]} if callback else {})):
                 return start(stack, binary, "receiver", uri, token, async_inbox=not callback)
 
         def cutover(stage, schema_conflict=False):
@@ -495,7 +496,8 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                 ends = completed_attempts(restarted_process)
                 expect([row[0] for row in ends], ["TIMEOUT", "NO_VALID_RESPONSE", "MALFORMED"] + ["MISMATCHED"] * 4)
                 expect([(row[2], row[3]) for row in ends], [("-", "-")] * 7)
-                print("RESULT attempt diagnostics PASS: timeout, disconnect, malformed/mismatched ACKs and failing logger do not confirm")
+                deadline = "client timeout" if client_timeout else "worker timeout"
+                print(f"RESULT attempt diagnostics PASS: {deadline}, disconnect, malformed/mismatched ACKs and failing logger do not confirm")
             restarted_process.kill()
             restarted_process.wait(timeout=5)
             after_restart, restarted = boot()
@@ -586,6 +588,7 @@ if __name__ == "__main__":
     run(binary)
     run(binary, migrate=True)
     run(binary, exhaust=True)
+    run(binary, exhaust=True, client_timeout=True)
     run(binary, expired=True)
     run(binary, capacity=256)
     run(binary, capacity=4096)

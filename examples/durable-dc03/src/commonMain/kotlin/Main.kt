@@ -199,7 +199,9 @@ fun main(args: Array<String>) {
     val resultUrl = getEnv("DC03_ASYNC_RESULT_URL")
     val callbackCommand = getEnv("DC03_CALLBACK_COMMAND") == "1"
     val traceCallback = callbackCommand && getEnv("DC03_CALLBACK_TRACE") == "1"
-    val client = if (role != "receiver" || resultUrl != null) HttpClient.create { } else null
+    val client = if (role != "receiver" || resultUrl != null) HttpClient.create {
+        if (resultUrl != null) getEnv("DC03_RESULT_HTTP_TIMEOUT_MS")?.toLong()?.let { requestMillis = it }
+    } else null
     val auto = getEnv("DC03_SAGA_AUTO") == "1"
     val resultScope = resultUrl?.let { InboxScope("dc03", "local", "orders", env("TARGET")) }
     val resultQueue = resultScope?.takeUnless { callbackCommand }?.let { PostgresResultOutbox(db, it) }

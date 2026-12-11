@@ -60,7 +60,7 @@ class NetonHttpResultTransport(private val client: HttpClient, routes: Map<Inbox
         val started = TimeSource.Monotonic.markNow()
         var outcome = Ack.ERROR
         try {
-            outcome = readAck(request, result)
+            outcome = readAck(request, result, observeTimeout = true)
             return outcome == Ack.MATCHED
         } catch (failure: TimeoutCancellationException) {
             outcome = Ack.TIMEOUT
@@ -77,8 +77,10 @@ class NetonHttpResultTransport(private val client: HttpClient, routes: Map<Inbox
         }
     }
 
-    private suspend fun readAck(request: HttpClientRequest, result: SenderResultPush): Ack {
-        val response = client.readDurableHttpBody(request, 64 * 1024) { it == 200 } ?: return Ack.NO_VALID_RESPONSE
+    private suspend fun readAck(request: HttpClientRequest, result: SenderResultPush, observeTimeout: Boolean = false): Ack {
+        var missingAck = Ack.NO_VALID_RESPONSE
+        val onTimeout: (() -> Unit)? = if (observeTimeout) ({ missingAck = Ack.TIMEOUT }) else null
+        val response = client.readDurableHttpBody(request, 64 * 1024, onTimeout) { it == 200 } ?: return missingAck
         return try {
             if (Json.decodeFromString<SenderResultPushAck>(response.text) == SenderResultPushAck(1, result)) Ack.MATCHED
             else Ack.MISMATCHED
