@@ -64,6 +64,32 @@ class OutboxAuthorityRead(
     suspend fun senderResultStatus(scope: OutboxScope, operationId: String, access: OutboxReadAccess): SenderResultPlanStatus =
         SenderTargetResults(targetDb, scope, writer).statusAt(operationId, access) { boundedResolver.resolve() != null }
 
+    /** Register trusted COMMAND targets only at the proven writer. Recover uncertain commits by original key. */
+    suspend fun registerCommandResults(scope: OutboxScope, key: String, targets: List<InboxResultTarget>,
+        retentionUntil: Long): SubmissionReceipt = commandWrite(scope) { register(key, targets, retentionUntil) }
+
+    /** Attach the original CALLBACK wires to the fixed operation without resending or changing the targets. */
+    suspend fun enqueueCallbackCommands(scope: OutboxScope, operationId: String,
+        commands: List<DurableCommand>): SubmissionReceipt = commandWrite(scope) {
+        enqueueCallbackCommands(operationId, commands)
+    }
+
+    /** Commit QUERY wires and an optional local database effect once under the same writer transaction. */
+    suspend fun enqueueQueryCommands(scope: OutboxScope, key: String, commands: List<DurableQueryCommand>,
+        retentionUntil: Long, effect: (suspend DbContext.(operationId: String) -> Unit)? = null): SubmissionReceipt =
+        commandWrite(scope) {
+            if (effect == null) enqueueQueryCommands(key, commands, retentionUntil)
+            else enqueueQueryCommands(key, commands, retentionUntil, effect)
+        }
+
+    private suspend fun commandWrite(scope: OutboxScope,
+        write: suspend SenderTargetResults.() -> SubmissionReceipt): SubmissionReceipt {
+        check(!targetDb.inTransaction()) { "Outbox authority write requires its own transaction boundary" }
+        if (boundedResolver.resolve() == null) throw OutboxWriterUnavailable()
+        // Do not apply the proof deadline to the commit or retry a write after an ambiguous outcome.
+        return SenderTargetResults(targetDb, scope, writer).write()
+    }
+
     /**
      * Read an exact recovery audit only on the proven target. Supply the caller scope and actor from
      * trusted authentication; [authorize] must check current access to this command in that scope.

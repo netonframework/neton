@@ -18,6 +18,7 @@ from durable_dc03 import ROOT, _hold_fixture_lock, database, expect, hold_table,
 from durable_outbox_backup import PREPARE, QUARANTINE
 from durable_outbox_copy import wait_for
 from durable_query_command import cutover_single_plan
+from saga_forward_cutover import unread_post
 from saga_recovery_capacity import process_log
 
 
@@ -32,6 +33,8 @@ def run(binary):
                           "V036__sender_command_trace.sql"):
             for sql in (sender_sql, target_sql):
                 sql((ROOT / "neton-durable/sql/postgresql" / migration).read_text())
+        for sql in (sender_sql, target_sql):
+            sql("CREATE TABLE fixture_query_effect(operation_id uuid PRIMARY KEY);")
         for _, sql in receivers.values():
             for migration in ("V032__async_result_outbox.sql", "V033__async_result_failure.sql",
                               "V037__callback_inbox_trace.sql"):
@@ -174,14 +177,28 @@ def run(binary):
         status_path = f"/outbox/authority-result-status/{op.decode()}"
         key_path = "/outbox/authority-find"
         key_wire = json.dumps(dict(key=invocation))
+        command_path = "/outbox/authority-command/"
+        prior_registration = json.dumps(dict(key=invocation, retentionUntil=expiry + 600,
+                                             targets=[dict(identity=id, acceptUntil=expiry) for id in identities.values()]))
+        query_key = "routed-query"
+        query_ids = {name: dict(id, messageId=f"{query_key}-{name}", invocationId=query_key,
+            requestDigest=hashlib.sha256(f'["neton-command-query-v1", "credit", 1, "{amount}"]'.encode()).hexdigest())
+            for (name, id), amount in zip(identities.items(), ("13", "7"))}
+        query_payload = dict(key=query_key, retentionUntil=expiry + 600, localEffect=True,
+                             commands=[dict(identity=query_ids[name], operationType="credit", schemaVersion=1,
+                                            acceptUntil=expiry, payload=amount, kind="COMMAND", replyMode="QUERY")
+                                       for name, amount in (("audit", "13"), ("ledger", "7"))])
 
         def standby(port):
             expect(request(port, status_path, "", auth)[0], 503)
             expect(request(port, key_path, key_wire, auth), (503, b"UNKNOWN"))
+            for kind, wire in (("register", prior_registration), ("callback", request_body),
+                               ("query", json.dumps(query_payload))):
+                expect(request(port, command_path + kind, wire, auth), (503, b"UNKNOWN"))
 
         config = cutover_single_plan(stack, binary, sender_db, target_db, sender_sql, target_sql,
                                      worker, auth, target_binding, check_standby=standby)
-        _, port = start(stack, binary, "migration", target_db, auth, cutover=config)
+        authority_process, port = start(stack, binary, "migration", target_db, auth, cutover=config)
         expect(request(port, status_path, "", peer_auth["audit"])[0], 401)
         expect(request(port, key_path, key_wire, auth), (200, op))
         with _hold_fixture_lock(target_sql, "SELECT pg_backend_pid() FROM nd_outbox_writer FOR UPDATE;",
@@ -199,6 +216,50 @@ def run(binary):
         standby(unproven)
         expect(request(port, "/outbox/authority-result-status/00000000-0000-4000-8000-000000000000", "", auth)[0], 404)
         print("DC-29/DC-35 COMMAND authority PASS: same key, both original results, no stale or unproven reads")
+
+        expect(request(port, command_path + "register", prior_registration, auth), (200, op))
+        expect(request(port, command_path + "callback", request_body, auth), (200, op))
+        expect(request(port, command_path + "query", json.dumps(dict(query_payload, rollBack=True)), auth),
+               (409, b"ROLLED_BACK"))
+        query_lookup = json.dumps(dict(key=query_key))
+        expect(request(port, key_path, query_lookup, auth), (404, b"NOT_FOUND"))
+        expect(target_sql("SELECT count(*) FROM fixture_query_effect;"), "0")
+        with unread_post(port, command_path + "query", json.dumps(query_payload), auth):
+            query_id = wait_for(lambda: target_sql("SELECT operation_id FROM fixture_query_effect;"), bool,
+                                "routed QUERY effect and command plan committed together")
+        stop(authority_process)
+        _, port = start(stack, binary, "migration", target_db, auth, cutover=config)
+        expect(request(port, key_path, query_lookup, auth), (200, query_id.encode()))
+        expect(request(port, command_path + "query", json.dumps(query_payload), auth), (200, query_id.encode()))
+        changed = dict(query_payload, retentionUntil=expiry + 599)
+        expect(request(port, command_path + "query", json.dumps(changed), auth), (409, b"CONFLICT"))
+        expect(target_sql("SELECT operation_id FROM fixture_query_effect;"), query_id)
+        expect(target_sql("SELECT count(*) FROM nd_result_target WHERE operation_id=:'id' AND query_wire IS NOT NULL;",
+                          id=query_id), "2")
+
+        callback_key = "routed-callback"
+        callback_ids = {name: dict(id, messageId=f"{callback_key}-{name}", invocationId=callback_key)
+                        for name, id in identities.items()}
+        registration = json.dumps(dict(key=callback_key, retentionUntil=expiry + 600,
+                                      targets=[dict(identity=id, acceptUntil=expiry) for id in callback_ids.values()]))
+        status, callback_op = request(port, command_path + "register", registration, auth)
+        expect(status, 200)
+        new_commands = [dict(command, identity=callback_ids[command["identity"]["target"]],
+                             callbackOperationId=callback_op.decode()) for command in commands]
+        callback_wire = json.dumps(dict(operationId=callback_op.decode(), commands=new_commands))
+        expect(request(port, command_path + "callback", callback_wire, auth), (200, callback_op))
+        expect(request(port, command_path + "callback", callback_wire, auth), (200, callback_op))
+        expect(request(port, key_path, json.dumps(dict(key=callback_key)), auth), (200, callback_op))
+        expect(target_sql("SELECT count(*) FROM nd_result_target WHERE operation_id=:'id' AND query_wire IS NOT NULL;",
+                          id=callback_op.decode()), "2")
+        expect(sender_sql("SELECT count(*) FROM nd_submission;"), "1")
+        expect(sender_sql("SELECT count(*) FROM fixture_query_effect;"), "0")
+        expect(target_sql("SELECT count(*) FROM nd_submission;"), "3")
+        target_sql("UPDATE nd_outbox_writer SET writable=false;")
+        standby(port)
+        expect(target_sql("SELECT count(*) FROM nd_submission;"), "3")
+        expect(target_sql("SELECT operation_id FROM fixture_query_effect;"), query_id)
+        print("DC-29/DC-54 COMMAND write authority PASS: rollback and lost ACK recover the original target key, no source writes")
 
 
 def verify_sender_cutover(binary, restore=False):

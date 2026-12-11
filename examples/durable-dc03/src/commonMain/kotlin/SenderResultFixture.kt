@@ -26,7 +26,7 @@ import neton.http.client.HttpClientRequest
 import neton.routing.post
 
 @Serializable
-private data class FixtureResultRegistration(val key: String, val targets: List<InboxResultTarget>, val retentionUntil: Long)
+internal data class FixtureResultRegistration(val key: String, val targets: List<InboxResultTarget>, val retentionUntil: Long)
 @Serializable
 private data class FixtureResultQuery(val operationId: String, val target: String = "")
 @Serializable

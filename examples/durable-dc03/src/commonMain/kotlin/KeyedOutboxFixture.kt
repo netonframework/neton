@@ -71,11 +71,11 @@ import neton.routing.post
 import neton.routing.routing
 
 @Serializable
-private data class QueryCommandInput(val key: String, val commands: List<DurableQueryCommand>, val retentionUntil: Long,
+internal data class QueryCommandInput(val key: String, val commands: List<DurableQueryCommand>, val retentionUntil: Long,
     val localEffect: Boolean = false, val rollBack: Boolean = false)
 
 @Serializable
-private data class CallbackCommandInput(val operationId: String, val commands: List<DurableCommand>)
+internal data class CallbackCommandInput(val operationId: String, val commands: List<DurableCommand>)
 
 @Serializable
 private data class OutboxInput(

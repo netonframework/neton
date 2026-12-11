@@ -27,9 +27,56 @@ private data class AuthoritySubmission(val key: String, val payload: String, val
 @Serializable
 private data class AuthoritySubmissionKey(val key: String)
 
+private class AuthorityQueryRollback : Exception()
+
 /** Fixture registration only; applications provide their own current scope and permission policy. */
 internal fun RequestEngine.outboxAuthorityStatusRoute(read: OutboxAuthorityRead, scope: OutboxScope, auth: String) {
     require(auth.isNotBlank())
+    for (kind in listOf("register", "callback", "query")) post("/outbox/authority-command/$kind") { ctx ->
+        ctx.response.header("Cache-Control", "no-store")
+        if (ctx.request.headers["Authorization"] != auth) {
+            ctx.response.status = HttpStatus.UNAUTHORIZED
+            ctx.response.text("unauthorized")
+            return@post null
+        }
+        val (status, body) = try {
+            val raw = ctx.request.text()
+            val receipt = when (kind) {
+                "register" -> Json.decodeFromString<FixtureResultRegistration>(raw).let {
+                    read.registerCommandResults(scope, it.key, it.targets, it.retentionUntil)
+                }
+                "callback" -> Json.decodeFromString<CallbackCommandInput>(raw).let {
+                    read.enqueueCallbackCommands(scope, it.operationId, it.commands)
+                }
+                else -> Json.decodeFromString<QueryCommandInput>(raw).let {
+                    if (it.localEffect) read.enqueueQueryCommands(scope, it.key, it.commands, it.retentionUntil) { id ->
+                        check(execute("INSERT INTO fixture_query_effect VALUES (CAST(:id AS uuid))",
+                            mapOf("id" to id)) == 1L)
+                        if (it.rollBack) throw AuthorityQueryRollback()
+                    } else read.enqueueQueryCommands(scope, it.key, it.commands, it.retentionUntil)
+                }
+            }
+            HttpStatus.OK to receipt.operationId
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: OutboxWriterUnavailable) {
+            HttpStatus.SERVICE_UNAVAILABLE to "UNKNOWN"
+        } catch (_: AuthorityQueryRollback) {
+            HttpStatus.CONFLICT to "ROLLED_BACK"
+        } catch (_: SubmissionConflict) {
+            HttpStatus.CONFLICT to "CONFLICT"
+        } catch (_: SubmissionExpired) {
+            HttpStatus.GONE to "EXPIRED"
+        } catch (_: OutboxAdmissionRejected) {
+            HttpStatus.TOO_MANY_REQUESTS to "REJECTED"
+        } catch (_: IllegalArgumentException) {
+            HttpStatus.BAD_REQUEST to "INVALID"
+        } catch (_: Exception) {
+            HttpStatus.SERVICE_UNAVAILABLE to "COMMIT_UNKNOWN"
+        }
+        ctx.response.status = status
+        ctx.response.text(body)
+    }
     post("/outbox/authority-result-status/{operationId}") { ctx ->
         ctx.response.header("Cache-Control", "no-store")
         if (ctx.request.headers["Authorization"] != auth) {
