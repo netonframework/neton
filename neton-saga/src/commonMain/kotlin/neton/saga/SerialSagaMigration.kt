@@ -87,15 +87,13 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
 
     suspend fun reserve(plan: SerialSagaMigrationPlan): Boolean = pin(plan, plan.target, "STANDBY", "ACTIVE")
 
-    suspend fun reservation(plan: SerialSagaMigrationPlan): SerialSagaReservation? {
-        boundary(plan.target)
-        return db.reserved(plan)
-    }
+    suspend fun reservation(plan: SerialSagaMigrationPlan): SerialSagaReservation? =
+        readBoundary(plan.target) { reserved(plan) }
 
     suspend fun freeze(plan: SerialSagaMigrationPlan,
         trustedReservation: suspend (SerialSagaMigrationPlan) -> SerialSagaReservation?): SerialSagaRetirement? {
         retirement(plan)?.let { return it }
-        if (!db.phase(plan, "SOURCE") && !db.phase(plan, "DRAINING")) return retirement(plan)
+        if (!readBoundary(plan.source) { phase(plan, "SOURCE") || phase(plan, "DRAINING") }) return retirement(plan)
         val reservation = withTimeoutOrNull(8_000) { trustedReservation(plan) } ?: return retirement(plan)
         if (reservation.plan != plan) return null
         return maintenance(plan, plan.source) {
@@ -123,16 +121,12 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
         }
     }
 
-    suspend fun retirement(plan: SerialSagaMigrationPlan): SerialSagaRetirement? {
-        boundary(plan.source)
-        return db.readRetirement(plan)
-    }
+    suspend fun retirement(plan: SerialSagaMigrationPlan): SerialSagaRetirement? =
+        readBoundary(plan.source) { readRetirement(plan) }
 
     /** Read committed activation evidence on the pinned target, without running any migration work. */
-    suspend fun activation(plan: SerialSagaMigrationPlan): SerialSagaActivation? {
-        boundary(plan.target)
-        return db.readActivation(plan)
-    }
+    suspend fun activation(plan: SerialSagaMigrationPlan): SerialSagaActivation? =
+        readBoundary(plan.target) { readActivation(plan) }
 
     suspend fun activate(plan: SerialSagaMigrationPlan,
         trustedRetirement: suspend (SerialSagaMigrationPlan) -> SerialSagaRetirement?): SerialSagaActivation? =
@@ -278,6 +272,7 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
             execute("SET LOCAL lock_timeout='5s'")
             execute("SET LOCAL statement_timeout='10s'")
             execute("SET LOCAL TIME ZONE 'UTC'")
+            requireLiveRestoreBoundary()
             check(serialSagaScopeLock(plan.scope, exclusive = true)) { "Serial Saga migration requires Saga V013" }
             work()
         }
@@ -285,7 +280,23 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
 
     private suspend fun boundary(expected: SerialSagaMigrationEndpoint) {
         check(!db.inTransaction() && endpoint == expected) { "Wrong Serial Saga migration boundary or endpoint" }
-        if (db.serialSagaRestoreQuarantined()) throw SerialSagaWriterFenced()
+    }
+
+    private suspend fun <T> readBoundary(expected: SerialSagaMigrationEndpoint, read: suspend DbContext.() -> T): T {
+        boundary(expected)
+        return db.transaction {
+            execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            execute("SET LOCAL statement_timeout='5s'")
+            requireLiveRestoreBoundary()
+            read()
+        }
+    }
+
+    private suspend fun DbContext.requireLiveRestoreBoundary() {
+        val live = fetchAll("""
+            SELECT pg_try_advisory_xact_lock_shared(hashtextextended('neton:serial-saga:backup-restore',0)) AS acquired
+        """.trimIndent()).single().boolean("acquired")
+        if (!live || serialSagaRestoreQuarantined()) throw SerialSagaWriterFenced()
     }
 
     private suspend fun DbContext.emptyTarget(plan: SerialSagaMigrationPlan): Boolean {

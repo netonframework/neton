@@ -898,6 +898,51 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             print("N12-05 Serial Saga trace PASS: persisted start trace, fresh spans, no lineage loss on migration or idempotent replay")
             print("N12-05 Serial Saga HTTP diagnostics PASS: redacted outcomes and exact wire spans survive worker replacement")
             print("Serial Saga migration HTTP PASS: activation reply lost, old writer fenced, restarted target queries the original capture")
+            if dependency:
+                cutover = "SELECT receipt_id,dependency_evidence FROM ns_serial_saga_cutover;"
+                saved_cutover = target(cutover)
+                seen_traffic, seen_reads = traffic.copy(), list(dependency_reads)
+                expect(call("move-activate", plan, operator), (status, receipt))
+                work = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+                archive, sql = work / "activated.dump", work / "activated.sql"
+                subprocess.run(["pg_dump", "--format=custom", "--file", archive, target_uri], check=True)
+                subprocess.run(["pg_restore", "--clean", "--if-exists", "--no-owner", "--no-privileges",
+                                "--file", sql, archive], check=True)
+                scripts = ROOT / "neton-saga/sql/postgresql/backup"
+                name = target("SELECT current_database();")
+                with subprocess.Popen([
+                    "psql", "-XqAt", "-v", "ON_ERROR_STOP=1", "-d", target_uri,
+                    "-v", f"restored_database={name}", "-v", "restored_epoch=2",
+                ], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as restoring:
+                    try:
+                        restoring.stdin.write(f"BEGIN;\n\\i '{scripts / 'prepare_serial_saga_restore.sql'}'\n"
+                                              "\\echo RESTORE_LOCKED\n")
+                        restoring.stdin.flush()
+                        for line in restoring.stdout:
+                            if line.strip() == "RESTORE_LOCKED":
+                                break
+                        else:
+                            raise AssertionError(restoring.stderr.read())
+                        # The committed ACTIVE row is still visible, but the restore owns the lock.
+                        expect(target(cutover), saved_cutover)
+                        for route in ("move-activation", "move-activate", "move-reservation"):
+                            expect(call(route, plan, operator), (409, b"FENCED"))
+                        _, errors = restoring.communicate(
+                            f"\\i '{sql}'\n\\i '{scripts / 'quarantine_restored_serial_saga.sql'}'\nCOMMIT;\n",
+                            timeout=12)
+                        assert restoring.returncode == 0, errors
+                    finally:
+                        if restoring.poll() is None:
+                            restoring.kill()
+                expect(target(cutover), saved_cutover)
+                expect(target("SELECT restore_epoch FROM ns_serial_saga_restore_quarantine;"), "2")
+                for route in ("move-activation", "move-activate"):
+                    expect(call(route, plan, operator), (409, b"FENCED"))
+                expect(call("tick"), (409, b"FENCED"))
+                expect(call("start", start_wire), (409, b"FENCED"))
+                expect(traffic, seen_traffic)
+                expect(dependency_reads, seen_reads)
+                print("DC-21/DC-39 dependency audit restore PASS: committed evidence preserved but never authoritative")
         elif manual:
             print("Serial Saga evidence recovery PASS: unauthorized and stale denied; original receipt and audit survive lost reply and restart")
         else:
