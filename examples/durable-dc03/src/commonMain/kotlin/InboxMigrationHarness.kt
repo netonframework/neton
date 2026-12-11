@@ -288,7 +288,7 @@ private suspend fun verifyExpiredSuccessClaim(db: DbContext, deadline: Long, aft
         "credited"
     })
     check(executed && inbox.lookup(identity, deadline) == receipt)
-    check(queue.summary() == ResultDeliverySummary(0, 0, 0, 0))
+    check(queue.summary() == ResultDeliverySummary(0, 0, 0, 0, awaitingResult = 1))
     check(applies() == before)
     firstAttempt = false
     check(inbox.processNextDeciding(60_000) { _, _ ->

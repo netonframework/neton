@@ -32,10 +32,12 @@ data class ResultDeliveryStatus(val state: ResultDeliveryState, val attempts: In
  * A single committed snapshot of the bounded scope. Lease counts describe stored states.
  * Backlog age starts at the earliest canonical Inbox acceptance among unconfirmed RESULTs;
  * it includes business processing time and is null when there is no such RESULT.
+ * Awaiting-result counts the canonical Inbox entries considered by reserved admission before they
+ * have a terminal receipt and a RESULT to send. Alias receipts do not take another slot.
  */
 @Serializable
 data class ResultDeliverySummary(val pending: Long, val leased: Long, val confirmed: Long, val needsAttention: Long,
-    val oldestUnconfirmedAgeMillis: Long? = null)
+    val oldestUnconfirmedAgeMillis: Long? = null, val awaitingResult: Long = 0)
 
 /**
  * Opt-in bounded local RESULT queue. Resolve the sender operation ID and send window from trusted,
@@ -92,7 +94,7 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
         val row = db.fetchAll("""
             SELECT :deadline>extract(epoch FROM clock_timestamp()) AS live,
               (SELECT count(*) FROM nd_async_inbox WHERE $inboxWhere
-                 AND canonical_message_id IS NULL AND result IS NULL AND rejection IS NULL) AS reserved,
+                 AND $awaitingResultPredicate) AS reserved,
               count(*) AS recorded,count(*) FILTER (WHERE state<>'CONFIRMED') AS outstanding
             FROM nd_async_result_outbox WHERE $inboxWhere
         """.trimIndent(), args + ("deadline" to acceptUntil)).single()
@@ -159,7 +161,9 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
                        count(*) FILTER (WHERE state='NEEDS_ATTENTION') AS attention,
                        CASE WHEN min(input.received_at) IS NOT NULL THEN
                            greatest(0,floor(extract(epoch FROM statement_timestamp()-min(input.received_at))*1000))::bigint
-                       END AS oldest_unconfirmed_age
+                       END AS oldest_unconfirmed_age,
+                       (SELECT count(*) FROM nd_async_inbox WHERE $inboxWhere AND $awaitingResultPredicate)
+                         AS awaiting_result
                 FROM nd_async_result_outbox q
                 LEFT JOIN LATERAL (
                     SELECT i.received_at FROM nd_async_inbox i
@@ -168,7 +172,7 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
                 WHERE $inboxWhere
             """.trimIndent(), args).single()
             ResultDeliverySummary(row.long("pending"), row.long("leased"), row.long("confirmed"), row.long("attention"),
-                row.longOrNull("oldest_unconfirmed_age"))
+                row.longOrNull("oldest_unconfirmed_age"), row.long("awaiting_result"))
         }
     }
 
@@ -355,3 +359,4 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
 
 private const val resultQueueLimit = 4096L
 private const val resultOutstandingLimit = 256L
+private const val awaitingResultPredicate = "canonical_message_id IS NULL AND result IS NULL AND rejection IS NULL"

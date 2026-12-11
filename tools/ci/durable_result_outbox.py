@@ -180,6 +180,22 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                 raise value
             return value
 
+        def summary(port, auth=status_token):
+            return request(port, "/async/delivery-summary", token=auth)
+
+        def expect_summary(port, pending=0, leased=0, confirmed=0, attention=0, min_age=0, awaiting=0):
+            status, payload = summary(port)
+            expect(status, 200)
+            data = json.loads(payload)
+            age = data.pop("oldestUnconfirmedAgeMillis", None)
+            expect(data.pop("awaitingResult", 0), awaiting)
+            expect(data, dict(pending=pending, leased=leased, confirmed=confirmed, needsAttention=attention))
+            if pending or leased or attention:
+                assert type(age) is int and age >= min_age, age
+            else:
+                expect(age, None)
+            return age
+
         if capacity:
             # Seed occupancy without making the filler records eligible for dispatch.
             receiver_sql("""
@@ -265,6 +281,10 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                        f"{winner_receipt}|{winner_operation}")
                 expect(receiver_sql("SELECT balance,applies FROM ledger;"), "0|0")
                 expect(len(wires), 0)
+                expect_summary(port, pending=255, awaiting=1)
+                alias = dict(winner_payload, identity=dict(winner_payload["identity"], messageId="winner-alias"))
+                expect(request(other_port, accept_path, json.dumps(alias), token)[0], 202)
+                expect_summary(other_port, pending=255, awaiting=1)
 
             def confirm(operation_id, payload, expected_receipt):
                 pushed = json.loads(next_wire())
@@ -275,6 +295,7 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                     lambda value: value == "CONFIRMED|1", "the reserved result confirms once")
 
             confirm(winner_operation, winner_payload, winner_receipt)
+            expect_summary(port, pending=255, confirmed=1)
             expect(receiver_sql("SELECT balance,applies FROM ledger;"), "7|1")
             stop(receiver)
             stop(competitor)
@@ -287,7 +308,9 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
             expect(receiver_sql("SELECT balance,applies FROM ledger;"), "14|2")
             expect(sender_sql("SELECT count(*) FROM nd_remote_result WHERE state='SUCCEEDED';"), "2")
             expect(len(wires), 2)
+            expect_summary(restarted, pending=255, confirmed=2)
             print("DC-18 ASYNC RESULT concurrency PASS: two instances share the last reservation; original rejected key recovers")
+            print("DC-18/N12-05 ASYNC RESULT reservation summary PASS: two instances see one awaiting canonical receipt, alias takes no slot")
             return
         if (callback or reserved_sink) and capacity:
             body = json.dumps(wire)
@@ -416,21 +439,6 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
         def delivery_status(port, auth=status_token):
             return request(port, "/async/delivery-status", json.dumps(receipt), auth)
 
-        def summary(port, auth=status_token):
-            return request(port, "/async/delivery-summary", token=auth)
-
-        def expect_summary(port, pending=0, leased=0, confirmed=0, attention=0, min_age=0):
-            status, payload = summary(port)
-            expect(status, 200)
-            data = json.loads(payload)
-            age = data.pop("oldestUnconfirmedAgeMillis", None)
-            expect(data, dict(pending=pending, leased=leased, confirmed=confirmed, needsAttention=attention))
-            if pending or leased or attention:
-                assert type(age) is int and age >= min_age, age
-            else:
-                expect(age, None)
-            return age
-
         if gate_timeout:
             expect(json.loads(next_wire()), dict(operationId=operation, receipt=dict(
                 identity=identity, receiptId=receipt, state="SUCCEEDED", result="credited:7")))
@@ -461,9 +469,9 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                 expect(receiver_sql("SELECT count(*) FROM nd_async_result_outbox WHERE state<>'CONFIRMED';"), "0")
             expect(sender_sql("SELECT count(*) FROM nd_remote_result;"), "0")
             if capacity == 4096:
-                expect_summary(port, confirmed=4096)
+                expect_summary(port, confirmed=4096, awaiting=1)
             else:
-                expect_summary(port, pending=256)
+                expect_summary(port, pending=256, awaiting=1)
             fixture = "WHERE receipt_id=(SELECT receipt_id FROM nd_async_inbox WHERE message_id='fixture-1')"
             if capacity == 4096:
                 # Remove only a synthetic fixture row; this is not a production retention operation.
