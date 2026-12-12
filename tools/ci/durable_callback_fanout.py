@@ -231,6 +231,7 @@ def run(binary):
         status, body = request(port, status_path, "", auth)
         expect(status, 200)
         observations = json.loads(body)["targets"]
+        expect(request(port, status_path, "wait", auth), (200, body))
         expect([(item["target"]["identity"], item["terminal"]["state"]) for item in observations],
                [(identities["audit"], "FAILED"), (identities["ledger"], "SUCCEEDED")])
         for name, observation in zip(("audit", "ledger"), observations):
@@ -261,6 +262,9 @@ def run(binary):
         stop(authority_process)
         authority_process, port = start(stack, binary, "migration", target_db, auth, cutover=config)
         expect(request(port, key_path, query_lookup, auth), (200, query_id.encode()))
+        revoked, hidden = request(port, f"/outbox/authority-result-status/{query_id}", "revoke", auth)
+        expect(revoked, 403)
+        expect(set(json.loads(hidden)), {"type"})
         expect(request(port, command_path + "query", json.dumps(query_payload), auth), (200, query_id.encode()))
         expect(request(port, command_path + "query-transaction", json.dumps(query_payload), auth), (200, query_id.encode()))
         changed = dict(query_payload, retentionUntil=expiry + 599)

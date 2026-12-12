@@ -364,7 +364,14 @@ def run(binary):
         stack.callback(ack_thread.join, 5)
         stack.callback(ack_relay.shutdown)
         _, publisher = observer(source, bindings[0], ack_relay.server_port)
-        for mode in ("drop", "bare", "wrong", "truncated", "matching"):
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            waiting = pool.submit(result, destination, "status", dict(q, waitMillis=5000))
+            expect(result(destination, "snapshot", {}), (200, raw))
+            expect(waiting.done(), False)
+            expect(result(publisher, "transmit", dict(q, receipt=json.loads(success))), (503, b"UNKNOWN"))
+            expect(waiting.result(timeout=6), result(destination, "status", q))
+            expect(dst("SELECT count(*) FROM nd_remote_result;"), "2")
+        for mode in ("bare", "wrong", "truncated", "matching"):
             transmitted = result(publisher, "transmit", dict(q, receipt=json.loads(success)))
             expect(transmitted, (200, b"CONFIRMED") if mode == "matching" else (503, b"UNKNOWN"))
             expect(dst("SELECT count(*) FROM nd_remote_result;"), "2")

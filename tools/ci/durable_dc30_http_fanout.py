@@ -164,6 +164,9 @@ def run(binary):
         expect_group({"audit": ("LEASED", None), "ledger": ("HANDED_OFF", receipt_ids["ledger"])})
         expect(status_of(initial["invocationId"], "-other")["type"].rsplit(".", 1)[-1], "NotFound")
         expect(status_of(initial["invocationId"], "-denied")["type"].rsplit(".", 1)[-1], "Forbidden")
+        revoked = status_of(initial["invocationId"], "-revoke")
+        expect(revoked["type"].rsplit(".", 1)[-1], "Forbidden")
+        expect("members" in revoked, False)
         def stored_trace():
             return sender_sql("""
                 SELECT target_id, delivery_trace_id, delivery_parent_span_id FROM nd_outbox ORDER BY target_id;
@@ -196,6 +199,7 @@ def run(binary):
                         f"ledger|HANDED_OFF|1|{receipt_ids['ledger']}")
         wait_for(deliveries, acknowledged)
         expect_group({target: ("HANDED_OFF", receipt) for target, receipt in receipt_ids.items()})
+        expect(status_of(initial["invocationId"], "-wait"), status_of(initial["invocationId"]))
         expect(post(sender_port, endpoint, submission, token, {"traceparent": f"00-{OTHER}-{PARENT}-01"}),
                (200, enrollment))
         expect(stored_trace(), lineage)
@@ -215,6 +219,7 @@ def run(binary):
         sender_sql("UPDATE nd_submission SET details_compacted=true WHERE operation_id=:'id';", id=members["audit"]["operationId"])
         expired = status_of(initial["invocationId"])
         expect(expired["type"].rsplit(".", 1)[-1], "Expired")
+        expect(status_of(initial["invocationId"], "-wait"), expired)
         expect(set(expired), {"type"})
         sender_sql("UPDATE nd_outbox_writer SET writable=false;")
         expect(status_of(initial["invocationId"])["type"].rsplit(".", 1)[-1], "Unknown")
@@ -250,8 +255,15 @@ def verify_prepared_cutover(binary):
         expect(request(origin, "/outbox/drain", "1000", token)[0], 200)
         expect(request(origin, "/outbox/freeze", "", token), (200, b"true"))
         routed_path = "/outbox/authority-fanout"
+        status_path = routed_path + "-status/" + first["invocationId"]
+
+        def read_group(port, mode=""):
+            code, body = request(port, status_path, mode, token)
+            expect(code, 200)
+            return json.loads(body)
 
         def standby(port):
+            expect(read_group(port)["type"].rsplit(".", 1)[-1], "Unknown")
             expect(request(port, routed_path, wire, token), (503, b"UNKNOWN"))
             expect(tgt("SELECT count(*) FROM fixture_fanout_effect;"), "0")
 
@@ -261,6 +273,13 @@ def verify_prepared_cutover(binary):
         status, replay = request(port, routed_path, wire, token)
         expect(status, 200)
         expect(json.loads(replay), first)
+        migrated = read_group(port)
+        expect(migrated["invocationId"], first["invocationId"])
+        expect(sorted(m["operationId"] for m in migrated["members"]),
+               sorted(m["operationId"] for m in first["members"]))
+        revoked = read_group(port, "revoke")
+        expect(revoked["type"].rsplit(".", 1)[-1], "Forbidden")
+        expect(set(revoked), {"type"})
         expect(tgt("SELECT count(*) FROM fixture_fanout_effect;"), "0")
         next_input = dict(request_data, key="new-fanout")
         expect(request(port, routed_path, json.dumps(dict(next_input, rollBack=True)), token), (409, b"ROLLED_BACK"))

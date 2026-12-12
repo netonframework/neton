@@ -2,7 +2,6 @@ package neton.durable
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
-import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import neton.core.http.HttpHeaders
@@ -44,11 +43,13 @@ class NetonHttpResultTransport(private val client: HttpClient, routes: Map<Inbox
         val url = peer.lookupUrl ?: return null
         val request = HttpClientRequest(HttpClientMethod.Post, url, HttpHeaders.of("Authorization" to peer.authorization),
             HttpClientBody.Json(Json.encodeToString(proof)))
-        return exchange(request, "durable.result.http.lookup", null) {
-            val receipt = it.result.receipt
-            it.protocolVersion == 1 && it.result.operationId == proof.operationId &&
-                receipt.receiptId == proof.receiptId && receipt.state != AsyncInboxState.RECEIVED &&
-                receipt.matchesAsyncInboxResult(id)
+        return withOutboxHttpAttempt(null) {
+            exchange(request, "durable.result.http.lookup", null) {
+                val receipt = it.result.receipt
+                it.protocolVersion == 1 && it.result.operationId == proof.operationId &&
+                    receipt.receiptId == proof.receiptId && receipt.state != AsyncInboxState.RECEIVED &&
+                    receipt.matchesAsyncInboxResult(id)
+            }
         }
     }
 
@@ -60,7 +61,7 @@ class NetonHttpResultTransport(private val client: HttpClient, routes: Map<Inbox
             !result.receipt.matchesAsyncInboxResult(id) ||
             id.messageId.length !in 1..128 || id.invocationId.length !in 1..128 ||
             !inboxHash(id.requestDigest)) return false
-        val trace = currentCoroutineContext()[OutboxDeliveryTrace]
+        val trace = currentDeliveryTrace()
         val attempt = trace?.let { OutboxHttpAttempt(it.traceId, Uuid.random().toHexString().take(16), it.parentSpanId) }
         var headers = HttpHeaders.of("Authorization" to peer.authorization)
         if (attempt != null && peer.propagateDeliveryTrace) {

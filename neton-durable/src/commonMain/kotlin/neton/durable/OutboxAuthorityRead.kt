@@ -69,6 +69,15 @@ class OutboxAuthorityRead(
     suspend fun senderResultStatus(scope: OutboxScope, operationId: String, access: OutboxReadAccess): SenderResultPlanStatus =
         SenderTargetResults(targetDb, scope, writer).statusAt(operationId, access) { boundedResolver.resolve() != null }
 
+    /** Re-prove authority on every read, including the final snapshot at the deadline. */
+    suspend fun awaitSenderResults(scope: OutboxScope, operationId: String, waitMillis: Long,
+        access: OutboxReadAccess): SenderResultPlanStatus =
+        pollResults(waitMillis) { senderResultStatus(scope, operationId, access) }
+
+    suspend fun awaitFanOutHandoff(scope: OutboxScope, invocationId: String, waitMillis: Long,
+        access: OutboxReadAccess): OutboxFanOutStatus =
+        pollFanOut(waitMillis) { fanOutStatus(scope, invocationId, access) }
+
     /** Register trusted COMMAND targets only at the proven writer. Recover uncertain commits by original key. */
     suspend fun registerCommandResults(scope: OutboxScope, key: String, targets: List<InboxResultTarget>,
         retentionUntil: Long): SubmissionReceipt = commandWrite(scope) { register(key, targets, retentionUntil) }

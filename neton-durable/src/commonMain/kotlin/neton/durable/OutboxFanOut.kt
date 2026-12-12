@@ -64,6 +64,10 @@ class OutboxFanOut(private val db: DbContext, private val scope: OutboxScope, wr
     suspend fun status(invocationId: String, access: OutboxReadAccess): OutboxFanOutStatus =
         reader.fanOutStatus(invocationId, access)
 
+    /** Wait for every member to hand off or quarantine. A Found snapshot may still be pending at the deadline. */
+    suspend fun awaitHandoff(invocationId: String, waitMillis: Long, access: OutboxReadAccess): OutboxFanOutStatus =
+        pollFanOut(waitMillis) { status(invocationId, access) }
+
     internal suspend fun status(invocationId: String, access: OutboxReadAccess,
         proveAuthority: suspend () -> Boolean): OutboxFanOutStatus =
         reader.fanOutStatus(invocationId, access, proveAuthority)

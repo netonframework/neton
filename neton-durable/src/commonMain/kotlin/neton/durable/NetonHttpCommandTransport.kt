@@ -2,7 +2,6 @@ package neton.durable
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
-import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import neton.core.http.HttpHeaders
@@ -164,7 +163,7 @@ class NetonHttpCommandTransport(private val client: HttpClient, peers: Map<Inbox
     private suspend fun exchange(command: DurableQueryCommand, query: Boolean): AsyncInboxReceipt? {
         val peer = peers[command.scope()] ?: return null
         val url = if (query) peer.lookupUrl ?: return null else peer.url
-        val trace = currentCoroutineContext()[OutboxDeliveryTrace]
+        val trace = currentDeliveryTrace()
         val attempt = trace?.let { OutboxHttpAttempt(it.traceId, Uuid.random().toHexString().take(16), it.parentSpanId) }
         var headers = HttpHeaders.of("Authorization" to peer.authorization)
         if (attempt != null && peer.propagateDeliveryTrace) {

@@ -151,12 +151,10 @@ internal class OutboxReader(private val db: DbContext, private val bridge: Durab
     }
 
     suspend fun awaitHandoff(operationId: String, waitMillis: Long, access: OutboxReadAccess): OutboxOperationStatus {
-        require(waitMillis in 0..60_000)
-        if (waitMillis == 0L) return status(operationId, access)
         checkBoundary(operationId)
-        val clock = TimeSource.Monotonic.markNow()
-        return withTimeoutOrNull(waitMillis) { pollUntil(operationId, waitMillis, clock, access) }
-            ?: OutboxOperationStatus.Unknown
+        return pollOutbox(waitMillis, OutboxOperationStatus.Unknown, { status(operationId, access) }) {
+            it is OutboxOperationStatus.Found && !it.view.handoffFinished()
+        }
     }
 
     suspend fun reconcileHandoff(operationId: String, access: OutboxReadAccess,
@@ -236,27 +234,42 @@ internal class OutboxReader(private val db: DbContext, private val bridge: Durab
           AND s.retention_until>extract(epoch FROM clock_timestamp())
     """.trimIndent(), outboxOperationKey(scope, operationId)).singleOrNull()
 
-    private suspend fun pollUntil(operationId: String, budget: Long, clock: kotlin.time.TimeMark,
-        access: OutboxReadAccess): OutboxOperationStatus {
-        val finalWindow = (budget / 10).coerceIn(1, 50)
-        while (true) {
-            val observation = status(operationId, access)
-            if (observation != OutboxOperationStatus.Unknown &&
-                (observation !is OutboxOperationStatus.Found || observation.view.deliveryState in terminal)) return observation
-            val remaining = budget - clock.elapsedNow().inWholeMilliseconds
-            if (remaining <= finalWindow) return status(operationId, access)
-            delay((remaining - finalWindow).coerceAtMost(100))
-        }
-    }
-
     private suspend fun checkBoundary(operationId: String) {
         require(operationId.matches(outboxUuid))
         check(!db.inTransaction()) { "Outbox status must not observe an uncommitted transaction" }
     }
 
-    private companion object {
-        val terminal = setOf(OutboxDeliveryState.HANDED_OFF, OutboxDeliveryState.QUARANTINED)
+}
+
+private fun OutboxOperationView.handoffFinished() =
+    deliveryState == OutboxDeliveryState.HANDED_OFF || deliveryState == OutboxDeliveryState.QUARANTINED
+
+internal suspend fun pollFanOut(waitMillis: Long, read: suspend () -> OutboxFanOutStatus): OutboxFanOutStatus =
+    pollOutbox(waitMillis, OutboxFanOutStatus.Unknown, read) {
+        it is OutboxFanOutStatus.Found && it.members.any { member -> !member.handoffFinished() }
     }
+
+internal suspend fun pollResults(waitMillis: Long, read: suspend () -> SenderResultPlanStatus): SenderResultPlanStatus =
+    pollOutbox(waitMillis, SenderResultPlanStatus.Unknown, read) {
+        it is SenderResultPlanStatus.Found && it.targets.any { target -> target.terminal == null }
+    }
+
+/** Every observation includes fresh authorization and writer checks. Never reuse an earlier snapshot on timeout. */
+private suspend fun <T : Any> pollOutbox(budget: Long, unknown: T, read: suspend () -> T, pending: (T) -> Boolean): T {
+    require(budget in 0..60_000)
+    if (budget == 0L) return read()
+    val clock = TimeSource.Monotonic.markNow()
+    return withTimeoutOrNull(budget) {
+        val finalWindow = (budget / 10).coerceIn(1, 50)
+        var observation = read()
+        while (observation == unknown || pending(observation)) {
+            val remaining = budget - clock.elapsedNow().inWholeMilliseconds
+            if (remaining <= finalWindow) return@withTimeoutOrNull read()
+            delay((remaining - finalWindow).coerceAtMost(100))
+            observation = read()
+        }
+        observation
+    } ?: unknown
 }
 
 internal val outboxUuid = Regex("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")

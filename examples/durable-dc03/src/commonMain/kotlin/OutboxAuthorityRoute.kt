@@ -51,6 +51,25 @@ private class AuthorityQueryRollback : Exception()
 /** Fixture registration only; applications provide their own current scope and permission policy. */
 internal fun RequestEngine.outboxAuthorityStatusRoute(db: DbContext, read: OutboxAuthorityRead, scope: OutboxScope, auth: String) {
     require(auth.isNotBlank())
+    post("/outbox/authority-fanout-status/{invocationId}") { ctx ->
+        ctx.response.header("Cache-Control", "no-store")
+        if (ctx.request.headers["Authorization"] != auth) {
+            ctx.response.status = HttpStatus.UNAUTHORIZED
+            return@post ctx.response.text("unauthorized")
+        }
+        val id = ctx.request.pathParam("invocationId")
+        if (id == null || !authorityOperationUuid.matches(id)) {
+            ctx.response.status = HttpStatus.BAD_REQUEST
+            return@post ctx.response.text("invalid")
+        }
+        val revoke = ctx.request.text() == "revoke"
+        var checks = 0
+        val observation = read.awaitFanOutHandoff(scope, id, if (revoke) 2000L else 0L) { observedScope, observedId ->
+            checks++
+            observedScope == scope && observedId == id && (!revoke || checks <= 3)
+        }
+        ctx.response.text(Json.encodeToString(observation), "application/json")
+    }
     post("/outbox/authority-fanout") { ctx ->
         ctx.response.header("Cache-Control", "no-store")
         if (ctx.request.headers["Authorization"] != auth) {
@@ -223,8 +242,12 @@ internal fun RequestEngine.outboxAuthorityStatusRoute(db: DbContext, read: Outbo
             ctx.response.text("invalid operation id")
             return@post null
         }
-        val observation = read.senderResultStatus(scope, id) { observedScope, observedId ->
-            observedScope == scope && observedId == id && ctx.request.headers["Authorization"] == auth
+        val mode = ctx.request.text()
+        var checks = 0
+        val observation = read.awaitSenderResults(scope, id, if (mode.isEmpty()) 0L else 2000L) { observedScope, observedId ->
+            checks++
+            observedScope == scope && observedId == id && ctx.request.headers["Authorization"] == auth &&
+                (mode != "revoke" || checks <= 3)
         }
         ctx.response.status = when (observation) {
             is SenderResultPlanStatus.Found -> HttpStatus.OK

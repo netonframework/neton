@@ -204,9 +204,7 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
         val permitted = (budget - beforeAuthorization.elapsedNow().inWholeMilliseconds).coerceAtMost(sendMillis)
         // A claim can cross the send cutoff before I/O starts. The sweep handles expired claims.
         val ack = if (permitted <= 0) null else withTimeoutOrNull(permitted) {
-            val trace = claim.trace
-            if (trace == null) transport.deliver(claim.event)
-            else withContext(trace) { transport.deliver(claim.event) }
+            withContext(claim.trace ?: OutboxDeliveryTrace.absent) { transport.deliver(claim.event) }
         }
         val valid = ack?.takeIf { it.confirmsHandoff(claim.event.identity) }
         val shift = (claim.attempts - 1).coerceAtMost(14)

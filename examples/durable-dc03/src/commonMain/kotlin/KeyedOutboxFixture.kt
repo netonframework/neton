@@ -400,7 +400,8 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
                     ctx.response.text("CONFLICT")
                 }
             }
-            if (fanOut != null) for (op in listOf("status-fanout", "status-fanout-other", "status-fanout-denied")) {
+            if (fanOut != null) for (op in listOf("status-fanout", "status-fanout-other", "status-fanout-denied",
+                "status-fanout-revoke", "status-fanout-wait")) {
                 post("/outbox/$op") { ctx ->
                     if (ctx.request.headers["Authorization"] != auth) {
                         ctx.response.status = HttpStatus.UNAUTHORIZED
@@ -408,7 +409,12 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
                     }
                     val group = if (op.endsWith("-other")) OutboxFanOut(db, OutboxScope("dc03", "local", "other"), writer)
                         else fanOut
-                    val status = group.status(ctx.request.text(), OutboxReadAccess { _, _ -> !op.endsWith("-denied") })
+                    var checks = 0
+                    val wait = op.endsWith("-revoke") || op.endsWith("-wait")
+                    val status = group.awaitHandoff(ctx.request.text(), if (wait) 2000L else 0L) { _, _ ->
+                        checks++
+                        !op.endsWith("-denied") && (!op.endsWith("-revoke") || checks <= 2)
+                    }
                     ctx.response.text(Json.encodeToString(status), "application/json")
                 }
             }

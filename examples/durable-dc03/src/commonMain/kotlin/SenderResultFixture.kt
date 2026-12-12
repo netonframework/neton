@@ -29,7 +29,8 @@ import neton.routing.post
 @Serializable
 internal data class FixtureResultRegistration(val key: String, val targets: List<InboxResultTarget>, val retentionUntil: Long)
 @Serializable
-private data class FixtureResultQuery(val operationId: String, val target: String = "")
+private data class FixtureResultQuery(val operationId: String, val target: String = "",
+    val waitMillis: Long = 0)
 @Serializable
 private data class FixtureResultEnvelope(val identity: DeliveryIdentity, val amount: Int, val expiresAt: Long)
 
@@ -117,6 +118,14 @@ internal fun RequestEngine.senderResultFixture(store: SenderTargetResults, clien
             }
         }
     }
+    val firstSnapshot = kotlinx.coroutines.CompletableDeferred<String>()
+    post("/outbox/results/snapshot") { ctx ->
+        if (ctx.request.headers["Authorization"] != auth) {
+            ctx.response.status = HttpStatus.UNAUTHORIZED
+            return@post ctx.response.text("unauthorized")
+        }
+        ctx.response.text(kotlinx.coroutines.withTimeout(3000) { firstSnapshot.await() })
+    }
     for (op in listOf("register", "status", "reconcile")) post("/outbox/results/$op") { ctx ->
         if (ctx.request.headers["Authorization"] != auth) {
             ctx.response.status = HttpStatus.UNAUTHORIZED
@@ -129,8 +138,13 @@ internal fun RequestEngine.senderResultFixture(store: SenderTargetResults, clien
                 ctx.response.text(store.register(cmd.key, cmd.targets, cmd.retentionUntil).operationId)
             } else {
                 val cmd = Json.decodeFromString<FixtureResultQuery>(wire)
+                var checks = 0
                 val response = if (op == "status") Json.encodeToString<SenderResultPlanStatus>(
-                    store.status(cmd.operationId) { _, _ -> true })
+                    store.awaitResults(cmd.operationId, cmd.waitMillis) { _, id ->
+                        checks++
+                        if (cmd.waitMillis > 0 && checks == 3) firstSnapshot.complete(id)
+                        true
+                    })
                 else store.reconcile(cmd.operationId, cmd.target, { _, _ -> true }) { target ->
                     val name = target.identity.target
                     val body = FixtureResultEnvelope(target.identity, if (name == "ledger") 7 else 13, target.acceptUntil)

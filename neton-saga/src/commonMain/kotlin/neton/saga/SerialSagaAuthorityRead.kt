@@ -1,6 +1,7 @@
 package neton.saga
 
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
@@ -12,6 +13,7 @@ import neton.durable.CommandDecision
 import neton.durable.CommandDenied
 import neton.durable.CommandReceipt
 import kotlin.coroutines.cancellation.CancellationException
+import kotlin.time.TimeSource
 
 /** Read over an authenticated, pinned control channel; never take this proof from an application client. */
 @Serializable
@@ -29,6 +31,25 @@ sealed interface SerialSagaAuthorityStatus {
     data object NotFound : SerialSagaAuthorityStatus
     data object Unknown : SerialSagaAuthorityStatus
     data object Forbidden : SerialSagaAuthorityStatus
+}
+
+internal suspend fun awaitSerialSagaTerminal(waitMillis: Long,
+    read: suspend () -> SerialSagaAuthorityStatus): SerialSagaAuthorityStatus {
+    require(waitMillis in 0..60_000)
+    val clock = TimeSource.Monotonic.markNow()
+    return withTimeoutOrNull(if (waitMillis == 0L) 5_000L else waitMillis) {
+        var observation = read()
+        while (waitMillis > 0 && observation is SerialSagaAuthorityStatus.Found &&
+            observation.view.state != SerialSagaState.SUCCEEDED &&
+            observation.view.state != SerialSagaState.COMPENSATED) {
+            if (clock.elapsedNow().inWholeMilliseconds >= waitMillis) return@withTimeoutOrNull SerialSagaAuthorityStatus.Unknown
+            delay(100)
+            observation = read()
+        }
+        currentCoroutineContext().ensureActive()
+        if (waitMillis > 0 && clock.elapsedNow().inWholeMilliseconds >= waitMillis)
+            SerialSagaAuthorityStatus.Unknown else observation
+    } ?: SerialSagaAuthorityStatus.Unknown
 }
 
 /** The original recorded decision. It is not the outcome of a new management request. */
@@ -51,6 +72,13 @@ class SerialSagaAuthorityRead(private val target: DbContext, private val plan: S
         require(sagaId.matches(Regex("[0-9a-f]{32}")))
         return observe("s.saga_id=CAST(:id AS uuid)", mapOf("id" to sagaId), authorize)
     }
+
+    /** Zero requests one snapshot. Positive waits recheck proof and authorization on every poll;
+     * timeout returns Unknown, never a previously authorized checkpoint.
+     */
+    suspend fun awaitTerminal(sagaId: String, waitMillis: Long,
+        authorize: suspend () -> Boolean): SerialSagaAuthorityStatus =
+        awaitSerialSagaTerminal(waitMillis) { status(sagaId, authorize) }
 
     suspend fun findStart(flow: String, originalKey: String, authorize: suspend () -> Boolean): SerialSagaAuthorityStatus {
         require(serialKey(flow) && serialKey(originalKey))

@@ -48,6 +48,7 @@ import neton.saga.SerialSagaAction
 import neton.saga.SerialSagaArchive
 import neton.saga.SerialSagaArchiveCommand
 import neton.saga.SerialSagaAuthorityRead
+import neton.saga.SerialSagaAuthorityStatus
 import neton.saga.SerialSagaMigration
 import neton.saga.SerialSagaMigrationEndpoint
 import neton.saga.SerialSagaMigrationPlan
@@ -80,6 +81,9 @@ private data class SerialEvidence(val ref: SagaInvocationRef, val result: SagaSt
 
 @Serializable
 private data class SerialCancel(val sagaId: String, val commandId: String, val expectedVersion: Int, val reason: String)
+
+@Serializable
+private data class SerialWait(val sagaId: String, val waitMillis: Long, val plan: SerialSagaMigrationPlan? = null)
 
 @Serializable
 private data class SerialAuditQuery(val plan: SerialSagaMigrationPlan, val receiptId: String? = null,
@@ -176,7 +180,7 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
             else listOf("dispatch", "query")
             val cutoverRoutes = if (migration != null) listOf("move-prepare", "move-reserve", "move-reservation", "move-freeze",
                 "move-retirement", "move-activate", "move-activation") else emptyList()
-            val auditRoutes = if (migration != null) listOf("management-audit") else emptyList()
+            val auditRoutes = if (migration != null) listOf("management-audit", "await-terminal") else emptyList()
             val workerRoutes = if (saga != null && getEnv("DC03_TRACE_SERIAL_STOP_CONTROL") == "1")
                 listOf("worker-stop", "nested-tick") else emptyList()
             for (operation in routes + cutoverRoutes + auditRoutes + workerRoutes) post("/serial/$operation") { ctx ->
@@ -247,6 +251,35 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
                             SagaResultDisposition.RETRY_AUTHORITY, SagaResultDisposition.DEFINITION_UNAVAILABLE -> HttpStatus.SERVICE_UNAVAILABLE
                         }
                         disposition.name
+                    }
+                    "await-terminal" -> {
+                        val query = json.decodeFromString<SerialWait>(raw)
+                        val plan = query.plan
+                        val allowed: suspend () -> Boolean = {
+                            db.transaction {
+                                fetchAll("""
+                                    UPDATE serial_fixture_wait_access SET checks=checks+1
+                                    WHERE lane=:lane RETURNING granted AND (grant_limit IS NULL OR checks<=grant_limit) AS allowed
+                                """.trimIndent(), mapOf("lane" to if (plan == null) "local" else "authority"))
+                                    .single().boolean("allowed")
+                            }
+                        }
+                        val result = when {
+                            plan == null -> checkNotNull(saga).awaitTerminal(query.sagaId, query.waitMillis, allowed)
+                            plan.scope != scope || plan.target != endpoint -> SerialSagaAuthorityStatus.Unknown
+                            else -> SerialSagaAuthorityRead(db, plan) { pinned ->
+                                proof("move-retirement", pinned)?.let { json.decodeFromString<SerialSagaRetirement>(it).authorityProof() }
+                            }.awaitTerminal(query.sagaId, query.waitMillis, allowed)
+                        }
+                        when (result) {
+                            is SerialSagaAuthorityStatus.Found -> "${result.view.sagaId}|${result.view.state}|${result.view.revision}"
+                            SerialSagaAuthorityStatus.NotFound -> null
+                            SerialSagaAuthorityStatus.Forbidden -> throw CommandDenied()
+                            SerialSagaAuthorityStatus.Unknown -> {
+                                ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                                "UNKNOWN"
+                            }
+                        }
                     }
                     "management-audit" -> {
                         val query = json.decodeFromString<SerialAuditQuery>(raw)

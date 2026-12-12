@@ -35,23 +35,32 @@ class OutboxHttpPeer(val url: String, internal val authorization: String, val lo
 
 /** Scope the committed trace to one delivery, not to the worker or reconciliation queries. */
 internal class OutboxDeliveryTrace(val traceId: String, val parentSpanId: String) : AbstractCoroutineContextElement(Key) {
-    companion object Key : CoroutineContext.Key<OutboxDeliveryTrace>
+    companion object Key : CoroutineContext.Key<OutboxDeliveryTrace> {
+        val absent = OutboxDeliveryTrace("", "")
+    }
 }
+
+internal suspend fun currentDeliveryTrace(): OutboxDeliveryTrace? =
+    currentCoroutineContext()[OutboxDeliveryTrace]?.takeUnless { it === OutboxDeliveryTrace.absent }
 
 /** Local correlation for one streamed delivery attempt; never used as authorization or message identity. */
 class OutboxHttpAttempt internal constructor(val traceId: String, val spanId: String, val parentSpanId: String)
 
-internal class OutboxAttemptContext(val attempt: OutboxHttpAttempt) : AbstractCoroutineContextElement(Key) {
+internal class OutboxAttemptContext(val attempt: OutboxHttpAttempt?) : AbstractCoroutineContextElement(Key) {
     companion object Key : CoroutineContext.Key<OutboxAttemptContext>
 }
 
 /** Available to client instrumentation during the attempt, regardless of peer propagation opt-in. */
 suspend fun currentOutboxHttpAttempt(): OutboxHttpAttempt? = currentCoroutineContext()[OutboxAttemptContext]?.attempt
 
-internal suspend inline fun <T> withOutboxHttpAttempt(attempt: OutboxHttpAttempt?, crossinline exchange: suspend () -> T): T =
-    if (attempt == null) exchange() else withContext(
-        OutboxAttemptContext(attempt) + LogContext(traceId = attempt.traceId, spanId = attempt.spanId),
-    ) { exchange() }
+internal suspend inline fun <T> withOutboxHttpAttempt(attempt: OutboxHttpAttempt?, crossinline exchange: suspend () -> T): T {
+    val ambient = currentCoroutineContext()
+    if (attempt == null && ambient[LogContext] == null && currentOutboxHttpAttempt() == null && currentDeliveryTrace() == null)
+        return exchange()
+    // Consume the claimed parent once. A nested exchange must supply its own durable parent.
+    val log = if (attempt != null) LogContext(attempt.traceId, attempt.spanId) else LogContext("")
+    return withContext(OutboxDeliveryTrace.absent + OutboxAttemptContext(attempt) + log) { exchange() }
+}
 
 /** Borrows the client and optional nonblocking logger. The logger observes HTTP delivery, not durable settlement. */
 class NetonHttpOutboxTransport(private val client: HttpClient, peers: Map<OutboxHttpRoute, OutboxHttpPeer>,
@@ -69,7 +78,7 @@ class NetonHttpOutboxTransport(private val client: HttpClient, peers: Map<Outbox
     private suspend fun exchange(event: OutboxEvent, lookup: Boolean): DeliveryReceipt? {
         val peer = peers[OutboxHttpRoute(event.destination, event.identity.target)] ?: return null
         val url = if (lookup) peer.lookupUrl ?: return null else peer.url
-        val trace = if (lookup) null else currentCoroutineContext()[OutboxDeliveryTrace]
+        val trace = if (lookup) null else currentDeliveryTrace()
         val attempt = trace?.let { OutboxHttpAttempt(it.traceId, Uuid.random().toHexString().take(16), it.parentSpanId) }
         var headers = HttpHeaders.of("Authorization" to peer.authorization)
         if (attempt != null && peer.propagateDeliveryTrace) {

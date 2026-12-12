@@ -272,6 +272,10 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
     suspend fun status(operationId: String, access: OutboxReadAccess): SenderResultPlanStatus =
         statusAt(operationId, access, null)
 
+    /** Observe only; never trigger delivery. Check each terminal in the final snapshot for unfinished targets. */
+    suspend fun awaitResults(operationId: String, waitMillis: Long, access: OutboxReadAccess): SenderResultPlanStatus =
+        pollResults(waitMillis) { status(operationId, access) }
+
     internal suspend fun statusAt(operationId: String, access: OutboxReadAccess,
         verifyAuthority: (suspend () -> Boolean)?): SenderResultPlanStatus {
         boundary(operationId)

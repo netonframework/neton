@@ -60,10 +60,64 @@ def verify_restore_seals(sql):
     """)
 
 
+def verify_terminal_wait(sql, call, operator, saga, plan, control_reads, progress):
+    sql("""
+        CREATE TABLE serial_fixture_wait_access(lane text PRIMARY KEY, granted boolean NOT NULL,
+                                                checks int NOT NULL, grant_limit int);
+        INSERT INTO serial_fixture_wait_access(lane,granted,checks) VALUES ('local',true,0),('authority',true,0);
+    """)
+    lanes = ("local", "authority")
+
+    def observe(lane, millis):
+        query = dict(sagaId=saga, waitMillis=millis)
+        if lane == "authority":
+            query["plan"] = json.loads(plan)
+        return call("await-terminal", json.dumps(query), operator)
+
+    def revision():
+        return sql("SELECT revision FROM ns_serial_saga;")
+
+    before = revision()
+    for lane in lanes:
+        expect(observe(lane, 60001), (400, b"INVALID"))
+        expect(observe(lane, 0), (200, f"{saga}|COMPENSATING|{before}".encode()))
+        expect(observe(lane, 350), (503, b"UNKNOWN"))
+    expect(revision(), before)
+
+    # Each authorization is independently committed. Four checks require a second
+    # observation on both paths, without relying on a sleep or a notification.
+    with ThreadPoolExecutor(2) as pool:
+        for revoke in (True, False):
+            sql("UPDATE serial_fixture_wait_access SET granted=true,checks=0;")
+            proofs = control_reads["/serial/move-retirement"]
+            pending = [pool.submit(observe, lane, 5000) for lane in lanes]
+            wait_for(lambda: int(sql("SELECT min(checks) FROM serial_fixture_wait_access;")),
+                     lambda n: n >= 4, "local and authoritative Saga rereads")
+            if revoke:
+                sql("UPDATE serial_fixture_wait_access SET granted=false;")
+                expected = (403, b"FORBIDDEN")
+            else:
+                progress()
+                expected = (200, f"{saga}|COMPENSATED|{revision()}".encode())
+            for future in pending:
+                expect(future.result(timeout=6), expected)
+            if revoke:
+                expect(revision(), before)
+            else:
+                expect(control_reads["/serial/move-retirement"] - proofs >= 2, True)
+    # Permit the pre-read checks only. The terminal snapshot must not escape on the final check.
+    sql("UPDATE serial_fixture_wait_access SET checks=0,grant_limit=CASE lane WHEN 'local' THEN 1 ELSE 2 END;")
+    for lane in lanes:
+        expect(observe(lane, 3000), (403, b"FORBIDDEN"))
+    print("DC-35 Serial Saga terminal wait PASS: timeout without cache, revocation, fresh proof and committed compensation")
+
+
 def run(binary, manual=False, migrate=False, takeover=False, automatic=False, claim_expiry=False, capacity_pressure=False,
         capacity_expiry=False, result_race=None, backup=False, interruption=None, dependencies=(), timer_dependency=None,
         late_drain=None, version_rollout=False, compensation_query_reserve=False, dependency_group=None,
-        first_dependency_status=409, settlement_lock=None, sustained=False, pool_race=False, nested_trace=False):
+        first_dependency_status=409, settlement_lock=None, sustained=False, pool_race=False, nested_trace=False,
+        terminal_wait=False):
+    assert not terminal_wait or migrate
     assert not settlement_lock or (migrate and settlement_lock in ("checkpoint", "intent", "live"))
     assert not dependencies or migrate
     assert not timer_dependency or dependencies
@@ -1638,7 +1692,10 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             progress()
         if not automatic:
             expect(call("status", saga), (200, b"COMPENSATING|1|release"))
-            progress()
+            if terminal_wait:
+                verify_terminal_wait(coordinator, call, operator, saga, plan, control_reads, progress)
+            else:
+                progress()
         expect(call("status", saga), (200, b"COMPENSATED|1|"))
         expect(coordinator("""
             SELECT (SELECT count(*) FROM ns_serial_saga_pending_capacity),
@@ -1982,10 +2039,14 @@ if __name__ == "__main__":
     parser.add_argument("binary", type=Path)
     parser.add_argument("--native-tests", type=Path)
     parser.add_argument("--drain-evidence-only", action="store_true")
+    parser.add_argument("--terminal-wait-only", action="store_true")
     parser.add_argument("--version-rollout-only", action="store_true")
     parser.add_argument("--compensation-query-reserve-only", action="store_true")
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
+    if args.terminal_wait_only:
+        run(binary, migrate=True, terminal_wait=True)
+        raise SystemExit(0)
     if args.compensation_query_reserve_only:
         run(binary, compensation_query_reserve=True)
         raise SystemExit(0)
@@ -2001,7 +2062,7 @@ if __name__ == "__main__":
     run(binary, pool_race=True)
     run(binary, version_rollout=True)
     run(binary, manual=True)
-    run(binary, migrate=True)
+    run(binary, migrate=True, terminal_wait=True)
     for relation in ("checkpoint", "intent", "live"):
         run(binary, migrate=True, settlement_lock=relation)
     run(binary, takeover=True)

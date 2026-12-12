@@ -2,6 +2,7 @@ package neton.saga
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -61,7 +62,7 @@ class NetonHttpSagaStepTransport(private val client: HttpClient, participants: M
             HttpHeaders.of("Authorization" to peer.authorization), HttpClientBody.Json(Json.encodeToString(intent)))
         val trace = currentSagaDeliveryTrace()
         val logger = attemptLogger?.takeIf { runCatching { it.isEnabled(LogLevel.DEBUG) }.getOrDefault(false) }
-        if (trace != null && (peer.propagateDeliveryTrace || logger != null)) {
+        if (trace != null) {
             val span = Uuid.random().toHexString().take(16)
             val traced = if (peer.propagateDeliveryTrace)
                 request.copy(headers = request.headers.set("traceparent", "00-${trace.traceId}-$span-00")) else request
@@ -70,7 +71,10 @@ class NetonHttpSagaStepTransport(private val client: HttpClient, participants: M
                 else observedExchange(logger, traced, intent, query, trace.traceId, span)
             }
         }
-        return if (logger == null) readReceipt(request, intent) else observedExchange(logger, request, intent, query, null, null)
+        suspend fun untraced() = if (logger == null) readReceipt(request, intent)
+            else observedExchange(logger, request, intent, query, null, null)
+        return if (currentCoroutineContext()[LogContext] == null) untraced()
+            else withContext(LogContext("")) { untraced() }
     }
 
     private enum class Outcome { MATCHED, MISMATCHED, NO_VALID_RESPONSE, MALFORMED, TIMEOUT, CANCELLED, ERROR }

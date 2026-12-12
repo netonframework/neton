@@ -104,6 +104,29 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
         }
     }
 
+    /** Zero reads once. Positive waits return Unknown on timeout; cancellation only stops the wait.
+     * Each local checkpoint is read in its own writer-fenced transaction.
+     */
+    suspend fun awaitTerminal(sagaId: String, waitMillis: Long,
+        authorize: suspend () -> Boolean): SerialSagaAuthorityStatus {
+        boundary()
+        require(sagaId.matches(Regex("[0-9a-f]{32}")))
+        return awaitSerialSagaTerminal(waitMillis) {
+            if (!authorize()) return@awaitSerialSagaTerminal SerialSagaAuthorityStatus.Forbidden
+            val observation = try {
+                status(sagaId)?.let {
+                    SerialSagaAuthorityStatus.Found(SerialSagaAuthorityView(it.sagaId, it.flow, it.flowVersion,
+                        it.revision, it.state, it.current?.ref?.invocationId, writerEpoch))
+                } ?: SerialSagaAuthorityStatus.NotFound
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                SerialSagaAuthorityStatus.Unknown
+            }
+            if (authorize()) observation else SerialSagaAuthorityStatus.Forbidden
+        }
+    }
+
     /** A bounded journal of original intent identities, attempts and accepted terminal evidence. */
     suspend fun history(sagaId: String): List<SerialSagaInvocation>? {
         boundary()
