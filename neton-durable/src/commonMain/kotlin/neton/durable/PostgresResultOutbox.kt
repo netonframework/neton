@@ -309,14 +309,16 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
     /** Report storage pauses in the local dispatch transactions separately from ordinary failures and attention. */
     suspend fun run(transport: NetonHttpResultTransport, onStoragePaused: () -> Unit, onWorkerFailure: () -> Unit) {
         check(!db.inTransaction()) { "RESULT worker cannot join a caller transaction" }
-        db.fetchAll("SELECT state,lease_until,last_failure FROM nd_async_result_outbox LIMIT 0")
-        db.fetchAll("SELECT receiver_trace_id,receiver_parent_span_id FROM nd_async_inbox LIMIT 0")
-        val schema = db.fetchAll("""
-            SELECT EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('nd_async_inbox')
-                AND attname='result_operation_id' AND NOT attisdropped) AS bound,
-              EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid=to_regclass('nd_async_result_outbox')
-                AND conname='nd_async_result_outbox_failure_kind') AS invalid_failure
-        """.trimIndent()).single()
+        val schema = dispatchTransaction {
+            fetchAll("SELECT state,lease_until,last_failure FROM nd_async_result_outbox LIMIT 0")
+            fetchAll("SELECT receiver_trace_id,receiver_parent_span_id FROM nd_async_inbox LIMIT 0")
+            fetchAll("""
+                SELECT EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('nd_async_inbox')
+                    AND attname='result_operation_id' AND NOT attisdropped) AS bound,
+                  EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid=to_regclass('nd_async_result_outbox')
+                    AND conname='nd_async_result_outbox_failure_kind') AS invalid_failure
+            """.trimIndent()).single()
+        }
         val bound = schema.boolean("bound")
         val invalidFailure = if (schema.boolean("invalid_failure")) "INVALID_ENVELOPE" else null
         var idle = 50L
@@ -429,10 +431,14 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
             return true
         }
         val clock = TimeSource.Monotonic.markNow()
-        val budget = db.fetchAll("""
-            SELECT floor(extract(epoch FROM LEAST(lease_until,to_timestamp(send_until))-clock_timestamp())*1000)::bigint AS millis
-            FROM nd_async_result_outbox WHERE $owned
-        """.trimIndent(), key).singleOrNull()?.long("millis") ?: return true
+        val budget = dispatchTransaction {
+            // Admission can close after claim commit. Recheck without holding a gate over HTTP.
+            inboxAdmission(scope, InboxProfile.ASYNC)
+            fetchAll("""
+                SELECT floor(extract(epoch FROM LEAST(lease_until,to_timestamp(send_until))-clock_timestamp())*1000)::bigint AS millis
+                FROM nd_async_result_outbox WHERE $owned
+            """.trimIndent(), key).singleOrNull()?.long("millis")
+        } ?: return true
         val remaining = (budget - clock.elapsedNow().inWholeMilliseconds).coerceAtMost(5_000)
         val confirmed = remaining > 0 && withTimeoutOrNull(remaining) {
             val trace = row.stringOrNull("receiver_trace_id")

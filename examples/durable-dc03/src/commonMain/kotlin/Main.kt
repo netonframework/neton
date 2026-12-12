@@ -344,7 +344,26 @@ fun main(args: Array<String>) {
                         getEnv("DC03_RESULT_SCAN_GATE")?.toInt()?.let { gate ->
                             db.fetchAll("SELECT id FROM receipt_gate WHERE id=:gate FOR UPDATE", mapOf("gate" to gate))
                         }
-                        resultQueue.run(resultTransport,
+                        val dispatcher = if (getEnv("DC03_RESULT_PREFLIGHT_GATE") == "1") {
+                            val witness = object : DbContext by db {
+                                override suspend fun <R> transaction(block: suspend DbContext.() -> R): R {
+                                    val result = try {
+                                        db.transaction(block)
+                                    } catch (closed: InboxUnavailable) {
+                                        println("RESULT_DISPATCH_FENCED")
+                                        throw closed
+                                    }
+                                    db.fetchAll("""
+                                        SELECT id FROM receipt_gate WHERE id=2 AND EXISTS (
+                                            SELECT 1 FROM nd_async_result_outbox WHERE state='LEASED'
+                                        ) FOR UPDATE
+                                    """.trimIndent())
+                                    return result
+                                }
+                            }
+                            PostgresResultOutbox(witness, checkNotNull(resultScope))
+                        } else resultQueue
+                        dispatcher.run(resultTransport,
                             onStoragePaused = { println("ASYNC_RESULT_STORAGE_PAUSED reason=DISK_FULL") },
                             onWorkerFailure = { println("ASYNC_RESULT_WORKER_ATTENTION") })
                     }

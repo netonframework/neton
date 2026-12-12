@@ -22,7 +22,7 @@ from saga_recovery_capacity import process_log
 
 def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callback=False, cancel=False, gate_timeout=False,
         settle_wait=False, pending_reserve=False, send_cutoff=False, client_timeout=False, reserved_sink=False,
-        compete=False, corrupt=None, proof_mode=False, mixed=False):
+        compete=False, corrupt=None, proof_mode=False, mixed=False, preflight=False):
     assert not compete or (reserved_sink and not callback and capacity == 256 and not pending_reserve)
     assert not mixed or (reserved_sink and not callback and capacity in (256, 4096))
     trace = (callback or reserved_sink) and (migrate or cancel) and not proof_mode
@@ -148,7 +148,7 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                     if settle_wait or send_cutoff:
                         release = wake if attempt == 1 else second_ack
                         assert release.wait(8), "settlement test did not release its ACK"
-                    elif attempt == 1 and not (capacity or gate_timeout):
+                    elif attempt == 1 and not (capacity or gate_timeout or preflight):
                         wake.wait(8)
                         self.close_connection = True
                         return
@@ -183,7 +183,7 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
         stack.callback(second_ack.set)
         stack.callback(forward_push.set)
 
-        def boot(uri=receiver_db, changed_binding=False, legacy_sink=False, operation_pin=None):
+        def boot(uri=receiver_db, changed_binding=False, legacy_sink=False, operation_pin=None, pause_claim=False):
             with patch.dict("os.environ", {
                 "DC03_ASYNC_RESULT_URL": f"http://127.0.0.1:{relay.server_port}/result",
                 "DC03_ASYNC_RESULT_TOKEN": push_token,
@@ -192,7 +192,8 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                 "DC03_ASYNC_RESULT_STATUS_TOKEN": status_token,
                 "DC03_RECEIVER_RESULT_TRACE": "1" if trace and not legacy_sink else "0",
                 "DC03_RESULT_ATTEMPT_DIAGNOSTICS": "1" if trace or exhaust else "0",
-                "DC03_RESULT_CANCEL_FIXTURE": "1" if cancel or proof_mode else "0",
+                "DC03_RESULT_CANCEL_FIXTURE": "1" if cancel or proof_mode or pause_claim else "0",
+                "DC03_RESULT_PREFLIGHT_GATE": "1" if pause_claim else "0",
                 "DC03_ASYNC_RESERVE_RESULT": "1" if reserved_sink and not legacy_sink else "0",
             } | ({"DC03_RESULT_HTTP_TIMEOUT_MS": "1000"} if client_timeout else {}) |
                 ({"DC03_ASYNC_RESULT_PROOF_URL": f"http://127.0.0.1:{relay.server_port}/proof",
@@ -338,6 +339,41 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
             expect(sender_sql("SELECT count(*) FROM nd_remote_result WHERE state='SUCCEEDED';"), "2")
             expect(len(wires), 2)
             print(f"DC-18 RESULT mixed producer PASS ({capacity} rows): legacy worker cannot consume the bound slot")
+            return
+        if preflight:
+            receiver_sql("INSERT INTO receipt_gate VALUES (2);")
+            receiver, port = boot(pause_claim=True)
+            with ExitStack() as migration:
+                with _hold_fixture_lock(receiver_sql, "SELECT pg_backend_pid() FROM receipt_gate WHERE id=2 FOR UPDATE;",
+                                        "committed RESULT before preflight") as blocked:
+                    status, body = request(port, accept_path, json.dumps(wire), token)
+                    expect(status, 202)
+                    receipt = json.loads(body)["receiptId"]
+                    blocked(1)
+                    stored = receiver_sql("SELECT wire FROM nd_async_result_outbox WHERE state='LEASED' AND attempts=1;")
+                    expect(json.loads(stored)["receipt"]["receiptId"], receipt)
+                    migration.enter_context(_hold_fixture_lock(receiver_sql, """
+                        SELECT pg_backend_pid() FROM pg_advisory_xact_lock(hashtextextended(jsonb_build_array(
+                            'neton-inbox-v1','dc03','local','orders','ledger')::text,0));
+                    """.strip(), "Inbox migration after RESULT claim"))
+                wait_for(lambda: "RESULT_DISPATCH_FENCED" in process_log(receiver.pid), bool,
+                         "RESULT worker rechecks authority after claim")
+                expect(request(port, "/fixture/result-worker/stop", "", status_token), (200, b"stopped"))
+                expect(wires, [])
+                expect(sender_sql("SELECT count(*) FROM nd_remote_result;"), "0")
+                expect(receiver_sql("SELECT state,attempts,lease_until>clock_timestamp() FROM nd_async_result_outbox;"),
+                       "LEASED|1|t")
+            stop(receiver)
+            receiver_sql("UPDATE nd_async_result_outbox SET lease_until=clock_timestamp()-interval '1 second';")
+            _, restarted = boot()
+            expect(next_wire(), stored.encode())
+            wait_for(lambda: receiver_sql("SELECT state,attempts FROM nd_async_result_outbox;"),
+                     lambda value: value == "CONFIRMED|2", "RESULT resumes on the original lease identity")
+            expect_summary(restarted, confirmed=1)
+            expect(receiver_sql("SELECT balance,applies FROM ledger;"), "7|1")
+            expect(sender_sql("SELECT receipt_id,state FROM nd_remote_result;"), f"{receipt}|SUCCEEDED")
+            expect(len(wires), 1)
+            print("DC-05/DC-47 RESULT PASS: migration after claim fences I/O; restart sends the original receipt once")
             return
         receiver, port = boot()
         if compete:
@@ -1046,6 +1082,7 @@ if __name__ == "__main__":
     run(binary, capacity=256, reserved_sink=True, mixed=True)
     run(binary, capacity=4096, reserved_sink=True, mixed=True)
     run(binary, gate_timeout=True)
+    run(binary, reserved_sink=True, preflight=True)
     run(binary, settle_wait=True)
     run(binary, send_cutoff=True)
     run(binary, callback=True)

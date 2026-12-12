@@ -27,7 +27,10 @@ class PostgresQueryCommandDispatcher(private val db: DbContext, private val scop
     /** Report disk exhaustion separately without changing durable state or the original retry schedule. */
     suspend fun run(onStoragePaused: () -> Unit, onWorkerFailure: () -> Unit) {
         check(!db.inTransaction())
-        db.fetchAll("SELECT query_dispatch,command_trace_id,command_parent_span_id FROM nd_result_target LIMIT 0")
+        db.transaction {
+            limitDurableWaits()
+            fetchAll("SELECT query_dispatch,command_trace_id,command_parent_span_id FROM nd_result_target LIMIT 0")
+        }
         var backoff = 50L
         while (true) {
             try {
