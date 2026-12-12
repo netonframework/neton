@@ -1,22 +1,26 @@
-"""DC-13 bounded same-database legacy cutover against PostgreSQL and Neton HTTP."""
+"""DC-13/DC-27 bounded same-database legacy cutover against PostgreSQL and Neton HTTP."""
 
 import argparse
+import hashlib
 import json
 import secrets
+import os
+import signal
 import subprocess
-import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
 
-from durable_dc03 import ROOT, database, expect, request, start
+from durable_dc03 import ROOT, database, expect, request, start, stop
+from durable_outbox_copy import wait_for
 
 
 INSTALL = ROOT / "neton-durable/sql/postgresql/maintenance/legacy_outbox_cutover.sql"
 PLAN = "e1230000-0000-4000-8000-000000000001"
 MID = "e1230000-0000-4000-8000-000000000002"
 IID = "e1230000-0000-4000-8000-000000000003"
-EVIDENCE = "dc13 fixture: ingress disabled, old sender stopped and credential revoked"
+EVIDENCE = "dc13 fixture: old receiver stopped; replacement rejects retired sender on original event"
 
 
 def run(binary):
@@ -37,6 +41,27 @@ def run(binary):
                 args.extend(["-v", f"{key}={value}"])
             result = subprocess.run(args, input=statement, capture_output=True, text=True, timeout=10)
             assert result.returncode and reason in result.stderr, result.stderr
+
+        def interrupt_before_commit(operation, **values):
+            args = ["psql", "-XqAtw", "-v", "ON_ERROR_STOP=1", "-d", source]
+            for key, value in values.items():
+                args.extend(["-v", f"{key}={value}"])
+            with ThreadPoolExecutor(1) as reader, subprocess.Popen(
+                    args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as client:
+                try:
+                    # The result proves the function finished. Keep stdin open so COMMIT is never sent.
+                    client.stdin.write(f"BEGIN; SELECT pg_backend_pid(),{operation};\n")
+                    client.stdin.flush()
+                    pid, result = reader.submit(client.stdout.readline).result(timeout=10).strip().split("|")
+                    rejects(f"SELECT {operation};", "55P03", **values)
+                    expect(client.poll(), None)
+                finally:
+                    client.kill()
+                    client.wait(timeout=5)
+                expect(client.returncode, 1 if os.name == "nt" else -signal.SIGKILL)
+            wait_for(lambda: sql("SELECT count(*) FROM pg_stat_activity WHERE pid=:'pid';", pid=pid),
+                     lambda count: count == "0", "interrupted cutover backend disconnected")
+            return result
 
         sql("DELETE FROM nd_outbox_writer;")
         sql(INSTALL.read_text())
@@ -60,8 +85,25 @@ def run(binary):
               ('invoice/52','orders','local','DELIVERED',1,null,null,null,null,'old-terminal','13',null,null,null,null,null,'receipt-v1');
         """, p=PLAN, role=role, mid=MID, iid=IID)
 
+        accept, execute = map(int, sql("""
+            SELECT accept_until,execute_until FROM nd_legacy_outbox.source_event WHERE message_id=:'mid';
+        """, mid=MID).split("|"))
+        canonical = ["neton-outbox-event-v1", "EVENT", "NONE", "dc03", "local", "orders", "ledger",
+                     IID, "notifications", 1, "order-created", 1, "7", accept, execute]
+        identity = dict(protocolVersion=1, namespace="dc03", tenant="local", source="orders", target="ledger",
+                        messageId=MID, invocationId=IID,
+                        requestDigest=hashlib.sha256(json.dumps(canonical, separators=(",", ":")).encode()).hexdigest())
+        event = json.dumps(dict(identity=identity, destination="notifications", subscriptionVersion=1,
+                                operationType="order-created", schemaVersion=1, payload="7",
+                                acceptUntil=accept, executeUntil=execute))
+        retired = secrets.token_hex(32)
+        old, old_port = start(stack, binary, "receiver", receiver_uri, retired)
+        expect(request(old_port, "/outbox/lookup", event, retired), (404, b"UNKNOWN"))
+        stop(old)
         token = secrets.token_hex(32)
         _, receiver = start(stack, binary, "receiver", receiver_uri, token)
+        expect(request(receiver, "/outbox/receive", event, retired), (401, b"unauthorized"))
+        expect(request(receiver, "/outbox/lookup", event, token), (404, b"UNKNOWN"))
         _, stale = start(stack, binary, "outbox", source, token, receiver, outbox_drain=True,
                          outbox_binding=("outbox-fixture", 1))
         poll = lambda port: request(port, "/outbox/await-poll", "", token)
@@ -104,7 +146,12 @@ def run(binary):
         rejects("UPDATE nd_legacy_outbox.source_event SET state=state;", "legacy Outbox is not writable")
         rejects("SELECT nd_legacy_outbox.freeze(:'p','other evidence');", "drain evidence changed", p=PLAN)
 
+        interrupted_digest = interrupt_before_commit("nd_legacy_outbox.copy_batch(:'p')", p=PLAN)
+        expect(sql("SELECT phase,manifest IS NULL FROM nd_legacy_outbox.plan;"), "FROZEN|t")
+        expect(sql("SELECT count(*) FROM nd_legacy_outbox.entry;"), "0")
+        rejects('SET ROLE :"role"; UPDATE nd_legacy_outbox.source_event SET state=state;', "42501", role=role)
         digest = sql("SELECT nd_legacy_outbox.copy_batch(:'p');", p=PLAN)
+        expect(digest, interrupted_digest)
         expect(sql("SELECT nd_legacy_outbox.copy_batch(:'p');", p=PLAN), digest)
         expect(sql("""
             SELECT old_id, snapshot->>'state', snapshot->>'attempts', coalesce(quarantine,'-'),
@@ -119,8 +166,8 @@ def run(binary):
         sql("SELECT nd_legacy_outbox.verify(:'p',:'d');", p=PLAN, d=digest)
 
         # Workers bound to the next generation may start early but cannot claim.
-        _, candidate = start(stack, binary, "outbox", source, token, receiver, outbox_drain=True,
-                             outbox_binding=("outbox-fixture", 2))
+        early, candidate = start(stack, binary, "outbox", source, token, receiver, outbox_drain=True,
+                                 outbox_binding=("outbox-fixture", 2))
         expect(poll(candidate), (200, b"POLLED"))
         sql("BEGIN; SELECT nd_legacy_outbox.activate(:'p',:'d'); ROLLBACK;", p=PLAN, d=digest)
         expect(sql("SELECT phase,activation_receipt IS NULL FROM nd_legacy_outbox.plan;"), "VERIFIED|t")
@@ -128,18 +175,42 @@ def run(binary):
         expect(sql("SELECT count(*) FROM nd_outbox;"), "0")
         expect(receiver_sql("SELECT applies FROM ledger;"), "0")
 
+        interrupted_receipt = interrupt_before_commit("nd_legacy_outbox.activate(:'p',:'d')", p=PLAN, d=digest)
+        expect(sql("SELECT phase,manifest,activation_receipt IS NULL FROM nd_legacy_outbox.plan;"),
+               f"VERIFIED|{digest}|t")
+        expect(sql("SELECT generation,writable FROM nd_outbox_writer;"), "1|f")
+        expect(sql("SELECT (SELECT count(*) FROM nd_submission),count(*) FROM nd_outbox;"), "0|0")
+        expect(receiver_sql("SELECT applies FROM ledger;"), "0")
+        rejects('SET ROLE :"role"; DELETE FROM nd_legacy_outbox.source_event;', "42501", role=role)
+        early.kill()
+        early.wait(timeout=5)
+
         receipt = sql("SELECT nd_legacy_outbox.activate(:'p',:'d');", p=PLAN, d=digest)
+        expect(receipt != interrupted_receipt, True)
         expect(sql("SELECT nd_legacy_outbox.activate(:'p',:'d');", p=PLAN, d=digest), receipt)
         rejects("SELECT nd_legacy_outbox.activate(:'p','bad');", "verify the legacy Outbox first", p=PLAN)
         expect(sql("SELECT generation,writable FROM nd_outbox_writer;"), "2|t")
         rejects('SET ROLE :"role"; DELETE FROM nd_legacy_outbox.source_event;', "42501", role=role)
 
+        # Give a revived stale worker an uncontested poll of the committed, ready row.
+        _, revived = start(stack, binary, "outbox", source, token, receiver, outbox_drain=True,
+                           outbox_binding=("outbox-fixture", 1))
+        expect(poll(revived), (200, b"POLLED"))
+        expect(sql("SELECT message_id,operation_id,attempts FROM nd_outbox;"), f"{MID}|{IID}|0")
+        expect(receiver_sql("SELECT applies FROM ledger;"), "0")
+        _, candidate = start(stack, binary, "outbox", source, token, receiver, outbox_drain=True,
+                             outbox_binding=("outbox-fixture", 2))
         status, raw = request(candidate, "/outbox/await-relay", "", token)
         expect(status, 200)
         delivery_receipt = raw.decode()
         expect(sql("SELECT message_id,operation_id,delivery_state,attempts,receipt_id FROM nd_outbox;"),
                f"{MID}|{IID}|HANDED_OFF|1|{delivery_receipt}")
         expect(receiver_sql("SELECT receipt_id FROM nd_dc03_inbox WHERE message_id=:'mid';", mid=MID), delivery_receipt)
+        expect(request(receiver, "/outbox/receive", event, retired), (401, b"unauthorized"))
+        status, observed = request(receiver, "/outbox/lookup", event, token)
+        expect(status, 200)
+        expect(json.loads(observed)["identity"], identity)
+        expect(json.loads(observed)["receiptId"], delivery_receipt)
         expect(receiver_sql("SELECT balance,applies FROM ledger;"), "7|1")
         deadline, retention = map(int, sql("""
             SELECT o.accept_until,s.retention_until FROM nd_outbox o JOIN nd_submission s USING (operation_id);
@@ -148,7 +219,7 @@ def run(binary):
                        "deadline": deadline, "retentionDeadline": retention}), token), (200, IID.encode()))
         expect(sql("SELECT count(*) FROM nd_outbox;"), "1")
         expect(sql("SELECT count(*) FROM nd_legacy_outbox.source_event;"), "4")
-    print("DC-13 PASS: coexistence, old-role fence, bounded verified copy, rollback/replay, one HTTP effect")
+    print("DC-13 PASS: DC-27 copy/activation interruption, same-plan recovery, stale worker fenced, one HTTP effect")
 
 
 if __name__ == "__main__":

@@ -323,6 +323,16 @@ def run(binary, exhaust=None, with_saga=False):
         expect(target_sql("SELECT receipt_id,retirement_id FROM nd_migration_activation;"), f"{activation}|{retirement}")
         expect(target_sql("SELECT phase FROM nd_migration_control;"), "ACTIVATED")
         stop(proc)
+        # Pin the profile selected before activation, not a value read back from the destination.
+        for pin in (None, "0" * 64):
+            if pin is not None:
+                config["AUTHORITY_GROUP"] = pin
+            proc, port = service()
+            expect(lookup(), (503, b"UNKNOWN"))
+            expect(target_sql("SELECT count(*) FROM nd_payload_reader;"), "0")
+            expect(target_sql("SELECT count(*) FROM fixture_verified_get;"), "0")
+            stop(proc)
+        config["AUTHORITY_GROUP"] = profile
         proc, port = service()
         verify_store = None
         expect(ok(endpoint("activate"), "controller"), activation)
@@ -577,6 +587,15 @@ def run_owned(binary):
 
         verify_original = verify_store
         verify_store = None
+        for pin_digest in (None, "0" * 64):
+            if pin_digest is not None:
+                config["AUTHORITY_GROUP"] = pin_digest
+            proc, port = service()
+            expect(lookup("owner-a"), (503, b"UNKNOWN"))
+            expect(target_sql("SELECT count(*) FROM nd_payload_reader;"), "0")
+            expect(target_sql("SELECT count(*) FROM fixture_verified_get;"), "0")
+            stop(proc)
+        config["AUTHORITY_GROUP"] = profile
         proc, port = service()
         expect(ok(endpoint("activate"), wire), committed)
         expect(ok(endpoint("activate-rollback"), wire), committed)  # would fail if install ran again

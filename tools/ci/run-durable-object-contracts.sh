@@ -9,6 +9,7 @@ test -x "$binary"
     minio --version
     aws --version
     psql --version
+    python3 -B -u tools/ci/durable_payload.py "$binary" --schema-fence-only
     python3 -B -u tools/ci/durable_payload_drain.py "$binary"
     python3 -B -u tools/ci/durable_payload_version.py "$binary"
     python3 -B -u tools/ci/durable_multipart_version.py "$binary"
@@ -25,6 +26,9 @@ test -x "$binary"
     python3 -B -u tools/ci/durable_result_pool_group.py "$binary" --mixed
 } 2>&1 | tee "$log"
 
+grep -Fq 'DC-27 payload subset PASS:' "$log"
+grep -Fq 'DC-27 payload fence PASS:' "$log"
+grep -Fq 'DC-27 business fence PASS:' "$log"
 grep -Fq 'DC-41 external profile exclusion PASS:' "$log"
 grep -Fq 'DC-54 ordinary payload bridge PASS:' "$log"
 grep -Fq 'DC-54 shared payload fence PASS:' "$log"

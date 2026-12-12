@@ -1,6 +1,7 @@
 """DC-33/DC-38 subset: real Neton, PostgreSQL and disposable MinIO."""
 import argparse
 import http.client
+import json
 import os
 import secrets
 import socket
@@ -12,7 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
 
-from durable_dc03 import ROOT, database, expect, hold_payload_reader, hold_payload_row, hold_table, request, start, stop
+from durable_dc03 import ROOT, _hold_fixture_lock, database, expect, hold_payload_reader, hold_payload_row, hold_table, request, start, stop
 
 
 def verify_attach_atomicity(sql, call, operation, body):
@@ -79,10 +80,19 @@ def minio(stack, fault_writer=False, credential_rotation=False):
         return result.returncode == 0
 
     config = dict(ENDPOINT=endpoint, BUCKET=bucket, ACCESS=access, SECRET=secret)
-    if credential_rotation:
-        assert not fault_writer
 
-        def rotate():
+    def overwrite(key, contents):
+        if contents is None:
+            result = aws("delete-object", "--bucket", bucket, "--key", key)
+        else:
+            path = root / "fault-object"
+            path.write_bytes(contents)
+            result = aws("put-object", "--bucket", bucket, "--key", key, "--body", str(path))
+        if result.returncode:
+            raise RuntimeError(result.stderr)
+
+    if credential_rotation:
+        def rotate(live_key=None):
             proc.terminate()
             expect(proc.wait(timeout=10), 0)
             credentials = (secrets.token_hex(12), secrets.token_hex(24))
@@ -95,21 +105,18 @@ def minio(stack, fault_writer=False, credential_rotation=False):
                 current = aws("head-object", "--bucket", bucket, "--key", key, credentials=credentials)
                 return old.returncode != 0 and "InvalidAccessKeyId" in old.stderr and current.returncode == 0
 
+            if fault_writer:
+                expect(verify(live_key), True)
+                refused = aws("delete-object", "--bucket", bucket, "--key", live_key)
+                assert refused.returncode != 0 and "InvalidAccessKeyId" in refused.stderr
+                return dict(config, ACCESS=credentials[0], SECRET=credentials[1])
             return verify
 
+        if fault_writer:
+            return config, overwrite, rotate
         return config, exists, rotate
     if not fault_writer:
         return config, exists
-
-    def overwrite(key, contents):
-        if contents is None:
-            result = aws("delete-object", "--bucket", bucket, "--key", key)
-        else:
-            path = root / "fault-object"
-            path.write_bytes(contents)
-            result = aws("put-object", "--bucket", bucket, "--key", key, "--body", str(path))
-        if result.returncode:
-            raise RuntimeError(result.stderr)
 
     return config, exists, overwrite
 
@@ -665,18 +672,23 @@ def legacy_payload_writer_fence(binary):
         role_sql(f"CREATE ROLE :\"legacy\" LOGIN PASSWORD '{password}';")
         stack.callback(role_sql, 'DROP ROLE :"legacy";')
         uri, sql = stack.enter_context(database("payload", payload_quarantine=False))
-        config, _, seed_object = minio(stack, fault_writer=True)
+        _, seed_object, rotate = minio(stack, fault_writer=True, credential_rotation=True)
         key = str(uuid.uuid4())
         sql("""INSERT INTO nd_payload(tenant,object_key,upload_until,retain_until,state,digest)
                VALUES ('local', :'key', clock_timestamp(), clock_timestamp()+interval '1 hour',
                        'LIVE', encode(sha256(convert_to('legacy-owned','UTF8')),'hex'));
                INSERT INTO nd_payload_ref VALUES ('local', :'key', 'owner');
+               ALTER TABLE fixture_payload_owner RENAME TO legacy_orders;
+               ALTER TABLE legacy_orders ADD COLUMN payload_key uuid, ADD COLUMN revision int NOT NULL DEFAULT 0;
+               UPDATE legacy_orders SET payload_key=:'key' WHERE id='owner';
                GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO :"legacy";""",
             key=key, legacy=legacy)
         seed_object(key, b"legacy-owned")
         psql = ["psql", "-XqAtw", "-h", "127.0.0.1", "-d", sql("SELECT current_database();")]
         env = dict(os.environ, PGUSER=legacy, PGPASSWORD=password, PGCONNECT_TIMEOUT="5")
         fence = (ROOT / "neton-durable/sql/postgresql/maintenance/fence_legacy_payload_role.sql").read_text()
+        inventory = json.dumps(["legacy_orders"])
+        options = dict(legacy_payload_role=legacy, legacy_payload_tables=inventory)
 
         # An indirect column grant cannot silently leave a writer active. Failure rolls back direct revocation too.
         sql('GRANT UPDATE(digest) ON nd_payload TO PUBLIC;')
@@ -688,6 +700,48 @@ def legacy_payload_writer_fence(binary):
         expect(sql("SELECT has_table_privilege(:'legacy','nd_payload','UPDATE');", legacy=legacy), "t")
         sql('REVOKE UPDATE(digest) ON nd_payload FROM PUBLIC;')
 
+        def refuse(tables, reason):
+            failed = subprocess.run([*psql, "-v", "ON_ERROR_STOP=1", "-v", "VERBOSITY=verbose",
+                                     "-v", f"legacy_payload_role={legacy}", "-v", f"legacy_payload_tables={tables}"],
+                                    input=fence, capture_output=True, text=True, timeout=10)
+            expect(failed.returncode, 3)
+            assert reason in failed.stderr, failed.stderr
+            expect(sql("""SELECT has_table_privilege(:'legacy','nd_payload','UPDATE'),
+                                 has_table_privilege(:'legacy','legacy_orders','UPDATE');""", legacy=legacy), "t|t")
+
+        refuse(json.dumps(["missing_orders"]), "42P01:")
+        refuse(json.dumps(["legacy_orders"] * 2), "expected distinct standalone business tables")
+        sql("CREATE TABLE inherited_orders () INHERITS (legacy_orders);")
+        refuse(inventory, "expected distinct standalone business tables")
+        sql("DROP TABLE inherited_orders; GRANT UPDATE(revision) ON legacy_orders TO PUBLIC;")
+        refuse(inventory, "legacy payload role retains write privileges on public.legacy_orders")
+        sql("REVOKE UPDATE(revision) ON legacy_orders FROM PUBLIC;")
+
+        # An independent business-only transaction must also drain. Interrupt the
+        # waiting fence, then retry it with the original inventory.
+        with _hold_fixture_lock(sql, f"SET LOCAL ROLE {legacy}; UPDATE legacy_orders SET revision=revision+1; "
+                                "SELECT pg_backend_pid();", "legacy business writer", commit_on_release=True) as waiting:
+            with subprocess.Popen([*psql, "-v", "ON_ERROR_STOP=1", "-v", "VERBOSITY=verbose",
+                                   "-v", f"legacy_payload_role={legacy}",
+                                   "-v", f"legacy_payload_tables={inventory}"], stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as switch:
+                try:
+                    switch.stdin.write("SELECT pg_backend_pid();\n" + fence)
+                    switch.stdin.flush()
+                    backend = int(switch.stdout.readline())
+                    waiting(1)
+                    expect(sql("SELECT pg_cancel_backend(:'pid'::int);", pid=backend), "t")
+                    _, errors = switch.communicate(timeout=5)
+                    expect(switch.returncode, 3)
+                    assert "57014:" in errors, errors
+                finally:
+                    if switch.poll() is None:
+                        switch.kill()
+                        switch.wait(timeout=5)
+        expect(sql("SELECT revision FROM legacy_orders;"), "1")
+        expect(sql("""SELECT has_table_privilege(:'legacy','nd_payload','UPDATE'),
+                             has_table_privilege(:'legacy','legacy_orders','UPDATE');""", legacy=legacy), "t|t")
+
         with subprocess.Popen(psql, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                               text=True, env=env) as old:
             try:
@@ -696,7 +750,7 @@ def legacy_payload_writer_fence(binary):
                 old.stdin.flush()
                 pid = int(old.stdout.readline())
                 with ThreadPoolExecutor(2) as pool:
-                    cutover = pool.submit(sql, fence, legacy_payload_role=legacy)
+                    cutover = pool.submit(sql, fence, **options)
                     try:
                         deadline = time.monotonic() + 3
                         while sql("""SELECT count(*) FROM pg_stat_activity WHERE datname=current_database()
@@ -724,23 +778,43 @@ def legacy_payload_writer_fence(binary):
                     expect(denied.stderr.count("42501:"), 1)
 
                 probes = ("\\set VERBOSITY verbose\nUPDATE nd_payload SET digest='changed';\n"
-                          "DELETE FROM nd_payload_ref;\nDELETE FROM nd_payload_reader;\n")
+                          "DELETE FROM nd_payload_ref;\nDELETE FROM nd_payload_reader;\n"
+                          "UPDATE legacy_orders SET revision=revision+1;\n")
                 _, stderr = old.communicate(probes, timeout=5)
-                expect(stderr.count("42501:"), 3)
+                expect(stderr.count("42501:"), 4)
                 restarted = subprocess.run(psql, input=probes, capture_output=True, text=True, env=env, timeout=5)
-                expect(restarted.stderr.count("42501:"), 3)
+                expect(restarted.stderr.count("42501:"), 4)
             finally:
                 if old.poll() is None:
                     old.kill()
                     old.wait(timeout=5)
 
-        sql(fence, legacy_payload_role=legacy)
-        sql("BEGIN;\n" + (ROOT / "neton-durable/sql/postgresql/V023__payload_quarantine.sql").read_text() + "\nCOMMIT;")
+        sql(fence, **options)
+        config = rotate(key)
+        upgrade = ("BEGIN; ALTER TABLE legacy_orders RENAME TO fixture_payload_owner;\n" +
+                   (ROOT / "neton-durable/sql/postgresql/V023__payload_quarantine.sql").read_text())
+        sql(upgrade + "\nROLLBACK;")
+        expect(sql("""SELECT to_regclass('fixture_payload_owner') IS NULL,
+                             has_table_privilege(:'legacy','legacy_orders','UPDATE'),
+                             has_table_privilege(:'legacy','nd_payload','UPDATE');""", legacy=legacy), "t|f|f")
+        sql(upgrade + "\nCOMMIT;")
+        expect(sql("SELECT has_table_privilege(:'legacy','fixture_payload_owner','UPDATE');", legacy=legacy), "f")
         auth = secrets.token_hex(32)
         _, port = start(stack, binary, "payload", uri, auth, payload=config)
         expect(request(port, "/payload/read", f"{key}|owner|{uuid.uuid4()}", auth), (200, b"legacy-owned"))
         expect(sql("SELECT object_key,owner FROM nd_payload_ref;"), f"{key}|owner")
         print("DC-27 payload fence PASS: admitted transaction drains; queued, pooled and reconnected legacy sessions cannot write")
+        expect(sql("""SELECT o.payload_key,o.id,o.revision FROM fixture_payload_owner o JOIN nd_payload_ref r
+                      ON r.object_key=o.payload_key AND r.owner=o.id;"""), f"{key}|owner|1")
+        status, upload = request(port, "/payload/begin", "", auth)
+        expect(status, 200)
+        new_key, token = upload.decode().split("|")
+        expect(request(port, "/payload/put", f"{new_key}|new-owned", auth), (200, b"STORED"))
+        expect(request(port, "/payload/stage", f"{new_key}|{token}", auth), (200, b"STAGED"))
+        expect(request(port, "/payload/attach", f"{new_key}|owner", auth), (200, b"ATTACHED"))
+        expect(request(port, "/payload/read", f"{new_key}|owner|{uuid.uuid4()}", auth), (200, b"new-owned"))
+        expect(sql("SELECT count(*) FROM nd_payload_ref WHERE owner='owner';"), "2")
+        print("DC-27 business fence PASS: interrupted drain, original binding, old MinIO PUT and DELETE refused")
 
 
 def reclaim_dead_readers(binary):
@@ -856,7 +930,13 @@ def upload_admission_recovers_only_proven_space(binary):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
-    binary = parser.parse_args().binary.resolve(strict=True)
+    parser.add_argument("--schema-fence-only", action="store_true")
+    args = parser.parse_args()
+    binary = args.binary.resolve(strict=True)
+    if args.schema_fence_only:
+        interrupted_schema_upgrade(binary)
+        legacy_payload_writer_fence(binary)
+        raise SystemExit(0)
     run(binary)
     recovery(binary)
     recover_read_and_integrity(binary)
