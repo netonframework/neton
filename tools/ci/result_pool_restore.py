@@ -4,7 +4,7 @@ import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from durable_dc03 import expect
+from durable_dc03 import ROOT, expect
 from durable_external_payload_migration import restore_quarantined_target
 
 
@@ -18,11 +18,11 @@ EVIDENCE = POOL_TABLES + (
 )
 
 
-def _evidence(sql, extra=()):
+def _evidence(sql, extra=(), *, tables=EVIDENCE):
     # Compare whole rows, including original batch receipts, group binding and RESULT wire.
     return sql(" UNION ALL ".join(
         f"SELECT '{table}' AS relation, to_jsonb(t) AS evidence FROM public.{table} t"
-        for table in EVIDENCE + extra
+        for table in tables + extra
     ) + " ORDER BY relation, evidence;")
 
 
@@ -101,7 +101,60 @@ def _check_seals(sql, extra=()):
         """)
 
 
-def restore_pool(stack, uri, sql, expected_charges, activated, *, successor=False):
+def restore_current_pool(stack, uri, sql):
+    """Compare current permits, not the obsolete inbound snapshot, after live dispatch."""
+    tables = ("nd_async_inbox", "nd_async_result_outbox") + POOL_TABLES[:3]
+    original = _evidence(sql, tables=tables)
+    with TemporaryDirectory() as work:
+        archive = Path(work) / "current.dump"
+        subprocess.run(["pg_dump", "-h", "127.0.0.1", "--format=custom", "--file", archive, uri], check=True)
+        restored, reader = restore_quarantined_target(stack, archive, empty=True)
+    expect(reader("SELECT generation FROM nd_inbox_restore_quarantine;"), "1")
+    if _evidence(reader, tables=tables) != original:
+        raise AssertionError("Current RESULT pool changed on restore")
+    return restored, reader
+
+
+def reject_damaged_pool(archive, uri, sql):
+    """Inject inconsistent facts only in the disposable second restore, never in the live database."""
+    scripts = ROOT / "neton-durable/sql/postgresql/backup"
+    statements = archive.with_suffix(".sql")
+    subprocess.run(["pg_restore", "--clean", "--if-exists", "--no-owner", "--no-privileges",
+                    "--file", statements, archive], check=True)
+    command = ["psql", "-h", "127.0.0.1", "-Xq", "-v", "ON_ERROR_STOP=1", "--single-transaction", "-d", uri,
+               "-v", f"restored_database={sql('SELECT current_database();')}", "-v", "restored_generation=2",
+               "-f", scripts / "prepare_inbox_restore.sql", "-f", statements]
+    prior = _evidence(sql, ("nd_result_pool_successor", "nd_migration_retirement"))
+    for table, mutation, error in (
+        ("nd_async_result_outbox", "DELETE FROM nd_async_result_outbox WHERE state<>'CONFIRMED'", "binding"),
+        ("nd_async_result_pool_charge", "DELETE FROM nd_async_result_pool_charge", "charges"),
+        ("nd_async_result_pool", "UPDATE nd_async_result_pool SET outstanding_limit=3", "configuration"),
+        ("nd_async_result_pool_member", "DELETE FROM nd_async_result_pool_member WHERE namespace='dc03-empty'",
+         "configuration"),
+        ("nd_result_pool_successor", """UPDATE nd_result_pool_successor
+            SET snapshot=jsonb_set(snapshot,'{chargeIds}','[]')""", "successor"),
+        ("nd_async_result_outbox", """UPDATE nd_async_result_outbox
+            SET recovery_audit=recovery_audit || jsonb_build_object('operationId',gen_random_uuid())
+            WHERE recovery_audit IS NOT NULL""", "audit"),
+        ("nd_async_result_outbox", """UPDATE nd_async_result_outbox
+            SET recovery_audit=recovery_audit - 'auditId' WHERE recovery_audit IS NOT NULL""", "audit"),
+    ):
+        fault = (f"SET LOCAL search_path=pg_catalog,public; ALTER TABLE public.{table} DISABLE TRIGGER USER; "
+                 f"{mutation}; ALTER TABLE public.{table} ENABLE TRIGGER USER; SET LOCAL search_path=pg_catalog;")
+        result = subprocess.run(command + ["-c", fault, "-f", scripts / "quarantine_restored_inbox.sql"],
+                                capture_output=True, text=True)
+        assert result.returncode and f"Inconsistent restored RESULT {error}" in result.stderr, (
+            f"Expected rejection of damaged {table}, got {result.returncode}", result.stderr[-600:])
+        expect(sql("SELECT generation FROM nd_inbox_restore_quarantine;"), "1")
+        expect(_evidence(sql, ("nd_result_pool_successor", "nd_migration_retirement")), prior)
+    retry = subprocess.run(command + ["-f", scripts / "quarantine_restored_inbox.sql"], capture_output=True, text=True)
+    assert retry.returncode == 0, retry.stderr
+    expect(sql("SELECT generation FROM nd_inbox_restore_quarantine;"), "2")
+    expect(_evidence(sql, ("nd_result_pool_successor", "nd_migration_retirement")), prior)
+    print("DC-21 RESULT pool restore PASS: corrupt charges, configuration, successor or audit roll back with generation")
+
+
+def restore_pool(stack, uri, sql, expected_charges, activated, *, successor=False, audited=False):
     """Return (restored_uri, restored_sql) owned by stack; only read the original target."""
     extra = ("nd_result_pool_successor", "nd_migration_retirement") if successor else ()
     original = _evidence(sql, extra)
@@ -109,8 +162,10 @@ def restore_pool(stack, uri, sql, expected_charges, activated, *, successor=Fals
         archive = Path(work) / "pool.dump"
         subprocess.run(["pg_dump", "-h", "127.0.0.1", "--format=custom", "--file", archive, uri], check=True)
         restored_uri, restored_sql = restore_quarantined_target(stack, archive, empty=True)
+        _check_target(restored_sql, expected_charges, activated, successor)
+        if audited:
+            reject_damaged_pool(archive, restored_uri, restored_sql)
     if _evidence(restored_sql, extra) != original:
         raise AssertionError("Restored RESULT pool evidence differs from the archived target")
-    _check_target(restored_sql, expected_charges, activated, successor)
     _check_seals(restored_sql, extra)
     return restored_uri, restored_sql

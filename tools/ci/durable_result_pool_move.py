@@ -371,7 +371,8 @@ def run(binary, successor=False, audited=False):
             expect(middle("SELECT balance,applies FROM ledger;"), "0|0")
             expect(accept(closed, b), (503, b"UNKNOWN"))
             from result_pool_restore import restore_pool
-            archived_uri, archived = restore_pool(stack, middle_uri, middle, original_charges, True, successor=True)
+            archived_uri, archived = restore_pool(stack, middle_uri, middle, original_charges, True,
+                                                  successor=True, audited=audited)
             _, offline = boot(archived_uri, b)
             expect(accept(offline, b), (503, b"UNKNOWN"))
             expect(archived("SELECT count(*) FROM nd_migration_retirement;"), "1")
@@ -404,6 +405,10 @@ def run(binary, successor=False, audited=False):
                 expect(sender("SELECT count(*) FROM nd_remote_result;"), "4")
                 expect(ok("audit", history), decision)
                 expect(observed.empty(), True)
+                from result_pool_restore import restore_current_pool
+                _, current = restore_current_pool(stack, target_uri, target)
+                expect(charges(current), [])
+                expect(json.loads(current("SELECT snapshot FROM nd_result_pool_move;"))["chargeIds"], original_charges)
                 print("DC-18/DC-39 RESULT pool audit PASS: two moves, original decision, no extra charge or restored authority")
             print("DC-41 RESULT successor PASS: three writers, atomic refreeze, activation history and no stale lookup")
         print("DC-18/DC-40 pooled RESULT transfer PASS: original full roster and charges activate together; both original effects execute once")

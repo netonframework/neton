@@ -92,7 +92,7 @@ def run(binary, cancel_effect=False):
         stack.callback(relay.shutdown)
         stack.callback(release_lost_ack.set)
 
-        def boot(namespace, reserved=True, pause=False):
+        def boot(namespace, reserved=True, pause=False, primary=receiver_uri):
             with patch.dict(os.environ, DC03_RESULT_NAMESPACE=namespace,
                             DC03_ASYNC_RESULT_URL=f"http://127.0.0.1:{relay.server_port}/result",
                             DC03_ASYNC_RESULT_TOKEN=push_auth,
@@ -102,7 +102,7 @@ def run(binary, cancel_effect=False):
                             DC03_ASYNC_RESULT_DEADLINE=str(expiry + 600),
                             DC03_ASYNC_RESERVE_RESULT="1" if reserved else "0",
                             **({"DC03_ASYNC_RESULT_POOL": "outcomes"} if reserved else {})):
-                return start(stack, binary, "receiver", receiver_uri, auth, async_inbox=True)
+                return start(stack, binary, "receiver", primary, auth, async_inbox=True)
 
         def accept(namespace, port, message=None):
             return request(port, "/async/accept", json.dumps(message or envelopes[namespace]), auth)
@@ -171,6 +171,14 @@ def run(binary, cancel_effect=False):
         expect(sender("SELECT count(*) FROM nd_remote_result;"), "1")
         kill(workers[winner][0])
         release_lost_ack.set()
+        if cancel_effect:
+            from result_pool_restore import restore_current_pool
+            archived, reader = restore_current_pool(stack, receiver_uri, receiver)
+            expect(reader("SELECT receipt_id FROM nd_async_result_pool_charge;"), winner_receipt)
+            _, sealed = boot(winner, primary=archived)
+            expect(accept(winner, sealed), (503, b"UNKNOWN"))
+            expect(reader("SELECT state,attempts FROM nd_async_result_outbox;"), "LEASED|1")
+            print("DC-21 V057 pool restore PASS: lost ACK preserves the original permit without authority")
         expect(accept(loser, workers[loser][1]), paused)
         no_acceptance(loser)
         expect(charges(), winner_receipt)

@@ -54,3 +54,126 @@ BEGIN
     END LOOP;
 END;
 $$;
+
+-- All archived rows are now locked and sealed. Reject inconsistent evidence in
+-- this same transaction; never repair a charge or synthesize a decision here.
+DO $$
+DECLARE
+    pools integer;
+    moves integer;
+BEGIN
+    IF EXISTS (SELECT FROM pg_attribute WHERE attrelid=to_regclass('public.nd_async_result_outbox')
+               AND attname='recovery_audit' AND NOT attisdropped) THEN
+        IF EXISTS (
+            SELECT FROM public.nd_async_result_outbox q
+            LEFT JOIN public.nd_async_inbox i USING (receipt_id,namespace,tenant,source_id,target_id)
+            WHERE CASE WHEN q.recovery_audit IS NULL THEN false ELSE
+                i.receipt_id IS NULL OR i.canonical_message_id IS NOT NULL OR q.state<>'CONFIRMED'
+                OR to_jsonb(q)->>'last_failure' IS NOT NULL
+                OR coalesce(q.recovery_audit->>'auditId','') !~ '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
+                OR coalesce(length(q.recovery_audit->>'actor'),0) NOT BETWEEN 1 AND 128
+                OR coalesce(length(q.recovery_audit#>>'{command,commandId}'),0) NOT BETWEEN 1 AND 128
+                OR coalesce(q.recovery_audit#>>'{command,reasonCode}','') !~ '^[A-Z][A-Z0-9_]{0,63}$'
+                OR q.attempts NOT BETWEEN 0 AND 8
+                OR q.recovery_audit#>>'{command,receiptId}' IS DISTINCT FROM q.receipt_id::text
+                OR q.recovery_audit#>'{command,expectedAttempts}' IS DISTINCT FROM to_jsonb(q.attempts)
+                OR q.recovery_audit->>'operationId' IS NULL
+                OR q.recovery_audit->>'operationId' IS DISTINCT FROM q.wire::jsonb->>'operationId'
+                OR q.wire::jsonb#>>'{receipt,receiptId}' IS DISTINCT FROM q.receipt_id::text
+                OR (to_jsonb(i)->>'result_operation_id' IS NOT NULL AND
+                    (q.recovery_audit->>'operationId' IS DISTINCT FROM to_jsonb(i)->>'result_operation_id'
+                     OR q.send_until::text IS DISTINCT FROM to_jsonb(i)->>'result_send_until'))
+            END
+        ) THEN RAISE EXCEPTION 'Inconsistent restored RESULT audit'; END IF;
+    END IF;
+
+    SELECT count(*) INTO pools FROM unnest(ARRAY['nd_async_result_pool','nd_async_result_pool_member',
+        'nd_async_result_pool_charge']) t(name) WHERE to_regclass('public.' || name) IS NOT NULL;
+    SELECT count(*) INTO moves FROM unnest(ARRAY['nd_result_pool_move','nd_result_pool_move_scope',
+        'nd_result_pool_move_work']) t(name) WHERE to_regclass('public.' || name) IS NOT NULL;
+    IF pools NOT IN (0,3) OR moves NOT IN (0,3) OR (moves>0 AND pools=0)
+       OR (moves=0 AND to_regclass('public.nd_result_pool_successor') IS NOT NULL) THEN
+        RAISE EXCEPTION 'Incomplete restored RESULT pool schema';
+    END IF;
+    IF pools=0 THEN RETURN; END IF;
+
+    -- A terminal binding without its queue row is not a free slot. Legacy
+    -- unbound terminal history from before enrollment is permitted.
+    IF EXISTS (
+        SELECT FROM public.nd_async_result_pool_member m
+        JOIN public.nd_async_inbox i USING (namespace,tenant,source_id,target_id)
+        LEFT JOIN public.nd_async_result_outbox q USING (receipt_id,namespace,tenant,source_id,target_id)
+        WHERE i.canonical_message_id IS NULL AND CASE
+            WHEN i.result IS NULL AND i.rejection IS NULL THEN i.result_operation_id IS NULL OR q.receipt_id IS NOT NULL
+            WHEN i.result_operation_id IS NOT NULL THEN q.receipt_id IS NULL OR q.send_until<>i.result_send_until
+            ELSE q.state<>'CONFIRMED' END
+    ) THEN RAISE EXCEPTION 'Inconsistent restored RESULT binding'; END IF;
+
+    -- Only enrolled scopes consume live permits. Standby copies have no
+    -- membership until activation, and active writers can settle after opening.
+    IF EXISTS (
+        WITH required AS (
+            SELECT i.receipt_id,m.pool_id
+            FROM public.nd_async_result_pool_member m
+            JOIN public.nd_async_inbox i USING (namespace,tenant,source_id,target_id)
+            LEFT JOIN public.nd_async_result_outbox q USING (receipt_id,namespace,tenant,source_id,target_id)
+            WHERE i.canonical_message_id IS NULL AND i.result_operation_id IS NOT NULL
+              AND q.state IS DISTINCT FROM 'CONFIRMED'
+        )
+        SELECT FROM required r FULL JOIN public.nd_async_result_pool_charge c USING (receipt_id,pool_id)
+        WHERE r.receipt_id IS NULL OR c.receipt_id IS NULL
+    ) OR EXISTS (
+        SELECT FROM public.nd_async_result_pool_charge c JOIN public.nd_async_result_pool p USING (pool_id)
+        GROUP BY p.pool_id,p.outstanding_limit HAVING count(*)>p.outstanding_limit
+    ) THEN RAISE EXCEPTION 'Inconsistent restored RESULT charges'; END IF;
+    IF moves=0 THEN RETURN; END IF;
+
+    IF EXISTS (SELECT FROM public.nd_result_pool_move_work) OR EXISTS (
+        SELECT FROM public.nd_result_pool_move m
+        LEFT JOIN public.nd_async_result_pool p USING (pool_id)
+        LEFT JOIN public.nd_migration_activation a USING (resource_id)
+        WHERE m.pool_id IS DISTINCT FROM m.offer#>>'{move,poolId}'
+           OR m.offer_id::text IS DISTINCT FROM m.offer#>>'{move,offerId}'
+           OR to_jsonb(m.outstanding_limit) IS DISTINCT FROM m.offer#>'{move,outstandingLimit}'
+           OR (m.snapshot IS NOT NULL AND m.snapshot->'offer' IS DISTINCT FROM m.offer)
+           OR (p.pool_id IS NOT NULL) IS DISTINCT FROM (NOT m.standby OR a.receipt_id IS NOT NULL)
+           OR (p.pool_id IS NOT NULL AND p.outstanding_limit<>m.outstanding_limit)
+           OR (SELECT count(*) FROM public.nd_result_pool_move_scope s WHERE s.resource_id=m.resource_id)
+                IS DISTINCT FROM jsonb_array_length(m.offer#>'{move,scopes}')
+           OR (p.pool_id IS NOT NULL AND
+               (SELECT count(*) FROM public.nd_async_result_pool_member b WHERE b.pool_id=m.pool_id)
+                <>jsonb_array_length(m.offer#>'{move,scopes}'))
+           OR EXISTS (
+               SELECT FROM public.nd_result_pool_move_scope s
+               LEFT JOIN public.nd_async_result_pool_member b USING (namespace,tenant,source_id,target_id)
+               WHERE s.resource_id=m.resource_id AND (b.pool_id IS DISTINCT FROM p.pool_id OR NOT
+                   (m.offer#>'{move,scopes}' @> jsonb_build_array(jsonb_build_object(
+                       'namespace',s.namespace,'tenant',s.tenant,'source',s.source_id,'target',s.target_id))))
+           )
+    ) THEN RAISE EXCEPTION 'Inconsistent restored RESULT configuration'; END IF;
+
+    -- A partially copied standby may not have all receipt rows yet. Only
+    -- compare a verified copy or a frozen source with the original snapshot.
+    IF EXISTS (
+        SELECT FROM public.nd_result_pool_move m JOIN public.nd_migration_control c USING (resource_id)
+        WHERE (NOT m.standby OR (c.phase='FROZEN' AND c.verified_version=c.manifest_version))
+          AND m.snapshot->'chargeIds' IS DISTINCT FROM (
+              SELECT coalesce(jsonb_agg(r.receipt_id::text ORDER BY r.receipt_id),'[]'::jsonb)
+              FROM public.nd_result_pool_move_required_charge r WHERE r.resource_id=m.resource_id)
+    ) THEN RAISE EXCEPTION 'Inconsistent restored RESULT snapshot'; END IF;
+
+    -- Refreezing an activated target pins a new set, not the inbound set.
+    IF to_regclass('public.nd_result_pool_successor') IS NOT NULL THEN
+        IF EXISTS (
+            SELECT FROM public.nd_result_pool_successor s JOIN public.nd_result_pool_move m ON m.resource_id=s.predecessor
+            JOIN public.nd_migration_activation a ON a.receipt_id=s.activation_id
+            WHERE a.resource_id<>m.resource_id OR s.snapshot#>'{offer,move,scopes}' IS DISTINCT FROM m.offer#>'{move,scopes}'
+               OR s.snapshot#>>'{offer,move,poolId}' IS DISTINCT FROM m.pool_id
+               OR s.snapshot#>'{offer,move,outstandingLimit}' IS DISTINCT FROM to_jsonb(m.outstanding_limit)
+               OR s.snapshot->'chargeIds' IS DISTINCT FROM (
+                   SELECT coalesce(jsonb_agg(c.receipt_id::text ORDER BY c.receipt_id),'[]'::jsonb)
+                   FROM public.nd_async_result_pool_charge c WHERE c.pool_id=m.pool_id)
+        ) THEN RAISE EXCEPTION 'Inconsistent restored RESULT successor'; END IF;
+    END IF;
+END;
+$$;

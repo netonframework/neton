@@ -122,7 +122,14 @@ Pending Inbox and RESULT work cannot run or acknowledge; the
 archive's original receipt and RESULT rows remain available for maintenance
 inspection. For V057/V059 the same seal covers pool limits, membership,
 receipt charges, transfer plans, scope rosters and transaction work markers.
-Restore the complete pool together. Verify the archived manifest and charges
+Restore the complete pool together. Before commit the receiver seal checks
+V047 decision bindings, enrolled canonical receipts against live charges,
+and V059 transfer limits and rosters. A verified standby or frozen source
+must match its original charge snapshot. After activation the live set can
+change; a V069 successor pins the new set at refreeze. Inconsistent evidence
+aborts the entire restore, including the generation update. Keep the database
+offline and retry with an intact archive; do not invent missing permits.
+These local checks cannot establish freshness. Verify the archived manifest and charges
 against independent evidence; neither an activation receipt nor a free slot
 in the restored database authorizes dispatch or a new acceptance.
 Older applications may still return stale reads; do not expose
