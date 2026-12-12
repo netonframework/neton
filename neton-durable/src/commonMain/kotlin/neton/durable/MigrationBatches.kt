@@ -75,7 +75,7 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
         return commit(authority, batch) {
             cutover(plan)
             OutboxCopy.requireClosedWriter(this, plan)
-            OutboxCopy.applyPage(this, batch, page)
+            OutboxCopy.applyPage(this, plan, batch, page)
         }
     }
 
@@ -97,6 +97,7 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
         }, barrier) {
             OutboxCopy.requireClosedWriter(this, plan)
             if (OutboxCopy.manifest(this) != digest) throw MigrationBatchConflict()
+            OutboxCopy.installContinuations(this, plan)
             check(execute("UPDATE nd_outbox_writer SET writable=true WHERE singleton") == 1L)
         }
     }

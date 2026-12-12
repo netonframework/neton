@@ -1,6 +1,10 @@
 package neton.durable
 
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import neton.database.api.DbContext
 
 /** Bounded PostgreSQL transfer page; use only on the authenticated maintenance channel. */
@@ -15,7 +19,8 @@ internal object OutboxCopy {
 
     fun validateCursor(value: String?) = require(value == null || validId(value))
     private fun validId(value: String) = uuid.matches(value) ||
-        (value.startsWith("r:") || value.startsWith("s:")) && uuid.matches(value.substring(2))
+        (value.startsWith("r:") || value.startsWith("s:") || value.startsWith("t:")) && uuid.matches(value.substring(2)) ||
+        value == OutboxContinuationTransfer.PROFILE
 
     // Never export lease tokens or depend on the session time zone.
     private val record = """
@@ -101,17 +106,25 @@ internal object OutboxCopy {
             HAVING count(*)<>1 OR bool_or(t.accept_until>s.retention_until OR s.details_compacted)
             LIMIT 1
         """.trimIndent()).isNotEmpty()) throw MigrationBatchConflict()
-        return row.string("digest")
+        val continuation = OutboxContinuationTransfer.view(db) ?: return row.string("digest")
+        OutboxContinuationTransfer.validate(db, continuation)
+        return db.fetchAll("""
+            SELECT encode(sha256(convert_to('neton-outbox-copy-v3:' || :legacy || coalesce(string_agg(
+                encode(sha256(convert_to(item::text,'UTF8')),'hex'),'' ORDER BY cursor),''),'UTF8')),'hex') AS digest
+            FROM (${continuation.sql}) tail
+        """.trimIndent(), mapOf("legacy" to row.string("digest"))).single().string("digest")
     }
 
     suspend fun export(db: DbContext, after: String?, limit: Int): OutboxCopyPage? {
         validateCursor(after)
         require(limit in 1..MAX_PAGE)
+        val continuation = OutboxContinuationTransfer.view(db)
+        val records = if (continuation == null) stream else "$stream UNION ALL ${continuation.sql}"
         val row = db.fetchAll("""
             SELECT (jsonb_agg(item ORDER BY cursor) FILTER (WHERE bytes<=${MAX_BYTES}))::text AS rows,
                 max(cursor) FILTER (WHERE bytes<=${MAX_BYTES}) AS last FROM (
               SELECT cursor,item,sum(octet_length(item::text)+2) OVER (ORDER BY cursor) AS bytes FROM (
-              SELECT cursor,item FROM ($stream) records
+              SELECT cursor,item FROM ($records) records
               WHERE CAST(:after AS text) IS NULL OR cursor>CAST(:after AS text)
               ORDER BY cursor LIMIT :limit
               ) bounded
@@ -141,9 +154,15 @@ internal object OutboxCopy {
         """.trimIndent(), mapOf("resource" to plan.targetResource, "epoch" to plan.targetEpoch)).isEmpty()) {
             throw MigrationBatchConflict()
         }
+        if (OutboxContinuationTransfer.hasProfile(db)) throw MigrationBatchConflict()
+        if (OutboxContinuationTransfer.installed(db) &&
+            OutboxContinuationTransfer.offer(db, "TARGET")?.move?.matches(plan) == false) throw MigrationBatchConflict()
     }
 
     suspend fun requireFrozenSource(db: DbContext, plan: MigrationCutoverPlan) {
+        if (OutboxContinuationTransfer.hasProfile(db) && (!OutboxContinuationTransfer.installed(db) ||
+                OutboxContinuationTransfer.offer(db, "SOURCE")?.move?.matches(plan) != true))
+            throw MigrationBatchConflict()
         if (db.fetchAll("""
             SELECT 1 FROM nd_outbox_writer WHERE singleton AND resource_id=:resource AND generation=:epoch
               AND NOT writable AND drain_deadline IS NOT NULL FOR SHARE
@@ -151,15 +170,58 @@ internal object OutboxCopy {
             manifest(db) != plan.sourceSnapshotDigest) throw MigrationBatchConflict()
     }
 
-    suspend fun applyPage(db: DbContext, batch: MigrationBatch, page: OutboxCopyPage) = with(db) {
-        val checkpoint = fetchAll("""
-            SELECT coalesce((SELECT 's:' || operation_id::text FROM nd_result_plan ORDER BY operation_id DESC LIMIT 1),
-                (SELECT 'r:' || receipt_id::text $recoveryCommands ORDER BY receipt_id DESC LIMIT 1),
-                (SELECT message_id::text FROM nd_outbox ORDER BY message_id DESC LIMIT 1),'') AS last,
-              (SELECT count(*) FROM nd_outbox) AS copied,(SELECT count(*) FROM nd_submission) AS submitted,
-              (SELECT count(*) FROM nd_result_plan) AS plans,
-              (SELECT count(*) $recoveryCommands) AS history_count
-        """.trimIndent()).single()
+    suspend fun installContinuations(db: DbContext, plan: MigrationCutoverPlan) =
+        OutboxContinuationTransfer.install(db, plan)
+
+    suspend fun applyPage(db: DbContext, plan: MigrationCutoverPlan, batch: MigrationBatch, page: OutboxCopyPage) {
+        val rows = (Json.parseToJsonElement(page.rows) as? JsonArray)?.map {
+            it as? JsonObject ?: throw MigrationBatchConflict()
+        } ?: throw MigrationBatchConflict()
+        if (rows.size !in 1..MAX_PAGE || rows.size.toLong() != batch.nextCursor - batch.cursor) throw MigrationBatchConflict()
+        val firstTail = rows.indexOfFirst { OutboxContinuationTransfer.cursor(it) != null }.let {
+            if (it < 0) rows.size else it
+        }
+        val target = if (OutboxContinuationTransfer.installed(db)) OutboxContinuationTransfer.offer(db, "TARGET") else null
+        val (lastTail, tailCount) = if (target == null) "" to 0L else OutboxContinuationTransfer.checkpoint(db)
+        if (tailCount != 0L && firstTail != 0) throw MigrationBatchConflict()
+        if (firstTail == rows.size) {
+            applyLegacyPage(db, batch, page)
+            return
+        }
+        if (target == null || !target.move.matches(plan)) throw MigrationBatchConflict()
+        val tail = rows.drop(firstTail)
+        val ids = tail.map { OutboxContinuationTransfer.cursor(it)?.takeIf(::validId) ?: throw MigrationBatchConflict() }
+        if (ids.last() != page.last || (page.after != null && ids.first() <= page.after)) throw MigrationBatchConflict()
+        if (firstTail > 0) {
+            val legacy = rows.take(firstTail)
+            fun key(part: String, field: String) =
+                ((legacy.last()[part] as? JsonObject)?.get(field) as? JsonPrimitive)?.content
+            val last = key("result_plan", "operation_id")?.let { "s:$it" }
+                ?: key("recovery", "receipt_id")?.let { "r:$it" } ?: key("message", "message_id")
+                ?: throw MigrationBatchConflict()
+            applyLegacyPage(db, batch.copy(nextCursor = batch.cursor + firstTail),
+                page.copy(last = last, rows = JsonArray(legacy).toString()))
+        } else {
+            val checkpoint = legacyCheckpoint(db)
+            val committed = checkpoint.long("copied") + checkpoint.long("history_count") + checkpoint.long("plans")
+            val expectedAfter = lastTail.ifEmpty { checkpoint.string("last") }
+            if (expectedAfter != page.after.orEmpty() || committed + tailCount != batch.cursor)
+                throw MigrationBatchConflict()
+        }
+        OutboxContinuationTransfer.stage(db, tail, target)
+    }
+
+    private suspend fun legacyCheckpoint(db: DbContext) = db.fetchAll("""
+        SELECT coalesce((SELECT 's:' || operation_id::text FROM nd_result_plan ORDER BY operation_id DESC LIMIT 1),
+            (SELECT 'r:' || receipt_id::text $recoveryCommands ORDER BY receipt_id DESC LIMIT 1),
+            (SELECT message_id::text FROM nd_outbox ORDER BY message_id DESC LIMIT 1),'') AS last,
+          (SELECT count(*) FROM nd_outbox) AS copied,(SELECT count(*) FROM nd_submission) AS submitted,
+          (SELECT count(*) FROM nd_result_plan) AS plans,
+          (SELECT count(*) $recoveryCommands) AS history_count
+    """.trimIndent()).single()
+
+    private suspend fun applyLegacyPage(db: DbContext, batch: MigrationBatch, page: OutboxCopyPage) = with(db) {
+        val checkpoint = legacyCheckpoint(this)
         if (checkpoint.string("last") != page.after.orEmpty() ||
             checkpoint.long("copied") + checkpoint.long("history_count") + checkpoint.long("plans") != batch.cursor ||
             checkpoint.long("submitted") != checkpoint.long("copied") + checkpoint.long("plans") || batch.nextCursor > MAX_RECORDS)

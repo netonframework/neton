@@ -1,6 +1,7 @@
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import neton.core.Neton
+import neton.core.config.getEnv
 import neton.core.http.HttpStatus
 import neton.database.api.DbContext
 import neton.durable.DurableClient
@@ -11,6 +12,7 @@ import neton.durable.OutboxFanOut
 import neton.durable.OutboxFanOutTarget
 import neton.durable.OutboxScope
 import neton.durable.OutboxWriter
+import neton.durable.OutboxWriterUnavailable
 import neton.durable.Submission
 import neton.durable.SubmissionConflict
 import neton.durable.SubmissionLookup
@@ -31,7 +33,8 @@ private fun event(key: String, payload: String, deadline: Long, type: String) =
     Submission(key, "ledger", "ledger", 1, type, 1, payload, deadline, deadline, deadline + 600)
 
 internal fun outboxContinuationFixture(args: Array<String>, port: Int, auth: String, db: DbContext) {
-    val writer = OutboxWriter("outbox-fixture", 1)
+    val writer = OutboxWriter(getEnv("DC03_OUTBOX_RESOURCE") ?: "outbox-fixture",
+        getEnv("DC03_OUTBOX_GENERATION")?.toLong() ?: 1L)
     Neton.run(args) {
         http { this.port = port }
         routing {
@@ -96,6 +99,9 @@ internal fun outboxContinuationFixture(args: Array<String>, port: Int, auth: Str
                         } catch (_: OutboxAdmissionRejected) {
                             ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
                             ctx.response.text("ADMISSION_REJECTED")
+                        } catch (_: OutboxWriterUnavailable) {
+                            ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                            ctx.response.text("WRITER_UNAVAILABLE")
                         } catch (_: SubmissionConflict) {
                             ctx.response.status = HttpStatus.CONFLICT
                             ctx.response.text("ID_CONFLICT")

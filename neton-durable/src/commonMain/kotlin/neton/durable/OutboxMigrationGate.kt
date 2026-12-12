@@ -1,6 +1,8 @@
 package neton.durable
 
+import kotlinx.coroutines.withTimeoutOrNull
 import neton.database.api.DbContext
+import neton.database.api.Row
 import neton.database.sql.PostgresDialect
 
 /** Source-side maintenance for one PostgreSQL Outbox writer. Authorize callers before using this API. */
@@ -15,14 +17,63 @@ class OutboxMigrationGate(db: DbContext, writer: OutboxWriter) {
     suspend fun beginDrain(graceMillis: Long): Long {
         require(graceMillis in 1..120_000)
         return bridge.maintenance(read = false) { row ->
-            row.longOrNull("deadline")?.let { return@maintenance it }
-            if (!row.boolean("writable")) throw OutboxWriterUnavailable()
-            fetchAll("""
-                UPDATE nd_outbox_writer SET drain_deadline=date_trunc('milliseconds',clock_timestamp())
-                    + CAST(:grace AS bigint)*interval '1 millisecond'
-                WHERE $matchingWriter RETURNING (extract(epoch FROM drain_deadline)*1000)::bigint AS deadline
-            """.trimIndent(), binding + ("grace" to graceMillis)).single().long("deadline")
+            if (OutboxContinuationTransfer.hasProfile(this)) throw OutboxWriterUnavailable()
+            startDrain(row, graceMillis)
         }
+    }
+
+    /** Reserve a pristine V056 standby before the source enters its irreversible drain. */
+    suspend fun reserveContinuationTarget(move: OutboxContinuationMove): OutboxContinuationOffer =
+        bridge.maintenance(read = false) { row ->
+            if (binding != mapOf("resource" to move.targetResource, "generation" to move.targetEpoch) ||
+                row.boolean("writable") || row.longOrNull("deadline") != null || !OutboxContinuationTransfer.installed(this))
+                throw MigrationBatchConflict()
+            OutboxContinuationTransfer.offer(this, "TARGET")?.let {
+                if (it.move != move) throw MigrationBatchConflict()
+                return@maintenance it
+            }
+            if (OutboxContinuationTransfer.offer(this, "SOURCE") != null || !OutboxContinuationTransfer.pristine(this, move))
+                throw MigrationBatchConflict()
+            OutboxContinuationTransfer.pin(this, move, "TARGET", null)
+        }
+
+    /** The trusted callback must address the pinned target deployment, never a request-supplied peer. */
+    suspend fun beginContinuationDrain(move: OutboxContinuationMove, graceMillis: Long,
+        readTrustedTarget: suspend (OutboxContinuationMove) -> OutboxContinuationOffer?): Long {
+        require(graceMillis in 1..120_000)
+        if (binding != mapOf("resource" to move.sourceResource, "generation" to move.sourceEpoch))
+            throw MigrationBatchConflict()
+        val replay = bridge.maintenance(read = true) { row ->
+            if (!OutboxContinuationTransfer.installed(this) || !OutboxContinuationTransfer.hasProfile(this))
+                throw MigrationBatchConflict()
+            row.longOrNull("deadline")?.also {
+                if (OutboxContinuationTransfer.offer(this, "SOURCE")?.move != move) throw MigrationBatchConflict()
+            }
+        }
+        if (replay != null) return replay
+        val proof = withTimeoutOrNull(5_000) { readTrustedTarget(move) } ?: throw MigrationBatchConflict()
+        if (proof.move != move) throw MigrationBatchConflict()
+        return bridge.maintenance(read = false) { row ->
+            if (!OutboxContinuationTransfer.installed(this) || !OutboxContinuationTransfer.hasProfile(this))
+                throw MigrationBatchConflict()
+            val pinned = OutboxContinuationTransfer.offer(this, "SOURCE")
+            if (pinned != null && pinned != proof) throw MigrationBatchConflict()
+            if (pinned == null) {
+                if (row.longOrNull("deadline") != null || !row.boolean("writable")) throw MigrationBatchConflict()
+                OutboxContinuationTransfer.pin(this, move, "SOURCE", proof.offerId)
+            }
+            startDrain(row, graceMillis)
+        }
+    }
+
+    private suspend fun DbContext.startDrain(row: Row, graceMillis: Long): Long {
+        row.longOrNull("deadline")?.let { return it }
+        if (!row.boolean("writable")) throw OutboxWriterUnavailable()
+        return fetchAll("""
+            UPDATE nd_outbox_writer SET drain_deadline=date_trunc('milliseconds',clock_timestamp())
+                + CAST(:grace AS bigint)*interval '1 millisecond'
+            WHERE $matchingWriter RETURNING (extract(epoch FROM drain_deadline)*1000)::bigint AS deadline
+        """.trimIndent(), binding + ("grace" to graceMillis)).single().long("deadline")
     }
 
     /** False while prior work can still finish. Freeze revokes unresolved leases without erasing their identity. */

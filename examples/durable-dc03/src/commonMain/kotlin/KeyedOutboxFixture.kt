@@ -16,6 +16,7 @@ import kotlinx.serialization.json.Json
 import neton.core.Neton
 import neton.core.config.getEnv
 import neton.core.http.HttpStatus
+import neton.core.http.HttpHeaders
 import neton.database.api.DbContext
 import neton.durable.DurableClient
 import neton.durable.DurableCommand
@@ -39,6 +40,8 @@ import neton.durable.OutboxHttpRoute
 import neton.durable.OutboxAdmissionRejected
 import neton.durable.DurableStoragePaused
 import neton.durable.OutboxMigrationGate
+import neton.durable.OutboxContinuationMove
+import neton.durable.OutboxContinuationOffer
 import neton.durable.OutboxOperationStatus
 import neton.durable.OutboxReadAccess
 import neton.durable.OutboxRecovery
@@ -62,6 +65,10 @@ import neton.durable.SubmissionLookup
 import neton.durable.transaction
 import neton.http.http
 import neton.http.client.HttpClient
+import neton.http.client.HttpClientBody
+import neton.http.client.HttpClientException
+import neton.http.client.HttpClientMethod
+import neton.http.client.HttpClientRequest
 import neton.http.client.create
 import neton.routing.get
 import neton.routing.post
@@ -88,6 +95,9 @@ private data class OutboxInput(
 
 @Serializable
 private data class OutboxExportRequest(val after: String? = null, val limit: Int)
+
+@Serializable
+private data class ContinuationDrainRequest(val move: OutboxContinuationMove, val graceMillis: Long)
 
 @Serializable
 internal data class FanOutInput(val key: String, val payload: String, val deadline: Long,
@@ -153,6 +163,7 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
         "recovery" to OutboxStatusCheckpoint(false), "recovery-read" to OutboxStatusCheckpoint(true),
         "reconcile-revoked" to OutboxStatusCheckpoint(true), "reconcile-read-revoked" to OutboxStatusCheckpoint(true))
     val peerUrl = getEnv("DC03_OUTBOX_PEER")
+    val continuationPeer = getEnv("DC03_OUTBOX_CONTINUATION_PEER")
     val lookupUrl = getEnv("DC03_OUTBOX_LOOKUP")
     val propagateTrace = getEnv("DC03_TRACE_PROPAGATE") == "1"
     val exportResultTrace = getEnv("DC03_EXPORT_RESULT_TRACE") == "1"
@@ -172,7 +183,8 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
     }.toMap()
     val commandNamespace = getEnv("DC03_COMMAND_SCOPE") ?: "dc03-command"
     val commandLog = getEnv("DC03_TRACE_COMMAND_LOG") == "1"
-    val httpClient = if (peerUrl != null || lookupUrl != null || resultPeers.isNotEmpty() || commandPeers.isNotEmpty()) {
+    val httpClient = if (peerUrl != null || continuationPeer != null || lookupUrl != null ||
+        resultPeers.isNotEmpty() || commandPeers.isNotEmpty()) {
         HttpClient.create {
             getEnv("DC03_COMMAND_HTTP_TIMEOUT_MS")?.toLong()?.let { requestMillis = it }
         }
@@ -529,7 +541,7 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
                 val gate = OutboxMigrationGate(db, writer)
                 val nextGate = OutboxMigrationGate(db, writer.copy(generation = nextGeneration))
                 for (op in listOf("drain", "freeze", "drain-next", "freeze-next", "await-relay", "await-poll",
-                    "manifest", "export")) post("/outbox/$op") { ctx ->
+                    "manifest", "export", "continuation-offer", "continuation-drain")) post("/outbox/$op") { ctx ->
                     if (ctx.request.headers["Authorization"] != auth) {
                         ctx.response.status = HttpStatus.UNAUTHORIZED
                         ctx.response.text("unauthorized")
@@ -542,6 +554,21 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
                             "await-poll" -> withTimeoutOrNull(8_000) { witness?.firstTurn?.await() }
                                 ?.takeIf { it }?.let { "POLLED" }
                             "manifest" -> gate.manifestDigest()
+                            "continuation-offer" -> Json.encodeToString(
+                                gate.reserveContinuationTarget(Json.decodeFromString(ctx.request.text())))
+                            "continuation-drain" -> {
+                                val req = Json.decodeFromString<ContinuationDrainRequest>(ctx.request.text())
+                                gate.beginContinuationDrain(req.move, req.graceMillis) { move ->
+                                    val peer = continuationPeer ?: return@beginContinuationDrain null
+                                    val response = try {
+                                        checkNotNull(httpClient).request(HttpClientRequest(HttpClientMethod.Post,
+                                            "$peer/outbox/continuation-offer", HttpHeaders.of("Authorization" to auth),
+                                            HttpClientBody.Json(Json.encodeToString(move))))
+                                    } catch (_: HttpClientException) { return@beginContinuationDrain null }
+                                    if (response.statusCode == 200) Json.decodeFromString<OutboxContinuationOffer>(response.body)
+                                    else null
+                                }.toString()
+                            }
                             else -> {
                                 val req = Json.decodeFromString<OutboxExportRequest>(ctx.request.text())
                                 gate.exportPage(req.after, req.limit)?.let { Json.encodeToString(it) }

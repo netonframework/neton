@@ -510,6 +510,7 @@ jobs:
           python3 -B tools/ci/durable_outbox_status.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
           python3 -B tools/ci/durable_outbox_evidence.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
           python3 -B tools/ci/durable_outbox_continuation.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
+          python3 -B tools/ci/durable_outbox_continuation_move.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
           python3 -B tools/ci/durable_async_inbox.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe \
             --native-tests neton-durable/build/bin/linuxX64/debugTest/test.kexe
           python3 -B tools/ci/durable_rejection.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
