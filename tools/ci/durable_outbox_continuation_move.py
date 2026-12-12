@@ -171,6 +171,27 @@ def run(binary, with_restore=False, with_saga_group=False, with_frozen_saga_grou
                 CREATE TABLE fixture_continuation_workflow(
                     namespace text NOT NULL,parent uuid PRIMARY KEY,child_key text NOT NULL,body text NOT NULL,deadline bigint NOT NULL);
                 CREATE TABLE fixture_continuation_effect(id uuid PRIMARY KEY);
+                CREATE TABLE fixture_bad_install(enabled boolean PRIMARY KEY);
+                CREATE VIEW nd_outbox_continuation_state_v1 AS
+                    SELECT w.parent AS parent_operation_id,
+                        jsonb_build_object('workflow',to_jsonb(w),'effect',e.id) AS state
+                    FROM fixture_continuation_workflow w
+                    LEFT JOIN nd_submission s ON s.namespace=w.namespace AND s.tenant='local'
+                        AND s.caller_scope='orders' AND s.submission_key=w.child_key
+                    LEFT JOIN fixture_continuation_effect e ON e.id=s.operation_id;
+                CREATE FUNCTION fixture_install_state() RETURNS trigger LANGUAGE plpgsql AS $$
+                DECLARE w fixture_continuation_workflow;
+                BEGIN
+                    w := jsonb_populate_record(NULL::fixture_continuation_workflow, NEW.state->'workflow');
+                    IF EXISTS (SELECT 1 FROM fixture_bad_install) THEN w.body := 'changed'; END IF;
+                    INSERT INTO fixture_continuation_workflow SELECT w.*;
+                    IF NEW.state->>'effect' IS NOT NULL THEN
+                        INSERT INTO fixture_continuation_effect VALUES ((NEW.state->>'effect')::uuid);
+                    END IF;
+                    RETURN NEW;
+                END $$;
+                CREATE TRIGGER fixture_install_state INSTEAD OF INSERT ON nd_outbox_continuation_state_v1
+                    FOR EACH ROW EXECUTE FUNCTION fixture_install_state();
             """)
         source("""
             INSERT INTO nd_outbox_continuation_profile
@@ -237,14 +258,8 @@ def run(binary, with_restore=False, with_saga_group=False, with_frozen_saga_grou
         expect(workflow(source_app, "beta", "normal", key="must-pause"), (503, b"ADMISSION_REJECTED"))
         expect(workflow(target_app, "beta", "redeem", parent=unspent_parent), (503, b"WRITER_UNAVAILABLE"))
 
-        # The application workflow is provisioned independently. The Outbox move must
-        # bring over its writer policy, continuation identities and handoff state itself.
-        for namespace, key, parent in (
-            ("alpha", "already-spent", spent_parent), ("beta", "not-yet-spent", unspent_parent),
-        ):
-            target("INSERT INTO fixture_continuation_workflow VALUES (:'namespace',:'parent',:'child','7',:'deadline');",
-                   namespace=namespace, parent=parent, child=key + ":next", deadline=deadline)
-        target("INSERT INTO fixture_continuation_effect VALUES (:'id');", id=spent_child)
+        state = "SELECT parent_operation_id,state FROM nd_outbox_continuation_state_v1 ORDER BY parent_operation_id;"
+        expect(target(state), "")
 
         migration = "frozen-versions" if with_frozen_saga_group else "plan" if with_saga_group else "outbox-continuation-move"
         move = dict(migration=migration,
@@ -266,6 +281,16 @@ def run(binary, with_restore=False, with_saga_group=False, with_frozen_saga_grou
         expect(ok(source_gate, "/outbox/freeze"), "true")
 
         digest = ok(source_gate, "/outbox/manifest")
+        source("UPDATE fixture_continuation_workflow SET body=repeat('x',4097) WHERE namespace='beta';")
+        expect(call(source_gate, "/outbox/manifest"), (409, b"CONFLICT"))
+        source("UPDATE fixture_continuation_workflow SET body='8' WHERE namespace='beta';")
+        assert ok(source_gate, "/outbox/manifest") != digest
+        source("UPDATE fixture_continuation_workflow SET body='7' WHERE namespace='beta';")
+        source("CREATE TABLE held AS SELECT * FROM fixture_continuation_workflow WHERE namespace='beta';")
+        source("DELETE FROM fixture_continuation_workflow WHERE namespace='beta';")
+        expect(call(source_gate, "/outbox/manifest"), (409, b"CONFLICT"))
+        source("INSERT INTO fixture_continuation_workflow SELECT * FROM held; DROP TABLE held;")
+        expect(ok(source_gate, "/outbox/manifest"), digest)
         plan = dict(move, sourceSnapshotDigest=digest, outboxManaged=True)
         plan["planDigest"] = hashlib.sha256(json.dumps(plan, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
         expect(offer["move"], move)
@@ -326,6 +351,9 @@ def run(binary, with_restore=False, with_saga_group=False, with_frozen_saga_grou
                 expect(target("SELECT writable FROM nd_outbox_writer;"), "f")
 
             def retire():
+                source("UPDATE fixture_continuation_workflow SET body='9' WHERE namespace='beta';")
+                expect(cut(origin, "retire-outbox", 0), (409, b"CONFLICT"))
+                source("UPDATE fixture_continuation_workflow SET body='7' WHERE namespace='beta';")
                 expect(cut(origin, "retire-outbox", 0)[0], 200)
 
             lookup = dict(plan=plan, version=len(pages), digest=digest, expectedGroup=group)
@@ -343,12 +371,25 @@ def run(binary, with_restore=False, with_saga_group=False, with_frozen_saga_grou
                     expect(cut(importer, "activate-outbox", len(pages)), (409, b"CONFLICT"))
                     expect(call(importer, path, dict(input, expectedGroup="0" * 64)), (409, b"CONFLICT"))
                     expect(target("SELECT writable FROM nd_outbox_writer;"), "f")
+                target("ALTER VIEW nd_outbox_continuation_state_v1 RENAME TO missing_state;")
+                expect(call(importer, path, input), (409, b"CONFLICT"))
+                target("ALTER VIEW missing_state RENAME TO nd_outbox_continuation_state_v1;")
+                target("INSERT INTO fixture_bad_install VALUES (true);")
+                expect(call(importer, path, input), (409, b"CONFLICT"))
+                expect(target("""
+                    SELECT writable,(SELECT count(*) FROM fixture_continuation_workflow),
+                        (SELECT count(*) FROM fixture_continuation_effect),(SELECT count(*) FROM nd_outbox_continuation),
+                        (SELECT count(*) FROM nd_outbox_continuation_profile),(SELECT count(*) FROM nd_migration_activation)
+                    FROM nd_outbox_writer;
+                """), "f|0|0|0|0|0")
+                target("DELETE FROM fixture_bad_install;")
                 with unread_post(importer, path, json.dumps(input), auth):
                     receipt_id = wait_for(lambda: target("SELECT receipt_id FROM nd_migration_activation;"),
                                           bool, "Outbox activation committed without its reply")
                     kill(importer_proc)
                 importer_proc, importer = control(target_uri, target_binding, origin, peers)
                 expect(json.loads(ok(importer, path, input))["receiptId"], receipt_id)
+                expect(target(state), source(state))
 
             return retire, activation, activate
 
@@ -365,15 +406,34 @@ def run(binary, with_restore=False, with_saga_group=False, with_frozen_saga_grou
                 expect(target("SELECT cursor_pos FROM nd_migration_control WHERE resource_id=:'resource';",
                               resource=target_binding[0]), str(index))
                 expect(target("SELECT count(*) FROM nd_outbox_continuation_profile;"), "0")
-            if index == 0:
+            if "continuation" in record:
+                oversized = json.dumps([dict(record, state={"body": "x" * 4097})])
+                page_input = f"neton-outbox-page-v2:{page.get('after') or ''}:{page['last']}:{oversized}"
+                altered = dict(page, rows=oversized, digest=hashlib.sha256(page_input.encode()).hexdigest())
+                controls = "SELECT * FROM nd_migration_control ORDER BY resource_id,migration_id;"
+                before = target(controls)
+                expect(call(importer, path, dict(batch, page=altered)), (409, b"CONFLICT"))
+                expect(target(controls), before)
+                expect(target("""
+                    SELECT cursor_pos,manifest_version FROM nd_migration_control
+                    WHERE resource_id=:'resource' AND migration_id=:'migration';
+                """, resource=target_binding[0], migration=migration), f"{index}|{index}")
+                expect(target("SELECT count(*) FROM nd_outbox_continuation_import WHERE cursor=:'c';",
+                              c=page["last"]), "0")
+            if index == 0 or "continuation" in record:
                 with unread_post(importer, path, json.dumps(batch), auth):
                     wait_for(lambda: target("SELECT cursor_pos FROM nd_migration_control WHERE resource_id=:'resource';",
                                             resource=target_binding[0]),
-                             lambda cursor: cursor == "1", "first Outbox page committed without its reply")
+                             lambda cursor: cursor == str(index + 1), "Outbox page committed without its reply")
                     kill(importer_proc)
                 importer_proc, importer = control(target_uri, target_binding, origin, peers)
             receipt = json.loads(ok(importer, path, batch))
             expect(receipt["manifestVersion"], index + 1)
+            if "continuation" in record:
+                expect(json.loads(ok(importer, path, batch)), receipt)
+                expect(json.loads(target("SELECT item FROM nd_outbox_continuation_import WHERE cursor=:'c';",
+                                         c=page["last"])), record)
+                expect(target(state), "")
             return importer_proc, importer
 
         if with_frozen_saga_group:

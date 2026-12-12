@@ -80,11 +80,20 @@ internal object OutboxContinuationTransfer {
         "source" to move.sourceResource, "source_epoch" to move.sourceEpoch, "target_epoch" to move.targetEpoch,
         "incarnation" to move.targetIncarnation)).single().boolean("pristine")
 
-    private const val liveTail = """
-        SELECT ('t:'||parent_operation_id::text) COLLATE "C" AS cursor,jsonb_build_object('continuation',to_jsonb(c)) AS item
-        FROM nd_outbox_continuation c
+    private const val STATE = "public.nd_outbox_continuation_state_v1"
+    private const val MAX_STATE_BYTES = 4096
+
+    private suspend fun projectsState(db: DbContext) = db.fetchAll("""
+        SELECT to_regclass('$STATE') IS NOT NULL AS enabled
+    """.trimIndent()).single().boolean("enabled")
+
+    private fun liveTail(project: Boolean) = """
+        SELECT ('t:'||c.parent_operation_id::text) COLLATE "C" AS cursor,jsonb_build_object('continuation',to_jsonb(c))
+            ${if (project) "||jsonb_build_object('state',s.state)" else ""} AS item
+        FROM nd_outbox_continuation c ${if (project) "JOIN $STATE s USING(parent_operation_id)" else ""}
         UNION ALL SELECT 'z:profile' COLLATE "C",jsonb_build_object('profile',jsonb_build_object(
             'physical_limit',p.physical_limit,'continuation_reserve',p.continuation_reserve,'offer_id',m.offer_id))
+            ${if (project) "||jsonb_build_object('state_version',1)" else ""}
         FROM nd_outbox_continuation_profile p JOIN nd_outbox_continuation_move m
           ON m.side='SOURCE' AND (p.resource_id,p.generation)=(m.source_resource,m.source_epoch)
     """
@@ -104,7 +113,15 @@ internal object OutboxContinuationTransfer {
             SELECT 1 FROM nd_outbox_continuation_profile p JOIN nd_outbox_writer w
               ON (p.resource_id,p.generation)=(w.resource_id,w.generation)
         """.trimIndent()).any()) throw MigrationBatchConflict()
-        return View(liveTail, false)
+        val project = projectsState(db)
+        if (project && db.fetchAll("""
+            SELECT 1 FROM nd_outbox_continuation c FULL JOIN $STATE s USING(parent_operation_id)
+            GROUP BY c.parent_operation_id
+            HAVING c.parent_operation_id IS NULL OR count(*)<>1 OR count(s.parent_operation_id)<>1
+                OR bool_and(jsonb_typeof(s.state)='object' AND octet_length(s.state::text)<=$MAX_STATE_BYTES) IS NOT TRUE
+            LIMIT 1
+        """.trimIndent()).isNotEmpty()) throw MigrationBatchConflict()
+        return View(liveTail(project), false)
     }
 
     fun cursor(row: JsonObject): String? = when {
@@ -124,20 +141,29 @@ internal object OutboxContinuationTransfer {
         if (last == PROFILE || total + rows.size > MAX_TAIL ||
             cursors.first() <= last || !cursors.zipWithNext().all { (a, b) -> a < b })
             throw MigrationBatchConflict()
-        rows.forEach { validateWire(it, target.offerId) }
-        val count = db.execute("""
-            INSERT INTO nd_outbox_continuation_import(cursor,item)
-            SELECT CASE WHEN jsonb_exists(item,'profile') THEN 'z:profile'
-                   ELSE 't:'||(item->'continuation'->>'parent_operation_id') END,item
-            FROM jsonb_array_elements(CAST(CAST(:rows AS text) AS jsonb)) entries(item)
-        """.trimIndent(), mapOf("rows" to JsonArray(rows).toString()))
-        if (count != rows.size.toLong()) throw MigrationBatchConflict()
+        val project = projectsState(db)
+        rows.forEach { validateWire(it, target.offerId, project) }
+        val exact = db.fetchAll("""
+            WITH expected AS (
+                SELECT CASE WHEN jsonb_exists(item,'profile') THEN 'z:profile'
+                       ELSE 't:'||(item->'continuation'->>'parent_operation_id') END AS cursor,item
+                FROM jsonb_array_elements(CAST(CAST(:rows AS text) AS jsonb)) entries(item)
+            ), saved AS (
+                INSERT INTO nd_outbox_continuation_import(cursor,item)
+                SELECT cursor,item FROM expected
+                WHERE NOT jsonb_exists(item,'state') OR octet_length((item->'state')::text)<=$MAX_STATE_BYTES
+                RETURNING cursor,item
+            )
+            SELECT NOT EXISTS (TABLE expected EXCEPT ALL TABLE saved) AS exact
+        """.trimIndent(), mapOf("rows" to JsonArray(rows).toString())).single().boolean("exact")
+        if (!exact) throw MigrationBatchConflict()
     }
 
-    private fun validateWire(row: JsonObject, offerId: String) {
-        if (row.size != 1) throw MigrationBatchConflict()
-        val entry = row.values.single() as? JsonObject ?: throw MigrationBatchConflict()
+    private fun validateWire(row: JsonObject, offerId: String, project: Boolean) {
+        if (row.size != (if (project) 2 else 1)) throw MigrationBatchConflict()
         if ("profile" in row) {
+            if (project && row["state_version"] != JsonPrimitive(1)) throw MigrationBatchConflict()
+            val entry = row["profile"] as? JsonObject ?: throw MigrationBatchConflict()
             if (entry.keys != setOf("physical_limit", "continuation_reserve", "offer_id") ||
                 entry["offer_id"] != JsonPrimitive(offerId)) throw MigrationBatchConflict()
             fun limit(key: String): Int {
@@ -148,6 +174,8 @@ internal object OutboxContinuationTransfer {
             if (limit("physical_limit") !in 2..MAX_OUTBOX_SUBMISSIONS.toInt() ||
                 limit("continuation_reserve") !in 1..<limit("physical_limit")) throw MigrationBatchConflict()
         } else {
+            if (project && row["state"] !is JsonObject) throw MigrationBatchConflict()
+            val entry = row["continuation"] as? JsonObject ?: throw MigrationBatchConflict()
             if (entry.keys != setOf("parent_operation_id", "namespace", "tenant", "caller_scope",
                     "child_key", "child_digest", "child_operation_id")) throw MigrationBatchConflict()
             for ((key, field) in entry) {
@@ -217,6 +245,12 @@ internal object OutboxContinuationTransfer {
             throw MigrationBatchConflict()
         val (last, total) = checkpoint(db)
         if (last != PROFILE) throw MigrationBatchConflict()
+        val project = projectsState(db)
+        val marked = db.fetchAll("""
+            SELECT coalesce(item->'state_version'='1'::jsonb,false) AS marked
+            FROM nd_outbox_continuation_import WHERE cursor='z:profile'
+        """.trimIndent()).single().boolean("marked")
+        if (project != marked) throw MigrationBatchConflict()
         if (db.execute("""
             INSERT INTO nd_outbox_continuation_profile(resource_id,generation,physical_limit,continuation_reserve)
             SELECT :resource,:epoch,(item->'profile'->>'physical_limit')::int,(item->'profile'->>'continuation_reserve')::int
@@ -228,5 +262,26 @@ internal object OutboxContinuationTransfer {
             SELECT (jsonb_populate_record(NULL::nd_outbox_continuation,item->'continuation')).*
             FROM nd_outbox_continuation_import WHERE cursor LIKE 't:%'
         """.trimIndent()) != total - 1L) throw MigrationBatchConflict()
+        if (project) installState(db, total - 1L)
+    }
+
+    // Only the pre-provisioned application view can install state. Never execute identifiers from a page.
+    private suspend fun installState(db: DbContext, expected: Long) {
+        val snapshot = """
+            SELECT (item->'continuation'->>'parent_operation_id')::uuid AS parent_operation_id,item->'state' AS state
+            FROM nd_outbox_continuation_import WHERE cursor LIKE 't:%'
+        """
+        if (db.fetchAll("SELECT 1 FROM $STATE LIMIT 1").isNotEmpty()) throw MigrationBatchConflict()
+        if (db.execute("""
+            INSERT INTO $STATE(parent_operation_id,state)
+            SELECT parent_operation_id,state FROM ($snapshot) rows
+            WHERE jsonb_typeof(state)='object' AND octet_length(state::text)<=$MAX_STATE_BYTES
+            ORDER BY parent_operation_id
+        """.trimIndent()) != expected) throw MigrationBatchConflict()
+        if (db.fetchAll("""
+            WITH original AS ($snapshot), installed AS (SELECT parent_operation_id,state FROM $STATE)
+            (TABLE original EXCEPT ALL TABLE installed) UNION ALL (TABLE installed EXCEPT ALL TABLE original)
+            LIMIT 1
+        """.trimIndent()).isNotEmpty()) throw MigrationBatchConflict()
     }
 }
