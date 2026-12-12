@@ -1,8 +1,8 @@
 """Real Neton HTTP / PostgreSQL: automatic relay through lost, mismatched, and valid durable receipts."""
 
+import argparse
 import json
 import secrets
-import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -10,7 +10,8 @@ from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from durable_dc03 import database, expect, request, start, stop
+from durable_dc03 import _hold_fixture_lock, database, expect, request, start, stop
+from durable_outbox_copy import wait_for
 
 
 def run(binary):
@@ -280,7 +281,143 @@ def recover_saturated_outage(binary):
         print("DC-11 Outbox PASS: saturated outage, persisted jitter and restart cutoff, two concurrent sends, one effect per message")
 
 
+def recover_mixed_expiry(binary):
+    with ExitStack() as stack:
+        sender_uri, sql = stack.enter_context(database("outbox"))
+        receiver_uri, recv_sql = stack.enter_context(database("receiver"))
+        auth = secrets.token_hex(32)
+        _, receiver = start(stack, binary, "receiver", receiver_uri, auth)
+        _, submitter = start(stack, binary, "outbox", sender_uri, auth)
+        sql("UPDATE nd_outbox_writer SET dispatch_limit=1;")
+        short = int(sql("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint+20;"))
+
+        def submit(key, payload, deadline):
+            status, operation = request(submitter, "/outbox/submit", json.dumps(dict(
+                key=key, payload=payload, deadline=deadline, retentionDeadline=short + 3600)), auth)
+            expect(status, 200)
+            return operation.decode()
+
+        attempted = submit("mixed-attempted", "7", short)
+        committed_short, release_short, committed_live, release_live = (threading.Event() for _ in range(4))
+        seen = []
+        confirmed = {}
+        lock = threading.Lock()
+        live = {}
+
+        class Relay(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_POST(self):
+                expect(self.path, "/outbox/receive")
+                expect(self.headers["Authorization"], "Bearer " + auth)
+                wire = self.rfile.read(int(self.headers["Content-Length"]))
+                event = json.loads(wire)
+                operation = event["identity"]["invocationId"]
+                with lock:
+                    seen.append(operation)
+                # An expired or unexpected dispatch must not reach the receiver.
+                expect(operation in live or operation == attempted, True)
+                status, receipt = request(receiver, self.path, wire, auth)
+                expect(status, 200)
+                with lock:
+                    # Preserve the first wire/receipt, even if the regression sends it again.
+                    confirmed.setdefault(operation, (wire, receipt))
+                if operation == attempted:
+                    committed_short.set()
+                    assert release_short.wait(10), "short-deadline ACK barrier was not released"
+                    return  # Never acknowledge the already-committed business effect.
+                committed_live.set()
+                assert release_live.wait(10), "live ACK barrier was not released"
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(receipt)))
+                self.end_headers()
+                self.wfile.write(receipt)
+
+        relay = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), Relay))
+        thread = threading.Thread(target=relay.serve_forever, daemon=True)
+        thread.start()
+        stack.callback(thread.join, 5)
+        stack.callback(relay.shutdown)
+        stack.callback(release_short.set)
+        stack.callback(release_live.set)
+        old_worker, _ = start(stack, binary, "outbox", sender_uri, auth, relay.server_port)
+        assert committed_short.wait(6), "short-deadline delivery did not commit on the receiver"
+        old_worker.kill()
+        old_worker.wait(timeout=5)
+        release_short.set()
+        short_wire, short_receipt = confirmed[attempted]
+        original = json.loads(short_receipt)
+        expect(recv_sql("SELECT balance,applies FROM ledger;"), "7|1")
+        expect(recv_sql("SELECT receipt_id::text FROM nd_dc03_inbox;"), original["receiptId"])
+        expect(sql("""
+            SELECT delivery_state,attempts,receipt_id IS NULL FROM nd_outbox WHERE operation_id=:'id';
+        """, id=attempted), "LEASED|1|t")
+
+        # Only submit through real HTTP; don't edit deadlines or synthesize attempts.
+        unsent = [submit(f"mixed-unsent-{i}", "3", short) for i in range(65)]
+        for payload in ("11", "13"):
+            live[submit(f"mixed-live-{payload}", payload, short + 600)] = payload
+        expect(sql("SELECT count(*) FROM nd_outbox WHERE delivery_state='READY' AND attempts=0;"), "67")
+        sql("SELECT pg_sleep_until(to_timestamp(:'deadline'::bigint)+interval '1 millisecond');", deadline=short)
+        expect(sql("""
+            SELECT count(*) FILTER (WHERE accept_until<=extract(epoch FROM clock_timestamp())),
+                   count(*) FILTER (WHERE accept_until>extract(epoch FROM clock_timestamp()))
+            FROM nd_outbox;
+        """), "66|2")
+
+        # Keep an older expired row locked across both live sends. One worker makes its first
+        # sweep observable while the first healthy receipt is held at the relay.
+        locked = unsent[0]
+        with _hold_fixture_lock(sql, f"SELECT pg_backend_pid() FROM nd_outbox WHERE operation_id='{locked}' FOR UPDATE;",
+                                "expired Outbox head"):
+            try:
+                restarted, _ = start(stack, binary, "outbox", sender_uri, auth, relay.server_port)
+                assert committed_live.wait(6), "expired rows blocked the first live delivery"
+                expect(sql("""
+                    SELECT count(*) FILTER (WHERE delivery_state='QUARANTINED'),
+                           count(*) FILTER (WHERE delivery_state<>'QUARANTINED')
+                    FROM nd_outbox WHERE accept_until=:'deadline';
+                """, deadline=short), "64|2")
+                expect(recv_sql("SELECT applies FROM ledger;"), "2")
+            finally:
+                release_live.set()
+            wait_for(lambda: sql("""
+                SELECT count(*) FROM nd_outbox WHERE accept_until>:'deadline'
+                  AND delivery_state='HANDED_OFF' AND receipt_id IS NOT NULL;
+            """, deadline=short), lambda count: count == "2", "both live deliveries did not confirm while expired head was locked")
+            expect(sql("SELECT delivery_state,attempts FROM nd_outbox WHERE operation_id=:'id';", id=locked), "READY|0")
+        wait_for(lambda: sql("""
+            SELECT count(*) FROM nd_outbox WHERE accept_until=:'deadline' AND delivery_state='QUARANTINED';
+        """, deadline=short), lambda count: count == "66", "expired backlog did not drain after releasing the lock")
+        expect(sql("""
+            SELECT attempts,last_outcome,receipt_id IS NULL,lease_token IS NULL,count(*) FROM nd_outbox
+            WHERE accept_until=:'deadline' GROUP BY 1,2,3,4 ORDER BY attempts;
+        """, deadline=short), "0|EXPIRED_UNSENT|t|t|65\n1|UNCONFIRMED|t|t|1")
+        expect(sql("""
+            SELECT count(*) FROM nd_outbox WHERE accept_until>:'deadline'
+                AND delivery_state='HANDED_OFF' AND attempts=1 AND receipt_id IS NOT NULL;
+        """, deadline=short), "2")
+        expect(restarted.poll(), None)
+        with lock:
+            expect(seen[0], attempted)
+            expect(sorted(seen[1:]), sorted(live))
+        expect(request(receiver, "/outbox/lookup", short_wire, auth), (200, short_receipt))
+        expect(recv_sql("SELECT balance,applies FROM ledger;"), "31|3")
+        expect(recv_sql("SELECT count(*) FROM nd_dc03_inbox;"), "3")
+        expect(sql("SELECT delivery_state,attempts,receipt_id IS NULL FROM nd_outbox WHERE operation_id=:'id';",
+                   id=attempted), "QUARANTINED|1|t")
+        print("DC-11 mixed backlog PASS: 64-row sweep, both live sends past locked expiry, original receipt recovered without resend")
+
+
 if __name__ == "__main__":
-    binary = Path(sys.argv[1]).resolve(strict=True)
-    run(binary)
-    recover_saturated_outage(binary)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("--mixed-expiry-only", action="store_true")
+    args = parser.parse_args()
+    binary = args.binary.resolve(strict=True)
+    if not args.mixed_expiry_only:
+        run(binary)
+        recover_saturated_outage(binary)
+    recover_mixed_expiry(binary)

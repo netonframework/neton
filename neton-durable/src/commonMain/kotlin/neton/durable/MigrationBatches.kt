@@ -93,7 +93,18 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
      * must preserve external keys and must not perform external I/O. A replay never invokes [apply].
      */
     suspend fun commit(authority: MigrationAuthority, batch: MigrationBatch, attempt: List<MigrationPayloadBinding>,
-        records: List<MigrationSourceRecord>, apply: suspend DbContext.(List<MigrationRecordMapping>) -> Unit): MigrationBatchReceipt {
+        records: List<MigrationSourceRecord>, apply: suspend DbContext.(List<MigrationRecordMapping>) -> Unit): MigrationBatchReceipt =
+        commit(authority, batch, attempt, records, emptyMap(), apply)
+
+    internal suspend fun commitPayloadCopy(authority: MigrationAuthority, batch: MigrationBatch, binding: MigrationPayloadBinding,
+        records: List<MigrationSourceRecord>, retainUntilEpochMillis: Long?,
+        apply: suspend DbContext.(List<MigrationRecordMapping>) -> Unit): MigrationBatchReceipt =
+        commit(authority, batch, listOf(binding), records,
+            retainUntilEpochMillis?.let { mapOf(binding.slot to it) }.orEmpty(), apply)
+
+    private suspend fun commit(authority: MigrationAuthority, batch: MigrationBatch, attempt: List<MigrationPayloadBinding>,
+        records: List<MigrationSourceRecord>, retainUntil: Map<String, Long>,
+        apply: suspend DbContext.(List<MigrationRecordMapping>) -> Unit): MigrationBatchReceipt {
         require(batch.id.length in 1..128 && hash(batch.requestDigest))
         require(batch.cursor >= 0 && batch.nextCursor > batch.cursor && batch.expectedVersion in 0..<Long.MAX_VALUE)
         return controlled(authority) { control ->
@@ -129,7 +140,8 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
             """.trimIndent(), query + mapOf("digest" to batch.requestDigest, "before" to batch.cursor, "after" to batch.nextCursor,
                 "version" to version)).single().string("receipt")
             // Catalog collectors also lock the payload row; acquire multiple keys in a stable order.
-            val bindings = attempt.sortedBy { it.objectKey }.map { bindPayload(query, receipt, it) }.sortedBy { it.slot }
+            val bindings = attempt.sortedBy { it.objectKey }
+                .map { bindPayload(query, receipt, it, retainUntil[it.slot]) }.sortedBy { it.slot }
             val mappings = records.map { mapSource(query, it) }
             apply(mappings)
             check(execute("""
@@ -141,7 +153,7 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
     }
 
     private suspend fun DbContext.bindPayload(query: Map<String, String>, receipt: String,
-        binding: MigrationPayloadBinding): MigrationPayloadBinding {
+        binding: MigrationPayloadBinding, retainUntilEpochMillis: Long?): MigrationPayloadBinding {
         require(binding.slot.length in 1..128 && binding.tenant.length in 1..128 &&
             uuid.matches(binding.objectKey) && hash(binding.digest) && binding.sizeBytes >= 0)
         val key = mapOf("tenant" to binding.tenant, "key" to binding.objectKey)
@@ -157,6 +169,11 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
             ON CONFLICT (object_key) DO NOTHING
         """.trimIndent(), query + key + mapOf("slot" to binding.slot, "digest" to binding.digest, "size" to binding.sizeBytes)) != 1L ||
             !PayloadCatalog(this, binding.tenant).attach(binding.objectKey, "neton-migration:$receipt")) throw MigrationBatchConflict()
+        if (retainUntilEpochMillis != null) check(execute("""
+            UPDATE nd_payload SET retain_until=GREATEST(retain_until,
+                TIMESTAMPTZ 'epoch' + CAST(CAST(:retain_ms AS bigint) || ' milliseconds' AS interval))
+            WHERE tenant=:tenant AND object_key=CAST(:key AS uuid)
+        """.trimIndent(), key + ("retain_ms" to retainUntilEpochMillis)) == 1L)
         return binding
     }
 

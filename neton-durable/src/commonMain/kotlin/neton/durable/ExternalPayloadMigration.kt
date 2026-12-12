@@ -6,6 +6,16 @@ import neton.database.api.DbContext
 /** Authorized source identity and immutable byte metadata from the migration manifest. */
 data class MigrationPayloadSource(
     val slot: String, val objectKey: String, val owner: String, val digest: String, val sizeBytes: Long,
+    val external: MigrationExternalSource? = null,
+)
+
+enum class MigrationExternalProfile { OWNER_DIRECT, BROKER_MULTIPART }
+
+/** Catalog facts pinned by the trusted manifest, not evidence supplied by the uploader. */
+data class MigrationExternalSource(
+    val profile: MigrationExternalProfile,
+    val retainUntilEpochMillis: Long,
+    val multipartStore: String? = null,
 )
 
 class MigrationPayloadCopyRejected internal constructor(reason: String) : IllegalStateException(reason)
@@ -49,7 +59,7 @@ class ExternalPayloadMigration(
         val upload = target.begin(60_000, 60_000, managed = true)
         val bytes = try {
             if (upload.key == payload.objectKey) throw MigrationPayloadCopyRejected("Target key is not independent")
-            source.readLeased(payload.objectKey, payload.owner, readerToken, 8_000, 8_000) { key, digest, lease ->
+            source.readMigrationLeased(payload, readerToken) { key, digest, lease ->
                 if (digest != payload.digest) throw MigrationPayloadCopyRejected("Source catalog digest mismatch")
                 lease.checkLive()
                 readSource(key, size, lease).also {
@@ -101,7 +111,8 @@ class ExternalPayloadMigration(
     private suspend fun commitPrepared(authority: MigrationAuthority, batch: MigrationBatch, prepared: Prepared,
         records: List<MigrationSourceRecord>,
         apply: suspend DbContext.(MigrationPayloadBinding, List<MigrationRecordMapping>) -> Unit,
-    ): MigrationBatchReceipt = batches.commit(authority, batch, listOf(prepared.binding), records) { mappings ->
+    ): MigrationBatchReceipt = batches.commitPayloadCopy(authority, batch, prepared.binding, records,
+        prepared.source.external?.retainUntilEpochMillis) { mappings ->
         apply(prepared.binding, mappings)
     }
 
@@ -195,6 +206,12 @@ class ExternalPayloadMigration(
             field(source.owner)
             field(source.digest)
             field(source.sizeBytes.toString())
+            source.external?.let {
+                field("neton-owner-bound-external-source-v1")
+                field(it.profile.name)
+                field(it.retainUntilEpochMillis.toString())
+                field(it.multipartStore.orEmpty())
+            }
             for (record in records) {
                 val id = record.identity
                 for (value in listOf(id.resource, id.table, id.key, id.consumer, record.externalIdempotencyKey)) {
@@ -210,6 +227,14 @@ class ExternalPayloadMigration(
     private fun validate(payload: MigrationPayloadSource) {
         require(payload.slot.length in 1..128 && payload.owner.length in 1..256 &&
             uuid.matches(payload.objectKey) && hash(payload.digest) && payload.sizeBytes in 0..1_048_576L)
+        payload.external?.let {
+            require(it.retainUntilEpochMillis in 1..253_402_300_799_999L)
+            when (it.profile) {
+                MigrationExternalProfile.OWNER_DIRECT -> require(it.multipartStore == null)
+                MigrationExternalProfile.BROKER_MULTIPART -> require(it.multipartStore != null &&
+                    it.multipartStore.length in 1..128 && '\u0000' !in it.multipartStore)
+            }
+        }
     }
 
     private fun hash(value: String) = value.length == 64 && value.all { it in '0'..'9' || it in 'a'..'f' }

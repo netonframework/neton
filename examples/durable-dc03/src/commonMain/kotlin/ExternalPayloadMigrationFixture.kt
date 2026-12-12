@@ -7,21 +7,27 @@ import neton.durable.MigrationAuthority
 import neton.durable.MigrationBatch
 import neton.durable.MigrationBatches
 import neton.durable.MigrationCutoverPlan
+import neton.durable.MigrationExternalProfile
+import neton.durable.MigrationExternalSource
 import neton.durable.MigrationGroupMember
 import neton.durable.MigrationPayloadCopyRejected
 import neton.durable.MigrationPayloadSource
 import neton.durable.PayloadCatalog
 import neton.durable.PayloadMigrationCutover
+import neton.durable.PayloadUpload
+import neton.durable.transaction
 import neton.http.client.HttpClient
 import neton.http.client.HttpClientMethod
 import neton.http.client.HttpClientRequest
 import neton.http.client.HttpClientStreamChunk
 import neton.storage.StorageOperator
 import neton.storage.WriteOptions
+import neton.storage.s3.S3MultipartStorage
 import kotlin.time.Duration.Companion.seconds
 
-internal class ExternalPayloadMigrationFixture(private val db: DbContext, sourceDb: DbContext, source: PayloadCatalog,
-    sourceStore: StorageOperator, private val targetStore: StorageOperator, client: HttpClient, jointDrain: Boolean,
+internal class ExternalPayloadMigrationFixture(private val db: DbContext, private val sourceDb: DbContext,
+    private val source: PayloadCatalog, private val sourceStore: StorageOperator, private val targetStore: StorageOperator,
+    client: HttpClient, jointDrain: Boolean,
     verifyExternalIsolation: suspend (MigrationGroupMember, String) -> Boolean) {
     private val target = PayloadCatalog(db, "migration-target")
     private val batches = MigrationBatches(db, "target")
@@ -106,13 +112,29 @@ internal class ExternalPayloadMigrationFixture(private val db: DbContext, source
             }
         }
         val fields = input.split('|')
+        if (operation == "prepare" && fields.first() == "multipart-source-attach") {
+            require(fields.size == 4)
+            val upload = PayloadUpload(fields[1], fields[2])
+            val broker = source.multipart(requireNotNull(sourceStore as? S3MultipartStorage))
+            if (!broker.stage("owner", upload, fields[3])) throw MigrationPayloadCopyRejectedForFixture()
+            val attached = sourceDb.transaction(broker) {
+                fetchAll("SELECT id FROM fixture_payload_owner WHERE id='owner' FOR UPDATE").isNotEmpty() &&
+                    broker.attach("owner", upload)
+            }
+            if (!attached) throw MigrationPayloadCopyRejectedForFixture()
+            return "ATTACHED"
+        }
         val authority = MigrationAuthority("plan", "a".repeat(64), fields[0])
         if (operation == "takeover") return batches.takeover(authority, 60_000).controllerToken
         // Copy without a reader token is an explicit receipt query, never a transfer attempt.
-        val recover = operation == "copy" && fields.size == 9
-        require(recover || fields.size == 10)
+        val external = fields.size in 12..13
+        val base = if (external) fields.size - 3 else fields.size
+        val recover = operation == "copy" && base == 9
+        require(recover || base == 10)
         val batch = MigrationBatch(fields[1], "b".repeat(64), fields[2].toLong(), fields[3].toLong(), fields[4].toLong())
-        val payload = MigrationPayloadSource("body", fields[5], fields[6], fields[7], fields[8].toLong())
+        val evidence = if (external) MigrationExternalSource(MigrationExternalProfile.valueOf(fields[base]),
+            fields[base + 1].toLong(), fields[base + 2].ifEmpty { null }) else null
+        val payload = MigrationPayloadSource("body", fields[5], fields[6], fields[7], fields[8].toLong(), external = evidence)
         if (recover) return Json.encodeToString(migration.recover(authority, batch, payload))
         if (operation == "copy") return Json.encodeToString(migration.copyOrRecover(authority, batch, payload, fields[9]) { binding, _ ->
             importPayload(batch, binding.objectKey)

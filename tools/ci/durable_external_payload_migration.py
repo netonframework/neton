@@ -58,7 +58,7 @@ def restore_quarantined_target(stack, archive, profile="inbox"):
     return restored, restored_sql
 
 
-def object_relay(stack, endpoint):
+def object_relay(stack, endpoint, observe=None):
     """Pause one signed request per verb before forwarding it unchanged to MinIO."""
     upstream = urlsplit(endpoint)
     armed = {}
@@ -72,6 +72,8 @@ def object_relay(stack, endpoint):
             body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
             with guard:
                 gate = armed.pop(self.command, None)
+                if observe is not None:
+                    observe(self.command, self.path)
             if gate is not None:
                 arrived, release, paths = gate
                 paths.append(self.path)
@@ -435,6 +437,183 @@ def run(binary):
         print("DC-21/DC-33/DC-51 PASS: a sealed pre-binding backup cannot delete the object now referenced by the original target")
 
 
+def run_external_evidence(binary):
+    with ExitStack() as stack:
+        workspace = Path(stack.enter_context(TemporaryDirectory()))
+        source_dir, target_dir = workspace / "source", workspace / "target"
+        source_dir.mkdir()
+        target_dir.mkdir()
+        source_store, target_store = Minio(stack, source_dir), Minio(stack, target_dir)
+        source, origin = stack.enter_context(database("migration"))
+        target, destination = stack.enter_context(database("migration"))
+        migrations = ROOT / "neton-durable/sql/postgresql"
+        for sql in (origin, destination):
+            sql((ROOT / "examples/durable-dc03/sql/payload.sql").read_text())
+            for name in ("V038__payload_external_upload_closure.sql", "V040__payload_multipart_fence.sql",
+                         "V041__payload_multipart_part_receipts.sql", "V042__payload_direct_owner.sql"):
+                sql((migrations / name).read_text())
+        origin("CREATE TABLE fixture_external_closure(tenant text, object_key uuid, token uuid);")
+        target_requests = []
+        endpoint, _ = object_relay(stack, f"http://127.0.0.1:{target_store.port}",
+                                   observe=lambda method, path: target_requests.append((method, path)))
+        auth = secrets.token_hex(32)
+
+        def boot():
+            access, secret = source_store.credentials
+            target_access, target_secret = target_store.credentials
+            return start(stack, binary, "payload", source, auth, payload=dict(
+                ENDPOINT=f"http://127.0.0.1:{source_store.port}", BUCKET="neton-payload-proof",
+                ACCESS=access, SECRET=secret, DIRECT="1", DIRECT_TENANT="local", MULTIPART="1",
+                TARGET_ENDPOINT=endpoint, TARGET_BUCKET="neton-payload-proof", TARGET_ACCESS=target_access,
+                TARGET_SECRET=target_secret, TARGET_DB=target))
+
+        process, port = boot()
+
+        def call(route, body=""):
+            return request(port, "/" + route, body, auth)
+
+        def ok(route, body=""):
+            status, raw = call(route, body)
+            expect(status, 200)
+            return raw.decode()
+
+        def horizon(key, extend=False):
+            if extend:
+                # Use a fractional millisecond and a deadline longer than the
+                # old 60-second target reservation to exercise ceiling and retention.
+                origin("""
+                    UPDATE nd_payload SET retain_until=date_trunc('milliseconds',clock_timestamp())
+                        + interval '5 minutes' + interval '701 microseconds' WHERE object_key=:'key';
+                """, key=key)
+            return int(origin("SELECT ceil(extract(epoch FROM retain_until)*1000)::bigint "
+                              "FROM nd_payload WHERE object_key=:'key';", key=key))
+
+        def copy(batch, version, key, content, *, owner="owner", evidence=None, recover=False):
+            fields = ["controller", batch, str(version), str(version), str(version + 1), key,
+                      owner, hashlib.sha256(content).hexdigest(), str(len(content))]
+            if not recover:
+                fields.append(str(uuid.uuid4()))
+            if evidence is not None:
+                profile, retain, store = evidence
+                fields.extend((profile, str(retain), store or ""))
+            return call("external-payload/copy", "|".join(fields))
+
+        def denied(*args, **kwargs):
+            before = len(target_requests)
+            expect(copy(*args, **kwargs), (409, b"REFUSED"))
+            expect(len(target_requests), before)
+
+        direct = ok("payload/direct-begin")
+        direct_key, direct_token = direct.split("|")
+        direct_body = source_store.body.read_bytes()
+        expect(ok("payload/direct-claim", direct), "CLAIMED")
+        source_store.aws("put-object", "--key", direct_key, "--body", str(source_store.body),
+                         "--if-none-match", "*", check=True)
+        denied("direct", 0, direct_key, direct_body, evidence=("OWNER_DIRECT", horizon(direct_key), None))
+        expect(call("payload/direct-close", direct), (409, b"REFUSED"))
+        stop(process)
+        expect(source_store.call("rotate"), "rotated")
+        rejected = source_store.aws("put-object", "--key", direct_key, "--body", str(source_store.body),
+                                    "--if-none-match", "*", creds=source_store.old)
+        assert rejected.returncode and "InvalidAccessKeyId" in rejected.stderr, rejected.stderr
+        source_store.aws("head-object", "--key", direct_key, check=True)
+        origin("INSERT INTO fixture_external_closure VALUES ('local',:'key',:'token');",
+               key=direct_key, token=direct_token)
+        process, port = boot()
+        expect(ok("payload/direct-close", direct), "CLOSED")
+        expect(ok("payload/direct-stage", direct), "STAGED")
+        denied("direct", 0, direct_key, direct_body, evidence=("OWNER_DIRECT", horizon(direct_key), None))
+        expect(ok("payload/direct-attach", direct), "ATTACHED")
+        direct_evidence = ("OWNER_DIRECT", horizon(direct_key, extend=True), None)
+
+        multipart = ok("payload/multipart-begin")
+        multipart_key, multipart_token = multipart.split("|")
+        part = "brokered-copy"
+        multipart_body = part.encode()
+        upload_id, store = origin("""
+            SELECT multipart_id,multipart_store FROM nd_payload WHERE object_key=:'key';
+        """, key=multipart_key).split("|")
+        etag = ok("payload/multipart-part", f"{multipart}|{part}")
+        expect(ok("payload/multipart-complete", f"{multipart}|{etag}"), "COMPLETED")
+        # Closing the storage upload does not by itself establish bytes or an owner reference.
+        denied("multipart", 0, multipart_key, multipart_body,
+               evidence=("BROKER_MULTIPART", horizon(multipart_key), store))
+        expect(ok("external-payload/prepare",
+                  f"multipart-source-attach|{multipart}|{hashlib.sha256(multipart_body).hexdigest()}"), "ATTACHED")
+        multipart_evidence = ("BROKER_MULTIPART", horizon(multipart_key, extend=True), store)
+        expect(origin("SELECT multipart_step,multipart_owner FROM nd_payload WHERE object_key=:'key';",
+                      key=multipart_key), "VERIFIED|owner")
+        expect(origin("SELECT direct_owner FROM nd_payload WHERE object_key=:'key';", key=direct_key), "owner")
+        gone = source_store.aws("list-parts", "--key", multipart_key, "--upload-id", upload_id)
+        assert gone.returncode and "NoSuchUpload" in gone.stderr, gone.stderr
+
+        cases = (("direct", 0, direct_key, direct_token, direct_body, direct_evidence),
+                 ("multipart", 1, multipart_key, multipart_token, multipart_body, multipart_evidence))
+
+        def wrong_evidence(evidence):
+            profile, retain, store = evidence
+            return (profile, retain - 1, store), (profile, retain + 1, store)
+
+        receipts = {}
+        for kind, version, key, source_token, content, evidence in cases:
+            expect(origin("SELECT state,upload_phase FROM nd_payload WHERE object_key=:'key';", key=key),
+                   "LIVE|EXTERNAL_CLOSED")
+            expect(origin("SELECT owner FROM nd_payload_ref WHERE object_key=:'key';", key=key), "owner")
+            denied(kind, version, key, content, evidence=None)
+            denied(kind, version, key, content, owner="wrong", evidence=evidence)
+            for wrong in wrong_evidence(evidence):
+                denied(kind, version, key, content, evidence=wrong)
+            alt_profile = multipart_evidence[0] if kind == "direct" else direct_evidence[0]
+            denied(kind, version, key, content,
+                   evidence=(alt_profile, evidence[1], store if kind == "direct" else None))
+            if kind == "multipart":
+                denied(kind, version, key, content, evidence=(evidence[0], evidence[1], "wrong-store"))
+            expect(destination("SELECT cursor_pos,manifest_version FROM nd_migration_control;"), f"{version}|{version}")
+            before_puts = sum(method == "PUT" for method, _ in target_requests)
+            status, raw = copy(kind, version, key, content, evidence=evidence)
+            expect(status, 200)
+            expect(sum(method == "PUT" for method, _ in target_requests), before_puts + 1)
+            result = json.loads(raw)
+            binding, = result["bindings"]
+            copied = binding["objectKey"]
+            assert copied != key, binding
+            expect((binding["digest"], binding["sizeBytes"]), (hashlib.sha256(content).hexdigest(), len(content)))
+            target_store.aws("get-object", "--key", copied, str(target_dir / kind), check=True)
+            expect((target_dir / kind).read_bytes(), content)
+            expect(source_store.call("exists", key), "present")
+            expect(source_store.call("exists", copied), "missing")
+            expect(target_store.call("exists", key), "missing")
+            expect(destination("""
+                SELECT state,upload_phase,retain_until>=to_timestamp(CAST(:'horizon' AS numeric)/1000),
+                  upload_token::text<>:'token',direct_owner IS NULL,multipart_owner IS NULL,
+                  multipart_id IS NULL,multipart_store IS NULL
+                FROM nd_payload WHERE object_key=:'key';
+            """, horizon=evidence[1], token=source_token, key=copied), "LIVE|SETTLED|t|t|t|t|t|t")
+            expect(destination("SELECT owner FROM nd_payload_ref WHERE object_key=:'key';", key=copied),
+                   "neton-migration:" + result["receiptId"])
+            receipts[kind] = raw
+
+        stop(process)
+        _, port = boot()
+        with hold_table(origin, "payload_read_gate"), hold_table(destination, "payload_renew_gate"):
+            before = len(target_requests)
+            for kind, version, key, _, content, evidence in cases:
+                expect(copy(kind, version, key, content, evidence=evidence, recover=True), (200, receipts[kind]))
+                expect(copy(kind, version, key, content, evidence=evidence), (200, receipts[kind]))
+                denied(kind, version, key, content, owner="wrong", evidence=evidence)
+                denied(kind, version, key, content)
+                for wrong in wrong_evidence(evidence):
+                    denied(kind, version, key, content, evidence=wrong, recover=True)
+                if kind == "multipart":
+                    denied(kind, version, key, content, evidence=(evidence[0], evidence[1], "wrong-store"))
+            expect(len(target_requests), before)
+        expect(destination("SELECT cursor_pos,manifest_version,phase FROM nd_migration_control;"), "2|2|FROZEN")
+        expect(destination("SELECT count(*) FROM nd_migration_batch_payload;"), "2")
+        expect(destination("SELECT count(*) FROM nd_payload WHERE tenant='migration-target';"), "2")
+        expect(destination("SELECT count(*) FROM nd_migration_activation;"), "0")
+        print("DC-51 external source evidence PASS: direct and multipart copied once; original proof and retention pinned")
+
+
 def run_upload_restore(binary):
     with ExitStack() as stack:
         work = Path(stack.enter_context(TemporaryDirectory()))
@@ -658,7 +837,11 @@ def run_direct_http_closure(binary):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
-    binary = parser.parse_args().binary.resolve(strict=True)
-    run(binary)
-    run_upload_restore(binary)
-    run_direct_http_closure(binary)
+    parser.add_argument("--external-evidence-only", action="store_true")
+    args = parser.parse_args()
+    binary = args.binary.resolve(strict=True)
+    if not args.external_evidence_only:
+        run(binary)
+        run_upload_restore(binary)
+        run_direct_http_closure(binary)
+    run_external_evidence(binary)

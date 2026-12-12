@@ -536,8 +536,13 @@ class PayloadCatalog private constructor(
             getVerified(key, digest, lease::renew)
         }
 
+    internal suspend fun <T : Any> readMigrationLeased(source: MigrationPayloadSource, readerToken: String,
+        getVerified: suspend (key: String, digest: String, lease: PayloadReadLease) -> T): T? =
+        readLeased(source.objectKey, source.owner, readerToken, 8_000, 8_000, migrationSource = source, getVerified = getVerified)
+
     internal suspend fun <T : Any> readLeased(objectKey: String, owner: String, readerToken: String, leaseMillis: Long,
-        hardMillis: Long, getVerified: suspend (key: String, digest: String, lease: PayloadReadLease) -> T): T? {
+        hardMillis: Long, migrationSource: MigrationPayloadSource? = null,
+        getVerified: suspend (key: String, digest: String, lease: PayloadReadLease) -> T): T? {
         outsideTransaction()
         require(leaseMillis in 1..30_000 && hardMillis in leaseMillis..120_000)
         val started = TimeSource.Monotonic.markNow()
@@ -545,8 +550,9 @@ class PayloadCatalog private constructor(
         val digest = storageTransaction {
             execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
             if (ioDrain?.admit(this) == false) return@storageTransaction null
-            val row = lock(objectKey) ?: return@storageTransaction null
+            val row = lock(objectKey, migrationSource != null) ?: return@storageTransaction null
             if (row.string("state") != "LIVE") return@storageTransaction null
+            if (migrationSource != null && !row.matchesMigrationSource(migrationSource)) return@storageTransaction null
             if (!hasReference(objectKey, owner)) return@storageTransaction null
             row.requireHealthy()
             if (!reserveReader(params, leaseMillis, hardMillis, null)) return@storageTransaction null
@@ -801,13 +807,31 @@ class PayloadCatalog private constructor(
 
     private fun key(objectKey: String) = mapOf("tenant" to tenant, "key" to objectKey)
 
-    private suspend fun lock(objectKey: String): Row? = db.fetchAll(
+    private suspend fun lock(objectKey: String, migrationRead: Boolean = false): Row? = db.fetchAll(
         """SELECT state,digest,upload_phase,integrity_problem,cleanup_final::int::bigint AS finalized,
             to_jsonb(nd_payload)->>'multipart_owner' AS multipart_owner,
             $directOwner AS direct_owner,
-            to_jsonb(nd_payload)->>'multipart_store' AS multipart_store FROM nd_payload
+            to_jsonb(nd_payload)->>'multipart_store' AS multipart_store
+            ${if (migrationRead) """,to_jsonb(nd_payload)->>'multipart_step' AS multipart_step,
+                 CASE WHEN isfinite(retain_until) THEN ceil(extract(epoch FROM retain_until)*1000)::bigint
+                    END AS retain_ms""" else ""}
+            FROM nd_payload
             WHERE $predicate AND $migrationRestoreOpen FOR UPDATE""",
         key(objectKey)).singleOrNull()
+
+    private fun Row.matchesMigrationSource(source: MigrationPayloadSource): Boolean {
+        if (string("digest") != source.digest) return false
+        val phase = string("upload_phase")
+        val directOwner = stringOrNull("direct_owner")
+        val multipartOwner = stringOrNull("multipart_owner")
+        val proof = source.external ?: return phase == "SETTLED" && directOwner == null && multipartOwner == null
+        if (phase != "EXTERNAL_CLOSED" || longOrNull("retain_ms") != proof.retainUntilEpochMillis) return false
+        return when (proof.profile) {
+            MigrationExternalProfile.OWNER_DIRECT -> directOwner == source.owner && multipartOwner == null
+            MigrationExternalProfile.BROKER_MULTIPART -> directOwner == null && multipartOwner == source.owner &&
+                stringOrNull("multipart_store") == proof.multipartStore && stringOrNull("multipart_step") == "VERIFIED"
+        }
+    }
 
     private fun Row.integrityProblem(): PayloadIntegrityProblem? = stringOrNull("integrity_problem")?.let(PayloadIntegrityProblem::valueOf)
 
