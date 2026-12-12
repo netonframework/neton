@@ -207,9 +207,9 @@ class DurableClient(
     }
 
     private suspend fun appendFresh(submission: Submission, reservedId: String? = null): String {
-        // One statement even if business code catches a rejection inside the outer transaction.
+        // Distinguish no admission from a key whose envelope was suppressed by a trigger.
         val trace = currentHttpTrace()
-        return db.fetchAll("""
+        val row = db.fetchAll("""
             WITH admitted AS (
                 INSERT INTO nd_submission(namespace, tenant, caller_scope, submission_key, request_digest, retention_until, operation_id)
                 SELECT :ns, :tenant, :caller, :key, $OUTBOX_SUBMISSION_DIGEST, :retain,
@@ -218,14 +218,17 @@ class DurableClient(
                 WHERE :accept > t.now AND :retain <= t.now + 2592000
                     AND (SELECT count(*) FROM nd_submission) < $MAX_OUTBOX_SUBMISSIONS
                 RETURNING operation_id, namespace, tenant, caller_scope
+            ), published AS (
+                INSERT INTO nd_outbox(namespace, tenant, caller_scope, operation_id, destination, target_id, subscription_version,
+                                      operation_type, schema_version, kind, reply_mode, payload, accept_until, execute_until,
+                                      delivery_trace_id, delivery_parent_span_id)
+                SELECT namespace, tenant, caller_scope, operation_id, :destination, :target, :subscription,
+                       :operation, :schema, 'EVENT', 'NONE', :payload, :accept, :execute,
+                       CAST(:trace AS text), CAST(:parent AS text)
+                FROM admitted RETURNING operation_id, namespace, tenant, caller_scope
             )
-            INSERT INTO nd_outbox(namespace, tenant, caller_scope, operation_id, destination, target_id, subscription_version,
-                                  operation_type, schema_version, kind, reply_mode, payload, accept_until, execute_until,
-                                  delivery_trace_id, delivery_parent_span_id)
-            SELECT namespace, tenant, caller_scope, operation_id, :destination, :target, :subscription,
-                   :operation, :schema, 'EVENT', 'NONE', :payload, :accept, :execute,
-                   CAST(:trace AS text), CAST(:parent AS text)
-            FROM admitted RETURNING operation_id::text AS id
+            SELECT a.operation_id::text AS id, p.operation_id IS NOT NULL AS published
+            FROM admitted a LEFT JOIN published p USING (operation_id, namespace, tenant, caller_scope)
         """.trimIndent(), keyArgs(submission.key) + mapOf(
             "input" to submission.digestInput(), "reserved" to reservedId,
             "destination" to submission.destination, "target" to submission.targetId,
@@ -233,7 +236,11 @@ class DurableClient(
             "schema" to submission.schemaVersion, "payload" to submission.payload, "accept" to submission.acceptUntil,
             "execute" to submission.executeUntil, "retain" to submission.retentionUntil,
             "trace" to trace?.traceId, "parent" to trace?.spanId,
-        )).singleOrNull()?.string("id") ?: throw OutboxAdmissionRejected()
+        )).singleOrNull() ?: throw OutboxAdmissionRejected()
+        return db.joinedMutation {
+            if (!row.boolean("published")) throw OutboxAdmissionRejected()
+            row.string("id")
+        }
     }
 
     private fun keyArgs(key: String) =

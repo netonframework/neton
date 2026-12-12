@@ -67,6 +67,18 @@ def run(binary):
         # Let the real HTTP request commit but do not read the response.
         worker, second = start(stack, binary, "outbox", uri, token)
         original = body("killed-after", deadline=end, payload="after")
+        sql("""
+            CREATE FUNCTION fixture_skip_event() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN RETURN NULL; END $$;
+            CREATE TRIGGER fixture_skip_event BEFORE INSERT ON nd_outbox
+                FOR EACH ROW EXECUTE FUNCTION fixture_skip_event();
+        """)
+        response = call("caught-admission", original, second)
+        expect(counts(), "0|0|0")
+        expect(response, (409, b"ADMISSION_REJECTED"))
+        expect(call("find", body("killed-after")), (200, b"NOT_FOUND"))
+        sql("DROP TRIGGER fixture_skip_event ON nd_outbox; DROP FUNCTION fixture_skip_event();")
+        print("DC-54 Outbox PASS: a suppressed event cannot leave a submitted key or business write")
         expect(call("caught-join", original, second), (409, b"ROLLED_BACK"))
         expect(call("find", body("killed-after")), (200, b"NOT_FOUND"))
         expect(counts(), "0|0|0")

@@ -14,6 +14,7 @@ from durable_dc03 import ROOT, database, expect, request, start, stop
 from durable_external_payload_migration import object_relay
 from durable_outbox_copy import wait_for
 from durable_payload_external_closure import Minio
+from durable_payload import verify_attach_atomicity
 from saga_forward_cutover import kill, unread_post
 
 
@@ -122,6 +123,8 @@ def run(binary):
         stop(legacy)
         expect(call("multipart-stage", f"{upload}|{'a' * 64}"), refused)
         expect(ok("multipart-stage", f"{upload}|{digest}"), "STAGED")
+        verify_attach_atomicity(sql, call, "multipart-attach", upload)
+        expect(ok("multipart-attach", upload), "ATTACHED")
         expect(ok("multipart-attach", upload), "ATTACHED")
         expect(sql("SELECT provider_version,digest FROM nd_payload WHERE object_key=:'key';", key=key), f"{original}|{digest}")
         expect(ok("multipart-read-version", f"{upload}|{uuid.uuid4()}"), content.decode())

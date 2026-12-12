@@ -476,11 +476,23 @@ class PayloadCatalog private constructor(
         return attachLocked(objectKey, owner)
     }
 
-    private suspend fun attachLocked(objectKey: String, owner: String): Boolean {
-        db.execute("INSERT INTO nd_payload_ref(tenant,object_key,owner) VALUES (:tenant,CAST(:key AS uuid),:owner) ON CONFLICT DO NOTHING",
-            key(objectKey) + ("owner" to owner))
-        db.execute("UPDATE nd_payload SET state='LIVE' WHERE $predicate AND state='STAGED'", key(objectKey))
-        return true
+    private suspend fun attachLocked(objectKey: String, owner: String): Boolean = db.joinedMutation {
+        val args = key(objectKey) + ("owner" to owner)
+        execute("INSERT INTO nd_payload_ref(tenant,object_key,owner) VALUES (:tenant,CAST(:key AS uuid),:owner) ON CONFLICT DO NOTHING",
+            args)
+        // A zero row count may be a replay or a suppressed write. Require both owner and LIVE.
+        val linked = fetchAll("""
+            WITH promoted AS (
+                UPDATE nd_payload SET state='LIVE' WHERE $predicate AND state='STAGED'
+                RETURNING tenant,object_key,state
+            )
+            SELECT 1 FROM nd_payload_ref WHERE $predicate AND owner=:owner AND (
+                EXISTS (SELECT 1 FROM promoted WHERE $predicate AND state='LIVE') OR
+                EXISTS (SELECT 1 FROM nd_payload WHERE $predicate AND state='LIVE')
+            )
+        """.trimIndent(), args)
+        if (linked.isEmpty()) throw PayloadReferencePaused()
+        true
     }
 
     /** Enlist with `db.transaction(catalog)`, then lock the host's authenticated owner record. */

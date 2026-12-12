@@ -9,6 +9,7 @@ from tempfile import TemporaryDirectory
 
 from durable_dc03 import ROOT, database, expect, request, start, stop
 from durable_payload_external_closure import Minio
+from durable_payload import verify_attach_atomicity
 
 
 def run(binary):
@@ -75,6 +76,8 @@ def run(binary):
         expect(call("direct-stage-version", upload), refused)
         sql("INSERT INTO fixture_external_version VALUES (:'key',:'token',:'version');", key=key, token=token, version=original)
         expect(ok("direct-stage-version", upload), "STAGED")
+        verify_attach_atomicity(sql, call, "direct-attach", upload)
+        expect(ok("direct-attach", upload), "ATTACHED")
         expect(ok("direct-attach", upload), "ATTACHED")
         expect(sql("SELECT provider_version FROM nd_payload WHERE object_key=:'key';", key=key), original)
         sql("""

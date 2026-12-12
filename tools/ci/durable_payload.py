@@ -15,6 +15,27 @@ from pathlib import Path
 from durable_dc03 import ROOT, database, expect, hold_payload_reader, hold_payload_row, hold_table, request, start, stop
 
 
+def verify_attach_atomicity(sql, call, operation, body):
+    key = body.split("|")[0]
+    for event, table in (("INSERT", "nd_payload_ref"), ("UPDATE OF state", "nd_payload")):
+        sql(f"""
+            CREATE FUNCTION fixture_skip_attachment() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN RETURN NULL; END $$;
+            CREATE TRIGGER fixture_skip_attachment BEFORE {event} ON {table}
+                FOR EACH ROW EXECUTE FUNCTION fixture_skip_attachment();
+        """)
+        try:
+            response = call(operation, body)
+            expect(sql("""
+                SELECT state,(SELECT count(*) FROM nd_payload_ref WHERE object_key=:'key')
+                FROM nd_payload WHERE object_key=:'key';
+            """, key=key), "STAGED|0")
+            expect(response, (409, b"REFUSED"))
+        finally:
+            sql(f"DROP TRIGGER fixture_skip_attachment ON {table}; DROP FUNCTION fixture_skip_attachment();")
+    print(f"DC-33/DC-54 {operation} PASS: suppressed reference or LIVE transition rolls back")
+
+
 def minio(stack, fault_writer=False, credential_rotation=False):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -126,6 +147,7 @@ def run(binary):
         key, upload_token = begin()
         expect(call("put", f"{key}|hello"), (200, b"STORED"))
         expect(call("stage", f"{key}|{upload_token}"), (200, b"STAGED"))
+        verify_attach_atomicity(sql, call, "attach", f"{key}|owner")
         expect(call("reference-bridge-check", f"{key}|owner"), (200, b"VERIFIED"))
         expect(state(key), "STAGED")
         expect(sql("SELECT count(*) FROM nd_payload_ref;"), "0")
