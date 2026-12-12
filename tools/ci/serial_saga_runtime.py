@@ -62,7 +62,8 @@ def verify_restore_seals(sql):
 def run(binary, manual=False, migrate=False, takeover=False, automatic=False, claim_expiry=False, capacity_pressure=False,
         capacity_expiry=False, result_race=None, backup=False, interruption=None, dependencies=(), timer_dependency=None,
         late_drain=None, version_rollout=False, compensation_query_reserve=False, dependency_group=None,
-        first_dependency_status=409):
+        first_dependency_status=409, settlement_lock=None):
+    assert not settlement_lock or (migrate and settlement_lock in ("checkpoint", "intent", "live"))
     assert not dependencies or migrate
     assert not timer_dependency or dependencies
     assert not dependency_group or len(dependencies) >= 2
@@ -196,6 +197,9 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                         if status == 200:
                             evidence[operation] = {"ref": intent["ref"], "result": json.loads(result)["result"]}
                         order.append(key)
+                    if settlement_lock and key == ("/serial/dispatch", "reserve"):
+                        normal_committed.set()
+                        expect(release_normal_reply.wait(timeout=8), True)
                     if compensation_query_reserve:
                         if key == ("/serial/dispatch", "release"):
                             # The business effect is committed. Keep the original intent query-only.
@@ -846,6 +850,63 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
         pre_terminal = json.loads(call("archive", json.dumps(archived), operator)[1])
         expect(pre_terminal["decision"], "CONFLICT")
         expect(call("status", saga), (200, b"WAITING|1|reserve"))
+        if settlement_lock:
+            plan = json.dumps(dict(migrationId="settlement-drain", source=source_endpoint, target=target_endpoint,
+                                   scope=dict(namespace="serial-fixture", tenant="local", caller="checkout"),
+                                   legacyCommandScopes=["checkout"], capacityPool="serial-fixture"))
+            _, destination = boot(target_uri, target_endpoint)
+            expect(call("move-prepare", plan, operator), (200, b"PREPARED"))
+            expect(request(destination, "/serial/move-reserve", plan, operator), (200, b"RESERVED"))
+            with ThreadPoolExecutor(1) as pool:
+                tick = pool.submit(progress)
+                expect(normal_committed.wait(5), True)
+                expect(call("move-freeze", plan, operator), (409, b"FENCED"))
+                relation = "ns_serial_saga" if settlement_lock == "checkpoint" else "ns_serial_saga_intent"
+                with _hold_fixture_lock(coordinator, f"SELECT pg_backend_pid() FROM {relation} FOR UPDATE;",
+                                        "in-flight settlement across drain cutoff") as waiting:
+                    release_normal_reply.set()
+                    waiting(1)
+                    if settlement_lock != "live":
+                        expect(coordinator("""
+                            UPDATE ns_serial_saga_cutover SET drain_deadline=clock_timestamp()+interval '250 milliseconds'
+                            WHERE phase='DRAINING' AND drain_deadline>clock_timestamp() RETURNING phase;
+                        """), "DRAINING")
+                        coordinator("SELECT pg_sleep_until(drain_deadline+interval '1 millisecond') FROM ns_serial_saga_cutover;")
+                tick.result(timeout=5)
+            original = json.dumps(evidence["reserve"])
+            discarded = [line for line in process_log(proc.pid).splitlines() if line.startswith("SERIAL_SAGA_REPLY_DISCARDED")]
+            if settlement_lock == "live":
+                expect(discarded, [])
+                expect(coordinator("SELECT phase,drain_deadline>clock_timestamp() FROM ns_serial_saga_cutover;"), "DRAINING|t")
+                expect(call("status", saga), (200, b"WAITING|1|capture"))
+                expect(coordinator("SELECT lane FROM ns_serial_saga_pending_capacity;"), "RESULT")
+                expect(coordinator("SELECT count(*) FROM ns_serial_saga_worker_capacity;"), "0")
+                expect(call("tick"), (200, b"IDLE"))
+            else:
+                expect(coordinator("""
+                    SELECT attempt,result_json IS NULL,lease_until_ms>extract(epoch FROM clock_timestamp())*1000,
+                        (SELECT count(*) FROM ns_serial_saga_worker_capacity) FROM ns_serial_saga_intent;
+                """), "1|t|t|0")
+                expect(discarded, ["SERIAL_SAGA_REPLY_DISCARDED reason=FENCED_WRITER"])
+                expect(call("result", original), (200, b"RECORDED"))
+                coordinator("UPDATE ns_serial_saga_intent SET lease_until_ms=1;")
+            frozen = call("move-freeze", plan, operator)
+            expect(frozen[0], 200)
+            expect(call("move-freeze", plan, operator), frozen)
+            expect(call("tick"), (200, b"IDLE"))
+            port = destination
+            activated = call("move-activate", plan, operator)
+            expect(activated[0], 200)
+            expect(call("move-activation", plan, operator), activated)
+            expect(call("start", start_wire), first)
+            if settlement_lock != "live":
+                progress()
+            expect(call("result", original), (200, b"DUPLICATE"))
+            expect(call("status", saga), (200, b"WAITING|1|capture"))
+            expect(order, [("/serial/dispatch", "reserve")])
+            expect(stock("SELECT count(*) FROM serial_fixture_effect;"), "1")
+            print(f"DC-49 PASS: {settlement_lock} settlement obeys drain cutoff; one reserve effect and target continuation")
+            return
         if claim_expiry:
             coordinator("""
                 CREATE FUNCTION wait_out_first_claim() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -1694,6 +1755,8 @@ if __name__ == "__main__":
     run(binary, version_rollout=True)
     run(binary, manual=True)
     run(binary, migrate=True)
+    for relation in ("checkpoint", "intent", "live"):
+        run(binary, migrate=True, settlement_lock=relation)
     run(binary, takeover=True)
     run(binary, automatic=True)
     run(binary, claim_expiry=True)

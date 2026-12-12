@@ -237,6 +237,7 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
     }
 
     private suspend fun transportState(call: Work.Call): Row? = db.transaction {
+        limitSerialSagaWaits()
         if (!serialSagaWriterAuthorized(scope, writerEpoch)) return@transaction null
         fetchAll("""
             SELECT LEAST(i.lease_until_ms,i.deadline_ms)-floor(extract(epoch FROM clock_timestamp())*1000)::bigint AS millis,
@@ -437,7 +438,11 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
         val ref = call.invocation.intent.ref
         val stale = SagaDiscardedReplyReason.STALE_CLAIM.takeIf { result != null }
         val saga = lock(ref.sagaId) ?: return stale
-        val current = invocation(saga, ref.invocationId)
+        val current = checkNotNull(findInvocation(saga, ref.invocationId, forUpdate = true))
+        // The writer fence stabilizes the phase, not the clock. Either row lock may
+        // have waited past the drain cutoff even though the worker lease is live.
+        if (!serialSagaWriterAuthorized(scope, writerEpoch, settling = true))
+            return SagaDiscardedReplyReason.FENCED_WRITER.takeIf { result != null }
         val time = now()
         if (saga.current != ref.invocationId || current.attempt != call.invocation.attempt ||
             (current.leaseUntil ?: 0) <= time || saga.state == SerialSagaState.NEEDS_ATTENTION)
@@ -631,10 +636,11 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
             scopeArgs + ("id" to id)).singleOrNull()?.checkpoint()
     }
 
-    private suspend fun DbContext.findInvocation(saga: Checkpoint, id: String): Invocation? {
+    private suspend fun DbContext.findInvocation(saga: Checkpoint, id: String, forUpdate: Boolean = false): Invocation? {
         val includeDrain = writerEpoch != 0L
         val drainColumn = if (includeDrain) ",to_jsonb(i)->>'drain_result_json' AS drain_result" else ""
-        return fetchAll("SELECT $INTENT_COLUMNS $drainColumn FROM ns_serial_saga_intent i WHERE saga_id=CAST(:id AS uuid) AND invocation_id=:inv",
+        val lock = if (forUpdate) " FOR UPDATE" else ""
+        return fetchAll("SELECT $INTENT_COLUMNS $drainColumn FROM ns_serial_saga_intent i WHERE saga_id=CAST(:id AS uuid) AND invocation_id=:inv$lock",
             saga.args + ("inv" to id)).singleOrNull()?.invocation(saga, includeDrain)
     }
 

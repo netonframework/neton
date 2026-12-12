@@ -189,14 +189,14 @@ def run(binary):
         print("DC-05/DC-42 Outbox PASS: bounded ACK rollback, tighter host limits, exact replay after restart")
 
 
-def recover_saturated_outage(binary):
+def recover_saturated_outage(binary, *, skew=False):
     with ExitStack() as stack:
         sender_uri, sql = stack.enter_context(database("outbox"))
         receiver_uri, recv_sql = stack.enter_context(database("receiver"))
         auth = secrets.token_hex(32)
         _, receiver = start(stack, binary, "receiver", receiver_uri, auth)
         producers = [start(stack, binary, "outbox", sender_uri, auth)[1] for _ in range(2)]
-        expires = int(sql("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint+600;"))
+        expires = int(sql("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint+600;")) + (3600 if skew else 0)
 
         def submit(port, key):
             return request(port, "/outbox/submit", json.dumps({"key": key, "payload": "3", "deadline": expires}), auth)
@@ -237,6 +237,7 @@ def recover_saturated_outage(binary):
         online, two_inflight, release = (threading.Event() for _ in range(3))
         lock = threading.Lock()
         wires, active, peak = {}, 0, 0
+        disconnected = []
 
         class Relay(BaseHTTPRequestHandler):
             def log_message(self, *_):
@@ -250,8 +251,9 @@ def recover_saturated_outage(binary):
                 identity = json.loads(raw)["identity"]
                 with lock:
                     expect(wires.setdefault(identity["messageId"], raw), raw)
-                if not online.is_set():
-                    return  # Hard disconnect before forwarding anything to the receiver.
+                    if not online.is_set():
+                        disconnected.append(identity["messageId"])
+                        return  # Hard disconnect before forwarding anything to the receiver.
                 with lock:
                     active += 1
                     if not release.is_set():
@@ -300,7 +302,21 @@ def recover_saturated_outage(binary):
         for worker, _ in workers:
             stop(worker)
         parked = sql("SELECT string_agg(message_id::text || '/' || next_attempt_at::text,',' ORDER BY message_id) FROM nd_outbox;")
-        online.set()
+        if skew:
+            # Only new connections in this disposable sender DB see the injected clock.
+            # The receiver, monotonic HTTP timers and the real outage interval are independent.
+            sql("""
+                CREATE SCHEMA fixture_time;
+                CREATE TABLE fixture_time.offset_seconds(seconds int NOT NULL);
+                INSERT INTO fixture_time.offset_seconds VALUES (-3600);
+                CREATE FUNCTION fixture_time.clock_timestamp() RETURNS timestamptz LANGUAGE sql VOLATILE AS $$
+                    SELECT pg_catalog.clock_timestamp() + seconds * interval '1 second' FROM fixture_time.offset_seconds
+                $$;
+                ALTER DATABASE :"DBNAME" SET search_path TO fixture_time,pg_catalog,public;
+            """)
+            expect(sql("SELECT round(extract(epoch FROM clock_timestamp()-pg_catalog.clock_timestamp()));"), "-3600")
+        else:
+            online.set()
         restarted = start_workers(witness=True)
         for _, port in restarted:
             expect(request(port, "/outbox/await-poll", "", auth), (200, b"POLLED"))
@@ -309,8 +325,24 @@ def recover_saturated_outage(binary):
         expect(sql("SELECT string_agg(message_id::text || '/' || next_attempt_at::text,',' ORDER BY message_id) FROM nd_outbox;"), parked)
         expect(sql("SELECT count(*) FROM fixture_retry_turn WHERE kind='CLAIM' AND attempt>2;"), "0")
         expect(recv_sql("SELECT balance,applies FROM ledger;"), "0|0")
-        # Move the persisted eligibility boundary, without sleeping or changing host clocks.
-        sql("UPDATE nd_outbox SET next_attempt_at=clock_timestamp() WHERE delivery_state='RETRY_WAIT';")
+        if skew:
+            # Keep the relay disconnected while both replacement workers continue polling.
+            started = time.monotonic()
+            while time.monotonic() - started < 60:
+                time.sleep(2)
+                current = int(sql("SELECT last_value FROM fixture_dispatch_polls;"))
+                assert current > polls, "dispatch stopped polling during the outage"
+                polls = current
+                expect(sql("SELECT count(*) FROM nd_outbox WHERE delivery_state='RETRY_WAIT' AND attempts=2 AND receipt_id IS NULL;"), "25")
+                expect(len(disconnected), 50)
+                expect([worker.poll() for worker, _ in restarted], [None, None])
+            expect(sql("SELECT string_agg(message_id::text || '/' || next_attempt_at::text,',' ORDER BY message_id) FROM nd_outbox;"), parked)
+            expect(recv_sql("SELECT balance,applies FROM ledger;"), "0|0")
+            online.set()
+            sql("UPDATE fixture_time.offset_seconds SET seconds=3600;")
+            expect(sql("SELECT round(extract(epoch FROM clock_timestamp()-pg_catalog.clock_timestamp()));"), "3600")
+        else:
+            sql("UPDATE nd_outbox SET next_attempt_at=clock_timestamp() WHERE delivery_state='RETRY_WAIT';")
         try:
             expect(two_inflight.wait(6), True)
             # Two other worker coroutines must actually poll while both slots are occupied.
@@ -329,6 +361,11 @@ def recover_saturated_outage(binary):
         expect(sql("""SELECT count(*) FROM fixture_retry_turn WHERE kind='RETRY' AND attempt=2
                        AND (planned-observed NOT BETWEEN interval '680 ms' AND interval '1500 ms');"""), "0")
         expect(sql("SELECT count(*) FROM nd_outbox WHERE attempts<>3;"), "0")
+        expect(len(disconnected), 50)
+        if skew:
+            expect(sql("""SELECT count(*) FROM fixture_retry_turn WHERE kind='CLAIM' AND attempt=3
+                       AND observed > pg_catalog.clock_timestamp()+interval '55 minutes';"""), "25")
+            print("DC-11 SQL clock PASS: 60s disconnected polling, -1h to +1h sender skew, unchanged retry deadlines")
         expect([worker.poll() for worker, _ in restarted], [None, None])
         print("DC-11 Outbox PASS: saturated outage, persisted jitter and restart cutoff, two concurrent sends, one effect per message")
 
@@ -466,10 +503,16 @@ def recover_mixed_expiry(binary):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
-    parser.add_argument("--mixed-expiry-only", action="store_true")
+    focused = parser.add_mutually_exclusive_group()
+    focused.add_argument("--mixed-expiry-only", action="store_true")
+    focused.add_argument("--clock-outage-only", action="store_true")
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
+    if args.clock_outage_only:
+        recover_saturated_outage(binary, skew=True)
+        raise SystemExit(0)
     if not args.mixed_expiry_only:
         run(binary)
         recover_saturated_outage(binary)
+        recover_saturated_outage(binary, skew=True)
     recover_mixed_expiry(binary)
