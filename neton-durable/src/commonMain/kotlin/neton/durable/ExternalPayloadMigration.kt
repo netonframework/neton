@@ -112,10 +112,17 @@ class ExternalPayloadMigration(
     private suspend fun commitPrepared(authority: MigrationAuthority, batch: MigrationBatch, prepared: Prepared,
         records: List<MigrationSourceRecord>,
         apply: suspend DbContext.(MigrationPayloadBinding, List<MigrationRecordMapping>) -> Unit,
-    ): MigrationBatchReceipt = batches.commitPayloadCopy(authority, batch, prepared.binding, records,
-        prepared.source.external?.retainUntilEpochMillis,
-        prepared.source.targetOwner?.let { PendingMigrationOwner(it, sourceResource, source.tenant) }) { mappings ->
-        apply(prepared.binding, mappings)
+    ): MigrationBatchReceipt {
+        val payload = prepared.source
+        val owner = payload.targetOwner?.let { targetOwner ->
+            val external = payload.external?.let {
+                FrozenExternalPayload(payload.objectKey, payload.owner, payload.digest, it.profile,
+                    it.retainUntilEpochMillis, it.multipartStore)
+            }
+            PendingMigrationOwner(targetOwner, sourceResource, source.tenant, external)
+        }
+        return batches.commitPayloadCopy(authority, batch, prepared.binding, records,
+            payload.external?.retainUntilEpochMillis, owner) { mappings -> apply(prepared.binding, mappings) }
     }
 
     /** Check the original target before copying. A committed replay never reads either object store.

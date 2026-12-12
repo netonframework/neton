@@ -111,6 +111,44 @@ internal class PayloadIoDrain(private val db: DbContext, private val tenant: Str
         """.trimIndent(), args).isNotEmpty()
     }
 
+    // No catalog writer can change the inventory after this one-way drain. Read it under
+    // the same gate as the seal, not through an ordinary reader lease or a pre-copy view.
+    suspend fun matchesFrozenExternal(
+        retirement: MigrationRetirementReceipt,
+        expected: List<FrozenExternalPayload>,
+    ): Boolean = storageTransaction {
+        check(closedExternal)
+        val byKey = expected.associateBy { it.objectKey }
+        if (expected.size !in 1..100 || byKey.size != expected.size)
+            return@storageTransaction false
+        execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+        execute("SET LOCAL statement_timeout='5s'")
+        if (!gate(shared = false)) return@storageTransaction false
+        val args = scoped + mapOf("id" to retirement.plan.migration, "receipt" to retirement.receiptId)
+        if (!sealClosedExternal(this, args)) return@storageTransaction false
+        val inventory = fetchAll("""
+            SELECT object_key::text AS object_key,state,upload_phase,digest,direct_owner,multipart_owner,multipart_store,
+                CASE WHEN isfinite(retain_until) THEN ceil(extract(epoch FROM retain_until)*1000)::bigint END AS retain_ms
+            FROM nd_payload WHERE tenant=:tenant AND NOT cleanup_final AND $migrationRestoreOpen
+            LIMIT 101
+        """.trimIndent(), scoped)
+        if (inventory.size != expected.size) return@storageTransaction false
+        inventory.all { row ->
+            val entry = byKey[row.string("object_key")] ?: return@all false
+            row.string("state") == "LIVE" &&
+                row.string("upload_phase") == "EXTERNAL_CLOSED" && row.stringOrNull("digest") == entry.digest &&
+                row.longOrNull("retain_ms") == entry.retainUntilEpochMillis &&
+                when (entry.profile) {
+                    MigrationExternalProfile.OWNER_DIRECT ->
+                        row.stringOrNull("direct_owner") == entry.owner && row.stringOrNull("multipart_owner") == null &&
+                            entry.multipartStore == null
+                    MigrationExternalProfile.BROKER_MULTIPART ->
+                        row.stringOrNull("direct_owner") == null && row.stringOrNull("multipart_owner") == entry.owner &&
+                            row.stringOrNull("multipart_store") == entry.multipartStore
+                }
+        }
+    }
+
     private suspend fun <R> storageTransaction(block: suspend DbContext.() -> R): R =
         durableStorageBoundary { db.transaction(block) }
 

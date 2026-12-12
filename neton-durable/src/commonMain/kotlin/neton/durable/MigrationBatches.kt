@@ -17,7 +17,12 @@ data class MigrationPayloadBinding(val slot: String, val tenant: String, val obj
 @Serializable
 data class MigrationOwnedPayload(val binding: MigrationPayloadBinding, val owner: String)
 
-internal data class PendingMigrationOwner(val owner: String, val sourceResource: String, val sourceTenant: String)
+@Serializable
+internal data class FrozenExternalPayload(val objectKey: String, val owner: String, val digest: String,
+    val profile: MigrationExternalProfile, val retainUntilEpochMillis: Long, val multipartStore: String?)
+
+internal data class PendingMigrationOwner(val owner: String, val sourceResource: String, val sourceTenant: String,
+    val externalSource: FrozenExternalPayload? = null)
 
 internal fun requireMigrationPayloadOwner(owner: String) {
     require(owner.length in 1..256 && '\u0000' !in owner && !owner.startsWith("neton-migration:"))
@@ -174,15 +179,25 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
             payload.string("digest") != binding.digest) throw MigrationBatchConflict()
         val ownerColumn = if (targetOwner == null) "" else ",target_owner,owner_source_resource,owner_source_tenant"
         val ownerValue = if (targetOwner == null) "" else ",:owner,:owner_source,:owner_tenant"
+        val external = targetOwner?.externalSource
+        val externalColumns = if (external == null) "" else
+            ",source_object_key,source_owner,source_profile,source_retain_until_ms,source_multipart_store"
+        val externalValues = if (external == null) "" else
+            ",CAST(:source_key AS uuid),:source_owner,:source_profile,:source_retention,NULLIF(:source_store,'')"
         val args = query + key + mapOf("slot" to binding.slot, "digest" to binding.digest, "size" to binding.sizeBytes)
         val ownerArgs = targetOwner?.let {
             mapOf("owner" to it.owner, "owner_source" to it.sourceResource, "owner_tenant" to it.sourceTenant)
         }.orEmpty()
+        val externalArgs = external?.let {
+            require(it.digest == binding.digest && it.retainUntilEpochMillis == retainUntilEpochMillis)
+            mapOf("source_key" to it.objectKey, "source_owner" to it.owner, "source_profile" to it.profile.name,
+                "source_retention" to it.retainUntilEpochMillis, "source_store" to it.multipartStore.orEmpty())
+        }.orEmpty()
         if (execute("""
-            INSERT INTO nd_migration_batch_payload(resource_id,migration_id,batch_id,slot,tenant,object_key,digest,size_bytes$ownerColumn)
-            VALUES (:resource,:migration,:batch,:slot,:tenant,CAST(:key AS uuid),:digest,:size$ownerValue)
+            INSERT INTO nd_migration_batch_payload(resource_id,migration_id,batch_id,slot,tenant,object_key,digest,size_bytes$ownerColumn$externalColumns)
+            VALUES (:resource,:migration,:batch,:slot,:tenant,CAST(:key AS uuid),:digest,:size$ownerValue$externalValues)
             ON CONFLICT (object_key) DO NOTHING
-        """.trimIndent(), args + ownerArgs) != 1L)
+        """.trimIndent(), args + ownerArgs + externalArgs) != 1L)
             throw MigrationBatchConflict()
         val pin = "neton-migration:$receipt"
         if (targetOwner == null) {
@@ -212,6 +227,17 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
         val version: Long, val inputDigest: String, val retention: String,
     )
 
+    @Serializable
+    private data class ClosedExternalOwner(val pending: PendingOwner, val source: FrozenExternalPayload,
+        val cursorBefore: Long, val cursorAfter: Long)
+
+    @Serializable
+    private data class ClosedExternalOwners(val sourceResource: String, val sourceTenant: String,
+        val owners: List<ClosedExternalOwner>)
+
+    private data class PendingOwnerRow(val pending: PendingOwner, val source: FrozenExternalPayload?,
+        val cursorBefore: Long, val cursorAfter: Long)
+
     internal suspend fun ownerManifest(authority: MigrationAuthority, plan: MigrationCutoverPlan, sourceTenant: String,
         tenant: String): String {
         requireAuthorityPlan(authority, plan)
@@ -219,6 +245,27 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
         return controlled(authority, exclusive = true) {
             cutover(plan)
             ownerManifestDigest(pendingOwners(authority, plan.sourceResource, sourceTenant, tenant))
+        }
+    }
+
+    internal suspend fun closedExternalOwnerManifest(authority: MigrationAuthority, plan: MigrationCutoverPlan,
+        sourceTenant: String, targetTenant: String): String =
+        withClosedExternalOwners(authority, plan, sourceTenant, targetTenant) { closedExternalDigest(it) }
+
+    internal suspend fun closedExternalSources(authority: MigrationAuthority, plan: MigrationCutoverPlan,
+        sourceTenant: String, targetTenant: String, manifestDigest: String): List<FrozenExternalPayload> =
+        withClosedExternalOwners(authority, plan, sourceTenant, targetTenant) {
+            if (closedExternalDigest(it) != manifestDigest) throw MigrationBatchConflict()
+            it.owners.map { entry -> entry.source }
+        }
+
+    private suspend fun <T> withClosedExternalOwners(authority: MigrationAuthority, plan: MigrationCutoverPlan,
+        sourceTenant: String, targetTenant: String, read: suspend DbContext.(ClosedExternalOwners) -> T): T {
+        requireAuthorityPlan(authority, plan)
+        requirePlan(plan, resource == plan.targetResource && !plan.outboxManaged)
+        return controlled(authority, exclusive = true) {
+            cutover(plan)
+            read(closedExternalOwners(authority, plan.sourceResource, sourceTenant, targetTenant))
         }
     }
 
@@ -230,6 +277,30 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
         // The app locks and publishes its owners before any of the payload rows are locked.
         install(owners.map { it.payload })
         if (pendingOwners(authority, sourceResource, sourceTenant, tenant) != owners) throw MigrationBatchConflict()
+        publishOwners(tenant, owners)
+    }
+
+    /** Use only inside activatePlan's target transaction. [install] must use local SQL only. */
+    internal suspend fun DbContext.publishClosedExternalPayloadOwners(authority: MigrationAuthority, sourceResource: String,
+        sourceTenant: String, targetTenant: String, digest: String,
+        install: suspend DbContext.(List<MigrationOwnedPayload>) -> Unit) {
+        check(inTransaction())
+        val manifest = closedExternalOwners(authority, sourceResource, sourceTenant, targetTenant)
+        if (closedExternalDigest(manifest) != digest) throw MigrationBatchConflict()
+        val owners = manifest.owners.map { it.pending }
+        install(owners.map { it.payload })
+        // Keep the app-owner -> payload lock order and make the final recheck stable through publication.
+        val locked = fetchAll("""
+            SELECT o.object_key FROM nd_migration_batch_payload p JOIN nd_payload o USING (tenant,object_key)
+            WHERE p.resource_id=:resource AND p.migration_id=:migration AND p.source_object_key IS NOT NULL
+            ORDER BY o.object_key FOR UPDATE OF o
+        """.trimIndent(), scope(authority))
+        if (locked.size != owners.size || closedExternalOwners(authority, sourceResource, sourceTenant, targetTenant) != manifest)
+            throw MigrationBatchConflict()
+        publishOwners(targetTenant, owners)
+    }
+
+    private suspend fun DbContext.publishOwners(tenant: String, owners: List<PendingOwner>) {
         for (pending in owners.sortedBy { it.payload.binding.objectKey }) {
             val key = mapOf("tenant" to tenant, "key" to pending.payload.binding.objectKey,
                 "pin" to "neton-migration:${pending.receipt}", "owner" to pending.payload.owner)
@@ -248,39 +319,90 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
     }
 
     private suspend fun DbContext.pendingOwners(authority: MigrationAuthority, sourceResource: String, sourceTenant: String,
-        tenant: String): List<PendingOwner> {
+        tenant: String): List<PendingOwner> = loadPendingOwners(authority, sourceResource, sourceTenant, tenant,
+        closedExternal = false).map { it.pending }
+
+    private suspend fun DbContext.closedExternalOwners(authority: MigrationAuthority, sourceResource: String,
+        sourceTenant: String, targetTenant: String): ClosedExternalOwners {
+        val owners = loadPendingOwners(authority, sourceResource, sourceTenant, targetTenant, closedExternal = true).map {
+            ClosedExternalOwner(it.pending, it.source ?: throw MigrationBatchConflict(), it.cursorBefore, it.cursorAfter)
+        }
+        if (owners.distinctBy { it.source.objectKey }.size != owners.size) throw MigrationBatchConflict()
+        return ClosedExternalOwners(sourceResource, sourceTenant, owners)
+    }
+
+    private suspend fun DbContext.loadPendingOwners(authority: MigrationAuthority, sourceResource: String, sourceTenant: String,
+        tenant: String, closedExternal: Boolean): List<PendingOwnerRow> {
+        val sourceFields = if (closedExternal) """
+            p.source_object_key::text AS source_key,p.source_owner,p.source_profile,p.source_retain_until_ms,
+            p.source_multipart_store,c.manifest_version AS current_version,c.cursor_pos AS current_cursor,
+        """.trimIndent() else "to_jsonb(p)->>'source_object_key' AS source_key,"
+        val sourceRetention = if (closedExternal) "AND p.object_key IS NOT NULL AND o.object_key IS NOT NULL " +
+            "AND isfinite(o.retain_until) AND " +
+            "extract(epoch FROM o.retain_until)*1000>=p.source_retain_until_ms" else ""
+        val bindings = if (closedExternal) """
+            FROM nd_migration_batch b JOIN nd_migration_control c USING (resource_id,migration_id)
+            LEFT JOIN nd_migration_batch_payload p USING (resource_id,migration_id,batch_id)
+            LEFT JOIN nd_payload o ON (o.tenant,o.object_key)=(p.tenant,p.object_key)
+        """.trimIndent() else """
+            FROM nd_migration_batch_payload p JOIN nd_migration_batch b USING (resource_id,migration_id,batch_id)
+            JOIN nd_payload o USING (tenant,object_key)
+        """.trimIndent()
         val rows = fetchAll("""
-            SELECT p.batch_id,p.slot,p.tenant,p.object_key::text AS object_key,p.digest,p.size_bytes,p.target_owner,
+            SELECT b.batch_id,p.slot,p.tenant,p.object_key::text AS object_key,p.digest,p.size_bytes,p.target_owner,
                 b.receipt_id::text AS receipt,b.manifest_version,b.request_digest,p.owner_source_resource,p.owner_source_tenant,
+                b.cursor_before,b.cursor_after,$sourceFields
                 extract(epoch FROM o.retain_until)::text AS retention,
                 (o.state='STAGED' AND o.upload_phase='SETTLED' AND o.migration_owner_pending
                  AND o.migration_bound_owner=p.target_owner AND o.digest=p.digest
-                 AND to_jsonb(o)->>'integrity_problem' IS NULL
+                 AND to_jsonb(o)->>'integrity_problem' IS NULL $sourceRetention
                  AND EXISTS (SELECT 1 FROM nd_payload_ref r WHERE (r.tenant,r.object_key)=(o.tenant,o.object_key)
                    AND r.owner='neton-migration:'||b.receipt_id::text)
                  AND NOT EXISTS (SELECT 1 FROM nd_payload_ref r WHERE (r.tenant,r.object_key)=(o.tenant,o.object_key)
                    AND r.owner<>'neton-migration:'||b.receipt_id::text)) IS TRUE AS valid
-            FROM nd_migration_batch_payload p JOIN nd_migration_batch b USING (resource_id,migration_id,batch_id)
-            JOIN nd_payload o USING (tenant,object_key)
-            WHERE p.resource_id=:resource AND p.migration_id=:migration
-            ORDER BY p.batch_id COLLATE "C",p.slot COLLATE "C" LIMIT 101
+            $bindings
+            WHERE b.resource_id=:resource AND b.migration_id=:migration
+            ORDER BY b.batch_id COLLATE "C",p.slot COLLATE "C" LIMIT 101
         """.trimIndent(), scope(authority))
         if (rows.size !in 1..100) throw MigrationBatchConflict()
+        if (closedExternal) {
+            var cursor = 0L
+            for ((index, row) in rows.sortedBy { it.long("manifest_version") }.withIndex()) {
+                if (row.long("manifest_version") != index + 1L || row.long("cursor_before") != cursor)
+                    throw MigrationBatchConflict()
+                cursor = row.long("cursor_after")
+            }
+            if (rows.distinctBy { it.string("batch_id") }.size != rows.size ||
+                rows.first().long("current_version") != rows.size.toLong() || rows.first().long("current_cursor") != cursor)
+                throw MigrationBatchConflict()
+        }
         return rows.map { row ->
             val owner = row.stringOrNull("target_owner") ?: throw MigrationBatchConflict()
+            val sourceKey = row.stringOrNull("source_key")
             if (row.string("tenant") != tenant || !row.boolean("valid") ||
                 row.stringOrNull("owner_source_resource") != sourceResource ||
-                row.stringOrNull("owner_source_tenant") != sourceTenant) throw MigrationBatchConflict()
+                row.stringOrNull("owner_source_tenant") != sourceTenant ||
+                (sourceKey != null) != closedExternal) throw MigrationBatchConflict()
             val binding = MigrationPayloadBinding(row.string("slot"), tenant, row.string("object_key"), row.string("digest"),
                 row.long("size_bytes"))
-            PendingOwner(MigrationOwnedPayload(binding, owner), row.string("batch_id"), row.string("receipt"),
+            val pending = PendingOwner(MigrationOwnedPayload(binding, owner), row.string("batch_id"), row.string("receipt"),
                 row.long("manifest_version"), row.string("request_digest"), row.string("retention"))
+            val source = sourceKey?.let {
+                FrozenExternalPayload(it, row.string("source_owner"), binding.digest,
+                    MigrationExternalProfile.valueOf(row.string("source_profile")), row.long("source_retain_until_ms"),
+                    row.stringOrNull("source_multipart_store"))
+            }
+            PendingOwnerRow(pending, source, row.long("cursor_before"), row.long("cursor_after"))
         }
     }
 
     private suspend fun DbContext.ownerManifestDigest(owners: List<PendingOwner>): String =
         fetchAll("SELECT encode(sha256(convert_to(:wire,'UTF8')),'hex') AS digest",
             mapOf("wire" to ("neton-owned-payload-manifest-v1:" + Json.encodeToString(owners)))).single().string("digest")
+
+    private suspend fun DbContext.closedExternalDigest(manifest: ClosedExternalOwners): String =
+        fetchAll("SELECT encode(sha256(convert_to(:wire,'UTF8')),'hex') AS digest",
+            mapOf("wire" to ("neton-closed-external-owner-manifest-v1:" + Json.encodeToString(manifest)))).single().string("digest")
 
     private suspend fun DbContext.mapSource(query: Map<String, String>, record: MigrationSourceRecord): MigrationRecordMapping {
         val (resource, table, key, consumer) = record.identity

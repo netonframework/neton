@@ -12,6 +12,7 @@ import neton.durable.MigrationExternalSource
 import neton.durable.MigrationGroupMember
 import neton.durable.MigrationPayloadCopyRejected
 import neton.durable.MigrationPayloadSource
+import neton.durable.MigrationOwnedPayload
 import neton.durable.PayloadCatalog
 import neton.durable.PayloadMigrationCutover
 import neton.durable.PayloadUpload
@@ -28,14 +29,20 @@ import kotlin.time.Duration.Companion.seconds
 internal class ExternalPayloadMigrationFixture(private val db: DbContext, private val sourceDb: DbContext,
     private val source: PayloadCatalog, private val sourceStore: StorageOperator, private val targetStore: StorageOperator,
     private val client: HttpClient, private val jointDrain: Boolean,
+    private val closedActivation: Boolean, private val sourceTenant: String, manifestVersion: Long,
     private val verifyExternalIsolation: suspend (MigrationGroupMember, String) -> Boolean) {
     private val target = PayloadCatalog(db, "migration-target")
     private val batches = MigrationBatches(db, "target")
     private val origin = MigrationBatches(sourceDb, "origin")
     private val member = MigrationGroupMember(MigrationCutoverPlan("plan", "a".repeat(64), "origin", 1,
-        "target", "8ccaab66-2096-4d8b-9e70-e4116257b588", 2, "c".repeat(64)), 1, "d".repeat(64))
+        "target", "8ccaab66-2096-4d8b-9e70-e4116257b588", 2, "c".repeat(64)), manifestVersion, "d".repeat(64))
     private fun cutover(member: MigrationGroupMember) =
-        PayloadMigrationCutover(sourceDb, db, member, "local", verifyExternalIsolation)
+        PayloadMigrationCutover(sourceDb, db, member, sourceTenant, verifyExternalIsolation)
+
+    suspend fun sealClosedSource(): Boolean {
+        check(closedActivation)
+        return source.sealClosedExternalDrain(member.plan)
+    }
 
     private val cutover = if (jointDrain) cutover(member) else null
     private val reader = if (jointDrain) reader(member) else null
@@ -112,7 +119,7 @@ internal class ExternalPayloadMigrationFixture(private val db: DbContext, privat
             val joint = requireNotNull(cutover)
             val authority = MigrationAuthority("plan", "a".repeat(64), input)
             return when (operation) {
-                "joint-profile" -> joint.profileDigest()
+                "joint-profile" -> if (closedActivation) throw MigrationPayloadCopyRejectedForFixture() else joint.profileDigest()
                 "joint-activation" -> {
                     if (Json.decodeFromString<MigrationGroupMember>(input) != member)
                         throw MigrationPayloadCopyRejectedForFixture()
@@ -120,10 +127,13 @@ internal class ExternalPayloadMigrationFixture(private val db: DbContext, privat
                         ?: throw MigrationPayloadCopyRejectedForFixture())
                 }
                 "joint-retire" -> origin.retire(authority, member.plan, batches::reservation).receiptId
-                "joint-activate", "joint-activate-rollback" -> joint.activate(authority) {
-                    check(execute("INSERT INTO fixture_import(source_id,value) VALUES (0,'activated')") == 1L)
-                    if (operation == "joint-activate-rollback") throw MigrationPayloadCopyRejectedForFixture()
-                }.receiptId
+                "joint-activate", "joint-activate-rollback" -> {
+                    if (closedActivation) throw MigrationPayloadCopyRejectedForFixture()
+                    joint.activate(authority) {
+                        check(execute("INSERT INTO fixture_import(source_id,value) VALUES (0,'activated')") == 1L)
+                        if (operation == "joint-activate-rollback") throw MigrationPayloadCopyRejectedForFixture()
+                    }.receiptId
+                }
                 "joint-generic" -> batches.activate(authority, member.plan, member.manifestVersion, member.manifestDigest,
                     origin::retirement) { error("Generic activation bypassed the payload profile") }.receiptId
                 else -> error("Unknown joint drain operation")
@@ -175,22 +185,30 @@ internal class ExternalPayloadMigrationFixture(private val db: DbContext, privat
         val actual = member.copy(manifestDigest = fields[2])
         val owned = cutover(actual)
         return when (operation) {
-            "joint-profile" -> if (fields[1] == "profile") owned.ownerProfileDigest("migration-target")
-                else owned.ownerManifest(authority, "migration-target")
+            "joint-profile" -> when {
+                fields[1] == "profile" && closedActivation -> owned.closedExternalOwnerProfileDigest("migration-target")
+                fields[1] == "profile" -> owned.ownerProfileDigest("migration-target")
+                closedActivation -> owned.closedExternalOwnerManifest(authority, "migration-target")
+                else -> owned.ownerManifest(authority, "migration-target")
+            }
             "joint-activation" -> Json.encodeToString(batches.activation(actual.plan, actual.manifestVersion, actual.manifestDigest)
                 ?: throw MigrationPayloadCopyRejectedForFixture())
             "joint-generic" -> batches.activate(authority, actual.plan, actual.manifestVersion, actual.manifestDigest,
                 origin::retirement) { error("Generic activation bypassed the owned payload profile") }.receiptId
-            "joint-activate", "joint-activate-rollback" -> owned.activateOwned(authority, "migration-target") { copies ->
-                check(copies.size == 1)
-                for ((binding, owner) in copies) {
-                    check(execute("""
-                        INSERT INTO fixture_installed_payload_owner(owner,object_key) VALUES (:owner,CAST(:key AS uuid))
-                    """.trimIndent(), mapOf("owner" to owner, "key" to binding.objectKey)) == 1L)
+            "joint-activate", "joint-activate-rollback" -> {
+                val install: suspend DbContext.(List<MigrationOwnedPayload>) -> Unit = { copies ->
+                    check(copies.size.toLong() == actual.manifestVersion)
+                    for ((binding, owner) in copies) {
+                        check(execute("""
+                            INSERT INTO fixture_installed_payload_owner(owner,object_key) VALUES (:owner,CAST(:key AS uuid))
+                        """.trimIndent(), mapOf("owner" to owner, "key" to binding.objectKey)) == 1L)
+                    }
+                    fetchAll("SELECT nextval('fixture_owned_install_attempt') AS witness")
+                    if (operation == "joint-activate-rollback") throw MigrationPayloadCopyRejectedForFixture()
                 }
-                fetchAll("SELECT nextval('fixture_owned_install_attempt') AS witness")
-                if (operation == "joint-activate-rollback") throw MigrationPayloadCopyRejectedForFixture()
-            }.receiptId
+                if (closedActivation) owned.activateClosedExternalOwned(authority, "migration-target", install).receiptId
+                else owned.activateOwned(authority, "migration-target", install).receiptId
+            }
             else -> error("Unknown owned payload operation")
         }
     }

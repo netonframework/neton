@@ -18,8 +18,10 @@ from threading import Event, Lock, Thread
 from urllib.parse import urlsplit
 
 from durable_dc03 import ROOT, database, expect, hold_table, request, start, stop
+from durable_outbox_copy import wait_for
 from durable_payload import minio
 from durable_payload_external_closure import Minio
+from saga_forward_cutover import kill, unread_post
 
 
 def archive_target(original, sql, archive, profile="inbox"):
@@ -1065,15 +1067,326 @@ def run_closed_external_drain(binary):
         print("DC-51 closed external drain PASS: direct and broker closure, held MinIO verification, restart and no post-cut I/O")
 
 
+def run_closed_external_activation(binary, *, stale):
+    with ExitStack() as stack:
+        work = Path(stack.enter_context(TemporaryDirectory()))
+        origin_dir, target_dir = work / "origin", work / "target"
+        origin_dir.mkdir()
+        target_dir.mkdir()
+        source, target = Minio(stack, origin_dir), Minio(stack, target_dir)
+        source_wire, target_wire = [], []
+        source_endpoint, _ = object_relay(stack, f"http://127.0.0.1:{source.port}",
+                                          lambda verb, path: source_wire.append((verb, path)))
+        target_endpoint, _ = object_relay(stack, f"http://127.0.0.1:{target.port}",
+                                          lambda verb, path: target_wire.append((verb, path)))
+        source_uri, origin = stack.enter_context(database("migration"))
+        target_uri, destination = stack.enter_context(database("migration"))
+        migrations = ROOT / "neton-durable/sql/postgresql"
+        for sql in (origin, destination):
+            sql((ROOT / "examples/durable-dc03/sql/payload.sql").read_text())
+            for migration in ("V038__payload_external_upload_closure.sql", "V040__payload_multipart_fence.sql",
+                              "V041__payload_multipart_part_receipts.sql", "V042__payload_direct_owner.sql"):
+                sql((migrations / migration).read_text())
+        for migration in ("V027__payload_io_drain.sql", "V031__payload_migration_quiescence.sql",
+                          "V043__payload_external_drain_exclusion.sql", "V052__payload_closed_external_drain.sql"):
+            origin((migrations / migration).read_text())
+        destination((migrations / "V051__payload_owner_handoff.sql").read_text())
+        destination((migrations / "V053__closed_external_payload_bindings.sql").read_text())
+        origin("""
+            CREATE TABLE fixture_external_closure (tenant text,object_key uuid,token uuid,
+                PRIMARY KEY (tenant,object_key,token));
+            INSERT INTO nd_migration_control(resource_id,migration_id,plan_digest,controller_token,controller_until,
+                phase,verified_version,verified_digest)
+            VALUES ('origin','plan',repeat('a',64),'origin-controller',clock_timestamp()+interval '1 hour',
+                'FROZEN',0,repeat('c',64));
+        """)
+        destination("""
+            CREATE TABLE fixture_installed_payload_owner (owner text PRIMARY KEY,object_key uuid UNIQUE NOT NULL);
+            CREATE SEQUENCE fixture_owned_install_attempt;
+        """)
+        tenant, auth = "payload-external-proof", secrets.token_hex(32)
+        plan = {"migration": "plan", "planDigest": "a" * 64, "sourceResource": "origin", "sourceEpoch": 1,
+                "targetResource": "target", "targetIncarnation": "8ccaab66-2096-4d8b-9e70-e4116257b588",
+                "targetEpoch": 2, "sourceSnapshotDigest": "c" * 64}
+        version = 1 if stale else 2
+        expected_proof = None
+        deployment_fenced = False
+        decisions = []
+
+        class IsolationVerifier(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                accepted = (self.path == "/proof" and self.headers.get("Authorization") == "Bearer " + auth
+                            and expected_proof is not None and body == expected_proof and deployment_fenced)
+                decisions.append((body, accepted))
+                reply = b"ISOLATED" if accepted else b"UNVERIFIED"
+                self.send_response(200 if accepted else 409)
+                self.send_header("Content-Length", str(len(reply)))
+                self.end_headers()
+                self.wfile.write(reply)
+
+        verifier = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), IsolationVerifier))
+        thread = Thread(target=verifier.serve_forever, daemon=True)
+        thread.start()
+        stack.callback(thread.join, 5)
+        stack.callback(verifier.shutdown)
+        verifier_endpoint = f"http://127.0.0.1:{verifier.server_port}/proof"
+        service_credentials = source.credentials
+
+        def boot():
+            access, secret = service_credentials
+            target_access, target_secret = target.credentials
+            return start(stack, binary, "payload", source_uri, auth, payload={
+                "ENDPOINT": source_endpoint, "BUCKET": "neton-payload-proof", "ACCESS": access, "SECRET": secret,
+                "DIRECT": "1", "DIRECT_TENANT": tenant, "MULTIPART": "1", "CLOSED_EXTERNAL_DRAIN": "1",
+                "IO_DRAIN": "0", "AUTO": "0", "CLOSED_ACTIVATION": "1", "CLOSED_ACTIVATION_VERSION": str(version),
+                "TARGET_DB": target_uri, "TARGET_ENDPOINT": target_endpoint, "TARGET_BUCKET": "neton-payload-proof",
+                "TARGET_ACCESS": target_access, "TARGET_SECRET": target_secret, "ISOLATION_VERIFIER": verifier_endpoint,
+            })
+
+        proc, port = boot()
+        refused = (409, b"REFUSED")
+
+        def call(path, body=""):
+            return request(port, path, body, auth)
+
+        def ok(path, body=""):
+            status, raw = call(path, body)
+            if status != 200:
+                raise AssertionError(f"{path}: HTTP {status}: {raw!r}")
+            return raw.decode()
+
+        def payload(op, body=""):
+            return ok("/payload/" + op, body)
+
+        def endpoint(op):
+            return "/external-payload/joint-" + op
+
+        def extend(key):
+            origin("""
+                UPDATE nd_payload SET upload_until=now()+interval '10 minutes',retain_until=now()+interval '10 minutes'
+                WHERE object_key=:'key';
+            """, key=key)
+
+        direct = payload("direct-begin")
+        direct_key, direct_token = direct.split("|")
+        extend(direct_key)
+        expect(payload("direct-claim", direct), "CLAIMED")
+        expect(source.call("put", tenant, direct_key, direct_token), "stored")
+        stop(proc)
+        expect(source.call("rotate"), "rotated")  # Per-upload closure; not the deployment fence below.
+        service_credentials = source.credentials
+        expect(source.call("verify", tenant, direct_key, direct_token), "closed")
+        origin("INSERT INTO fixture_external_closure VALUES (:'tenant',:'key',:'token');",
+               tenant=tenant, key=direct_key, token=direct_token)
+        proc, port = boot()
+        expect(payload("direct-close", direct), "CLOSED")
+        expect(payload("direct-stage", direct), "STAGED")
+        expect(payload("direct-attach", direct), "ATTACHED")
+
+        sources = [("direct", direct_key, direct_token, source.body.read_bytes(), "OWNER_DIRECT", "")]
+        if not stale:
+            broker = payload("multipart-begin")
+            broker_key, broker_token = broker.split("|")
+            extend(broker_key)
+            data = b"closed-broker-bytes"
+            etag = payload("multipart-part", f"{broker}|{data.decode()}")
+            expect(payload("multipart-complete", f"{broker}|{etag}"), "COMPLETED")
+            expect(payload("multipart-stage", f"{broker}|{hashlib.sha256(data).hexdigest()}"), "STAGED")
+            expect(payload("multipart-attach", broker), "ATTACHED")
+            namespace = origin("SELECT multipart_store FROM nd_payload WHERE object_key=:'key';", key=broker_key)
+            assert namespace
+            sources.append(("broker", broker_key, broker_token, data, "BROKER_MULTIPART", namespace))
+
+        placeholder = "d" * 64
+        profile = ok(endpoint("profile"), "owned|profile|" + placeholder)
+        expect(ok(endpoint("profile"), "owned|profile|" + "e" * 64), profile)
+        cutover = """
+            INSERT INTO nd_migration_cutover(resource_id,migration_id,source_resource,source_epoch,target_resource,
+                target_incarnation,target_epoch,source_snapshot_digest,activation_group)
+            VALUES (:'resource','plan','origin',1,'target','8ccaab66-2096-4d8b-9e70-e4116257b588',2,
+                repeat('c',64),NULLIF(:'profile',''));
+        """
+        origin(cutover, resource="origin", profile="")
+        destination(cutover, resource="target", profile=profile)
+
+        def copy_wire(case, offset, fresh, owner=None):
+            batch, key, _, content, kind, namespace = case
+            owner = owner or "target-" + batch
+            retention = horizons[batch]
+            fields = ["owned-copy", owner, "controller", batch, str(offset), str(offset), str(offset + 1), key,
+                      "owner", hashlib.sha256(content).hexdigest(), str(len(content))]
+            if fresh:
+                fields.append(str(uuid.uuid4()))
+            return "|".join(fields + [kind, retention, namespace])
+
+        horizons = {
+            batch: origin("SELECT ceil(extract(epoch FROM retain_until)*1000)::bigint FROM nd_payload WHERE object_key=:'key';",
+                          key=key)
+            for batch, key, *_ in sources
+        }
+        receipts = {}
+        for offset, case in enumerate(sources):
+            batch, source_key, source_token, content, kind, namespace = case
+            receipt = json.loads(ok("/external-payload/copy", copy_wire(case, offset, True)))
+            binding, = receipt["bindings"]
+            physical = binding["objectKey"]
+            expect((binding["slot"], binding["digest"], binding["sizeBytes"]),
+                   ("body", hashlib.sha256(content).hexdigest(), len(content)))
+            assert physical != source_key
+            expect(source.call("exists", physical), "missing")
+            expect(target.call("exists", source_key), "missing")
+            target.aws("get-object", "--key", physical, str(target_dir / batch), check=True)
+            expect((target_dir / batch).read_bytes(), content)
+            expect(destination("""
+                SELECT state,migration_owner_pending,migration_bound_owner,
+                    upload_token::text<>:'token',direct_owner IS NULL,multipart_owner IS NULL,
+                    multipart_id IS NULL,multipart_store IS NULL
+                FROM nd_payload WHERE object_key=:'physical';
+            """, token=source_token, physical=physical), f"STAGED|t|target-{batch}|t|t|t|t|t")
+            expect(destination("""
+                SELECT source_object_key,source_owner,source_profile,source_retain_until_ms,
+                    coalesce(source_multipart_store,''),target_owner
+                FROM nd_migration_batch_payload WHERE batch_id=:'batch';
+            """, batch=batch), f"{source_key}|owner|{kind}|{horizons[batch]}|{namespace}|target-{batch}")
+            receipts[batch] = receipt
+
+        manifest = ok(endpoint("profile"), "owned|controller|" + placeholder)
+        expect(len(bytes.fromhex(manifest)), 32)
+        activation = "owned|controller|" + manifest
+        expected_proof = {"first": tenant, "second": {"plan": plan, "manifestVersion": version, "manifestDigest": manifest}}
+        destination("UPDATE nd_migration_control SET verified_version=:'version',verified_digest=:'digest' WHERE resource_id='target';",
+                    version=version, digest=manifest)
+
+        def lookup(batch, owner):
+            slot = f"owned:body:{owner}:{manifest}" if owner is not None else f"plain:body:-:{manifest}"
+            return call(endpoint("lookup"), f"{batch}|{slot}|{uuid.uuid4()}")
+
+        def pending():
+            expect(destination("SELECT phase FROM nd_migration_control WHERE resource_id='target';"), "FROZEN")
+            expect(destination("SELECT count(*) FROM nd_migration_activation;"), "0")
+            expect(destination("SELECT count(*) FROM fixture_installed_payload_owner;"), "0")
+            expect(destination("SELECT last_value,is_called FROM fixture_owned_install_attempt;"), "1|f")
+            expect(destination("SELECT count(*) FROM nd_payload WHERE state='STAGED' AND migration_owner_pending;"),
+                   str(version))
+            for batch, receipt in receipts.items():
+                key = receipt["bindings"][0]["objectKey"]
+                expect(destination("SELECT owner FROM nd_payload_ref WHERE object_key=:'key';", key=key),
+                       "neton-migration:" + receipt["receiptId"])
+                expect(lookup(batch, "target-" + batch), (503, b"UNKNOWN"))
+
+        pending()
+        if stale:
+            expect(payload("direct-detach", direct), "DETACHED")
+            expect(origin("SELECT count(*) FROM nd_payload_ref WHERE object_key=:'key';", key=direct_key), "0")
+            expect(call("/payload/io-drain/start", "plan|120000"), refused)
+            origin("UPDATE nd_payload SET upload_until=now(),retain_until=now() WHERE object_key=:'key';", key=direct_key)
+            expect(payload("direct-collect", direct_key), "COLLECTED")
+            expect(source.call("exists", direct_key), "missing")
+            expect(origin("SELECT state,cleanup_final FROM nd_payload WHERE object_key=:'key';", key=direct_key),
+                   "DELETED|t")
+            expect(target.call("exists", receipts["direct"]["bindings"][0]["objectKey"]), "present")
+
+        expect(payload("io-drain/start", "plan|120000"), "QUIESCENT")
+        retirement = ok(endpoint("retire"), "origin-controller")
+        expect(payload("io-drain/seal"), "SEALED")
+        expect(origin("SELECT retirement_id,tenant,drain_id,profile FROM nd_payload_migration_quiescence;"),
+               f"{retirement}|{tenant}|plan|CLOSED_EXTERNAL")
+        expect(call(endpoint("generic"), activation), refused)
+        before_activation = (list(source_wire), list(target_wire))
+        if not stale:
+            expect(call(endpoint("activate"), activation), refused)
+            expect(decisions, [(expected_proof, False)])
+            pending()
+
+        # Stop the isolated storage deployment, then prove that neither old writer credential
+        # can submit a fresh write. The running/restarted Neton source keeps its fenced credentials.
+        expect(source.call("rotate"), "rotated")
+        for creds in (source.old, service_credentials):
+            denied = source.aws("put-object", "--key", "old-writer-probe", "--body", str(source.body), creds=creds)
+            assert denied.returncode and "InvalidAccessKeyId" in denied.stderr, denied.stderr
+        expect(source.call("exists", "old-writer-probe"), "missing")
+        for batch, key, _, content, _, _ in sources:
+            if stale:
+                expect(source.call("exists", key), "missing")
+            else:
+                source.aws("get-object", "--key", key, str(origin_dir / batch), check=True)
+                expect((origin_dir / batch).read_bytes(), content)
+        deployment_fenced = True
+
+        if stale:
+            # Establish that the exact verifier request is accepted even if the production
+            # path rejects the source snapshot before it consults the verifier.
+            expect(request(verifier.server_port, "/proof", json.dumps(expected_proof), auth), (200, b"ISOLATED"))
+            expect(call(endpoint("activate"), activation), refused)
+            assert all(body == expected_proof and accepted for body, accepted in decisions), decisions
+            pending()
+            expect((source_wire, target_wire), before_activation)
+            expect(origin("SELECT phase FROM nd_migration_control WHERE resource_id='origin';"), "RETIRED")
+            print("DC-51 joined closed external stale copy PASS: detached and collected source cannot activate under valid local seal and write fence")
+            return
+
+        with unread_post(port, endpoint("activate"), activation, auth):
+            committed = wait_for(lambda: destination("SELECT receipt_id FROM nd_migration_activation;"),
+                                 bool, "joined owned activation committed before closing its HTTP response")
+            kill(proc)
+        expect(decisions, [(expected_proof, False), (expected_proof, True)])
+        expect((source_wire, target_wire), before_activation)
+        deployment_fenced = False  # Replay must not consult the verifier or copy again.
+        proc, port = boot()
+        expect(ok(endpoint("activate"), activation), committed)
+        expect(ok(endpoint("activate-rollback"), activation), committed)
+        receipt = json.loads(ok(endpoint("activation"), activation))
+        expect((receipt["receiptId"], receipt["retirementId"], receipt["manifestDigest"]),
+               (committed, retirement, manifest))
+        expect(decisions, [(expected_proof, False), (expected_proof, True)])
+        expect(destination("SELECT last_value,is_called FROM fixture_owned_install_attempt;"), "1|t")
+        expect(destination("SELECT phase FROM nd_migration_control WHERE resource_id='target';"), "ACTIVATED")
+        expect(origin("SELECT phase FROM nd_migration_control WHERE resource_id='origin';"), "RETIRED")
+
+        for offset, case in enumerate(sources):
+            batch, _, _, _, _, _ = case
+            original = receipts[batch]
+            expect(json.loads(ok("/external-payload/copy", copy_wire(case, offset, False))), original)
+            expect(call("/external-payload/copy", copy_wire(case, offset, False, "wrong-owner")), refused)
+            key = original["bindings"][0]["objectKey"]
+            expect(destination("SELECT owner FROM fixture_installed_payload_owner WHERE object_key=:'key';", key=key),
+                   "target-" + batch)
+            expect(destination("SELECT owner FROM nd_payload_ref WHERE object_key=:'key';", key=key), "target-" + batch)
+        expect((source_wire, target_wire), before_activation)
+        for batch, _, _, content, _, _ in sources:
+            key = receipts[batch]["bindings"][0]["objectKey"]
+            reads_before = len(target_wire)
+            expect(lookup(batch, "wrong-owner"), (403, b"FORBIDDEN"))
+            expect(lookup(batch, None), (403, b"FORBIDDEN"))
+            expect(len(target_wire), reads_before)
+            expect(lookup(batch, "target-" + batch), (200, content))
+            expect([(verb, urlsplit(path).path.rsplit("/", 1)[-1]) for verb, path in target_wire[reads_before:]],
+                   [("GET", key)])
+        expect(source_wire, before_activation[0])
+        print("DC-51 joined closed external activation PASS: direct and broker owners, lost reply recovery and original-key reads without re-copy")
+
+
+def run_closed_activations(binary):
+    run_closed_external_activation(binary, stale=True)
+    run_closed_external_activation(binary, stale=False)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--external-evidence-only", action="store_true")
     mode.add_argument("--closed-drain-only", action="store_true")
+    mode.add_argument("--closed-activation-only", action="store_true")
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
-    if args.closed_drain_only:
+    if args.closed_activation_only:
+        run_closed_activations(binary)
+    elif args.closed_drain_only:
         run_closed_external_drain(binary)
     elif args.external_evidence_only:
         run_external_evidence(binary)
@@ -1083,3 +1396,4 @@ if __name__ == "__main__":
         run_direct_http_closure(binary)
         run_external_evidence(binary)
         run_closed_external_drain(binary)
+        run_closed_activations(binary)

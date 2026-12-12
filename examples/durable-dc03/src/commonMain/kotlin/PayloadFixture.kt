@@ -50,7 +50,12 @@ import neton.storage.s3.S3MultipartStorage
 internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: DbContext, auto: Boolean,
     migrationDb: DbContext = db, env: (String) -> String) {
     val closedExternalDrain = getEnv("DC03_PAYLOAD_CLOSED_EXTERNAL_DRAIN") == "1"
-    require(!closedExternalDrain || getEnv("DC03_PAYLOAD_TARGET_ENDPOINT") == null) {
+    val closedActivation = getEnv("DC03_PAYLOAD_CLOSED_ACTIVATION") == "1"
+    val targetEndpoint = getEnv("DC03_PAYLOAD_TARGET_ENDPOINT")
+    require(!closedActivation || (closedExternalDrain && targetEndpoint != null && migrationDb !== db)) {
+        "Joined closed external activation requires a closed external source and an independent target"
+    }
+    require(!closedExternalDrain || targetEndpoint == null || closedActivation) {
         "Closed external drain fixture does not expose migration activation"
     }
     runBlocking {
@@ -100,14 +105,16 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
     }
 
     try {
-        val migration = getEnv("DC03_PAYLOAD_TARGET_ENDPOINT")?.let { endpoint ->
+        val migration = targetEndpoint?.let { endpoint ->
             val bucket = env("TARGET_BUCKET")
             require(endpoint != env("ENDPOINT") || bucket != env("BUCKET"))
             val target = StorageOperatorFactory.create(SourceConfig(type = "s3", endpoint = endpoint,
                 region = "us-east-1", bucket = bucket, accessKey = env("TARGET_ACCESS"),
                 secretKey = env("TARGET_SECRET"), pathStyle = true), client)
             val verifier = getEnv("DC03_PAYLOAD_ISOLATION_VERIFIER")
-            ExternalPayloadMigrationFixture(migrationDb, db, catalog, storage, target, client, drainEnabled) { member, tenant ->
+            ExternalPayloadMigrationFixture(migrationDb, db, catalog, storage, target, client, drainEnabled,
+                closedActivation = closedActivation, sourceTenant = if (closedExternalDrain) externalTenant else "local",
+                manifestVersion = if (closedActivation) env("CLOSED_ACTIVATION_VERSION").toLong() else 1) { member, tenant ->
                 if (verifier == null) false else try {
                     val response = client.request(HttpClientRequest(HttpClientMethod.Post, verifier,
                         HttpHeaders.of("Authorization" to auth), HttpClientBody.Json(Json.encodeToString(tenant to member))))
@@ -140,7 +147,10 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
                     }
                     val plan = MigrationCutoverPlan("closed-external", "a".repeat(64), "external-origin", 1,
                         "external-target", "8ccaab66-2096-4d8b-9e70-e4116257b588", 2, "c".repeat(64))
-                    val sealed = try { catalog.sealClosedExternalDrain(plan) }
+                    val sealed = try {
+                        if (closedActivation) requireNotNull(migration).sealClosedSource()
+                        else catalog.sealClosedExternalDrain(plan)
+                    }
                     catch (_: MigrationBatchConflict) { false }
                     if (!sealed) ctx.response.status = HttpStatus.CONFLICT
                     ctx.response.text(if (sealed) "SEALED" else "REFUSED")
