@@ -690,7 +690,8 @@ def run_upload_restore(binary):
                          ("multipart-abort", part), ("direct-claim", direct), ("managed-put", f"{managed}|replacement")):
             expect(call(clone, op, body), refused)
 
-        for statement in ("UPDATE nd_payload_reader SET expires_at=clock_timestamp();",
+        for statement in ("DELETE FROM nd_payload_restore_quarantine;", "TRUNCATE nd_payload_restore_quarantine;",
+                          "UPDATE nd_payload_reader SET expires_at=clock_timestamp();",
                           "DELETE FROM nd_payload_ref;", "TRUNCATE nd_payload_reader;"):
             attempt = subprocess.run(
                 ["psql", "-h", "127.0.0.1", "-Xq", "-v", "ON_ERROR_STOP=1", "-d", restored,

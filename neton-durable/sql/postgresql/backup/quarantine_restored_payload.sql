@@ -12,6 +12,7 @@ LOCK TABLE public.nd_payload, public.nd_payload_ref, public.nd_payload_reader IN
 CREATE TABLE IF NOT EXISTS public.nd_payload_restore_quarantine (
     singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton)
 );
+DROP TRIGGER IF EXISTS nd_restored_payload_seal ON public.nd_payload_restore_quarantine;
 INSERT INTO public.nd_payload_restore_quarantine DEFAULT VALUES ON CONFLICT DO NOTHING;
 REVOKE ALL ON TABLE public.nd_payload_restore_quarantine FROM PUBLIC;
 
@@ -23,7 +24,8 @@ $$;
 DO $$
 DECLARE relation text;
 BEGIN
-    FOREACH relation IN ARRAY ARRAY['nd_payload','nd_payload_ref','nd_payload_reader','nd_payload_external_probe',
+    FOREACH relation IN ARRAY ARRAY['nd_payload_restore_quarantine',
+        'nd_payload','nd_payload_ref','nd_payload_reader','nd_payload_external_probe',
         'nd_payload_io_drain','nd_payload_migration_quiescence','nd_payload_version_delete','nd_payload_multipart_lifecycle_proof',
         'nd_payload_multipart_part_proof',
         'nd_migration_control',

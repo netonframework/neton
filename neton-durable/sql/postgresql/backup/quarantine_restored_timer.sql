@@ -12,6 +12,7 @@ LOCK TABLE public.nd_timer_cutover, public.nd_timer_owner, public.nd_timer IN AC
 CREATE TABLE IF NOT EXISTS public.nd_timer_restore_quarantine (
     singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton)
 );
+DROP TRIGGER IF EXISTS nd_restored_timer_seal ON public.nd_timer_restore_quarantine;
 INSERT INTO public.nd_timer_restore_quarantine DEFAULT VALUES ON CONFLICT DO NOTHING;
 REVOKE ALL ON TABLE public.nd_timer_restore_quarantine FROM PUBLIC;
 
@@ -23,7 +24,7 @@ $$;
 DO $$
 DECLARE relation text;
 BEGIN
-    FOREACH relation IN ARRAY ARRAY['nd_timer_cutover','nd_timer_owner','nd_timer'] LOOP
+    FOREACH relation IN ARRAY ARRAY['nd_timer_restore_quarantine','nd_timer_cutover','nd_timer_owner','nd_timer'] LOOP
         EXECUTE format('DROP TRIGGER IF EXISTS nd_restored_timer_seal ON public.%I', relation);
         EXECUTE format('CREATE TRIGGER nd_restored_timer_seal BEFORE INSERT OR UPDATE OR DELETE OR TRUNCATE
             ON public.%I FOR EACH STATEMENT EXECUTE FUNCTION public.nd_reject_restored_timer_write()', relation);

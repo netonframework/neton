@@ -46,6 +46,8 @@ def restore_timer_archive(entry, env, live_uri, side):
             assert busy.returncode and "already being restored" in busy.stderr, busy.stderr
         first = restore(name)
         assert first.returncode == 0, first.stderr
+        repeated = restore(name)
+        assert repeated.returncode == 0, repeated.stderr
         expect(restored("SELECT phase FROM nd_timer_cutover;"), "ACTIVE" if side == "target" else "RETIRED")
         snapshot_sql = "SELECT slot,state,version FROM nd_timer ORDER BY slot,generation;"
         snapshot = restored(snapshot_sql)
@@ -54,9 +56,11 @@ def restore_timer_archive(entry, env, live_uri, side):
             subprocess.run(entry, env=dict(env, **{f"DC03_INBOX_{side.upper()}": uri},
                                           DC03_TIMER_STEP=f"restore-{side}"), check=True, timeout=20)
             expect(restored(snapshot_sql), snapshot)
-        denied = subprocess.run(["psql", "-Xqw", "-v", "ON_ERROR_STOP=1", "-d", uri,
-                                 "-c", "UPDATE nd_timer SET state='FIRED';"], capture_output=True, text=True)
-        assert denied.returncode and "Restored timers are quarantined" in denied.stderr, denied.stderr
+        for statement in ("UPDATE nd_timer SET state='FIRED';", "DELETE FROM nd_timer_restore_quarantine;",
+                          "TRUNCATE nd_timer_restore_quarantine;"):
+            denied = subprocess.run(["psql", "-Xqw", "-v", "ON_ERROR_STOP=1", "-d", uri,
+                                     "-c", statement], capture_output=True, text=True)
+            assert denied.returncode and "Restored timers are quarantined" in denied.stderr, denied.stderr
 
 
 def start_timer_http(stack, entry, env, stage, ready, token, peer=None):

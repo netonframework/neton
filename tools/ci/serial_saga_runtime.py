@@ -38,7 +38,8 @@ def verify_restore_seals(sql):
         DO $$
         DECLARE tbl regclass;
         BEGIN
-            FOREACH tbl IN ARRAY ARRAY['public.ns_saga_start','public.ns_serial_saga','public.ns_serial_saga_intent',
+            FOREACH tbl IN ARRAY ARRAY['public.ns_serial_saga_restore_quarantine',
+                'public.ns_saga_start','public.ns_serial_saga','public.ns_serial_saga_intent',
                 'public.ns_serial_saga_cutover','public.ns_serial_saga_command_scope','public.ns_serial_saga_recovery_evidence',
                 'public.nd_management_command','public.nd_management_audit','public.ns_serial_saga_retention',
                 'public.ns_serial_saga_capacity_profile','public.ns_serial_saga_pending_capacity',

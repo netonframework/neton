@@ -30,6 +30,7 @@ BEGIN
     ) THEN
         RAISE EXCEPTION 'Restore epoch must exceed archived Serial Saga epochs';
     END IF;
+    DROP TRIGGER IF EXISTS ns_restored_saga_seal ON public.ns_serial_saga_restore_quarantine;
     INSERT INTO public.ns_serial_saga_restore_quarantine(restore_epoch) VALUES (reserved)
     ON CONFLICT (singleton) DO UPDATE SET restore_epoch=EXCLUDED.restore_epoch;
 END;
@@ -48,7 +49,7 @@ DECLARE
     -- Command history is shared: this recovery database must never serve live workloads.
     sealed_tables text[] := ARRAY['ns_saga_start','ns_serial_saga','ns_serial_saga_intent',
         'ns_serial_saga_cutover','ns_serial_saga_command_scope','ns_serial_saga_recovery_evidence',
-        'nd_management_command','nd_management_audit'];
+        'nd_management_command','nd_management_audit','ns_serial_saga_restore_quarantine'];
 BEGIN
     -- V013 backups predate retention and capacity. Never silently accept part of V015.
     IF to_regclass('public.ns_serial_saga_retention') IS NOT NULL THEN
