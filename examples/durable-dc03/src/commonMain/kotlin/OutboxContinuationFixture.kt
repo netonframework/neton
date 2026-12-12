@@ -21,6 +21,7 @@ import neton.durable.SubmissionLookup
 import neton.durable.SenderTargetResults
 import neton.durable.transaction
 import neton.http.http
+import neton.http.diagnostics.httpTraceContext
 import neton.routing.get
 import neton.routing.post
 import neton.routing.routing
@@ -107,6 +108,7 @@ internal fun outboxContinuationFixture(args: Array<String>, port: Int, auth: Str
         getEnv("DC03_OUTBOX_GENERATION")?.toLong() ?: 1L)
     Neton.run(args) {
         http { this.port = port }
+        if (getEnv("DC03_TRACE_PROPAGATE") == "1") httpTraceContext { it == "127.0.0.1" }
         routing {
             get("/ready") { it.response.text("outbox") }
             for (namespace in listOf("alpha", "beta")) {

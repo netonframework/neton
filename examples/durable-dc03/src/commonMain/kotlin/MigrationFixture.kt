@@ -25,6 +25,7 @@ import neton.durable.OutboxScope
 import neton.durable.PayloadCatalog
 import neton.durable.PayloadUploadUnavailable
 import neton.http.http
+import neton.http.diagnostics.httpTraceContext
 import neton.http.client.HttpClient
 import neton.http.client.HttpClientBody
 import neton.http.client.HttpClientException
@@ -118,6 +119,7 @@ internal fun migrationFixture(args: Array<String>, port: Int, auth: String, db: 
     }
     try { Neton.run(args) {
         http { this.port = port }
+        if (getEnv("DC03_MIGRATION_CONTINUATIONS") == "1") httpTraceContext { it == "127.0.0.1" }
         routing {
             get("/ready") { it.response.text("migration") }
             business?.routes(this, auth, ::trustedRetirement)

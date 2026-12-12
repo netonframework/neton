@@ -186,10 +186,10 @@ class DurableClient(
                 ?: throw OutboxAdmissionRejected()
             val prior = existing(submission)
             if (prior != null) {
-                if (prior != reserved) throw SubmissionConflict()
+                if (prior != reserved.id) throw SubmissionConflict()
                 return@enlistedMutation EnlistedMessage(prior)
             }
-            EnlistedMessage(appendFresh(submission, reserved)).also { apply(it) }
+            EnlistedMessage(appendFresh(submission, reserved.id, inheritedTrace = reserved.trace)).also { apply(it) }
         }
 
     internal suspend fun enqueueComposed(submission: Submission): EnlistedMessage =
@@ -217,11 +217,12 @@ class DurableClient(
     }
 
     private suspend fun appendFresh(submission: Submission, reservedId: String? = null,
-        continuationParent: Boolean = false): String {
+        continuationParent: Boolean = false, inheritedTrace: OutboxDeliveryTrace? = null): String {
         // Check persisted values, not just row counts: a trigger can redirect a reserved write.
         // Legacy single-event writers do not require the V029 fan-out column.
         val singleTarget = if (continuationParent || reservedId != null) "AND fanout_invocation_id IS NULL" else ""
-        val trace = currentHttpTrace()
+        // A delayed redemption can run in an unrelated request or a worker with no HTTP context.
+        val trace = if (inheritedTrace == null) currentHttpTrace() else null
         val row = db.fetchAll("""
             WITH admitted AS (
                 INSERT INTO nd_submission(namespace, tenant, caller_scope, submission_key, request_digest, retention_until, operation_id)
@@ -258,7 +259,8 @@ class DurableClient(
             "subscription" to submission.subscriptionVersion, "operation" to submission.operationType,
             "schema" to submission.schemaVersion, "payload" to submission.payload, "accept" to submission.acceptUntil,
             "execute" to submission.executeUntil, "retain" to submission.retentionUntil,
-            "trace" to trace?.traceId, "parent" to trace?.spanId,
+            "trace" to (inheritedTrace?.traceId ?: trace?.traceId),
+            "parent" to (inheritedTrace?.parentSpanId ?: trace?.spanId),
         )).singleOrNull() ?: throw OutboxAdmissionRejected()
         return db.joinedMutation {
             if (!row.boolean("published")) throw OutboxAdmissionRejected()

@@ -48,7 +48,8 @@ internal fun outboxTraceFixture(args: Array<String>, role: String, port: Int, au
     val client = if (role == "outbox") HttpClient.create {
         getEnv("DC03_TRACE_HTTP_TIMEOUT_MS")?.toLong()?.let { requestMillis = it }
     } else null
-    val writer = OutboxWriter("outbox-fixture", 1)
+    val writer = OutboxWriter(getEnv("DC03_OUTBOX_RESOURCE") ?: "outbox-fixture",
+        getEnv("DC03_OUTBOX_GENERATION")?.toLong() ?: 1L)
     val durable = DurableClient(db, OutboxScope("dc03", "local", "orders"), writer)
     var relay: Job? = null
     try {
@@ -81,7 +82,8 @@ internal fun outboxTraceFixture(args: Array<String>, role: String, port: Int, au
                         if (fields["outcome"] == "MISMATCHED") error("fixture attempt logger failed")
                     }
                 }
-                val transport = NetonHttpOutboxTransport(instrumented, mapOf(OutboxHttpRoute("notifications", "ledger") to
+                val destination = getEnv("DC03_TRACE_DESTINATION") ?: "notifications"
+                val transport = NetonHttpOutboxTransport(instrumented, mapOf(OutboxHttpRoute(destination, "ledger") to
                     OutboxHttpPeer(peer, auth, propagateDeliveryTrace = getEnv("DC03_TRACE_PROPAGATE") == "1")), attemptLogger)
                 relay = CoroutineScope(Dispatchers.Default).launch {
                     OutboxDispatcher(db, writer, transport, concurrency = 1, pollMillis = 25,

@@ -13,7 +13,8 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 from urllib.parse import urlsplit
 
-from durable_dc03 import ROOT, database, expect, request, start
+from durable_dc03 import ROOT, _hold_fixture_lock, database, expect, request, start
+from durable_outbox_trace import TRACE, OTHER, PARENT
 from durable_outbox_copy import wait_for
 from saga_forward_cutover import kill, unread_post
 
@@ -100,6 +101,57 @@ def assert_restore_isolated(stack, binary, restore_uri, restore, resource, gener
     print("DC-21 Outbox continuation restore PASS: original reservation retained; restored generations cannot redeem or dispatch")
 
 
+def trace_redemption(stack, binary, uri, target, binding, auth, child, original):
+    receiver_uri, receiver = stack.enter_context(database("receiver"))
+    receiver("""
+        CREATE TABLE trace_fixture_attempt(seq bigserial PRIMARY KEY, message_id text NOT NULL,
+            trace_id text NOT NULL, parent_span_id text NOT NULL, receipt_id text NOT NULL);
+    """)
+    target("""
+        CREATE TABLE trace_fixture_sender_attempt(seq bigserial PRIMARY KEY, trace_id text NOT NULL,
+            span_id text NOT NULL, parent_span_id text NOT NULL);
+        UPDATE nd_outbox SET next_attempt_at=clock_timestamp()-interval '1 day' WHERE operation_id=:'child';
+    """, child=child)
+    message = target("SELECT message_id FROM nd_outbox WHERE operation_id=:'child';", child=child)
+    _, port = start(stack, binary, "receiver", receiver_uri, auth, trace={"FIXTURE": "1"})
+
+    def launch():
+        return start(stack, binary, "outbox", uri, auth, outbox_binding=binding, trace={
+            "FIXTURE": "1", "DESTINATION": "ledger", "PROPAGATE": "1", "ALLOW_STOP": "1",
+            "PEER": f"http://127.0.0.1:{port}/trace-receive"})[0]
+
+    # The receiver writes its trace witness after committing the business receipt but before sending the ACK.
+    with _hold_fixture_lock(receiver, "LOCK trace_fixture_attempt IN ACCESS EXCLUSIVE MODE; SELECT pg_backend_pid();",
+                            "receiver trace witness") as blocked:
+        first = launch()
+        blocked(1)
+        receipt = receiver("SELECT receipt_id FROM nd_dc03_inbox WHERE message_id=:'message';", message=message)
+        expect(str(uuid.UUID(receipt)), receipt)
+        expect(receiver("SELECT balance,applies FROM ledger;"), "7|1")
+        kill(first)
+    wait_for(lambda: receiver("SELECT count(*) FROM trace_fixture_attempt;"), lambda n: n == "1", "first attempt")
+    expect(target("""
+        UPDATE nd_outbox SET lease_until=clock_timestamp()
+        WHERE operation_id=:'child' AND delivery_state='LEASED' AND attempts=1 AND receipt_id IS NULL
+        RETURNING message_id;
+    """, child=child), message)
+    launch()
+    wait_for(lambda: target("SELECT count(*) FROM nd_outbox WHERE delivery_state='HANDED_OFF';"),
+             lambda n: n == "5", "all migrated workflow events handed off")
+    expect(target("SELECT attempts,receipt_id FROM nd_outbox WHERE operation_id=:'child';", child=child),
+           f"2|{receipt}")
+    spans = target("""
+        SELECT span_id FROM trace_fixture_sender_attempt WHERE trace_id || '|' || parent_span_id=:'original'
+        ORDER BY seq LIMIT 2;
+    """, original=original).splitlines()
+    expect(len(set(spans)), 2)
+    expect(receiver("""
+        SELECT trace_id,parent_span_id,receipt_id FROM trace_fixture_attempt WHERE message_id=:'message' ORDER BY seq;
+    """, message=message).splitlines(), [f"{TRACE}|{span}|{receipt}" for span in spans])
+    expect(receiver("SELECT balance,applies FROM ledger;"), "35|5")
+    print("N12-05 continuation delivery PASS: parent trace survives cutover, two spans, one receipt and one effect")
+
+
 def run(binary, with_restore=False, with_saga_group=False, with_frozen_saga_group=False, mixed_inventory=False):
     assert not (with_frozen_saga_group and (with_restore or with_saga_group))
     assert not mixed_inventory or with_frozen_saga_group
@@ -139,7 +191,7 @@ def run(binary, with_restore=False, with_saga_group=False, with_frozen_saga_grou
 
         def continuation_port(uri, binding):
             with patch.dict(os.environ, DC03_OUTBOX_CONTINUATION_FIXTURE="1"):
-                return start(stack, binary, "outbox", uri, auth, outbox_binding=binding)[1]
+                return start(stack, binary, "outbox", uri, auth, outbox_binding=binding, trace={"PROPAGATE": "1"})[1]
 
         def control(uri, binding, peer=None, group_peers=None):
             config = {"RESOURCE": binding[0]}
@@ -153,7 +205,9 @@ def run(binary, with_restore=False, with_saga_group=False, with_frozen_saga_grou
         target_app = continuation_port(target_uri, target_binding)
 
         def workflow(port, namespace, operation, **values):
-            return call(port, f"/continuation/{namespace}/{operation}", dict(deadline=deadline, **values))
+            trace = TRACE if port == source_app and operation == "begin" else OTHER
+            return request(port, f"/continuation/{namespace}/{operation}", json.dumps(dict(deadline=deadline, **values)),
+                           auth, traceparent=f"00-{trace}-{PARENT}-01")
 
         def begin(namespace, key):
             status, body = workflow(source_app, namespace, "begin", key=key)
@@ -162,6 +216,13 @@ def run(binary, with_restore=False, with_saga_group=False, with_frozen_saga_grou
 
         spent_parent = begin("alpha", "already-spent")
         unspent_parent = begin("beta", "not-yet-spent")
+        def lineage(sql, operation):
+            return sql("SELECT delivery_trace_id,delivery_parent_span_id FROM nd_outbox WHERE operation_id=:'op';",
+                       op=operation)
+
+        original = lineage(source, unspent_parent)
+        expect(original.split("|")[0], TRACE)
+        assert original.split("|")[1] != PARENT
         if with_restore:
             _, normal_port = start(stack, binary, "outbox", source_uri, auth, outbox_binding=source_binding)
             expect(call(normal_port, "/outbox/submit", dict(key="fills-normal", payload="7", deadline=deadline))[0], 200)
@@ -170,6 +231,7 @@ def run(binary, with_restore=False, with_saga_group=False, with_frozen_saga_grou
         status, body = workflow(source_app, "alpha", "redeem", parent=spent_parent)
         expect(status, 200)
         spent_child = body.decode()
+        expect(lineage(source, spent_child), lineage(source, spent_parent))
         unspent_child = source("SELECT child_operation_id FROM nd_outbox_continuation WHERE parent_operation_id=:'parent';",
                                parent=unspent_parent)
         expect(workflow(source_app, "beta", "normal", key="must-pause"), (503, b"ADMISSION_REJECTED"))
@@ -365,6 +427,11 @@ def run(binary, with_restore=False, with_saga_group=False, with_frozen_saga_grou
         expect(workflow(target_app, "beta", "normal", key="still-capped"), (503, b"ADMISSION_REJECTED"))
         expect(target("SELECT count(*) FROM fixture_continuation_effect;"), "2")
         expect(source("SELECT count(*) FROM fixture_continuation_effect;"), "1")
+        expect(lineage(target, spent_child), lineage(source, spent_parent))
+        expect(lineage(target, unspent_parent), original)
+        expect(lineage(target, unspent_child), original)
+        if not with_restore:
+            trace_redemption(stack, binary, target_uri, target, target_binding, auth, unspent_child, original)
         if archive:
             restore_uri, restored, archived_child = archive
             expect(archived_child, unspent_child)
