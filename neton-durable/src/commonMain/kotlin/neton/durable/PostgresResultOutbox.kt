@@ -127,12 +127,13 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
         override suspend fun enqueue(transaction: DbContext, receipt: AsyncInboxReceipt) {
             check(transaction === db)
             db.requireInboxTerminal(scope, receipt)
-            val binding = transaction.fetchAll("""
-                SELECT result_operation_id::text AS operation,result_send_until AS deadline FROM nd_async_inbox
-                WHERE $inboxWhere AND receipt_id=CAST(:receipt AS uuid) AND result_operation_id IS NOT NULL
-            """.trimIndent(), args + ("receipt" to receipt.receiptId)).singleOrNull() ?: throw ResultOutboxUnavailable()
-            this@PostgresResultOutbox.enqueue(transaction, SenderResultPush(binding.string("operation"), receipt),
-                binding.long("deadline"))
+            db.joinedMutation {
+                val binding = fetchAll("""
+                    SELECT result_operation_id::text AS operation,result_send_until AS deadline FROM nd_async_inbox
+                    WHERE $inboxWhere AND receipt_id=CAST(:receipt AS uuid) AND result_operation_id IS NOT NULL
+                """.trimIndent(), args + ("receipt" to receipt.receiptId)).singleOrNull() ?: throw ResultOutboxUnavailable()
+                enqueueTerminal(SenderResultPush(binding.string("operation"), receipt), binding.long("deadline"))
+            }
         }
     }
 
@@ -153,11 +154,15 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
             throw ResultOutboxUnavailable()
     }
 
-    /** Enlist from the Async Inbox terminal sink, before its outer transaction commits. */
+    /** After owner admission a failed enqueue aborts the Inbox transaction even if the sink catches it. */
     suspend fun enqueue(transaction: DbContext, push: SenderResultPush, sendUntil: Long) {
         check(transaction === db) { "RESULT needs its bound owner transaction" }
+        db.requireInboxTerminal(scope, push.receipt)
+        db.joinedMutation { enqueueTerminal(push, sendUntil) }
+    }
+
+    private suspend fun enqueueTerminal(push: SenderResultPush, sendUntil: Long) {
         val receipt = push.receipt
-        db.requireInboxTerminal(scope, receipt)
         val id = receipt.identity
         require(outboxUuid.matches(push.operationId) && id.protocolVersion == 1 &&
             InboxScope(id.namespace, id.tenant, id.source, id.target) == scope &&

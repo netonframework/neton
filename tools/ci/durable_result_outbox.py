@@ -22,7 +22,8 @@ from saga_recovery_capacity import process_log
 
 def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callback=False, cancel=False, gate_timeout=False,
         settle_wait=False, pending_reserve=False, send_cutoff=False, client_timeout=False, reserved_sink=False,
-        compete=False, corrupt=None, proof_mode=False, mixed=False, preflight=False, inbox_stop=None):
+        compete=False, corrupt=None, proof_mode=False, mixed=False, preflight=False, inbox_stop=None, catch_full=False):
+    assert not catch_full or (capacity in (256, 4096) and not callback and not reserved_sink)
     assert inbox_stop is None or (inbox_stop in ("success", "reject") and cancel and reserved_sink and not callback)
     assert not compete or (reserved_sink and not callback and capacity == 256 and not pending_reserve)
     assert not mixed or (reserved_sink and not callback and capacity in (256, 4096))
@@ -208,6 +209,7 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                 "DC03_RECEIVER_RESULT_TRACE": "1" if trace and not legacy_sink else "0",
                 "DC03_RESULT_ATTEMPT_DIAGNOSTICS": "1" if trace or exhaust else "0",
                 "DC03_RESULT_AMBIENT_LOG": "1" if trace or exhaust else "0",
+                "DC03_CATCH_RESULT_FULL": "1" if catch_full else "0",
                 "DC03_RESULT_CANCEL_FIXTURE": "1" if cancel or proof_mode or pause_claim else "0",
                 "DC03_RESULT_PREFLIGHT_GATE": "1" if pause_claim else "0",
                 "DC03_INBOX_CANCEL_FIXTURE": "1" if pause_effect else "0",
@@ -635,6 +637,13 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
         if capacity:
             wait_for(lambda: receiver_sql("SELECT is_called FROM capacity_business_attempt;"),
                      lambda value: value == "t", "worker executed business SQL against a full RESULT queue")
+            if catch_full:
+                wait_for(lambda: process_log(receiver.pid), lambda log: "RESULT_FULL_CAUGHT" in log,
+                         "terminal sink caught admission failure")
+                wait_for(lambda: "ASYNC_INBOX_WORKER_PAUSED" in process_log(receiver.pid) or
+                         receiver_sql("SELECT applies FROM ledger;") != "0", bool, "outer transaction finished")
+                expect(receiver_sql("SELECT balance,applies FROM ledger;"), "0|0")
+                assert "ASYNC_INBOX_WORKER_PAUSED" in process_log(receiver.pid)
             envelope = json.dumps(dict(identity=identity, amount=7, expiresAt=expiry))
             status, replay = request(port, "/async/accept", envelope, token)
             expect(status, 202)
@@ -672,6 +681,8 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
             else:
                 expect_summary(port, pending=255, confirmed=2)
             expect(len(wires), 1)
+            if catch_full:
+                print(f"DC-54 RESULT PASS ({capacity} rows): caught enqueue failure still aborts the owner transaction")
             print(f"Automatic RESULT capacity PASS ({capacity} rows): full queue rolls back effect, original receipt resumes once")
             return
         if proof_mode:
@@ -1164,6 +1175,8 @@ if __name__ == "__main__":
     run(binary, expired=True)
     run(binary, capacity=256)
     run(binary, capacity=4096)
+    run(binary, capacity=256, catch_full=True)
+    run(binary, capacity=4096, catch_full=True)
     run(binary, capacity=256, callback=True)
     run(binary, capacity=256, callback=True, pending_reserve=True)
     run(binary, capacity=4096, callback=True)

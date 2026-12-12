@@ -138,6 +138,22 @@ class InboxTransactionPostgresTest {
         assertEquals(accepted, read.lookup(id, deadline))
         val before = observer.applies()
         val balance = observer.balance()
+        val caught = AsyncInbox(db, scope) { owner, receipt ->
+            val push = SenderResultPush(operation, receipt)
+            assertFailsWith<IllegalArgumentException> { resultQueue.enqueue(owner, push, 0) }
+            resultQueue.enqueue(owner, push, deadline)
+            owner.execute("UPDATE ledger SET balance=balance+1 WHERE id=1")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            caught.processNext { _, _ ->
+                execute("UPDATE ledger SET applies=applies+1 WHERE id=1")
+                "result"
+            }
+        }
+        assertEquals(accepted, read.lookup(id, deadline))
+        assertNull(resultQueue.status(accepted.receiptId))
+        assertEquals(before, observer.applies())
+        assertEquals(balance, observer.balance())
         coroutineScope {
             val started = CompletableDeferred<Unit>()
             val cancelled = async {

@@ -286,10 +286,16 @@ fun main(args: Array<String>) {
         val sink = if (resultQueue != null) {
             val operation = env("ASYNC_RESULT_OPERATION")
             val deadline = env("ASYNC_RESULT_DEADLINE").toLong()
+            val catchFull = getEnv("DC03_CATCH_RESULT_FULL") == "1"
             if (asyncResultPool != null) resultQueue.pooledTerminalSink(operation, deadline, asyncResultPool)
             else if (reserveAsyncResult) resultQueue.reservedTerminalSink(operation, deadline)
             else AsyncInboxTerminalSink { transaction, receipt ->
-                resultQueue.enqueue(transaction, SenderResultPush(operation, receipt), deadline)
+                try {
+                    resultQueue.enqueue(transaction, SenderResultPush(operation, receipt), deadline)
+                } catch (failure: ResultOutboxUnavailable) {
+                    if (!catchFull) throw failure
+                    println("RESULT_FULL_CAUGHT")
+                }
             }
         } else if (getEnv("DC03_ASYNC_TERMINAL_INTENT") == "1") AsyncInboxTerminalSink { transaction, receipt ->
             check(transaction.execute("""

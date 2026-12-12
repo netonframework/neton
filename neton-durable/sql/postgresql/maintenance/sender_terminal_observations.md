@@ -45,6 +45,13 @@ rolls back the effect first, then commits the rejection and intent under its
 valid claim. Aliases never enqueue extra terminal receipts. The sink must not
 send HTTP.
 
+For a custom terminal sink, call `PostgresResultOutbox.enqueue` with its exact
+owner transaction and terminal receipt. After these checks pass, an enqueue
+failure marks the transaction rollback-only. Catching the exception or trying
+another enqueue inside the callback cannot commit the business change without
+the intended RESULT. Let the worker resume the original receipt after capacity
+returns; never substitute a new message key.
+
 For automatic receiver delivery, apply V032, V033 and V037 and enlist `PostgresResultOutbox`
 from the terminal sink. Its lifecycle-owned worker sends the original RESULT
 only to the configured peer, using one live lease per scope. Unknown replies
