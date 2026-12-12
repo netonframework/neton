@@ -34,8 +34,8 @@ class PostgresQueryCommandDispatcher(private val db: DbContext, private val scop
         var backoff = 50L
         while (true) {
             try {
-                val sent = dispatch()
-                val polled = pollResult()
+                val sent = dispatch(onWorkerFailure)
+                val polled = pollResult(onWorkerFailure)
                 if (!sent && !polled) delay(100)
                 backoff = 50
             } catch (cancelled: CancellationException) {
@@ -50,8 +50,30 @@ class PostgresQueryCommandDispatcher(private val db: DbContext, private val scop
         }
     }
 
-    private suspend fun dispatch(): Boolean {
-        val row = bridge.standalone(write = true) {
+    private suspend fun claim(onWorkerFailure: () -> Unit, acquire: suspend DbContext.() -> Row?): Row? {
+        var isolated = false
+        val claimed = bridge.standalone(write = true) {
+            val row = acquire() ?: return@standalone null
+            val id = row.string("id")
+            if (hasCompleteSenderPlan(id)) return@standalone row
+            // No wire left the process. Undo the provisional send attempt, never a prior handoff.
+            check(execute("""
+                UPDATE nd_result_target t SET query_dispatch=
+                    (t.query_dispatch-'token'-'leaseUntil'-'nextPollAt') || jsonb_build_object(
+                        'state','NEEDS_ATTENTION','lastFailure','PLAN_INTEGRITY',
+                        'attempts',(t.query_dispatch->>'attempts')::integer -
+                            CASE WHEN t.query_dispatch->>'state'='LEASED' THEN 1 ELSE 0 END)
+                WHERE $owned
+            """.trimIndent(), mapOf("id" to id, "target" to row.string("target_id"), "token" to row.string("token"))) == 1L)
+            isolated = true
+            null
+        }
+        if (isolated) reportWorkerFailure(onWorkerFailure)
+        return claimed
+    }
+
+    private suspend fun dispatch(onWorkerFailure: () -> Unit): Boolean {
+        val row = claim(onWorkerFailure) {
             execute("""
                 WITH exhausted AS (
                     SELECT t.operation_id,t.target_id FROM nd_result_target t JOIN nd_result_plan p USING (operation_id)
@@ -129,9 +151,9 @@ class PostgresQueryCommandDispatcher(private val db: DbContext, private val scop
         return true
     }
 
-    private suspend fun pollResult(): Boolean {
+    private suspend fun pollResult(onWorkerFailure: () -> Unit): Boolean {
         val lookups = lookupTargets ?: return false
-        val row = bridge.standalone(write = true) {
+        val row = claim(onWorkerFailure) {
             fetchAll("""
                 WITH due AS (
                     SELECT t.operation_id,t.target_id,s.retention_until,t.message_id,t.request_digest,p.invocation_id

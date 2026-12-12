@@ -221,7 +221,7 @@ def cutover_single_plan(stack, binary, source, target, src, target_sql, origin, 
 
 
 def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=False, interrupt=None, restore=False,
-                    accept_cutoff=False, retention_cutoff=False):
+                    accept_cutoff=False, retention_cutoff=False, integrity=False):
     with ExitStack() as stack:
         sender_db, src = stack.enter_context(database("outbox_migration" if migrate else "outbox"))
         receiver_db, dst = stack.enter_context(database("receiver"))
@@ -245,6 +245,7 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
         held_terminal, release_terminal = threading.Event(), threading.Event()
         terminal_reply_attempted = threading.Event()
         wires, receipts, lookups = [], [], []
+        observed = []
 
         def boot_receiver(worker):
             with patch.dict("os.environ", {"DC03_QUERY_COMMAND": "1", "DC03_QUERY_COMMAND_WORKER": str(int(worker))}):
@@ -261,6 +262,8 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
                 expect(self.headers["Authorization"], f"Bearer {receive_token}")
                 expect(self.headers["traceparent"], None)  # Local correlation does not opt into propagation.
                 raw = self.rfile.read(int(self.headers["Content-Length"]))
+                if integrity:
+                    observed.append((self.path, json.loads(raw)["identity"]["messageId"]))
                 status, payload = request(receiver_port, self.path, raw, receive_token)
                 if self.path == "/command/accept":
                     expect(status, 202)
@@ -269,7 +272,7 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
                     if len(wires) == 1:
                         accepted.set()
                         expect(release.wait(8), True)
-                        if not settle_wait and not locked_expired and not accept_cutoff and not retention_cutoff:
+                        if not settle_wait and not locked_expired and not accept_cutoff and not retention_cutoff and not integrity:
                             self.close_connection = True
                             return
                     elif settle_wait or interrupt:
@@ -317,7 +320,7 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
                                            "DC03_RESULT_PEER_AUDIT": f"http://127.0.0.1:{relay.server_port}",
                                            "DC03_RESULT_PUSH_TOKEN_LEDGER": evidence_token}
                             | ({"DC03_QUERY_DISPATCH_URL": f"http://127.0.0.1:{relay.server_port}/command/accept"} if dispatch else {})
-                            | ({"DC03_COMMAND_STOP_TOKEN": stop_token} if interrupt == "CANCELLED" else {})
+                            | ({"DC03_COMMAND_STOP_TOKEN": stop_token} if interrupt == "CANCELLED" or integrity else {})
                             | ({"DC03_COMMAND_HTTP_TIMEOUT_MS": "2500"} if interrupt == "CLIENT_TIMEOUT" else {})):
                 return start(stack, binary, "outbox", uri, send_token, outbox_drain=migrate, outbox_binding=binding,
                              trace={"COMMAND_LOG": "1"})
@@ -372,6 +375,52 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
             raise AssertionError(f"No durable receipt; dispatch={src('SELECT query_dispatch FROM nd_result_target;')!r}")
         expect(src("SELECT query_dispatch->>'state',query_dispatch->>'attempts' FROM nd_result_target;"), "LEASED|1")
         expect(dst("SELECT balance,applies FROM ledger;"), "0|0")
+        if integrity:
+            release.set()
+            wait_for(lambda: src("SELECT query_dispatch->>'state' FROM nd_result_target;"),
+                     lambda state: state == "HANDED_OFF", "original receipt before integrity fault")
+            stop_path = "/fixture/command-worker/stop"
+            expect(request(sender_port, stop_path, "", stop_token), (200, b"stopped"))
+            for key in ("broken-send", "healthy"):
+                item = dict(command, identity=dict(identity, messageId=key, invocationId=key))
+                body = json.dumps(dict(key=key, commands=[item], retentionUntil=retention))
+                expect(request(sender_port, "/outbox/query-commands", body, send_token)[0], 200)
+            src("""
+                UPDATE nd_submission SET request_digest='v1:sha256:'||repeat('0',64)
+                    WHERE submission_key IN ('dispatch','broken-send');
+                UPDATE nd_result_target SET query_dispatch=query_dispatch-'nextPollAt'-'token'-'leaseUntil'
+                    WHERE message_id='command-dispatch';
+            """)
+            observed.clear()
+            worker, port = boot_sender()
+            wait_for(lambda: src("""
+                SELECT count(*) FROM nd_result_target
+                WHERE query_dispatch->>'lastFailure'='PLAN_INTEGRITY'
+                  AND query_dispatch->>'state'='NEEDS_ATTENTION'
+                  AND query_dispatch->>'token' IS NULL AND query_dispatch->>'leaseUntil' IS NULL;
+            """), lambda count: count == "2", "incomplete send and poll plans isolated")
+            wait_for(lambda: src("SELECT query_dispatch->>'state' FROM nd_result_target WHERE message_id='healthy';"),
+                     lambda state: state == "HANDED_OFF", "unrelated plan makes progress")
+            expect(request(port, stop_path, "", stop_token), (200, b"stopped"))
+            expect(src("""
+                SELECT message_id,query_dispatch->>'attempts',coalesce(query_dispatch->>'receiptId','-')
+                FROM nd_result_target WHERE message_id!='healthy' ORDER BY message_id;
+            """), f"broken-send|0|-\ncommand-dispatch|1|{receipts[0]}")
+            expect([json.loads(raw)["identity"]["messageId"] for raw in wires], ["command-dispatch", "healthy"])
+            expect(process_log(worker.pid).count("QUERY_COMMAND_WORKER_PAUSED"), 2)
+            stop(worker)
+            src("UPDATE nd_result_target SET query_dispatch=query_dispatch-'nextPollAt'-'token'-'leaseUntil' "
+                "WHERE message_id='healthy';")
+            expect({msg for _, msg in observed}, {"healthy"})
+            observed.clear()
+            _, restarted = boot_sender()
+            wait_for(lambda: list(observed), bool, "restarted worker polls healthy command")
+            expect(request(restarted, stop_path, "", stop_token), (200, b"stopped"))
+            expect(set(observed), {("/command/query", "healthy")})
+            expect(src("SELECT count(*) FROM nd_result_target WHERE query_dispatch->>'lastFailure'='PLAN_INTEGRITY' "
+                       "AND query_dispatch->>'state'='NEEDS_ATTENTION';"), "2")
+            print("DC-30 QUERY integrity PASS: invalid send and poll isolated without wire, receipt loss or starvation")
+            return
         if retention_cutoff:
             release.set()
             wait_for(lambda: src("SELECT query_dispatch->>'state' FROM nd_result_target;"),
@@ -637,6 +686,7 @@ if __name__ == "__main__":
     verify_dispatch(executable, accept_cutoff=True)
     verify_dispatch(executable, migrate=True, retention_cutoff=True)
     verify_dispatch(executable, locked_expired=True)
+    verify_dispatch(executable, integrity=True)
     verify_dispatch(executable, interrupt="TIMEOUT")
     verify_dispatch(executable, interrupt="CLIENT_TIMEOUT")
     verify_dispatch(executable, interrupt="CANCELLED")
