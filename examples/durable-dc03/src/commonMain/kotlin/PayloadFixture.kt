@@ -46,6 +46,8 @@ import neton.routing.routing
 import neton.storage.SourceConfig
 import neton.storage.StorageOperatorFactory
 import neton.storage.StorageNotFoundException
+import neton.storage.StorageObjectVersion
+import neton.storage.VersionedStorageOperator
 import neton.storage.WriteOptions
 import neton.storage.s3.S3CompletedPart
 import neton.storage.s3.S3MultipartStorage
@@ -56,6 +58,7 @@ private data class PayloadGroupRetirementRequest(val plan: MigrationCutoverPlan)
 internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: DbContext, auto: Boolean,
     migrationDb: DbContext = db, env: (String) -> String) {
     val closedExternalDrain = getEnv("DC03_PAYLOAD_CLOSED_EXTERNAL_DRAIN") == "1"
+    val versionedDirect = getEnv("DC03_PAYLOAD_VERSIONED_DIRECT") == "1"
     val closedActivation = getEnv("DC03_PAYLOAD_CLOSED_ACTIVATION") == "1"
     val targetEndpoint = getEnv("DC03_PAYLOAD_TARGET_ENDPOINT")
     require(!closedActivation || (closedExternalDrain && targetEndpoint != null && migrationDb !== db)) {
@@ -77,6 +80,8 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
         region = "us-east-1", bucket = env("BUCKET"), accessKey = env("ACCESS"), secretKey = env("SECRET"), pathStyle = true), client)
     val drainEnabled = closedExternalDrain || getEnv("DC03_PAYLOAD_IO_DRAIN") == "1"
     val directEnabled = getEnv("DC03_PAYLOAD_DIRECT") == "1"
+    require(!versionedDirect || (closedExternalDrain && directEnabled && !closedActivation))
+    val versionedStorage = if (versionedDirect) storage as VersionedStorageOperator else null
     val externalTenant = getEnv("DC03_PAYLOAD_DIRECT_TENANT") ?: "payload-external-proof"
     val closureVerifier = PayloadUploadClosureVerifier { tenant, upload ->
         db.fetchAll("""
@@ -256,12 +261,14 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
                     }
                 val closedOps = if (closedExternalDrain) listOf("direct-stage-legacy", "direct-detach", "multipart-stage",
                     "multipart-attach", "multipart-detach", "multipart-sweep") else emptyList()
+                val versionedOps = if (versionedDirect) listOf("direct-put-version", "direct-stage-version", "direct-read-version",
+                    "direct-collect-version") else emptyList()
                 for (op in listOf("begin", "put", "managed-put", "stage", "attach", "detach", "read", "renew-read",
                     "reference-bridge-check", "read-in-transaction", "prepare-read", "prepare-read-short", "read-prepared", "collect", "sweep",
                     "multipart-begin", "multipart-part", "multipart-complete", "multipart-abort",
                     "multipart-abort-expired", "multipart-collect",
                     "direct-begin", "direct-claim", "direct-close", "direct-stage", "direct-attach", "direct-collect",
-                    "direct-reconcile") + closedOps) post("/payload/$op") { ctx ->
+                    "direct-reconcile") + closedOps + versionedOps) post("/payload/$op") { ctx ->
                     if (ctx.request.headers["Authorization"] != auth) {
                         ctx.response.status = HttpStatus.UNAUTHORIZED
                         ctx.response.text("unauthorized")
@@ -291,7 +298,40 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
                             "direct-begin" -> direct?.beginExternal("owner", 60_000, 60_000)?.let { "${it.key}|${it.token}" }
                             "direct-claim" -> if (direct?.claimExternalUpload("owner", PayloadUpload(key, fields[1])) == true) "CLAIMED" else null
                             "direct-close" -> if (direct?.closeExternalUpload("owner", PayloadUpload(key, fields[1])) == true) "CLOSED" else null
-                            "direct-stage" -> direct?.let { external ->
+                            "direct-put-version" -> checkNotNull(versionedStorage)
+                                .writeVersioned(key, fields[1].encodeToByteArray()).id
+                            "direct-stage-version" -> {
+                                val upload = PayloadUpload(key, fields[1])
+                                val version = db.fetchAll("""
+                                    SELECT version FROM fixture_external_version WHERE object_key=CAST(:key AS uuid)
+                                      AND token=CAST(:token AS uuid)
+                                """.trimIndent(), mapOf("key" to key, "token" to upload.token)).singleOrNull()?.string("version")
+                                if (version != null && checkNotNull(direct).stageExternalVersion("owner", upload, version) { objectKey, exact ->
+                                    digest(checkNotNull(versionedStorage).readVersion(objectKey, StorageObjectVersion(exact), 1024)
+                                        .decodeToString(throwOnInvalidSequence = true))
+                                }) "STAGED" else null
+                            }
+                            "direct-read-version" -> checkNotNull(direct).readVersion(key, "owner", fields[1], fields[2], 8_000, 8_000) {
+                                objectKey, exact, expected, lease ->
+                                lease.checkLive()
+                                val bytes = checkNotNull(versionedStorage).readVersion(objectKey, StorageObjectVersion(exact), 1024)
+                                lease.checkLive()
+                                val value = bytes.decodeToString(throwOnInvalidSequence = true)
+                                check(digest(value) == expected)
+                                value
+                            }
+                            "direct-collect-version" -> if (checkNotNull(direct).collectVersion(key) { objectKey, exact ->
+                                val version = StorageObjectVersion(exact)
+                                val operator = checkNotNull(versionedStorage)
+                                operator.deleteVersion(objectKey, version)
+                                try {
+                                    operator.readVersion(objectKey, version, 1024)
+                                    error("Pinned object version still present after deletion")
+                                } catch (_: StorageNotFoundException) {
+                                    // An absent exact version is the collection proof.
+                                }
+                            }) "COLLECTED" else null
+                            "direct-stage" -> direct?.takeUnless { versionedDirect }?.let { external ->
                                 val upload = PayloadUpload(key, fields[1])
                                 val staged = if (closedExternalDrain) external.stageExternal("owner", upload) { admittedKey ->
                                     digest(storage.read(admittedKey).decodeToString(throwOnInvalidSequence = true))

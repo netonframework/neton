@@ -44,6 +44,12 @@ abstract interface neton.storage/StorageOperator { // neton.storage/StorageOpera
     abstract suspend fun write(kotlin/String, kotlin/ByteArray, neton.storage/WriteOptions = ...) // neton.storage/StorageOperator.write|write(kotlin.String;kotlin.ByteArray;neton.storage.WriteOptions){}[0]
 }
 
+abstract interface neton.storage/VersionedStorageOperator : neton.storage/StorageOperator { // neton.storage/VersionedStorageOperator|null[0]
+    abstract suspend fun deleteVersion(kotlin/String, neton.storage/StorageObjectVersion) // neton.storage/VersionedStorageOperator.deleteVersion|deleteVersion(kotlin.String;neton.storage.StorageObjectVersion){}[0]
+    abstract suspend fun readVersion(kotlin/String, neton.storage/StorageObjectVersion, kotlin/Int): kotlin/ByteArray // neton.storage/VersionedStorageOperator.readVersion|readVersion(kotlin.String;neton.storage.StorageObjectVersion;kotlin.Int){}[0]
+    abstract suspend fun writeVersioned(kotlin/String, kotlin/ByteArray, neton.storage/WriteOptions = ...): neton.storage/StorageObjectVersion // neton.storage/VersionedStorageOperator.writeVersioned|writeVersioned(kotlin.String;kotlin.ByteArray;neton.storage.WriteOptions){}[0]
+}
+
 final class neton.storage.s3/S3CompletedPart { // neton.storage.s3/S3CompletedPart|null[0]
     constructor <init>(kotlin/Int, kotlin/String) // neton.storage.s3/S3CompletedPart.<init>|<init>(kotlin.Int;kotlin.String){}[0]
 
@@ -250,6 +256,19 @@ final class neton.storage/StorageConfig { // neton.storage/StorageConfig|null[0]
 
 final class neton.storage/StorageNotFoundException : neton.storage/StorageException { // neton.storage/StorageNotFoundException|null[0]
     constructor <init>(kotlin/String) // neton.storage/StorageNotFoundException.<init>|<init>(kotlin.String){}[0]
+}
+
+final class neton.storage/StorageObjectVersion { // neton.storage/StorageObjectVersion|null[0]
+    constructor <init>(kotlin/String) // neton.storage/StorageObjectVersion.<init>|<init>(kotlin.String){}[0]
+
+    final val id // neton.storage/StorageObjectVersion.id|{}id[0]
+        final fun <get-id>(): kotlin/String // neton.storage/StorageObjectVersion.id.<get-id>|<get-id>(){}[0]
+
+    final fun component1(): kotlin/String // neton.storage/StorageObjectVersion.component1|component1(){}[0]
+    final fun copy(kotlin/String = ...): neton.storage/StorageObjectVersion // neton.storage/StorageObjectVersion.copy|copy(kotlin.String){}[0]
+    final fun equals(kotlin/Any?): kotlin/Boolean // neton.storage/StorageObjectVersion.equals|equals(kotlin.Any?){}[0]
+    final fun hashCode(): kotlin/Int // neton.storage/StorageObjectVersion.hashCode|hashCode(){}[0]
+    final fun toString(): kotlin/String // neton.storage/StorageObjectVersion.toString|toString(){}[0]
 }
 
 final class neton.storage/WriteOptions { // neton.storage/WriteOptions|null[0]

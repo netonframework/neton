@@ -29,3 +29,24 @@ with unfinished direct or multipart records, even if their deadlines expired.
 While a managed drain is established, no external reservation can enter that
 tenant. Retire existing profiles explicitly; this fence is not an external
 payload migration or a storage-side closure proof.
+
+## Exact provider versions
+
+Apply V058 after V052 to opt in to exact-version staging in a closed-external
+catalog. Capture the concrete version ID from the trusted, original write
+receipt. If the receipt is unknown, do not substitute a HEAD or latest-key GET.
+After proving closure, `stageExternalVersion` verifies the exact version and
+stores the version and digest in one staging commit. An S3 deployment can use
+`VersionedStorageOperator` and must have versioning enabled. Keep the pinned
+version retained until catalog collection; a version ID does not prevent an
+administrator or provider lifecycle policy from deleting it.
+
+Use `readVersion` for owner-authorized reads and verify the digest within the
+lease. `collectVersion` and `cleanupVersions` must remove and verify absence of
+the exact pinned version. A key-only delete in a versioned bucket can merely
+create a delete marker and is not collection proof. Legacy read and collection
+entry points refuse pinned rows. Neither the catalog nor exact-version cleanup
+automatically owns other versions of the same key. An interrupted collection
+remains fenced under the closed-external procedure; do not start a key-only
+delete to recover it. V058 does not enable versioned multipart staging or
+cross-store migration of pinned versions.

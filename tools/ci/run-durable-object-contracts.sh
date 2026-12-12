@@ -10,6 +10,7 @@ test -x "$binary"
     aws --version
     psql --version
     python3 -B -u tools/ci/durable_payload_drain.py "$binary"
+    python3 -B -u tools/ci/durable_payload_version.py "$binary"
     python3 -B -u tools/ci/durable_external_payload_migration.py "$binary"
     python3 -B -u tools/ci/serial_saga_runtime.py "$binary" --drain-evidence-only
     python3 -B -u tools/ci/durable_payload_joint_drain.py "$binary" --with-saga
@@ -29,6 +30,7 @@ grep -Fq 'DC-39/DC-41 shared Saga dependency group PASS:' "$log"
 grep -Fq 'DC-39/DC-41/DC-51 Saga, external payload and Outbox continuation group PASS:' "$log"
 grep -Fq 'DC-51 owned payload handoff PASS:' "$log"
 grep -Fq 'DC-38 direct HTTP PASS:' "$log"
+grep -Fq 'DC-33/DC-38 direct provider version PASS:' "$log"
 grep -Fq 'DC-21/DC-38 direct restore PASS:' "$log"
 grep -Fq 'DC-39/DC-41 joint Saga PASS:' "$log"
 grep -Fq 'DC-49 serial Saga maintenance PASS:' "$log"

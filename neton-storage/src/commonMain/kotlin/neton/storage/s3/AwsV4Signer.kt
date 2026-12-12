@@ -24,7 +24,8 @@ internal object AwsV4Signer {
         accessKey: String,
         secretKey: String,
         region: String,
-        service: String = "s3"
+        service: String = "s3",
+        canonicalUrl: Boolean = false,
     ): Map<String, String> {
         val now = currentTimeMillis()
         val amzDate = formatAmzDate(now)
@@ -39,8 +40,9 @@ internal object AwsV4Signer {
 
         val (canonicalHeaders, signedHeaders) = buildCanonicalHeaders(allHeaders)
         val parsed = parseUrl(url)
-        val canonicalUri = percentEncodePath(parsed.path)
-        val canonicalQueryString = buildCanonicalQueryString(parsed.query)
+        // The versioned path builds a canonical URI and query before sending them on the wire.
+        val canonicalUri = if (canonicalUrl) parsed.path else percentEncodePath(parsed.path)
+        val canonicalQueryString = if (canonicalUrl) parsed.query else buildCanonicalQueryString(parsed.query)
 
         val canonicalRequest =
             "$method\n$canonicalUri\n$canonicalQueryString\n$canonicalHeaders\n$signedHeaders\n$hashedPayload"

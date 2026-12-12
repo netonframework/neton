@@ -1,5 +1,6 @@
 package neton.storage.s3
 
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.test.runTest
 import neton.core.http.HttpHeaders
 import neton.http.client.HttpClientBody
@@ -11,6 +12,8 @@ import neton.http.client.HttpClientStreamChunk
 import neton.http.testkit.ScriptedHttpClient
 import neton.storage.StorageException
 import neton.storage.StorageNotFoundException
+import neton.storage.StorageObjectVersion
+import neton.storage.VersionedStorageOperator
 import neton.storage.WriteOptions
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -69,6 +72,132 @@ class S3StorageOperatorTest {
             throw HttpClientException(HttpClientError.Http(404, "HTTP 404", "<Error/>"))
         }
         assertFailsWith<StorageNotFoundException> { operator(http).read("missing") }
+    }
+
+    @Test
+    fun versionedWriteCapturesOnlyTheOriginalPutReceipt() = runTest {
+        val url = "https://s3.example.test/bkt/object%20name%3F"
+        val http = ScriptedHttpClient().on(HttpClientMethod.Put, url) {
+            HttpClientResponse(200, HttpHeaders.of("x-amz-version-id" to "first/+=%&"), "")
+        }
+        val op: VersionedStorageOperator = operator(http)
+        assertEquals(StorageObjectVersion("first/+=%&"), op.writeVersioned("object name?", byteArrayOf(1)))
+        val put = http.recorded.single()
+        assertEquals(url, put.url)
+        assertEquals("*", put.headers.get("If-None-Match"))
+        assertNotNull(put.headers.get("Authorization"))
+
+        for (headers in listOf(HttpHeaders.EMPTY, HttpHeaders.of("x-amz-version-id" to "null"),
+            HttpHeaders.of("X-Amz-Version-Id" to "first", "x-amz-version-id" to "first"))) {
+            val invalid = ScriptedHttpClient().on(HttpClientMethod.Put, url) { HttpClientResponse(200, headers, "") }
+            assertFailsWith<StorageException> { operator(invalid).writeVersioned("object name?", byteArrayOf(1)) }
+            assertEquals(listOf(HttpClientMethod.Put), invalid.recorded.map { it.method })
+        }
+    }
+
+    @Test
+    fun exactReadSendsEncodedVersionAndNeverFallsBackToLatest() = runTest {
+        val url = "https://s3.example.test/bkt/object%23name?versionId=first%2F%2B%3D%25%26"
+        val version = StorageObjectVersion("first/+=%&")
+        val body = byteArrayOf(0, -1, 7)
+        val http = ScriptedHttpClient().onStream(HttpClientMethod.Get, url) {
+            listOf(HttpClientStreamChunk.Start(200, HttpHeaders.of("X-Amz-Version-Id" to version.id, "Content-Length" to "3")),
+                HttpClientStreamChunk.Bytes(body), HttpClientStreamChunk.End(HttpHeaders.EMPTY))
+        }
+        assertTrue(operator(http).readVersion("object#name", version, 3).contentEquals(body))
+        assertEquals(url, http.recorded.single().url)
+        assertNotNull(http.recorded.single().headers.get("Authorization"))
+
+        val missing = ScriptedHttpClient().onStream(HttpClientMethod.Get, url) {
+            throw HttpClientException(HttpClientError.Http(404, "HTTP 404", "<Error><Code>NoSuchVersion</Code></Error>"))
+        }
+        assertFailsWith<StorageNotFoundException> { operator(missing).readVersion("object#name", version, 3) }
+        assertEquals(url, missing.recorded.single().url)
+    }
+
+    @Test
+    fun exactReadDoesNotTreatAnAmbiguous404AsVersionAbsence() = runTest {
+        val url = "https://s3.example.test/bkt/blob?versionId=original"
+        val version = StorageObjectVersion("original")
+        for ((body, headers) in listOf(
+            "<Error><Code>NoSuchBucket</Code></Error>" to HttpHeaders.EMPTY,
+            "not found" to HttpHeaders.EMPTY,
+            "<Error><Code>NoSuchKey</Code></Error>" to HttpHeaders.of("x-amz-delete-marker" to "true"),
+        )) {
+            val http = ScriptedHttpClient().onStream(HttpClientMethod.Get, url) {
+                throw HttpClientException(HttpClientError.Http(404, "HTTP 404", body, headers))
+            }
+            val error = assertFailsWith<StorageException> { operator(http).readVersion("blob", version, 10) }
+            assertFalse(error is StorageNotFoundException)
+            assertEquals(url, http.recorded.single().url)
+        }
+    }
+
+    @Test
+    fun exactDeleteSignsEncodedVersionAndDoesNotFallBackToLatest() = runTest {
+        val url = "https://s3.example.test/bkt/blob%23name?versionId=first%2F%2B%3D%25%26"
+        val version = StorageObjectVersion("first/+=%&")
+        val http = ScriptedHttpClient().onStream(HttpClientMethod.Delete, url) {
+            listOf(HttpClientStreamChunk.Start(204, HttpHeaders.of("x-amz-version-id" to version.id)),
+                HttpClientStreamChunk.End(HttpHeaders.EMPTY))
+        }
+        operator(http).deleteVersion("blob#name", version)
+        val sent = http.recorded.single()
+        assertEquals(url, sent.url)
+        assertEquals(HttpClientMethod.Delete, sent.method)
+        assertEquals(null, sent.body)
+        assertNotNull(sent.headers.get("Authorization"))
+    }
+
+    @Test
+    fun exactDeleteRejectsWrongVersionAndBoundsAnUnacknowledgedRequest() = runTest {
+        val url = "https://s3.example.test/bkt/blob?versionId=original"
+        val version = StorageObjectVersion("original")
+        for (head in listOf(
+            HttpClientStreamChunk.Start(204, HttpHeaders.of("x-amz-version-id" to "replacement")),
+            HttpClientStreamChunk.Start(204, HttpHeaders.of("x-amz-delete-marker" to "true")),
+            HttpClientStreamChunk.Start(200, HttpHeaders.EMPTY),
+        )) {
+            val http = ScriptedHttpClient().onStream(HttpClientMethod.Delete, url) {
+                listOf(head, HttpClientStreamChunk.End(HttpHeaders.EMPTY))
+            }
+            assertFailsWith<StorageException> { operator(http).deleteVersion("blob", version) }
+            assertEquals(url, http.recorded.single().url)
+        }
+        val stalled = ScriptedHttpClient().onStream(HttpClientMethod.Delete, url) { awaitCancellation() }
+        assertFailsWith<StorageException> { operator(stalled).deleteVersion("blob", version) }
+        assertEquals(url, stalled.recorded.single().url)
+    }
+
+    @Test
+    fun exactReadRejectsAmbiguousVersionAndIncompleteOrOversizedBodies() = runTest {
+        val path = "blob"
+        val version = StorageObjectVersion("original")
+        val headers = HttpHeaders.of("x-amz-version-id" to version.id)
+        val bytes = HttpClientStreamChunk.Bytes(byteArrayOf(0, -1))
+        val end = HttpClientStreamChunk.End(HttpHeaders.EMPTY)
+        val failures = listOf(
+            listOf(HttpClientStreamChunk.Start(200, HttpHeaders.EMPTY), end),
+            listOf(HttpClientStreamChunk.Start(200, HttpHeaders.of("x-amz-version-id" to "replaced")), bytes, end),
+            listOf(HttpClientStreamChunk.Start(200, HttpHeaders.of("x-amz-version-id" to version.id,
+                "x-amz-version-id" to version.id)), end),
+            listOf(HttpClientStreamChunk.Start(200, HttpHeaders.of("x-amz-version-id" to version.id,
+                "x-amz-delete-marker" to "true")), end),
+            listOf(HttpClientStreamChunk.Start(206, headers), bytes, end),
+            listOf(HttpClientStreamChunk.Start(200, headers), bytes),
+            listOf(HttpClientStreamChunk.Start(200, headers), bytes, bytes, end),
+            listOf(HttpClientStreamChunk.Start(200, HttpHeaders.of("x-amz-version-id" to version.id,
+                "Content-Length" to "3")), end),
+            listOf(HttpClientStreamChunk.Start(200, HttpHeaders.of("x-amz-version-id" to version.id,
+                "Content-Length" to "2")), end),
+        )
+        for (response in failures) {
+            val http = ScriptedHttpClient().onStream(HttpClientMethod.Get, "https://s3.example.test/bkt/$path?versionId=original") {
+                response
+            }
+            assertFailsWith<StorageException> { operator(http).readVersion(path, version, 2) }
+            assertEquals(1, http.recorded.size)
+        }
     }
 
     @Test

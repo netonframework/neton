@@ -1,6 +1,7 @@
 package neton.storage.s3
 
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.withTimeoutOrNull
 import neton.core.http.HttpHeaders
 import neton.http.client.HttpClient
 import neton.http.client.HttpClientBody
@@ -36,7 +37,7 @@ internal class S3StorageOperator(
     private val httpClient: HttpClient,
     private val logger: Logger?,
     override val baseUrl: String = "",
-) : S3MultipartStorage, ManagedStorageOperator {
+) : S3MultipartStorage, VersionedStorageOperator, ManagedStorageOperator {
 
     override val scheme: String = "s3"
 
@@ -45,7 +46,17 @@ internal class S3StorageOperator(
     }
 
     override suspend fun write(path: String, data: ByteArray, options: WriteOptions) {
-        val url = S3Utils.buildS3Url(endpoint, bucket, path, pathStyle)
+        putObject(path, data, options, versioned = false)
+    }
+
+    override suspend fun writeVersioned(path: String, data: ByteArray, options: WriteOptions): StorageObjectVersion {
+        val response = putObject(path, data, options, versioned = true)
+        if (response.statusCode != 200) throw StorageException("S3 PUT did not return a confirmed version receipt")
+        return versionReceipt(response.headers)
+    }
+
+    private suspend fun putObject(path: String, data: ByteArray, options: WriteOptions, versioned: Boolean): HttpClientResponse {
+        val url = if (versioned) versionedUrl(path) else S3Utils.buildS3Url(endpoint, bucket, path, pathStyle)
         val host = S3Utils.buildHostHeader(endpoint, bucket, pathStyle)
 
         val contentType = options.contentType ?: guessMimeType(path) ?: "application/octet-stream"
@@ -55,7 +66,7 @@ internal class S3StorageOperator(
             reqHeaders["If-None-Match"] = "*"
         }
 
-        val signedHeaders = AwsV4Signer.sign("PUT", url, reqHeaders, data, accessKey, secretKey, region)
+        val signedHeaders = AwsV4Signer.sign("PUT", url, reqHeaders, data, accessKey, secretKey, region, canonicalUrl = versioned)
 
         val response = send(
             HttpClientMethod.Put, url, reqHeaders + signedHeaders,
@@ -63,8 +74,7 @@ internal class S3StorageOperator(
         )
 
         when (response.statusCode) {
-            in 200..299 -> { /* success */
-            }
+            in 200..299 -> return response
 
             412 -> throw StorageAlreadyExistsException(path)
             403 -> throw StorageAccessDeniedException(path)
@@ -74,12 +84,43 @@ internal class S3StorageOperator(
 
     override suspend fun read(path: String): ByteArray = readBytes(path, Int.MAX_VALUE)
 
-    private suspend fun readBytes(path: String, maxBytes: Int): ByteArray {
-        val url = S3Utils.buildS3Url(endpoint, bucket, path, pathStyle)
+    override suspend fun readVersion(path: String, version: StorageObjectVersion, maxBytes: Int): ByteArray {
+        require(maxBytes >= 0)
+        return readBytes(path, maxBytes, version)
+    }
+
+    private fun versionedUrl(path: String): String {
+        require(path.isNotEmpty() && path.split('/').none { it == "." || it == ".." }) { "Invalid versioned object path" }
+        return S3Utils.buildS3BaseUrl(endpoint, bucket, pathStyle) + "/" + AwsV4Signer.percentEncodePath(path)
+    }
+
+    private fun versionedUrl(path: String, version: StorageObjectVersion): String =
+        versionedUrl(path) + "?versionId=" + AwsV4Signer.percentEncodeValue(version.id)
+
+    private fun HttpHeaders.hasNoDeleteMarker(): Boolean = getAll("x-amz-delete-marker").let {
+        it.isEmpty() || it == listOf("false")
+    }
+
+    private fun versionReceipt(headers: HttpHeaders): StorageObjectVersion {
+        val id = headers.getAll("x-amz-version-id").singleOrNull()
+            ?: throw StorageException("S3 response is missing a unique object version")
+        if (!headers.hasNoDeleteMarker())
+            throw StorageException("S3 response cannot prove a readable object version")
+        return try {
+            StorageObjectVersion(id)
+        } catch (_: IllegalArgumentException) {
+            throw StorageException("S3 response did not identify a concrete object version")
+        }
+    }
+
+    private suspend fun readBytes(path: String, maxBytes: Int, version: StorageObjectVersion? = null): ByteArray {
+        val url = if (version == null) S3Utils.buildS3Url(endpoint, bucket, path, pathStyle)
+            else versionedUrl(path, version)
         val host = S3Utils.buildHostHeader(endpoint, bucket, pathStyle)
 
         val reqHeaders = mapOf("Host" to host)
-        val signedHeaders = AwsV4Signer.sign("GET", url, reqHeaders, ByteArray(0), accessKey, secretKey, region)
+        val signedHeaders = AwsV4Signer.sign("GET", url, reqHeaders, ByteArray(0), accessKey, secretKey, region,
+            canonicalUrl = version != null)
 
         // Objects are bytes. `request()` hands back a String body, which would
         // corrupt anything that is not UTF-8 text, so the object body is read
@@ -91,8 +132,32 @@ internal class S3StorageOperator(
         )
         val chunks = mutableListOf<ByteArray>()
         var size = 0
+        var started = false
+        var ended = false
+        var contentLength: Long? = null
         try {
             httpClient.stream(request).collect { chunk ->
+                if (version != null) when (chunk) {
+                    is HttpClientStreamChunk.Start -> {
+                        if (started || chunk.statusCode != 200 || versionReceipt(chunk.headers) != version)
+                            throw StorageException("S3 response does not match the requested object version")
+                        val lengths = chunk.headers.getAll("Content-Length")
+                        if (lengths.isNotEmpty()) {
+                            val length = lengths.singleOrNull()?.toLongOrNull()?.takeIf { it >= 0 }
+                                ?: throw StorageException("Invalid S3 object content length")
+                            if (length > maxBytes) throw StorageException("S3 read exceeds byte limit")
+                            contentLength = length
+                        }
+                        started = true
+                    }
+                    is HttpClientStreamChunk.End -> {
+                        if (!started || ended) throw StorageException("Invalid S3 object response framing")
+                        ended = true
+                    }
+                    is HttpClientStreamChunk.Bytes ->
+                        if (!started || ended) throw StorageException("Invalid S3 object response framing")
+                    is HttpClientStreamChunk.Text -> throw StorageException("S3 version requires a binary response body")
+                }
                 val bytes = when (chunk) {
                     is HttpClientStreamChunk.Bytes -> chunk.bytes
                     is HttpClientStreamChunk.Text -> chunk.text.encodeToByteArray()
@@ -105,13 +170,20 @@ internal class S3StorageOperator(
                 }
             }
         } catch (e: HttpClientException) {
-            val http = e.error as? HttpClientError.Http ?: throw StorageException("S3 GET failed for $path: ${e.error.message}", e)
+            val http = e.error as? HttpClientError.Http ?: if (version != null)
+                throw StorageException("S3 exact-version GET failed")
+            else throw StorageException("S3 GET failed for $path: ${e.error.message}", e)
             when (http.statusCode) {
-                404 -> throw StorageNotFoundException(path)
+                404 -> {
+                    if (version == null || isExactVersionMissing(http)) throw StorageNotFoundException(path)
+                    throw StorageException("S3 exact-version GET did not prove object absence")
+                }
                 403 -> throw StorageAccessDeniedException(path)
                 else -> throw StorageException("S3 GET failed: ${http.statusCode} for $path")
             }
         }
+        if (version != null && (!ended || (contentLength != null && contentLength != size.toLong())))
+            throw StorageException("Incomplete S3 object version response")
         return ByteArray(size).also { bytes ->
             var offset = 0
             for (chunk in chunks) {
@@ -119,6 +191,50 @@ internal class S3StorageOperator(
                 offset += chunk.size
             }
         }
+    }
+
+    private fun isExactVersionMissing(error: HttpClientError.Http): Boolean {
+        if (!error.headers.hasNoDeleteMarker()) return false
+        val xml = error.body?.trim()?.replaceFirst(XML_DECLARATION, "") ?: return false
+        val content = S3_ERROR.matchEntire(xml)?.groupValues?.get(1) ?: return false
+        return when (xmlField(content, "Code")) {
+            "NoSuchVersion", "NoSuchKey" -> true
+            else -> false
+        }
+    }
+
+    override suspend fun deleteVersion(path: String, version: StorageObjectVersion) {
+        val url = versionedUrl(path, version)
+        val headers = mapOf("Host" to S3Utils.buildHostHeader(endpoint, bucket, pathStyle))
+        val signature = AwsV4Signer.sign("DELETE", url, headers, ByteArray(0), accessKey, secretKey, region, canonicalUrl = true)
+        val request = HttpClientRequest(HttpClientMethod.Delete, url, toHeaders(headers + signature))
+        val acknowledged = try {
+            withTimeoutOrNull(VERSION_DELETE_TIMEOUT_MS) {
+                var started = false
+                var ended = false
+                httpClient.stream(request).collect { chunk ->
+                    when (chunk) {
+                        is HttpClientStreamChunk.Start -> {
+                            val ids = chunk.headers.getAll("x-amz-version-id")
+                            if (started || chunk.statusCode != 204 || !chunk.headers.hasNoDeleteMarker() ||
+                                (ids.isNotEmpty() && ids != listOf(version.id)))
+                                throw StorageException("Invalid S3 exact-version delete acknowledgement")
+                            started = true
+                        }
+                        is HttpClientStreamChunk.End -> {
+                            if (!started || ended) throw StorageException("Invalid S3 exact-version delete response framing")
+                            ended = true
+                        }
+                        else -> throw StorageException("Unexpected S3 exact-version delete response body")
+                    }
+                }
+                started && ended
+            }
+        } catch (e: HttpClientException) {
+            if ((e.error as? HttpClientError.Http)?.statusCode == 403) throw StorageAccessDeniedException(path)
+            throw StorageException("S3 exact-version DELETE failed or has an unknown outcome")
+        }
+        if (acknowledged != true) throw StorageException("S3 exact-version DELETE was not acknowledged")
     }
 
     override val multipartNamespace: String get() = "${endpoint.trimEnd('/')}/$bucket/$pathStyle"
@@ -421,6 +537,9 @@ internal class S3StorageOperator(
     }
 
     companion object {
+        private const val VERSION_DELETE_TIMEOUT_MS = 8_000L
+        private val XML_DECLARATION = Regex("""^<\?xml[^?]*\?>\s*""")
+        private val S3_ERROR = Regex("""<Error(?: xmlns="http://s3\.amazonaws\.com/doc/2006-03-01/")?>([\s\S]*)</Error>""")
         private val MULTIPART_KEY = Regex("[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
         private val MINIO_UPLOAD_ID = Regex("[A-Za-z0-9_.-]{1,512}")
         private val MONTH_MAP = mapOf(
