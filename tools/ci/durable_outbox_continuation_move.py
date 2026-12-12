@@ -100,7 +100,8 @@ def assert_restore_isolated(stack, binary, restore_uri, restore, resource, gener
     print("DC-21 Outbox continuation restore PASS: original reservation retained; restored generations cannot redeem or dispatch")
 
 
-def run(binary, with_restore=False):
+def run(binary, with_restore=False, with_saga_group=False):
+    assert not (with_restore and with_saga_group)
     with ExitStack() as stack:
         source_uri, source = stack.enter_context(database("outbox_migration"))
         target_uri, target = stack.enter_context(database("outbox_migration"))
@@ -138,11 +139,13 @@ def run(binary, with_restore=False):
             with patch.dict(os.environ, DC03_OUTBOX_CONTINUATION_FIXTURE="1"):
                 return start(stack, binary, "outbox", uri, auth, outbox_binding=binding)[1]
 
-        def control(uri, binding, peer=None):
+        def control(uri, binding, peer=None, group_peers=None):
             config = {"RESOURCE": binding[0]}
             if peer is not None:
                 config["PEER"] = f"http://127.0.0.1:{peer}"
-            return start(stack, binary, "migration", uri, auth, cutover=config)
+            env = {} if group_peers is None else {"DC03_MIGRATION_GROUP_RETIREMENT_PEERS": json.dumps(group_peers)}
+            with patch.dict(os.environ, env):
+                return start(stack, binary, "migration", uri, auth, cutover=config)
 
         source_app = continuation_port(source_uri, source_binding)
         target_app = continuation_port(target_uri, target_binding)
@@ -179,7 +182,8 @@ def run(binary, with_restore=False):
                    namespace=namespace, parent=parent, child=key + ":next", deadline=deadline)
         target("INSERT INTO fixture_continuation_effect VALUES (:'id');", id=spent_child)
 
-        move = dict(migration="outbox-continuation-move", sourceResource=source_binding[0], sourceEpoch=source_binding[1],
+        move = dict(migration="plan" if with_saga_group else "outbox-continuation-move",
+                    sourceResource=source_binding[0], sourceEpoch=source_binding[1],
                     targetResource=target_binding[0], targetEpoch=target_binding[1], targetIncarnation=str(uuid.uuid4()))
         _, offer_port = start(stack, binary, "outbox", target_uri, auth, outbox_drain=True,
                               outbox_binding=target_binding)
@@ -199,33 +203,81 @@ def run(binary, with_restore=False):
         digest = ok(source_gate, "/outbox/manifest")
         plan = dict(move, sourceSnapshotDigest=digest, outboxManaged=True)
         plan["planDigest"] = hashlib.sha256(json.dumps(plan, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-        for sql, binding in ((source, source_binding), (target, target_binding)):
-            sql("""
-                INSERT INTO nd_migration_control(resource_id,migration_id,plan_digest,controller_token,controller_until,phase)
-                VALUES (:'local',:'migration',:'planDigest',:'token',clock_timestamp()+interval '1 hour','FROZEN');
-                INSERT INTO nd_migration_cutover(resource_id,migration_id,source_resource,source_epoch,target_resource,
-                    target_incarnation,target_epoch,source_snapshot_digest,outbox_managed)
-                VALUES (:'local',:'migration',:'sourceResource',:'sourceEpoch',:'targetResource',
-                    :'targetIncarnation',:'targetEpoch',:'sourceSnapshotDigest',true);
-            """, local=binding[0], token=controller, **plan)
         expect(offer["move"], move)
         _, reservation = control(target_uri, target_binding)
         _, origin = control(source_uri, source_binding, reservation)
-        importer_proc, importer = control(target_uri, target_binding, origin)
 
         def cut(port, operation, version):
             return call(port, "/migration/cutover/" + operation,
                         dict(plan=plan, token=controller, version=version, digest=digest))
 
-        expected_after, index, seen = None, 0, []
+        expected_after, pages = None, []
         while True:
             status, wire = call(source_gate, "/outbox/export", dict(after=expected_after, limit=1))
             if status == 404:
                 break
             expect(status, 200)
             page = json.loads(wire)
-            record = json.loads(page["rows"])[0]
-            seen.append(record)
+            pages.append(page)
+            expected_after = page["last"]
+        expect(len(pages), 7)
+        seen = [json.loads(page["rows"])[0] for page in pages]
+        expect(sum("continuation" in record for record in seen), 2)
+        expect(sum("profile" in record for record in seen), 1)
+        member = dict(plan=plan, manifestVersion=len(pages), manifestDigest=digest)
+
+        def prepare(group=None, payload_member=None, payload_origin=None):
+            peers = (None if group is None else {source_binding[0]: f"http://127.0.0.1:{origin}",
+                        payload_member["plan"]["sourceResource"]: payload_origin})
+            for sql, binding in ((source, source_binding), (target, target_binding)):
+                sql("""
+                    INSERT INTO nd_migration_control(resource_id,migration_id,plan_digest,controller_token,controller_until,phase)
+                    VALUES (:'local',:'migration',:'planDigest',:'token',clock_timestamp()+interval '1 hour','FROZEN');
+                    INSERT INTO nd_migration_cutover(resource_id,migration_id,source_resource,source_epoch,target_resource,
+                        target_incarnation,target_epoch,source_snapshot_digest,outbox_managed,activation_group)
+                    VALUES (:'local',:'migration',:'sourceResource',:'sourceEpoch',:'targetResource',
+                        :'targetIncarnation',:'targetEpoch',:'sourceSnapshotDigest',true,NULLIF(:'group',''));
+                """, local=binding[0], token=controller, group=group if binding == target_binding and group else "", **plan)
+            importer_proc, importer = control(target_uri, target_binding, origin, peers)
+            for index, page in enumerate(pages):
+                importer_proc, importer = import_page(importer_proc, importer, peers, index, page, seen[index])
+            expect(cut(importer, "verify", len(pages)), (200, b"VERIFIED"))
+            expect(cut(importer, "activate-outbox", len(pages)), (409, b"CONFLICT"))
+            expect(cut(origin, "verify", 0), (200, b"VERIFIED"))
+            group_path = "/migration/cutover/activate-grouped-outbox"
+            group_request = dict(member=member, members=[member, payload_member], token=controller, expectedGroup=group)
+            if group is not None:
+                expect(call(importer, group_path, group_request), (409, b"CONFLICT"))
+                expect(target("SELECT writable FROM nd_outbox_writer;"), "f")
+
+            def retire():
+                expect(cut(origin, "retire-outbox", 0)[0], 200)
+
+            lookup = dict(plan=plan, version=len(pages), digest=digest, expectedGroup=group)
+
+            def activation(_):
+                return call(importer, "/migration/cutover/grouped-activation", lookup)
+
+            def activate():
+                nonlocal importer_proc, importer
+                if group is None:
+                    path = "/migration/cutover/activate-outbox"
+                    input = dict(plan=plan, token=controller, version=len(pages), digest=digest)
+                else:
+                    path, input = group_path, group_request
+                    expect(cut(importer, "activate-outbox", len(pages)), (409, b"CONFLICT"))
+                    expect(call(importer, path, dict(input, expectedGroup="0" * 64)), (409, b"CONFLICT"))
+                    expect(target("SELECT writable FROM nd_outbox_writer;"), "f")
+                with unread_post(importer, path, json.dumps(input), auth):
+                    receipt_id = wait_for(lambda: target("SELECT receipt_id FROM nd_migration_activation;"),
+                                          bool, "Outbox activation committed without its reply")
+                    kill(importer_proc)
+                importer_proc, importer = control(target_uri, target_binding, origin, peers)
+                expect(json.loads(ok(importer, path, input))["receiptId"], receipt_id)
+
+            return retire, activation, activate
+
+        def import_page(importer_proc, importer, peers, index, page, record):
             batch = dict(plan=plan, token=controller, id=f"page-{index}", expectedVersion=index,
                          cursor=index, nextCursor=index + 1, page=page)
             path = "/migration/cutover/copy-outbox"
@@ -244,26 +296,19 @@ def run(binary, with_restore=False):
                                             resource=target_binding[0]),
                              lambda cursor: cursor == "1", "first Outbox page committed without its reply")
                     kill(importer_proc)
-                importer_proc, importer = control(target_uri, target_binding, origin)
+                importer_proc, importer = control(target_uri, target_binding, origin, peers)
             receipt = json.loads(ok(importer, path, batch))
-            index += 1
-            expect(receipt["manifestVersion"], index)
-            expected_after = page["last"]
-        expect(len(seen), 7)
-        expect(sum("continuation" in record for record in seen), 2)
-        expect(sum("profile" in record for record in seen), 1)
-        expect(cut(importer, "verify", index), (200, b"VERIFIED"))
-        expect(cut(importer, "activate-outbox", index), (409, b"CONFLICT"))
-        expect(cut(origin, "verify", 0), (200, b"VERIFIED"))
-        expect(cut(origin, "retire-outbox", 0)[0], 200)
-        path = "/migration/cutover/activate-outbox"
-        body = json.dumps(dict(plan=plan, token=controller, version=index, digest=digest))
-        with unread_post(importer, path, body, auth):
-            receipt_id = wait_for(lambda: target("SELECT receipt_id FROM nd_migration_activation;"),
-                                  bool, "Outbox activation committed without its reply")
-            kill(importer_proc)
-        _, importer = control(target_uri, target_binding, origin)
-        expect(json.loads(ok(importer, path, json.loads(body)))["receiptId"], receipt_id)
+            expect(receipt["manifestVersion"], index + 1)
+            return importer_proc, importer
+
+        if with_saga_group:
+            from durable_external_payload_migration import run_closed_external_activation
+            run_closed_external_activation(binary, stale=False, grouped=True, live_saga=True,
+                grouped_outbox=(member, f"http://127.0.0.1:{origin}", auth, prepare))
+        else:
+            retire, _, activate = prepare()
+            retire()
+            activate()
         expect(target("SELECT resource_id,generation,physical_limit,continuation_reserve FROM nd_outbox_continuation_profile;"),
                f"{target_binding[0]}|{target_binding[1]}|5|2")
         expect(target("SELECT count(*) FROM nd_submission WHERE operation_id=:'id';", id=unspent_child), "0")
@@ -281,11 +326,15 @@ def run(binary, with_restore=False):
             assert_restore_isolated(stack, binary, restore_uri, restored, target_binding[0], target_binding[1] + 1,
                                     unspent_parent, archived_child, deadline, auth)
         print("DC-18/DC-50 Outbox continuation move PASS: spent and unspent identities retain one writer and original replies")
+        if with_saga_group:
+            print("DC-39/DC-41/DC-51 Saga, external payload and Outbox continuation group PASS: original group opens Saga last; reservation redeemed once")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
-    parser.add_argument("--with-restore", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--with-restore", action="store_true")
+    mode.add_argument("--with-saga-group", action="store_true")
     args = parser.parse_args()
-    run(args.binary.resolve(strict=True), with_restore=args.with_restore)
+    run(args.binary.resolve(strict=True), with_restore=args.with_restore, with_saga_group=args.with_saga_group)

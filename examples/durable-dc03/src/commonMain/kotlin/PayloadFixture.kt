@@ -9,6 +9,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import neton.core.Neton
 import neton.core.config.getEnv
@@ -20,6 +21,8 @@ import neton.durable.CommandDenied
 import neton.durable.DurableStoragePaused
 import neton.durable.MigrationBatchConflict
 import neton.durable.MigrationCutoverPlan
+import neton.durable.MigrationGroupMember
+import neton.durable.MigrationRetirementReceipt
 import neton.durable.MigrationPayloadCopyRejected
 import neton.durable.PayloadCatalog
 import neton.durable.PayloadIntegrityFailure
@@ -46,6 +49,9 @@ import neton.storage.StorageNotFoundException
 import neton.storage.WriteOptions
 import neton.storage.s3.S3CompletedPart
 import neton.storage.s3.S3MultipartStorage
+
+@Serializable
+private data class PayloadGroupRetirementRequest(val plan: MigrationCutoverPlan)
 
 internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: DbContext, auto: Boolean,
     migrationDb: DbContext = db, env: (String) -> String) {
@@ -112,9 +118,19 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
                 region = "us-east-1", bucket = bucket, accessKey = env("TARGET_ACCESS"),
                 secretKey = env("TARGET_SECRET"), pathStyle = true), client)
             val verifier = getEnv("DC03_PAYLOAD_ISOLATION_VERIFIER")
+            val peer = getEnv("DC03_PAYLOAD_GROUP_PEER_RETIREMENT")
+            val peerMember = getEnv("DC03_PAYLOAD_GROUP_PEER_MEMBER")?.let { Json.decodeFromString<MigrationGroupMember>(it) }
+            require((peer == null) == (peerMember == null))
             ExternalPayloadMigrationFixture(migrationDb, db, catalog, storage, target, client, drainEnabled,
                 closedActivation = closedActivation, sourceTenant = if (closedExternalDrain) externalTenant else "local",
-                manifestVersion = if (closedActivation) env("CLOSED_ACTIVATION_VERSION").toLong() else 1) { member, tenant ->
+                manifestVersion = if (closedActivation) env("CLOSED_ACTIVATION_VERSION").toLong() else 1,
+                groupPeerMember = peerMember, readGroupPeerRetirement = { plan ->
+                    if (peer == null || plan != peerMember?.plan) null else try {
+                        val response = client.request(HttpClientRequest(HttpClientMethod.Post, "$peer/migration/cutover/retirement",
+                            HttpHeaders.of("Authorization" to auth), HttpClientBody.Json(Json.encodeToString(PayloadGroupRetirementRequest(plan)))))
+                        if (response.statusCode == 200) Json.decodeFromString<MigrationRetirementReceipt>(response.body) else null
+                    } catch (_: HttpClientException) { null }
+                }) { member, tenant ->
                 if (verifier == null) false else try {
                     val response = client.request(HttpClientRequest(HttpClientMethod.Post, verifier,
                         HttpHeaders.of("Authorization" to auth), HttpClientBody.Json(Json.encodeToString(tenant to member))))

@@ -13,6 +13,7 @@ import neton.durable.MigrationGroupMember
 import neton.durable.MigrationPayloadCopyRejected
 import neton.durable.MigrationPayloadSource
 import neton.durable.MigrationOwnedPayload
+import neton.durable.MigrationRetirementReceipt
 import neton.durable.MultiResourceMigration
 import neton.durable.PayloadCatalog
 import neton.durable.PayloadMigrationCutover
@@ -31,11 +32,13 @@ internal class ExternalPayloadMigrationFixture(private val db: DbContext, privat
     private val source: PayloadCatalog, private val sourceStore: StorageOperator, private val targetStore: StorageOperator,
     private val client: HttpClient, private val jointDrain: Boolean,
     private val closedActivation: Boolean, private val sourceTenant: String, manifestVersion: Long,
+    private val groupPeerMember: MigrationGroupMember? = null,
+    private val readGroupPeerRetirement: (suspend (MigrationCutoverPlan) -> MigrationRetirementReceipt?)? = null,
     private val verifyExternalIsolation: suspend (MigrationGroupMember, String) -> Boolean) {
     private val target = PayloadCatalog(db, "migration-target")
     private val batches = MigrationBatches(db, "target")
     private val origin = MigrationBatches(sourceDb, "origin")
-    private val peerPlan = MigrationCutoverPlan("plan", "1".repeat(64), "peer-origin", 1, "peer-target",
+    private val peerPlan = groupPeerMember?.plan ?: MigrationCutoverPlan("plan", "1".repeat(64), "peer-origin", 1, "peer-target",
         "75aca00b-36bc-4628-9a35-e828d889bebf", 2, "2".repeat(64))
     private val peerOrigin = MigrationBatches(sourceDb, peerPlan.sourceResource)
     private val peerTarget = MigrationBatches(db, peerPlan.targetResource)
@@ -190,10 +193,13 @@ internal class ExternalPayloadMigrationFixture(private val db: DbContext, privat
         val actual = member.copy(manifestDigest = fields[2])
         val owned = cutover(actual)
         fun peer(other: MigrationCutoverPlan = peerPlan) =
-            MigrationGroupMember(other, 0, other.sourceSnapshotDigest)
+            groupPeerMember?.copy(plan = other) ?: MigrationGroupMember(other, 0, other.sourceSnapshotDigest)
         fun group(other: MigrationCutoverPlan = peerPlan) = MultiResourceMigration(db, listOf(actual, peer(other)))
         suspend fun groupBarrier() = group().authorize {
-            if (it == peerPlan) peerOrigin.retirement(it) else origin.retirement(it)
+            if (it == peerPlan) {
+                if (groupPeerMember == null) peerOrigin.retirement(it)
+                else checkNotNull(readGroupPeerRetirement)(it)
+            } else origin.retirement(it)
         } ?: throw MigrationPayloadCopyRejectedForFixture()
         return when (operation) {
             "joint-roster" -> MultiResourceMigration.rosterDigest(db, listOf(peerPlan, actual.plan))

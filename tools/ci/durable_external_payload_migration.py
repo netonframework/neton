@@ -1067,8 +1067,9 @@ def run_closed_external_drain(binary):
         print("DC-51 closed external drain PASS: direct and broker closure, held MinIO verification, restart and no post-cut I/O")
 
 
-def run_closed_external_activation(binary, *, stale, grouped=False, live_saga=False):
+def run_closed_external_activation(binary, *, stale, grouped=False, live_saga=False, grouped_outbox=None):
     assert not live_saga or (grouped and not stale)
+    assert grouped_outbox is None or live_saga
     with ExitStack() as stack:
         work = Path(stack.enter_context(TemporaryDirectory()))
         origin_dir, target_dir = work / "origin", work / "target"
@@ -1107,7 +1108,8 @@ def run_closed_external_activation(binary, *, stale, grouped=False, live_saga=Fa
             CREATE TABLE fixture_installed_payload_owner (owner text PRIMARY KEY,object_key uuid UNIQUE NOT NULL);
             CREATE SEQUENCE fixture_owned_install_attempt;
         """)
-        tenant, auth = "payload-external-proof", secrets.token_hex(32)
+        tenant = "payload-external-proof"
+        auth = secrets.token_hex(32) if grouped_outbox is None else grouped_outbox[2]
         plan = {"migration": "plan", "planDigest": "a" * 64, "sourceResource": "origin", "sourceEpoch": 1,
                 "targetResource": "target", "targetIncarnation": "8ccaab66-2096-4d8b-9e70-e4116257b588",
                 "targetEpoch": 2, "sourceSnapshotDigest": "c" * 64}
@@ -1148,6 +1150,8 @@ def run_closed_external_activation(binary, *, stale, grouped=False, live_saga=Fa
                 "IO_DRAIN": "0", "AUTO": "0", "CLOSED_ACTIVATION": "1", "CLOSED_ACTIVATION_VERSION": str(version),
                 "TARGET_DB": target_uri, "TARGET_ENDPOINT": target_endpoint, "TARGET_BUCKET": "neton-payload-proof",
                 "TARGET_ACCESS": target_access, "TARGET_SECRET": target_secret, "ISOLATION_VERIFIER": verifier_endpoint,
+                **({"GROUP_PEER_MEMBER": json.dumps(grouped_outbox[0]), "GROUP_PEER_RETIREMENT": grouped_outbox[1]}
+                   if grouped_outbox is not None else {}),
             })
 
         proc, port = boot()
@@ -1293,8 +1297,13 @@ def run_closed_external_activation(binary, *, stale, grouped=False, live_saga=Fa
                 VALUES (:'resource','plan','peer-origin',1,'peer-target','75aca00b-36bc-4628-9a35-e828d889bebf',
                     2,repeat('2',64),NULLIF(:'group',''));
             """
-            origin(peer, resource="peer-origin", group="")
-            destination(peer, resource="peer-target", group=group_digest)
+            if grouped_outbox is None:
+                origin(peer, resource="peer-origin", group="")
+                destination(peer, resource="peer-target", group=group_digest)
+            else:
+                _, payload_origin = start(stack, binary, "migration", source_uri, auth, cutover={"RESOURCE": "origin"})
+                retire_outbox, read_outbox, activate_outbox = grouped_outbox[3](
+                    group_digest, expected_proof["second"], f"http://127.0.0.1:{payload_origin}")
 
         def lookup(batch, owner):
             slot = f"owned:body:{owner}:{manifest}" if owner is not None else f"plain:body:-:{manifest}"
@@ -1334,7 +1343,10 @@ def run_closed_external_activation(binary, *, stale, grouped=False, live_saga=Fa
         if grouped:
             expect(call(endpoint(activate_op), activation), refused)
             expect(decisions, [])
-            assert uuid.UUID(ok(endpoint("retire-peer"), "owned|peer-controller|" + manifest))
+            if grouped_outbox is None:
+                assert uuid.UUID(ok(endpoint("retire-peer"), "owned|peer-controller|" + manifest))
+            else:
+                retire_outbox()
             expect(call(endpoint("group-generic"), activation), refused)
             expect(call(endpoint("activate"), activation), refused)
         before_activation = (list(source_wire), list(target_wire))
@@ -1383,14 +1395,19 @@ def run_closed_external_activation(binary, *, stale, grouped=False, live_saga=Fa
         if live_saga:
             from serial_saga_runtime import run as serial_saga
             payload_member = expected_proof["second"]
-            peer_member = json.loads(ok(endpoint("peer-member"), activation))
-            serial_saga(binary, migrate=True, dependency_group=group_digest, dependencies=(
+            if grouped_outbox is None:
+                peer_dependency = (json.loads(ok(endpoint("peer-member"), activation)),
+                    lambda _: call(endpoint("peer-activation"), activation), lambda: ok(endpoint("peer-activate"), activation))
+            else:
+                peer_dependency = (grouped_outbox[0], read_outbox, activate_outbox)
+            serial_saga(binary, migrate=True, dependency_group=group_digest,
+                first_dependency_status=409 if grouped_outbox is None else 404, dependencies=(
                 (payload_member, lambda _: call(endpoint("group-activation"), activation), activate_payload),
-                (peer_member, lambda _: call(endpoint("peer-activation"), activation),
-                    lambda: ok(endpoint("peer-activate"), activation)),
+                peer_dependency,
             ))
             committed = destination("SELECT receipt_id FROM nd_migration_activation WHERE resource_id='target';")
-            expect(destination("SELECT phase FROM nd_migration_control WHERE resource_id='peer-target';"), "ACTIVATED")
+            if grouped_outbox is None:
+                expect(destination("SELECT phase FROM nd_migration_control WHERE resource_id='peer-target';"), "ACTIVATED")
         else:
             committed = activate_payload()
         expect(decisions, [(expected_proof, False), (expected_proof, True)])

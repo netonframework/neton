@@ -13,6 +13,7 @@ test -x "$binary"
     python3 -B -u tools/ci/durable_external_payload_migration.py "$binary"
     python3 -B -u tools/ci/serial_saga_runtime.py "$binary" --drain-evidence-only
     python3 -B -u tools/ci/durable_payload_joint_drain.py "$binary" --with-saga
+    python3 -B -u tools/ci/durable_outbox_continuation_move.py "$binary" --with-saga-group
 } 2>&1 | tee "$log"
 
 grep -Fq 'DC-41 external profile exclusion PASS:' "$log"
@@ -25,6 +26,7 @@ grep -Fq 'DC-51 joined closed external stale copy PASS:' "$log"
 grep -Fq 'DC-51 joined closed external activation PASS:' "$log"
 grep -Fq 'DC-41/DC-51 grouped closed external activation PASS:' "$log"
 grep -Fq 'DC-39/DC-41 shared Saga dependency group PASS:' "$log"
+grep -Fq 'DC-39/DC-41/DC-51 Saga, external payload and Outbox continuation group PASS:' "$log"
 grep -Fq 'DC-51 owned payload handoff PASS:' "$log"
 grep -Fq 'DC-38 direct HTTP PASS:' "$log"
 grep -Fq 'DC-21/DC-38 direct restore PASS:' "$log"

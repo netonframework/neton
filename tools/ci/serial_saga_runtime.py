@@ -34,7 +34,8 @@ def install(sql):
 
 def run(binary, manual=False, migrate=False, takeover=False, automatic=False, claim_expiry=False, capacity_pressure=False,
         capacity_expiry=False, result_race=None, backup=False, interruption=None, dependencies=(), timer_dependency=None,
-        late_drain=None, version_rollout=False, compensation_query_reserve=False, dependency_group=None):
+        late_drain=None, version_rollout=False, compensation_query_reserve=False, dependency_group=None,
+        first_dependency_status=409):
     assert not dependencies or migrate
     assert not timer_dependency or dependencies
     assert not dependency_group or len(dependencies) >= 2
@@ -1010,7 +1011,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             if members:
                 activate = "/serial/move-activate"
                 expect(request(target_port, activate, plan, operator), (409, b"FENCED"))
-                expect(dependency_reads, [(members[0][0]["plan"]["sourceResource"], 409)])
+                expect(dependency_reads, [(members[0][0]["plan"]["sourceResource"], first_dependency_status)])
                 expect(target("SELECT phase FROM ns_serial_saga_cutover;"), "STANDBY")
                 expect(target("SELECT count(*) FROM ns_serial_saga_pending_capacity;"), "0")
                 reduced = dict(json.loads(plan), dependencies=[])

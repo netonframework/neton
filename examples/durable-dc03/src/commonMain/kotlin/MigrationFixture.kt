@@ -7,15 +7,18 @@ import neton.core.config.getEnv
 import neton.core.http.HttpHeaders
 import neton.core.http.HttpStatus
 import neton.database.api.DbContext
+import neton.durable.MigrationActivationReceipt
 import neton.durable.MigrationAuthority
 import neton.durable.MigrationBatch
 import neton.durable.MigrationBatchConflict
 import neton.durable.MigrationBatches
 import neton.durable.MigrationCutoverPlan
+import neton.durable.MigrationGroupMember
 import neton.durable.MigrationPayloadBinding
 import neton.durable.MigrationRetirementReceipt
 import neton.durable.MigrationSourceIdentity
 import neton.durable.MigrationSourceRecord
+import neton.durable.MultiResourceMigration
 import neton.durable.OutboxCopyPage
 import neton.durable.OutboxAuthorityRead
 import neton.durable.OutboxScope
@@ -35,7 +38,12 @@ import neton.routing.routing
 @Serializable
 private data class CutoverRequest(
     val plan: MigrationCutoverPlan, val token: String = "",
-    val version: Long = 0, val digest: String = "",
+    val version: Long = 0, val digest: String = "", val expectedGroup: String? = null,
+)
+
+@Serializable
+private data class GroupedOutboxActivationRequest(
+    val token: String, val member: MigrationGroupMember, val members: List<MigrationGroupMember>, val expectedGroup: String,
 )
 
 @Serializable
@@ -57,12 +65,19 @@ internal fun migrationFixture(args: Array<String>, port: Int, auth: String, db: 
     check(business != null || !runBlocking { BusinessMigrationFixture.isPinned(db) }) {
         "Pinned business migration requires DC03_MIGRATION_BUSINESS"
     }
-    val client = cutoverPeer?.let { HttpClient.create { } }
-    suspend fun lookup(operation: String, plan: MigrationCutoverPlan): String? {
-        if (cutoverPeer == null || client == null) throw CutoverPeerUnavailable()
+    val retirementPeers = getEnv("DC03_MIGRATION_GROUP_RETIREMENT_PEERS")?.let {
+        val origin = Regex("https?://[^/?#@\\s]+")
+        Json.decodeFromString<Map<String, String>>(it).mapValues { (resource, url) ->
+            require(resource.length in 1..128)
+            url.trimEnd('/').also { value -> require(origin.matches(value)) }
+        }.also { peers -> require(peers.size in 1..16) }
+    }.orEmpty()
+    val client = if (cutoverPeer != null || retirementPeers.isNotEmpty()) HttpClient.create { } else null
+    suspend fun lookup(operation: String, plan: MigrationCutoverPlan, peer: String? = cutoverPeer): String? {
+        if (peer == null || client == null) throw CutoverPeerUnavailable()
         val response = try {
             withTimeoutOrNull(3_000) {
-                client.request(HttpClientRequest(HttpClientMethod.Post, "$cutoverPeer/migration/cutover/$operation",
+                client.request(HttpClientRequest(HttpClientMethod.Post, "$peer/migration/cutover/$operation",
                     HttpHeaders.of("Authorization" to auth), HttpClientBody.Json(Json.encodeToString(CutoverRequest(plan)))))
             } ?: throw CutoverPeerUnavailable()
         } catch (_: HttpClientException) { throw CutoverPeerUnavailable() }
@@ -75,8 +90,27 @@ internal fun migrationFixture(args: Array<String>, port: Int, auth: String, db: 
     }
     suspend fun trustedReservation(plan: MigrationCutoverPlan): MigrationCutoverPlan? =
         lookup("reservation", plan)?.let { Json.decodeFromString<MigrationCutoverPlan>(it) }
+    suspend fun trustedRetirement(plan: MigrationCutoverPlan, peer: String?): MigrationRetirementReceipt? =
+        lookup("retirement", plan, peer)?.let { Json.decodeFromString<MigrationRetirementReceipt>(it) }
     suspend fun trustedRetirement(plan: MigrationCutoverPlan): MigrationRetirementReceipt? =
-        lookup("retirement", plan)?.let { Json.decodeFromString<MigrationRetirementReceipt>(it) }
+        trustedRetirement(plan, retirementPeers[plan.sourceResource] ?: cutoverPeer)
+
+    suspend fun activateGroupedOutbox(req: GroupedOutboxActivationRequest): MigrationActivationReceipt {
+        val member = req.member
+        val (plan, version, digest) = member
+        require(req.token.length in 1..128)
+        if (!plan.outboxManaged || member !in req.members) throw MigrationBatchConflict()
+        val group = MultiResourceMigration(db, req.members)
+        if (group.groupDigest() != req.expectedGroup) throw MigrationBatchConflict()
+        batches.activation(plan, version, digest, req.expectedGroup)?.let { return it }
+        if (req.members.any { it.plan.sourceResource !in retirementPeers }) throw MigrationBatchConflict()
+        val barrier = group.authorize { sourcePlan ->
+            trustedRetirement(sourcePlan, retirementPeers.getValue(sourcePlan.sourceResource))
+        } ?: throw MigrationBatchConflict()
+        val authority = MigrationAuthority(plan.migration, plan.planDigest, req.token)
+        batches.activateGroupedOutbox(authority, member, barrier)
+        return batches.activation(plan, version, digest, req.expectedGroup) ?: throw MigrationBatchConflict()
+    }
     val authorityRead = getEnv("DC03_MIGRATION_AUTHORITY_PLAN")?.let {
         OutboxAuthorityRead(db, Json.decodeFromString<MigrationCutoverPlan>(it),
             checkNotNull(getEnv("DC03_MIGRATION_AUTHORITY_VERSION")).toLong(), ::trustedRetirement)
@@ -106,13 +140,17 @@ internal fun migrationFixture(args: Array<String>, port: Int, auth: String, db: 
                 }
             }
             for (operation in listOf("reservation", "verify", "retire", "retire-outbox", "retirement",
-                "activate", "activate-outbox", "activation"))
+                "activate", "activate-outbox", "activation", "activate-grouped-outbox", "grouped-activation"))
                 post("/migration/cutover/$operation") { ctx ->
                     if (ctx.request.headers["Authorization"] != auth) {
                         ctx.response.status = HttpStatus.UNAUTHORIZED
                         ctx.response.text("unauthorized")
                     } else try {
                         if (business != null && !business.allowsCutover(operation)) throw MigrationBatchConflict()
+                        if (operation == "activate-grouped-outbox") {
+                            val req = Json.decodeFromString<GroupedOutboxActivationRequest>(ctx.request.text())
+                            return@post ctx.response.text(Json.encodeToString(activateGroupedOutbox(req)))
+                        }
                         val req = Json.decodeFromString<CutoverRequest>(ctx.request.text())
                         val (plan, token, version, digest) = req
                         val authority = MigrationAuthority(plan.migration, plan.planDigest, token)
@@ -134,7 +172,13 @@ internal fun migrationFixture(args: Array<String>, port: Int, auth: String, db: 
                                 // Representative activation-local work; it must never replay.
                                 check(execute("INSERT INTO fixture_import(source_id,value) VALUES (0,'opened')") == 1L)
                             })
-                            else -> batches.activation(plan, version, digest)?.let { Json.encodeToString(it) }
+                            else -> {
+                                val group = req.expectedGroup
+                                if (operation == "grouped-activation") requireNotNull(group)
+                                val receipt = if (group == null) batches.activation(plan, version, digest)
+                                    else batches.activation(plan, version, digest, group)
+                                receipt?.let { Json.encodeToString(it) }
+                            }
                         }
                         if (result == null) ctx.response.status = HttpStatus.NOT_FOUND
                         ctx.response.text(result ?: "NOT_FOUND")
