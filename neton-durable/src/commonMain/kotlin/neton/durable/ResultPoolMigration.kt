@@ -43,14 +43,34 @@ data class ResultPoolCopyPage(val cursor: Long, val scope: InboxScope, val page:
  * PostgreSQL-only whole-pool transfer. The caller owns trusted control channels and must not expose
  * the target as a writer until it has committed activation. Migration work requires a maintenance role.
  */
-class ResultPoolMigration(
+class ResultPoolMigration private constructor(
     private val db: DbContext, private val resource: String, private val epoch: Long,
-    private val incarnation: String? = null,
+    private val incarnation: String?, private val previous: MigrationActivationReceipt?,
 ) {
+    constructor(db: DbContext, resource: String, epoch: Long, incarnation: String? = null) :
+        this(db, resource, epoch, incarnation, null)
+
     init { require(db.dialect is PostgresDialect && epoch >= 0) }
 
     private val batches = MigrationBatches(db, resource)
     private val key = mapOf("resource" to resource)
+    private val rosterKey = previous?.let { mapOf("resource" to it.plan.targetResource) } ?: key
+
+    /** Use this identity in the next offer, including after a controller restart. */
+    val sourceResource: String get() = resource
+
+    /** V069: a single member's activation cannot prove that its entire group finished opening. */
+    suspend fun successor(receipt: MigrationActivationReceipt): ResultPoolMigration {
+        check(!db.inTransaction())
+        val plan = receipt.plan
+        if (previous != null || receipt.activationGroup != null || resource != plan.targetResource || epoch != plan.targetEpoch ||
+            incarnation != plan.targetIncarnation || receipt.manifestDigest != plan.sourceSnapshotDigest ||
+            db.fetchAll("SELECT 1 WHERE to_regclass('public.nd_result_pool_successor') IS NOT NULL AND $migrationRestoreOpen").isEmpty())
+            throw MigrationBatchConflict()
+        val activation = batches.activation(plan, receipt.manifestVersion, receipt.manifestDigest)
+        if (activation != receipt) throw MigrationBatchConflict()
+        return ResultPoolMigration(db, "pool-next:" + receipt.receiptId, epoch, null, receipt)
+    }
 
     suspend fun reserveTarget(move: ResultPoolMove): ResultPoolOffer {
         val offer = ResultPoolOffer(canonical(move, standby = true))
@@ -98,8 +118,16 @@ class ResultPoolMigration(
             if (fetchAll("SELECT outstanding_limit FROM nd_async_result_pool WHERE pool_id=:pool", pool(expected.move))
                     .singleOrNull()?.int("outstanding_limit") != expected.move.outstandingLimit ||
                 enrolled(expected.move) != expected.move.scopes) throw MigrationBatchConflict()
-            expected.move.scopes.forEach { noExistingFence(it) }
-            insertMove(expected, standby = false)
+            if (previous == null) {
+                expected.move.scopes.forEach { noExistingFence(it) }
+                insertMove(expected, standby = false)
+            } else {
+                requireRoster(expected.move)
+                if (expected.move.targetEpoch <= epoch || expected.move.targetResource == previous.plan.targetResource ||
+                    expected.move.targetIncarnation == previous.plan.targetIncarnation ||
+                    fetchAll("SELECT 1 FROM nd_result_pool_successor WHERE predecessor=:resource", rosterKey).isNotEmpty())
+                    throw MigrationBatchConflict()
+            }
             val scopes = scopeSnapshots(expected)
             val charges = requiredCharges()
             if (charges != storedCharges(expected.move) || charges.size > expected.move.outstandingLimit)
@@ -107,6 +135,7 @@ class ResultPoolMigration(
             val snapshot = ResultPoolSnapshot(expected, scopes, charges)
             val plan = digestPlan(snapshot)
             register(plan, controller, leaseMillis, standby = false)
+            if (previous != null) requireBound(plan, standby = false)
             plan
         }
     }
@@ -341,7 +370,7 @@ class ResultPoolMigration(
     private suspend fun DbContext.requiredCharges(): List<String> = fetchAll("""
         SELECT receipt_id::text AS receipt FROM nd_result_pool_move_required_charge
         WHERE resource_id=:resource ORDER BY receipt_id LIMIT 65537
-    """.trimIndent(), key).map { it.string("receipt") }
+    """.trimIndent(), rosterKey).map { it.string("receipt") }
 
     private suspend fun DbContext.storedCharges(move: ResultPoolMove): List<String> = fetchAll("""
         SELECT receipt_id::text AS receipt FROM nd_async_result_pool_charge WHERE pool_id=:pool ORDER BY receipt_id LIMIT 65537
@@ -373,7 +402,12 @@ class ResultPoolMigration(
             key + ("mode" to mode)) == 1L)
     }
 
-    private suspend fun DbContext.moveRow() = fetchAll("""
+    private suspend fun DbContext.moveRow() = if (previous != null) fetchAll("""
+        SELECT false AS standby,(snapshot->'offer')::text AS offer,snapshot::text AS snapshot
+        FROM nd_result_pool_successor WHERE resource_id=:resource AND predecessor=:prior
+          AND activation_id=CAST(:activation AS uuid) AND $migrationRestoreOpen
+    """.trimIndent(), key + mapOf("prior" to previous.plan.targetResource, "activation" to previous.receiptId)).singleOrNull()
+    else fetchAll("""
         SELECT standby,offer::text AS offer,snapshot::text AS snapshot FROM nd_result_pool_move
         WHERE resource_id=:resource AND $migrationRestoreOpen
     """.trimIndent(), key).singleOrNull()
@@ -386,7 +420,7 @@ class ResultPoolMigration(
     private suspend fun DbContext.requireRoster(move: ResultPoolMove) {
         val actual = fetchAll("""
             SELECT namespace,tenant,source_id,target_id FROM nd_result_pool_move_scope WHERE resource_id=:resource LIMIT 17
-        """.trimIndent(), key).map(::scope).sortedWith(scopeOrder)
+        """.trimIndent(), rosterKey).map(::scope).sortedWith(scopeOrder)
         if (actual != move.scopes) throw MigrationBatchConflict()
     }
 
@@ -408,13 +442,15 @@ class ResultPoolMigration(
         requireRoster(plan.snapshot.offer.move)
         val fences = fetchAll("""
             SELECT f.namespace,f.tenant,f.source_id,f.target_id,f.opened FROM nd_inbox_cutover f
-            JOIN nd_migration_cutover p USING(resource_id) JOIN nd_migration_control c USING(resource_id,migration_id)
-            WHERE f.resource_id=:resource AND f.result_pool_managed AND f.standby=:standby
+            JOIN nd_migration_cutover p ON p.resource_id=:resource
+            JOIN nd_migration_control c ON c.resource_id=p.resource_id AND c.migration_id=p.migration_id
+            WHERE f.resource_id=:roster AND f.result_pool_managed AND f.standby=:standby
               AND f.profile='ASYNC' AND c.migration_id=:migration AND c.plan_digest=:plan
               AND p.source_snapshot_digest=:snapshot AND p.activation_group IS NOT DISTINCT FROM NULLIF(:group_digest,'')
               AND NOT p.outbox_managed
             LIMIT 17
-        """.trimIndent(), key + mapOf("standby" to standby, "migration" to plan.cutover.migration,
+        """.trimIndent(), key + mapOf("standby" to (standby || previous != null), "roster" to rosterKey.getValue("resource"),
+            "migration" to plan.cutover.migration,
             "plan" to plan.cutover.planDigest, "snapshot" to plan.cutover.sourceSnapshotDigest,
             "group_digest" to activationGroup.orEmpty()))
         if (fences.map(::scope).sortedWith(scopeOrder) != plan.snapshot.offer.move.scopes ||
@@ -455,6 +491,15 @@ class ResultPoolMigration(
         """.trimIndent(), args - "plan" + mapOf("src" to p.sourceResource, "src_epoch" to p.sourceEpoch,
             "dst" to p.targetResource, "dst_epoch" to p.targetEpoch, "incarnation" to p.targetIncarnation,
             "group_digest" to activationGroup.orEmpty())) == 1L)
+        if (previous != null) {
+            check(!standby)
+            check(execute("""
+                INSERT INTO nd_result_pool_successor(resource_id,predecessor,activation_id,snapshot)
+                VALUES (:resource,:prior,CAST(:activation AS uuid),CAST(:snapshot AS jsonb))
+            """.trimIndent(), key + mapOf("prior" to previous.plan.targetResource, "activation" to previous.receiptId,
+                "snapshot" to Json.encodeToString(ResultPoolSnapshot.serializer(), plan.snapshot))) == 1L)
+            return
+        }
         check(execute("""
             UPDATE nd_result_pool_move SET snapshot=CAST(:snapshot AS jsonb)
             WHERE resource_id=:resource AND snapshot IS NULL

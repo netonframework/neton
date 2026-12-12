@@ -18,15 +18,15 @@ EVIDENCE = POOL_TABLES + (
 )
 
 
-def _evidence(sql):
+def _evidence(sql, extra=()):
     # Compare whole rows, including original batch receipts, group binding and RESULT wire.
     return sql(" UNION ALL ".join(
         f"SELECT '{table}' AS relation, to_jsonb(t) AS evidence FROM public.{table} t"
-        for table in EVIDENCE
+        for table in EVIDENCE + extra
     ) + " ORDER BY relation, evidence;")
 
 
-def _check_target(sql, expected_charges, activated):
+def _check_target(sql, expected_charges, activated, successor=False):
     expect(sql("SELECT generation FROM nd_inbox_restore_quarantine;"), "1")
     expect(sql("SELECT count(*) FROM nd_result_pool_move_work;"), "0")
     expect(sql("""
@@ -53,7 +53,7 @@ def _check_target(sql, expected_charges, activated):
         expect(sorted(tuple(json.loads(row)) for row in rows.splitlines()),
                [] if table == "nd_async_result_pool_member" and not activated else roster)
     expect(sql("SELECT bool_and(standby AND result_pool_managed AND opened=:'opened') FROM nd_inbox_cutover;",
-               opened=activated), "t")
+               opened=activated and not successor), "t")
     expect(sql("SELECT pool_id,outstanding_limit FROM nd_async_result_pool;"),
            f"{move['poolId']}|{move['outstandingLimit']}" if activated else "")
     expect(sql("""
@@ -62,8 +62,8 @@ def _check_target(sql, expected_charges, activated):
     """), "t" if activated else "")
 
 
-def _check_seals(sql):
-    for table in POOL_TABLES:
+def _check_seals(sql, extra=()):
+    for table in POOL_TABLES + extra:
         key = "pool_id" if table.startswith("nd_async") else "resource_id"
         # BEFORE (2) + INSERT (4) + DELETE (8) + UPDATE (16) + TRUNCATE (32), no ROW bit.
         expect(sql(f"""
@@ -101,15 +101,16 @@ def _check_seals(sql):
         """)
 
 
-def restore_pool(stack, uri, sql, expected_charges, activated):
+def restore_pool(stack, uri, sql, expected_charges, activated, *, successor=False):
     """Return (restored_uri, restored_sql) owned by stack; only read the original target."""
-    original = _evidence(sql)
+    extra = ("nd_result_pool_successor", "nd_migration_retirement") if successor else ()
+    original = _evidence(sql, extra)
     with TemporaryDirectory() as work:
         archive = Path(work) / "pool.dump"
         subprocess.run(["pg_dump", "-h", "127.0.0.1", "--format=custom", "--file", archive, uri], check=True)
         restored_uri, restored_sql = restore_quarantined_target(stack, archive, empty=True)
-    if _evidence(restored_sql) != original:
+    if _evidence(restored_sql, extra) != original:
         raise AssertionError("Restored RESULT pool evidence differs from the archived target")
-    _check_target(restored_sql, expected_charges, activated)
-    _check_seals(restored_sql)
+    _check_target(restored_sql, expected_charges, activated, successor)
+    _check_seals(restored_sql, extra)
     return restored_uri, restored_sql

@@ -17,18 +17,22 @@ from durable_outbox_copy import wait_for
 from saga_forward_cutover import kill, unread_post
 
 
-def run(binary):
+def run(binary, successor=False):
     with ExitStack() as stack:
         source_uri, source = stack.enter_context(database("receiver"))
         target_uri, target = stack.enter_context(database("receiver"))
+        if successor:
+            third_uri, third = stack.enter_context(database("receiver"))
         sender_uri, sender = stack.enter_context(database("outbox"))
         migrations = ROOT / "neton-durable/sql/postgresql"
-        for sql in (source, target):
+        for sql in ((source, target, third) if successor else (source, target)):
             for file in ("V032__async_result_outbox.sql", "V033__async_result_failure.sql",
                          "V037__callback_inbox_trace.sql", "V044__async_inbox_result_binding.sql",
                          "V045__async_inbox_result_terminal_fence.sql", "V048__async_result_reservation_capacity.sql",
                          "V057__async_result_outstanding_pool.sql", "V059__async_result_pool_transfer.sql"):
                 sql((migrations / file).read_text())
+            if successor:
+                sql((migrations / "V069__result_pool_successor.sql").read_text())
             sql("CREATE TABLE receipt_gate(id integer PRIMARY KEY); INSERT INTO receipt_gate VALUES (1);")
         a, b, empty = "dc03", "dc03-alt", "dc03-empty"
         source("""
@@ -198,6 +202,57 @@ def run(binary):
         _, old_port = boot(source_uri, b)
         expect(accept(old_port, b), (503, b"UNKNOWN"))
         expect(source("SELECT balance,applies FROM ledger;"), "7|1")
+        if successor:
+            middle, middle_uri, first_port = target, target_uri, port
+            previous = json.loads(committed)
+            next_move = dict(move, migration="pooled-result-next", offerId=str(uuid.uuid4()),
+                             sourceResource="pool-next:" + previous["receiptId"], sourceEpoch=2,
+                             targetResource="result-pool-third", targetEpoch=3,
+                             targetIncarnation="7817dc15-68e2-48b0-8a4b-340e18c501e3")
+
+            def next_control():
+                with patch.dict(os.environ, DC03_RESULT_POOL_TARGET_DB=third_uri,
+                                DC03_POOL_PREVIOUS_ACTIVATION=committed.decode()):
+                    return start(stack, binary, "control", middle_uri, auth)
+
+            controller, port = next_control()
+            ok("reserve", next_move)
+            middle("""
+                CREATE FUNCTION skip_close() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN IF OLD.namespace='dc03-alt' THEN RETURN NULL; END IF; RETURN NEW; END $$;
+                CREATE TRIGGER zz_skip_close BEFORE UPDATE ON nd_inbox_cutover
+                    FOR EACH ROW EXECUTE FUNCTION skip_close();
+            """)
+            expect(call("freeze", next_move)[0], 500)
+            expect(middle("SELECT count(*) FROM nd_inbox_cutover WHERE opened;"), "3")
+            expect(middle("SELECT count(*) FROM nd_result_pool_successor;"), "0")
+            expect(middle("SELECT count(*) FROM nd_migration_control;"), "1")
+            middle("DROP TRIGGER zz_skip_close ON nd_inbox_cutover; DROP FUNCTION skip_close();")
+            with unread_post(port, "/pool/freeze", json.dumps(next_move), auth):
+                wait_for(lambda: middle("SELECT count(*) FROM nd_inbox_cutover WHERE opened;"),
+                         lambda value: value == "0", "atomic second freeze")
+                kill(controller)
+            _, port = next_control()
+            next_plan = json.loads(ok("freeze", next_move))
+            expect(next_plan["snapshot"]["chargeIds"], original_charges)
+            expect(json.loads(ok("freeze", next_move)), next_plan)
+            expect(call("freeze", dict(next_move, offerId=str(uuid.uuid4()))), (409, b"REFUSED"))
+            expect(request(first_port, "/pool/lookup", json.dumps(lookup), auth), (200, b"UNKNOWN"))
+            expect(middle("SELECT receipt_id FROM nd_migration_activation;"), previous["receiptId"])
+            _, closed = boot(middle_uri, b)
+            expect(accept(closed, b), (503, b"UNKNOWN"))
+            next_version = int(ok("copy", dict(plan=next_plan)))
+            expect(next_version, 2)
+            bindings = dict(plan=next_plan, version=next_version)
+            lookup = dict(bindings, scope=scopes[a], receipt=receipt_a)
+            expect(call("open", bindings), (409, b"REFUSED"))
+            ok("retire", bindings)
+            active = ok("open", bindings)
+            expect(ok("activation", bindings), active)
+            expect(ok("lookup", lookup), b"PENDING")
+            expect(charges(third), original_charges)
+            expect(middle("SELECT balance,applies FROM ledger;"), "0|0")
+            target_uri, target = third_uri, third
         _, new_a = boot(target_uri, a)
         _, new_b = boot(target_uri, b)
         pending = dict(envelopes[a], identity=dict(envelopes[a]["identity"], messageId="new", invocationId="new"))
@@ -215,8 +270,20 @@ def run(binary):
         expect(source("SELECT balance,applies FROM ledger;"), "7|1")
         expect(target("SELECT balance,applies FROM ledger;"), "7|1")
         expect(sender("SELECT count(*) FROM nd_remote_result;"), "2")
+        if successor:
+            expect(charges(middle), original_charges)
+            expect(middle("SELECT balance,applies FROM ledger;"), "0|0")
+            expect(accept(closed, b), (503, b"UNKNOWN"))
+            from result_pool_restore import restore_pool
+            archived_uri, archived = restore_pool(stack, middle_uri, middle, original_charges, True, successor=True)
+            _, offline = boot(archived_uri, b)
+            expect(accept(offline, b), (503, b"UNKNOWN"))
+            expect(archived("SELECT count(*) FROM nd_migration_retirement;"), "1")
+            expect(archived("SELECT balance,applies FROM ledger;"), "0|0")
+            print("DC-41 RESULT successor PASS: three writers, atomic refreeze, activation history and no stale lookup")
         print("DC-18/DC-40 pooled RESULT transfer PASS: original full roster and charges activate together; both original effects execute once")
 
 
 if __name__ == "__main__":
     run(Path(sys.argv[1]).resolve(strict=True))
+    run(Path(sys.argv[1]).resolve(strict=True), successor=True)

@@ -11,6 +11,7 @@ import neton.durable.InboxAuthorityRead
 import neton.durable.InboxScope
 import neton.durable.InboxUnavailable
 import neton.durable.MigrationAuthority
+import neton.durable.MigrationActivationReceipt
 import neton.durable.MigrationBatch
 import neton.durable.MigrationBatchConflict
 import neton.durable.MigrationCutoverPlan
@@ -36,8 +37,13 @@ private data class PoolFixtureRequest(val plan: ResultPoolMigrationPlan, val ver
     val group: String? = null, val members: List<MigrationGroupMember> = emptyList())
 
 internal fun resultPoolFixture(args: Array<String>, port: Int, auth: String, source: DbContext, target: DbContext) {
-    val from = ResultPoolMigration(source, "result-pool-source", 1)
-    val to = ResultPoolMigration(target, "result-pool-target", 2, "8ccaab66-2096-4d8b-9e70-e4116257b588")
+    val inbound = getEnv("DC03_POOL_PREVIOUS_ACTIVATION")?.let { Json.decodeFromString<MigrationActivationReceipt>(it) }
+    val from = if (inbound == null) ResultPoolMigration(source, "result-pool-source", 1)
+        else runBlocking {
+            ResultPoolMigration(source, "result-pool-target", 2, "8ccaab66-2096-4d8b-9e70-e4116257b588").successor(inbound)
+        }
+    val to = if (inbound == null) ResultPoolMigration(target, "result-pool-target", 2, "8ccaab66-2096-4d8b-9e70-e4116257b588")
+        else ResultPoolMigration(target, "result-pool-third", 3, "7817dc15-68e2-48b0-8a4b-340e18c501e3")
     val peers = listOf("PEER", "PAYLOAD").mapNotNull { key ->
         val plan = getEnv("DC03_POOL_${key}_PLAN")
         val origin = getEnv("DC03_POOL_${key}_ORIGIN")

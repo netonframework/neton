@@ -43,5 +43,20 @@ Keep the source retired. Confirmed RESULT history and invocation aliases do
 not consume a slot; a canonical RECEIVED row or outstanding RESULT retains its original
 permit. The target resumes that original wire, not a recreated delivery.
 Use the plan's `inbox(scope)` with `InboxAuthorityRead` for original receipt
-queries. This protocol does not support partial pool moves, rehoming the same
-already activated pool a second time, or promotion of a quarantined backup.
+queries. Partial moves and promotion of a quarantined backup are not supported.
+
+### Moving an activated standalone pool again
+
+Apply V069 after V059 on the intermediate primary. Retain the original
+activation receipt outside the database. On that same target controller call
+`val outbound = target.successor(receipt)`. Use `outbound.sourceResource` as
+the next source ID and the inbound target epoch as the source epoch. Provision
+a fresh empty target with a different incarnation, higher epoch, new offer and
+the exact current roster and limit. Freeze with `outbound` and follow the
+normal copy, retirement and activation protocol. After interruption reconstruct
+`outbound` using the same receipt and reuse the same offer.
+
+The intermediate database retains the inbound activation and immutable
+outbound snapshot. Once frozen it is no longer a read or write authority.
+Use the new plan for routed reads. A grouped inbound activation alone cannot
+prove that every dependency opened; it is not eligible for standalone refreeze.
