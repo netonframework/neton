@@ -116,7 +116,7 @@ internal class DurableTransactionBridge(private val db: DbContext, private val w
         val proof = checkNotNull(currentCoroutineContext()[Enlistment])
         check(proof.failure == null) { "Durable transaction must roll back" }
         return try {
-            block(db)
+            outboxContinuationAdmission { block(db) }
         } catch (failure: Throwable) {
             proof.failure = failure
             throw failure
@@ -126,7 +126,7 @@ internal class DurableTransactionBridge(private val db: DbContext, private val w
     private suspend fun <R> open(write: Boolean, block: suspend DbContext.() -> R, rejectDrain: Boolean = write): R =
         enlisted(write) {
             lockWriter(write, rejectDrain)
-            block()
+            if (write) outboxContinuationAdmission { block() } else block()
         }
 
     private suspend fun <R> enlisted(write: Boolean, block: suspend DbContext.() -> R): R {

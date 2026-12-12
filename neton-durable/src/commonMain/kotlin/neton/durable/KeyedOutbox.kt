@@ -145,32 +145,75 @@ class DurableClient(
         return EnlistedMessage(append(submission))
     }
 
+    /**
+     * Accept an ordinary parent and reserve one exact continuation in the same owner transaction.
+     * Trusted workflow code derives [continuation] at acceptance; never accept a recovery lane or
+     * continuation envelope from an untrusted request. Requires the provisioned PostgreSQL V055
+     * writer profile. Both keys are retained permanently; this does not reserve disk space.
+     */
+    suspend fun enqueueWithContinuation(parent: Submission, continuation: Submission): EnlistedMessage =
+        bridge.enlistedMutation {
+            require(parent.key != continuation.key && continuation.acceptUntil <= parent.retentionUntil)
+            val reservations = OutboxContinuationAdmission(db, scope)
+            val prior = existing(parent)
+            if (prior != null) {
+                if (reservations.lookup(prior, continuation) == null) throw SubmissionConflict()
+                return@enlistedMutation EnlistedMessage(prior)
+            }
+            val id = appendFresh(parent)
+            reservations.reserve(id, continuation)
+            EnlistedMessage(id)
+        }
+
+    /**
+     * Redeem the exact reserved key of this authenticated scope and original parent.
+     * The host still verifies that the workflow authorizes the transition before calling.
+     * [apply] is local transactional work, only invoked for the first acceptance.
+     */
+    suspend fun enqueueContinuation(parentOperationId: String, submission: Submission,
+        apply: suspend DbContext.(EnlistedMessage) -> Unit = {}): EnlistedMessage =
+        bridge.enlistedMutation {
+            require(outboxUuid.matches(parentOperationId))
+            val reserved = OutboxContinuationAdmission(db, scope).lookup(parentOperationId, submission)
+                ?: throw OutboxAdmissionRejected()
+            val prior = existing(submission)
+            if (prior != null) {
+                if (prior != reserved) throw SubmissionConflict()
+                return@enlistedMutation EnlistedMessage(prior)
+            }
+            EnlistedMessage(appendFresh(submission, reserved)).also { apply(it) }
+        }
+
     internal suspend fun enqueueComposed(submission: Submission): EnlistedMessage =
         bridge.enlistedMutation { EnlistedMessage(append(submission)) }
 
     internal suspend fun <R> transaction(context: DbContext, block: suspend DbContext.() -> R): R =
         bridge.transaction(context, block)
 
-    private suspend fun append(submission: Submission): String {
+    private suspend fun append(submission: Submission): String = existing(submission) ?: appendFresh(submission)
+
+    private suspend fun existing(submission: Submission): String? {
         val key = keyArgs(submission.key)
         val input = submission.digestInput()
         val prior = db.fetchAll("""
-            SELECT operation_id::text AS id, request_digest = $DIGEST AS matches,
+            SELECT operation_id::text AS id, request_digest = $OUTBOX_SUBMISSION_DIGEST AS matches,
                 (details_compacted OR retention_until <= extract(epoch FROM clock_timestamp())) AS expired
             FROM nd_submission WHERE $SCOPED_KEY
         """.trimIndent(), key + ("input" to input)).singleOrNull()
-        if (prior != null) {
-            if (!prior.boolean("matches")) throw SubmissionConflict()
-            if (prior.boolean("expired")) throw SubmissionExpired()
-            return prior.string("id")
-        }
+        if (prior == null) return null
+        if (!prior.boolean("matches")) throw SubmissionConflict()
+        if (prior.boolean("expired")) throw SubmissionExpired()
+        return prior.string("id")
+    }
 
+    private suspend fun appendFresh(submission: Submission, reservedId: String? = null): String {
         // One statement even if business code catches a rejection inside the outer transaction.
         val trace = currentHttpTrace()
         return db.fetchAll("""
             WITH admitted AS (
-                INSERT INTO nd_submission(namespace, tenant, caller_scope, submission_key, request_digest, retention_until)
-                SELECT :ns, :tenant, :caller, :key, $DIGEST, :retain
+                INSERT INTO nd_submission(namespace, tenant, caller_scope, submission_key, request_digest, retention_until, operation_id)
+                SELECT :ns, :tenant, :caller, :key, $OUTBOX_SUBMISSION_DIGEST, :retain,
+                       COALESCE(CAST(CAST(:reserved AS text) AS uuid),gen_random_uuid())
                 FROM (SELECT extract(epoch FROM clock_timestamp()) AS now) t
                 WHERE :accept > t.now AND :retain <= t.now + 2592000
                     AND (SELECT count(*) FROM nd_submission) < $MAX_OUTBOX_SUBMISSIONS
@@ -183,8 +226,9 @@ class DurableClient(
                    :operation, :schema, 'EVENT', 'NONE', :payload, :accept, :execute,
                    CAST(:trace AS text), CAST(:parent AS text)
             FROM admitted RETURNING operation_id::text AS id
-        """.trimIndent(), key + mapOf(
-            "input" to input, "destination" to submission.destination, "target" to submission.targetId,
+        """.trimIndent(), keyArgs(submission.key) + mapOf(
+            "input" to submission.digestInput(), "reserved" to reservedId,
+            "destination" to submission.destination, "target" to submission.targetId,
             "subscription" to submission.subscriptionVersion, "operation" to submission.operationType,
             "schema" to submission.schemaVersion, "payload" to submission.payload, "accept" to submission.acceptUntil,
             "execute" to submission.executeUntil, "retain" to submission.retentionUntil,
@@ -208,4 +252,4 @@ private fun requireOutboxKeys(vararg values: String) {
 private const val MAX_PAYLOAD = 16_384
 internal const val MAX_OUTBOX_SUBMISSIONS = 4096L
 private const val SCOPED_KEY = "namespace=:ns AND tenant=:tenant AND caller_scope=:caller AND submission_key=:key"
-private const val DIGEST = "'v1:sha256:' || encode(sha256(convert_to(:input, 'UTF8')), 'hex')"
+internal const val OUTBOX_SUBMISSION_DIGEST = "'v1:sha256:' || encode(sha256(convert_to(:input, 'UTF8')), 'hex')"

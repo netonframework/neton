@@ -1,0 +1,111 @@
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+import neton.core.Neton
+import neton.core.http.HttpStatus
+import neton.database.api.DbContext
+import neton.durable.DurableClient
+import neton.durable.DeliveryIdentity
+import neton.durable.InboxResultTarget
+import neton.durable.OutboxAdmissionRejected
+import neton.durable.OutboxFanOut
+import neton.durable.OutboxFanOutTarget
+import neton.durable.OutboxScope
+import neton.durable.OutboxWriter
+import neton.durable.Submission
+import neton.durable.SubmissionConflict
+import neton.durable.SubmissionLookup
+import neton.durable.SenderTargetResults
+import neton.durable.transaction
+import neton.http.http
+import neton.routing.get
+import neton.routing.post
+import neton.routing.routing
+
+@Serializable
+private data class ContinuationInput(val key: String = "", val payload: String = "7", val deadline: Long = 0,
+    val parent: String? = null)
+
+private class ContinuationFixtureRollback : IllegalStateException()
+
+private fun event(key: String, payload: String, deadline: Long, type: String) =
+    Submission(key, "ledger", "ledger", 1, type, 1, payload, deadline, deadline, deadline + 600)
+
+internal fun outboxContinuationFixture(args: Array<String>, port: Int, auth: String, db: DbContext) {
+    val writer = OutboxWriter("outbox-fixture", 1)
+    Neton.run(args) {
+        http { this.port = port }
+        routing {
+            get("/ready") { it.response.text("outbox") }
+            for (namespace in listOf("alpha", "beta")) {
+                val scope = OutboxScope(namespace, "local", "orders")
+                val outbox = DurableClient(db, scope, writer)
+                val fanOut = OutboxFanOut(db, scope, writer)
+                val results = SenderTargetResults(db, scope, writer)
+                for (op in listOf("normal", "begin", "parent-rollback", "redeem", "child-rollback", "wrong-body", "find",
+                    "fan-out", "register-result")) {
+                    post("/continuation/$namespace/$op") { ctx ->
+                        if (ctx.request.headers["Authorization"] != auth) {
+                            ctx.response.status = HttpStatus.UNAUTHORIZED
+                            return@post ctx.response.text("unauthorized")
+                        }
+                        try {
+                            val input = Json.decodeFromString<ContinuationInput>(ctx.request.text())
+                            val result = when (op) {
+                                "normal" -> outbox.submit(event(input.key, input.payload, input.deadline, "workflow")).operationId
+                                "fan-out" -> fanOut.submit(input.key,
+                                    listOf(OutboxFanOutTarget("a", "ledger"), OutboxFanOutTarget("b", "ledger")),
+                                    "workflow", 1, input.payload, input.deadline, input.deadline, input.deadline + 600).invocationId
+                                "register-result" -> results.register(input.key, listOf(InboxResultTarget(
+                                    DeliveryIdentity(1, namespace, "local", "orders", "ledger", input.key, input.key, "d".repeat(64)),
+                                    input.deadline)), input.deadline + 600).operationId
+                                "find" -> when (val result = outbox.findSubmission(input.key)) {
+                                    is SubmissionLookup.Found -> result.receipt.operationId
+                                    is SubmissionLookup.NotFound -> "NOT_FOUND"
+                                    else -> "UNAVAILABLE"
+                                }
+                                "begin", "parent-rollback" -> db.transaction(outbox) {
+                                    val child = event(input.key + ":next", input.payload, input.deadline, "workflow-recovery")
+                                    val parent = outbox.enqueueWithContinuation(event(input.key, input.payload, input.deadline, "workflow"), child)
+                                    execute("""
+                                        INSERT INTO fixture_continuation_workflow VALUES
+                                            (:namespace,CAST(CAST(:parent AS text) AS uuid),:key,:body,:deadline)
+                                        ON CONFLICT DO NOTHING
+                                    """.trimIndent(), mapOf("namespace" to namespace, "parent" to parent.operationId,
+                                        "key" to child.key, "body" to child.payload, "deadline" to child.acceptUntil))
+                                    if (op == "parent-rollback") throw ContinuationFixtureRollback()
+                                    parent.operationId
+                                }
+                                else -> db.transaction(outbox) {
+                                    val parent = requireNotNull(input.parent)
+                                    val workflow = fetchAll("""
+                                        SELECT child_key,body,deadline FROM fixture_continuation_workflow
+                                        WHERE namespace=:namespace AND parent=CAST(CAST(:parent AS text) AS uuid)
+                                    """.trimIndent(), mapOf("namespace" to namespace, "parent" to parent))
+                                        .singleOrNull() ?: throw OutboxAdmissionRejected()
+                                    val body = workflow.string("body") + if (op == "wrong-body") "-changed" else ""
+                                    val child = outbox.enqueueContinuation(parent,
+                                        event(workflow.string("child_key"), body, workflow.long("deadline"), "workflow-recovery")) {
+                                        check(execute("INSERT INTO fixture_continuation_effect VALUES (CAST(CAST(:id AS text) AS uuid))",
+                                            mapOf("id" to it.operationId)) == 1L)
+                                    }
+                                    if (op == "child-rollback") throw ContinuationFixtureRollback()
+                                    child.operationId
+                                }
+                            }
+                            ctx.response.text(result)
+                        } catch (_: OutboxAdmissionRejected) {
+                            ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                            ctx.response.text("ADMISSION_REJECTED")
+                        } catch (_: SubmissionConflict) {
+                            ctx.response.status = HttpStatus.CONFLICT
+                            ctx.response.text("ID_CONFLICT")
+                        } catch (_: ContinuationFixtureRollback) {
+                            ctx.response.status = HttpStatus.CONFLICT
+                            ctx.response.text("ROLLED_BACK")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

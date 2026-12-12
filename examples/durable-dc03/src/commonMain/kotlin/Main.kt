@@ -165,7 +165,10 @@ fun main(args: Array<String>) {
         return
     }
     if (role == "outbox") {
-        try { keyedOutboxFixture(args, env("PORT").toInt(), auth, db) }
+        try {
+            if (getEnv("DC03_OUTBOX_CONTINUATION_FIXTURE") == "1") outboxContinuationFixture(args, env("PORT").toInt(), auth, db)
+            else keyedOutboxFixture(args, env("PORT").toInt(), auth, db)
+        }
         finally { runBlocking { SqlxDatabase.close() } }
         return
     }
