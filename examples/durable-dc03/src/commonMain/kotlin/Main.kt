@@ -248,6 +248,10 @@ fun main(args: Array<String>) {
         val resultClient = checkNotNull(client)
         val instrumented = if (!traceResult) resultClient else object : HttpClient by resultClient {
             override fun stream(request: HttpClientRequest) = flow {
+                if (request.url == resultProofUrl) {
+                    check(currentOutboxHttpAttempt() == null)
+                    return@flow resultClient.stream(request).collect { emit(it) }
+                }
                 val attempt = checkNotNull(currentOutboxHttpAttempt())
                 val log = checkNotNull(currentCoroutineContext()[LogContext])
                 check(log.traceId == attempt.traceId && log.spanId == attempt.spanId && log.userId == null)
@@ -260,6 +264,12 @@ fun main(args: Array<String>) {
                 override fun isEnabled(level: LogLevel) = level == LogLevel.DEBUG
 
                 override fun debug(msg: String, fields: Fields) {
+                    if (msg == "durable.result.http.lookup") {
+                        check(fields.keys == setOf("outcome", "durationMillis"))
+                        println("RESULT_LOOKUP_END ${fields["outcome"]} ${fields["durationMillis"]}")
+                        if (fields["outcome"] == "MATCHED") error("fixture lookup logger failed")
+                        return
+                    }
                     check(msg == "durable.result.http.attempt")
                     check(fields.keys.all { it in setOf("outcome", "durationMillis", "traceId", "spanId") })
                     println("RESULT_ATTEMPT_END ${fields["outcome"]} ${fields["durationMillis"]} " +
@@ -361,7 +371,10 @@ fun main(args: Array<String>) {
                         onWorkerFailure = { println("ASYNC_INBOX_WORKER_PAUSED") }, effect = handler)
                 }
                 if (resultQueue != null && resultTransport != null) {
-                    returnWorker = CoroutineScope(Dispatchers.Default).launch {
+                    val context = if (getEnv("DC03_RESULT_AMBIENT_LOG") == "1")
+                        Dispatchers.Default + LogContext("a".repeat(32), "b".repeat(16), "unrelated-request", "unrelated-user")
+                    else Dispatchers.Default
+                    returnWorker = CoroutineScope(context).launch {
                         // Keep the first RESULT scan out of deterministic admission tests.
                         getEnv("DC03_RESULT_SCAN_GATE")?.toInt()?.let { gate ->
                             db.fetchAll("SELECT id FROM receipt_gate WHERE id=:gate FOR UPDATE", mapOf("gate" to gate))

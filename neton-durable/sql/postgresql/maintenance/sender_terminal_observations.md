@@ -124,8 +124,13 @@ request or user IDs, or authorize network I/O inside the transaction.
 
 The default RESULT transport does not emit attempt logs. To opt in, pass a
 nonblocking Neton `Logger` as `attemptLogger` to `NetonHttpResultTransport`.
-Debug events contain elapsed milliseconds and a response outcome, plus the
-current attempt trace/span when available. A matching response is not proof
+Both debug events contain only elapsed milliseconds and a response outcome,
+except that `durable.result.http.attempt` also includes the current delivery
+trace/span if the canonical receipt was traced. Neither event inherits worker
+request or user fields. The read-only `durable.result.http.lookup` neither
+logs trace identifiers nor forwards the delivery or operator trace to the
+proof endpoint. Its MATCHED outcome describes a matching proof identity;
+reconciliation still checks the full original RESULT. A matching response is not proof
 that the local `CONFIRMED` update committed. Logs are best effort; a worker
 crash can leave an attempt without an end event. Never use logs as recovery
 evidence or as a source of message identity.

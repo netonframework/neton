@@ -5,7 +5,6 @@ import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
-import neton.core.annotations.InternalNetonApi
 import neton.core.http.HttpHeaders
 import neton.http.client.HttpClient
 import neton.http.client.HttpClientBody
@@ -13,7 +12,6 @@ import neton.http.client.HttpClientMethod
 import neton.http.client.HttpClientRequest
 import neton.logging.LogLevel
 import neton.logging.Logger
-import neton.logging.withCurrentContext
 import kotlin.time.TimeSource
 import kotlin.uuid.ExperimentalUuidApi
 import kotlin.uuid.Uuid
@@ -38,7 +36,6 @@ class NetonHttpResultTransport(private val client: HttpClient, routes: Map<Inbox
     private val routes = routes.toMap()
 
     /** A missing or mismatched response is unknown; it cannot authorize re-delivery or local settlement. */
-    @OptIn(InternalNetonApi::class)
     suspend fun lookupProof(proof: SenderResultProofRequest): SenderResultPushAck? {
         val id = proof.identity
         if (!outboxUuid.matches(proof.operationId) || !outboxUuid.matches(proof.receiptId) || id.protocolVersion != 1)
@@ -47,13 +44,12 @@ class NetonHttpResultTransport(private val client: HttpClient, routes: Map<Inbox
         val url = peer.lookupUrl ?: return null
         val request = HttpClientRequest(HttpClientMethod.Post, url, HttpHeaders.of("Authorization" to peer.authorization),
             HttpClientBody.Json(Json.encodeToString(proof)))
-        val body = client.readDurableReceiptText(request, 64 * 1024) ?: return null
-        val evidence = try { Json.decodeFromString<SenderResultPushAck>(body) }
-        catch (_: IllegalArgumentException) { return null }
-        val receipt = evidence.result.receipt
-        return evidence.takeIf { it.protocolVersion == 1 && it.result.operationId == proof.operationId &&
-            receipt.receiptId == proof.receiptId && receipt.state != AsyncInboxState.RECEIVED &&
-            receipt.matchesAsyncInboxResult(id) }
+        return exchange(request, "durable.result.http.lookup", null) {
+            val receipt = it.result.receipt
+            it.protocolVersion == 1 && it.result.operationId == proof.operationId &&
+                receipt.receiptId == proof.receiptId && receipt.state != AsyncInboxState.RECEIVED &&
+                receipt.matchesAsyncInboxResult(id)
+        }
     }
 
     @OptIn(ExperimentalUuidApi::class)
@@ -73,43 +69,48 @@ class NetonHttpResultTransport(private val client: HttpClient, routes: Map<Inbox
         val request = HttpClientRequest(HttpClientMethod.Post, peer.url, headers,
             HttpClientBody.Json(Json.encodeToString(result)))
         return withOutboxHttpAttempt(attempt) {
-            val logger = attemptLogger?.takeIf { runCatching { it.isEnabled(LogLevel.DEBUG) }.getOrDefault(false) }
-            if (logger == null) readAck(request, result) == Ack.MATCHED else observedAck(logger, request, result)
+            exchange(request, "durable.result.http.attempt", attempt) { it == SenderResultPushAck(1, result) } != null
         }
     }
 
     private enum class Ack { MATCHED, MISMATCHED, MALFORMED, NO_VALID_RESPONSE, TIMEOUT, CANCELLED, ERROR }
 
-    private suspend fun observedAck(logger: Logger, request: HttpClientRequest, result: SenderResultPush): Boolean {
-        val started = TimeSource.Monotonic.markNow()
-        var outcome = Ack.ERROR
+    private suspend inline fun exchange(request: HttpClientRequest, event: String, attempt: OutboxHttpAttempt?,
+        matches: (SenderResultPushAck) -> Boolean): SenderResultPushAck? {
+        val logger = attemptLogger?.takeIf { runCatching { it.isEnabled(LogLevel.DEBUG) }.getOrDefault(false) }
+        val started = logger?.let { TimeSource.Monotonic.markNow() }
+        var outcome = Ack.NO_VALID_RESPONSE
         try {
-            outcome = readAck(request, result, observeTimeout = true)
-            return outcome == Ack.MATCHED
+            val onTimeout: (() -> Unit)? = if (logger == null) null else ({ outcome = Ack.TIMEOUT })
+            val response = client.readDurableHttpBody(request, 64 * 1024, onTimeout) { it == 200 } ?: return null
+            val ack = try {
+                Json.decodeFromString<SenderResultPushAck>(response.text)
+            } catch (_: IllegalArgumentException) {
+                outcome = Ack.MALFORMED
+                return null
+            }
+            outcome = if (matches(ack)) Ack.MATCHED else Ack.MISMATCHED
+            return ack.takeIf { outcome == Ack.MATCHED }
         } catch (failure: TimeoutCancellationException) {
             outcome = Ack.TIMEOUT
             throw failure
         } catch (failure: CancellationException) {
             outcome = Ack.CANCELLED
             throw failure
+        } catch (failure: Throwable) {
+            outcome = Ack.ERROR
+            throw failure
         } finally {
-            runCatching {
-                logger.withCurrentContext().debug("durable.result.http.attempt", mapOf(
-                    "outcome" to outcome.name, "durationMillis" to started.elapsedNow().inWholeMilliseconds,
-                ))
+            // Never bind a worker's ambient request or the operator's reconciliation context.
+            if (logger != null && started != null) runCatching {
+                val fields = mutableMapOf<String, Any?>("outcome" to outcome.name,
+                    "durationMillis" to started.elapsedNow().inWholeMilliseconds)
+                if (attempt != null) {
+                    fields["traceId"] = attempt.traceId
+                    fields["spanId"] = attempt.spanId
+                }
+                logger.debug(event, fields)
             }
-        }
-    }
-
-    private suspend fun readAck(request: HttpClientRequest, result: SenderResultPush, observeTimeout: Boolean = false): Ack {
-        var missingAck = Ack.NO_VALID_RESPONSE
-        val onTimeout: (() -> Unit)? = if (observeTimeout) ({ missingAck = Ack.TIMEOUT }) else null
-        val response = client.readDurableHttpBody(request, 64 * 1024, onTimeout) { it == 200 } ?: return missingAck
-        return try {
-            if (Json.decodeFromString<SenderResultPushAck>(response.text) == SenderResultPushAck(1, result)) Ack.MATCHED
-            else Ack.MISMATCHED
-        } catch (_: IllegalArgumentException) {
-            Ack.MALFORMED
         }
     }
 }

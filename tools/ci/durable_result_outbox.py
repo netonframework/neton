@@ -26,7 +26,7 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
     assert inbox_stop is None or (inbox_stop in ("success", "reject") and cancel and reserved_sink and not callback)
     assert not compete or (reserved_sink and not callback and capacity == 256 and not pending_reserve)
     assert not mixed or (reserved_sink and not callback and capacity in (256, 4096))
-    trace = (callback or reserved_sink) and (migrate or cancel) and not proof_mode
+    trace = (callback or reserved_sink) and (migrate or cancel)
     original_trace_id = "1" * 32
     original_trace = f"00-{original_trace_id}-{'2' * 16}-00" if trace else None
     other_trace = f"00-{'a' * 32}-{'b' * 16}-00" if trace else None
@@ -81,6 +81,8 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
             expect(exported_result_spans(), [])
         def completed_attempts(process):
             return re.findall(r"^RESULT_ATTEMPT_END (\w+) (\d+) (\S+) (\S+)$", process_log(process.pid), re.MULTILINE)
+        def completed_lookups(process):
+            return re.findall(r"^RESULT_LOOKUP_END (\w+) \d+$", process_log(process.pid), re.MULTILINE)
         def effect_spans(process):
             rows = re.findall(r"^INBOX_EFFECT_LOG (.+)$", process_log(process.pid), re.MULTILINE)
             spans = []
@@ -124,6 +126,8 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                     expect(self.headers["Authorization"], "Bearer " + push_token)
                     raw = self.rfile.read(int(self.headers["Content-Length"]))
                     if self.path == "/proof":
+                        for header in ("traceparent", "tracestate", "baggage"):
+                            expect(self.headers[header], None)
                         status, body = request(sender, "/outbox/results/proof", raw, push_token)
                         if status == 200 and hold_proof.is_set():
                             proof_waiting.set()
@@ -203,6 +207,7 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                 "DC03_ASYNC_RESULT_STATUS_TOKEN": status_token,
                 "DC03_RECEIVER_RESULT_TRACE": "1" if trace and not legacy_sink else "0",
                 "DC03_RESULT_ATTEMPT_DIAGNOSTICS": "1" if trace or exhaust else "0",
+                "DC03_RESULT_AMBIENT_LOG": "1" if trace or exhaust else "0",
                 "DC03_RESULT_CANCEL_FIXTURE": "1" if cancel or proof_mode or pause_claim else "0",
                 "DC03_RESULT_PREFLIGHT_GATE": "1" if pause_claim else "0",
                 "DC03_INBOX_CANCEL_FIXTURE": "1" if pause_effect else "0",
@@ -691,9 +696,22 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
             expect(request(port, path, json.dumps(proof), status_token), (503, b"UNKNOWN"))
             corrupt_proof.clear()
             for _ in range(2):
-                status, evidence = request(port, path, json.dumps(proof), status_token)
+                status, evidence = request(port, path, json.dumps(proof), status_token, traceparent=other_trace)
                 expect(status, 200)
                 expect(json.loads(evidence), dict(protocolVersion=1, result=json.loads(original)))
+            expect(completed_lookups(receiver), ["NO_VALID_RESPONSE"] * 3 + ["MISMATCHED", "MATCHED", "MATCHED"])
+            attempts = completed_attempts(receiver)
+            expect(len(attempts), 1)
+            outcome, _, root, span = attempts[0]
+            expect(outcome, "CANCELLED")
+            expect(root, original_trace_id)
+            assert re.fullmatch("[0-9a-f]{16}", span) and int(span, 16)
+            expect(trace_headers, [f"00-{root}-{span}-00"])
+            trace_select = "SELECT receiver_trace_id,receiver_parent_span_id FROM nd_async_inbox;"
+            original_context = receiver_sql(trace_select)
+            expect(original_context.split("|")[0], root)
+            expect(len(effect_spans(receiver)), 1)
+            assert span not in effect_spans(receiver)
             expect(receiver_sql("SELECT state,attempts,lease_token,lease_until,wire FROM nd_async_result_outbox;"), before)
             expect(sender_sql("SELECT receipt_id,state FROM nd_remote_result;"), f"{receipt}|SUCCEEDED")
             expect(receiver_sql("SELECT balance,applies FROM ledger;"), "7|1")
@@ -774,7 +792,8 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                 _, retired = boot()
                 expect(request(retired, reconcile, json.dumps(command), status_token), (503, b"UNKNOWN"))
                 expect(request(retired, audit_path, receipt, status_token), (503, b"UNKNOWN"))
-            _, active_port = boot(target_db)
+            migrated, active_port = boot(target_db)
+            expect(target_sql(trace_select), original_context)
             expect(request(active_port, audit_path, receipt, status_token), one)
             target_sql("CREATE TABLE fixture_audit AS SELECT recovery_audit FROM nd_async_result_outbox;")
             for change in (
@@ -790,6 +809,9 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
             print("DC-39 RESULT audit lookup PASS: authorized original receipt, retired writer and inconsistent evidence fenced")
             expect(request(active_port, reconcile, json.dumps(command), status_token), one)
             expect(json.loads(target_sql("SELECT recovery_audit FROM nd_async_result_outbox;")), audit)
+            expect(completed_lookups(migrated), [])
+            expect(completed_attempts(migrated), [])
+            print("N12-05 RESULT proof PASS: original delivery trace retained, proof requests and logs isolated")
             expect(receiver_sql("SELECT balance,applies FROM ledger;"), "7|1")
             expect(len(wires), 1)
             print("DC-23/DC-39 RESULT audited settlement PASS: concurrent replay and cutover retain the original audit without resend")
