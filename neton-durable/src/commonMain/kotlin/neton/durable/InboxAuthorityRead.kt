@@ -58,6 +58,17 @@ class InboxAuthorityRead(
         return lookup { PostgresResultOutbox(targetDb, plan.move.scope).statusAt(receiptId, it) }
     }
 
+    /** Resolve the original V047 decision without resubmitting the command or consulting the sender. */
+    suspend fun lookupResultAudit(receiptId: String, authorize: suspend () -> Boolean): AuthorityLookup<ResultEvidenceAudit> {
+        require(plan.move.profile == InboxProfile.ASYNC && outboxUuid.matches(receiptId))
+        check(!targetDb.inTransaction())
+        return authorizedAuditRead(authorize) {
+            val proof = resolver.resolve() ?: return@authorizedAuditRead AuthorityLookup.Unknown
+            PostgresResultOutbox(targetDb, plan.move.scope).evidenceAuditAt(receiptId, proof)
+                ?.let { AuthorityLookup.Found(it) } ?: AuthorityLookup.NotFound
+        }
+    }
+
     /** Missing authority is UNKNOWN, not an empty backlog. A proven scoped summary is always FOUND. */
     suspend fun lookupResultSummary(): AuthorityLookup<ResultDeliverySummary> {
         require(plan.move.profile == InboxProfile.ASYNC)
@@ -79,6 +90,14 @@ class InboxAuthorityRead(
         val proof = resolver.resolve() ?: return@authorityRead AuthorityLookup.Unknown
         read(proof)?.let { AuthorityLookup.Found(it) } ?: AuthorityLookup.NotFound
     }
+}
+
+internal suspend fun authorizedAuditRead(authorize: suspend () -> Boolean,
+    read: suspend () -> AuthorityLookup<ResultEvidenceAudit>): AuthorityLookup<ResultEvidenceAudit> = authorityRead {
+    if (!authorize()) throw CommandDenied()
+    val result = read()
+    if (!authorize()) throw CommandDenied()
+    result
 }
 
 internal suspend fun <T : Any> authorityRead(read: suspend () -> AuthorityLookup<T>): AuthorityLookup<T> = try {

@@ -632,6 +632,32 @@ fun main(args: Array<String>) {
                             ctx.response.text("INVALID")
                         }
                     }
+                if (resultQueue != null && resultStatusAuth != null && resultProofUrl != null)
+                    post("/async/delivery-audit") { ctx ->
+                        try {
+                            val authorized = {
+                                ctx.request.headers["Authorization"] == resultStatusAuth && resultRecoveryAllowed.value
+                            }
+                            if (!authorized()) throw CommandDenied()
+                            when (val result = resultQueue.lookupEvidenceAudit(ctx.request.text(), authorized)) {
+                                is AuthorityLookup.Found -> ctx.response.text(Json.encodeToString(result.value), "application/json")
+                                AuthorityLookup.NotFound -> {
+                                    ctx.response.status = HttpStatus.NOT_FOUND
+                                    ctx.response.text("NOT_FOUND")
+                                }
+                                AuthorityLookup.Unknown -> {
+                                    ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                                    ctx.response.text("UNKNOWN")
+                                }
+                            }
+                        } catch (_: CommandDenied) {
+                            ctx.response.status = HttpStatus.UNAUTHORIZED
+                            ctx.response.text("unauthorized")
+                        } catch (_: IllegalArgumentException) {
+                            ctx.response.status = HttpStatus.BAD_REQUEST
+                            ctx.response.text("INVALID")
+                        }
+                    }
                 if (resultQueue != null && resultStatusAuth != null) get("/async/delivery-summary") { ctx ->
                     if (ctx.request.headers["Authorization"] != resultStatusAuth) {
                         ctx.response.status = HttpStatus.UNAUTHORIZED

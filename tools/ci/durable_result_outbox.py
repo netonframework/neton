@@ -706,6 +706,9 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
             wait_for(lambda: receiver_sql("SELECT state FROM nd_async_result_outbox;"), lambda s: s == "NEEDS_ATTENTION",
                      "exhausted RESULT is visible before audited settlement")
             reconcile = "/async/delivery-reconcile"
+            audit_path = "/async/delivery-audit"
+            expect(request(active_port, audit_path, receipt, token)[0], 401)
+            expect(request(active_port, audit_path, receipt, status_token), (404, b"NOT_FOUND"))
             command = dict(receiptId=receipt, commandId="lost-ack", expectedAttempts=8, reasonCode="MATCHED_PROOF")
             expect(request(active_port, reconcile, json.dumps(command), token)[0], 401)
             stale = dict(command, expectedAttempts=7)
@@ -752,6 +755,7 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
             expect(audit["actor"], "fixture-result-operator")
             expect(receiver_sql("SELECT state,attempts,last_failure IS NULL FROM nd_async_result_outbox;"), "CONFIRMED|8|t")
             expect(json.loads(receiver_sql("SELECT recovery_audit FROM nd_async_result_outbox;")), audit)
+            expect(request(active_port, audit_path, receipt, status_token), one)
             expect(request(active_port, reconcile, json.dumps(dict(command, reasonCode="CHANGED")), status_token),
                    (409, b"UNRESOLVED"))
             stop(active)
@@ -769,7 +773,21 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                 cutover("activate")
                 _, retired = boot()
                 expect(request(retired, reconcile, json.dumps(command), status_token), (503, b"UNKNOWN"))
+                expect(request(retired, audit_path, receipt, status_token), (503, b"UNKNOWN"))
             _, active_port = boot(target_db)
+            expect(request(active_port, audit_path, receipt, status_token), one)
+            target_sql("CREATE TABLE fixture_audit AS SELECT recovery_audit FROM nd_async_result_outbox;")
+            for change in (
+                """'{"operationId":"00000000-0000-4000-8000-000000000000"}'::jsonb""",
+                """jsonb_build_object('command',(recovery_audit->'command') || '{"expectedAttempts":7}'::jsonb)""",
+                """'{"auditId":"invalid"}'::jsonb""",
+            ):
+                target_sql(f"UPDATE nd_async_result_outbox SET recovery_audit=recovery_audit || {change};")
+                expect(request(active_port, audit_path, receipt, status_token), (503, b"UNKNOWN"))
+                expect(request(active_port, reconcile, json.dumps(command), status_token), (503, b"UNKNOWN"))
+                target_sql("UPDATE nd_async_result_outbox SET recovery_audit=(SELECT recovery_audit FROM fixture_audit);")
+            expect(request(active_port, audit_path, receipt, status_token), one)
+            print("DC-39 RESULT audit lookup PASS: authorized original receipt, retired writer and inconsistent evidence fenced")
             expect(request(active_port, reconcile, json.dumps(command), status_token), one)
             expect(json.loads(target_sql("SELECT recovery_audit FROM nd_async_result_outbox;")), audit)
             expect(receiver_sql("SELECT balance,applies FROM ledger;"), "7|1")

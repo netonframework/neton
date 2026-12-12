@@ -195,6 +195,42 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
         }
     }
 
+    /** V047. Read only; no sender contact, settlement, or replay. Authorize audit access for this scope. */
+    suspend fun lookupEvidenceAudit(receiptId: String, authorize: suspend () -> Boolean): AuthorityLookup<ResultEvidenceAudit> {
+        require(outboxUuid.matches(receiptId))
+        check(!db.inTransaction())
+        return authorizedAuditRead(authorize) {
+            evidenceAuditAt(receiptId, null)?.let { AuthorityLookup.Found(it) } ?: AuthorityLookup.NotFound
+        }
+    }
+
+    internal suspend fun evidenceAuditAt(receiptId: String, proof: MigrationActivationReceipt?): ResultEvidenceAudit? =
+        db.transaction {
+            if (proof == null) inboxAdmission(scope, InboxProfile.ASYNC)
+            else inboxAuthorityAdmission(scope, InboxProfile.ASYNC, proof)
+            recoveryRow(receiptId, lock = false)?.checkedAudit()
+        }
+
+    private fun Row.checkedAudit(): ResultEvidenceAudit? {
+        val raw = stringOrNull("recovery_audit") ?: return null
+        val audit = try {
+            Json.decodeFromString<ResultEvidenceAudit>(raw)
+        } catch (_: IllegalArgumentException) {
+            throw InboxUnavailable()
+        }
+        val command = audit.command
+        if (string("state") != "CONFIRMED" || stringOrNull("last_failure") != null ||
+            command.receiptId != string("id") || command.expectedAttempts != int("attempts") ||
+            command.expectedAttempts !in 0..8 || !outboxUuid.matches(audit.auditId) || audit.decidedAtEpochMillis <= 0 ||
+            !validEvidenceFields(command, audit.actor) || readStoredResult(bound = true)?.operationId != audit.operationId)
+            throw InboxUnavailable()
+        return audit
+    }
+
+    private fun validEvidenceFields(command: ResultEvidenceCommand, actor: String) =
+        listOf(actor, command.commandId).all { it.length in 1..128 && '\u0000' !in it } &&
+            command.reasonCode.matches(Regex("[A-Z][A-Z0-9_]{0,63}"))
+
     /** The host must authorize the scope and select its writer. Fenced writers never report zero backlog. */
     suspend fun summary(): ResultDeliverySummary = summaryAt(null)
 
@@ -234,11 +270,10 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
     suspend fun reconcileEvidence(command: ResultEvidenceCommand, actor: String, authorize: suspend () -> Boolean,
         readTrusted: suspend (SenderResultProofRequest) -> SenderResultPushAck?): ResultEvidenceAudit? {
         require(outboxUuid.matches(command.receiptId) && command.expectedAttempts in 0..8)
-        require(listOf(actor, command.commandId).all { it.length in 1..128 && '\u0000' !in it })
-        require(command.reasonCode.matches(Regex("[A-Z][A-Z0-9_]{0,63}")))
+        require(validEvidenceFields(command, actor))
         suspend fun requireAccess() { if (!authorize()) throw CommandDenied() }
         fun Row.replay(): ResultEvidenceAudit? {
-            val audit = stringOrNull("recovery_audit")?.let { Json.decodeFromString<ResultEvidenceAudit>(it) }
+            val audit = checkedAudit()
             return audit?.takeIf { it.actor == actor && it.command == command }
         }
         fun Row.candidate() = string("state") == "NEEDS_ATTENTION" &&
@@ -291,12 +326,15 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
             i.message_id,i.invocation_id,i.digest,i.result,i.rejection,
             to_jsonb(i)->>'result_operation_id' AS bound_operation,
             CAST(to_jsonb(i)->>'result_send_until' AS bigint) AS bound_deadline
-        FROM nd_async_result_outbox q JOIN nd_async_inbox i USING (receipt_id)
-        WHERE q.namespace=:ns AND q.tenant=:tenant AND q.source_id=:src AND q.target_id=:dst
+        FROM nd_async_result_outbox q LEFT JOIN nd_async_inbox i ON i.receipt_id=q.receipt_id
           AND i.namespace=q.namespace AND i.tenant=q.tenant AND i.source_id=q.source_id AND i.target_id=q.target_id
+          AND i.canonical_message_id IS NULL
+        WHERE q.namespace=:ns AND q.tenant=:tenant AND q.source_id=:src AND q.target_id=:dst
           AND q.receipt_id=CAST(:id AS uuid)
         ${if (lock) "FOR UPDATE OF q" else ""}
-    """.trimIndent(), args + ("id" to receiptId)).singleOrNull()
+    """.trimIndent(), args + ("id" to receiptId)).singleOrNull()?.also {
+        if (it.stringOrNull("message_id") == null) throw InboxUnavailable()
+    }
 
     /**
      * Run in an owned coroutine; cancel and join before closing the transport or database.

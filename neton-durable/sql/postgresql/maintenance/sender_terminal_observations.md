@@ -78,6 +78,17 @@ result or authorizes a new message ID.
 When reads follow a pinned Inbox cutover, use `InboxAuthorityRead.lookupResultSummary()`.
 It requires the source retirement and exact target activation proof; a pending,
 unavailable or mismatched cutover returns `Unknown`, never zero counts.
+
+With V047 installed, use `PostgresResultOutbox.lookupEvidenceAudit` on the
+configured writer or `InboxAuthorityRead.lookupResultAudit` across a pinned
+cutover. Pass the original RESULT receipt ID and a bounded, side-effect-free
+authorization check for audit access to this scope. Access is checked before
+and after the lookup; denial raises `CommandDenied`. Neither read sends a
+request to the sender or changes delivery state. `NotFound` means there is no
+recorded management decision on the proven writer, not that delivery failed.
+Missing authority, unavailable audit schema or inconsistent decision evidence
+returns `Unknown`; do not infer a retry decision from it.
+
 Finish in-progress cutovers and stop old
 RESULT workers before enabling upgraded writers. Apply the migrations and use the
 updated controllers on both sides for new Inbox migrations. A live RESULT lease

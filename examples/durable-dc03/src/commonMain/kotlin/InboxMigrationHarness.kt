@@ -1,3 +1,6 @@
+import kotlinx.serialization.json.Json
+import neton.durable.CommandDenied
+import neton.durable.ResultEvidenceAudit
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -61,7 +64,8 @@ internal suspend fun resultInboxCutover(source: DbContext, target: DbContext, ac
     check(copied.manifestVersion == 1L && copied.cursor == 1L && to.verify(targetOwner, plan, 1))
     if (activate) {
         val sourceResult = source.fetchAll("""
-            SELECT receipt_id::text AS receipt_id,state,attempts,last_failure FROM nd_async_result_outbox
+            SELECT receipt_id::text AS receipt_id,state,attempts,last_failure,to_jsonb(q)->>'recovery_audit' AS audit
+            FROM nd_async_result_outbox q
         """.trimIndent()).single()
         val original = sourceResult.string("receipt_id")
         val expectedState = when (sourceResult.string("state")) {
@@ -76,6 +80,8 @@ internal suspend fun resultInboxCutover(source: DbContext, target: DbContext, ac
         }
         val missing = "00000000-0000-4000-8000-000000000000"
         val routed = InboxAuthorityRead(target, plan, 1, from::retirement)
+        val audit = sourceResult.stringOrNull("audit")?.let { Json.decodeFromString<ResultEvidenceAudit>(it) }
+        check(routed.lookupResultAudit(original) { true } == AuthorityLookup.Unknown)
         suspend fun checkSummary() {
             val found = routed.lookupResultSummary()
             check(found is AuthorityLookup.Found)
@@ -96,6 +102,18 @@ internal suspend fun resultInboxCutover(source: DbContext, target: DbContext, ac
             result.value.attempts == sourceResult.int("attempts") &&
             result.value.lastFailure?.name == sourceResult.stringOrNull("last_failure"))
         check(routed.lookupResultDelivery(missing) == AuthorityLookup.NotFound)
+        if (audit != null) {
+            check(routed.lookupResultAudit(original) { true } == AuthorityLookup.Found(audit))
+            check(routed.lookupResultAudit(missing) { true } == AuthorityLookup.NotFound)
+            var allowed = true
+            val revoking = InboxAuthorityRead(target, plan, 1) {
+                allowed = false
+                from.retirement(it)
+            }
+            expectInboxFailure<CommandDenied> { revoking.lookupResultAudit(original) { allowed } }
+            check(InboxAuthorityRead(target, plan, 2, from::retirement).lookupResultAudit(original) { true } ==
+                AuthorityLookup.Unknown)
+        }
         checkSummary()
         check(InboxAuthorityRead(target, plan, 2, from::retirement).lookupResultSummary() == AuthorityLookup.Unknown)
         coroutineScope {
@@ -117,6 +135,7 @@ internal suspend fun resultInboxCutover(source: DbContext, target: DbContext, ac
                     plan.cutover.sourceSnapshotDigest) == receipt)
                 check(routed.lookupResultSummary() == AuthorityLookup.Unknown)
                 check(routed.lookupResultDelivery(original) == AuthorityLookup.Unknown)
+                if (audit != null) check(routed.lookupResultAudit(original) { true } == AuthorityLookup.Unknown)
             } finally {
                 release.complete(Unit)
             }
