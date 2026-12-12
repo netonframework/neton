@@ -10,7 +10,7 @@ data class MigrationPayloadSource(
     val targetOwner: String? = null,
 )
 
-enum class MigrationExternalProfile { OWNER_DIRECT, BROKER_MULTIPART }
+enum class MigrationExternalProfile { OWNER_DIRECT, BROKER_MULTIPART, MANAGED_IMMUTABLE }
 
 /** Catalog facts pinned by the trusted manifest, not evidence supplied by the uploader. */
 data class MigrationExternalSource(
@@ -249,6 +249,7 @@ class ExternalPayloadMigration(
                 MigrationExternalProfile.OWNER_DIRECT -> require(it.multipartStore == null)
                 MigrationExternalProfile.BROKER_MULTIPART -> require(it.multipartStore != null &&
                     it.multipartStore.length in 1..128 && '\u0000' !in it.multipartStore)
+                MigrationExternalProfile.MANAGED_IMMUTABLE -> error("Mixed immutable inventory requires a sealed source proof")
             }
         }
     }

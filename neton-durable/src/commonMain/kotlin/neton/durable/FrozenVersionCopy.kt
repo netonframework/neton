@@ -63,6 +63,7 @@ internal class FrozenVersionCopy(
     private val putTargetOnce: suspend (key: String, bytes: ByteArray) -> Unit,
     private val readTarget: suspend (key: String, maxBytes: Int) -> ByteArray,
     private val sha256: (ByteArray) -> String,
+    private val readManagedSource: (suspend (key: String, maxBytes: Int) -> ByteArray)?,
 ) {
     private val sourceStores = sourceStores.toMap()
     private val target = PayloadCatalog(targetDb, scope.targetTenant)
@@ -98,14 +99,20 @@ internal class FrozenVersionCopy(
         if (!inboxHash(entry.digest) || entry.retainUntilEpochMillis !in 1..253_402_300_799_999L ||
             (entry.profile == MigrationExternalProfile.OWNER_DIRECT && entry.store != scope.directStore))
             throw MigrationBatchConflict()
-        val source = sourceStores[entry.store] ?: throw MigrationBatchConflict()
-        val version = StorageObjectVersion(entry.providerVersion)
         val size = input.sizeBytes.toInt()
 
         recoverOrAdmit()?.let { return it }
-        val bytes = withTimeoutOrNull(IO_TIMEOUT_MS) { source.readVersion(entry.objectKey, version, size) }
-            ?: throw MigrationPayloadCopyRejected("Frozen source version read timed out")
-        if (!verified(bytes, size, entry.digest)) throw MigrationPayloadCopyRejected("Frozen source version did not verify")
+        val bytes = withTimeoutOrNull(IO_TIMEOUT_MS) {
+            if (entry.kind == FrozenVersionSourceKind.MANAGED_IMMUTABLE_KEY) {
+                val reader = readManagedSource ?: throw MigrationBatchConflict()
+                reader(entry.objectKey, size)
+            } else {
+                val source = sourceStores[entry.store] ?: throw MigrationBatchConflict()
+                val version = StorageObjectVersion(entry.providerVersion ?: throw MigrationBatchConflict())
+                source.readVersion(entry.objectKey, version, size)
+            }
+        } ?: throw MigrationPayloadCopyRejected("Frozen source read timed out")
+        if (!verified(bytes, size, entry.digest)) throw MigrationPayloadCopyRejected("Frozen source bytes did not verify")
 
         recoverOrAdmit()?.let { return it }
         val upload = target.begin(60_000, 60_000, managed = true)

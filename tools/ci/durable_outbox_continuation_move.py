@@ -100,8 +100,9 @@ def assert_restore_isolated(stack, binary, restore_uri, restore, resource, gener
     print("DC-21 Outbox continuation restore PASS: original reservation retained; restored generations cannot redeem or dispatch")
 
 
-def run(binary, with_restore=False, with_saga_group=False, with_frozen_saga_group=False):
+def run(binary, with_restore=False, with_saga_group=False, with_frozen_saga_group=False, mixed_inventory=False):
     assert not (with_frozen_saga_group and (with_restore or with_saga_group))
+    assert not mixed_inventory or with_frozen_saga_group
     assert not (with_restore and with_saga_group)
     with ExitStack() as stack:
         source_uri, source = stack.enter_context(database("outbox_migration"))
@@ -305,7 +306,8 @@ def run(binary, with_restore=False, with_saga_group=False, with_frozen_saga_grou
 
         if with_frozen_saga_group:
             from durable_frozen_version_copy import run as frozen_versions
-            frozen_versions(binary, grouped_outbox=(member, f"http://127.0.0.1:{origin}", auth, prepare))
+            frozen_versions(binary, grouped_outbox=(member, f"http://127.0.0.1:{origin}", auth, prepare),
+                            mixed=mixed_inventory)
         elif with_saga_group:
             from durable_external_payload_migration import run_closed_external_activation
             run_closed_external_activation(binary, stale=False, grouped=True, live_saga=True,
@@ -333,7 +335,9 @@ def run(binary, with_restore=False, with_saga_group=False, with_frozen_saga_grou
         print("DC-18/DC-50 Outbox continuation move PASS: spent and unspent identities retain one writer and original replies")
         if with_saga_group:
             print("DC-39/DC-41/DC-51 Saga, external payload and Outbox continuation group PASS: original group opens Saga last; reservation redeemed once")
-        if with_frozen_saga_group:
+        if mixed_inventory:
+            print("DC-39/DC-41/DC-51 Saga, mixed payload and Outbox continuation group PASS: Saga opens last; reservation redeemed once")
+        elif with_frozen_saga_group:
             print("DC-39/DC-41/DC-51 Saga, frozen-version payload and Outbox continuation group PASS: Saga opens last; original reservation redeemed once")
 
 
@@ -344,6 +348,8 @@ if __name__ == "__main__":
     mode.add_argument("--with-restore", action="store_true")
     mode.add_argument("--with-saga-group", action="store_true")
     mode.add_argument("--with-frozen-saga-group", action="store_true")
+    mode.add_argument("--with-mixed-frozen-saga-group", action="store_true")
     args = parser.parse_args()
     run(args.binary.resolve(strict=True), with_restore=args.with_restore, with_saga_group=args.with_saga_group,
-        with_frozen_saga_group=args.with_frozen_saga_group)
+        with_frozen_saga_group=args.with_frozen_saga_group or args.with_mixed_frozen_saga_group,
+        mixed_inventory=args.with_mixed_frozen_saga_group)

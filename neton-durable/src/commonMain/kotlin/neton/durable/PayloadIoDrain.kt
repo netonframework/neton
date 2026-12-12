@@ -145,6 +145,7 @@ internal class PayloadIoDrain(private val db: DbContext, private val tenant: Str
                     MigrationExternalProfile.BROKER_MULTIPART ->
                         row.stringOrNull("direct_owner") == null && row.stringOrNull("multipart_owner") == entry.owner &&
                             row.stringOrNull("multipart_store") == entry.multipartStore
+                    MigrationExternalProfile.MANAGED_IMMUTABLE -> false
                 }
         }
     }

@@ -1,6 +1,8 @@
 package neton.durable
 
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import neton.database.api.DbContext
@@ -8,12 +10,14 @@ import neton.database.api.Row
 import neton.database.sql.PostgresDialect
 
 /** Deployment configuration, not request data. V058 direct entries inherit this trusted store identity. */
+@OptIn(ExperimentalSerializationApi::class)
 @Serializable
 data class FrozenVersionScope(
     val plan: MigrationCutoverPlan,
     val sourceTenant: String,
     val targetTenant: String,
     val directStore: String? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER) val managedStore: String? = null,
 ) {
     init {
         require(!plan.outboxManaged && plan.sourceResource != plan.targetResource &&
@@ -22,34 +26,64 @@ data class FrozenVersionScope(
         require(listOf(plan.migration, plan.sourceResource, plan.targetResource, sourceTenant, targetTenant)
             .all { it.length in 1..128 && '\u0000' !in it })
         require(directStore == null || directStore.length in 1..1024 && directStore.isNotBlank() && '\u0000' !in directStore)
+        require(managedStore == null || managedStore.length in 1..1024 && managedStore.isNotBlank() && '\u0000' !in managedStore)
     }
 }
 
+@Serializable
+enum class FrozenVersionSourceKind { MANAGED_IMMUTABLE_KEY, PINNED_PROVIDER_VERSION }
+
+@Serializable
+enum class FrozenVersionInventoryProfile { MIXED_IMMUTABLE }
+
+@OptIn(ExperimentalSerializationApi::class)
 @Serializable
 data class FrozenVersionEntry(
     val objectKey: String,
     val owner: String,
     val digest: String,
     val store: String,
-    val providerVersion: String,
+    val providerVersion: String?,
     val profile: MigrationExternalProfile,
     val retainUntilEpochMillis: Long,
+    @EncodeDefault(EncodeDefault.Mode.NEVER) val kind: FrozenVersionSourceKind? = null,
 )
 
 /** No object size is asserted by V058 or V060; copy must use a separately enforced bounded size check. */
+@OptIn(ExperimentalSerializationApi::class)
 @Serializable
-data class FrozenVersionDocument(val scope: FrozenVersionScope, val entries: List<FrozenVersionEntry>)
+data class FrozenVersionDocument(
+    val scope: FrozenVersionScope,
+    val entries: List<FrozenVersionEntry>,
+    @EncodeDefault(EncodeDefault.Mode.NEVER) val inventoryProfile: FrozenVersionInventoryProfile? = null,
+)
+
+internal fun FrozenVersionDocument.validProfile(): Boolean =
+    if (scope.managedStore == null) inventoryProfile == null && entries.all {
+        it.kind == null && it.profile != MigrationExternalProfile.MANAGED_IMMUTABLE && it.providerVersion != null
+    } else inventoryProfile == FrozenVersionInventoryProfile.MIXED_IMMUTABLE && entries.all {
+        when (it.kind) {
+            FrozenVersionSourceKind.MANAGED_IMMUTABLE_KEY -> it.profile == MigrationExternalProfile.MANAGED_IMMUTABLE &&
+                it.providerVersion == null && it.store == scope.managedStore
+            FrozenVersionSourceKind.PINNED_PROVIDER_VERSION -> it.profile != MigrationExternalProfile.MANAGED_IMMUTABLE &&
+                it.providerVersion != null
+            null -> false
+        }
+    }
+
+private fun FrozenVersionScope.inventoryDigestFunction() =
+    if (managedStore == null) "nd_frozen_version_digest" else "nd_mixed_frozen_version_digest"
 
 @Serializable
 data class FrozenVersionProposal(val document: FrozenVersionDocument, val inventoryDigest: String)
 
 /** Recheck transport integrity. The caller must still authenticate and pin the source control channel. */
 suspend fun FrozenVersionProposal.matchesDigest(db: DbContext): Boolean {
-    if (!inboxHash(inventoryDigest) || document.entries.size !in 1..100) return false
+    if (!inboxHash(inventoryDigest) || document.entries.size !in 1..100 || !document.validProfile()) return false
     // Include JSON null and false for the same fields the source SQL always emits.
     val wire = frozenVersionJson.encodeToString(FrozenVersionDocument.serializer(), document)
     return db.fetchAll("""
-        SELECT nd_frozen_version_digest(CAST(:document AS jsonb))=:digest AS matches
+        SELECT ${document.scope.inventoryDigestFunction()}(CAST(:document AS jsonb))=:digest AS matches
     """.trimIndent(), mapOf("document" to wire, "digest" to inventoryDigest)).single().boolean("matches")
 }
 
@@ -96,6 +130,21 @@ class FrozenVersionInventory(
     private val exactPlan = mapOf("resource" to plan.sourceResource, "migration" to plan.migration, "plan" to plan.planDigest)
     private val configured = mapOf("source_tenant" to scope.sourceTenant, "target_tenant" to scope.targetTenant,
         "direct_store" to scope.directStore.orEmpty())
+    private val managedConfig = scope.managedStore?.let { mapOf("managed_store" to it) }.orEmpty()
+    private val inventoryConfig = if (scope.managedStore == null) configured else emptyMap()
+    private val managedScopeCheck = if (scope.managedStore == null) "" else "AND i.document->'scope'->>'managedStore'=:managed_store"
+    private val pinSql = if (scope.managedStore == null)
+        "nd_pin_frozen_version_source(:resource,:migration,:plan,:controller,:source_tenant,:target_tenant,NULLIF(:direct_store,''))"
+    else "nd_pin_mixed_frozen_version_source(:resource,:migration,:plan,:controller,:source_tenant,:target_tenant,NULLIF(:direct_store,''),:managed_store)"
+    private val candidateSql = if (scope.managedStore == null)
+        "nd_frozen_version_candidate(:resource,:migration,:plan,:controller,:source_tenant,:target_tenant,NULLIF(:direct_store,''))"
+    else "nd_mixed_frozen_version_candidate(:resource,:migration,:plan,:controller)"
+    private val publishSql = if (scope.managedStore == null)
+        "nd_publish_frozen_version_inventory(:resource,:migration,:plan,:controller,:source_tenant,:target_tenant,NULLIF(:direct_store,''),:expected,:isolation)"
+    else "nd_publish_mixed_frozen_version_inventory(:resource,:migration,:plan,:controller,:expected,:isolation)"
+    private val retireFunction = if (scope.managedStore == null)
+        "nd_retire_frozen_version_source" else "nd_retire_mixed_frozen_version_source"
+    private val inventoryDigestFunction = scope.inventoryDigestFunction()
     private val source = MigrationBatches(sourceDb, plan.sourceResource)
 
     /** Call during source provisioning, before making migration control routes available. */
@@ -103,9 +152,8 @@ class FrozenVersionInventory(
         val args = controller(authority)
         transaction {
             if (!fetchAll("""
-                SELECT nd_pin_frozen_version_source(:resource,:migration,:plan,:controller,:source_tenant,
-                    :target_tenant,NULLIF(:direct_store,'')) AS pinned
-            """.trimIndent(), args + configured).single().boolean("pinned")) throw MigrationBatchConflict()
+                SELECT $pinSql AS pinned
+            """.trimIndent(), args + configured + managedConfig).single().boolean("pinned")) throw MigrationBatchConflict()
         }
     }
 
@@ -132,9 +180,8 @@ class FrozenVersionInventory(
                 return@transaction it
             }
             if (!fetchAll("""
-                SELECT nd_publish_frozen_version_inventory(:resource,:migration,:plan,:controller,:source_tenant,
-                    :target_tenant,NULLIF(:direct_store,''),:expected,:isolation) AS published
-            """.trimIndent(), args + configured + mapOf("expected" to expected.inventoryDigest, "isolation" to isolation.evidenceId))
+                SELECT $publishSql AS published
+            """.trimIndent(), args + inventoryConfig + mapOf("expected" to expected.inventoryDigest, "isolation" to isolation.evidenceId))
                     .single().boolean("published")) throw MigrationBatchConflict()
             val result = stored() ?: throw MigrationBatchConflict()
             if (result.inventory != expected) throw MigrationBatchConflict()
@@ -169,7 +216,7 @@ class FrozenVersionInventory(
 
         val receiptId = transaction {
             fetchAll("""
-                SELECT nd_retire_frozen_version_source(:resource,:migration,:plan,:controller,
+                SELECT $retireFunction(:resource,:migration,:plan,:controller,
                     :inventory,CAST(:version AS bigint),:manifest)::text AS receipt
             """.trimIndent(), args + mapOf("inventory" to ready.inventoryDigest, "version" to ready.manifestVersion,
                 "manifest" to ready.manifestDigest)).single().stringOrNull("receipt")
@@ -191,10 +238,11 @@ class FrozenVersionInventory(
             JOIN nd_migration_retirement m USING (resource_id,migration_id,receipt_id)
             WHERE r.resource_id=:resource AND r.migration_id=:migration AND c.plan_digest=:plan AND c.phase='RETIRED'
               AND r.receipt_id=CAST(:receipt AS uuid) AND $migrationRestoreOpen
-              AND i.inventory_digest=nd_frozen_version_digest(i.document)
+              AND i.inventory_digest=$inventoryDigestFunction(i.document)
               AND i.source_tenant=:source_tenant AND i.target_tenant=:target_tenant
               AND i.direct_store IS NOT DISTINCT FROM NULLIF(:direct_store,'')
-        """.trimIndent(), exactPlan + configured + ("receipt" to retirement.receiptId)).singleOrNull()?.let {
+              $managedScopeCheck
+        """.trimIndent(), exactPlan + configured + managedConfig + ("receipt" to retirement.receiptId)).singleOrNull()?.let {
             FrozenVersionTargetReady(plan, it.string("inventory_digest"), it.long("manifest_version"), it.string("manifest_digest"))
         }
     }
@@ -221,11 +269,10 @@ class FrozenVersionInventory(
     private suspend fun DbContext.candidate(args: Map<String, String>): FrozenVersionProposal {
         val row = fetchAll("""
             WITH inventory AS MATERIALIZED (
-                SELECT nd_frozen_version_candidate(:resource,:migration,:plan,:controller,:source_tenant,
-                    :target_tenant,NULLIF(:direct_store,'')) AS document
-            ) SELECT document::text AS document,nd_frozen_version_digest(document) AS digest
+                SELECT $candidateSql AS document
+            ) SELECT document::text AS document,$inventoryDigestFunction(document) AS digest
               FROM inventory WHERE document IS NOT NULL
-        """.trimIndent(), args + configured).singleOrNull() ?: throw MigrationBatchConflict()
+        """.trimIndent(), args + inventoryConfig).singleOrNull() ?: throw MigrationBatchConflict()
         return proposal(row)
     }
 
@@ -233,12 +280,12 @@ class FrozenVersionInventory(
         SELECT i.document::text AS document,i.inventory_digest AS digest,i.isolation_evidence_id
         FROM nd_frozen_version_inventory i JOIN nd_migration_control c USING (resource_id,migration_id)
         WHERE i.resource_id=:resource AND i.migration_id=:migration AND c.plan_digest=:plan AND $migrationRestoreOpen
-          AND i.inventory_digest=nd_frozen_version_digest(i.document)
+          AND i.inventory_digest=$inventoryDigestFunction(i.document)
     """.trimIndent(), exactPlan).singleOrNull()?.let { FrozenVersionProof(proposal(it), it.string("isolation_evidence_id")) }
 
     private fun proposal(row: Row): FrozenVersionProposal {
         val document = Json.decodeFromString<FrozenVersionDocument>(row.string("document"))
-        if (document.scope != scope || document.entries.size !in 1..100 ||
+        if (document.scope != scope || document.entries.size !in 1..100 || !document.validProfile() ||
             document.entries.zipWithNext().any { (first, second) -> first.objectKey >= second.objectKey })
             throw MigrationBatchConflict()
         return FrozenVersionProposal(document, row.string("digest"))

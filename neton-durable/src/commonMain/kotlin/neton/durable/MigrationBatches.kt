@@ -201,7 +201,7 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
         val externalValues = if (external == null) "" else
             ",CAST(:source_key AS uuid),:source_owner,:source_profile,:source_retention,NULLIF(:source_store,'')"
         val frozenColumns = if (frozen == null) "" else ",frozen_inventory_digest,frozen_source_version,frozen_source_store"
-        val frozenValues = if (frozen == null) "" else ",:inventory,:provider_version,:frozen_store"
+        val frozenValues = if (frozen == null) "" else ",:inventory,NULLIF(:provider_version,''),:frozen_store"
         val args = query + key + mapOf("slot" to binding.slot, "digest" to binding.digest, "size" to binding.sizeBytes)
         val ownerArgs = targetOwner?.let {
             mapOf("owner" to it.owner, "owner_source" to it.sourceResource, "owner_tenant" to it.sourceTenant)
@@ -212,7 +212,7 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
                 "source_retention" to it.retainUntilEpochMillis, "source_store" to it.multipartStore.orEmpty())
         }.orEmpty()
         val frozenArgs = frozen?.let {
-            mapOf("inventory" to it.input.inventoryDigest, "provider_version" to it.source.providerVersion,
+            mapOf("inventory" to it.input.inventoryDigest, "provider_version" to it.source.providerVersion.orEmpty(),
                 "frozen_store" to it.source.store)
         }.orEmpty()
         if (execute("""

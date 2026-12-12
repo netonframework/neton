@@ -34,8 +34,8 @@ route, never through a latest-source-key fallback.
 
 This profile supports 1 to 100 fully versioned live external entries, including
 owner-bound direct and verified broker multipart objects, up to 1 MiB per copy.
-It is not the older unversioned V053/V054 path or a mixed managed/versioned catalog
-transfer.
+It is not the older unversioned V053/V054 path. The mixed profile below is a
+separate opt-in; existing reservations keep their original digest and scope.
 
 ## Grouped Versioned Targets
 
@@ -52,3 +52,26 @@ transaction. A dependent Saga can open only after checking both committed
 dependency activations. This is not a cross-database atomic open. Retry at the
 original target with the same member and group; an already committed activation
 does not need to acquire peer evidence again.
+
+## Mixed Immutable Inventory
+
+Install V066 at source and target, and V067 at the target. The mixed source
+also needs V051 owner handoff and V061 delete recovery facts before provisioning.
+Set
+`FrozenVersionScope.managedStore` to the deployment-pinned identity of the
+source namespace for managed objects. Reserve the target with this scope's
+`profileDigest()` and the same `frozen_version_mixed_managed_store`. Do not
+change an existing reservation into this profile.
+
+The source seal covers the entire non-final catalog inventory. Managed objects
+must have one live owner and a settled, verified digest; they do not acquire
+an invented provider version. Their dedicated namespace must prevent
+overwrites and deletes, and the independent verifier must attest the same
+fence for managed keys and pinned external versions before publication.
+Decline the move if the complete inventory cannot be proved.
+
+Configure a bounded read-only source reader for the exact managed namespace.
+External entries still use the original provider version, never that reader
+or the latest key. The ordinary batch and owner transaction bind both entry
+kinds to the same manifest. A lost reply uses the original batch receipt,
+without reading or staging another object.

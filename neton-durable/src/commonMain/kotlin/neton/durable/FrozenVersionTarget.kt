@@ -20,12 +20,23 @@ class FrozenVersionTarget(
     putTargetOnce: suspend (key: String, bytes: ByteArray) -> Unit,
     readTarget: suspend (key: String, maxBytes: Int) -> ByteArray,
     private val sha256: (ByteArray) -> String,
+    // A deployment-pinned bounded reader for the exclusive immutable namespace in scope.managedStore.
+    readManagedSource: (suspend (key: String, maxBytes: Int) -> ByteArray)? = null,
 ) {
+    init { require((scope.managedStore == null) == (readManagedSource == null)) }
     private val plan = scope.plan
     private val batches = MigrationBatches(targetDb, plan.targetResource)
     private val keys = mapOf("resource" to plan.targetResource, "migration" to plan.migration)
     private val wire = Json { encodeDefaults = true }
-    private val profile = digest("neton-frozen-version-target-v1:", wire.encodeToString(scope))
+    private val profile = scope.managedStore?.let { managed ->
+        digest("neton-frozen-version-target-mixed-v1:", buildString {
+            for (value in listOf(plan.migration, plan.planDigest, plan.sourceResource, plan.sourceEpoch.toString(),
+                plan.targetResource, plan.targetIncarnation, plan.targetEpoch.toString(), plan.sourceSnapshotDigest,
+                scope.sourceTenant, scope.targetTenant, scope.directStore.orEmpty(), managed)) {
+                append(value.encodeToByteArray().size).append(':').append(value)
+            }
+        })
+    } ?: digest("neton-frozen-version-target-v1:", wire.encodeToString(scope))
 
     /** Provision `frozen_version_profile_digest` with this digest before source proof discovery or copy. */
     fun profileDigest(): String = profile
@@ -76,7 +87,7 @@ class FrozenVersionTarget(
                     source !in pinned.inventory.document.entries || readSeal() != null) throw MigrationBatchConflict()
             }) { mappings -> apply(binding.target, mappings) }
         }
-    }, sourceStores, { targetDb.readPin() }, putTargetOnce, readTarget, sha256)
+    }, sourceStores, { targetDb.readPin() }, putTargetOnce, readTarget, sha256, readManagedSource)
 
     /** Pin the authenticated source proof once; a replay does not contact the source. */
     suspend fun pin(authority: MigrationAuthority): FrozenVersionProof {
@@ -229,7 +240,7 @@ class FrozenVersionTarget(
 
     private fun validate(proof: FrozenVersionProof) {
         val document = proof.inventory.document
-        if (document.scope != scope || !inboxHash(proof.inventory.inventoryDigest) || document.entries.size !in 1..100 ||
+        if (document.scope != scope || !document.validProfile() || !inboxHash(proof.inventory.inventoryDigest) || document.entries.size !in 1..100 ||
             document.entries.zipWithNext().any { (a, b) -> a.objectKey >= b.objectKey } ||
             proof.isolationEvidenceId.length !in 1..128 || proof.isolationEvidenceId.any { it !in '!'..'~' })
             throw MigrationBatchConflict()

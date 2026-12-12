@@ -1,8 +1,8 @@
-"""Freeze source version inventory before copying exact versions across real stores."""
+"""Freeze and copy exact versions and immutable managed keys across real stores."""
+import argparse
 import hashlib
 import json
 import secrets
-import sys
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
@@ -19,7 +19,7 @@ from durable_payload_external_closure import Minio
 from saga_forward_cutover import kill, unread_post
 
 
-def run(binary, grouped_outbox=None):
+def run(binary, grouped_outbox=None, *, mixed=False):
     with ExitStack() as stack:
         work = Path(stack.enter_context(TemporaryDirectory()))
         source_dir, target_dir = work / "source", work / "target"
@@ -28,8 +28,19 @@ def run(binary, grouped_outbox=None):
         store, target = Minio(stack, source_dir), Minio(stack, target_dir)
         store.aws("put-bucket-versioning", "--versioning-configuration", "Status=Enabled", check=True)
         source_wire = []
+        blocked_version = None
+
+        def exact_get_fault(method, path):
+            if method != "GET" or blocked_version is None:
+                return None
+            url = urlsplit(path)
+            if (url.path.rsplit("/", 1)[1], parse_qs(url.query).get("versionId")) == blocked_version:
+                return 404
+            return None
+
         endpoint, hold_object = object_relay(stack, f"http://127.0.0.1:{store.port}",
-                                             lambda method, path: source_wire.append((method, path)))
+                                             lambda method, path: source_wire.append((method, path)),
+                                             inject_status=exact_get_fault)
         target_wire = []
         target_endpoint, _ = object_relay(stack, f"http://127.0.0.1:{target.port}",
                                            lambda method, path: target_wire.append((method, path)))
@@ -38,10 +49,11 @@ def run(binary, grouped_outbox=None):
         source((ROOT / "examples/durable-dc03/sql/payload.sql").read_text())
         dest((ROOT / "examples/durable-dc03/sql/payload.sql").read_text())
         migrations = ROOT / "neton-durable/sql/postgresql"
-        for number in (27, 31, 38, 40, 41, 42, 43, 52, 58, 60, 62):
+        for number in ((27, 31, 38, 40, 41, 42, 43) + ((51,) if mixed else ()) +
+                       (52, 58, 60) + ((61, 62, 66) if mixed else (62,))):
             file, = migrations.glob(f"V{number:03d}__*.sql")
             source(file.read_text())
-        for number in (27, 31, 38, 40, 41, 42, 43, 51, 52, 53, 54, 58, 60, 62, 63, 64):
+        for number in (27, 31, 38, 40, 41, 42, 43, 51, 52, 53, 54, 58, 60, 62, 63, 64) + ((66, 67) if mixed else ()):
             file, = migrations.glob(f"V{number:03d}__*.sql")
             dest(file.read_text())
         tenant = "payload-external-proof"
@@ -50,6 +62,9 @@ def run(binary, grouped_outbox=None):
                     targetResource="target", targetEpoch=2, sourceSnapshotDigest="c" * 64,
                     targetIncarnation="8ccaab66-2096-4d8b-9e70-e4116257b588")
         scope = dict(plan=plan, sourceTenant=tenant, targetTenant="migration-target", directStore="source-direct-store")
+        managed_store = f"{endpoint}/neton-payload-proof/true"
+        if mixed:
+            scope["managedStore"] = managed_store
         old_controller = dict(migration=plan["migration"], planDigest=plan["planDigest"], controllerToken="origin-controller")
         target_controller = dict(old_controller, controllerToken="target-controller")
         source("""
@@ -70,8 +85,9 @@ def run(binary, grouped_outbox=None):
               controller_token='target-controller',controller_until=clock_timestamp()+interval '5 min',phase='FROZEN'
               WHERE resource_id='target';
         """)
-        versions = {}
+        source_facts = {}
         attested = Event()
+        wrong_attestation = Event()
         hold_proof, proof_arrived, release_proof = Event(), Event(), Event()
         decisions = []
 
@@ -82,15 +98,20 @@ def run(binary, grouped_outbox=None):
             def do_POST(self):
                 proposal = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 document = proposal["document"]
-                identities = {x["objectKey"]: (x["providerVersion"], x["digest"], x["profile"]) for x in document["entries"]}
+                identities = {x["objectKey"]: (x.get("providerVersion"), x["digest"], x["profile"], x.get("kind"),
+                                               x["store"], x["owner"]) for x in document["entries"]}
                 scope_with_defaults = dict(scope, plan=dict(plan, outboxManaged=False))
                 admitted = (self.path == "/proof" and self.headers["Authorization"] == "Bearer " + auth
-                            and document["scope"] in (scope, scope_with_defaults) and identities == versions and attested.is_set())
+                            and document["scope"] in (scope, scope_with_defaults)
+                            and document.get("inventoryProfile") == ("MIXED_IMMUTABLE" if mixed else None)
+                            and len(document["entries"]) == len(source_facts) and identities == source_facts and attested.is_set())
                 decisions.append((proposal, admitted))
                 if admitted and hold_proof.is_set():
                     proof_arrived.set()
                     assert release_proof.wait(4), "controller takeover barrier did not release"
-                response = json.dumps(dict(inventoryDigest=proposal["inventoryDigest"], evidenceId="revoked-source-writer")).encode()
+                returned_digest = ("0" if proposal["inventoryDigest"][0] != "0" else "1") + proposal["inventoryDigest"][1:]
+                response = json.dumps(dict(inventoryDigest=returned_digest if wrong_attestation.is_set()
+                                           else proposal["inventoryDigest"], evidenceId="revoked-source-writer")).encode()
                 self.send_response(200 if admitted else 409)
                 self.send_header("Content-Length", str(len(response)))
                 self.end_headers()
@@ -137,12 +158,14 @@ def run(binary, grouped_outbox=None):
 
         profile = ok("frozen-versions/profile")
         roster = ok("frozen-versions/roster") if grouped_outbox is not None else ""
-        dest("""
+        mixed_column, mixed_value = (",frozen_version_mixed_managed_store", ",:'managed_store'") if mixed else ("", "")
+        dest(f"""
             INSERT INTO nd_migration_cutover(resource_id,migration_id,source_resource,source_epoch,target_resource,
-                target_incarnation,target_epoch,source_snapshot_digest,frozen_version_profile_digest,frozen_version_group_roster_digest)
+                target_incarnation,target_epoch,source_snapshot_digest,frozen_version_profile_digest,
+                frozen_version_group_roster_digest{mixed_column})
             VALUES ('target','frozen-versions','origin',1,'target','8ccaab66-2096-4d8b-9e70-e4116257b588',2,repeat('c',64),:'profile',
-                NULLIF(:'roster',''));
-        """, profile=profile, roster=roster)
+                NULLIF(:'roster',''){mixed_value});
+        """, profile=profile, roster=roster, managed_store=managed_store)
 
         direct_text, multipart_text = "original direct bytes", "original multipart bytes"
         direct, broker = ok("payload/direct-begin"), ok("payload/multipart-begin")
@@ -161,8 +184,25 @@ def run(binary, grouped_outbox=None):
         expect(ok("payload/multipart-stage", f"{broker}|{multipart_digest}"), "STAGED")
         expect(ok("payload/multipart-attach", broker), "ATTACHED")
         broker_version = source("SELECT provider_version FROM nd_payload WHERE object_key=:'key';", key=broker_key)
-        versions.update({direct_key: (direct_version, hashlib.sha256(direct_text.encode()).hexdigest(), "OWNER_DIRECT"),
-                         broker_key: (broker_version, multipart_digest, "BROKER_MULTIPART")})
+        exact_kind = "PINNED_PROVIDER_VERSION" if mixed else None
+        source_facts.update({
+            direct_key: (direct_version, hashlib.sha256(direct_text.encode()).hexdigest(), "OWNER_DIRECT",
+                         exact_kind, scope["directStore"], "owner"),
+            broker_key: (broker_version, multipart_digest, "BROKER_MULTIPART", exact_kind, managed_store, "owner"),
+        })
+        if mixed:
+            managed_text = "immutable managed bytes"
+            managed = ok("payload/begin", "managed")
+            managed_key, _ = managed.split("|")
+            expect(ok("payload/managed-put", f"{managed}|{managed_text}"), "STORED")
+            expect(ok("payload/stage", managed), "STAGED")
+            expect(ok("payload/attach", f"{managed_key}|owner"), "ATTACHED")
+            source_facts[managed_key] = (None, hashlib.sha256(managed_text.encode()).hexdigest(), "MANAGED_IMMUTABLE",
+                                         "MANAGED_IMMUTABLE_KEY", managed_store, "owner")
+            expect(source("""
+                SELECT state,upload_phase,provider_version IS NULL
+                FROM nd_payload WHERE object_key=:'key';
+            """, key=managed_key), "LIVE|SETTLED|t")
         alternate = json.loads(store.aws("put-object", "--key", direct_key, "--body", str(store.body), check=True).stdout)["VersionId"]
         assert alternate != direct_version
         refused = (409, b"REFUSED")
@@ -180,8 +220,20 @@ def run(binary, grouped_outbox=None):
         assert revoked.returncode != 0 and "InvalidAccessKeyId" in revoked.stderr, revoked.stderr
         revoked_delete = store.aws("delete-object", "--key", direct_key, "--version-id", direct_version, creds=store.old)
         assert revoked_delete.returncode != 0 and "InvalidAccessKeyId" in revoked_delete.stderr, revoked_delete.stderr
+        if mixed:
+            revoked_managed = store.aws("delete-object", "--key", managed_key, creds=store.old)
+            assert revoked_managed.returncode != 0 and "InvalidAccessKeyId" in revoked_managed.stderr, revoked_managed.stderr
         attested.set()
         proc, port = boot()
+        if mixed:
+            wrong_attestation.set()
+            try:
+                expect(command("publish", old_controller), refused)
+                expect(decisions[-1][1], True)
+                expect(source("SELECT count(*) FROM nd_frozen_version_inventory;"), "0")
+                expect(command("target-pin", target_controller), refused)
+            finally:
+                wrong_attestation.clear()
         with ThreadPoolExecutor(max_workers=1) as executor:
             hold_proof.set()
             pending = executor.submit(command, "publish", old_controller)
@@ -196,6 +248,10 @@ def run(binary, grouped_outbox=None):
         expect(source("SELECT count(*) FROM nd_frozen_version_inventory;"), "0")
         proof = assert_published(source_controller)
         expect(proof["isolationEvidenceId"], "revoked-source-writer")
+        if mixed:
+            entry = next(x for x in proof["inventory"]["document"]["entries"] if x["objectKey"] == managed_key)
+            expect(entry["providerVersion"], None)
+            expect(entry["store"], managed_store)
         expect(assert_published(source_controller), proof)
         expect(command("proof", old_controller), refused)
         expect(source("SELECT phase,(SELECT count(*) FROM nd_migration_retirement) FROM nd_migration_control WHERE resource_id='origin';"),
@@ -224,6 +280,22 @@ def run(binary, grouped_outbox=None):
         expect(call("frozen-versions/copy", json.dumps(dict(first, inventoryDigest="f" * 64))), refused)
         expect(call("frozen-versions/copy", json.dumps(dict(first, sourceKey=str(uuid.uuid4())))), refused)
         expect((len(source_wire), len(target_wire)), before)
+        if mixed:
+            # The latest object still exists. A failure of the signed exact GET may not use it.
+            latest = work / "latest"
+            store.aws("get-object", "--key", direct_key, str(latest), check=True)
+            expect(latest.read_bytes(), store.body.read_bytes())
+            blocked_version = (direct_key, [direct_version])
+            try:
+                expect(call("frozen-versions/copy", json.dumps(first)), refused)
+            finally:
+                blocked_version = None
+            failed_reads = [(urlsplit(path).path.rsplit("/", 1)[1], parse_qs(urlsplit(path).query).get("versionId"))
+                            for method, path in source_wire[before[0]:] if method == "GET"]
+            expect(failed_reads, [(direct_key, [direct_version])])
+            expect(len(target_wire), before[1])
+            expect(dest("SELECT count(*) FROM nd_migration_batch;"), "0")
+            before = (len(source_wire), len(target_wire))
         with ThreadPoolExecutor(max_workers=1) as executor:
             with hold_object("GET") as blocked:
                 stale = executor.submit(call, "frozen-versions/copy", json.dumps(first))
@@ -252,16 +324,36 @@ def run(binary, grouped_outbox=None):
         expect(command(seal_op, target_controller), refused)
         expect(command("retire", source_controller), refused)
         r2 = json.loads(ok("frozen-versions/copy", json.dumps(second)))
+        copied = [(first, direct_key, direct_text, direct_version, r1),
+                  (second, broker_key, multipart_text, broker_version, r2)]
+        if mixed:
+            expect(command(seal_op, target_controller), refused)
+            expect(command("retire", source_controller), refused)
+            third = payload(2, managed_key, managed_text, "target-managed-owner")
+            r3 = json.loads(ok("frozen-versions/copy", json.dumps(third)))
+            copied.append((third, managed_key, managed_text, None, r3))
         known_gets = [(urlsplit(path).path.rsplit("/", 1)[1], parse_qs(urlsplit(path).query).get("versionId"))
                       for method, path in source_wire[before[0]:] if method == "GET"]
-        expect(known_gets, [(direct_key, [direct_version])] * 3 + [(broker_key, [broker_version])])
-        expect(dest("SELECT frozen_source_version FROM nd_migration_batch_payload ORDER BY batch_id;").splitlines(),
-               [direct_version, broker_version])
+        expect(known_gets, [(direct_key, [direct_version])] * 2 +
+               [(key, [version] if version is not None else None) for _, key, _, version, _ in copied])
+        expect(dest("""
+            SELECT source_object_key,source_profile,coalesce(frozen_source_version,'<none>'),frozen_source_store
+            FROM nd_migration_batch_payload ORDER BY batch_id;
+        """).splitlines(), ["|".join((key, source_facts[key][2], version or "<none>", source_facts[key][4]))
+                           for _, key, _, version, _ in copied])
+        for entry, source_key, contents, _, receipt in copied:
+            expect(receipt["id"], entry["batch"]["id"])
+            binding, = receipt["bindings"]
+            assert binding["objectKey"] not in source_facts
+            expect(binding["digest"], source_facts[source_key][1])
+            expect(binding["sizeBytes"], len(contents.encode()))
+        expect(len({row[-1]["bindings"][0]["objectKey"] for row in copied}), len(copied))
         checkpoint = json.loads(ok(f"frozen-versions/{seal_op}", json.dumps(target_controller)))
-        expect(checkpoint["manifestVersion"], 2)
+        count = len(copied)
+        expect(checkpoint["manifestVersion"], count)
         before = (len(source_wire), len(target_wire))
-        expect(call("frozen-versions/copy", json.dumps(dict(second, batch=dict(second["batch"], id="extra", expectedVersion=2,
-                                                                           cursor=2, nextCursor=3)))), refused)
+        expect(call("frozen-versions/copy", json.dumps(dict(second, batch=dict(second["batch"], id="extra",
+                        expectedVersion=count, cursor=count, nextCursor=count + 1)))), refused)
         expect(command("activate", target_controller), refused)
         expect(len(source_wire), before[0])
         expect(len(target_wire), before[1])
@@ -322,19 +414,21 @@ def run(binary, grouped_outbox=None):
         expect(command(activation_op, activation_request)[0], 500)
         expect(dest("""
             SELECT phase,(SELECT count(*) FROM nd_migration_activation),(SELECT count(*) FROM fixture_installed_payload_owner),
-                (SELECT count(*) FROM nd_payload_ref WHERE owner IN ('target-direct-owner','target-multipart-owner'))
+                (SELECT count(*) FROM nd_payload_ref WHERE owner IN ('target-direct-owner','target-multipart-owner','target-managed-owner'))
             FROM nd_migration_control;
         """), "FROZEN|0|0|0")
         dest("DROP TRIGGER fixture_refuse_frozen_owner ON fixture_installed_payload_owner;")
+        original_activation_receipt = None
+
         def activate_payload():
-            nonlocal proc, port, peer_unreachable
+            nonlocal proc, port, peer_unreachable, original_activation_receipt
             with unread_post(port, f"/frozen-versions/{activation_op}", json.dumps(activation_request), auth):
-                receipt = wait_for(lambda: dest("SELECT receipt_id FROM nd_migration_activation;"), bool,
-                                   "original frozen-version target commits without its reply")
+                original_activation_receipt = wait_for(lambda: dest("SELECT receipt_id FROM nd_migration_activation;"), bool,
+                                                       "original frozen-version target commits without its reply")
                 kill(proc)
             peer_unreachable = group_request is not None
             proc, port = boot()
-            return receipt
+            return original_activation_receipt
 
         if group_request is not None:
             from serial_saga_runtime import run as serial_saga
@@ -346,13 +440,22 @@ def run(binary, grouped_outbox=None):
         else:
             activate_payload()
         activation = json.loads(ok(f"frozen-versions/{activation_op}", json.dumps(activation_request)))
+        assert original_activation_receipt is not None
+        expect(activation["receiptId"], original_activation_receipt)
         expect(activation["manifestDigest"], ready["manifestDigest"])
-        expect(json.loads(ok("frozen-versions/copy", json.dumps(first))), r1)
-        expect(json.loads(ok("frozen-versions/copy", json.dumps(second))), r2)
+        for entry, _, _, _, receipt in copied:
+            expect(json.loads(ok("frozen-versions/copy", json.dumps(entry))), receipt)
         expect((len(source_wire), len(target_wire)), before)
-        expect(dest("SELECT count(*) FROM fixture_frozen_copy;"), "2")
-        expect(dest("SELECT count(*) FROM fixture_installed_payload_owner;"), "2")
-        for entry, contents in ((first, direct_text), (second, multipart_text)):
+        expect(dest("SELECT count(*) FROM fixture_frozen_copy;"), str(count))
+        expect(dest("SELECT count(*) FROM fixture_installed_payload_owner;"), str(count))
+        for entry, _, contents, _, receipt in copied:
+            binding, = receipt["bindings"]
+            expect(dest("""
+                SELECT i.object_key,p.state,p.upload_phase,p.provider_version IS NULL,r.owner
+                FROM fixture_installed_payload_owner i JOIN nd_payload p USING (object_key)
+                JOIN nd_payload_ref r USING (tenant,object_key)
+                WHERE i.owner=:'owner';
+            """, owner=entry["targetOwner"]), f"{binding['objectKey']}|LIVE|SETTLED|t|{entry['targetOwner']}")
             expect(ok("frozen-versions/lookup", json.dumps(dict(batch=entry["batch"]["id"], slot="body",
                                                             token=str(uuid.uuid4()), owner=entry["targetOwner"],
                                                             expectedGroup=None if group_request is None else expected_group))), contents)
@@ -363,7 +466,7 @@ def run(binary, grouped_outbox=None):
             restored_proc, restored_port = boot(restored_uri)
             original_receipt = dest("SELECT receipt_id FROM nd_migration_activation;")
             expect(restored("SELECT receipt_id FROM nd_migration_activation;"), original_receipt)
-            expect(restored("SELECT count(*) FROM fixture_installed_payload_owner;"), "2")
+            expect(restored("SELECT count(*) FROM fixture_installed_payload_owner;"), str(count))
             before_restore_request = (len(source_wire), len(target_wire))
             for op, data in (("activation-grouped", group_request), ("activate-grouped", group_request),
                              ("lookup", dict(batch=first["batch"]["id"], slot="body", token=str(uuid.uuid4()),
@@ -373,7 +476,13 @@ def run(binary, grouped_outbox=None):
             stop(restored_proc)
             print("DC-21/DC-41 frozen version grouped restore PASS: ready and active backups preserve evidence without authority")
         print("DC-44/DC-51 frozen version cross-store PASS: exact GET after seal, stale controller fenced, original activation and owners recover")
+        if mixed:
+            print("DC-41/DC-51 mixed inventory PASS: managed immutable key and exact versions retain original bindings after restart")
 
 
 if __name__ == "__main__":
-    run(Path(sys.argv[1]).resolve(strict=True))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("--mixed", action="store_true")
+    args = parser.parse_args()
+    run(args.binary.resolve(strict=True), mixed=args.mixed)

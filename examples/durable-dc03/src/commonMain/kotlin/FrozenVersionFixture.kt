@@ -84,6 +84,11 @@ internal class FrozenVersionFixture(private val source: DbContext, private val t
     private val sourceBatches = MigrationBatches(source, scope.plan.sourceResource)
     private val targetBatches = MigrationBatches(targetDb, scope.plan.targetResource)
     private val keys = mapOf("source" to scope.plan.sourceResource, "migration" to scope.plan.migration)
+    private val managedReader: (suspend (String, Int) -> ByteArray)? = scope.managedStore?.let { store ->
+        require(store == sourceStore.multipartNamespace)
+        val reader: suspend (String, Int) -> ByteArray = { key, size -> readBounded(sourceStore, key, size) }
+        reader
+    }
     private val target = FrozenVersionTarget(targetDb, scope, buildMap {
         scope.directStore?.let { put(it, sourceStore) }
         put(sourceStore.multipartNamespace, sourceStore)
@@ -94,14 +99,17 @@ internal class FrozenVersionFixture(private val source: DbContext, private val t
         """.trimIndent(), keys).singleOrNull()?.string("controller_token")
         current?.let { inventory.proof(MigrationAuthority(scope.plan.migration, scope.plan.planDigest, it)) }
     }, putTargetOnce = { key, bytes -> targetStore.write(key, bytes, WriteOptions(overwrite = false)) },
-        readTarget = ::readTarget, sha256 = Sha256::hex)
+        readTarget = ::readTarget, sha256 = Sha256::hex,
+        readManagedSource = managedReader)
 
-    private suspend fun readTarget(key: String, maxBytes: Int): ByteArray {
+    private suspend fun readTarget(key: String, maxBytes: Int): ByteArray = readBounded(targetStore, key, maxBytes)
+
+    private suspend fun readBounded(store: StorageOperator, key: String, maxBytes: Int): ByteArray {
         require(maxBytes in 0..1_048_576)
         val bytes = ByteArray(maxBytes)
         var size = 0
         var ended = false
-        client.stream(HttpClientRequest(HttpClientMethod.Get, targetStore.presignRead(key, 15.seconds))).collect { chunk ->
+        client.stream(HttpClientRequest(HttpClientMethod.Get, store.presignRead(key, 15.seconds))).collect { chunk ->
             when (chunk) {
                 is HttpClientStreamChunk.Start -> require(chunk.statusCode == 200)
                 is HttpClientStreamChunk.Bytes -> {

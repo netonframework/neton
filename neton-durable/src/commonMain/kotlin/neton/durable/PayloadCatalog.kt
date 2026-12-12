@@ -1303,6 +1303,7 @@ class PayloadCatalog private constructor(
             MigrationExternalProfile.OWNER_DIRECT -> directOwner == source.owner && multipartOwner == null
             MigrationExternalProfile.BROKER_MULTIPART -> directOwner == null && multipartOwner == source.owner &&
                 stringOrNull("multipart_store") == proof.multipartStore && stringOrNull("multipart_step") == "VERIFIED"
+            MigrationExternalProfile.MANAGED_IMMUTABLE -> false
         }
     }
 
