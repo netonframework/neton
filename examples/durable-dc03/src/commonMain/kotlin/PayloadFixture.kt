@@ -51,6 +51,7 @@ import neton.storage.VersionedStorageOperator
 import neton.storage.WriteOptions
 import neton.storage.s3.S3CompletedPart
 import neton.storage.s3.S3MultipartStorage
+import neton.storage.s3.S3VersionedMultipartStorage
 
 @Serializable
 private data class PayloadGroupRetirementRequest(val plan: MigrationCutoverPlan)
@@ -59,6 +60,7 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
     migrationDb: DbContext = db, env: (String) -> String) {
     val closedExternalDrain = getEnv("DC03_PAYLOAD_CLOSED_EXTERNAL_DRAIN") == "1"
     val versionedDirect = getEnv("DC03_PAYLOAD_VERSIONED_DIRECT") == "1"
+    val versionedMultipart = getEnv("DC03_PAYLOAD_VERSIONED_MULTIPART") == "1"
     val closedActivation = getEnv("DC03_PAYLOAD_CLOSED_ACTIVATION") == "1"
     val targetEndpoint = getEnv("DC03_PAYLOAD_TARGET_ENDPOINT")
     require(!closedActivation || (closedExternalDrain && targetEndpoint != null && migrationDb !== db)) {
@@ -91,7 +93,11 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
     }
     val catalog = if (closedExternalDrain) PayloadCatalog.closedExternalDrain(db, externalTenant,
         verifier = closureVerifier.takeIf { directEnabled }) else PayloadCatalog(db, "local", drainEnabled)
-    val multipart = if (getEnv("DC03_PAYLOAD_MULTIPART") == "1") catalog.multipart(storage as S3MultipartStorage) else null
+    val multipart = when {
+        versionedMultipart -> catalog.versionedMultipart(storage as S3VersionedMultipartStorage)
+        getEnv("DC03_PAYLOAD_MULTIPART") == "1" -> catalog.multipart(storage as S3MultipartStorage)
+        else -> null
+    }
     val direct = if (!directEnabled) null else if (closedExternalDrain) catalog
         else PayloadCatalog(db, externalTenant, closureVerifier)
     var worker: Job? = null
@@ -147,6 +153,12 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
             http { this.port = port }
             if (auto) onStart {
                 worker = CoroutineScope(Dispatchers.Default).launch {
+                    if (versionedMultipart) {
+                        checkNotNull(multipart).runCleanup(limit = 1, pollMillis = 100, retryMillis = 500) {
+                            println("PAYLOAD_VERSIONED_MULTIPART_RECOVERY_FAILED")
+                        }
+                        return@launch
+                    }
                     while (isActive) {
                         try {
                             direct?.reconcileExpiredExternalUploads(1, 500) { println("PAYLOAD_EXTERNAL_PROOF_FAILED") }
@@ -263,12 +275,13 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
                     "multipart-attach", "multipart-detach", "multipart-sweep") else emptyList()
                 val versionedOps = if (versionedDirect) listOf("direct-put-version", "direct-stage-version", "direct-read-version",
                     "direct-collect-version") else emptyList()
+                val multipartVersionOps = if (versionedMultipart) listOf("multipart-recover-version", "multipart-read-version") else emptyList()
                 for (op in listOf("begin", "put", "managed-put", "stage", "attach", "detach", "read", "renew-read",
                     "reference-bridge-check", "read-in-transaction", "prepare-read", "prepare-read-short", "read-prepared", "collect", "sweep",
                     "multipart-begin", "multipart-part", "multipart-complete", "multipart-abort",
                     "multipart-abort-expired", "multipart-collect",
                     "direct-begin", "direct-claim", "direct-close", "direct-stage", "direct-attach", "direct-collect",
-                    "direct-reconcile") + closedOps + versionedOps) post("/payload/$op") { ctx ->
+                    "direct-reconcile") + closedOps + versionedOps + multipartVersionOps) post("/payload/$op") { ctx ->
                     if (ctx.request.headers["Authorization"] != auth) {
                         ctx.response.status = HttpStatus.UNAUTHORIZED
                         ctx.response.text("unauthorized")
@@ -281,6 +294,18 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
                                 fields[2].encodeToByteArray())?.etag
                             "multipart-complete" -> if (multipart?.complete("owner", PayloadUpload(key, fields[1]),
                                     listOf(S3CompletedPart(1, fields[2]))) == true) "COMPLETED" else null
+                            "multipart-recover-version" -> if (multipart?.recoverCompletion("owner", PayloadUpload(key, fields[1])) == true)
+                                "RECOVERED" else null
+                            "multipart-read-version" -> checkNotNull(multipart).verifiedVersion("owner", PayloadUpload(key, fields[1]))?.let { version ->
+                                catalog.readVersion(key, "owner", version.id, fields[2], 8_000, 8_000) { objectKey, exact, expected, lease ->
+                                    lease.checkLive()
+                                    val value = (storage as S3VersionedMultipartStorage).readVersion(objectKey, StorageObjectVersion(exact), 1024)
+                                        .decodeToString(throwOnInvalidSequence = true)
+                                    lease.checkLive()
+                                    check(digest(value) == expected)
+                                    value
+                                }
+                            }
                             "multipart-abort" -> if (multipart?.abort("owner", PayloadUpload(key, fields[1])) == true) "ABORTED" else null
                             "multipart-abort-expired" -> multipart?.abortExpiredBatch(10)?.toString()
                             "multipart-collect" -> if (multipart?.collect(key) == true) "COLLECTED" else null

@@ -37,7 +37,7 @@ internal class S3StorageOperator(
     private val httpClient: HttpClient,
     private val logger: Logger?,
     override val baseUrl: String = "",
-) : S3MultipartStorage, VersionedStorageOperator, ManagedStorageOperator {
+) : S3VersionedMultipartStorage, ManagedStorageOperator {
 
     override val scheme: String = "s3"
 
@@ -239,8 +239,16 @@ internal class S3StorageOperator(
 
     override val multipartNamespace: String get() = "${endpoint.trimEnd('/')}/$bucket/$pathStyle"
 
-    override suspend fun createMultipart(path: String): String {
-        val response = multipartRequest(HttpClientMethod.Post, path, "uploads=", ByteArray(0))
+    override suspend fun createMultipart(path: String): String = createMultipart(path, nonce = null)
+
+    override suspend fun createMultipartVersioned(path: String, nonce: String): String {
+        require(MULTIPART_NONCE.matches(nonce)) { "Invalid multipart recovery nonce" }
+        return createMultipart(path, nonce)
+    }
+
+    private suspend fun createMultipart(path: String, nonce: String?): String {
+        val response = multipartRequest(HttpClientMethod.Post, path, "uploads=", ByteArray(0),
+            versioned = nonce != null, nonce = nonce)
         val result = multipartResult(response, "InitiateMultipartUploadResult", path)
         return xmlField(result, "UploadId").takeIf(MINIO_UPLOAD_ID::matches)
             ?: throw StorageException("Unsupported MinIO multipart upload ID")
@@ -255,15 +263,58 @@ internal class S3StorageOperator(
     }
 
     override suspend fun completeMultipart(path: String, uploadId: String, parts: List<S3CompletedPart>) {
+        completeMultipart(path, uploadId, parts, versioned = false)
+    }
+
+    override suspend fun completeMultipartVersioned(path: String, uploadId: String,
+        parts: List<S3CompletedPart>): StorageObjectVersion =
+        versionReceipt(completeMultipart(path, uploadId, parts, versioned = true).headers)
+
+    private suspend fun completeMultipart(path: String, uploadId: String, parts: List<S3CompletedPart>,
+        versioned: Boolean): HttpClientResponse {
         require(parts.size in 1..4 && parts.zipWithNext().all { (left, right) -> left.number < right.number })
         val body = parts.joinToString("", "<CompleteMultipartUpload>", "</CompleteMultipartUpload>") {
             "<Part><PartNumber>${it.number}</PartNumber><ETag>${it.etag}</ETag></Part>"
         }.encodeToByteArray()
-        val response = multipartRequest(HttpClientMethod.Post, path, uploadQuery(uploadId), body, complete = true)
+        val response = multipartRequest(HttpClientMethod.Post, path, uploadQuery(uploadId), body,
+            complete = true, versioned = versioned)
         val result = multipartResult(response, "CompleteMultipartUploadResult", path)
         val etag = xmlField(result, "ETag").replace("&#34;", "\"").replace("&quot;", "\"")
         if (!Regex("\"[0-9a-fA-F-]{1,128}\"").matches(etag))
             throw StorageException("No successful MinIO completion receipt")
+        return response
+    }
+
+    override suspend fun findMultipartVersion(path: String, nonce: String, maxCandidates: Int): S3MultipartVersionLookup {
+        require(MULTIPART_KEY.matches(path)) { "Multipart requires a catalog UUID key" }
+        require(MULTIPART_NONCE.matches(nonce) && maxCandidates in 1..100)
+        return try {
+            withTimeoutOrNull(MULTIPART_LOOKUP_TIMEOUT_MS) {
+                val base = S3Utils.buildS3BaseUrl(endpoint, bucket, pathStyle).let { if (pathStyle) it else "$it/" }
+                val list = multipartSignedRequest(HttpClientMethod.Get,
+                    "$base?encoding-type=url&max-keys=$maxCandidates&prefix=$path&versions=")
+                val xml = boundedMultipartResponse(list, MULTIPART_LIST_MAX_BYTES).body
+                val candidates = multipartVersionCandidates(xml, bucket, path, maxCandidates)
+                    ?: return@withTimeoutOrNull S3MultipartVersionLookup.ScanIncomplete
+                var match: StorageObjectVersion? = null
+                for (version in candidates) {
+                    val head = multipartSignedRequest(HttpClientMethod.Head, versionedUrl(path, version))
+                    val response = boundedMultipartResponse(head, 0)
+                    if (versionReceipt(response.headers) != version)
+                        return@withTimeoutOrNull S3MultipartVersionLookup.ScanIncomplete
+                    val markers = response.headers.getAll(MULTIPART_NONCE_HEADER)
+                    if (markers.isEmpty()) continue
+                    val marker = markers.singleOrNull()?.takeIf(MULTIPART_NONCE::matches)
+                        ?: return@withTimeoutOrNull S3MultipartVersionLookup.ScanIncomplete
+                    if (marker != nonce) continue
+                    if (match != null) return@withTimeoutOrNull S3MultipartVersionLookup.MultipleMatches
+                    match = version
+                }
+                match?.let { S3MultipartVersionLookup.Unique(it) } ?: S3MultipartVersionLookup.NoMatch
+            } ?: S3MultipartVersionLookup.ScanIncomplete
+        } catch (_: StorageException) {
+            S3MultipartVersionLookup.ScanIncomplete
+        }
     }
 
     override suspend fun abortMultipart(path: String, uploadId: String) {
@@ -272,7 +323,12 @@ internal class S3StorageOperator(
     }
 
     override suspend fun multipartSha256(path: String): String =
-        AwsV4Signer.hexEncode(AwsV4Signer.sha256(readBytes(path, 32 * 1024 * 1024)))
+        AwsV4Signer.hexEncode(AwsV4Signer.sha256(readBytes(path, MULTIPART_OBJECT_MAX_BYTES)))
+
+    override suspend fun multipartVersionSha256(path: String, version: StorageObjectVersion): String {
+        require(MULTIPART_KEY.matches(path)) { "Multipart requires a catalog UUID key" }
+        return AwsV4Signer.hexEncode(AwsV4Signer.sha256(readVersion(path, version, MULTIPART_OBJECT_MAX_BYTES)))
+    }
 
     override suspend fun deleteMultipartObject(path: String) {
         val response = multipartRequest(HttpClientMethod.Delete, path, "", ByteArray(0))
@@ -286,6 +342,7 @@ internal class S3StorageOperator(
 
     private suspend fun multipartRequest(
         method: HttpClientMethod, path: String, query: String, bytes: ByteArray, complete: Boolean = false,
+        versioned: Boolean = false, nonce: String? = null,
     ): HttpClientResponse {
         require(MULTIPART_KEY.matches(path)) { "Multipart requires a catalog UUID key" }
         val base = S3Utils.buildS3Url(endpoint, bucket, path, pathStyle)
@@ -294,6 +351,12 @@ internal class S3StorageOperator(
         val contentType = if (complete) "application/xml" else "application/octet-stream"
         if (complete) headers["If-None-Match"] = "*"
         if (bytes.isNotEmpty()) headers["Content-Type"] = contentType
+        if (nonce != null) headers[MULTIPART_NONCE_HEADER] = nonce
+        if (versioned) {
+            val request = multipartSignedRequest(method, url, headers, bytes)
+            return withTimeoutOrNull(MULTIPART_MUTATION_TIMEOUT_MS) { boundedMultipartResponse(request, MULTIPART_RECEIPT_MAX_BYTES) }
+                ?: throw StorageException("MinIO multipart request has an unknown outcome")
+        }
         val signed = AwsV4Signer.sign(method.name.uppercase(), url, headers, bytes, accessKey, secretKey, region)
         // Don't include the request URL (and multipart ID) in failures.
         return try {
@@ -302,6 +365,49 @@ internal class S3StorageOperator(
         } catch (_: HttpClientException) {
             throw StorageException("MinIO multipart request failed or has an unknown outcome")
         }
+    }
+
+    private fun multipartSignedRequest(method: HttpClientMethod, url: String,
+        headers: Map<String, String> = mapOf("Host" to S3Utils.buildHostHeader(endpoint, bucket, pathStyle)),
+        bytes: ByteArray = ByteArray(0)): HttpClientRequest {
+        val signed = AwsV4Signer.sign(method.name.uppercase(), url, headers, bytes, accessKey, secretKey, region, canonicalUrl = true)
+        return HttpClientRequest(method, url, toHeaders(headers + signed),
+            if (bytes.isEmpty()) null else HttpClientBody.Bytes(bytes, headers.getValue("Content-Type")))
+    }
+
+    private suspend fun boundedMultipartResponse(request: HttpClientRequest, limit: Int): HttpClientResponse {
+        val buffer = ByteArray(limit)
+        var size = 0
+        var headers: HttpHeaders? = null
+        var ended = false
+        try {
+            httpClient.stream(request).collect { chunk ->
+                when (chunk) {
+                    is HttpClientStreamChunk.Start -> {
+                        if (headers != null || chunk.statusCode != 200)
+                            throw StorageException("Invalid MinIO multipart response status or framing")
+                        headers = chunk.headers
+                    }
+                    is HttpClientStreamChunk.Bytes -> {
+                        if (headers == null || ended || chunk.bytes.size > limit - size)
+                            throw StorageException("Invalid or oversized MinIO multipart response body")
+                        chunk.bytes.copyInto(buffer, size)
+                        size += chunk.bytes.size
+                    }
+                    is HttpClientStreamChunk.Text -> throw StorageException("MinIO multipart response requires wire bytes")
+                    is HttpClientStreamChunk.End -> {
+                        if (headers == null || ended) throw StorageException("Invalid MinIO multipart response framing")
+                        ended = true
+                    }
+                }
+            }
+        } catch (_: HttpClientException) {
+            throw StorageException("MinIO multipart request failed or has an unknown outcome")
+        }
+        if (!ended) throw StorageException("Incomplete MinIO multipart response")
+        val body = runCatching { buffer.decodeToString(endIndex = size, throwOnInvalidSequence = true) }.getOrNull()
+            ?: throw StorageException("Invalid MinIO multipart response encoding")
+        return HttpClientResponse(200, checkNotNull(headers), body)
     }
 
     private fun multipartResult(response: HttpClientResponse, tag: String, path: String): String {
@@ -538,6 +644,13 @@ internal class S3StorageOperator(
 
     companion object {
         private const val VERSION_DELETE_TIMEOUT_MS = 8_000L
+        private const val MULTIPART_LOOKUP_TIMEOUT_MS = 10_000L
+        private const val MULTIPART_MUTATION_TIMEOUT_MS = 30_000L
+        private const val MULTIPART_RECEIPT_MAX_BYTES = 16 * 1024
+        private const val MULTIPART_LIST_MAX_BYTES = 128 * 1024
+        private const val MULTIPART_OBJECT_MAX_BYTES = 32 * 1024 * 1024
+        private const val MULTIPART_NONCE_HEADER = "x-amz-meta-neton-upload-nonce"
+        private val MULTIPART_NONCE = Regex("[A-Za-z0-9_-]{32,128}")
         private val XML_DECLARATION = Regex("""^<\?xml[^?]*\?>\s*""")
         private val S3_ERROR = Regex("""<Error(?: xmlns="http://s3\.amazonaws\.com/doc/2006-03-01/")?>([\s\S]*)</Error>""")
         private val MULTIPART_KEY = Regex("[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")

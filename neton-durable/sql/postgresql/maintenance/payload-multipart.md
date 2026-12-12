@@ -57,3 +57,28 @@ Run the disposable integration test with
 CLI required). It also kills a broker process after a MinIO abort reply and
 verifies that the replacement reclaims an expired `OPEN` session without
 replaying the unresolved `ABORTING` session.
+
+## Versioned completion recovery
+
+For a dedicated MinIO bucket with versioning enabled, install V060 after V058
+and provision `PayloadCatalog.closedExternalDrain(...).versionedMultipart(...)`.
+Stop older catalog workers for the tenant. Allow only this trusted broker to
+initiate and complete uploads or write the broker's reserved nonce metadata.
+Do not share the bucket with a copier that can reproduce that metadata or with
+an independent lifecycle rule that can remove a referenced version.
+
+The broker persists a random nonce before initiation and pins the ordered part
+manifest before sending Complete once. Until it has the exact provider receipt,
+the row remains `COMPLETING`. `recoverCompletion` and the hosted `runCleanup`
+can settle it only when one bounded, complete authenticated scan finds exactly
+one version of that key with the original nonce. No match, ambiguity, or an
+incomplete scan is not abort or deletion evidence. Never retry Complete or
+use the latest object as a substitute for the original receipt.
+
+Stage verifies the pinned version's SHA-256 before publishing a reference. Pass
+the original owner and handle to `verifiedVersion`, then use the catalog's
+owner-fenced `readVersion`. Collection removes and proves
+absence of the exact version; an aborted upload without a version does not issue
+a key-only DELETE. This profile does not prove closure for an unknown initiation
+or abort, resume a crashed exact-version DELETE, or carry the pinned object
+through cross-store migration.

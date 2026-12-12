@@ -3,14 +3,20 @@ package neton.durable
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import neton.database.api.DbContext
+import neton.storage.StorageNotFoundException
+import neton.storage.StorageObjectVersion
 import neton.storage.s3.S3CompletedPart
 import neton.storage.s3.S3MultipartStorage
+import neton.storage.s3.S3MultipartVersionLookup
+import neton.storage.s3.S3VersionedMultipartStorage
 
 internal enum class MultipartOperation { PART, COMPLETING, ABORTING }
 internal data class ExpiredMultipartAbort(val owner: String, val upload: PayloadUpload, val id: String)
+internal data class MultipartReservation(val upload: PayloadUpload, val nonce: String?)
+internal data class MultipartRecovery(val owner: String, val upload: PayloadUpload)
 
 /**
- * Brokered external uploads for a dedicated catalog tenant backed by a private unversioned MinIO
+ * Brokered external uploads for a dedicated catalog tenant backed by a private MinIO
  * bucket. The caller supplies the authenticated owner, never an owner asserted by an upload client.
  * The broker does not issue presigned URLs or expose MinIO's upload ID. Use the same immutable storage
  * namespace for all workers; no other writer may access this namespace. Stop older catalog workers
@@ -19,20 +25,22 @@ internal data class ExpiredMultipartAbort(val owner: String, val upload: Payload
  * Each mutation is admitted in PostgreSQL before I/O and publishes its settled result only after the
  * storage response. An in-flight or unknown mutation blocks all subsequent mutations and collection
  * across workers/restarts. Only a successful completion or abort of the recorded ID after drain is
- * closure proof. An unknown outcome requires out-of-band reconciliation, not expiry or a retry.
+ * closure proof. A versioned broker can also prove completion using its original provider nonce.
  */
 class ExternalMultipartPayloads internal constructor(
     private val catalog: PayloadCatalog,
     private val storage: S3MultipartStorage,
+    private val versionedStorage: S3VersionedMultipartStorage? = null,
 ) {
     private val namespace = storage.multipartNamespace.also { require(it.length in 1..1024) }
     private val references = catalog.multipartReferenceBridge()
 
     suspend fun begin(owner: String, uploadMillis: Long, retainMillis: Long): PayloadUpload {
         require(owner.isNotBlank() && owner.length <= 512)
-        val upload = catalog.reserveMultipart(owner, namespace, uploadMillis, retainMillis)
-        val id = storage.createMultipart(upload.key)
-        catalog.recordMultipartCreated(scope(owner, upload), id)
+        val (upload, nonce) = catalog.reserveMultipart(owner, namespace, uploadMillis, retainMillis, versionedStorage != null)
+        val id = if (versionedStorage == null) storage.createMultipart(upload.key)
+            else versionedStorage.createMultipartVersioned(upload.key, checkNotNull(nonce))
+        catalog.recordMultipartCreated(scope(owner, upload), id, versionedStorage != null)
         return upload
     }
 
@@ -40,10 +48,10 @@ class ExternalMultipartPayloads internal constructor(
         require(number in 1..4 && bytes.size in 1..8 * 1024 * 1024)
         val params = scope(owner, upload)
         val operation = MultipartOperation.PART
-        val id = catalog.admitMultipart(params, operation) ?: return null
+        val id = catalog.admitMultipart(params, operation, versioned = versionedStorage != null) ?: return null
         val receipt = storage.putMultipartPart(upload.key, id, number, bytes)
         check(receipt.number == number) { "Multipart storage returned a receipt for a different part" }
-        catalog.recordMultipartReceipt(params, id, operation, receipt, bytes.size)
+        catalog.recordMultipartReceipt(params, id, operation, receipt, bytes.size, versionedStorage != null)
         return receipt
     }
 
@@ -53,16 +61,41 @@ class ExternalMultipartPayloads internal constructor(
         require(manifest.size in 1..4 && manifest.zipWithNext().all { (left, right) -> left.number < right.number })
         val params = scope(owner, upload)
         val operation = MultipartOperation.COMPLETING
-        val id = catalog.admitMultipart(params, operation, manifest) ?: return false
+        val id = catalog.admitMultipart(params, operation, manifest, versionedStorage != null) ?: return false
+        if (versionedStorage != null) {
+            val receipt = versionedStorage.completeMultipartVersioned(upload.key, id, manifest)
+            return catalog.recordMultipartVersion(params, id, receipt.id)
+        }
         storage.completeMultipart(upload.key, id, manifest)
         catalog.recordMultipartReceipt(params, id, operation)
         return true
     }
 
+    /** Recover only a positively identified original version; never repeat Complete or choose latest. */
+    suspend fun recoverCompletion(owner: String, upload: PayloadUpload): Boolean {
+        val exact = checkNotNull(versionedStorage) { "Completion lookup requires a versioned broker" }
+        return catalog.recoverMultipartVersion(scope(owner, upload)) { nonce ->
+            (exact.findMultipartVersion(upload.key, nonce) as? S3MultipartVersionLookup.Unique)?.version?.id
+        }
+    }
+
+    /** Bounded restart recovery. A missing or ambiguous version is not closure evidence. */
+    suspend fun reconcileCompletions(limit: Int, retryMillis: Long): Int {
+        catalog.outsideTransaction()
+        checkNotNull(versionedStorage)
+        require(limit in 1..100 && retryMillis in 100..60_000)
+        var settled = 0
+        repeat(limit) {
+            val candidate = catalog.claimMultipartVersionLookup(namespace, retryMillis) ?: return settled
+            if (recoverCompletion(candidate.owner, candidate.upload)) settled++
+        }
+        return settled
+    }
+
     /** Abort can proceed after expiry, but only when no earlier mutation is unresolved. */
     suspend fun abort(owner: String, upload: PayloadUpload): Boolean {
         val params = scope(owner, upload)
-        val id = catalog.admitMultipart(params, MultipartOperation.ABORTING) ?: return false
+        val id = catalog.admitMultipart(params, MultipartOperation.ABORTING, versioned = versionedStorage != null) ?: return false
         abortClaimed(upload.key, params, id)
         return true
     }
@@ -76,7 +109,7 @@ class ExternalMultipartPayloads internal constructor(
         catalog.outsideTransaction()
         require(limit in 1..100)
         repeat(limit) { count ->
-            val attempt = catalog.claimExpiredMultipartAbort(namespace) ?: return count
+            val attempt = catalog.claimExpiredMultipartAbort(namespace, versionedStorage != null) ?: return count
             abortClaimed(attempt.upload.key, scope(attempt.owner, attempt.upload), attempt.id)
         }
         return limit
@@ -84,7 +117,7 @@ class ExternalMultipartPayloads internal constructor(
 
     private suspend fun abortClaimed(key: String, params: Map<String, String>, id: String) {
         storage.abortMultipart(key, id)
-        catalog.recordMultipartReceipt(params, id, MultipartOperation.ABORTING)
+        catalog.recordMultipartReceipt(params, id, MultipartOperation.ABORTING, versioned = versionedStorage != null)
     }
 
     /** The object is immutable after completion. Only an exact digest match allows staging. */
@@ -92,7 +125,16 @@ class ExternalMultipartPayloads internal constructor(
         catalog.outsideTransaction()
         require(sha256.length == 64 && sha256.all { it in '0'..'9' || it in 'a'..'f' })
         val params = scope(owner, upload)
+        if (versionedStorage != null) return catalog.verifyAndStageMultipartVersion(params, sha256) {
+            versionedStorage.multipartVersionSha256(upload.key, StorageObjectVersion(it)) == sha256
+        }
         return catalog.verifyAndStageMultipart(params, sha256) { storage.multipartSha256(upload.key) == sha256 }
+    }
+
+    /** Only a live, verified reference for this owner exposes the version needed by [PayloadCatalog.readVersion]. */
+    suspend fun verifiedVersion(owner: String, upload: PayloadUpload): StorageObjectVersion? {
+        checkNotNull(versionedStorage)
+        return catalog.verifiedMultipartVersion(scope(owner, upload))?.let(::StorageObjectVersion)
     }
 
     internal suspend fun <R> referenceTransaction(context: DbContext, block: suspend DbContext.() -> R): R =
@@ -101,20 +143,35 @@ class ExternalMultipartPayloads internal constructor(
     /** Enlist this broker with `db.transaction(broker)` and lock the authenticated owner before attaching. */
     suspend fun attach(owner: String, upload: PayloadUpload): Boolean {
         references.requireEnlisted()
-        return catalog.attachMultipart(scope(owner, upload))
+        return catalog.attachMultipart(scope(owner, upload), versionedStorage != null)
     }
 
     /** As for [attach]; false leaves the reference and any required cleanup capacity unchanged. */
     suspend fun detach(owner: String, upload: PayloadUpload): Boolean {
         references.requireEnlisted()
-        return catalog.detachMultipart(scope(owner, upload))
+        return catalog.detachMultipart(scope(owner, upload), versionedStorage != null)
     }
 
     /** Trusted janitor operations are scoped to this tenant and storage namespace, not exposed to clients. */
-    suspend fun collect(objectKey: String): Boolean = catalog.collectScoped(objectKey, namespace, storage::deleteMultipartObject)
+    suspend fun collect(objectKey: String): Boolean = if (versionedStorage == null)
+        catalog.collectScoped(objectKey, namespace, storage::deleteMultipartObject)
+    else catalog.collectMultipartVersion(objectKey, namespace, ::deleteVersion)
 
-    suspend fun cleanupBatch(limit: Int, retryMillis: Long): Int =
+    suspend fun cleanupBatch(limit: Int, retryMillis: Long): Int = if (versionedStorage == null)
         catalog.cleanupScoped(limit, retryMillis, namespace, storage::deleteMultipartObject)
+    else catalog.cleanupMultipartVersions(limit, retryMillis, namespace, ::deleteVersion)
+
+    private suspend fun deleteVersion(key: String, id: String) {
+        val exact = checkNotNull(versionedStorage)
+        val version = StorageObjectVersion(id)
+        exact.deleteVersion(key, version)
+        try {
+            exact.readVersion(key, version, 0)
+            error("Pinned multipart version still present after deletion")
+        } catch (_: StorageNotFoundException) {
+            // Only exact provider absence settles the catalog deletion.
+        }
+    }
 
     /** Host-owned janitor. Cancel and join it before closing storage or the catalog's database.
      * Each pass is bounded, and failure of an abort does not stall unrelated object collection.
@@ -126,11 +183,14 @@ class ExternalMultipartPayloads internal constructor(
         require(limit in 1..100 && pollMillis in 10..60_000 && retryMillis in 100..60_000)
         var pause = pollMillis
         while (true) {
+            val recovered = cleanupPhase(onWorkerFailure) {
+                if (versionedStorage != null) reconcileCompletions(limit, retryMillis)
+            }
             val aborted = cleanupPhase(onWorkerFailure) { abortExpiredBatch(limit) }
             val deleted = cleanupPhase(onWorkerFailure) { cleanupBatch(limit, retryMillis) }
-            if (aborted && deleted) pause = pollMillis
+            if (recovered && aborted && deleted) pause = pollMillis
             delay(pause)
-            if (!aborted || !deleted) pause = (pause * 2).coerceAtMost(60_000L)
+            if (!recovered || !aborted || !deleted) pause = (pause * 2).coerceAtMost(60_000L)
         }
     }
 

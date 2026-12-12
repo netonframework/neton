@@ -60,8 +60,8 @@ def restore_quarantined_target(stack, archive, profile="inbox"):
     return restored, restored_sql
 
 
-def object_relay(stack, endpoint, observe=None):
-    """Pause one signed request per verb before forwarding it unchanged to MinIO."""
+def object_relay(stack, endpoint, observe=None, after_response=None):
+    """Pause one signed request per verb; optionally intercept a committed response."""
     upstream = urlsplit(endpoint)
     armed = {}
     guard = Lock()
@@ -88,6 +88,8 @@ def object_relay(stack, endpoint, observe=None):
                 conn.request(self.command, self.path, body if body else None, dict(self.headers))
                 reply = conn.getresponse()
                 data = reply.read()
+                if after_response is not None and after_response(self.command, self.path, reply):
+                    return
                 self.send_response_only(reply.status)
                 for name, value in reply.getheaders():
                     if name.lower() not in {"connection", "transfer-encoding"}:

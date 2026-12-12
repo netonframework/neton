@@ -18,6 +18,13 @@ abstract interface neton.storage.s3/S3MultipartStorage : neton.storage/StorageOp
     abstract suspend fun putMultipartPart(kotlin/String, kotlin/String, kotlin/Int, kotlin/ByteArray): neton.storage.s3/S3CompletedPart // neton.storage.s3/S3MultipartStorage.putMultipartPart|putMultipartPart(kotlin.String;kotlin.String;kotlin.Int;kotlin.ByteArray){}[0]
 }
 
+abstract interface neton.storage.s3/S3VersionedMultipartStorage : neton.storage.s3/S3MultipartStorage, neton.storage/VersionedStorageOperator { // neton.storage.s3/S3VersionedMultipartStorage|null[0]
+    abstract suspend fun completeMultipartVersioned(kotlin/String, kotlin/String, kotlin.collections/List<neton.storage.s3/S3CompletedPart>): neton.storage/StorageObjectVersion // neton.storage.s3/S3VersionedMultipartStorage.completeMultipartVersioned|completeMultipartVersioned(kotlin.String;kotlin.String;kotlin.collections.List<neton.storage.s3.S3CompletedPart>){}[0]
+    abstract suspend fun createMultipartVersioned(kotlin/String, kotlin/String): kotlin/String // neton.storage.s3/S3VersionedMultipartStorage.createMultipartVersioned|createMultipartVersioned(kotlin.String;kotlin.String){}[0]
+    abstract suspend fun findMultipartVersion(kotlin/String, kotlin/String, kotlin/Int = ...): neton.storage.s3/S3MultipartVersionLookup // neton.storage.s3/S3VersionedMultipartStorage.findMultipartVersion|findMultipartVersion(kotlin.String;kotlin.String;kotlin.Int){}[0]
+    abstract suspend fun multipartVersionSha256(kotlin/String, neton.storage/StorageObjectVersion): kotlin/String // neton.storage.s3/S3VersionedMultipartStorage.multipartVersionSha256|multipartVersionSha256(kotlin.String;neton.storage.StorageObjectVersion){}[0]
+}
+
 abstract interface neton.storage/StorageManager { // neton.storage/StorageManager|null[0]
     abstract fun default(): neton.storage/StorageOperator // neton.storage/StorageManager.default|default(){}[0]
     abstract fun get(kotlin/String): neton.storage/StorageOperator // neton.storage/StorageManager.get|get(kotlin.String){}[0]
@@ -48,6 +55,39 @@ abstract interface neton.storage/VersionedStorageOperator : neton.storage/Storag
     abstract suspend fun deleteVersion(kotlin/String, neton.storage/StorageObjectVersion) // neton.storage/VersionedStorageOperator.deleteVersion|deleteVersion(kotlin.String;neton.storage.StorageObjectVersion){}[0]
     abstract suspend fun readVersion(kotlin/String, neton.storage/StorageObjectVersion, kotlin/Int): kotlin/ByteArray // neton.storage/VersionedStorageOperator.readVersion|readVersion(kotlin.String;neton.storage.StorageObjectVersion;kotlin.Int){}[0]
     abstract suspend fun writeVersioned(kotlin/String, kotlin/ByteArray, neton.storage/WriteOptions = ...): neton.storage/StorageObjectVersion // neton.storage/VersionedStorageOperator.writeVersioned|writeVersioned(kotlin.String;kotlin.ByteArray;neton.storage.WriteOptions){}[0]
+}
+
+sealed interface neton.storage.s3/S3MultipartVersionLookup { // neton.storage.s3/S3MultipartVersionLookup|null[0]
+    final class Unique : neton.storage.s3/S3MultipartVersionLookup { // neton.storage.s3/S3MultipartVersionLookup.Unique|null[0]
+        constructor <init>(neton.storage/StorageObjectVersion) // neton.storage.s3/S3MultipartVersionLookup.Unique.<init>|<init>(neton.storage.StorageObjectVersion){}[0]
+
+        final val version // neton.storage.s3/S3MultipartVersionLookup.Unique.version|{}version[0]
+            final fun <get-version>(): neton.storage/StorageObjectVersion // neton.storage.s3/S3MultipartVersionLookup.Unique.version.<get-version>|<get-version>(){}[0]
+
+        final fun component1(): neton.storage/StorageObjectVersion // neton.storage.s3/S3MultipartVersionLookup.Unique.component1|component1(){}[0]
+        final fun copy(neton.storage/StorageObjectVersion = ...): neton.storage.s3/S3MultipartVersionLookup.Unique // neton.storage.s3/S3MultipartVersionLookup.Unique.copy|copy(neton.storage.StorageObjectVersion){}[0]
+        final fun equals(kotlin/Any?): kotlin/Boolean // neton.storage.s3/S3MultipartVersionLookup.Unique.equals|equals(kotlin.Any?){}[0]
+        final fun hashCode(): kotlin/Int // neton.storage.s3/S3MultipartVersionLookup.Unique.hashCode|hashCode(){}[0]
+        final fun toString(): kotlin/String // neton.storage.s3/S3MultipartVersionLookup.Unique.toString|toString(){}[0]
+    }
+
+    final object MultipleMatches : neton.storage.s3/S3MultipartVersionLookup { // neton.storage.s3/S3MultipartVersionLookup.MultipleMatches|null[0]
+        final fun equals(kotlin/Any?): kotlin/Boolean // neton.storage.s3/S3MultipartVersionLookup.MultipleMatches.equals|equals(kotlin.Any?){}[0]
+        final fun hashCode(): kotlin/Int // neton.storage.s3/S3MultipartVersionLookup.MultipleMatches.hashCode|hashCode(){}[0]
+        final fun toString(): kotlin/String // neton.storage.s3/S3MultipartVersionLookup.MultipleMatches.toString|toString(){}[0]
+    }
+
+    final object NoMatch : neton.storage.s3/S3MultipartVersionLookup { // neton.storage.s3/S3MultipartVersionLookup.NoMatch|null[0]
+        final fun equals(kotlin/Any?): kotlin/Boolean // neton.storage.s3/S3MultipartVersionLookup.NoMatch.equals|equals(kotlin.Any?){}[0]
+        final fun hashCode(): kotlin/Int // neton.storage.s3/S3MultipartVersionLookup.NoMatch.hashCode|hashCode(){}[0]
+        final fun toString(): kotlin/String // neton.storage.s3/S3MultipartVersionLookup.NoMatch.toString|toString(){}[0]
+    }
+
+    final object ScanIncomplete : neton.storage.s3/S3MultipartVersionLookup { // neton.storage.s3/S3MultipartVersionLookup.ScanIncomplete|null[0]
+        final fun equals(kotlin/Any?): kotlin/Boolean // neton.storage.s3/S3MultipartVersionLookup.ScanIncomplete.equals|equals(kotlin.Any?){}[0]
+        final fun hashCode(): kotlin/Int // neton.storage.s3/S3MultipartVersionLookup.ScanIncomplete.hashCode|hashCode(){}[0]
+        final fun toString(): kotlin/String // neton.storage.s3/S3MultipartVersionLookup.ScanIncomplete.toString|toString(){}[0]
+    }
 }
 
 final class neton.storage.s3/S3CompletedPart { // neton.storage.s3/S3CompletedPart|null[0]
