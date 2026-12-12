@@ -200,9 +200,9 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
         val work = try {
             claimNext()
         } catch (paused: SerialSagaPendingCapacityPaused) {
-            // Expiry can require a new compensation reservation. After rolling
-            // back that transition, let one live first claim free a pending slot.
-            claimNext(drainPendingOnly = true) ?: throw paused
+            // A blocked transition must not hide a first claim that releases a slot
+            // or an already dispatched operation whose query can finish the Saga.
+            claimNext(recoverCapacity = true) ?: throw paused
         } ?: return SagaWorkerOutcome.IDLE
         if (work is Work.Call) {
             val intent = work.invocation.intent
@@ -232,8 +232,8 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
         return SagaWorkerOutcome.PROGRESSED
     }
 
-    private suspend fun claimNext(drainPendingOnly: Boolean = false): Work? = writeDb.transaction {
-        if (serialSagaWriterAuthorized(scope, writerEpoch)) claim(drainPendingOnly) else null
+    private suspend fun claimNext(recoverCapacity: Boolean = false): Work? = writeDb.transaction {
+        if (serialSagaWriterAuthorized(scope, writerEpoch)) claim(recoverCapacity) else null
     }
 
     private suspend fun transportState(call: Work.Call): Row? = db.transaction {
@@ -363,7 +363,7 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
             else SerialSagaWriterDb(db, scope, writerEpoch, receiptRead = true), binding)
     }
 
-    private suspend fun DbContext.claim(drainPendingOnly: Boolean): Work? {
+    private suspend fun DbContext.claim(recoverCapacity: Boolean): Work? {
         val capacity = serialCapacityGate
         val lanes = capacity?.availableWorkerLanes()
         val recordedEvidence = "i.attempt>0 AND to_jsonb(i)->>'drain_result_json' IS NOT NULL"
@@ -376,9 +376,12 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
                  OR CASE WHEN i.direction='COMPENSATION' THEN :compensationLane
                          WHEN i.attempt=0 AND i.ordinal=0 THEN :normalLane ELSE :resultLane END $evidenceEligible)
         """.trimIndent()
-        val livePending = if (!drainPendingOnly) "" else """
-            AND i.attempt=0 AND i.deadline_ms > floor(extract(epoch FROM statement_timestamp())*1000)::bigint
+        // Never retry the same capacity-blocked expiry or staged evidence in this fallback.
+        val recoveryFilter = if (!recoverCapacity) "" else """
+            AND i.deadline_ms > floor(extract(epoch FROM statement_timestamp())*1000)::bigint
+            AND NOT ($recordedEvidence)
         """.trimIndent()
+        val pendingFirst = if (recoverCapacity) "(i.attempt=0) DESC," else ""
         val args = if (lanes == null) scopeArgs else scopeArgs + mapOf(
             "resultLane" to (RecoveryQueueLane.RESULT in lanes), "normalLane" to (RecoveryQueueLane.NORMAL in lanes),
             "compensationLane" to (RecoveryQueueLane.COMPENSATION in lanes),
@@ -389,15 +392,16 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
             WHERE $SCOPE AND (s.state IN ('WAITING','COMPENSATING') $attentionEligible)
               AND i.result_json IS NULL AND NOT i.abandoned
               AND i.due_ms <= floor(extract(epoch FROM statement_timestamp())*1000)::bigint
+              AND (i.lease_until_ms IS NULL OR i.lease_until_ms <= floor(extract(epoch FROM statement_timestamp())*1000)::bigint)
               $eligibility
-              $livePending
-            ORDER BY i.due_ms,i.invocation_id
+              $recoveryFilter
+            ORDER BY $pendingFirst i.due_ms,i.invocation_id
             LIMIT 1 FOR UPDATE OF s SKIP LOCKED
         """.trimIndent(), args).singleOrNull()?.checkpoint() ?: return null
         val pending = invocation(saga, checkNotNull(saga.current))
         val time = now()
         if (time < pending.due || (pending.leaseUntil ?: 0) > time) return null
-        if (drainPendingOnly && time >= pending.intent.deadlineEpochMillis) return null
+        if (recoverCapacity && time >= pending.intent.deadlineEpochMillis) return null
         pending.drainResult?.let {
             val applied = applyResult(saga, pending, it, time)
             check(applied == SagaResultDisposition.APPLIED || applied == SagaResultDisposition.DEFINITION_UNAVAILABLE)

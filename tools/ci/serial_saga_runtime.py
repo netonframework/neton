@@ -62,7 +62,7 @@ def verify_restore_seals(sql):
 def run(binary, manual=False, migrate=False, takeover=False, automatic=False, claim_expiry=False, capacity_pressure=False,
         capacity_expiry=False, result_race=None, backup=False, interruption=None, dependencies=(), timer_dependency=None,
         late_drain=None, version_rollout=False, compensation_query_reserve=False, dependency_group=None,
-        first_dependency_status=409, settlement_lock=None):
+        first_dependency_status=409, settlement_lock=None, sustained=False):
     assert not settlement_lock or (migrate and settlement_lock in ("checkpoint", "intent", "live"))
     assert not dependencies or migrate
     assert not timer_dependency or dependencies
@@ -150,6 +150,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
         capture_committed, query_replied = threading.Event(), threading.Event()
         release_capture, release_query = threading.Event(), threading.Event()
         capture_lanes = []
+        lost_release = None
         reserve_holds = {
             path: (threading.Event(), threading.Event())
             for path in ("normal-dispatch", "forward-query", "compensation-query")
@@ -192,7 +193,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                             delivery_traces.append((self.path, operation, dict(self.headers)))
                         key = (self.path, operation)
                         traffic[key] += 1
-                        identity = intent["ref"]["invocationId"] if capacity_expiry or compensation_query_reserve else operation
+                        identity = intent["ref"]["invocationId"] if capacity_expiry or compensation_query_reserve or sustained else operation
                         expect(wires.setdefault(identity, raw), raw)
                         if status == 200:
                             evidence[operation] = {"ref": intent["ref"], "result": json.loads(result)["result"]}
@@ -200,6 +201,10 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                     if settlement_lock and key == ("/serial/dispatch", "reserve"):
                         normal_committed.set()
                         expect(release_normal_reply.wait(timeout=8), True)
+                    if (lost_release is not None and intent["ref"]["sagaId"] == lost_release
+                            and key == ("/serial/dispatch", "release")):
+                        self.send_error(503)
+                        return
                     if compensation_query_reserve:
                         if key == ("/serial/dispatch", "release"):
                             # The business effect is committed. Keep the original intent query-only.
@@ -579,12 +584,27 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 try:
                     normal_call = tick(normal_port)
                     barrier("normal-dispatch")
-                    schedule(capture, "now")
+                    # An earlier due timestamp is not permission to reclaim an in-flight lease.
+                    live = permits()
+                    expect(set(live), {"NORMAL"})
+                    expect(coordinator("""
+                        UPDATE ns_serial_saga_intent SET due_ms=0
+                        WHERE invocation_id=:'id' AND attempt=1
+                          AND lease_until_ms>floor(extract(epoch FROM clock_timestamp())*1000)::bigint
+                        RETURNING invocation_id;
+                    """, id=reserve), reserve)
+                    expect(coordinator("""
+                        UPDATE ns_serial_saga_intent SET due_ms=1
+                        WHERE invocation_id=:'id' AND attempt=1 AND lease_until_ms IS NULL AND result_json IS NULL
+                          AND deadline_ms>floor(extract(epoch FROM clock_timestamp())*1000)::bigint
+                        RETURNING invocation_id;
+                    """, id=capture), capture)
                     forward_call = tick(forward_port)
                     barrier("forward-query")
 
                     pinned = permits()
                     expect(set(pinned), {"NORMAL", "RESULT"})
+                    expect(pinned["NORMAL"], live["NORMAL"])
                     expect(pinned["NORMAL"][:2], [reserve, "1"])
                     expect(pinned["RESULT"][:2], [capture, "2"])
                     expect([row[-1] for row in pinned.values()], ["t", "t"])
@@ -631,6 +651,75 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             print("DC-18 serial Saga compensation query PASS: original invocation uses its reserve while NORMAL and RESULT remain held")
             return
 
+        if sustained:
+            coordinator("""
+                CREATE TABLE fixture_capacity_samples(kind text,lane text,occupied int);
+                CREATE FUNCTION sample_capacity() RETURNS trigger LANGUAGE plpgsql AS $$
+                DECLARE occupied int;
+                BEGIN
+                    EXECUTE format('SELECT count(*) FROM %I WHERE scope=$1',TG_TABLE_NAME)
+                        INTO occupied USING NEW.scope;
+                    INSERT INTO fixture_capacity_samples VALUES(TG_TABLE_NAME,NEW.lane,occupied);
+                    RETURN NEW;
+                END $$;
+                CREATE TRIGGER pending_sample AFTER INSERT ON ns_serial_saga_pending_capacity
+                    FOR EACH ROW EXECUTE FUNCTION sample_capacity();
+                CREATE TRIGGER worker_sample AFTER INSERT ON ns_serial_saga_worker_capacity
+                    FOR EACH ROW EXECUTE FUNCTION sample_capacity();
+            """)
+            workers = [boot(auto=True) for _ in range(3)]
+            running, accepted = {}, {}
+            until = time.monotonic() + 60
+            def submit(at, key):
+                return request(at, "/serial/start", json.dumps(dict(key=key, version=1, input=key)), token)
+
+            with ThreadPoolExecutor(3) as pool:
+                while running or time.monotonic() < until:
+                    now = time.monotonic()
+                    for identity, since in list(running.items()):
+                        status, state = call("status", identity)
+                        expect(status, 200)
+                        assert now - since < 45, f"starved Saga {identity!r}: {state!r}"
+                        if state == b"COMPENSATED|1|":
+                            del running[identity]
+                        else:
+                            assert state.startswith((b"WAITING|", b"COMPENSATING|")), state
+                    if len(running) < 3 and now < until:
+                        key = f"sustained-{len(accepted)}"
+                        replies = [f.result(timeout=10) for f in [pool.submit(submit, p, key) for _, p in workers]]
+                        successes = {body for status, body in replies if status == 200}
+                        for reply in replies:
+                            if reply[0] != 200:
+                                expect(reply, (503, b"CAPACITY"))
+                        if successes:
+                            expect(len(successes), 1)
+                            identity = successes.pop()
+                            assert identity not in accepted.values()
+                            accepted[key] = identity
+                            running[identity] = now
+                    time.sleep(.05)
+            count = len(accepted)
+            assert count >= 12, f"insufficient sustained recovery progress: {count}"
+            for key, identity in accepted.items():
+                expect(submit(port, key), (200, identity))
+            expect(coordinator("SELECT count(*) FROM ns_saga_start;"), str(count))
+            expect(coordinator("SELECT count(*) FROM ns_serial_saga_intent WHERE result_json IS NOT NULL;"), str(5 * count))
+            expect(coordinator("SELECT count(*) FROM ns_serial_saga_worker_capacity;"), "0")
+            expect(coordinator("SELECT count(*) FROM ns_serial_saga_pending_capacity;"), "0")
+            expect(coordinator("""
+                SELECT count(DISTINCT (kind,lane)),bool_and(occupied BETWEEN 1 AND 3) FROM fixture_capacity_samples;
+            """), "6|t")
+            for store, operations in ((stock, ("reserve", "reject-shipment", "release")), (payment, ("capture", "refund"))):
+                for operation in operations:
+                    expect(store("SELECT count(*),count(DISTINCT saga_id) FROM serial_fixture_effect WHERE operation=:'op';",
+                                 op=operation), f"{count}|{count}")
+                    expect(traffic[("/serial/dispatch", operation)], count)
+            for operation in ("capture", "refund"):
+                assert traffic[("/serial/query", operation)] >= count
+            expect([worker.poll() for worker, _ in workers], [None] * 3)
+            print(f"DC-18 sustained PASS: {count} compensated Sagas, three workers, bounded lanes, one effect per step")
+            return
+
         if capacity_expiry:
             def begin(key):
                 status, body = call("start", json.dumps(dict(key=key, version=1, input=key)))
@@ -644,10 +733,21 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                     FROM ns_serial_saga s WHERE s.saga_id=CAST(:'id' AS uuid) AND i.invocation_id=s.current_invocation;
                 """, id=saga, due=due, deadline="" if deadline is None else deadline)
 
+            # Leave an already committed final compensation awaiting its authoritative query.
+            lost_release = begin("capacity-query")
+            progress()
+            cancel_release = json.dumps(dict(sagaId=lost_release, commandId="cancel-for-query",
+                                             expectedVersion=1, reason="reserve only"))
+            reply = call("cancel", cancel_release, operator)
+            expect(reply[0], 200)
+            expect(json.loads(reply[1])["decision"], "APPLIED")
+            progress()
+            expect(call("status", lost_release), (200, b"COMPENSATING|1|release"))
+            schedule(lost_release, 253_402_300_799_000)
             compensation = begin("capacity-compensation")
             progress()  # reserve
             progress()  # capture; lose its response
-            make_due()
+            schedule(compensation, 0)
             progress()  # query capture
             progress()  # shipping fails; refund has a COMPENSATION reservation
             expect(call("status", compensation), (200, b"COMPENSATING|1|refund"))
@@ -662,8 +762,19 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             expect(call("tick"), (503, b"CAPACITY"))  # Nothing live is due; preserve backpressure and all rows.
             expect(coordinator("SELECT lane FROM ns_serial_saga_pending_capacity ORDER BY lane;"),
                    "COMPENSATION\nNORMAL\nRESULT")
-            schedule(compensation, 2)
             _, peer = boot()
+            schedule(lost_release, 1)
+            expect(request(peer, "/serial/tick", "", token), (200, b"PROGRESSED"))
+            expect(call("status", lost_release), (200, b"COMPENSATED|1|"))
+            expect(call("cancel-status", cancel_release, operator), reply)
+            expect(traffic[("/serial/dispatch", "release")], 1)
+            expect(traffic[("/serial/query", "release")], 1)
+            expect(stock("SELECT count(*) FROM serial_fixture_effect WHERE operation='release';"), "1")
+            expect(coordinator("SELECT lane FROM ns_serial_saga_pending_capacity ORDER BY lane;"),
+                   "COMPENSATION\nNORMAL\nRESULT")
+            expect(call("status", expired), (200, b"WAITING|1|capture"))
+            expect(call("tick"), (503, b"CAPACITY"))
+            schedule(compensation, 2)
             cancel = json.dumps(dict(sagaId=normal, commandId="blocked-cancel", expectedVersion=0, reason="test"))
             checkpoint = (f"SELECT pg_backend_pid() FROM ns_serial_saga WHERE saga_id='{uuid.UUID(normal)}' "
                           "FOR UPDATE;")
@@ -673,7 +784,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                     blocked(1)
                     expect(pending_cancel.result(timeout=6), (503, b"CAPACITY_BUSY"))
                 expect(call("cancel-status", cancel, operator), (404, b"UNKNOWN"))
-                expect(coordinator("SELECT count(*) FROM nd_management_command;"), "0")
+                expect(coordinator("SELECT command_id FROM nd_management_command;"), "cancel-for-query")
                 expect(coordinator("SELECT lane FROM ns_serial_saga_pending_capacity ORDER BY lane;"),
                        "COMPENSATION\nNORMAL\nRESULT")
                 # The other process must progress even while the original checkpoint remains locked.
@@ -685,7 +796,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             expect(call("status", expired), (200, b"COMPENSATING|1|release"))
             expect(coordinator("SELECT lane FROM ns_serial_saga_pending_capacity ORDER BY lane;"), "COMPENSATION\nNORMAL")
             expect(traffic[("/serial/dispatch", "capture")], 1)
-            expect(traffic[("/serial/dispatch", "reserve")], 2)
+            expect(traffic[("/serial/dispatch", "reserve")], 3)
             schedule(compensation, 253_402_300_799_000)
             progress()  # Expired flow releases its own reservation.
             expect(call("status", expired), (200, b"COMPENSATED|1|"))
@@ -695,7 +806,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             expect(call("status", compensation), (200, b"COMPENSATED|1|"))
             expect(traffic[("/serial/query", "refund")], 1)
             expect(traffic[("/serial/dispatch", "refund")], 1)
-            expect(stock("SELECT count(*) FROM serial_fixture_effect WHERE operation='release';"), "2")
+            expect(stock("SELECT count(*) FROM serial_fixture_effect WHERE operation='release';"), "3")
             expect(payment("SELECT count(*) FROM serial_fixture_effect WHERE operation='refund';"), "1")
             expect(coordinator("SELECT lane FROM ns_serial_saga_pending_capacity;"), "NORMAL")
             expect(call("status", normal), (200, b"WAITING|1|reserve"))
@@ -704,10 +815,11 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             expect(json.loads(applied[1])["decision"], "APPLIED")
             expect(call("cancel-status", cancel, operator), applied)
             expect(call("cancel", cancel, operator), applied)
-            expect(coordinator("SELECT count(*) FROM nd_management_command;"), "1")
+            expect(coordinator("SELECT count(*) FROM nd_management_command;"), "2")
             expect(coordinator("SELECT count(*) FROM ns_serial_saga_pending_capacity;"), "0")
             expect(coordinator("SELECT count(*) FROM ns_serial_saga_worker_capacity;"), "0")
-            expect(traffic[("/serial/dispatch", "reserve")], 2)
+            expect(traffic[("/serial/dispatch", "reserve")], 3)
+            print("DC-18 serial Saga recovery PASS: saturated expiry cannot block an original compensation query")
             print("DC-18/DC-42 Saga gate PASS: blocked cancellation rolls back, peer refunds, original command applies once")
             print("DC-18 serial Saga saturation PASS: blocked expiry yields to work that frees recovery capacity")
             return
@@ -1763,6 +1875,7 @@ if __name__ == "__main__":
     run(binary, capacity_pressure=True)
     run(binary, compensation_query_reserve=True)
     run(binary, capacity_expiry=True)
+    run(binary, sustained=True)
     run(binary, result_race="cancel-first")
     run(binary, result_race="callback-first")
     run(binary, backup=True)
