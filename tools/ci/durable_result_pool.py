@@ -1,0 +1,190 @@
+"""DC-18: two Neton Inbox scopes share one PostgreSQL outstanding RESULT permit."""
+
+import argparse
+import hashlib
+import json
+import os
+import secrets
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from queue import Queue
+from unittest.mock import patch
+
+from durable_dc03 import ROOT, _hold_fixture_lock, database, expect, request, start
+from durable_outbox_copy import wait_for
+from saga_forward_cutover import kill
+
+
+def run(binary):
+    with ExitStack() as stack:
+        sender_uri, sender = stack.enter_context(database("outbox"))
+        receiver_uri, receiver = stack.enter_context(database("receiver"))
+        migrations = ROOT / "neton-durable/sql/postgresql"
+        for file in ("V032__async_result_outbox.sql", "V033__async_result_failure.sql", "V037__callback_inbox_trace.sql",
+                     "V044__async_inbox_result_binding.sql", "V045__async_inbox_result_terminal_fence.sql",
+                     "V048__async_result_reservation_capacity.sql", "V057__async_result_outstanding_pool.sql"):
+            receiver((migrations / file).read_text())
+        receiver("""
+            CREATE TABLE receipt_gate(id integer PRIMARY KEY);
+            INSERT INTO receipt_gate VALUES (1);
+            INSERT INTO nd_async_result_pool VALUES ('outcomes',1);
+            INSERT INTO nd_async_result_pool_member VALUES
+              ('dc03','local','orders','ledger','outcomes'),
+              ('dc03-alt','local','orders','ledger','outcomes');
+        """)
+        auth, push_auth = secrets.token_hex(32), secrets.token_hex(32)
+        expiry = int(receiver("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint+600;"))
+        senders, operations, envelopes = {}, {}, {}
+        for namespace in ("dc03", "dc03-alt"):
+            with patch.dict(os.environ, DC03_RESULT_NAMESPACE=namespace,
+                            DC03_RESULT_PEER_LEDGER="http://127.0.0.1:1", DC03_RESULT_PEER_AUDIT="http://127.0.0.1:1",
+                            DC03_RESULT_PUSH_TOKEN_LEDGER=push_auth):
+                _, port = start(stack, binary, "outbox", sender_uri, auth)
+            senders[namespace] = port
+            identity = dict(protocolVersion=1, namespace=namespace, tenant="local", source="orders", target="ledger",
+                            messageId=f"{namespace}-msg", invocationId=f"{namespace}-call",
+                            requestDigest=hashlib.sha256(b"credit:v1:7").hexdigest())
+            status, operation = request(port, "/outbox/results/register", json.dumps(dict(
+                key="pooled-result", retentionUntil=expiry + 600, targets=[dict(identity=identity, acceptUntil=expiry)])), auth)
+            expect(status, 200)
+            operations[namespace] = operation.decode()
+            envelopes[namespace] = dict(identity=identity, amount=7, expiresAt=expiry)
+
+        received = Queue()
+        release_lost_ack = threading.Event()
+        wire_count = 0
+        wire_lock = threading.Lock()
+
+        class Relay(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_POST(self):
+                nonlocal wire_count
+                expect(self.path, "/result")
+                expect(self.headers["Authorization"], "Bearer " + push_auth)
+                raw = self.rfile.read(int(self.headers["Content-Length"]))
+                wire = json.loads(raw)
+                namespace = wire["receipt"]["identity"]["namespace"]
+                status, ack = request(senders[namespace], "/outbox/results/observe", raw, push_auth)
+                expect(status, 200)
+                expect(json.loads(ack), dict(protocolVersion=1, result=wire))
+                with wire_lock:
+                    wire_count += 1
+                    lost = wire_count == 1
+                received.put(raw)
+                if lost:
+                    assert release_lost_ack.wait(10), "the first ACK did not reach its crash barrier"
+                    return
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(ack)))
+                self.end_headers()
+                self.wfile.write(ack)
+
+        relay = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), Relay))
+        thread = threading.Thread(target=relay.serve_forever, daemon=True)
+        thread.start()
+        stack.callback(thread.join, 5)
+        stack.callback(relay.shutdown)
+        stack.callback(release_lost_ack.set)
+
+        def boot(namespace, reserved=True):
+            with patch.dict(os.environ, DC03_RESULT_NAMESPACE=namespace,
+                            DC03_ASYNC_RESULT_URL=f"http://127.0.0.1:{relay.server_port}/result",
+                            DC03_ASYNC_RESULT_TOKEN=push_auth,
+                            DC03_ASYNC_RESULT_OPERATION=operations[namespace],
+                            DC03_ASYNC_RESULT_DEADLINE=str(expiry + 600),
+                            DC03_ASYNC_RESERVE_RESULT="1" if reserved else "0",
+                            **({"DC03_ASYNC_RESULT_POOL": "outcomes"} if reserved else {})):
+                return start(stack, binary, "receiver", receiver_uri, auth, async_inbox=True)
+
+        def accept(namespace, port, message=None):
+            return request(port, "/async/accept", json.dumps(message or envelopes[namespace]), auth)
+
+        def charges():
+            return receiver("SELECT receipt_id FROM nd_async_result_pool_charge ORDER BY receipt_id;")
+
+        def no_acceptance(namespace):
+            expect(receiver("SELECT count(*) FROM nd_async_inbox WHERE namespace=:'ns';", ns=namespace), "0")
+            expect(receiver("SELECT count(*) FROM nd_async_result_outbox WHERE namespace=:'ns';", ns=namespace), "0")
+
+        paused = (503, b"RESULT_CAPACITY")
+        legacy, legacy_port = boot("dc03", reserved=False)
+        expect(accept("dc03", legacy_port), paused)
+        no_acceptance("dc03")
+        expect(charges(), "")
+        kill(legacy)
+        workers = {namespace: boot(namespace) for namespace in operations}
+        barrier = threading.Barrier(2, timeout=5)
+        with _hold_fixture_lock(receiver, "SELECT pg_backend_pid() FROM ledger FOR UPDATE;",
+                                "hold both business workers until the winning alias is inspected"):
+            def race(namespace):
+                barrier.wait()
+                return accept(namespace, workers[namespace][1])
+
+            with ThreadPoolExecutor(max_workers=2) as workers_pool:
+                replies = dict(zip(operations, workers_pool.map(race, operations)))
+            expect(sorted(result[0] for result in replies.values()), [202, 503])
+            winner = next(ns for ns, reply in replies.items() if reply[0] == 202)
+            loser = next(ns for ns in operations if ns != winner)
+            expect(replies[loser], paused)
+            winner_receipt = json.loads(replies[winner][1])["receiptId"]
+            expect(charges(), winner_receipt)
+            no_acceptance(loser)
+            alias = dict(envelopes[winner], identity=dict(envelopes[winner]["identity"], messageId="winning-alias"))
+            status, accepted = accept(winner, workers[winner][1], alias)
+            expect(status, 202)
+            alias_receipt = json.loads(accepted)["receiptId"]
+            assert alias_receipt != winner_receipt
+            expect(receiver("""
+                SELECT canonical_message_id FROM nd_async_inbox WHERE receipt_id=:'receipt';
+            """, receipt=alias_receipt), envelopes[winner]["identity"]["messageId"])
+            expect(accept(winner, workers[winner][1], alias), (status, accepted))
+            expect(accept(winner, workers[winner][1]), replies[winner])
+            expect(charges(), winner_receipt)
+            expect(receiver("SELECT balance,applies FROM ledger;"), "0|0")
+
+        first = received.get(timeout=10)
+        expect(json.loads(first)["receipt"]["receiptId"], winner_receipt)
+        expect(charges(), winner_receipt)
+        expect(sender("SELECT count(*) FROM nd_remote_result;"), "1")
+        kill(workers[winner][0])
+        release_lost_ack.set()
+        expect(accept(loser, workers[loser][1]), paused)
+        no_acceptance(loser)
+        expect(charges(), winner_receipt)
+        receiver("UPDATE nd_async_result_outbox SET lease_until=clock_timestamp()-interval '1 second' WHERE receipt_id=:'id';",
+                 id=winner_receipt)
+        with _hold_fixture_lock(receiver, """
+            SELECT pg_backend_pid() FROM pg_advisory_xact_lock(
+              hashtextextended(jsonb_build_array('neton-result-pool-v1','outcomes')::text,0));
+        """.strip(), "admission lock must not block original RESULT settlement"):
+            _, restarted = boot(winner)
+            expect(received.get(timeout=10), first)
+            wait_for(charges, lambda result: result == "", "same RESULT ACK releases the one durable charge")
+        expect(request(restarted, "/async/result", json.dumps(envelopes[winner]), auth)[0], 200)
+        def retry_original():
+            reply = accept(loser, workers[loser][1])
+            if reply[0] != 202:
+                expect(reply, paused)
+                no_acceptance(loser)
+            return reply
+
+        _, accepted = wait_for(retry_original, lambda reply: reply[0] == 202,
+                               "the original rejected key acquires the freed permit")
+        loser_receipt = json.loads(accepted)["receiptId"]
+        expect(json.loads(received.get(timeout=10))["receipt"]["receiptId"], loser_receipt)
+        wait_for(charges, lambda result: result == "", "second original RESULT confirms")
+        expect(receiver("SELECT balance,applies FROM ledger;"), "14|2")
+        expect(sender("SELECT count(*) FROM nd_remote_result;"), "2")
+        expect(receiver("SELECT count(*) FROM nd_async_result_outbox WHERE state='CONFIRMED';"), "2")
+        print("DC-18 shared RESULT pool PASS: two scopes, legacy refusal, one charge through restart and original-key recovery")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    run(parser.parse_args().binary.resolve(strict=True))

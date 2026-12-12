@@ -104,13 +104,21 @@ class AsyncInbox(private val db: DbContext, private val scope: InboxScope,
         val traceColumns = if (trace == null) "" else ",receiver_trace_id,receiver_parent_span_id"
         val traceValues = if (trace == null) "" else ",:trace,:parent"
         val traceArgs = if (trace == null) emptyMap() else mapOf("trace" to trace.traceId, "parent" to trace.parentSpanId)
-        return db.inboxTransaction(scope, InboxProfile.ASYNC) {
+        val pooledSink = reservedSink?.takeIf { it.poolId != null }
+        val bindingColumns = if (pooledSink != null) ",result_operation_id,result_send_until" else ""
+        val bindingValues = if (pooledSink != null) ",CAST(CAST(:operation AS text) AS uuid),:result_deadline" else ""
+        // A reconfigured sink must not reject an existing key or alias before conflict lookup.
+        val bindingDeadline = if (pooledSink != null) "AND :deadline<=:result_deadline" else ""
+        val bindingArgs = pooledSink?.initialBinding().orEmpty()
+        return resultPoolAdmission { db.inboxTransaction(scope, InboxProfile.ASYNC) {
+            pooledSink?.requirePool(this)
             val inserted = fetchAll("""
-                INSERT INTO nd_async_inbox(namespace,tenant,source_id,target_id,message_id,invocation_id,digest,accept_until,payload$traceColumns)
-                SELECT :ns,:tenant,:src,:dst,:msg,:inv,:digest,:deadline,:payload$traceValues
-                WHERE :deadline > extract(epoch FROM clock_timestamp()) ON CONFLICT DO NOTHING
+                INSERT INTO nd_async_inbox(namespace,tenant,source_id,target_id,message_id,invocation_id,digest,accept_until,
+                    payload$traceColumns$bindingColumns)
+                SELECT :ns,:tenant,:src,:dst,:msg,:inv,:digest,:deadline,:payload$traceValues$bindingValues
+                WHERE :deadline > extract(epoch FROM clock_timestamp()) $bindingDeadline ON CONFLICT DO NOTHING
                 RETURNING accept_until>extract(epoch FROM clock_timestamp()) AS in_window,receipt_id::text AS rid
-            """.trimIndent(), params + traceArgs).singleOrNull()
+            """.trimIndent(), params + traceArgs + bindingArgs).singleOrNull()
             // The row can wait in INSERT after the input filter has already passed.
             if (inserted?.boolean("in_window") == false) throw DeliveryExpired()
             if (inserted != null) {
@@ -135,7 +143,7 @@ class AsyncInbox(private val db: DbContext, private val scope: InboxScope,
             }
             if (row.string("payload") != canonicalPayload) throw DeliveryConflict()
             row.receipt(id, acceptUntil)
-        }
+        } }
     }
 
     suspend fun lookup(id: DeliveryIdentity, acceptUntil: Long): AsyncInboxReceipt? = lookupAt(id, acceptUntil, null)

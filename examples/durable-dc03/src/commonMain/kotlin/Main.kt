@@ -53,9 +53,10 @@ private suspend fun HttpContext.recoveryQueuePaused(error: CheckoutRecoveryQueue
     response.text("RECOVERY_QUEUE_PAUSED:${error.reason.name}")
 }
 
-private suspend fun validateCredit(db: DbContext, msg: Credit, target: String, tenant: String = "local") {
+private suspend fun validateCredit(db: DbContext, msg: Credit, target: String, tenant: String = "local",
+    namespace: String = "dc03") {
     val id = msg.identity
-    require(id.namespace == "dc03" && id.tenant == tenant && id.source == "orders" && id.target == target)
+    require(id.namespace == namespace && id.tenant == tenant && id.source == "orders" && id.target == target)
     require(msg.amount in 1..1000)
     val digest = db.fetchAll("SELECT encode(sha256(convert_to(:canonical, 'UTF8')), 'hex') AS digest",
         mapOf("canonical" to msg.canonicalPayload())).single().string("digest")
@@ -205,12 +206,14 @@ fun main(args: Array<String>) {
     val resultProofUrl = getEnv("DC03_ASYNC_RESULT_PROOF_URL")
     val callbackCommand = getEnv("DC03_CALLBACK_COMMAND") == "1"
     val reserveAsyncResult = getEnv("DC03_ASYNC_RESERVE_RESULT") == "1"
+    val asyncResultPool = getEnv("DC03_ASYNC_RESULT_POOL")
     val traceResult = (callbackCommand || reserveAsyncResult) && getEnv("DC03_RECEIVER_RESULT_TRACE") == "1"
     val client = if (role != "receiver" || resultUrl != null) HttpClient.create {
         if (resultUrl != null) getEnv("DC03_RESULT_HTTP_TIMEOUT_MS")?.toLong()?.let { requestMillis = it }
     } else null
     val auto = getEnv("DC03_SAGA_AUTO") == "1"
-    val resultScope = resultUrl?.let { InboxScope("dc03", "local", "orders", env("TARGET")) }
+    val asyncNamespace = getEnv("DC03_RESULT_NAMESPACE") ?: "dc03"
+    val resultScope = resultUrl?.let { InboxScope(asyncNamespace, "local", "orders", env("TARGET")) }
     val resultQueue = resultScope?.takeUnless { callbackCommand }?.let { PostgresResultOutbox(db, it) }
     val resultStatusAuth = getEnv("DC03_ASYNC_RESULT_STATUS_TOKEN")?.let { "Bearer $it" }
     val resultPolicyAuth = getEnv("DC03_RESULT_POLICY_TOKEN")?.let { "Bearer $it" }
@@ -260,7 +263,8 @@ fun main(args: Array<String>) {
         val sink = if (resultQueue != null) {
             val operation = env("ASYNC_RESULT_OPERATION")
             val deadline = env("ASYNC_RESULT_DEADLINE").toLong()
-            if (reserveAsyncResult) resultQueue.reservedTerminalSink(operation, deadline)
+            if (asyncResultPool != null) resultQueue.pooledTerminalSink(operation, deadline, asyncResultPool)
+            else if (reserveAsyncResult) resultQueue.reservedTerminalSink(operation, deadline)
             else AsyncInboxTerminalSink { transaction, receipt ->
                 resultQueue.enqueue(transaction, SenderResultPush(operation, receipt), deadline)
             }
@@ -269,7 +273,7 @@ fun main(args: Array<String>) {
                 INSERT INTO fixture_result_intent(receipt_id,receipt) VALUES (CAST(:id AS uuid),CAST(:receipt AS jsonb))
             """.trimIndent(), mapOf("id" to receipt.receiptId, "receipt" to Json.encodeToString(receipt))) == 1L)
         } else null
-        AsyncInbox(db, InboxScope("dc03", "local", "orders", env("TARGET")), sink)
+        AsyncInbox(db, InboxScope(asyncNamespace, "local", "orders", env("TARGET")), sink)
     } else null
     require(resultQueue == null || async != null)
     val receiptTenant = getEnv("DC03_RECEIPT_TENANT")
@@ -407,7 +411,7 @@ fun main(args: Array<String>) {
                         ctx.response.text("unauthorized")
                     } else try {
                         val msg = Json.decodeFromString<Credit>(ctx.request.text())
-                        validateCredit(db, msg, env("TARGET"))
+                        validateCredit(db, msg, env("TARGET"), namespace = asyncNamespace)
                         val receipt = if (operation == "accept")
                             async.accept(msg.identity, msg.expiresAt, msg.canonicalPayload())
                         else async.lookup(msg.identity, msg.expiresAt)

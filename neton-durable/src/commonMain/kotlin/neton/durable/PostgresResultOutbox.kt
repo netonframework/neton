@@ -8,6 +8,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import neton.core.annotations.InternalNetonApi
 import neton.database.adapter.sqlx.isPostgresLockUnavailable
+import neton.database.adapter.sqlx.isPostgresResultPoolRejected
 import neton.database.api.DbContext
 import neton.database.api.Row
 import neton.database.sql.PostgresDialect
@@ -16,6 +17,14 @@ import kotlin.time.TimeSource
 
 /** Admission is paused. Roll back the owner transaction; do not acknowledge a terminal. */
 class ResultOutboxUnavailable : IllegalStateException("Durable RESULT queue unavailable")
+
+@OptIn(InternalNetonApi::class)
+internal suspend fun <T> resultPoolAdmission(block: suspend () -> T): T = try {
+    block()
+} catch (failure: Exception) {
+    if (failure.isPostgresResultPoolRejected()) throw ResultOutboxUnavailable()
+    throw failure
+}
 
 @Serializable
 enum class ResultDeliveryState { PENDING, LEASED, CONFIRMED, NEEDS_ATTENTION }
@@ -65,14 +74,42 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
      * Drain legacy pending work before enabling this sink; unbound receipts cannot be implicitly rebound.
      */
     fun reservedTerminalSink(operationId: String, sendUntil: Long): AsyncInboxTerminalSink =
-        ReservedTerminalSink(operationId, sendUntil)
+        ReservedTerminalSink(operationId, sendUntil, null)
+
+    /**
+     * Same bound RESULT contract, with a V057 charge across the configured writer-local pool.
+     * The host supplies a deployment-pinned [poolId]; callers cannot select a pool per request.
+     * Provision this scope before accepting new keys. Confirmation releases the outstanding charge,
+     * not the retained RESULT row or the original Inbox identity.
+     */
+    fun pooledTerminalSink(operationId: String, sendUntil: Long, poolId: String): AsyncInboxTerminalSink {
+        require(poolId.isNotBlank() && '\u0000' !in poolId &&
+            poolId.encodeToByteArray(throwOnInvalidSequence = true).size <= 128)
+        return ReservedTerminalSink(operationId, sendUntil, poolId)
+    }
 
     internal inner class ReservedTerminalSink(private val operationId: String,
-        private val sendUntil: Long) : AsyncInboxTerminalSink {
+        private val sendUntil: Long, val poolId: String?) : AsyncInboxTerminalSink {
         init { require(outboxUuid.matches(operationId) && sendUntil in 1..253_402_300_799L) }
 
         fun requireOwner(ownerDb: DbContext, ownerScope: InboxScope) {
             require(ownerDb === db && ownerScope == scope) { "RESULT sink must share its Inbox database and scope" }
+        }
+
+        fun initialBinding(): Map<String, Any> = mapOf("operation" to operationId, "result_deadline" to sendUntil)
+
+        suspend fun requirePool(transaction: DbContext) {
+            check(transaction === db)
+            if (!transaction.fetchAll("""
+                SELECT to_regclass('public.nd_async_result_pool_member') IS NOT NULL
+                    AND to_regclass('public.nd_async_result_pool_charge') IS NOT NULL
+                    AND EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid=to_regclass('public.nd_async_inbox')
+                        AND tgname='nd_async_inbox_pool_accept' AND tgenabled IN ('O','A') AND tgtype=5
+                        AND NOT tgisinternal AND tgqual IS NULL
+                        AND tgfoid=to_regprocedure('public.nd_async_inbox_pool_accept()')) AS installed
+            """.trimIndent()).single().boolean("installed") || !transaction.fetchAll("""
+                SELECT 1 FROM public.nd_async_result_pool_member WHERE $inboxWhere AND pool_id=:pool
+            """.trimIndent(), args + ("pool" to checkNotNull(poolId))).any()) throw ResultOutboxUnavailable()
         }
 
         suspend fun reserve(transaction: DbContext, receiptId: String, acceptUntil: Long) {
@@ -80,6 +117,7 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
             if (!transaction.fetchAll("SELECT $resultReservationFence AS installed").single().boolean("installed"))
                 throw ResultOutboxUnavailable()
             reserveAccepted(transaction, acceptUntil)
+            if (poolId != null) return // The first INSERT bound the operation and charged the pool.
             check(transaction.execute("""
                 UPDATE nd_async_inbox SET result_operation_id=CAST(:operation AS uuid),result_send_until=:deadline
                 WHERE $inboxWhere AND receipt_id=CAST(:receipt AS uuid) AND result_operation_id IS NULL
@@ -126,12 +164,12 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
             receipt.state != AsyncInboxState.RECEIVED && receipt.matchesAsyncInboxResult(id) &&
             sendUntil in 1..253_402_300_799L)
         db.awaitEnqueueGate()
-        val inserted = db.execute("""
+        val inserted = resultPoolAdmission { db.execute("""
             INSERT INTO nd_async_result_outbox(receipt_id,namespace,tenant,source_id,target_id,wire,send_until)
             SELECT CAST(:receipt AS uuid),:ns,:tenant,:src,:dst,:wire,:deadline
             WHERE (SELECT count(*) FROM nd_async_result_outbox WHERE $inboxWhere) < $resultQueueLimit
               AND (SELECT count(*) FROM nd_async_result_outbox WHERE $inboxWhere AND state<>'CONFIRMED') < $resultOutstandingLimit
-        """.trimIndent(), args + mapOf("receipt" to receipt.receiptId, "wire" to Json.encodeToString(push), "deadline" to sendUntil))
+        """.trimIndent(), args + mapOf("receipt" to receipt.receiptId, "wire" to Json.encodeToString(push), "deadline" to sendUntil)) }
         if (inserted != 1L) throw ResultOutboxUnavailable()
     }
 
