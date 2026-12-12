@@ -80,10 +80,26 @@ class PostgresRecoveryQueueGate(private val scope: String, private val physical:
      */
     suspend fun checkAdmission(tx: DbContext, lanes: List<RecoveryQueueLane>,
         pending: suspend DbContext.(limit: Int) -> RecoveryQueueUsage): RecoveryQueueDenial? {
-        val first = lanes.firstOrNull() ?: return null
+        if (lanes.isEmpty()) return null
+        return admitAndWrite(tx, lanes, pending) {}
+    }
+
+    /**
+     * Count and insert a nonempty pending batch under the same bounded lock wait.
+     * [write] runs once on admission, never on denial. Use only local queue SQL and
+     * propagate failures out of the owner transaction; the gate lasts until commit.
+     */
+    suspend fun admitAndWrite(tx: DbContext, lanes: List<RecoveryQueueLane>,
+        pending: suspend DbContext.(limit: Int) -> RecoveryQueueUsage,
+        write: suspend DbContext.() -> Unit): RecoveryQueueDenial? {
+        val first = lanes.first()
         return withBoundedLockWait(tx) {
             if (!bindProfile()) RecoveryQueueDenial(first, RecoveryQueuePause.PROFILE_MISMATCH)
-            else profile.checkBatch(lanes, pending(physical))
+            else {
+                val denial = profile.checkBatch(lanes, pending(physical))
+                if (denial == null) write()
+                denial
+            }
         }
     }
 

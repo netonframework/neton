@@ -51,6 +51,7 @@ import neton.saga.SerialSagaMigrationEndpoint
 import neton.saga.SerialSagaMigrationPlan
 import neton.saga.SerialSagaReservation
 import neton.saga.SerialSagaRetirement
+import neton.saga.RecoveryQueueGateBusy
 import neton.saga.SerialSagaCapacity
 import neton.saga.SerialSagaCapacityLimits
 import neton.saga.SerialSagaDefinition
@@ -304,6 +305,9 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
                     println("SERIAL_SAGA_STORAGE_PAUSED reason=DISK_FULL")
                     ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
                     return@post ctx.response.text("STORAGE_PAUSED:DISK_FULL")
+                } catch (_: RecoveryQueueGateBusy) {
+                    ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                    return@post ctx.response.text("CAPACITY_BUSY")
                 } catch (_: SerialSagaPendingCapacityPaused) {
                     ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
                     return@post ctx.response.text("CAPACITY")

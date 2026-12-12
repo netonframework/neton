@@ -222,6 +222,28 @@ def run(binary):
         expect(pending(), "0")
         print("DC-18 pending count lock PASS: bounded pause releases admission gate; original key recovers once")
 
+        insert_key = "dc18-insert-lock"
+        before_insert = coordinator("SELECT count(*) FROM saga_state;")
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            # EXCLUSIVE permits the capacity SELECT but holds the subsequent INSERT.
+            with hold_table(coordinator, "saga_queue") as blocked:
+                attempt = executor.submit(call, "start", f"{insert_key}|1|{expiry}", instance=other_port)
+                blocked(1)
+                expect(attempt.result(timeout=6), (503, b"RECOVERY_QUEUE_PAUSED:GATE_BUSY"))
+                expect(call("start-status", insert_key)[0], 404)
+                expect(coordinator("SELECT count(*) FROM saga_state;"), before_insert)
+                expect(pending(), "0")
+                expect(coordinator("""
+                    SELECT pg_try_advisory_xact_lock(hashtextextended('neton-saga:recovery-queue:dc03:checkout',0));
+                """), "t")
+        recovered = begin(insert_key)
+        expect(begin(insert_key), recovered)
+        expect(pending(), "1")
+        send(f"{recovered}:reserve:command")
+        expect(stock("SELECT count(*) FROM reservation WHERE saga_id=:'id';", id=recovered), "1")
+        expect(pending(), "0")
+        print("DC-18 queue write lock PASS: admitted insert rolls back and original key recovers once")
+
         coordinator("""
             CREATE SEQUENCE fixture_dispatch_attempt;
             CREATE FUNCTION fixture_fail_first_dispatch() RETURNS trigger LANGUAGE plpgsql AS $$

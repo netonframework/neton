@@ -109,10 +109,11 @@ internal class HttpSaga(private val db: DbContext, private val role: String, pri
         )
     """.trimIndent()
 
-    private suspend fun DbContext.reserveQueueSlots(lanes: List<RecoveryQueueLane>) {
-        if (lanes.isEmpty()) return
+    private suspend fun DbContext.writeQueue(lanes: List<RecoveryQueueLane>, write: suspend DbContext.() -> Unit) {
+        // A historical snapshot may contain only settled rows and still needs restoring.
+        if (lanes.isEmpty()) return write()
         val denial = try {
-            queueGate.checkAdmission(this, lanes) { bound ->
+            queueGate.admitAndWrite(this, lanes, { bound ->
                 val counts = IntArray(RecoveryQueueLane.entries.size)
                 fetchAll("""
                     SELECT lane,CAST(count(*) AS integer) AS used
@@ -123,7 +124,7 @@ internal class HttpSaga(private val db: DbContext, private val role: String, pri
                 }
                 RecoveryQueueUsage(counts[RecoveryQueueLane.NORMAL.ordinal], counts[RecoveryQueueLane.COMPENSATION.ordinal],
                     counts[RecoveryQueueLane.RESULT.ordinal])
-            }
+            }, write)
         } catch (_: RecoveryQueueGateBusy) {
             throw CheckoutRecoveryQueueUnavailable(RecoveryQueuePause.GATE_BUSY, lanes.first())
         }
@@ -307,9 +308,10 @@ internal class HttpSaga(private val db: DbContext, private val role: String, pri
     """.trimIndent()
 
     private suspend fun DbContext.enqueue(message: SagaWire) {
-        reserveQueueSlots(listOf(queueLane(message.identity.messageId)))
-        check(execute("INSERT INTO saga_queue(message_id,wire) VALUES(:id,:wire)",
-            mapOf("id" to message.identity.messageId, "wire" to Json.encodeToString(message))) == 1L)
+        writeQueue(listOf(queueLane(message.identity.messageId))) {
+            check(execute("INSERT INTO saga_queue(message_id,wire) VALUES(:id,:wire)",
+                mapOf("id" to message.identity.messageId, "wire" to Json.encodeToString(message))) == 1L)
+        }
     }
 
     private suspend fun DbContext.registerCheckout(saga: String) {
@@ -464,8 +466,9 @@ internal class HttpSaga(private val db: DbContext, private val role: String, pri
                 }
                 if (row["receipt"] == JsonNull && !resolved) queueLane(id) else null
             }
-            reserveQueueSlots(pendingLanes)
-            CheckoutSnapshotRows.OUTBOX.restore(this, saga, snapshot.outbox)
+            writeQueue(pendingLanes) {
+                CheckoutSnapshotRows.OUTBOX.restore(this, saga, snapshot.outbox)
+            }
             CheckoutSnapshotRows.INBOX.restore(this, saga, snapshot.inbox)
             CheckoutForwardTimers.restore(this, saga, CheckoutForwardTimers.Snapshot(snapshot.timerOwners, snapshot.timers))
             CheckoutSnapshotRows.PROBES.restore(this, saga, snapshot.probes)

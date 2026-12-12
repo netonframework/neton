@@ -633,7 +633,21 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             expect(coordinator("SELECT lane FROM ns_serial_saga_pending_capacity ORDER BY lane;"),
                    "COMPENSATION\nNORMAL\nRESULT")
             schedule(compensation, 2)
-            progress()  # The blocked expiry must not stop the refund from draining its pending slot.
+            _, peer = boot()
+            cancel = json.dumps(dict(sagaId=normal, commandId="blocked-cancel", expectedVersion=0, reason="test"))
+            checkpoint = (f"SELECT pg_backend_pid() FROM ns_serial_saga WHERE saga_id='{uuid.UUID(normal)}' "
+                          "FOR UPDATE;")
+            with _hold_fixture_lock(coordinator, checkpoint, "normal checkpoint under capacity gate") as blocked:
+                with ThreadPoolExecutor(1) as pool:
+                    pending_cancel = pool.submit(call, "cancel", cancel, operator)
+                    blocked(1)
+                    expect(pending_cancel.result(timeout=6), (503, b"CAPACITY_BUSY"))
+                expect(call("cancel-status", cancel, operator), (404, b"UNKNOWN"))
+                expect(coordinator("SELECT count(*) FROM nd_management_command;"), "0")
+                expect(coordinator("SELECT lane FROM ns_serial_saga_pending_capacity ORDER BY lane;"),
+                       "COMPENSATION\nNORMAL\nRESULT")
+                # The other process must progress even while the original checkpoint remains locked.
+                expect(request(peer, "/serial/tick", "", token), (200, b"PROGRESSED"))
             expect(traffic[("/serial/dispatch", "refund")], 1)
             expect(call("status", expired), (200, b"WAITING|1|capture"))
             expect(coordinator("SELECT lane FROM ns_serial_saga_pending_capacity ORDER BY lane;"), "NORMAL\nRESULT")
@@ -655,6 +669,16 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             expect(payment("SELECT count(*) FROM serial_fixture_effect WHERE operation='refund';"), "1")
             expect(coordinator("SELECT lane FROM ns_serial_saga_pending_capacity;"), "NORMAL")
             expect(call("status", normal), (200, b"WAITING|1|reserve"))
+            applied = request(peer, "/serial/cancel", cancel, operator)
+            expect(applied[0], 200)
+            expect(json.loads(applied[1])["decision"], "APPLIED")
+            expect(call("cancel-status", cancel, operator), applied)
+            expect(call("cancel", cancel, operator), applied)
+            expect(coordinator("SELECT count(*) FROM nd_management_command;"), "1")
+            expect(coordinator("SELECT count(*) FROM ns_serial_saga_pending_capacity;"), "0")
+            expect(coordinator("SELECT count(*) FROM ns_serial_saga_worker_capacity;"), "0")
+            expect(traffic[("/serial/dispatch", "reserve")], 2)
+            print("DC-18/DC-42 Saga gate PASS: blocked cancellation rolls back, peer refunds, original command applies once")
             print("DC-18 serial Saga saturation PASS: blocked expiry yields to work that frees recovery capacity")
             return
 

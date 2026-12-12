@@ -3,6 +3,7 @@ package neton.saga
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlin.coroutines.cancellation.CancellationException
 import neton.core.annotations.InternalNetonApi
 import neton.database.adapter.sqlx.isPostgresLockUnavailable
 import neton.database.api.DbContext
@@ -48,10 +49,10 @@ class SerialSagaCapacity(
 
     /**
      * Enter an existing READ COMMITTED write transaction before taking any Saga locks. The
-     * database lock lasts through its commit/rollback. Never perform external I/O under it.
+     * database lock and local wait caps last through commit/rollback. Never perform external I/O under it.
      * Let gate failures and pending denials escape the transaction before retrying.
      */
-    @OptIn(DbTransactionBridgeApi::class)
+    @OptIn(DbTransactionBridgeApi::class, InternalNetonApi::class)
     suspend fun <T> withGate(tx: DbContext, block: suspend Gate.() -> T): T {
         val context = currentCoroutineContext()
         context.ensureActive()
@@ -60,6 +61,12 @@ class SerialSagaCapacity(
         val gate = Gate(tx, identity, context[Job])
         return try {
             gate.block()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            context.ensureActive()
+            if (failure.isPostgresLockUnavailable()) throw RecoveryQueueGateBusy(failure)
+            throw failure
         } finally {
             gate.close()
         }
@@ -170,12 +177,10 @@ class SerialSagaCapacity(
     @OptIn(InternalNetonApi::class)
     private suspend fun bind(tx: DbContext) {
         check(tx.dialect is PostgresDialect && tx.inTransaction())
-        val timing = tx.fetchAll("""
-            SELECT setting AS previous, current_setting('transaction_isolation') AS level,
-                   CASE WHEN setting::integer NOT BETWEEN 1 AND 2000 THEN set_config('lock_timeout','2s',true) END AS capped
-            FROM pg_settings WHERE name='lock_timeout'
-        """.trimIndent()).single()
-        check(timing.string("level") == "read committed") { "Serial Saga capacity requires READ COMMITTED" }
+        // Restoring an unlimited timeout after admission lets a blocked checkpoint starve the entire pool.
+        tx.limitSerialSagaWaits(2000, 10000)
+        check(tx.fetchAll("SELECT current_setting('transaction_isolation') AS level").single()
+            .string("level") == "read committed") { "Serial Saga capacity requires READ COMMITTED" }
         try {
             tx.fetchAll("""
                 SELECT pg_advisory_xact_lock(hashtextextended('neton-saga:serial-capacity:'||:scope,0))::text AS locked
@@ -201,9 +206,6 @@ class SerialSagaCapacity(
         } catch (failure: Exception) {
             if (failure.isPostgresLockUnavailable()) throw RecoveryQueueGateBusy(failure)
             throw failure
-        }
-        if (timing.stringOrNull("capped") != null) {
-            tx.fetchAll("SELECT set_config('lock_timeout',:previous,true)", mapOf("previous" to timing.string("previous")))
         }
     }
 
