@@ -21,6 +21,18 @@ original capacity, all members and receipt-keyed charges, opens all Inbox
 fences and commits the activation receipt. Recover a lost activation response
 with `activation` or the same `activate` request on the original target.
 
+Use `ResultPoolMigration.retire` with a trusted lookup of the target's
+`ResultPoolMigration.reservation`, not a plan-only `MigrationBatches.retire`.
+The standby takes the exclusive migration gate, checks the current verified
+version and recomputes each scope manifest and required charge set. The source
+then rechecks the frozen roster, limits, manifests and actual charges under
+its own gate before recording retirement. No network call holds either gate.
+A busy gate, stale verification or changed snapshot is not authorization to
+retire. Keep both writers closed, investigate the discrepancy and retry the
+original plan. If the retirement response was lost, the original receipt can
+still be read after activation without requesting a new standby reservation.
+This preflight does not replace the target's activation checks.
+
 For a coordinated move, include the entire pool as one group member with
 the final manifest version and source snapshot digest. Pin the complete
 group digest before `bindGroupedTarget` and pass it unchanged to `copy`,

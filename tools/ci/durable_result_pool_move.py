@@ -99,6 +99,7 @@ def run(binary, successor=False):
 
         def boot(db, ns):
             with patch.dict(os.environ, DC03_RESULT_NAMESPACE=ns, DC03_RESULT_HTTP_TIMEOUT_MS="45000",
+                            DC03_RESULT_SCAN_GATE="1",
                             DC03_ASYNC_RESULT_URL=f"http://127.0.0.1:{relay.server_port}/result",
                             DC03_ASYNC_RESULT_TOKEN=push_auth, DC03_ASYNC_RESULT_OPERATION=operations[ns],
                             DC03_ASYNC_RESULT_DEADLINE=str(expiry + 600), DC03_ASYNC_RESULT_POOL="outcomes"):
@@ -127,16 +128,20 @@ def run(binary, successor=False):
         move = dict(poolId="outcomes", outstandingLimit=2, scopes=list(scopes.values()), offerId=str(uuid.uuid4()),
                     migration="pooled-result-http", sourceResource="result-pool-source", sourceEpoch=1,
                     targetResource="result-pool-target", targetEpoch=2, targetIncarnation="8ccaab66-2096-4d8b-9e70-e4116257b588")
-        old_a, old_a_port = boot(source_uri, a)
-        result_a = accept(old_a_port, a)
-        expect(result_a[0], 202)
-        receipt_a = json.loads(result_a[1])["receiptId"]
+        gate = "SELECT pg_backend_pid() FROM receipt_gate WHERE id=1 FOR UPDATE;"
+        with _hold_fixture_lock(source, gate, "first admission before either worker scans") as waiting:
+            old_a, old_a_port = boot(source_uri, a)
+            waiting(2)
+            result_a = accept(old_a_port, a)
+            expect(result_a[0], 202)
+            receipt_a = json.loads(result_a[1])["receiptId"]
         ns, first_wire = observed.get(timeout=12)
         expect(ns, a)
         expect(json.loads(first_wire)["receipt"]["receiptId"], receipt_a)
         expect(source("SELECT balance,applies FROM ledger;"), "7|1")
-        old_b, old_b_port = boot(source_uri, b)
-        with _hold_fixture_lock(source, "SELECT pg_backend_pid() FROM ledger FOR UPDATE;", "hold the second business effect"):
+        with _hold_fixture_lock(source, gate, "stop B after admission and before business SQL") as waiting:
+            old_b, old_b_port = boot(source_uri, b)
+            waiting(2)
             result_b = accept(old_b_port, b)
             expect(result_b[0], 202)
             receipt_b = json.loads(result_b[1])["receiptId"]
@@ -169,7 +174,32 @@ def run(binary, successor=False):
         lookup = dict(bindings, scope=scopes[a], receipt=receipt_a)
         expect(ok("lookup", lookup), b"UNKNOWN")
         expect(call("open", bindings), (409, b"REFUSED"))
-        ok("retire", bindings)
+        def refused_retirement(db, operation="retire"):
+            expect(call(operation, bindings), (409, b"REFUSED"))
+            expect(db("SELECT phase FROM nd_migration_control WHERE resource_id=:'id';",
+                      id=bindings["plan"]["cutover"]["sourceResource"]), "FROZEN")
+            expect(db("SELECT count(*) FROM nd_migration_retirement;"), "0")
+            expect(charges(db), original_charges)
+
+        target("UPDATE nd_migration_control SET verified_version=NULL,verified_digest=NULL;")
+        refused_retirement(source)
+        expect(int(ok("copy", dict(plan=plan))), version)
+        refused_retirement(source, "retire-plan-only")
+        with _hold_fixture_lock(target, "SELECT pg_backend_pid() FROM pg_advisory_xact_lock_shared("
+                                "hashtextextended('neton-durable:result-pool-target',0));", "pool target gate"):
+            refused_retirement(source)
+        for db in (target, source):
+            # Simulate archive drift after verification without changing the checkpoint.
+            for root in ("repeat('c',32)", "NULL"):
+                db(f"""
+                    ALTER TABLE nd_async_inbox DISABLE TRIGGER nd_guard_result_pool_move_async;
+                    UPDATE nd_async_inbox SET receiver_trace_id={root},
+                        receiver_parent_span_id=left({root},16) WHERE receipt_id=:'id';
+                    ALTER TABLE nd_async_inbox ENABLE TRIGGER nd_guard_result_pool_move_async;
+                """, id=receipt_b)
+                if root != "NULL":
+                    refused_retirement(source)
+        retired = ok("retire", bindings)
         expect(ok("lookup", lookup), b"UNKNOWN")
         expect(target("SELECT count(*) FROM nd_inbox_cutover WHERE opened;"), "0")
         expect(charges(target), [])
@@ -192,6 +222,8 @@ def run(binary, successor=False):
         committed = ok("activation", bindings)
         assert committed != b"UNKNOWN"
         expect(ok("open", bindings), committed)
+        expect(ok("retire", bindings), retired)
+        print("DC-18/DC-40 RESULT retirement PASS: both snapshots, verification, gate and typed reservation required")
         expect(ok("lookup", lookup), b"PENDING")
         expect(ok("lookup", dict(lookup, group="0" * 64)), b"UNKNOWN")
         expect(charges(target), original_charges)
@@ -247,6 +279,7 @@ def run(binary, successor=False):
             bindings = dict(plan=next_plan, version=next_version)
             lookup = dict(bindings, scope=scopes[a], receipt=receipt_a)
             expect(call("open", bindings), (409, b"REFUSED"))
+            refused_retirement(middle, "retire-plan-only")
             ok("retire", bindings)
             active = ok("open", bindings)
             expect(ok("activation", bindings), active)
@@ -254,11 +287,14 @@ def run(binary, successor=False):
             expect(charges(third), original_charges)
             expect(middle("SELECT balance,applies FROM ledger;"), "0|0")
             target_uri, target = third_uri, third
-        _, new_a = boot(target_uri, a)
-        _, new_b = boot(target_uri, b)
-        pending = dict(envelopes[a], identity=dict(envelopes[a]["identity"], messageId="new", invocationId="new"))
-        expect(accept(new_a, a, envelope=pending), (503, b"RESULT_CAPACITY"))
-        expect(json.loads(accept(new_b, b)[1])["receiptId"], receipt_b)
+        with _hold_fixture_lock(target, gate, "check transferred reservations before any claims") as waiting:
+            _, new_a = boot(target_uri, a)
+            _, new_b = boot(target_uri, b)
+            waiting(4)
+            pending = dict(envelopes[a], identity=dict(envelopes[a]["identity"], messageId="new", invocationId="new"))
+            expect(accept(new_a, a, envelope=pending), (503, b"RESULT_CAPACITY"))
+            expect(json.loads(accept(new_b, b)[1])["receiptId"], receipt_b)
+            expect(target("SELECT balance,applies FROM ledger;"), "0|0")
         wires = dict(observed.get(timeout=12) for _ in range(2))
         expect(wires[a], first_wire)
         expect(json.loads(wires[b])["receipt"]["receiptId"], receipt_b)

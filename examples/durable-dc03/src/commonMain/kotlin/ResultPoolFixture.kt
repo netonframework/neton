@@ -14,6 +14,7 @@ import neton.durable.MigrationAuthority
 import neton.durable.MigrationActivationReceipt
 import neton.durable.MigrationBatch
 import neton.durable.MigrationBatchConflict
+import neton.durable.MigrationBatches
 import neton.durable.MigrationCutoverPlan
 import neton.durable.MigrationGroupMember
 import neton.durable.MigrationRetirementReceipt
@@ -71,7 +72,7 @@ internal fun resultPoolFixture(args: Array<String>, port: Int, auth: String, sou
         routing {
             get("/ready") { it.response.text("control") }
             val groupOps = if (peers.isNotEmpty()) listOf("group-digest", "open-grouped", "retirement") else emptyList()
-            for (op in listOf("reserve", "freeze", "copy", "retire", "open", "activation", "lookup") + groupOps) {
+            for (op in listOf("reserve", "freeze", "copy", "retire", "retire-plan-only", "open", "activation", "lookup") + groupOps) {
                 post("/pool/$op") { ctx ->
                     if (ctx.request.headers["Authorization"] != auth) {
                         ctx.response.status = HttpStatus.UNAUTHORIZED
@@ -114,6 +115,9 @@ internal fun resultPoolFixture(args: Array<String>, port: Int, auth: String, sou
                                         version.toString()
                                     }
                                     "group-digest" -> group(input).groupDigest()
+                                    "retire-plan-only" -> Json.encodeToString(
+                                        MigrationBatches(source, from.sourceResource).retire(sourceOwner, plan.cutover,
+                                            MigrationBatches(target, plan.cutover.targetResource)::reservation))
                                     "retire" -> Json.encodeToString(from.retire(sourceOwner, plan) {
                                         if (input.group == null) to.reservation(it) else to.reservation(it, input.group)
                                     })

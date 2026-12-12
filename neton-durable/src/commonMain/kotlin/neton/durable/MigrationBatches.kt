@@ -503,6 +503,28 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
         }?.let { MigrationStandbyReservation(plan) }
     }
 
+    internal suspend fun verifiedPoolReservation(plan: MigrationCutoverPlan,
+        checkSnapshot: suspend DbContext.(Long) -> Unit): Boolean {
+        check(!db.inTransaction())
+        requirePlan(plan, resource == plan.targetResource && !plan.outboxManaged)
+        return storageTransaction {
+            execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            limitDurableWaits(lockMillis = 2_000, statementMillis = 8_000)
+            val args = mapOf("gate" to "neton-durable:$resource")
+            if (!fetchAll("SELECT pg_try_advisory_xact_lock(hashtextextended(:gate,0)) AS held", args)
+                    .single().boolean("held")) throw MigrationBatchConflict()
+            if (cutover(plan).string("phase") != "FROZEN") return@storageTransaction false
+            val version = fetchAll("""
+                SELECT manifest_version FROM nd_migration_control
+                WHERE resource_id=:resource AND migration_id=:migration AND phase='FROZEN'
+                  AND verified_version=manifest_version AND verified_digest=:digest FOR SHARE
+            """.trimIndent(), mapOf("resource" to resource, "migration" to plan.migration,
+                "digest" to plan.sourceSnapshotDigest)).singleOrNull() ?: return@storageTransaction false
+            checkSnapshot(version.long("manifest_version"))
+            true
+        }
+    }
+
     /** Authoritative source lookup. A null means the matching source plan is still frozen, not redirected. */
     suspend fun retirement(plan: MigrationCutoverPlan): MigrationRetirementReceipt? {
         check(!db.inTransaction())
@@ -531,10 +553,17 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
     suspend fun retireReservedOutbox(authority: MigrationAuthority, plan: MigrationCutoverPlan,
         readTrustedReservation: suspend (MigrationCutoverPlan) -> MigrationStandbyReservation?): MigrationRetirementReceipt {
         if (!plan.outboxManaged) throw MigrationBatchConflict()
-        return retirePlan(authority, plan, readTrustedReservation)
+        return retirePlan(authority, plan, readTrustedReservation = readTrustedReservation)
+    }
+
+    internal suspend fun retirePool(authority: MigrationAuthority, plan: ResultPoolMigrationPlan,
+        pool: ResultPoolMigration, readTrustedReservation: suspend (ResultPoolMigrationPlan) -> ResultPoolMigrationPlan?
+    ): MigrationRetirementReceipt = retirePlan(authority, plan.cutover, { pool.checkFrozenPool(this, plan) }) {
+        readTrustedReservation(plan)?.takeIf { it == plan }?.let { MigrationStandbyReservation(it.cutover) }
     }
 
     private suspend fun retirePlan(authority: MigrationAuthority, plan: MigrationCutoverPlan,
+        checkPool: (suspend DbContext.() -> Unit)? = null,
         readTrustedReservation: suspend (MigrationCutoverPlan) -> MigrationStandbyReservation?,
     ): MigrationRetirementReceipt {
         requireAuthorityPlan(authority, plan)
@@ -550,6 +579,10 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
             if (!verified(control, control.long("manifest_version"), plan.sourceSnapshotDigest))
                 throw MigrationBatchConflict()
             if (plan.outboxManaged) OutboxCopy.requireFrozenSource(this, plan, proof.continuation)
+            else {
+                if (isResultPoolSource(resource) != (checkPool != null)) throw MigrationBatchConflict()
+                checkPool?.invoke(this)
+            }
             val manifest = plan.sourceSnapshotDigest.takeIf { plan.outboxManaged }
             val receipt = fetchAll("""
                 INSERT INTO nd_migration_retirement(resource_id,migration_id,outbox_manifest) VALUES (:resource,:migration,:outbox)

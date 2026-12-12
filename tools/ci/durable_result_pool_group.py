@@ -277,12 +277,15 @@ def run(binary, *, mixed=False):
         namespace, original_wire = observed.get(timeout=12)
         expect(namespace, a)
         expect(json.loads(original_wire)["receipt"]["receiptId"], receipt_a)
+        source_effects = re.findall(r"^INBOX_EFFECT_LOG (.+)$", process_log(old_a.pid), re.MULTILINE)
+        expect(len(source_effects), 1)
         with _hold_fixture_lock(source, gate, "stop B after durable acceptance before any business work") as waiting:
             old_b, port_b = boot(source_uri, b)
             waiting(2)
             status, body = accept(port_b, b, original=True)
             expect(status, 202)
             receipt_b = json.loads(body)["receiptId"]
+            assert "INBOX_EFFECT_LOG" not in process_log(old_b.pid)
             kill(old_b)
         original_charges = sorted((receipt_a, receipt_b))
         original_traces = source(trace_sql)
@@ -354,6 +357,8 @@ def run(binary, *, mixed=False):
             expect(target("SELECT count(*) FROM nd_inbox_cutover;"), "0")
             expect(int(checked(pool("copy", bindings), "copy and verify grouped pool")), version)
             expect(int(checked(pool("copy", bindings), "recover original grouped copy")), version)
+            expect(pool("retire", dict(bindings, group=wrong_group)), refused)
+            expect(source("SELECT count(*) FROM nd_migration_retirement;"), "0")
             expect(pool("open", bindings), refused)
             expect(pool("open-grouped", dict(bindings, group=wrong_group)), refused)
             expect(pool("activation", bindings), (200, b"UNKNOWN"))
@@ -464,6 +469,14 @@ def run(binary, *, mixed=False):
         for scope, worker in ((a, worker_a), (b, worker_b)):
             logs_by_attempt.append((scope, attempts[scope][-1], process_log(worker.pid)))
         for scope, span, logs in logs_by_attempt:
+            effects = re.findall(r"^INBOX_EFFECT_LOG (.+)$", logs, re.MULTILINE)
+            if scope == a:
+                expect(effects, [])
+            else:
+                expect(len(effects), 1)
+                for key, entry in ((a, source_effects[0]), (b, effects[0])):
+                    effect = re.fullmatch(rf"{roots[key]} ([0-9a-f]{{16}})", entry)
+                    assert effect and int(effect[1], 16) and effect[1] not in spans and effect[1] != parents[key]
             expect(re.findall(r"^RESULT_ATTEMPT_LOG (.+)$", logs, re.MULTILINE),
                    [f"{roots[scope]} {span}"])
             expect(re.findall(r"^RESULT_ATTEMPT_END (\w+) \d+ (\S+) (\S+)$", logs, re.MULTILINE),

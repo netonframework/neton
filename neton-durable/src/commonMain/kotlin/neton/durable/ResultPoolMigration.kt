@@ -250,10 +250,12 @@ class ResultPoolMigration private constructor(
         reservationWithGroup(plan, requireGroup(expectedActivationGroup))
 
     private suspend fun reservationWithGroup(plan: ResultPoolMigrationPlan, activationGroup: String?): ResultPoolMigrationPlan? {
-        check(!db.inTransaction())
-        db.validate(plan, standby = true)
-        db.requireBound(plan, standby = true, opened = null, activationGroup = activationGroup)
-        return batches.reservation(plan.cutover)?.let { plan }
+        val verified = batches.verifiedPoolReservation(plan.cutover) { version ->
+            validate(plan, standby = true)
+            lockRoster(plan.snapshot.offer.move)
+            ready(plan, version, activationGroup)
+        }
+        return plan.takeIf { verified }
     }
 
     suspend fun retirement(plan: ResultPoolMigrationPlan): MigrationRetirementReceipt? {
@@ -267,7 +269,19 @@ class ResultPoolMigration private constructor(
         readTrustedReservation: suspend (ResultPoolMigrationPlan) -> ResultPoolMigrationPlan?): MigrationRetirementReceipt {
         requireAuthority(authority, plan)
         retirement(plan)?.let { return it }
-        return batches.retire(authority, plan.cutover) { readTrustedReservation(plan)?.takeIf { it == plan }?.cutover }
+        return batches.retirePool(authority, plan, this, readTrustedReservation)
+    }
+
+    internal suspend fun checkFrozenPool(tx: DbContext, plan: ResultPoolMigrationPlan) = with(tx) {
+        check(this === db)
+        val move = plan.snapshot.offer.move
+        lockRoster(move)
+        requireBound(plan, standby = false)
+        if (fetchAll("SELECT outstanding_limit FROM nd_async_result_pool WHERE pool_id=:pool", pool(move))
+                .singleOrNull()?.int("outstanding_limit") != move.outstandingLimit ||
+            enrolled(move) != move.scopes || scopeSnapshots(plan.snapshot.offer) != plan.snapshot.scopes ||
+            requiredCharges() != plan.snapshot.chargeIds || storedCharges(move) != plan.snapshot.chargeIds)
+            throw MigrationBatchConflict()
     }
 
     suspend fun activation(plan: ResultPoolMigrationPlan, version: Long): MigrationActivationReceipt? =
@@ -586,4 +600,16 @@ class ResultPoolMigration private constructor(
 private val scopeOrder = compareBy<InboxScope>({ it.namespace }, { it.tenant }, { it.source }, { it.target })
 private fun ResultPoolMove.inbox(scope: InboxScope) =
     InboxMove(scope, InboxProfile.ASYNC, migration, sourceResource, sourceEpoch, targetResource, targetEpoch, targetIncarnation)
+internal suspend fun DbContext.isResultPoolSource(resource: String): Boolean {
+    val schema = fetchAll("""
+        SELECT to_regclass('public.nd_result_pool_move') IS NOT NULL AS initial,
+               to_regclass('public.nd_result_pool_successor') IS NOT NULL AS successor
+    """.trimIndent()).single()
+    val key = mapOf("resource" to resource)
+    return (schema.boolean("initial") &&
+        fetchAll("SELECT 1 FROM public.nd_result_pool_move WHERE resource_id=:resource", key).isNotEmpty()) ||
+        (schema.boolean("successor") &&
+            fetchAll("SELECT 1 FROM public.nd_result_pool_successor WHERE resource_id=:resource", key).isNotEmpty())
+}
+
 private fun ResultPoolMigrationPlan.totalRows() = snapshot.scopes.sumOf { it.rows }
