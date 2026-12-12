@@ -801,12 +801,20 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
             print("DC-05/DC-23 RESULT cutoff PASS: matching ACK waited beyond send cutoff; no local confirmation or resend")
             return
         if settle_wait:
+            # The matching ACK is still parked at the relay. Expire this lease before the
+            # dispatcher's lock timeout so a timeout cannot stand in for post-lock fencing.
+            expect(receiver_sql("""
+                UPDATE nd_async_result_outbox SET lease_until=clock_timestamp()+interval '2 seconds'
+                WHERE state='LEASED' AND attempts=1 AND lease_until>clock_timestamp()+interval '2 seconds'
+                RETURNING attempts;
+            """), "1")
             with _hold_fixture_lock(receiver_sql, "SELECT pg_backend_pid() FROM nd_async_result_outbox FOR UPDATE;",
                                     "RESULT settlement row") as blocked:
                 wake.set()
                 blocked(1)
                 expect(receiver_sql("SELECT lease_until>clock_timestamp() FROM nd_async_result_outbox;"), "t")
                 receiver_sql("SELECT pg_sleep_until(lease_until+interval '1 millisecond') FROM nd_async_result_outbox;")
+                blocked(1)
             expect(next_wire(), original)
             expect(receiver_sql("SELECT state,attempts FROM nd_async_result_outbox;"), "LEASED|2")
             second_ack.set()

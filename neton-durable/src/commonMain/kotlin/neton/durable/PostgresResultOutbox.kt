@@ -363,7 +363,13 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
     }
 
     private suspend fun <R> dispatchTransaction(block: suspend DbContext.() -> R): R =
-        durableStorageBoundary { db.transaction(block) }
+        durableStorageBoundary {
+            db.transaction {
+                // A stalled settlement must release its admission lock before the next lease.
+                limitDurableWaits()
+                block()
+            }
+        }
 
     private suspend fun dispatch(transport: NetonHttpResultTransport, onAttention: () -> Unit, bound: Boolean,
         invalidFailure: String?): Boolean {

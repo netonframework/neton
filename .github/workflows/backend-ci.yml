@@ -298,6 +298,8 @@ jobs:
       - name: Verify smoke harness failure paths
         run: python -m unittest discover -s tools/ci -p test_reference_gate.py
       - name: Build release twice and verify migration and two shutdown cycles
+        env:
+          NETON_CENTRAL_MAX_ATTEMPTS: ${{ matrix.target == 'linuxX64' && '6' || '3' }}
         run: python tools/ci/reference_gate.py --target ${{ matrix.target }} --dependencies published --pg-bin "${{ env.GATE_PG_BIN }}" --output "${{ runner.temp }}/neton-reference-evidence"
       - name: Retain reference release evidence (including failures)
         if: always()

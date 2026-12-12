@@ -239,6 +239,21 @@ def run(binary, *, mixed=False):
                     migration=migration, sourceResource="result-pool-source", sourceEpoch=1,
                     targetResource="result-pool-target", targetEpoch=2, targetIncarnation="8ccaab66-2096-4d8b-9e70-e4116257b588")
         gate = "SELECT pg_backend_pid() FROM receipt_gate WHERE id=1 FOR UPDATE;"
+        source("""
+            CREATE FUNCTION check_result_claim_limits() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                IF (SELECT count(*) FROM
+                    (VALUES ('lock_timeout',5000), ('statement_timeout',8000),
+                            ('idle_in_transaction_session_timeout',15000)) limits(name,cap)
+                    WHERE (SELECT setting FROM pg_settings s WHERE s.name=limits.name)::int BETWEEN 1 AND cap) <> 3 THEN
+                    RAISE EXCEPTION 'Unbounded RESULT claim';
+                END IF;
+                RETURN NEW;
+            END $$;
+            CREATE TRIGGER check_result_claim BEFORE UPDATE ON nd_async_result_outbox
+                FOR EACH ROW WHEN (NEW.state='LEASED' AND NEW.attempts>OLD.attempts)
+                EXECUTE FUNCTION check_result_claim_limits();
+        """)
         with _hold_fixture_lock(source, gate, "accept A before the first worker scan") as waiting:
             old_a, port_a = boot(source_uri, a)
             waiting(2)
@@ -394,24 +409,50 @@ def run(binary, *, mixed=False):
         expect(returned[a], original_wire)
         expect(json.loads(returned[b])["receipt"]["receiptId"], receipt_b)
         expect(charges(target), original_charges)
-        allow_ack.set()
+        logs_by_attempt = []
+        if mixed:
+            # Both recipients have the RESULT. Block only A's local settlement after its HTTP ACK.
+            row_lock = ("SELECT pg_backend_pid() FROM nd_async_result_outbox "
+                        f"WHERE receipt_id='{uuid.UUID(receipt_a)}' FOR UPDATE;")
+            with _hold_fixture_lock(target, row_lock, "A settlement under a full transferred pool") as blocked:
+                allow_ack.set()
+                blocked(1)
+                wait_for(lambda: charges(target), lambda value: value == [receipt_a], "B releases independently")
+                logs = wait_for(lambda: process_log(worker_a.pid),
+                                lambda value: "ASYNC_RESULT_WORKER_ATTENTION" in value, "A reports lock timeout")
+                logs_by_attempt.append((a, attempts[a][-1], logs))
+                kill(worker_a)
+                expect(target("""
+                    SELECT state,attempts,lease_until>clock_timestamp() FROM nd_async_result_outbox
+                    WHERE receipt_id=:'id';
+                """, id=receipt_a), "LEASED|2|t")
+                expect(charges(target), [receipt_a])
+            target("""UPDATE nd_async_result_outbox SET lease_until=clock_timestamp()-interval '1 second'
+                      WHERE receipt_id=:'id';""", id=receipt_a)
+            worker_a, new_a = boot(target_uri, a)
+            expect(observed.get(timeout=12), (a, original_wire))
+        else:
+            allow_ack.set()
         wait_for(lambda: charges(target), lambda value: value == [], "original ACKs release transferred pool charges")
         expect(pool("lookup", lookup), (200, b"CONFIRMED"))
         expect(source("SELECT balance,applies FROM ledger;"), "7|1")
         expect(target("SELECT balance,applies FROM ledger;"), "7|1")
         expect(sender("SELECT count(*) FROM nd_remote_result;"), "2")
         expect(target(trace_sql), original_traces)
-        expect([len(attempts[a]), len(attempts[b])], [2, 1])
+        expect([len(attempts[a]), len(attempts[b])], [3 if mixed else 2, 1])
         spans = attempts[a] + attempts[b]
-        assert len(set(spans)) == 3 and set(spans).isdisjoint(parents.values())
+        assert len(set(spans)) == len(spans) and set(spans).isdisjoint(parents.values())
         for scope, worker in ((a, worker_a), (b, worker_b)):
-            logs = process_log(worker.pid)
+            logs_by_attempt.append((scope, attempts[scope][-1], process_log(worker.pid)))
+        for scope, span, logs in logs_by_attempt:
             expect(re.findall(r"^RESULT_ATTEMPT_LOG (.+)$", logs, re.MULTILINE),
-                   [f"{roots[scope]} {attempts[scope][-1]}"])
+                   [f"{roots[scope]} {span}"])
             expect(re.findall(r"^RESULT_ATTEMPT_END (\w+) \d+ (\S+) (\S+)$", logs, re.MULTILINE),
-                   [("MATCHED", roots[scope], attempts[scope][-1])])
+                   [("MATCHED", roots[scope], span)])
             assert push_auth not in logs and auth not in logs
-        print("N12-05 grouped RESULT trace PASS: two original trace roots, three fresh wire spans and matching logs")
+        print(f"N12-05 grouped RESULT trace PASS: two original trace roots, {len(spans)} fresh wire spans and matching logs")
+        if mixed:
+            print("DC-18/DC-42 RESULT settlement PASS: independent release, bounded lock wait, same wire after restart")
         print("DC-18/DC-40 grouped RESULT pool Saga PASS: original roster, charges and activation receipt survive cutover")
         if mixed:
             print("DC-18/DC-41/DC-51 RESULT pool, Outbox and mixed payload Saga PASS: one group and original receipts")
