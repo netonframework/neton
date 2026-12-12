@@ -1,5 +1,22 @@
 # Owner-bound direct payloads
 
+## Reference transaction upgrade
+
+All catalog reference writes now require `db.transaction(catalog)`, including
+ordinary catalogs without I/O drain and installed migration targets. Replace
+plain `db.transaction { ... }` at the **outermost** owner write. Enlist the
+exact catalog instance, lock and authorize the business owner, then call
+`attach` or `detach` for ordinary objects. Abort the owner write on refusal.
+Nested calls on that instance join the transaction; do not switch catalogs,
+use a child coroutine, or treat a nested return as a durable commit.
+Multipart references instead require `db.transaction(broker)`.
+
+If V027 is present, ordinary reference writers also honor the tenant's drain
+before entering the owner block. This does not enable drain for other I/O:
+all readers, uploaders and collectors still need the configured drain profile.
+
+## Direct uploads
+
 Before enabling this profile, apply V038, V040 and V042 in order and stop all
 older catalog binaries for the dedicated tenant. V042 does not guess or backfill
 an owner for existing handles; drain those handles with their original profile.

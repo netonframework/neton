@@ -10,9 +10,9 @@ import neton.database.api.transactionIdentity
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
 
-class PayloadReferencePaused : IllegalStateException("Managed payload reference operations are paused")
+class PayloadReferencePaused : IllegalStateException("Payload reference operations are paused")
 
-/** Enlist one managed or owner-bound direct payload catalog before taking any application locks. */
+/** Enlist the exact payload catalog before taking any application locks, including for non-draining tenants. */
 suspend fun <R> DbContext.transaction(catalog: PayloadCatalog, block: suspend DbContext.() -> R): R =
     catalog.referenceTransaction(this, block)
 

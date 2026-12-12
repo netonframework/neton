@@ -126,6 +126,10 @@ def run(binary):
         key, upload_token = begin()
         expect(call("put", f"{key}|hello"), (200, b"STORED"))
         expect(call("stage", f"{key}|{upload_token}"), (200, b"STAGED"))
+        expect(call("reference-bridge-check", f"{key}|owner"), (200, b"VERIFIED"))
+        expect(state(key), "STAGED")
+        expect(sql("SELECT count(*) FROM nd_payload_ref;"), "0")
+        print("DC-54 ordinary payload bridge PASS: unprepared and foreign joins rejected, outer rollback leaves no reference")
         expire(key)
 
         with ThreadPoolExecutor(max_workers=2) as pool:

@@ -497,15 +497,20 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
                                     } else if (op == "detach" && catalog.detach(key, owner)) "DETACHED"
                                     else null
                                 }
-                                if (drainEnabled) db.transaction(catalog, mutate) else db.transaction(mutate)
+                                db.transaction(catalog, mutate)
                             }
-                            "reference-bridge-check" -> if (!drainEnabled) null else {
+                            "reference-bridge-check" -> {
                                 val owner = fields[1]
                                 check(runCatching { db.transaction { catalog.attach(key, owner) } }.exceptionOrNull() is IllegalStateException)
+                                check(runCatching { db.transaction { catalog.detach(key, owner) } }.exceptionOrNull() is IllegalStateException)
                                 check(runCatching { db.transaction { db.transaction(catalog) { false } } }.exceptionOrNull() is IllegalStateException)
                                 val rollback = IllegalStateException("fixture rollback")
                                 check(runCatching {
                                     db.transaction<Unit>(catalog) {
+                                        val other = PayloadCatalog(db, "local")
+                                        var entered = false
+                                        check(runCatching { transaction(other) { entered = true } }
+                                            .exceptionOrNull() is IllegalStateException && !entered)
                                         coroutineScope {
                                             async {
                                                 check(runCatching { catalog.attach(key, owner) }.exceptionOrNull() is IllegalStateException)

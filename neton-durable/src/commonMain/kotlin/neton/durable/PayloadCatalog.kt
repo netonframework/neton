@@ -69,13 +69,10 @@ class PayloadCatalog private constructor(
 
     private val predicate = "tenant=:tenant AND object_key=CAST(:key AS uuid)"
     private val ioDrain = if (ioDrainEnabled) PayloadIoDrain(db, tenant, closedExternal) else null
-    private val references = ioDrain?.let { PayloadReferenceTransaction(db, it::admitReferenceChange) }
+    private val references = PayloadReferenceTransaction(db, ::requireReferenceIsolation)
     // Old catalog profiles do not require V040.
     private val unboundUpload = "(to_jsonb(nd_payload)->>'multipart_owner') IS NULL"
     private val directOwner = "(to_jsonb(nd_payload)->>'direct_owner')"
-    private val directReferences = externalClosureVerifier?.let {
-        references ?: PayloadReferenceTransaction(db, ::requireReferenceIsolation)
-    }
 
     /** V040; the application authenticates the owner before calling the broker. */
     fun multipart(storage: S3MultipartStorage): ExternalMultipartPayloads {
@@ -441,23 +438,37 @@ class PayloadCatalog private constructor(
         }
 
     internal suspend fun <R> referenceTransaction(context: DbContext, block: suspend DbContext.() -> R): R =
-        checkNotNull(references ?: directReferences) { "Payload reference transaction requires a managed or external catalog" }
-            .transaction(context, block)
+        references.transaction(context, block)
 
     internal fun multipartReferenceBridge() = PayloadReferenceTransaction(db, ::requireReferenceIsolation)
 
     private suspend fun requireReferenceIsolation(tx: DbContext): Boolean {
-        if (closedExternal) return checkNotNull(ioDrain).admitReferenceChange(tx)
-        check(tx.fetchAll("SELECT current_setting('transaction_isolation') AS level").single().string("level") == "read committed") {
-            "External payload references require READ COMMITTED"
+        if (ioDrain != null) return ioDrain.admitReferenceChange(tx)
+        val state = tx.fetchAll("""
+            SELECT current_setting('transaction_isolation') AS level, $migrationRestoreOpen AS writable,
+                   to_regclass('public.nd_payload_io_drain') IS NOT NULL AS drain_installed
+        """.trimIndent()).single()
+        check(state.string("level") == "read committed") {
+            "Payload references require READ COMMITTED"
         }
-        return true
+        // Even a non-draining client must respect a cut made by another instance of this tenant.
+        return state.boolean("writable") &&
+            (!state.boolean("drain_installed") || PayloadIoDrain(db, tenant).admit(tx))
     }
 
-    /** Lock the authorized owner before touching the payload, inside `db.transaction(catalog)` for a managed catalog. */
+    /** Lock the authorized owner before touching the payload, inside `db.transaction(catalog)`. */
     suspend fun attach(objectKey: String, owner: String): Boolean {
+        references.requireEnlisted()
+        return attachUnbound(objectKey, owner)
+    }
+
+    // MigrationBatches already owns the transfer gate and the staged payload row.
+    internal suspend fun pinMigrationBatch(objectKey: String, receipt: String): Boolean {
         check(db.inTransaction())
-        references?.requireEnlisted()
+        return attachUnbound(objectKey, "neton-migration:$receipt")
+    }
+
+    private suspend fun attachUnbound(objectKey: String, owner: String): Boolean {
         val row = lock(objectKey, ownershipChange = true) ?: return false
         if (row.stringOrNull("multipart_owner") != null || row.stringOrNull("direct_owner") != null) return false
         if (row.stringOrNull("migration_bound_owner") != null) return false
@@ -486,7 +497,8 @@ class PayloadCatalog private constructor(
     }
 
     private suspend fun lockDirectReference(owner: String, upload: PayloadUpload): Row? {
-        checkNotNull(directReferences).requireEnlisted()
+        checkNotNull(externalClosureVerifier)
+        references.requireEnlisted()
         return db.fetchAll("""
             SELECT integrity_problem FROM nd_payload WHERE ${directScope(owner)}
               AND upload_phase='EXTERNAL_CLOSED' AND state IN ('STAGED','LIVE') AND $migrationRestoreOpen FOR UPDATE
@@ -872,14 +884,7 @@ class PayloadCatalog private constructor(
      * budget is busy or full. Do not commit the corresponding owner removal on false.
      */
     suspend fun detach(objectKey: String, owner: String): Boolean {
-        check(db.inTransaction())
-        if (references != null) {
-            references.requireEnlisted()
-        } else {
-            check(db.fetchAll("SELECT current_setting('transaction_isolation') AS level").single().string("level") == "read committed") {
-                "Payload reference removal requires READ COMMITTED for the cleanup budget"
-            }
-        }
+        references.requireEnlisted()
         val row = lock(objectKey, ownershipChange = true) ?: return false
         if (row.stringOrNull("multipart_owner") != null || row.stringOrNull("direct_owner") != null) return false
         row.stringOrNull("migration_bound_owner")?.let {

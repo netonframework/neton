@@ -223,7 +223,7 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
             throw MigrationBatchConflict()
         val pin = "neton-migration:$receipt"
         if (targetOwner == null) {
-            if (!PayloadCatalog(this, binding.tenant).attach(binding.objectKey, pin)) throw MigrationBatchConflict()
+            if (!PayloadCatalog(this, binding.tenant).pinMigrationBatch(binding.objectKey, receipt)) throw MigrationBatchConflict()
         } else {
             requireMigrationPayloadOwner(targetOwner.owner)
             check(execute("""

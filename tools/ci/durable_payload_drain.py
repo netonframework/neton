@@ -10,7 +10,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from durable_dc03 import ROOT, _hold_fixture_lock, database, expect, hold_table, request, start, stop
-from durable_payload import minio
+from durable_payload import minio, run as ordinary_payload
 from durable_payload_external_closure import Minio
 
 
@@ -25,6 +25,7 @@ def run(binary, config, exists, timeout, reader_first):
             return start(stack, binary, "payload", uri, auth, payload=dict(config, IO_DRAIN="1"))
 
         process, port = service()
+        _, plain = start(stack, binary, "payload", uri, auth, payload=dict(config, IO_DRAIN="0"))
 
         def call(op, body="", token=auth):
             return request(port, f"/payload/{op}", body, token)
@@ -53,6 +54,14 @@ def run(binary, config, exists, timeout, reader_first):
         start_args = f"{plan}|{duration}"
 
         with ThreadPoolExecutor(max_workers=3) as pool:
+            with _hold_fixture_lock(sql, "SELECT pg_backend_pid() FROM fixture_payload_owner WHERE id='late' FOR UPDATE;",
+                                    "ordinary catalog owner") as owner_lock:
+                ordinary = pool.submit(request, plain, "/payload/attach", f"{key}|late", auth)
+                owner_lock(1)
+                expect(call("io-drain/start", start_args), (409, b"REFUSED"))
+                expect(sql("SELECT count(*) FROM nd_payload_io_drain;"), "0")
+            expect(ordinary.result(), (200, b"ATTACHED"))
+            expect(request(plain, "/payload/detach", f"{key}|late", auth), (200, b"DETACHED"))
             with _hold_fixture_lock(sql, "SELECT pg_backend_pid() FROM fixture_payload_owner WHERE id='precut' FOR UPDATE;",
                                     "payload application owner") as owner_lock:
                 blocked_ref = pool.submit(call, "attach", f"{key}|precut")
@@ -128,6 +137,11 @@ def run(binary, config, exists, timeout, reader_first):
         expect(sql("SELECT next_cleanup_at FROM nd_payload WHERE object_key=:'key';", key=pending), scheduled)
         expect(call("collect", pending), (409, b"REFUSED"))
         expect(call("attach", f"{key}|after-restart"), (409, b"REFUSED"))
+        with _hold_fixture_lock(sql, "SELECT pg_backend_pid() FROM fixture_payload_owner WHERE id='late' FOR UPDATE;",
+                                "sealed ordinary catalog owner"):
+            expect(request(plain, "/payload/attach", f"{key}|late", auth), (409, b"REFUSED"))
+        expect(request(plain, "/payload/detach", f"{key}|owner", auth), (409, b"REFUSED"))
+        print("DC-54 shared payload fence PASS: ordinary and managed writers share the original drain before owner locks")
         expect(call("detach", f"{key}|owner"), (409, b"REFUSED"))
         expect(sql("SELECT string_agg(owner,',' ORDER BY owner) FROM nd_payload_ref;"), "owner,precut")
         expect(exists(pending), True)
@@ -348,6 +362,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     binary = parser.parse_args().binary.resolve(strict=True)
+    ordinary_payload(binary)
     with ExitStack() as stack:
         config, exists, overwrite = minio(stack, fault_writer=True)
         external_admission_excludes_managed_drain(binary)

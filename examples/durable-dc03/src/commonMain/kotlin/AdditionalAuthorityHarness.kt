@@ -22,6 +22,7 @@ import neton.durable.MigrationBatches
 import neton.durable.MigrationCutoverPlan
 import neton.durable.MigrationPayloadSource
 import neton.durable.PayloadCatalog
+import neton.durable.transaction
 import neton.storage.StorageOperator
 import neton.storage.WriteOptions
 import kotlin.coroutines.cancellation.CancellationException
@@ -111,7 +112,7 @@ internal suspend fun verifyExternalPayloadAuthority(source: DbContext, target: D
     val upload = sourceCatalog.begin(60_000, 60_000, managed = true)
     check(sourceCatalog.uploadOnce(upload) { sourceStore.write(it, body, WriteOptions(overwrite = false)) })
     check(sourceCatalog.stage(upload, digest))
-    check(source.transaction { PayloadCatalog(this, "payload-authority-source").attach(upload.key, "owner") })
+    check(source.transaction(sourceCatalog) { sourceCatalog.attach(upload.key, "owner") })
     val copy = ExternalPayloadMigration(sourceCatalog, plan.sourceResource, target, plan.targetResource, tenant,
         readSource = { key, max, lease -> lease.checkLive(); check(sourceStore.stat(key).size == max.toLong()); sourceStore.read(key) },
         putTargetOnce = { key, bytes -> targetStore.write(key, bytes, WriteOptions(overwrite = false)) },
@@ -174,8 +175,9 @@ internal suspend fun verifyExternalPayloadAuthority(source: DbContext, target: D
     check(restarted.originalSlot() == AuthorityLookup.Unknown && gets == 3)
     corrupt = false
     check(route().originalSlot() == AuthorityLookup.Unknown && gets == 3)
-    check(target.transaction {
-        PayloadCatalog(this, tenant).detach(committed.bindings.single().objectKey, "neton-migration:${committed.receiptId}")
+    val installed = PayloadCatalog(target, tenant)
+    check(target.transaction(installed) {
+        installed.detach(committed.bindings.single().objectKey, "neton-migration:${committed.receiptId}")
     })
     check(restarted.originalSlot() == AuthorityLookup.Unknown && gets == 3)
 }

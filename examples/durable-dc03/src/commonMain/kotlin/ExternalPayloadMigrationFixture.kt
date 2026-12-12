@@ -262,8 +262,8 @@ internal class ExternalPayloadMigrationFixture(private val db: DbContext, privat
                 check(digest(bytes) == expected)
                 bytes.decodeToString()
             } ?: throw MigrationPayloadCopyRejectedForFixture()
-            "attach" -> if (db.transaction { target.attach(key, owner) }) "ATTACHED" else throw MigrationPayloadCopyRejectedForFixture()
-            "detach" -> db.transaction {
+            "attach" -> if (db.transaction(target) { target.attach(key, owner) }) "ATTACHED" else throw MigrationPayloadCopyRejectedForFixture()
+            "detach" -> db.transaction(target) {
                 val params = mapOf("owner" to owner, "key" to key)
                 if (fetchAll("""
                     SELECT owner FROM fixture_installed_payload_owner

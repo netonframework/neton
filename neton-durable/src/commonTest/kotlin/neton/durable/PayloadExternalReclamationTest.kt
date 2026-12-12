@@ -89,8 +89,8 @@ class PayloadExternalReclamationTest {
             assertFalse(catalog.stageExternal("other", owned, digest))
             assertFalse(catalog.stageExternal("owner", owned.copy(token = live.token), digest))
             assertTrue(catalog.stageExternal("owner", owned, digest))
-            assertFalse(db.transaction { catalog.attach(owned.key, "owner") })
-            assertFails { db.transaction { catalog.attachExternal("owner", owned) } }
+            assertFalse(db.transaction(catalog) { catalog.attach(owned.key, "owner") })
+            assertFailsWith<IllegalStateException> { db.transaction { catalog.attachExternal("owner", owned) } }
             assertFails {
                 db.transaction(catalog) {
                     assertTrue(catalog.attachExternal("owner", owned))
@@ -121,8 +121,29 @@ class PayloadExternalReclamationTest {
 
             assertTrue(catalog.closeExternalUpload(live))
             assertTrue(catalog.stage(live, minio.call("digest", live.key)))
-            assertTrue(db.transaction { catalog.attach(live.key, "first") && catalog.attach(live.key, "last") })
+            assertFailsWith<IllegalStateException> { db.transaction { catalog.attach(live.key, "first") } }
+            val otherCatalog = PayloadCatalog(db, TENANT, minio.verifier)
+            val rollback = IllegalStateException("fixture rollback")
+            assertTrue(runCatching {
+                db.transaction<Unit>(catalog) {
+                    assertFailsWith<IllegalStateException> { transaction(otherCatalog) { true } }
+                    assertTrue(transaction(catalog) { catalog.attach(live.key, "first") })
+                    throw rollback
+                }
+            }.exceptionOrNull() === rollback)
             val reader = live.token
+            assertFalse(catalog.prepareRead(live.key, "first", reader, 30_000, 60_000))
+            db.transaction(catalog) {
+                assertTrue(catalog.attach(live.key, "first"))
+                assertTrue(catalog.attach(live.key, "last"))
+            }
+            assertFailsWith<IllegalStateException> { db.transaction { catalog.detach(live.key, "first") } }
+            assertTrue(runCatching {
+                db.transaction<Unit>(catalog) {
+                    assertTrue(transaction(catalog) { catalog.detach(live.key, "first") })
+                    throw rollback
+                }
+            }.exceptionOrNull() === rollback)
             assertTrue(catalog.prepareRead(live.key, "last", reader, 30_000, 60_000))
             db.expire(live.key)
             db.execute("""
@@ -130,8 +151,8 @@ class PayloadExternalReclamationTest {
                 SELECT :tenant,now(),now(),'UNCLAIMED' FROM generate_series(1,99)
             """.trimIndent(), mapOf("tenant" to TENANT))
             val finalSlot = catalog.beginExternal(60_000, 60_000)
-            assertTrue(db.transaction { catalog.detach(live.key, "first") })
-            assertFalse(db.transaction { catalog.detach(live.key, "last") })
+            assertTrue(db.transaction(catalog) { catalog.detach(live.key, "first") })
+            assertFalse(db.transaction(catalog) { catalog.detach(live.key, "last") })
             assertFalse(catalog.collect(live.key) { error("Full budget must leave the owner reference intact") })
             db.expire(finalSlot.key)
             assertFalse(catalog.claimExternalUpload(finalSlot))
@@ -141,7 +162,7 @@ class PayloadExternalReclamationTest {
                 val detached = CompletableDeferred<Unit>()
                 val release = CompletableDeferred<Unit>()
                 val transaction = async {
-                    db.transaction {
+                    db.transaction(catalog) {
                         assertTrue(catalog.detach(live.key, "last"))
                         detached.complete(Unit)
                         release.await()

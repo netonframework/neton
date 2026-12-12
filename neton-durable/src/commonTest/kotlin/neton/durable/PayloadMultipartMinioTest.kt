@@ -119,9 +119,12 @@ class PayloadMultipartMinioTest {
                 assertFalse(broker.stage(OWNER, upload, "0".repeat(64)))
                 assertTrue(broker.stage(OWNER, upload, DIGEST))
                 assertFailsWith<IllegalStateException> { db.transaction { broker.attach(OWNER, upload) } }
+                assertFailsWith<IllegalStateException> { db.transaction { catalog.attach(upload.key, OWNER) } }
+                assertFalse(db.transaction(catalog) { catalog.attach(upload.key, OWNER) })
                 assertFalse(db.transaction(wrongStore) { wrongStore.attach(OWNER, upload) })
                 db.transaction(broker) {
-                    assertFalse(catalog.attach(upload.key, OWNER))
+                    assertFailsWith<IllegalStateException> { catalog.attach(upload.key, OWNER) }
+                    assertFailsWith<IllegalStateException> { transaction(catalog) { true } }
                     assertFalse(broker.attach("other-owner", upload))
                     assertFalse(broker.attach(OWNER, wrongToken))
                     assertFailsWith<IllegalStateException> { wrongStore.attach(OWNER, upload) }
@@ -129,12 +132,14 @@ class PayloadMultipartMinioTest {
                 }
                 db.expire(upload)
                 assertFalse(broker.collect(upload.key))
-                assertFalse(db.transaction { catalog.detach(upload.key, OWNER) })
+                assertFailsWith<IllegalStateException> { db.transaction { catalog.detach(upload.key, OWNER) } }
+                assertFalse(db.transaction(catalog) { catalog.detach(upload.key, OWNER) })
                 assertFailsWith<IllegalStateException> { db.transaction { broker.detach(OWNER, upload) } }
                 assertFalse(db.transaction(wrongStore) { wrongStore.detach(OWNER, upload) })
                 val rollback = IllegalStateException("fixture rollback")
                 assertTrue(runCatching {
                     db.transaction<Unit>(broker) {
+                        assertFailsWith<IllegalStateException> { catalog.detach(upload.key, OWNER) }
                         assertFalse(broker.detach("other-owner", upload))
                         assertFalse(broker.detach(OWNER, wrongToken))
                         assertTrue(broker.detach(OWNER, upload))
