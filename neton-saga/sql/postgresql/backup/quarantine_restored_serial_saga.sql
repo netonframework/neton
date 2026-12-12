@@ -45,11 +45,27 @@ $$;
 DO $$
 DECLARE
     relation text;
+    -- Command history is shared: this recovery database must never serve live workloads.
+    sealed_tables text[] := ARRAY['ns_saga_start','ns_serial_saga','ns_serial_saga_intent',
+        'ns_serial_saga_cutover','ns_serial_saga_command_scope','ns_serial_saga_recovery_evidence',
+        'nd_management_command','nd_management_audit'];
 BEGIN
+    -- V013 backups predate retention and capacity. Never silently accept part of V015.
+    IF to_regclass('public.ns_serial_saga_retention') IS NOT NULL THEN
+        sealed_tables := array_append(sealed_tables, 'ns_serial_saga_retention');
+    END IF;
+    IF to_regclass('public.ns_serial_saga_capacity_profile') IS NOT NULL OR
+       to_regclass('public.ns_serial_saga_pending_capacity') IS NOT NULL OR
+       to_regclass('public.ns_serial_saga_worker_capacity') IS NOT NULL THEN
+        IF to_regclass('public.ns_serial_saga_retention') IS NULL THEN
+            RAISE EXCEPTION 'Serial Saga capacity archive requires retention history';
+        END IF;
+        sealed_tables := sealed_tables || ARRAY['ns_serial_saga_capacity_profile',
+            'ns_serial_saga_pending_capacity','ns_serial_saga_worker_capacity'];
+    END IF;
     -- Older coordinators must fail their claim write even if they do not check
     -- the quarantine marker. The archive history remains readable for operators.
-    FOREACH relation IN ARRAY ARRAY['ns_saga_start','ns_serial_saga','ns_serial_saga_intent',
-        'ns_serial_saga_cutover','ns_serial_saga_command_scope'] LOOP
+    FOREACH relation IN ARRAY sealed_tables LOOP
         EXECUTE format('DROP TRIGGER IF EXISTS ns_restored_saga_seal ON public.%I', relation);
         EXECUTE format('CREATE TRIGGER ns_restored_saga_seal BEFORE INSERT OR UPDATE OR DELETE OR TRUNCATE
             ON public.%I FOR EACH STATEMENT EXECUTE FUNCTION public.ns_reject_restored_serial_saga_write()', relation);

@@ -33,6 +33,31 @@ def install(sql):
         sql((ROOT / "neton-saga/sql/postgresql" / migration).read_text())
 
 
+def verify_restore_seals(sql):
+    sql("""
+        DO $$
+        DECLARE tbl regclass;
+        BEGIN
+            FOREACH tbl IN ARRAY ARRAY['public.ns_saga_start','public.ns_serial_saga','public.ns_serial_saga_intent',
+                'public.ns_serial_saga_cutover','public.ns_serial_saga_command_scope','public.ns_serial_saga_recovery_evidence',
+                'public.nd_management_command','public.nd_management_audit','public.ns_serial_saga_retention',
+                'public.ns_serial_saga_capacity_profile','public.ns_serial_saga_pending_capacity',
+                'public.ns_serial_saga_worker_capacity']::regclass[] LOOP
+                IF NOT EXISTS (SELECT FROM pg_trigger WHERE tgrelid=tbl AND tgname='ns_restored_saga_seal'
+                               AND tgenabled='A' AND tgtype=62) THEN
+                    RAISE EXCEPTION 'Missing ALWAYS statement seal on %', tbl;
+                END IF;
+                BEGIN
+                    EXECUTE format('DELETE FROM %s', tbl);
+                    RAISE EXCEPTION 'Writable restored table %', tbl;
+                EXCEPTION WHEN SQLSTATE '55000' THEN
+                    IF SQLERRM NOT LIKE 'Restored Serial Saga is quarantined%' THEN RAISE; END IF;
+                END;
+            END LOOP;
+        END $$;
+    """)
+
+
 def run(binary, manual=False, migrate=False, takeover=False, automatic=False, claim_expiry=False, capacity_pressure=False,
         capacity_expiry=False, result_race=None, backup=False, interruption=None, dependencies=(), timer_dependency=None,
         late_drain=None, version_rollout=False, compensation_query_reserve=False, dependency_group=None,
@@ -718,17 +743,23 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             seal = backup_sql / "quarantine_restored_serial_saga.sql"
             name = restored("SELECT current_database();")
 
-            def restore(archive_sql, epoch, target_name=name, *, prepared=True):
+            def restore(archive_sql, epoch, target_name=name, *, prepared=True, incomplete=False):
                 command = ["psql", "-Xq", "-v", "ON_ERROR_STOP=1", "--single-transaction", "-d", restored_uri,
                            "-v", f"restored_epoch={epoch}", "-v", f"restored_database={target_name}"]
                 if prepared:
                     command += ["-f", prepare]
-                return subprocess.run(command + ["-f", archive_sql, "-f", seal], capture_output=True, text=True)
+                command += ["-f", archive_sql]
+                if incomplete:
+                    command += ["-c", "DROP TABLE public.ns_serial_saga_worker_capacity"]
+                return subprocess.run(command + ["-f", seal], capture_output=True, text=True)
 
             wrong = restore(script, 2, "wrong-target")
             assert wrong.returncode and "does not match reservation" in wrong.stderr, wrong.stderr
             unprepared = restore(script, 2, prepared=False)
             assert unprepared.returncode and "restore must be prepared" in unprepared.stderr, unprepared.stderr
+            partial = restore(script, 2, incomplete=True)
+            assert partial.returncode and 'relation "public.ns_serial_saga_worker_capacity" does not exist' in partial.stderr, partial.stderr
+            expect(restored("SELECT count(*) FROM ns_serial_saga_worker_capacity;"), "0")
             expect(restored("SELECT count(*) FROM ns_saga_start;"), "0")
             expect(restored("SELECT to_regclass('public.ns_serial_saga_restore_quarantine') IS NULL;"), "t")
             first_restore = restore(script, 2)
@@ -757,6 +788,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             resumed = restore(older_sql, 5)
             assert resumed.returncode == 0, resumed.stderr
             expect(restored(epoch_query), "5")
+            verify_restore_seals(restored)
             expect(restored(intent_sql), archived_intent)
 
             user, password = "dc21_saga_" + secrets.token_hex(6), secrets.token_hex(24)
@@ -1519,6 +1551,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 expect(target(cutover), saved_cutover)
                 expect(target("SELECT restore_epoch FROM ns_serial_saga_restore_quarantine;"), "2")
                 expect(target(pending), saved_pending)
+                verify_restore_seals(target)
                 for route in ("move-activation", "move-activate"):
                     expect(call(route, plan, operator), (409, b"FENCED"))
                 expect(call("management-audit", audit_wire, operator), (503, b"UNKNOWN"))
@@ -1585,7 +1618,38 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             expect(target("SELECT receipt_id,evidence_id FROM ns_serial_saga_recovery_evidence;"), f"{receipt}|proof-01")
             for store in (target, coordinator):
                 expect((store(audit_sql), store(archived_sql)), before)
+            restored_uri, restored = stack.enter_context(database("coordinator"))
+            install(restored)
+            work = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+            dump, script = work / "archived.dump", work / "archived.sql"
+            subprocess.run(["pg_dump", "--format=custom", "--file", dump, target_uri], check=True)
+            subprocess.run(["pg_restore", "--clean", "--if-exists", "--no-owner", "--no-privileges",
+                            "--file", script, dump], check=True)
+            scripts = ROOT / "neton-saga/sql/postgresql/backup"
+            name = restored("SELECT current_database();")
+            subprocess.run(["psql", "-Xq", "-v", "ON_ERROR_STOP=1", "--single-transaction", "-d", restored_uri,
+                            "-v", f"restored_database={name}", "-v", "restored_epoch=2",
+                            "-f", scripts / "prepare_serial_saga_restore.sql", "-f", script,
+                            "-f", scripts / "quarantine_restored_serial_saga.sql"], check=True, stdout=subprocess.DEVNULL)
+            verify_restore_seals(restored)
+            proof_reads = control_reads.copy()
+            worker, replica = boot(restored_uri, target_endpoint, auto=True)
+            ports["target"] = port
+            for route, payload, auth in (("start", start_wire, token), ("tick", "", token),
+                                         ("archive", archive_wire, operator), ("recover", wire, operator),
+                                         ("result", json.dumps(capture), token)):
+                expect(request(replica, "/serial/" + route, payload, auth), (409, b"FENCED"))
+            expect(request(replica, "/serial/management-audit", lookup, operator), (503, b"UNKNOWN"))
+            stop(worker)
+            expect(control_reads, proof_reads)
+            expect((restored(audit_sql), restored(archived_sql)), before)
+            expect(restored("SELECT receipt_id,evidence_id FROM ns_serial_saga_recovery_evidence;"), f"{receipt}|proof-01")
+            expect(call("start", start_wire), first)
+            expect(call("recover-status", wire, operator), (200, body))
+            expect(call("archive-status", archive_wire, operator), (200, archived_receipt))
+            expect((target(audit_sql), target(archived_sql)), before)
             expect(traffic, seen)
+            print("DC-21 archived restore PASS: evidence, capacity and audit sealed; only live target serves original keys")
             print("DC-28/DC-39 archived migration PASS: interrupted audit import rolls back; original evidence and keys resume")
             print("Serial Saga evidence recovery PASS: unauthorized and stale denied; original receipt and audit survive lost reply and restart")
         else:

@@ -219,6 +219,8 @@ jobs:
       - name: Test rejection of stale or missing generated code
         run: python -m unittest discover -s tools/ci -p test_ksp_incremental_gate.py
       - name: Native clean, no-op, add, modify and delete
+        env:
+          NETON_CENTRAL_MAX_ATTEMPTS: ${{ runner.os == 'Linux' && '6' || '3' }}
         run: python tools/ci/ksp_incremental_gate.py --target ${{ matrix.target }} ${{ matrix.extra }} --output "${{ runner.temp }}/ksp-incremental-evidence"
       - name: Retain incremental evidence and failures
         if: always()
@@ -422,6 +424,7 @@ jobs:
       - name: Real PostgreSQL migration and transaction contracts (required)
         shell: bash
         env:
+          NETON_CENTRAL_MAX_ATTEMPTS: '6'
           NETON_DB_TEST_REQUIRED: "true"
           NETON_DB_TEST_URI: postgresql://neton_gate:disposable_gate_only@127.0.0.1:16439/neton_gate_ci
         run: |
