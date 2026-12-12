@@ -5,17 +5,102 @@ import hashlib
 import json
 import os
 import secrets
+import subprocess
 import uuid
 from contextlib import ExitStack
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
+from urllib.parse import urlsplit
 
 from durable_dc03 import ROOT, database, expect, request, start
 from durable_outbox_copy import wait_for
 from saga_forward_cutover import kill, unread_post
 
 
-def run(binary):
+def restore_snapshot(stack, source_uri, resource, generation, parent):
+    restore_uri, restore = stack.enter_context(database("outbox_migration"))
+    restore("UPDATE nd_outbox_writer SET resource_id=:'resource',generation=:'epoch',writable=false;",
+            resource=resource, epoch=generation - 1)
+    work = Path(stack.enter_context(TemporaryDirectory()))
+    archive, statements = work / "with-reservations.dump", work / "archive.sql"
+    subprocess.run(["pg_dump", "--format=custom", "--file", archive, source_uri], check=True)
+    subprocess.run(["pg_restore", "--clean", "--if-exists", "--no-owner", "--no-privileges",
+                    "--file", statements, archive], check=True)
+    hooks = ROOT / "neton-durable/sql/postgresql/backup"
+    cleanup = hooks / "quarantine_restored_outbox.sql"
+    command = ["psql", "-Xqw", "-v", "ON_ERROR_STOP=1", "--single-transaction", "-d", restore_uri,
+               "-v", f"restored_database={restore('SELECT current_database();')}", "-v", f"restored_resource={resource}",
+               "-v", f"restored_generation={generation}", "-f", hooks / "prepare_outbox_restore.sql", "-f", statements]
+    # A structurally incomplete archive must leave the original standby untouched.
+    incomplete = subprocess.run(command + ["-c", "DROP TABLE public.nd_outbox_continuation", "-f", cleanup],
+                                capture_output=True, text=True)
+    assert incomplete.returncode and "Incomplete restored Outbox continuation schema" in incomplete.stderr, incomplete.stderr
+    mismatched = subprocess.run(command + ["-c", """
+        ALTER TABLE public.nd_outbox_continuation_profile DISABLE TRIGGER nd_keep_outbox_continuation_profile;
+        UPDATE public.nd_outbox_continuation_profile SET generation=generation+1;
+        ALTER TABLE public.nd_outbox_continuation_profile ENABLE TRIGGER nd_keep_outbox_continuation_profile;
+    """, "-f", cleanup], capture_output=True, text=True)
+    assert mismatched.returncode and "profile does not match archived writer" in mismatched.stderr, mismatched.stderr
+    expect(restore("SELECT generation,writable FROM nd_outbox_writer;"), f"{generation - 1}|f")
+    expect(restore("SELECT count(*) FROM nd_submission;"), "0")
+    subprocess.run(command + ["-f", cleanup], check=True)
+    expect(restore("""
+        SELECT w.generation,w.writable,p.generation,p.physical_limit,p.continuation_reserve
+        FROM nd_outbox_writer w JOIN nd_outbox_continuation_profile p USING (singleton);
+    """), f"{generation}|f|{generation}|5|2")
+    reservation = restore("""
+        SELECT child_operation_id FROM nd_outbox_continuation WHERE parent_operation_id=:'parent';
+    """, parent=parent)
+    expect(restore("SELECT count(*) FROM nd_submission WHERE operation_id=:'child';", child=reservation), "0")
+    expect(restore("SELECT count(*) FROM nd_outbox_continuation_move;"), "1")
+    expect(restore("SELECT count(*) FROM nd_outbox_continuation_import;"), "3")
+    return restore_uri, restore, reservation
+
+
+def assert_restore_isolated(stack, binary, restore_uri, restore, resource, generation, parent, child, deadline, auth):
+    role, password = "dc21_continuation_" + secrets.token_hex(6), secrets.token_hex(20)
+    restore('CREATE ROLE :"role" LOGIN PASSWORD :\'password\';', role=role, password=password)
+    stack.callback(restore, 'DROP ROLE :"role";', role=role)
+    stack.callback(restore, 'DROP OWNED BY :"role";', role=role)
+    restore("""
+        GRANT USAGE ON SCHEMA public TO :"role";
+        GRANT SELECT,INSERT,UPDATE,DELETE,TRUNCATE ON ALL TABLES IN SCHEMA public TO :"role";
+    """, role=role)
+    address = urlsplit(restore_uri)
+    runtime = address._replace(netloc=f"{role}:{password}@{address.hostname}:{address.port}").geturl()
+    for table in ("nd_outbox_writer", "nd_outbox_continuation_profile", "nd_outbox_continuation",
+                  "nd_outbox_continuation_move", "nd_outbox_continuation_import", "nd_submission"):
+        expect(restore("""
+            SELECT count(*) FROM pg_trigger
+            WHERE tgrelid=to_regclass('public.'||:'table') AND tgname='nd_restored_outbox_quarantine'
+              AND tgenabled='A' AND tgtype=62 AND tgqual IS NULL
+              AND tgfoid=to_regprocedure('public.nd_reject_restored_outbox_writer_change()');
+        """, table=table), "1")
+        for statement in (f"DELETE FROM public.{table} WHERE false", f"TRUNCATE public.{table} CASCADE"):
+            result = subprocess.run(["psql", "-Xqw", "-v", "ON_ERROR_STOP=1", "-d", runtime, "-c", statement],
+                                    capture_output=True, text=True)
+            assert result.returncode and ("quarantined" in result.stderr or "facts are immutable" in result.stderr), result.stderr
+
+    status_body = json.dumps(dict(parent=parent, deadline=deadline))
+    receiver_uri, empty = stack.enter_context(database("receiver"))
+    _, peer = start(stack, binary, "receiver", receiver_uri, auth)
+    for epoch in (generation - 1, generation):
+        with patch.dict(os.environ, DC03_OUTBOX_CONTINUATION_FIXTURE="1"):
+            _, app = start(stack, binary, "outbox", runtime, auth, outbox_binding=(resource, epoch))
+        expect(request(app, "/continuation/beta/redeem", status_body, auth), (503, b"WRITER_UNAVAILABLE"))
+        expect(request(app, "/continuation/beta/find", '{"key":"not-yet-spent:next"}', auth), (200, b"UNAVAILABLE"))
+        _, worker = start(stack, binary, "outbox", runtime, auth, peer, outbox_drain=True,
+                          outbox_binding=(resource, epoch))
+        expect(request(worker, "/outbox/await-poll", "", auth), (200, b"POLLED"))
+    expect(restore("SELECT count(*) FROM nd_submission WHERE operation_id=:'child';", child=child), "0")
+    expect(restore("SELECT count(*) FROM fixture_continuation_effect;"), "1")
+    expect(restore("SELECT delivery_state,attempts FROM nd_outbox WHERE namespace='dc03';"), "READY|0")
+    expect(empty("SELECT applies FROM ledger;"), "0")
+    print("DC-21 Outbox continuation restore PASS: original reservation retained; restored generations cannot redeem or dispatch")
+
+
+def run(binary, with_restore=False):
     with ExitStack() as stack:
         source_uri, source = stack.enter_context(database("outbox_migration"))
         target_uri, target = stack.enter_context(database("outbox_migration"))
@@ -72,7 +157,11 @@ def run(binary):
 
         spent_parent = begin("alpha", "already-spent")
         unspent_parent = begin("beta", "not-yet-spent")
-        expect(workflow(source_app, "alpha", "normal", key="fills-normal")[0], 200)
+        if with_restore:
+            _, normal_port = start(stack, binary, "outbox", source_uri, auth, outbox_binding=source_binding)
+            expect(call(normal_port, "/outbox/submit", dict(key="fills-normal", payload="7", deadline=deadline))[0], 200)
+        else:
+            expect(workflow(source_app, "alpha", "normal", key="fills-normal")[0], 200)
         status, body = workflow(source_app, "alpha", "redeem", parent=spent_parent)
         expect(status, 200)
         spent_child = body.decode()
@@ -178,6 +267,7 @@ def run(binary):
         expect(target("SELECT resource_id,generation,physical_limit,continuation_reserve FROM nd_outbox_continuation_profile;"),
                f"{target_binding[0]}|{target_binding[1]}|5|2")
         expect(target("SELECT count(*) FROM nd_submission WHERE operation_id=:'id';", id=unspent_child), "0")
+        archive = restore_snapshot(stack, target_uri, target_binding[0], target_binding[1] + 1, unspent_parent) if with_restore else None
         expect(workflow(source_app, "beta", "redeem", parent=unspent_parent), (503, b"WRITER_UNAVAILABLE"))
         expect(workflow(target_app, "alpha", "redeem", parent=spent_parent), (200, spent_child.encode()))
         expect(workflow(target_app, "beta", "redeem", parent=unspent_parent), (200, unspent_child.encode()))
@@ -185,10 +275,17 @@ def run(binary):
         expect(workflow(target_app, "beta", "normal", key="still-capped"), (503, b"ADMISSION_REJECTED"))
         expect(target("SELECT count(*) FROM fixture_continuation_effect;"), "2")
         expect(source("SELECT count(*) FROM fixture_continuation_effect;"), "1")
+        if archive:
+            restore_uri, restored, archived_child = archive
+            expect(archived_child, unspent_child)
+            assert_restore_isolated(stack, binary, restore_uri, restored, target_binding[0], target_binding[1] + 1,
+                                    unspent_parent, archived_child, deadline, auth)
         print("DC-18/DC-50 Outbox continuation move PASS: spent and unspent identities retain one writer and original replies")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
-    run(parser.parse_args().binary.resolve(strict=True))
+    parser.add_argument("--with-restore", action="store_true")
+    args = parser.parse_args()
+    run(args.binary.resolve(strict=True), with_restore=args.with_restore)
