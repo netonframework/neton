@@ -322,6 +322,14 @@ def run(binary, with_restore=False, with_saga_group=False, with_frozen_saga_grou
         archive = restore_snapshot(stack, target_uri, target_binding[0], target_binding[1] + 1, unspent_parent) if with_restore else None
         expect(workflow(source_app, "beta", "redeem", parent=unspent_parent), (503, b"WRITER_UNAVAILABLE"))
         expect(workflow(target_app, "alpha", "redeem", parent=spent_parent), (200, spent_child.encode()))
+        target("""
+            CREATE TABLE saved_parent AS SELECT * FROM nd_outbox WHERE operation_id=:'id';
+            DELETE FROM nd_outbox WHERE operation_id=:'id';
+        """, id=unspent_parent)
+        expect(workflow(target_app, "beta", "redeem", parent=unspent_parent), (503, b"WRITER_UNAVAILABLE"))
+        expect(target("SELECT count(*) FROM fixture_continuation_effect;"), "1")
+        expect(target("SELECT count(*) FROM nd_submission WHERE operation_id=:'id';", id=unspent_child), "0")
+        target("INSERT INTO nd_outbox SELECT * FROM saved_parent; DROP TABLE saved_parent;")
         expect(workflow(target_app, "beta", "redeem", parent=unspent_parent), (200, unspent_child.encode()))
         expect(workflow(target_app, "beta", "redeem", parent=unspent_parent), (200, unspent_child.encode()))
         expect(workflow(target_app, "beta", "normal", key="still-capped"), (503, b"ADMISSION_REJECTED"))

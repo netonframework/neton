@@ -174,18 +174,21 @@ internal object OutboxContinuationTransfer {
                 FROM facts WHERE cursor LIKE 't:%'
             ), usage AS (
                 SELECT count(*) AS reserved,count(child.operation_id) AS spent,count(*) FILTER (WHERE
-                    p.operation_id IS NULL OR c.child_operation_id IS NULL OR c.parent_operation_id=c.child_operation_id
+                    p.operation_id IS NULL OR parent_event.operation_id IS NULL OR parent_event.fanout_invocation_id IS NOT NULL
+                    OR c.child_operation_id IS NULL OR c.parent_operation_id=c.child_operation_id
                     OR (c.child_digest ~ '^v1:sha256:[0-9a-f]{64}$') IS NOT TRUE
                     OR octet_length(c.child_key) NOT BETWEEN 1 AND 128
                     OR (child.operation_id IS NULL AND keyed.operation_id IS NOT NULL)
                     OR (child.operation_id IS NOT NULL AND ((child.namespace,child.tenant,child.caller_scope,
                         child.submission_key,child.request_digest) IS DISTINCT FROM
-                        (c.namespace,c.tenant,c.caller_scope,c.child_key,c.child_digest) OR message.operation_id IS NULL))
+                        (c.namespace,c.tenant,c.caller_scope,c.child_key,c.child_digest) OR message.operation_id IS NULL
+                        OR message.fanout_invocation_id IS NOT NULL))
                     OR EXISTS (SELECT 1 FROM claims other WHERE other.child_operation_id=c.parent_operation_id)
                 ) AS invalid
                 FROM claims c
                 LEFT JOIN nd_submission p ON (p.namespace,p.tenant,p.caller_scope,p.operation_id)=
                     (c.namespace,c.tenant,c.caller_scope,c.parent_operation_id)
+                LEFT JOIN nd_outbox parent_event ON parent_event.operation_id=p.operation_id
                 LEFT JOIN nd_submission child ON child.operation_id=c.child_operation_id
                 LEFT JOIN nd_submission keyed ON (keyed.namespace,keyed.tenant,keyed.caller_scope,keyed.submission_key)=
                     (c.namespace,c.tenant,c.caller_scope,c.child_key)

@@ -64,6 +64,24 @@ def run(binary):
 
         expect(call(first, "beta", "parent-rollback", key="rollback"), rolled_back)
         expect(counts(), "0|0|0|0|0")
+        sql("""
+            CREATE FUNCTION change_reservation() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN NEW.child_key='different-child'; RETURN NEW; END $$;
+            CREATE TRIGGER zz_change_reservation BEFORE INSERT ON nd_outbox_continuation
+                FOR EACH ROW EXECUTE FUNCTION change_reservation();
+        """)
+        expect(call(first, "beta", "begin", key="parent"), paused)
+        expect(counts(), "0|0|0|0|0")
+        sql("DROP TRIGGER zz_change_reservation ON nd_outbox_continuation; DROP FUNCTION change_reservation();")
+        sql("""
+            CREATE FUNCTION redirect_parent() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN NEW.fanout_invocation_id=gen_random_uuid(); RETURN NEW; END $$;
+            CREATE TRIGGER zz_redirect_parent BEFORE INSERT ON nd_outbox
+                FOR EACH ROW EXECUTE FUNCTION redirect_parent();
+        """)
+        expect(call(first, "beta", "begin", key="parent"), paused)
+        expect(counts(), "0|0|0|0|0")
+        sql("DROP TRIGGER zz_redirect_parent ON nd_outbox; DROP FUNCTION redirect_parent();")
         parent = accepted(first, "beta", "begin", key="parent")
         expect(accepted(second, "beta", "begin", key="parent"), parent)
         expect(call(second, "beta", "child-rollback", parent=parent), rolled_back)
@@ -105,6 +123,15 @@ def run(binary):
         expect(counts(), "3|3|2|2|0")
 
         child = sql("SELECT child_operation_id FROM nd_outbox_continuation WHERE parent_operation_id=:'parent';", parent=parent)
+        sql("""
+            CREATE FUNCTION change_envelope() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN NEW.payload='changed'; RETURN NEW; END $$;
+            CREATE TRIGGER zz_change_envelope BEFORE INSERT ON nd_outbox
+                FOR EACH ROW EXECUTE FUNCTION change_envelope();
+        """)
+        expect(call(second, "beta", "redeem", parent=parent), paused)
+        expect(counts(), "3|3|2|2|0")
+        sql("DROP TRIGGER zz_change_envelope ON nd_outbox; DROP FUNCTION change_envelope();")
         with unread_post(first, route("beta", "redeem"), wire(parent=parent), auth) as pending:
             try:
                 committed = wait_for(

@@ -168,7 +168,7 @@ class DurableClient(
                 if (reservations.lookup(prior, continuation) == null) throw SubmissionConflict()
                 return@enlistedMutation EnlistedMessage(prior)
             }
-            val id = appendFresh(parent)
+            val id = appendFresh(parent, continuationParent = true)
             reservations.reserve(id, continuation)
             EnlistedMessage(id)
         }
@@ -216,8 +216,11 @@ class DurableClient(
         return prior.string("id")
     }
 
-    private suspend fun appendFresh(submission: Submission, reservedId: String? = null): String {
-        // Distinguish no admission from a key whose envelope was suppressed by a trigger.
+    private suspend fun appendFresh(submission: Submission, reservedId: String? = null,
+        continuationParent: Boolean = false): String {
+        // Check persisted values, not just row counts: a trigger can redirect a reserved write.
+        // Legacy single-event writers do not require the V029 fan-out column.
+        val singleTarget = if (continuationParent || reservedId != null) "AND fanout_invocation_id IS NULL" else ""
         val trace = currentHttpTrace()
         val row = db.fetchAll("""
             WITH admitted AS (
@@ -227,7 +230,10 @@ class DurableClient(
                 FROM (SELECT extract(epoch FROM clock_timestamp()) AS now) t
                 WHERE :accept > t.now AND :retain <= t.now + 2592000
                     AND (SELECT count(*) FROM nd_submission) < $MAX_OUTBOX_SUBMISSIONS
-                RETURNING operation_id, namespace, tenant, caller_scope
+                RETURNING operation_id, namespace, tenant, caller_scope,
+                    namespace=:ns AND tenant=:tenant AND caller_scope=:caller AND submission_key=:key
+                    AND request_digest=$OUTBOX_SUBMISSION_DIGEST AND retention_until=:retain
+                    AND (CAST(:reserved AS text) IS NULL OR operation_id::text=CAST(:reserved AS text)) AS matches
             ), published AS (
                 INSERT INTO nd_outbox(namespace, tenant, caller_scope, operation_id, destination, target_id, subscription_version,
                                       operation_type, schema_version, kind, reply_mode, payload, accept_until, execute_until,
@@ -235,9 +241,16 @@ class DurableClient(
                 SELECT namespace, tenant, caller_scope, operation_id, :destination, :target, :subscription,
                        :operation, :schema, 'EVENT', 'NONE', :payload, :accept, :execute,
                        CAST(:trace AS text), CAST(:parent AS text)
-                FROM admitted RETURNING operation_id, namespace, tenant, caller_scope
+                FROM admitted WHERE matches
+                RETURNING operation_id, namespace, tenant, caller_scope,
+                    destination=:destination AND target_id=:target AND subscription_version=:subscription
+                    AND operation_type=:operation AND schema_version=:schema AND payload=:payload
+                    AND accept_until=:accept AND execute_until=:execute AND delivery_state='READY'
+                    $singleTarget
+                    AND delivery_trace_id IS NOT DISTINCT FROM CAST(:trace AS text)
+                    AND delivery_parent_span_id IS NOT DISTINCT FROM CAST(:parent AS text) AS matches
             )
-            SELECT a.operation_id::text AS id, p.operation_id IS NOT NULL AS published
+            SELECT a.operation_id::text AS id, coalesce(p.matches,false) AS published
             FROM admitted a LEFT JOIN published p USING (operation_id, namespace, tenant, caller_scope)
         """.trimIndent(), keyArgs(submission.key) + mapOf(
             "input" to submission.digestInput(), "reserved" to reservedId,
