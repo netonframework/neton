@@ -856,8 +856,7 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
         require(hash(authority.planDigest) && authority.migration.length in 1..128 && authority.controllerToken.length in 1..128)
         return storageTransaction {
             execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-            execute("SET LOCAL lock_timeout='5s'")
-            execute("SET LOCAL statement_timeout='8s'")
+            limitDurableWaits(lockMillis = 5_000, statementMillis = 8_000)
             val gate = if (exclusive) "pg_try_advisory_xact_lock" else "pg_try_advisory_xact_lock_shared"
             if (!fetchAll("SELECT $gate(hashtextextended(:gate_key,0)) AS held", mapOf("gate_key" to "neton-durable:$resource"))
                     .single().boolean("held")) throw MigrationBatchConflict()

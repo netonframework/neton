@@ -143,6 +143,40 @@ def hold_outbox_row(sql, operation):
                               f"WHERE operation_id='{uuid.UUID(operation)}' FOR UPDATE;", "Outbox row")
 
 
+def install_target_timeout_checks(target, *tables):
+    # DC-42: set defaults before any controller can pool a target connection.
+    target("""
+        ALTER DATABASE :"DBNAME" SET lock_timeout = '750ms';
+        ALTER DATABASE :"DBNAME" SET statement_timeout = '4s';
+        ALTER DATABASE :"DBNAME" SET idle_in_transaction_session_timeout = '12s';
+
+        CREATE FUNCTION public.dc42_check_timeouts() RETURNS trigger LANGUAGE plpgsql AS $$
+        DECLARE
+            actual text[];
+        BEGIN
+            -- A restored archive may include these triggers, but not the database defaults.
+            IF current_database() <> TG_ARGV[0] THEN
+                RETURN NEW;
+            END IF;
+            actual := ARRAY[
+                (SELECT setting FROM pg_catalog.pg_settings WHERE name = 'lock_timeout'),
+                (SELECT setting FROM pg_catalog.pg_settings WHERE name = 'statement_timeout'),
+                (SELECT setting FROM pg_catalog.pg_settings WHERE name = 'idle_in_transaction_session_timeout')
+            ];
+            IF actual IS DISTINCT FROM ARRAY['750', '4000', '12000'] THEN
+                RAISE EXCEPTION 'DC-42 % INSERT: expected lock/statement/idle-in-transaction ms {750,4000,12000}, got %',
+                    TG_TABLE_NAME, actual;
+            END IF;
+            RETURN NEW;
+        END $$;
+    """)
+    for table in tables:
+        target("""
+            CREATE TRIGGER dc42_check_insert BEFORE INSERT ON public.:"relation"
+                FOR EACH ROW EXECUTE FUNCTION public.dc42_check_timeouts(:'DBNAME');
+        """, relation=table)
+
+
 @contextmanager
 def _hold_fixture_lock(sql, query, label):
     locker = subprocess.Popen(["psql", "-XqAtw", "-h", "127.0.0.1", "-d", sql("SELECT current_database();")],

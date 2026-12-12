@@ -93,13 +93,13 @@ class SerialSagaAuthorityRead(private val target: DbContext, private val plan: S
             val value = try {
                 target.transaction {
                     execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+                    limitSerialSagaWaits()
                     requireSerialSagaLiveRestoreBoundary()
                 }
                 if (!authorize()) return@withTimeoutOrNull denied()
                 val proof = readTrustedProof(plan)
                 if (proof == null || proof.plan != plan) unknown else target.transaction {
-                    execute("SET LOCAL lock_timeout='1s'")
-                    execute("SET LOCAL statement_timeout='1s'")
+                    limitSerialSagaWaits()
                     if (!serialSagaScopeLock(plan.scope, exclusive = false)) return@transaction unknown
                     val live = serialSagaCutover(plan.scope) ?: return@transaction unknown
                     if (live.string("phase") != "ACTIVE" || live.long("writer_epoch") != plan.target.epoch ||

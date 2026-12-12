@@ -1,3 +1,4 @@
+import neton.database.adapter.sqlx.isPostgresLockUnavailable
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -64,6 +65,7 @@ import neton.storage.s3.S3VersionedMultipartStorage
 @Serializable
 private data class PayloadGroupRetirementRequest(val plan: MigrationCutoverPlan)
 
+@OptIn(neton.core.annotations.InternalNetonApi::class)
 internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: DbContext, auto: Boolean,
     migrationDb: DbContext = db, env: (String) -> String) {
     val closedExternalDrain = getEnv("DC03_PAYLOAD_CLOSED_EXTERNAL_DRAIN") == "1"
@@ -586,6 +588,12 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
                         catch (failure: PayloadIntegrityFailure) {
                             ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
                             ctx.response.text("PAYLOAD_UNAVAILABLE:${failure.problem.name}")
+                            return@post null
+                        }
+                        catch (failure: Exception) {
+                            if (failure is CancellationException || !failure.isPostgresLockUnavailable()) throw failure
+                            ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                            ctx.response.text("PAYLOAD_LOCK_TIMEOUT")
                             return@post null
                         }
                         if (response == null) ctx.response.status = HttpStatus.CONFLICT

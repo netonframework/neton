@@ -33,6 +33,7 @@ internal class PayloadReferenceTransaction(private val db: DbContext, private va
             db.transaction {
                 check(this === db) { "Payload references require their exact bound DbContext" }
                 val id = checkNotNull(db.transactionIdentity())
+                limitDurableWaits()
                 if (!admit(db)) throw PayloadReferencePaused()
                 val proof = Proof(this@PayloadReferenceTransaction, id)
                 withContext(proof) {

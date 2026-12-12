@@ -14,6 +14,53 @@ from durable_payload import minio, run as ordinary_payload
 from durable_payload_external_closure import Minio
 
 
+def reference_limits(binary, config, short):
+    with ExitStack() as stack:
+        uri, sql = stack.enter_context(database("payload"))
+        sql((ROOT / "neton-durable/sql/postgresql/V027__payload_io_drain.sql").read_text())
+        lock, statement, idle = (250, 1500, 3500) if short else (0, 0, 0)
+        sql("""
+            ALTER DATABASE :"DBNAME" SET lock_timeout = :lock_ms;
+            ALTER DATABASE :"DBNAME" SET statement_timeout = :stmt_ms;
+            ALTER DATABASE :"DBNAME" SET idle_in_transaction_session_timeout = :idle_ms;
+            CREATE FUNCTION verify_payload_limits() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                IF (SELECT setting FROM pg_settings WHERE name='lock_timeout') IS DISTINCT FROM TG_ARGV[0]
+                   OR (SELECT setting FROM pg_settings WHERE name='statement_timeout') IS DISTINCT FROM TG_ARGV[1]
+                   OR (SELECT setting FROM pg_settings WHERE name='idle_in_transaction_session_timeout') IS DISTINCT FROM TG_ARGV[2]
+                THEN RAISE EXCEPTION 'Unexpected DC-42 limits on %', TG_TABLE_NAME;
+                END IF;
+                RETURN NEW;
+            END $$;
+            CREATE TRIGGER check_upload BEFORE INSERT ON nd_payload FOR EACH ROW
+                EXECUTE FUNCTION verify_payload_limits(:'lock_cap', :'upload_cap', :'idle_cap');
+            CREATE TRIGGER check_reference BEFORE INSERT ON nd_payload_ref FOR EACH ROW
+                EXECUTE FUNCTION verify_payload_limits(:'lock_cap', :'ref_cap', :'idle_cap');
+        """, lock_ms=lock, stmt_ms=statement, idle_ms=idle, lock_cap=lock or 5000,
+            upload_cap=statement or 5000, ref_cap=statement or 8000, idle_cap=idle or 15000)
+        auth = secrets.token_hex(32)
+        _, port = start(stack, binary, "payload", uri, auth, payload=dict(config, IO_DRAIN="1"))
+
+        def call(op, body):
+            return request(port, f"/payload/{op}", body, auth)
+
+        status, body = call("begin", "managed")
+        expect(status, 200)
+        key, token = body.decode().split("|")
+        expect(call("managed-put", f"{key}|{token}|original"), (200, b"STORED"))
+        expect(call("stage", f"{key}|{token}"), (200, b"STAGED"))
+        if short:
+            # The fixture takes this lock after inserting the reference, before commit.
+            with _hold_fixture_lock(sql, "SELECT pg_backend_pid() FROM payload_attach_gate WHERE id=1 FOR UPDATE;",
+                                    "payload precommit"):
+                expect(call("attach", f"{key}|owner"), (503, b"PAYLOAD_LOCK_TIMEOUT"))
+                expect(sql("SELECT count(*) FROM nd_payload_ref;"), "0")
+                expect(sql("SELECT state FROM nd_payload WHERE object_key=:'key';", key=key), "STAGED")
+        expect(call("attach", f"{key}|owner"), (200, b"ATTACHED"))
+        expect(sql("SELECT object_key,owner FROM nd_payload_ref;"), f"{key}|owner")
+        expect(call("detach", f"{key}|owner"), (200, b"DETACHED"))
+
+
 def run(binary, config, exists, timeout, reader_first):
     with ExitStack() as stack:
         uri, sql = stack.enter_context(database("payload"))
@@ -365,6 +412,9 @@ if __name__ == "__main__":
     ordinary_payload(binary)
     with ExitStack() as stack:
         config, exists, overwrite = minio(stack, fault_writer=True)
+        for short in (True, False):
+            reference_limits(binary, config, short)
+        print("DC-42 payload limits PASS: host bounds, default caps, rollback and same-key retry")
         external_admission_excludes_managed_drain(binary)
         read_commit_crosses_cutoff(binary, config)
         late_integrity_result(binary, config, overwrite)

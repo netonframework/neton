@@ -17,6 +17,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from durable_dc03 import ROOT, _hold_fixture_lock, database, expect, request, start, stop
+from durable_dc03 import install_target_timeout_checks
 from durable_outbox_copy import wait_for
 from saga_recovery_capacity import process_log, process_log_path
 from saga_forward_cutover import kill, unread_post
@@ -64,6 +65,8 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
         if migrate:
             target_uri, target = stack.enter_context(database("coordinator"))
             install(target)
+            if dependency_group:
+                install_target_timeout_checks(target, "ns_serial_saga_cutover")
 
             class ControllerPeer(BaseHTTPRequestHandler):
                 def log_message(self, *args):

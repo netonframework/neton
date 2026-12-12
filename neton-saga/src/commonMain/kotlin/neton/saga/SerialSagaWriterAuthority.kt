@@ -1,5 +1,7 @@
 package neton.saga
 
+import neton.durable.limitDurableMaintenanceWaits
+
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonPrimitive
@@ -59,7 +61,7 @@ internal suspend fun DbContext.serialSagaWriterAuthorized(scope: SagaStartScope,
 }
 
 internal suspend fun DbContext.requireSerialSagaLocalRead(scope: SagaStartScope, epoch: Long) {
-    limitSerialSagaReadWaits()
+    limitSerialSagaWaits()
     val installed = try {
         serialSagaScopeLock(scope, exclusive = false, tryShared = true)
     } catch (_: SerialSagaMaintenanceBusy) {
@@ -71,13 +73,9 @@ internal suspend fun DbContext.requireSerialSagaLocalRead(scope: SagaStartScope,
     if (!allowed) throw SerialSagaWriterFenced()
 }
 
-private suspend fun DbContext.limitSerialSagaReadWaits() {
-    fetchAll("""
-        SELECT CASE WHEN setting::integer NOT BETWEEN 1 AND 1000
-            THEN set_config(name,'1s',true) END AS capped
-        FROM pg_settings WHERE name IN ('lock_timeout','statement_timeout')
-    """.trimIndent()).also { check(it.size == 2) }
-}
+@OptIn(neton.core.annotations.InternalNetonApi::class)
+internal suspend fun DbContext.limitSerialSagaWaits(lockMillis: Int = 1000, statementMillis: Int = 1000) =
+    limitDurableMaintenanceWaits(lockMillis, statementMillis)
 
 internal enum class SerialSagaResultAdmission { ACTIVE, EVIDENCE_ONLY, FENCED }
 
@@ -128,7 +126,7 @@ internal class SerialSagaWriterDb(
         if (receiptRead) {
             check(commandScope == null)
             execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED, READ ONLY")
-            limitSerialSagaReadWaits()
+            limitSerialSagaWaits()
         }
         val installed = try {
             serialSagaScopeLock(scope, exclusive = false, tryShared = receiptRead)

@@ -208,15 +208,8 @@ private suspend fun DbContext.timerLock(scope: String, exclusive: Boolean) {
 }
 
 /** Cap timer SQL waits before taking any migration or domain lock; never widen host limits. */
-internal suspend fun DbContext.limitTimerWaits(lockMillis: Int = 5_000, statementMillis: Int = 10_000) {
-    val settings = fetchAll("""
-        SELECT CASE WHEN setting::integer NOT BETWEEN 1 AND limits.millis
-            THEN set_config(name, limits.millis::text, true) END AS applied
-        FROM pg_settings JOIN (VALUES ('lock_timeout', CAST(:lock_ms AS integer)),
-            ('statement_timeout', CAST(:stmt_ms AS integer))) AS limits(name,millis) USING(name)
-    """.trimIndent(), mapOf("lock_ms" to lockMillis, "stmt_ms" to statementMillis))
-    check(settings.size == 2) { "Timer operations require transaction-local timeout settings" }
-}
+internal suspend fun DbContext.limitTimerWaits(lockMillis: Int = 5_000, statementMillis: Int = 10_000) =
+    limitDurableWaits(lockMillis, statementMillis)
 
 internal suspend fun DbContext.timerAuthority(scope: String): Boolean {
     check(inTransaction())

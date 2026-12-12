@@ -150,19 +150,8 @@ internal class DurableTransactionBridge(private val db: DbContext, private val w
         }
     }
 
-    private suspend fun DbContext.transactionLimits(lockMillis: Int = 5_000) {
-        // Apply local caps before taking the gate, without lengthening a deployment's tighter limits.
-        val settings = fetchAll("""
-            SELECT current_setting('transaction_isolation') AS isolation,
-                CASE WHEN setting::integer NOT BETWEEN 1 AND limits.millis
-                    THEN set_config(name, limits.millis::text, true) END AS applied
-            FROM pg_settings JOIN (VALUES ('lock_timeout', CAST(:lock_ms AS integer)), ('statement_timeout', 8000),
-                ('idle_in_transaction_session_timeout', 15000)) AS limits(name, millis) USING (name)
-        """.trimIndent(), mapOf("lock_ms" to lockMillis))
-        // A fresh snapshot after acquiring the writer row is required for admission and lookup.
-        check(settings.size == 3) { "Outbox requires transaction-local timeout settings" }
-        check(settings.all { it.string("isolation") == "read committed" }) { "Outbox requires READ COMMITTED" }
-    }
+    private suspend fun DbContext.transactionLimits(lockMillis: Int = 5_000) =
+        limitDurableWaits(lockMillis = lockMillis, requireReadCommitted = true)
 
     private suspend fun DbContext.lockWriter(write: Boolean, rejectDrain: Boolean = write) {
         transactionLimits()

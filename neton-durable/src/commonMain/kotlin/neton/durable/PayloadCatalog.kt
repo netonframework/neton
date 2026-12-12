@@ -184,7 +184,7 @@ class PayloadCatalog private constructor(
         }
         return storageTransaction {
             execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-            execute("SET LOCAL statement_timeout='5s'")
+            limitDurableWaits(statementMillis = 5_000)
             if (ioDrain?.admit(this) == false) return@storageTransaction null
             if (!reserveCleanupCapacity()) return@storageTransaction null
             if (owner == null) insertUpload(uploadMillis, retainMillis, phase)
@@ -300,9 +300,9 @@ class PayloadCatalog private constructor(
         var closed = 0
         repeat(limit) {
             val candidate = storageTransaction {
-                execute("SET LOCAL statement_timeout='5s'")
+                if (closedExternal) execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+                limitDurableWaits(statementMillis = 5_000)
                 if (closedExternal) {
-                    execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
                     if (!checkNotNull(ioDrain).admit(this)) return@storageTransaction null
                 }
                 fetchAll("""
@@ -365,7 +365,7 @@ class PayloadCatalog private constructor(
         outsideTransaction()
         check(ioDrain == null)
         storageTransaction {
-            execute("SET LOCAL statement_timeout='5s'")
+            limitDurableWaits(statementMillis = 5_000)
             execute("""
                 DELETE FROM nd_payload WHERE $predicate AND upload_token=CAST(:token AS uuid)
                   AND upload_phase='UNCLAIMED' AND state='UPLOADING'
@@ -424,9 +424,9 @@ class PayloadCatalog private constructor(
     private suspend fun updateCurrentUpload(params: Map<String, String>, update: String,
         lockPredicate: String = "$predicate AND upload_token=CAST(:token AS uuid)"): Boolean =
         storageTransaction {
-            execute("SET LOCAL statement_timeout='5s'")
+            if (ioDrain != null) execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            limitDurableWaits(statementMillis = 5_000)
             if (ioDrain != null) {
-                execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
                 if (!ioDrain.admit(this)) return@storageTransaction false
             }
             // A lock-only blocker need not make UPDATE re-evaluate a predicate
@@ -517,7 +517,7 @@ class PayloadCatalog private constructor(
         require(uploadMillis in 1..86_400_000 && retainMillis in uploadMillis..2_592_000_000)
         return storageTransaction {
             execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-            execute("SET LOCAL statement_timeout='5s'")
+            limitDurableWaits(statementMillis = 5_000)
             if (ioDrain?.admit(this) == false) return@storageTransaction null
             if (!reserveCleanupCapacity()) return@storageTransaction null
             fetchAll("""
@@ -547,9 +547,9 @@ class PayloadCatalog private constructor(
         check((operation == MultipartOperation.COMPLETING) == manifest.isNotEmpty())
         check(trackedPartNumber == null || (operation == MultipartOperation.PART && versioned && trackedPartNumber in 1..4))
         return storageTransaction {
-            execute("SET LOCAL statement_timeout='5s'")
+            if (closedExternal) execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            limitDurableWaits(statementMillis = 5_000)
             if (closedExternal) {
-                execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
                 if (!checkNotNull(ioDrain).admit(this)) return@storageTransaction null
             }
             val scope = versionedMultipartScope(versioned)
@@ -596,7 +596,7 @@ class PayloadCatalog private constructor(
     internal suspend fun claimExpiredMultipartAbort(store: String, versioned: Boolean): ExpiredMultipartAbort? =
         storageTransaction {
             execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-            execute("SET LOCAL statement_timeout='5s'")
+            limitDurableWaits(statementMillis = 5_000)
             if (ioDrain?.admit(this) == false) return@storageTransaction null
             // Claim one at a time: a process loss must not strand a whole batch before I/O.
             fetchAll("""
@@ -662,7 +662,7 @@ class PayloadCatalog private constructor(
         val scope = versionedMultipartScope(true)
         return storageTransaction {
             execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-            execute("SET LOCAL statement_timeout='5s'")
+            limitDurableWaits(statementMillis = 5_000)
             if (!checkNotNull(ioDrain).admit(this)) return@storageTransaction false
             val args = params + ("id" to uploadId)
             val row = fetchAll("""
@@ -740,7 +740,7 @@ class PayloadCatalog private constructor(
             if (evidence == null || evidence.length !in 1..128 || evidence.any { it !in '!'..'~' }) return@externalProbe false
             storageTransaction {
                 execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-                execute("SET LOCAL statement_timeout='5s'")
+                limitDurableWaits(statementMillis = 5_000)
                 if (!checkNotNull(ioDrain).admit(this)) return@storageTransaction false
                 if (fetchAll("SELECT 1 FROM nd_payload WHERE $active AND $migrationRestoreOpen FOR UPDATE",
                         exact).isEmpty()) return@storageTransaction false
@@ -788,7 +788,7 @@ class PayloadCatalog private constructor(
     private suspend fun settleMultipartLifecycle(params: Map<String, String>, scope: String, step: String,
         attempt: PayloadMultipartMutationAttempt, evidence: String, observed: MultipartMutationObservation): Boolean = storageTransaction {
         execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-        execute("SET LOCAL statement_timeout='5s'")
+        limitDurableWaits(statementMillis = 5_000)
         if (!checkNotNull(ioDrain).admit(this)) return@storageTransaction false
         val row = fetchAll("""
             SELECT multipart_nonce::text AS nonce,multipart_id FROM nd_payload
@@ -1024,7 +1024,7 @@ class PayloadCatalog private constructor(
         if (!closedExternal) return work()
         val token = storageTransaction {
             execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-            execute("SET LOCAL statement_timeout='5s'")
+            limitDurableWaits(statementMillis = 5_000)
             if (!checkNotNull(ioDrain).admit(this)) return@storageTransaction null
             if (fetchAll("SELECT 1 FROM nd_payload WHERE $eligible AND $migrationRestoreOpen FOR UPDATE", params).isEmpty())
                 return@storageTransaction null
@@ -1038,7 +1038,7 @@ class PayloadCatalog private constructor(
         // A timeout, cancellation, process loss or ambiguous commit leaves its durable witness.
         val value = work() ?: return null
         storageTransaction {
-            execute("SET LOCAL statement_timeout='5s'")
+            limitDurableWaits(statementMillis = 5_000)
             check(execute("""
                 DELETE FROM nd_payload_external_probe WHERE $predicate AND token=CAST(:token AS uuid)
                   AND $migrationRestoreOpen
@@ -1287,7 +1287,7 @@ class PayloadCatalog private constructor(
 
     private suspend fun settleExactDelete(attempt: PayloadVersionDeleteAttempt, store: String?): Boolean = storageTransaction {
         execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-        execute("SET LOCAL statement_timeout='5s'")
+        limitDurableWaits(statementMillis = 5_000)
         if (!checkNotNull(ioDrain).admit(this)) return@storageTransaction false
         val row = lock(attempt.objectKey) ?: return@storageTransaction false
         if (row.stringOrNull("multipart_store") != store || row.integrityProblem() != null ||

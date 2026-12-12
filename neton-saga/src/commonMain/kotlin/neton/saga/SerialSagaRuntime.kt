@@ -159,11 +159,7 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
     }
 
     private suspend fun DbContext.settleDrainResult(ref: SagaInvocationRef, result: SagaStepResult): SagaResultDisposition {
-        fetchAll("""
-            SELECT CASE WHEN setting::integer NOT BETWEEN 1 AND limits.millis
-                THEN set_config(name,limits.millis::text,true) END AS applied
-            FROM pg_settings JOIN (VALUES ('lock_timeout',500),('statement_timeout',2000)) AS limits(name,millis) USING (name)
-        """.trimIndent()).also { check(it.size == 2) { "Saga drain evidence requires transaction-local timeouts" } }
+        limitSerialSagaWaits(500, 2000)
         val saga = lock(ref.sagaId, skipLocked = true) ?: return SagaResultDisposition.RETRY_AUTHORITY
         val invocation = findInvocation(saga, ref.invocationId) ?: return SagaResultDisposition.NOT_MATCHED
         if (invocation.intent.ref != ref) return SagaResultDisposition.NOT_MATCHED

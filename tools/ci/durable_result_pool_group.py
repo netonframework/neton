@@ -14,6 +14,7 @@ from queue import Queue
 from unittest.mock import patch
 
 from durable_dc03 import ROOT, _hold_fixture_lock, database, expect, request, start
+from durable_dc03 import install_target_timeout_checks
 from durable_outbox_copy import wait_for
 from result_pool_restore import restore_pool
 from saga_forward_cutover import kill, unread_post
@@ -108,6 +109,7 @@ def run(binary, *, mixed=False):
                 file, = migrations.glob(f"V{number:03d}__*.sql")
                 sql(file.read_text())
             sql("CREATE TABLE receipt_gate(id integer PRIMARY KEY); INSERT INTO receipt_gate VALUES (1);")
+        install_target_timeout_checks(target, "nd_result_pool_move", "nd_migration_batch", "nd_migration_activation")
         a, b, empty = "dc03", "dc03-alt", "dc03-empty"
         scopes = {ns: dict(namespace=ns, tenant="local", source="orders", target="ledger") for ns in (a, b, empty)}
         source("""

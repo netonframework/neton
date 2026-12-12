@@ -50,6 +50,7 @@ internal class PayloadIoDrain(private val db: DbContext, private val tenant: Str
         require(id.length in 1..128 && timeoutMillis in 1..120_000)
         return storageTransaction {
             execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            limitDurableWaits(statementMillis = 5_000)
             if (!gate(shared = false)) return@storageTransaction null
             execute(if (closedExternal) """
                 INSERT INTO nd_payload_io_drain(tenant,drain_id,timeout_ms,deadline,profile)
@@ -73,7 +74,7 @@ internal class PayloadIoDrain(private val db: DbContext, private val tenant: Str
     // still block sealing: expiry alone does not prove the reader released its lease.
     suspend fun seal(retirement: MigrationRetirementReceipt): Boolean = storageTransaction {
         execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-        execute("SET LOCAL statement_timeout='5s'")
+        limitDurableWaits(statementMillis = 5_000)
         val args = scoped + mapOf("id" to retirement.plan.migration, "receipt" to retirement.receiptId)
         if (closedExternal) {
             if (!gate(shared = false)) return@storageTransaction false
@@ -122,7 +123,7 @@ internal class PayloadIoDrain(private val db: DbContext, private val tenant: Str
         if (expected.size !in 1..100 || byKey.size != expected.size)
             return@storageTransaction false
         execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-        execute("SET LOCAL statement_timeout='5s'")
+        limitDurableWaits(statementMillis = 5_000)
         if (!gate(shared = false)) return@storageTransaction false
         val args = scoped + mapOf("id" to retirement.plan.migration, "receipt" to retirement.receiptId)
         if (!sealClosedExternal(this, args)) return@storageTransaction false

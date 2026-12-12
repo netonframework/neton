@@ -198,8 +198,7 @@ class InboxMigration(private val db: DbContext, private val resource: String, pr
         check(!db.inTransaction())
         return db.transaction {
             execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-            execute("SET LOCAL lock_timeout='2s'")
-            execute("SET LOCAL statement_timeout='8s'")
+            limitDurableWaits(lockMillis = 2_000, statementMillis = 8_000)
             work()
         }
     }
