@@ -35,10 +35,41 @@ class PayloadMigrationCutover(
             mapOf("input" to canonical)).single().string("digest")
     }
 
+    /** Reserve this distinct profile before activation; its identity does not depend on generated target keys. */
+    suspend fun ownerProfileDigest(targetTenant: String): String {
+        check(!targetDb.inTransaction())
+        require(targetTenant.length in 1..128 && '\u0000' !in targetTenant)
+        val canonical = "neton-owned-payload-activation-v1:${sourceTenant.length}:$sourceTenant:" +
+            "${targetTenant.length}:$targetTenant:" + Json.encodeToString(member.plan)
+        return targetDb.fetchAll("SELECT encode(sha256(convert_to(:input,'UTF8')),'hex') AS digest",
+            mapOf("input" to canonical)).single().string("digest")
+    }
+
+    /** Inspect an opt-in target manifest after copying; independently verify it before recording verification. */
+    suspend fun ownerManifest(authority: MigrationAuthority, targetTenant: String): String =
+        target.ownerManifest(authority, member.plan, sourceTenant, targetTenant)
+
     /** First activation needs all three facts; replay returns the same committed target receipt. */
     suspend fun activate(authority: MigrationAuthority, admit: suspend DbContext.() -> Unit): MigrationActivationReceipt {
+        return activate(authority, profileDigest(), admit)
+    }
+
+    /**
+     * Publish app owner links, real catalog references and the activation receipt atomically.
+     * Apply V051 on the target. [install] must verify and lock the mapped app owners using local SQL only.
+     */
+    suspend fun activateOwned(authority: MigrationAuthority, targetTenant: String,
+        install: suspend DbContext.(List<MigrationOwnedPayload>) -> Unit): MigrationActivationReceipt =
+        activate(authority, ownerProfileDigest(targetTenant)) {
+            with(target) {
+                publishPayloadOwners(authority, member.plan.sourceResource, sourceTenant, targetTenant, member.manifestDigest, install)
+            }
+        }
+
+    private suspend fun activate(authority: MigrationAuthority, profile: String,
+        admit: suspend DbContext.() -> Unit): MigrationActivationReceipt {
         check(!sourceDb.inTransaction() && !targetDb.inTransaction())
-        return target.activatePayload(authority, member, profileDigest(), { plan ->
+        return target.activatePayload(authority, member, profile, { plan ->
             withTimeoutOrNull(10_000) {
                 val retirement = source.retirement(plan) ?: return@withTimeoutOrNull null
                 if (!drain.seal(retirement)) return@withTimeoutOrNull null

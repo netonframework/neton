@@ -2,8 +2,10 @@
 """Verify pinned Central metadata, not a claim of binary or runtime certification."""
 import argparse
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import hashlib
 import json
+import math
 from pathlib import Path
 import re
 import subprocess
@@ -18,6 +20,8 @@ from verify_abi_policy import MODULES
 
 ROOT = Path(__file__).resolve().parents[2]
 CENTRAL = "https://repo.maven.apache.org/maven2/com/netonstream/"
+CENTRAL_ATTEMPTS = 3
+CENTRAL_BACKOFF_SECONDS = 90
 GROUP = "com.netonstream"
 NS = {"m": "http://maven.apache.org/POM/4.0.0"}
 PROTOCOLS = {"io", "http", "tls", "websocket", "openssl-kotlin"}
@@ -107,19 +111,66 @@ def verify_metadata(artifact, extension, data):
     return sorted(targets)
 
 
-def fetch(url):
-    for attempt in range(3):
+class RefuseCentralRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+CENTRAL_OPENER = urllib.request.build_opener(RefuseCentralRedirect())
+
+
+class CentralBackoff:
+    """Bound the total time spent sleeping across metadata fetches in one online verification."""
+
+    def __init__(self):
+        self.remaining = CENTRAL_BACKOFF_SECONDS
+
+    def wait(self, url, delay):
+        if delay > self.remaining:
+            return False
+        self.remaining -= delay
+        print(f"Maven Central throttled {url}; retrying in {delay}s", file=sys.stderr)
+        time.sleep(delay)
+        return True
+
+
+def retry_after_seconds(value):
+    if value is None:
+        return 0
+    value = value.strip()
+    if re.fullmatch(r"[0-9]+", value):
+        digits = value.lstrip("0")
+        # Huge valid deltas exceed the entire budget; avoid unbounded integer parsing.
+        return int(digits or "0") if len(digits) <= len(str(CENTRAL_BACKOFF_SECONDS)) else math.inf
+    try:
+        at = parsedate_to_datetime(value)
+        # The obsolete asctime form of HTTP-date has implicit UTC.
+        if at.tzinfo is None:
+            at = at.replace(tzinfo=timezone.utc)
+        return max(0, math.ceil((at - datetime.now(timezone.utc)).total_seconds()))
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
+def fetch(url, backoff=None):
+    require(url.startswith(CENTRAL), "Release metadata fetch must use the pinned Central origin")
+    if backoff is None:
+        backoff = CentralBackoff()
+    for attempt in range(CENTRAL_ATTEMPTS):
         try:
-            with urllib.request.urlopen(url, timeout=30) as response:
+            with CENTRAL_OPENER.open(url, timeout=30) as response:
                 require(response.status == 200, f"Cannot retrieve {url}")
+                require(response.geturl() == url, f"Unexpected response URL for {url}")
                 return response.read()
         except urllib.error.HTTPError as exc:
             exc.close()
-            if exc.code != 429 or not url.startswith(CENTRAL) or exc.geturl() != url or attempt == 2:
+            if exc.code != 429 or exc.geturl() != url or attempt == CENTRAL_ATTEMPTS - 1:
                 raise
-            delay = (attempt + 1) * 30
-            print(f"Maven Central throttled {url}; retrying in {delay}s", file=sys.stderr)
-            time.sleep(delay)
+            advisory = exc.headers.get("Retry-After") if exc.headers is not None else None
+            delay = max((attempt + 1) * 30, retry_after_seconds(advisory))
+            if not backoff.wait(url, delay):
+                print(f"Maven Central retry budget exhausted for {url}", file=sys.stderr)
+                raise
 
 
 def remote_tag(repository, tag):
@@ -140,7 +191,10 @@ def verify_source_revisions(manifest, lookup=remote_tag):
     return evidence
 
 
-def verify_online(manifest, fetcher=fetch):
+def verify_online(manifest, fetcher=None):
+    if fetcher is None:
+        backoff = CentralBackoff()
+        fetcher = lambda url: fetch(url, backoff)
     evidence = []
     for component in manifest["components"]:
         for artifact in component["artifacts"]:

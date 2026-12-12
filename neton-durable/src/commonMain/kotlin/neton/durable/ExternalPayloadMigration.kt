@@ -7,6 +7,7 @@ import neton.database.api.DbContext
 data class MigrationPayloadSource(
     val slot: String, val objectKey: String, val owner: String, val digest: String, val sizeBytes: Long,
     val external: MigrationExternalSource? = null,
+    val targetOwner: String? = null,
 )
 
 enum class MigrationExternalProfile { OWNER_DIRECT, BROKER_MULTIPART }
@@ -112,7 +113,8 @@ class ExternalPayloadMigration(
         records: List<MigrationSourceRecord>,
         apply: suspend DbContext.(MigrationPayloadBinding, List<MigrationRecordMapping>) -> Unit,
     ): MigrationBatchReceipt = batches.commitPayloadCopy(authority, batch, prepared.binding, records,
-        prepared.source.external?.retainUntilEpochMillis) { mappings ->
+        prepared.source.external?.retainUntilEpochMillis,
+        prepared.source.targetOwner?.let { PendingMigrationOwner(it, sourceResource, source.tenant) }) { mappings ->
         apply(prepared.binding, mappings)
     }
 
@@ -158,7 +160,8 @@ class ExternalPayloadMigration(
         val row = targetDb.fetchAll("""
             SELECT c.phase,c.cursor_pos,c.manifest_version AS current_version,
                 b.request_digest,b.cursor_before,b.cursor_after,b.manifest_version,b.receipt_id::text AS receipt,
-                p.slot,p.tenant,p.object_key::text AS object_key,p.digest,p.size_bytes
+                p.slot,p.tenant,p.object_key::text AS object_key,p.digest,p.size_bytes,
+                to_jsonb(p)->>'target_owner' AS target_owner
             FROM nd_migration_control c
             LEFT JOIN nd_migration_cutover cutover USING (resource_id,migration_id)
             LEFT JOIN nd_migration_batch b ON b.resource_id=c.resource_id AND b.migration_id=c.migration_id AND b.batch_id=:batch
@@ -180,7 +183,8 @@ class ExternalPayloadMigration(
         if (row.string("request_digest") != batch.requestDigest || row.long("cursor_before") != batch.cursor ||
             row.long("cursor_after") != batch.nextCursor || row.long("manifest_version") != batch.expectedVersion + 1 ||
             row.stringOrNull("slot") != payload.slot || row.stringOrNull("tenant") != targetTenant ||
-            row.stringOrNull("digest") != payload.digest || row.long("size_bytes") != payload.sizeBytes)
+            row.stringOrNull("digest") != payload.digest || row.long("size_bytes") != payload.sizeBytes ||
+            row.stringOrNull("target_owner") != payload.targetOwner)
             throw MigrationBatchConflict()
         return MigrationBatchReceipt(batch.id, receipt, row.long("cursor_after"), row.long("manifest_version"),
             listOf(MigrationPayloadBinding(payload.slot, targetTenant, row.string("object_key"), payload.digest, payload.sizeBytes)))
@@ -196,7 +200,7 @@ class ExternalPayloadMigration(
         require(hash(batch.requestDigest) && records.size <= 1000)
         return sha256(buildString {
             fun field(value: String) { append(value.length).append(':').append(value) }
-            field("neton-external-payload-batch-v1")
+            field(if (source.targetOwner == null) "neton-external-payload-batch-v1" else "neton-owned-payload-batch-v1")
             field(batch.requestDigest)
             field(targetTenant)
             field(sourceResource)
@@ -211,6 +215,10 @@ class ExternalPayloadMigration(
                 field(it.profile.name)
                 field(it.retainUntilEpochMillis.toString())
                 field(it.multipartStore.orEmpty())
+            }
+            source.targetOwner?.let {
+                field("neton-pending-target-owner-v1")
+                field(it)
             }
             for (record in records) {
                 val id = record.identity
@@ -227,6 +235,7 @@ class ExternalPayloadMigration(
     private fun validate(payload: MigrationPayloadSource) {
         require(payload.slot.length in 1..128 && payload.owner.length in 1..256 &&
             uuid.matches(payload.objectKey) && hash(payload.digest) && payload.sizeBytes in 0..1_048_576L)
+        payload.targetOwner?.let { requireMigrationPayloadOwner(it) }
         payload.external?.let {
             require(it.retainUntilEpochMillis in 1..253_402_300_799_999L)
             when (it.profile) {

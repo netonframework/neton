@@ -27,15 +27,20 @@ import kotlin.time.Duration.Companion.seconds
 
 internal class ExternalPayloadMigrationFixture(private val db: DbContext, private val sourceDb: DbContext,
     private val source: PayloadCatalog, private val sourceStore: StorageOperator, private val targetStore: StorageOperator,
-    client: HttpClient, jointDrain: Boolean,
-    verifyExternalIsolation: suspend (MigrationGroupMember, String) -> Boolean) {
+    private val client: HttpClient, private val jointDrain: Boolean,
+    private val verifyExternalIsolation: suspend (MigrationGroupMember, String) -> Boolean) {
     private val target = PayloadCatalog(db, "migration-target")
     private val batches = MigrationBatches(db, "target")
     private val origin = MigrationBatches(sourceDb, "origin")
     private val member = MigrationGroupMember(MigrationCutoverPlan("plan", "a".repeat(64), "origin", 1,
         "target", "8ccaab66-2096-4d8b-9e70-e4116257b588", 2, "c".repeat(64)), 1, "d".repeat(64))
-    private val cutover = if (jointDrain) PayloadMigrationCutover(sourceDb, db, member, "local", verifyExternalIsolation) else null
-    private val reader = if (jointDrain) ExternalPayloadAuthorityRead(db, member.plan, member.manifestVersion,
+    private fun cutover(member: MigrationGroupMember) =
+        PayloadMigrationCutover(sourceDb, db, member, "local", verifyExternalIsolation)
+
+    private val cutover = if (jointDrain) cutover(member) else null
+    private val reader = if (jointDrain) reader(member) else null
+
+    private fun reader(member: MigrationGroupMember) = ExternalPayloadAuthorityRead(db, member.plan, member.manifestVersion,
         member.manifestDigest, "migration-target", origin::retirement,
         readTarget = { key, limit, lease ->
             val url = targetStore.presignRead(key, 5.seconds)
@@ -59,7 +64,7 @@ internal class ExternalPayloadMigrationFixture(private val db: DbContext, privat
             db.execute("INSERT INTO fixture_verified_get(object_key) VALUES (CAST(:key AS uuid))", mapOf("key" to key))
             db.fetchAll("SELECT id FROM payload_renew_gate WHERE id=1 FOR UPDATE")
             bytes
-        }, sha256 = ::digest) else null
+        }, sha256 = ::digest)
     private val migration = ExternalPayloadMigration(source, "origin", db, "target", "migration-target",
         readSource = { key, limit, lease ->
             sourceDb.fetchAll("SELECT id FROM payload_read_gate WHERE id=1 FOR UPDATE")
@@ -79,12 +84,25 @@ internal class ExternalPayloadMigrationFixture(private val db: DbContext, privat
         db.fetchAll("SELECT encode(sha256(decode(:hex,'hex')),'hex') AS digest",
             mapOf("hex" to bytes.toHexString())).single().string("digest")
 
-    suspend fun lookup(batchId: String, slot: String, token: String): AuthorityLookup<ByteArray> =
-        requireNotNull(reader).lookup(batchId, slot, token) {
-            db.fetchAll("SELECT allowed FROM fixture_payload_lookup_policy").single().boolean("allowed")
+    private suspend fun allowLookup(): Boolean =
+        db.fetchAll("SELECT allowed FROM fixture_payload_lookup_policy").single().boolean("allowed")
+
+    suspend fun lookup(batchId: String, slot: String, token: String): AuthorityLookup<ByteArray> {
+        if (jointDrain && (slot.startsWith("owned:") || slot.startsWith("plain:"))) {
+            val fields = slot.split(':')
+            require(fields.size == 4)
+            val owned = member.copy(manifestDigest = fields[3])
+            if (fields[0] == "plain") return reader(owned).lookup(batchId, fields[1], token, ::allowLookup)
+            return reader(owned).lookupOwned(batchId, fields[1], token, fields[2], ::allowLookup)
         }
+        return requireNotNull(reader).lookup(batchId, slot, token, ::allowLookup)
+    }
 
     suspend fun call(operation: String, input: String): String {
+        if (jointDrain && operation.startsWith("joint-") && input.startsWith("owned|"))
+            return ownedCutover(operation, input.split('|'))
+        if (jointDrain && operation == "prepare" && input.startsWith("owned-target|"))
+            return ownedTargetProbe(input.split('|'))
         if (operation == "collect") return target.cleanupBatch(10, 500) { key -> targetStore.delete(key) }.toString()
         if (operation == "collect-key") {
             if (!target.collect(input) { key -> targetStore.delete(key) }) throw MigrationPayloadCopyRejectedForFixture()
@@ -111,7 +129,9 @@ internal class ExternalPayloadMigrationFixture(private val db: DbContext, privat
                 else -> error("Unknown joint drain operation")
             }
         }
-        val fields = input.split('|')
+        val ownerCopy = if (jointDrain && input.startsWith("owned-copy|")) input.split('|', limit = 3) else null
+        require(ownerCopy == null || ownerCopy.size == 3)
+        val fields = (ownerCopy?.get(2) ?: input).split('|')
         if (operation == "prepare" && fields.first() == "multipart-source-attach") {
             require(fields.size == 4)
             val upload = PayloadUpload(fields[1], fields[2])
@@ -134,7 +154,8 @@ internal class ExternalPayloadMigrationFixture(private val db: DbContext, privat
         val batch = MigrationBatch(fields[1], "b".repeat(64), fields[2].toLong(), fields[3].toLong(), fields[4].toLong())
         val evidence = if (external) MigrationExternalSource(MigrationExternalProfile.valueOf(fields[base]),
             fields[base + 1].toLong(), fields[base + 2].ifEmpty { null }) else null
-        val payload = MigrationPayloadSource("body", fields[5], fields[6], fields[7], fields[8].toLong(), external = evidence)
+        val payload = MigrationPayloadSource("body", fields[5], fields[6], fields[7], fields[8].toLong(),
+            external = evidence, targetOwner = ownerCopy?.get(1))
         if (recover) return Json.encodeToString(migration.recover(authority, batch, payload))
         if (operation == "copy") return Json.encodeToString(migration.copyOrRecover(authority, batch, payload, fields[9]) { binding, _ ->
             importPayload(batch, binding.objectKey)
@@ -146,6 +167,56 @@ internal class ExternalPayloadMigrationFixture(private val db: DbContext, privat
             importPayload(batch, binding.objectKey)
             if (operation == "rollback") throw MigrationPayloadCopyRejectedForFixture()
         })
+    }
+
+    private suspend fun ownedCutover(operation: String, fields: List<String>): String {
+        require(fields.size == 3)
+        val authority = MigrationAuthority("plan", member.plan.planDigest, fields[1])
+        val actual = member.copy(manifestDigest = fields[2])
+        val owned = cutover(actual)
+        return when (operation) {
+            "joint-profile" -> if (fields[1] == "profile") owned.ownerProfileDigest("migration-target")
+                else owned.ownerManifest(authority, "migration-target")
+            "joint-activation" -> Json.encodeToString(batches.activation(actual.plan, actual.manifestVersion, actual.manifestDigest)
+                ?: throw MigrationPayloadCopyRejectedForFixture())
+            "joint-generic" -> batches.activate(authority, actual.plan, actual.manifestVersion, actual.manifestDigest,
+                origin::retirement) { error("Generic activation bypassed the owned payload profile") }.receiptId
+            "joint-activate", "joint-activate-rollback" -> owned.activateOwned(authority, "migration-target") { copies ->
+                check(copies.size == 1)
+                for ((binding, owner) in copies) {
+                    check(execute("""
+                        INSERT INTO fixture_installed_payload_owner(owner,object_key) VALUES (:owner,CAST(:key AS uuid))
+                    """.trimIndent(), mapOf("owner" to owner, "key" to binding.objectKey)) == 1L)
+                }
+                fetchAll("SELECT nextval('fixture_owned_install_attempt') AS witness")
+                if (operation == "joint-activate-rollback") throw MigrationPayloadCopyRejectedForFixture()
+            }.receiptId
+            else -> error("Unknown owned payload operation")
+        }
+    }
+
+    private suspend fun ownedTargetProbe(fields: List<String>): String {
+        require(fields.size == 4)
+        val (key, owner) = fields.drop(2)
+        return when (fields[1]) {
+            "read" -> target.read(key, owner, db.fetchAll("SELECT gen_random_uuid()::text AS id").single().string("id"),
+                5_000) { physical, expected ->
+                val bytes = targetStore.read(physical)
+                check(digest(bytes) == expected)
+                bytes.decodeToString()
+            } ?: throw MigrationPayloadCopyRejectedForFixture()
+            "attach" -> if (db.transaction { target.attach(key, owner) }) "ATTACHED" else throw MigrationPayloadCopyRejectedForFixture()
+            "detach" -> db.transaction {
+                val params = mapOf("owner" to owner, "key" to key)
+                if (fetchAll("""
+                    SELECT owner FROM fixture_installed_payload_owner
+                    WHERE owner=:owner AND object_key=CAST(:key AS uuid) FOR UPDATE
+                """.trimIndent(), params).isEmpty() || !target.detach(key, owner)) throw MigrationPayloadCopyRejectedForFixture()
+                check(execute("DELETE FROM fixture_installed_payload_owner WHERE owner=:owner", mapOf("owner" to owner)) == 1L)
+                "DETACHED"
+            }
+            else -> error("Unknown owned payload catalog probe")
+        }
     }
 
     private suspend fun DbContext.importPayload(batch: MigrationBatch, objectKey: String) {

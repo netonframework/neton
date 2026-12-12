@@ -36,6 +36,17 @@ class ExternalPayloadAuthorityRead(
 
     /** [authorize] must be bounded and side-effect-free. Revocation withholds bytes and existence information. */
     suspend fun lookup(batchId: String, slot: String, readerToken: String,
+        authorize: suspend () -> Boolean): AuthorityLookup<ByteArray> =
+        lookup(batchId, slot, readerToken, null, authorize)
+
+    /** Open a lease only for the authorized and currently referenced application owner. */
+    suspend fun lookupOwned(batchId: String, slot: String, readerToken: String, owner: String,
+        authorize: suspend () -> Boolean): AuthorityLookup<ByteArray> {
+        requireMigrationPayloadOwner(owner)
+        return lookup(batchId, slot, readerToken, owner, authorize)
+    }
+
+    private suspend fun lookup(batchId: String, slot: String, readerToken: String, owner: String?,
         authorize: suspend () -> Boolean): AuthorityLookup<ByteArray> {
         require(listOf(batchId, slot).all { it.length in 1..128 && '\u0000' !in it } && uuid.matches(readerToken))
         check(!targetDb.inTransaction()) { "An authority lookup must not join a caller transaction" }
@@ -47,8 +58,10 @@ class ExternalPayloadAuthorityRead(
             if (activation == null) return@authorityRead AuthorityLookup.Unknown
             val bound = binding(activation, batchId, slot)
             checkAccess()
+            if (bound?.owner != owner) throw CommandDenied()
             if (bound == null) return@authorityRead AuthorityLookup.NotFound
-            val bytes = catalog.readLeased(bound.key, "neton-migration:${bound.receipt}", readerToken,
+            if (owner != null && !bound.ownerLive) return@authorityRead AuthorityLookup.Unknown
+            val bytes = catalog.readLeased(bound.key, owner ?: "neton-migration:${bound.receipt}", readerToken,
                 AUTHORITY_READ_MILLIS, AUTHORITY_READ_MILLIS) { key, digest, lease ->
                 if (digest != bound.digest || binding(activation, batchId, slot) != bound) throw MigrationBatchConflict()
                 checkAccess()
@@ -71,7 +84,8 @@ class ExternalPayloadAuthorityRead(
         }
     }
 
-    private data class Binding(val key: String, val digest: String, val size: Int, val receipt: String)
+    private data class Binding(val key: String, val digest: String, val size: Int, val receipt: String, val owner: String?,
+        val ownerLive: Boolean)
 
     private suspend fun binding(activation: MigrationActivationReceipt, batchId: String, slot: String): Binding? =
         targetDb.transaction {
@@ -85,10 +99,14 @@ class ExternalPayloadAuthorityRead(
                 SELECT 1 FROM nd_migration_control c JOIN nd_migration_activation a USING (resource_id,migration_id)
                 WHERE c.resource_id=:resource AND c.migration_id=:migration AND c.phase='ACTIVATED'
                   AND c.plan_digest=:plan AND a.receipt_id=CAST(:receipt AS uuid)
+                  AND $migrationRestoreOpen
             """.trimIndent(), scope + mapOf("plan" to plan.planDigest, "receipt" to activation.receiptId))
             if (live.isEmpty()) throw MigrationBatchConflict()
             val row = fetchAll("""
-                SELECT p.object_key::text AS key,p.digest,p.size_bytes,b.receipt_id::text AS receipt
+                SELECT p.object_key::text AS key,p.digest,p.size_bytes,b.receipt_id::text AS receipt,
+                    to_jsonb(p)->>'target_owner' AS target_owner,
+                    EXISTS (SELECT 1 FROM nd_payload_ref r WHERE (r.tenant,r.object_key)=(p.tenant,p.object_key)
+                        AND r.owner=(to_jsonb(p)->>'target_owner')) AS owner_live
                 FROM nd_migration_batch_payload p JOIN nd_migration_batch b USING (resource_id,migration_id,batch_id)
                 WHERE p.resource_id=:resource AND p.migration_id=:migration AND p.batch_id=:batch AND p.slot=:slot
                   AND p.tenant=:tenant AND b.manifest_version<=:version
@@ -96,7 +114,8 @@ class ExternalPayloadAuthorityRead(
                 "version" to activation.manifestVersion)).singleOrNull() ?: return@transaction null
             val size = row.long("size_bytes")
             if (size !in 0..1_048_576L) throw MigrationBatchConflict()
-            Binding(row.string("key"), row.string("digest"), size.toInt(), row.string("receipt"))
+            Binding(row.string("key"), row.string("digest"), size.toInt(), row.string("receipt"),
+                row.stringOrNull("target_owner"), row.boolean("owner_live"))
         }
 
     private companion object {

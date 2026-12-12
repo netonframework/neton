@@ -1,4 +1,4 @@
-"""DC-41 joint payload guard: real Neton HTTP, independent PostgreSQL and MinIO."""
+"""DC-41 joint payload guard and DC-51 owner handoff on real HTTP, PostgreSQL and MinIO."""
 import argparse
 import hashlib
 import json
@@ -387,9 +387,251 @@ def run(binary, exhaust=None, with_saga=False):
             print("DC-39/DC-41 joint Saga PASS: Inbox, Outbox, business rows, payload and timer receipts gate recovery")
 
 
+def run_owned(binary):
+    with ExitStack() as stack:
+        source, source_exists, rotate = minio(stack, credential_rotation=True)
+        target, target_exists = minio(stack)
+        source_uri, source_sql = stack.enter_context(database("payload"))
+        target_uri, target_sql = stack.enter_context(database("migration"))
+        migrations = ROOT / "neton-durable/sql/postgresql"
+        for filename in ("V005__migration_batches.sql", "V014__migration_cutover.sql",
+                         "V016__outbox_cutover_profile.sql", "V020__migration_activation_group.sql",
+                         "V027__payload_io_drain.sql", "V031__payload_migration_quiescence.sql"):
+            source_sql((migrations / filename).read_text())
+        target_sql((ROOT / "examples/durable-dc03/sql/payload.sql").read_text())
+        target_sql((migrations / "V051__payload_owner_handoff.sql").read_text())
+        target_sql("""
+            CREATE TABLE fixture_installed_payload_owner (owner text PRIMARY KEY, object_key uuid UNIQUE NOT NULL);
+            CREATE SEQUENCE fixture_owned_install_attempt;
+        """)
+        token = secrets.token_hex(32)
+        expected_proof = verify_store = source_key = None
+        decisions = []
+
+        class IsolationVerifier(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                ok = (self.path == "/proof" and self.headers.get("Authorization") == "Bearer " + token
+                      and body == expected_proof and verify_store is not None and verify_store(source_key))
+                decisions.append(ok)
+                response = b"ISOLATED" if ok else b"UNVERIFIED"
+                self.send_response(200 if ok else 409)
+                self.send_header("Content-Length", str(len(response)))
+                self.end_headers()
+                self.wfile.write(response)
+
+        verifier = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), IsolationVerifier))
+        thread = threading.Thread(target=verifier.serve_forever, daemon=True)
+        thread.start()
+        stack.callback(thread.join, 5)
+        stack.callback(verifier.shutdown)
+        config = source | {"TARGET_" + name: value for name, value in target.items()} | {
+            "TARGET_DB": target_uri, "IO_DRAIN": "1",
+            "ISOLATION_VERIFIER": f"http://127.0.0.1:{verifier.server_port}/proof",
+        }
+
+        def service():
+            return start(stack, binary, "payload", source_uri, token, payload=config)
+
+        proc, port = service()
+
+        def call(path, body=""):
+            return request(port, "/" + path, body, token)
+
+        def ok(path, body=""):
+            status, response = call(path, body)
+            if status != 200:
+                raise AssertionError(f"{path}: HTTP {status}: {response!r}")
+            return response.decode()
+
+        def endpoint(op):
+            return "external-payload/joint-" + op
+
+        cutover = """
+            INSERT INTO nd_migration_cutover(resource_id,migration_id,source_resource,source_epoch,target_resource,
+                target_incarnation,target_epoch,source_snapshot_digest,activation_group)
+            VALUES (:'resource','plan','origin',1,'target','8ccaab66-2096-4d8b-9e70-e4116257b588',2,
+                repeat('c',64),NULLIF(:'profile',''));
+        """
+        placeholder = "d" * 64
+        profile = ok(endpoint("profile"), "owned|profile|" + placeholder)
+        expect(ok(endpoint("profile"), "owned|profile|" + "e" * 64), profile)
+        assert profile != ok(endpoint("profile"))
+        target_sql(cutover, resource="target", profile=profile)
+        source_sql("""
+            INSERT INTO nd_migration_control(resource_id,migration_id,plan_digest,controller_token,controller_until,
+                phase,verified_version,verified_digest)
+            VALUES ('origin','plan',repeat('a',64),'origin-controller',clock_timestamp()+interval '1 hour',
+                'FROZEN',0,repeat('c',64));
+        """)
+        source_sql(cutover, resource="origin", profile="")
+
+        source_key, upload = ok("payload/begin", "managed").split("|")
+        value = "owned-handoff"
+        expect(ok("payload/managed-put", f"{source_key}|{upload}|{value}"), "STORED")
+        expect(ok("payload/stage", f"{source_key}|{upload}"), "STAGED")
+        expect(ok("payload/attach", f"{source_key}|owner"), "ATTACHED")
+        sha = hashlib.sha256(value.encode()).hexdigest()
+        batch = "owned-first"
+        copy = f"controller|{batch}|0|0|1|{source_key}|owner|{sha}|{len(value)}"
+        copied = json.loads(ok("external-payload/copy", f"owned-copy|owner-a|{copy}|{uuid.uuid4()}"))
+        binding, = copied["bindings"]
+        target_key = binding["objectKey"]
+        pin = "neton-migration:" + copied["receiptId"]
+        expect(binding, {"slot": "body", "tenant": "migration-target", "objectKey": target_key,
+                         "digest": sha, "sizeBytes": len(value)})
+        assert target_key != source_key
+        expect(source_exists(source_key), True)
+        expect(target_exists(target_key), True)
+        expect(call("external-payload/copy", f"owned-copy|owner-b|{copy}"), (409, b"REFUSED"))
+
+        record = target_sql("""
+            SELECT b.request_digest,extract(epoch FROM o.retain_until)::text,p.target_owner
+            FROM nd_migration_batch_payload p
+            JOIN nd_migration_batch b USING (resource_id,migration_id,batch_id)
+            JOIN nd_payload o USING (tenant,object_key);
+        """)
+        request_digest, retention, owner = record.split("|")
+        expect(owner, "owner-a")
+
+        def expected_manifest(physical_key, target_owner):
+            rows = [{"payload": {"binding": binding | {"objectKey": physical_key}, "owner": target_owner},
+                     "batch": batch, "receipt": copied["receiptId"], "version": copied["manifestVersion"],
+                     "inputDigest": request_digest, "retention": retention}]
+            wire = "neton-owned-payload-manifest-v1:" + json.dumps(rows, separators=(",", ":"))
+            return hashlib.sha256(wire.encode()).hexdigest()
+
+        manifest = ok(endpoint("profile"), "owned|controller|" + placeholder)
+        expect(manifest, expected_manifest(target_key, "owner-a"))
+        assert manifest != expected_manifest(source_key, "owner-a")
+        assert manifest != expected_manifest(target_key, "owner-b")
+        expected_proof = {
+            "first": "local",
+            "second": {"manifestVersion": 1, "manifestDigest": manifest, "plan": {
+                "migration": "plan", "planDigest": "a" * 64, "sourceResource": "origin", "sourceEpoch": 1,
+                "targetResource": "target", "targetEpoch": 2, "sourceSnapshotDigest": "c" * 64,
+                "targetIncarnation": "8ccaab66-2096-4d8b-9e70-e4116257b588",
+            }},
+        }
+        target_sql("UPDATE nd_migration_control SET verified_version=1,verified_digest=:'digest';", digest=manifest)
+        wire = "owned|controller|" + manifest
+
+        def lookup(owner_name=None):
+            slot = f"plain:body:-:{manifest}" if owner_name is None else f"owned:body:{owner_name}:{manifest}"
+            return call(endpoint("lookup"), f"{batch}|{slot}|{uuid.uuid4()}")
+
+        def probe(operation, owner_name):
+            return call("external-payload/prepare", f"owned-target|{operation}|{target_key}|{owner_name}")
+
+        def target_state():
+            return target_sql("""
+                SELECT state,upload_phase,migration_owner_pending,migration_bound_owner,
+                    (SELECT string_agg(owner,',' ORDER BY owner) FROM nd_payload_ref WHERE object_key=o.object_key)
+                FROM nd_payload o WHERE object_key=:'key';
+            """, key=target_key)
+
+        def witness():
+            return target_sql("SELECT last_value,is_called FROM fixture_owned_install_attempt;")
+
+        def pending():
+            expect(target_state(), f"STAGED|SETTLED|t|owner-a|{pin}")
+            expect(target_sql("SELECT phase FROM nd_migration_control;"), "FROZEN")
+            expect(target_sql("SELECT count(*) FROM fixture_installed_payload_owner;"), "0")
+            expect(target_sql("SELECT count(*) FROM nd_migration_activation;"), "0")
+
+        expect(lookup(), (503, b"UNKNOWN"))
+        expect(lookup("owner-a"), (503, b"UNKNOWN"))
+        for name in (pin, "owner-a", "owner-b"):
+            expect(probe("read", name), (409, b"REFUSED"))
+            expect(probe("attach", name), (409, b"REFUSED"))
+        pending()
+        expect(ok("payload/io-drain/start", "plan|45000"), "QUIESCENT")
+        retirement = ok(endpoint("retire"), "origin-controller")
+        expect(call(endpoint("generic"), wire), (409, b"REFUSED"))
+        expect(call(endpoint("activate"), wire), (409, b"REFUSED"))
+        expect(decisions, [False])
+        expect(source_sql("SELECT retirement_id,tenant,drain_id FROM nd_payload_migration_quiescence;"),
+               f"{retirement}|local|plan")
+        expect(witness(), "1|f")
+        pending()
+
+        verify_store = rotate()
+        expect(call(endpoint("activate-rollback"), wire), (409, b"REFUSED"))
+        expect(decisions, [False, True])
+        expect(witness(), "1|t")
+        pending()
+        expect(target_exists(target_key), True)
+        expect(lookup("owner-a"), (503, b"UNKNOWN"))
+
+        with unread_post(port, "/" + endpoint("activate"), wire, token):
+            committed = wait_for(lambda: target_sql("SELECT receipt_id FROM nd_migration_activation;"),
+                                 bool, "owned activation committed before HTTP response is discarded")
+            expect(target_state(), "LIVE|SETTLED|f|owner-a|owner-a")
+            expect(target_sql("SELECT owner,object_key FROM fixture_installed_payload_owner;"), f"owner-a|{target_key}")
+            expect(witness(), "2|t")
+            kill(proc)
+        expect(decisions, [False, True, True])
+
+        verify_original = verify_store
+        verify_store = None
+        proc, port = service()
+        expect(ok(endpoint("activate"), wire), committed)
+        expect(ok(endpoint("activate-rollback"), wire), committed)  # would fail if install ran again
+        expect(witness(), "2|t")
+        expect(decisions, [False, True, True])
+        receipt = json.loads(ok(endpoint("activation"), wire))
+        expect(receipt["receiptId"], committed)
+        expect(receipt["retirementId"], retirement)
+        expect(receipt["manifestDigest"], manifest)
+        expect(json.loads(ok("external-payload/copy", f"owned-copy|owner-a|{copy}")), copied)
+        expect(call("external-payload/copy", f"owned-copy|owner-b|{copy}"), (409, b"REFUSED"))
+        expect(source_sql("SELECT phase FROM nd_migration_control;"), "RETIRED")
+
+        expect(lookup("owner-a"), (200, value.encode()))
+        expect(lookup("owner-b"), (403, b"FORBIDDEN"))
+        expect(lookup(), (403, b"FORBIDDEN"))
+        expect(target_sql("SELECT count(*) FROM fixture_verified_get;"), "1")
+        expect(target_sql("SELECT count(*) FROM nd_payload_reader;"), "0")
+        expect(probe("read", "owner-a"), (200, value.encode()))
+        expect(probe("read", pin), (409, b"REFUSED"))
+        expect(probe("attach", "owner-b"), (409, b"REFUSED"))
+        target_sql("UPDATE nd_payload SET retain_until=now(),upload_until=now() WHERE object_key=:'key';", key=target_key)
+        expect(call("external-payload/collect-key", target_key), (409, b"REFUSED"))
+        expect(probe("detach", "owner-b"), (409, b"REFUSED"))
+        with ThreadPoolExecutor(1) as reader:
+            with _hold_fixture_lock(target_sql, "SELECT pg_backend_pid() FROM payload_renew_gate FOR UPDATE;",
+                                    "owned payload verified GET") as reached:
+                in_flight = reader.submit(lookup, "owner-a")
+                reached(1)
+                expect(probe("detach", "owner-a"), (200, b"DETACHED"))
+                expect(call("external-payload/collect-key", target_key), (409, b"REFUSED"))
+                expect(target_exists(target_key), True)
+            expect(in_flight.result(timeout=8), (503, b"UNKNOWN"))
+        expect(target_sql("SELECT count(*) FROM fixture_verified_get;"), "2")
+        expect(target_sql("SELECT count(*) FROM nd_payload_reader;"), "0")
+        expect(probe("detach", "owner-a"), (409, b"REFUSED"))
+        expect(lookup("owner-a"), (503, b"UNKNOWN"))
+        expect(target_sql("SELECT count(*) FROM fixture_installed_payload_owner;"), "0")
+        expect(target_sql("SELECT count(*) FROM nd_payload_ref;"), "0")
+        expect(ok("external-payload/collect-key", target_key), "COLLECTED")
+        expect(target_exists(target_key), False)
+        expect(verify_original(source_key), True)
+        expect(target_sql("SELECT receipt_id FROM nd_migration_activation;"), committed)
+        expect(json.loads(ok("external-payload/copy", f"owned-copy|owner-a|{copy}")), copied)
+        print("DC-51 owned payload handoff PASS: pending pin, verified manifest, atomic publication, restart and owner detach")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
-    parser.add_argument("--with-saga", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--with-saga", action="store_true")
+    mode.add_argument("--owned-only", action="store_true")
     args = parser.parse_args()
-    run(args.binary.resolve(strict=True), with_saga=args.with_saga)
+    binary = args.binary.resolve(strict=True)
+    if not args.owned_only:
+        run(binary, with_saga=args.with_saga)
+    run_owned(binary)

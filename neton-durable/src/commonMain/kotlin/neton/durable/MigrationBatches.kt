@@ -1,6 +1,7 @@
 package neton.durable
 
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
 import neton.database.api.DbContext
 import neton.database.api.Row
 import neton.database.sql.PostgresDialect
@@ -12,6 +13,15 @@ data class MigrationBatch(val id: String, val requestDigest: String, val expecte
 
 @Serializable
 data class MigrationPayloadBinding(val slot: String, val tenant: String, val objectKey: String, val digest: String, val sizeBytes: Long)
+
+@Serializable
+data class MigrationOwnedPayload(val binding: MigrationPayloadBinding, val owner: String)
+
+internal data class PendingMigrationOwner(val owner: String, val sourceResource: String, val sourceTenant: String)
+
+internal fun requireMigrationPayloadOwner(owner: String) {
+    require(owner.length in 1..256 && '\u0000' !in owner && !owner.startsWith("neton-migration:"))
+}
 
 data class MigrationSourceIdentity(val resource: String, val table: String, val key: String, val consumer: String)
 data class MigrationSourceRecord(val identity: MigrationSourceIdentity, val digest: String, val externalIdempotencyKey: String)
@@ -94,16 +104,15 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
      */
     suspend fun commit(authority: MigrationAuthority, batch: MigrationBatch, attempt: List<MigrationPayloadBinding>,
         records: List<MigrationSourceRecord>, apply: suspend DbContext.(List<MigrationRecordMapping>) -> Unit): MigrationBatchReceipt =
-        commit(authority, batch, attempt, records, emptyMap(), apply)
+        commit(authority, batch, attempt, records, null, null, apply)
 
     internal suspend fun commitPayloadCopy(authority: MigrationAuthority, batch: MigrationBatch, binding: MigrationPayloadBinding,
-        records: List<MigrationSourceRecord>, retainUntilEpochMillis: Long?,
+        records: List<MigrationSourceRecord>, retainUntilEpochMillis: Long?, targetOwner: PendingMigrationOwner?,
         apply: suspend DbContext.(List<MigrationRecordMapping>) -> Unit): MigrationBatchReceipt =
-        commit(authority, batch, listOf(binding), records,
-            retainUntilEpochMillis?.let { mapOf(binding.slot to it) }.orEmpty(), apply)
+        commit(authority, batch, listOf(binding), records, retainUntilEpochMillis, targetOwner, apply)
 
     private suspend fun commit(authority: MigrationAuthority, batch: MigrationBatch, attempt: List<MigrationPayloadBinding>,
-        records: List<MigrationSourceRecord>, retainUntil: Map<String, Long>,
+        records: List<MigrationSourceRecord>, retainUntilEpochMillis: Long?, targetOwner: PendingMigrationOwner?,
         apply: suspend DbContext.(List<MigrationRecordMapping>) -> Unit): MigrationBatchReceipt {
         require(batch.id.length in 1..128 && hash(batch.requestDigest))
         require(batch.cursor >= 0 && batch.nextCursor > batch.cursor && batch.expectedVersion in 0..<Long.MAX_VALUE)
@@ -141,7 +150,7 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
                 "version" to version)).single().string("receipt")
             // Catalog collectors also lock the payload row; acquire multiple keys in a stable order.
             val bindings = attempt.sortedBy { it.objectKey }
-                .map { bindPayload(query, receipt, it, retainUntil[it.slot]) }.sortedBy { it.slot }
+                .map { bindPayload(query, receipt, it, retainUntilEpochMillis, targetOwner) }.sortedBy { it.slot }
             val mappings = records.map { mapSource(query, it) }
             apply(mappings)
             check(execute("""
@@ -153,7 +162,7 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
     }
 
     private suspend fun DbContext.bindPayload(query: Map<String, String>, receipt: String,
-        binding: MigrationPayloadBinding, retainUntilEpochMillis: Long?): MigrationPayloadBinding {
+        binding: MigrationPayloadBinding, retainUntilEpochMillis: Long?, targetOwner: PendingMigrationOwner?): MigrationPayloadBinding {
         require(binding.slot.length in 1..128 && binding.tenant.length in 1..128 &&
             uuid.matches(binding.objectKey) && hash(binding.digest) && binding.sizeBytes >= 0)
         val key = mapOf("tenant" to binding.tenant, "key" to binding.objectKey)
@@ -163,12 +172,32 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
         """.trimIndent(), key).singleOrNull() ?: throw MigrationBatchConflict()
         if (payload.string("state") != "STAGED" || payload.string("upload_phase") != "SETTLED" ||
             payload.string("digest") != binding.digest) throw MigrationBatchConflict()
+        val ownerColumn = if (targetOwner == null) "" else ",target_owner,owner_source_resource,owner_source_tenant"
+        val ownerValue = if (targetOwner == null) "" else ",:owner,:owner_source,:owner_tenant"
+        val args = query + key + mapOf("slot" to binding.slot, "digest" to binding.digest, "size" to binding.sizeBytes)
+        val ownerArgs = targetOwner?.let {
+            mapOf("owner" to it.owner, "owner_source" to it.sourceResource, "owner_tenant" to it.sourceTenant)
+        }.orEmpty()
         if (execute("""
-            INSERT INTO nd_migration_batch_payload(resource_id,migration_id,batch_id,slot,tenant,object_key,digest,size_bytes)
-            VALUES (:resource,:migration,:batch,:slot,:tenant,CAST(:key AS uuid),:digest,:size)
+            INSERT INTO nd_migration_batch_payload(resource_id,migration_id,batch_id,slot,tenant,object_key,digest,size_bytes$ownerColumn)
+            VALUES (:resource,:migration,:batch,:slot,:tenant,CAST(:key AS uuid),:digest,:size$ownerValue)
             ON CONFLICT (object_key) DO NOTHING
-        """.trimIndent(), query + key + mapOf("slot" to binding.slot, "digest" to binding.digest, "size" to binding.sizeBytes)) != 1L ||
-            !PayloadCatalog(this, binding.tenant).attach(binding.objectKey, "neton-migration:$receipt")) throw MigrationBatchConflict()
+        """.trimIndent(), args + ownerArgs) != 1L)
+            throw MigrationBatchConflict()
+        val pin = "neton-migration:$receipt"
+        if (targetOwner == null) {
+            if (!PayloadCatalog(this, binding.tenant).attach(binding.objectKey, pin)) throw MigrationBatchConflict()
+        } else {
+            requireMigrationPayloadOwner(targetOwner.owner)
+            check(execute("""
+                UPDATE nd_payload SET migration_bound_owner=:owner,migration_owner_pending=true
+                WHERE tenant=:tenant AND object_key=CAST(:key AS uuid) AND migration_bound_owner IS NULL
+                  AND NOT EXISTS (SELECT 1 FROM nd_payload_ref WHERE tenant=:tenant AND object_key=CAST(:key AS uuid))
+            """.trimIndent(), key + ("owner" to targetOwner.owner)) == 1L)
+            check(execute("""
+                INSERT INTO nd_payload_ref(tenant,object_key,owner) VALUES (:tenant,CAST(:key AS uuid),:pin)
+            """.trimIndent(), key + ("pin" to pin)) == 1L)
+        }
         if (retainUntilEpochMillis != null) check(execute("""
             UPDATE nd_payload SET retain_until=GREATEST(retain_until,
                 TIMESTAMPTZ 'epoch' + CAST(CAST(:retain_ms AS bigint) || ' milliseconds' AS interval))
@@ -176,6 +205,82 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
         """.trimIndent(), key + ("retain_ms" to retainUntilEpochMillis)) == 1L)
         return binding
     }
+
+    @Serializable
+    private data class PendingOwner(
+        val payload: MigrationOwnedPayload, val batch: String, val receipt: String,
+        val version: Long, val inputDigest: String, val retention: String,
+    )
+
+    internal suspend fun ownerManifest(authority: MigrationAuthority, plan: MigrationCutoverPlan, sourceTenant: String,
+        tenant: String): String {
+        requireAuthorityPlan(authority, plan)
+        requirePlan(plan, resource == plan.targetResource)
+        return controlled(authority, exclusive = true) {
+            cutover(plan)
+            ownerManifestDigest(pendingOwners(authority, plan.sourceResource, sourceTenant, tenant))
+        }
+    }
+
+    internal suspend fun DbContext.publishPayloadOwners(authority: MigrationAuthority, sourceResource: String, sourceTenant: String,
+        tenant: String, digest: String,
+        install: suspend DbContext.(List<MigrationOwnedPayload>) -> Unit) {
+        val owners = pendingOwners(authority, sourceResource, sourceTenant, tenant)
+        if (ownerManifestDigest(owners) != digest) throw MigrationBatchConflict()
+        // The app locks and publishes its owners before any of the payload rows are locked.
+        install(owners.map { it.payload })
+        if (pendingOwners(authority, sourceResource, sourceTenant, tenant) != owners) throw MigrationBatchConflict()
+        for (pending in owners.sortedBy { it.payload.binding.objectKey }) {
+            val key = mapOf("tenant" to tenant, "key" to pending.payload.binding.objectKey,
+                "pin" to "neton-migration:${pending.receipt}", "owner" to pending.payload.owner)
+            if (execute("""
+                UPDATE nd_payload SET state='LIVE',migration_owner_pending=false
+                WHERE tenant=:tenant AND object_key=CAST(:key AS uuid)
+                  AND migration_bound_owner=:owner AND migration_owner_pending AND state='STAGED'
+            """.trimIndent(), key - "pin") != 1L) throw MigrationBatchConflict()
+            check(execute("""
+                INSERT INTO nd_payload_ref(tenant,object_key,owner) VALUES (:tenant,CAST(:key AS uuid),:owner)
+            """.trimIndent(), key - "pin") == 1L)
+            check(execute("""
+                DELETE FROM nd_payload_ref WHERE tenant=:tenant AND object_key=CAST(:key AS uuid) AND owner=:pin
+            """.trimIndent(), key - "owner") == 1L)
+        }
+    }
+
+    private suspend fun DbContext.pendingOwners(authority: MigrationAuthority, sourceResource: String, sourceTenant: String,
+        tenant: String): List<PendingOwner> {
+        val rows = fetchAll("""
+            SELECT p.batch_id,p.slot,p.tenant,p.object_key::text AS object_key,p.digest,p.size_bytes,p.target_owner,
+                b.receipt_id::text AS receipt,b.manifest_version,b.request_digest,p.owner_source_resource,p.owner_source_tenant,
+                extract(epoch FROM o.retain_until)::text AS retention,
+                (o.state='STAGED' AND o.upload_phase='SETTLED' AND o.migration_owner_pending
+                 AND o.migration_bound_owner=p.target_owner AND o.digest=p.digest
+                 AND to_jsonb(o)->>'integrity_problem' IS NULL
+                 AND EXISTS (SELECT 1 FROM nd_payload_ref r WHERE (r.tenant,r.object_key)=(o.tenant,o.object_key)
+                   AND r.owner='neton-migration:'||b.receipt_id::text)
+                 AND NOT EXISTS (SELECT 1 FROM nd_payload_ref r WHERE (r.tenant,r.object_key)=(o.tenant,o.object_key)
+                   AND r.owner<>'neton-migration:'||b.receipt_id::text)) IS TRUE AS valid
+            FROM nd_migration_batch_payload p JOIN nd_migration_batch b USING (resource_id,migration_id,batch_id)
+            JOIN nd_payload o USING (tenant,object_key)
+            WHERE p.resource_id=:resource AND p.migration_id=:migration
+            ORDER BY p.batch_id COLLATE "C",p.slot COLLATE "C" LIMIT 101
+        """.trimIndent(), scope(authority))
+        if (rows.size !in 1..100) throw MigrationBatchConflict()
+        return rows.map { row ->
+            val owner = row.stringOrNull("target_owner") ?: throw MigrationBatchConflict()
+            if (row.string("tenant") != tenant || !row.boolean("valid") ||
+                row.stringOrNull("owner_source_resource") != sourceResource ||
+                row.stringOrNull("owner_source_tenant") != sourceTenant) throw MigrationBatchConflict()
+            val binding = MigrationPayloadBinding(row.string("slot"), tenant, row.string("object_key"), row.string("digest"),
+                row.long("size_bytes"))
+            PendingOwner(MigrationOwnedPayload(binding, owner), row.string("batch_id"), row.string("receipt"),
+                row.long("manifest_version"), row.string("request_digest"), row.string("retention"))
+        }
+    }
+
+    private suspend fun DbContext.ownerManifestDigest(owners: List<PendingOwner>): String =
+        fetchAll("SELECT encode(sha256(convert_to(:wire,'UTF8')),'hex') AS digest",
+            mapOf("wire" to ("neton-owned-payload-manifest-v1:" + Json.encodeToString(owners)))).single().string("digest")
 
     private suspend fun DbContext.mapSource(query: Map<String, String>, record: MigrationSourceRecord): MigrationRecordMapping {
         val (resource, table, key, consumer) = record.identity

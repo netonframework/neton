@@ -337,8 +337,9 @@ class PayloadCatalog private constructor(
     suspend fun attach(objectKey: String, owner: String): Boolean {
         check(db.inTransaction())
         references?.requireEnlisted()
-        val row = lock(objectKey) ?: return false
+        val row = lock(objectKey, ownershipChange = true) ?: return false
         if (row.stringOrNull("multipart_owner") != null || row.stringOrNull("direct_owner") != null) return false
+        if (row.stringOrNull("migration_bound_owner") != null) return false
         if (row.string("state") !in setOf("STAGED", "LIVE") || row.integrityProblem() != null) return false
         return attachLocked(objectKey, owner)
     }
@@ -512,8 +513,11 @@ class PayloadCatalog private constructor(
                 "Payload reference removal requires READ COMMITTED for the cleanup budget"
             }
         }
-        val row = lock(objectKey) ?: return false
+        val row = lock(objectKey, ownershipChange = true) ?: return false
         if (row.stringOrNull("multipart_owner") != null || row.stringOrNull("direct_owner") != null) return false
+        row.stringOrNull("migration_bound_owner")?.let {
+            if (it != owner || row.boolean("migration_owner_pending")) return false
+        }
         return detachLocked(objectKey, owner)
     }
 
@@ -807,7 +811,7 @@ class PayloadCatalog private constructor(
 
     private fun key(objectKey: String) = mapOf("tenant" to tenant, "key" to objectKey)
 
-    private suspend fun lock(objectKey: String, migrationRead: Boolean = false): Row? = db.fetchAll(
+    private suspend fun lock(objectKey: String, migrationRead: Boolean = false, ownershipChange: Boolean = false): Row? = db.fetchAll(
         """SELECT state,digest,upload_phase,integrity_problem,cleanup_final::int::bigint AS finalized,
             to_jsonb(nd_payload)->>'multipart_owner' AS multipart_owner,
             $directOwner AS direct_owner,
@@ -815,6 +819,8 @@ class PayloadCatalog private constructor(
             ${if (migrationRead) """,to_jsonb(nd_payload)->>'multipart_step' AS multipart_step,
                  CASE WHEN isfinite(retain_until) THEN ceil(extract(epoch FROM retain_until)*1000)::bigint
                     END AS retain_ms""" else ""}
+            ${if (ownershipChange) """,to_jsonb(nd_payload)->>'migration_bound_owner' AS migration_bound_owner,
+                coalesce((to_jsonb(nd_payload)->>'migration_owner_pending')::boolean,false) AS migration_owner_pending""" else ""}
             FROM nd_payload
             WHERE $predicate AND $migrationRestoreOpen FOR UPDATE""",
         key(objectKey)).singleOrNull()
