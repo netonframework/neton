@@ -29,7 +29,8 @@ def install(sql):
                       "V013__serial_saga_migration.sql", "V014__serial_saga_retention.sql",
                       "V015__serial_saga_capacity.sql", "V016__serial_saga_result_conflict.sql",
                       "V017__serial_saga_trace.sql", "V018__serial_saga_dependency_evidence.sql",
-                      "V019__serial_saga_timer_dependency_evidence.sql", "V020__serial_saga_drain_result.sql"):
+                      "V019__serial_saga_timer_dependency_evidence.sql", "V020__serial_saga_drain_result.sql",
+                      "V021__serial_saga_scope_capacity.sql"):
         sql((ROOT / "neton-saga/sql/postgresql" / migration).read_text())
 
 
@@ -43,7 +44,7 @@ def verify_restore_seals(sql):
                 'public.ns_serial_saga_cutover','public.ns_serial_saga_command_scope','public.ns_serial_saga_recovery_evidence',
                 'public.nd_management_command','public.nd_management_audit','public.ns_serial_saga_retention',
                 'public.ns_serial_saga_capacity_profile','public.ns_serial_saga_pending_capacity',
-                'public.ns_serial_saga_worker_capacity']::regclass[] LOOP
+                'public.ns_serial_saga_scope_capacity','public.ns_serial_saga_worker_capacity']::regclass[] LOOP
                 IF NOT EXISTS (SELECT FROM pg_trigger WHERE tgrelid=tbl AND tgname='ns_restored_saga_seal'
                                AND tgenabled='A' AND tgtype=62) THEN
                     RAISE EXCEPTION 'Missing ALWAYS statement seal on %', tbl;
@@ -62,7 +63,7 @@ def verify_restore_seals(sql):
 def run(binary, manual=False, migrate=False, takeover=False, automatic=False, claim_expiry=False, capacity_pressure=False,
         capacity_expiry=False, result_race=None, backup=False, interruption=None, dependencies=(), timer_dependency=None,
         late_drain=None, version_rollout=False, compensation_query_reserve=False, dependency_group=None,
-        first_dependency_status=409, settlement_lock=None, sustained=False):
+        first_dependency_status=409, settlement_lock=None, sustained=False, pool_race=False):
     assert not settlement_lock or (migrate and settlement_lock in ("checkpoint", "intent", "live"))
     assert not dependencies or migrate
     assert not timer_dependency or dependencies
@@ -312,6 +313,43 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 WHERE s.current_invocation=i.invocation_id;
             """)
 
+        if pool_race:
+            binding = "SELECT coalesce(pool,'disabled') FROM ns_serial_saga_scope_capacity;"
+            expect(call("tick"), (200, b"IDLE"))
+            expect(coordinator(binding), "")
+            peer_proc, peer_port = boot(capacity_pool="disabled")
+            candidates = {"serial-fixture": port, "disabled": peer_port}
+            barrier = threading.Barrier(2)
+
+            def launch(pool):
+                wire = json.dumps(dict(key=pool, version=1, input="order-7"))
+                barrier.wait(timeout=5)
+                return request(candidates[pool], "/serial/start", wire, token)
+
+            with ThreadPoolExecutor(2) as batch:
+                replies = dict(zip(candidates, batch.map(launch, candidates)))
+            winner = coordinator(binding)
+            loser, = candidates.keys() - {winner}
+            expect(replies[winner][0], 200)
+            expect(replies[loser], (409, b"FENCED"))
+            expect(coordinator("SELECT start_key FROM ns_saga_start;"), winner)
+            expect(coordinator("SELECT count(*) FROM ns_serial_saga_pending_capacity;"),
+                   "0" if winner == "disabled" else "1")
+            expect(request(candidates[loser], "/serial/tick", "", token), (409, b"FENCED"))
+            kill(proc)
+            kill(peer_proc)
+            proc, port = boot(capacity_pool=winner)
+            expect(call("start-status", winner), replies[winner])
+            coordinator("DELETE FROM ns_serial_saga_scope_capacity;")
+            expect(call("tick"), (409, b"FENCED"))
+            expect(coordinator(binding), "")
+            expect(traffic, Counter())
+            coordinator("INSERT INTO ns_serial_saga_scope_capacity VALUES ('serial-fixture','local','checkout',"
+                        + ("NULL" if winner == "disabled" else "'serial-fixture'") + ");")
+            progress()
+            expect(traffic[("/serial/dispatch", "reserve")], 1)
+            print("DC-18 scope PASS: one first writer, no implicit legacy rebinding, original permit after restart")
+            return
         if version_rollout:
             v1 = json.dumps(dict(key="original-v1", version=1, input="order-v1"))
             v2 = json.dumps(dict(key="new-v2", version=2, input="order-v2"))
@@ -1115,8 +1153,22 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                                **({"dependencyGroup": dependency_group} if dependency_group else {}),
                                **({"timerDependencies": [timer_dependency[0]]} if timer_dependency else {})})
             target_proc, target_port = boot(target_uri, target_endpoint)
+            if not members and not late_drain and not settlement_lock:
+                wrong_proc, wrong_port = boot(capacity_pool="disabled")
+                unmetered = json.loads(plan)
+                del unmetered["capacityPool"]
+                expect(request(wrong_port, "/serial/move-prepare", json.dumps(unmetered), operator),
+                       (409, b"FENCED"))
+                kill(wrong_proc)
+                expect(coordinator("SELECT count(*) FROM ns_serial_saga_cutover;"), "0")
+                expect(coordinator("SELECT pool FROM ns_serial_saga_scope_capacity;"), "serial-fixture")
             expect(call("move-prepare", plan, operator), (200, b"PREPARED"))
             expect(request(target_port, "/serial/move-reserve", plan, operator), (200, b"RESERVED"))
+            if not members and not late_drain and not settlement_lock:
+                # Upgrade a V020 standby using only its durable plan, without a live process choosing the pool.
+                target("DROP TABLE ns_serial_saga_scope_capacity;")
+                target((ROOT / "neton-saga/sql/postgresql/V021__serial_saga_scope_capacity.sql").read_text())
+                expect(target("SELECT pool FROM ns_serial_saga_scope_capacity;"), "serial-fixture")
             expect(call("start-status", "original"), first)
             expect(call("start-status", "missing"), (404, b"UNKNOWN"))
             expect(request(target_port, "/serial/start-status", "original", token), (409, b"FENCED"))
@@ -1886,6 +1938,7 @@ if __name__ == "__main__":
             run(binary, migrate=True, late_drain=order)
         raise SystemExit(0)
     run(binary)
+    run(binary, pool_race=True)
     run(binary, version_rollout=True)
     run(binary, manual=True)
     run(binary, migrate=True)

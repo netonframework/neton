@@ -272,6 +272,7 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
                     (initial == "SOURCE" && row.string("phase") == "DRAINING") ||
                     (row.string("phase") == initial && row.boolean("retention_enabled") == retentionInstalled()))
             if (initial == "STANDBY" && !emptyTarget(plan)) return@maintenance false
+            if (serialSagaPoolMatches(plan.scope, plan.capacityPool, bind = true) != true) return@maintenance false
             execute("""
                 INSERT INTO ns_serial_saga_cutover(namespace,tenant,caller_scope,plan,writer_epoch,phase,retention_enabled)
                 VALUES(:ns,:tenant,:caller,:plan,:epoch,:phase,:retention)

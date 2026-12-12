@@ -55,7 +55,11 @@ BEGIN
     IF to_regclass('public.ns_serial_saga_retention') IS NOT NULL THEN
         sealed_tables := array_append(sealed_tables, 'ns_serial_saga_retention');
     END IF;
-    IF to_regclass('public.ns_serial_saga_capacity_profile') IS NOT NULL OR
+    IF to_regclass('public.ns_serial_saga_scope_capacity') IS NOT NULL THEN
+        sealed_tables := array_append(sealed_tables, 'ns_serial_saga_scope_capacity');
+    END IF;
+    IF to_regclass('public.ns_serial_saga_scope_capacity') IS NOT NULL OR
+       to_regclass('public.ns_serial_saga_capacity_profile') IS NOT NULL OR
        to_regclass('public.ns_serial_saga_pending_capacity') IS NOT NULL OR
        to_regclass('public.ns_serial_saga_worker_capacity') IS NOT NULL THEN
         IF to_regclass('public.ns_serial_saga_retention') IS NULL THEN
