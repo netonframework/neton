@@ -43,8 +43,26 @@ def restore_snapshot(stack, source_uri, resource, generation, parent):
         ALTER TABLE public.nd_outbox_continuation_profile ENABLE TRIGGER nd_keep_outbox_continuation_profile;
     """, "-f", cleanup], capture_output=True, text=True)
     assert mismatched.returncode and "profile does not match archived writer" in mismatched.stderr, mismatched.stderr
-    expect(restore("SELECT generation,writable FROM nd_outbox_writer;"), f"{generation - 1}|f")
-    expect(restore("SELECT count(*) FROM nd_submission;"), "0")
+    for table, change, reason in (
+        ("nd_outbox_continuation_profile", "UPDATE nd_outbox_continuation_profile SET physical_limit=4",
+         "capacity exceeded"),
+        ("nd_outbox_continuation_profile", "UPDATE nd_outbox_continuation_profile SET physical_limit=6",
+         "imported profile mismatch"),
+        ("nd_outbox_continuation", "UPDATE nd_outbox_continuation SET child_key='wrong' WHERE namespace='alpha'",
+         "identity mismatch"),
+        ("nd_outbox_continuation", "DELETE FROM nd_outbox_continuation WHERE namespace='beta'",
+         "missing imported reservation"),
+    ):
+        guard = "nd_keep_" + table.removeprefix("nd_")
+        damaged = subprocess.run(command + ["-c", f"""
+            SET LOCAL search_path = pg_catalog, public;
+            ALTER TABLE public.{table} DISABLE TRIGGER {guard};
+            {change};
+            ALTER TABLE public.{table} ENABLE TRIGGER {guard};
+        """, "-f", cleanup], capture_output=True, text=True)
+        assert damaged.returncode and reason in damaged.stderr, (reason, damaged.stderr)
+        expect(restore("SELECT generation,writable FROM nd_outbox_writer;"), f"{generation - 1}|f")
+        expect(restore("SELECT count(*) FROM nd_submission;"), "0")
     subprocess.run(command + ["-f", cleanup], check=True)
     expect(restore("""
         SELECT w.generation,w.writable,p.generation,p.physical_limit,p.continuation_reserve
@@ -56,7 +74,22 @@ def restore_snapshot(stack, source_uri, resource, generation, parent):
     expect(restore("SELECT count(*) FROM nd_submission WHERE operation_id=:'child';", child=reservation), "0")
     expect(restore("SELECT count(*) FROM nd_outbox_continuation_move;"), "1")
     expect(restore("SELECT count(*) FROM nd_outbox_continuation_import;"), "3")
-    return restore_uri, restore, reservation
+    # A second archive advances the sealed generation, not the original transfer offer.
+    second_uri, second = stack.enter_context(database("outbox_migration"))
+    second("UPDATE nd_outbox_writer SET resource_id=:'resource',generation=:'epoch',writable=false;",
+           resource=resource, epoch=generation)
+    subprocess.run(["pg_dump", "--clean", "--if-exists", "--no-owner", "--no-privileges",
+                    "--file", statements, restore_uri], check=True)
+    subprocess.run(["psql", "-Xqw", "-v", "ON_ERROR_STOP=1", "--single-transaction", "-d", second_uri,
+                    "-v", f"restored_database={second('SELECT current_database();')}", "-v", f"restored_resource={resource}",
+                    "-v", f"restored_generation={generation + 1}", "-f", hooks / "prepare_outbox_restore.sql",
+                    "-f", statements, "-f", cleanup], check=True)
+    expect(second("SELECT generation,writable FROM nd_outbox_writer;"), f"{generation + 1}|f")
+    for table in ("nd_outbox_continuation", "nd_outbox_continuation_import", "nd_outbox_continuation_move"):
+        rows = f"SELECT to_jsonb(t) FROM {table} t ORDER BY 1;"
+        expect(second(rows), restore(rows))
+    print("DC-18/DC-21 archive PASS: capacity, imported profile and exact claims checked; sealed copy restored again")
+    return reservation, [(restore_uri, restore, generation), (second_uri, second, generation + 1)]
 
 
 def assert_restore_isolated(stack, binary, restore_uri, restore, resource, generation, parent, child, deadline, auth):
@@ -86,7 +119,7 @@ def assert_restore_isolated(stack, binary, restore_uri, restore, resource, gener
     status_body = json.dumps(dict(parent=parent, deadline=deadline))
     receiver_uri, empty = stack.enter_context(database("receiver"))
     _, peer = start(stack, binary, "receiver", receiver_uri, auth)
-    for epoch in (generation - 1, generation):
+    for epoch in range(int(restore("SELECT target_epoch FROM nd_outbox_continuation_move;")), generation + 1):
         with patch.dict(os.environ, DC03_OUTBOX_CONTINUATION_FIXTURE="1"):
             _, app = start(stack, binary, "outbox", runtime, auth, outbox_binding=(resource, epoch))
         expect(request(app, "/continuation/beta/redeem", status_body, auth), (503, b"WRITER_UNAVAILABLE"))
@@ -527,13 +560,14 @@ def run(binary, with_restore=False, with_saga_group=False, with_frozen_saga_grou
         if not with_restore:
             trace_redemption(stack, binary, target_uri, target, target_binding, auth, unspent_child, original)
         if archive:
-            restore_uri, restored, archived_child = archive
+            archived_child, copies = archive
             expect(archived_child, unspent_child)
-            _, sealed = routed(pinned_group, restore_uri)
-            expect(workflow(sealed, "beta", "redeem", parent=unspent_parent), unavailable)
-            expect(workflow(sealed, "beta", "find", key="not-yet-spent"), (200, b"UNAVAILABLE"))
-            assert_restore_isolated(stack, binary, restore_uri, restored, target_binding[0], target_binding[1] + 1,
-                                    unspent_parent, archived_child, deadline, auth)
+            for restore_uri, restored, archived_generation in copies:
+                _, sealed = routed(pinned_group, restore_uri)
+                expect(workflow(sealed, "beta", "redeem", parent=unspent_parent), unavailable)
+                expect(workflow(sealed, "beta", "find", key="not-yet-spent"), (200, b"UNAVAILABLE"))
+                assert_restore_isolated(stack, binary, restore_uri, restored, target_binding[0], archived_generation,
+                                        unspent_parent, archived_child, deadline, auth)
         print("DC-18/DC-40/DC-54 routed continuation PASS: pinned group, expired capability, rollback and lost reply")
         print("DC-18/DC-50 Outbox continuation move PASS: spent and unspent identities retain one writer and original replies")
         if with_saga_group:

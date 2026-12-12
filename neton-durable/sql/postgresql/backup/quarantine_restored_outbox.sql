@@ -29,6 +29,12 @@ DECLARE
     import_present boolean := to_regclass('public.nd_outbox_continuation_import') IS NOT NULL;
     profile_resource text;
     profile_generation bigint;
+    physical_limit int;
+    recovery_slots int;
+    submissions bigint;
+    held bigint;
+    spent bigint;
+    inconsistent boolean;
     writer_guard "char";
     profile_guard "char";
 BEGIN
@@ -56,11 +62,59 @@ BEGIN
             LOCK TABLE public.nd_outbox_continuation_move, public.nd_outbox_continuation_import
                 IN ACCESS EXCLUSIVE MODE NOWAIT;
         END IF;
-        SELECT resource_id,generation INTO profile_resource,profile_generation
-          FROM public.nd_outbox_continuation_profile WHERE singleton;
+        SELECT p.resource_id,p.generation,p.physical_limit,p.continuation_reserve
+          INTO profile_resource,profile_generation,physical_limit,recovery_slots
+          FROM public.nd_outbox_continuation_profile p WHERE p.singleton;
         IF FOUND THEN
             IF (profile_resource,profile_generation) IS DISTINCT FROM (archived_resource,archived_generation) THEN
                 RAISE EXCEPTION 'Archived Outbox continuation profile does not match archived writer';
+            END IF;
+            LOCK TABLE public.nd_outbox IN ACCESS EXCLUSIVE MODE NOWAIT;
+            -- A redemption replaces the reserved slot only for the exact scoped child.
+            SELECT count(*) INTO submissions FROM public.nd_submission;
+            SELECT count(*), count(s.operation_id), bool_or(
+                parent.operation_id IS NULL OR parent.fanout_invocation_id IS NOT NULL
+                OR prior.child_operation_id IS NOT NULL
+                OR keyed.operation_id IS DISTINCT FROM s.operation_id
+                OR (s.operation_id IS NOT NULL AND (s.request_digest IS DISTINCT FROM c.child_digest
+                    OR child.operation_id IS NULL OR child.fanout_invocation_id IS NOT NULL)))
+              INTO held,spent,inconsistent
+              FROM public.nd_outbox_continuation c
+              LEFT JOIN public.nd_outbox parent ON parent.operation_id=c.parent_operation_id
+              LEFT JOIN public.nd_outbox_continuation prior ON prior.child_operation_id=c.parent_operation_id
+              LEFT JOIN public.nd_submission s ON s.operation_id=c.child_operation_id
+              LEFT JOIN public.nd_submission keyed ON (keyed.namespace,keyed.tenant,keyed.caller_scope,keyed.submission_key)
+                  =(c.namespace,c.tenant,c.caller_scope,c.child_key)
+              LEFT JOIN public.nd_outbox child ON child.operation_id=s.operation_id;
+            IF inconsistent THEN
+                RAISE EXCEPTION 'Archived Outbox continuation identity mismatch';
+            END IF;
+            IF held>recovery_slots OR submissions-spent>physical_limit-recovery_slots
+               OR submissions+held-spent>physical_limit THEN
+                RAISE EXCEPTION 'Archived Outbox continuation capacity exceeded';
+            END IF;
+            -- Imported claims are permanent. New local claims after activation need no import row.
+            IF move_present THEN
+                IF (EXISTS (SELECT 1 FROM public.nd_outbox_continuation_move WHERE side='TARGET')
+                    OR EXISTS (SELECT 1 FROM public.nd_outbox_continuation_import))
+                   AND NOT EXISTS (
+                       SELECT 1 FROM public.nd_outbox_continuation_move m
+                       JOIN public.nd_outbox_continuation_import i ON i.cursor='z:profile'
+                       WHERE m.side='TARGET' AND m.target_resource=archived_resource
+                         AND i.item->'profile'=jsonb_build_object('physical_limit',physical_limit,
+                             'continuation_reserve',recovery_slots,'offer_id',m.offer_id)
+                   ) THEN
+                    RAISE EXCEPTION 'Archived Outbox continuation imported profile mismatch';
+                END IF;
+                IF EXISTS (
+                    SELECT 1 FROM public.nd_outbox_continuation_import i
+                    LEFT JOIN public.nd_outbox_continuation c
+                      ON i.cursor='t:'||c.parent_operation_id::text
+                    WHERE i.cursor LIKE 't:%' AND (c.parent_operation_id IS NULL
+                        OR i.item->'continuation' IS DISTINCT FROM to_jsonb(c))
+                ) THEN
+                    RAISE EXCEPTION 'Archived Outbox continuation missing imported reservation or mismatched record';
+                END IF;
             END IF;
             SELECT tgenabled INTO writer_guard FROM pg_trigger
               WHERE tgrelid='public.nd_outbox_writer'::regclass AND NOT tgisinternal

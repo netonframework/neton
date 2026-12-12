@@ -34,6 +34,15 @@ restore transaction replaces its seal under the writer table lock, applies the
 reserved generation, and preserves the previously recorded evidence.
 This local generation is not proof that another database is fenced.
 
+For a provisioned V055 continuation pool the seal checks the archived
+submissions, parent envelopes and reserved child identities before advancing
+the generation. A spent slot counts once only when the scoped key, operation
+ID and digest agree. For an activated V056 target the immutable imported
+claims and original capacity profile must still match; later local claims
+are allowed. A mismatch aborts the entire restore. Investigate the archive
+against independent records rather than increasing limits or dropping claims.
+These checks establish internal consistency, not freshness or permission to send.
+
 For an authorized operator, `RestoredOutboxReconciliation` can record handoff evidence
 for an envelope still within its evidence retention window. Use the restored writer's
 resource and generation, and query only the original, independently authenticated
