@@ -34,6 +34,14 @@ sealed interface SerialSagaAuthorityStatus {
 /** The original recorded decision. It is not the outcome of a new management request. */
 data class SerialSagaManagementAudit(val receipt: CommandReceipt, val commandId: String, val decidedAtEpochMillis: Long)
 
+/** Use the same host-selected command scope as the original write. Archive is scoped by Saga writer. */
+sealed interface SerialSagaCommandKey {
+    val commandId: String
+    data class Cancel(val commandScope: String, override val commandId: String) : SerialSagaCommandKey
+    data class Recovery(val commandScope: String, override val commandId: String) : SerialSagaCommandKey
+    data class Archive(override val commandId: String) : SerialSagaCommandKey
+}
+
 /** Resolve only a plan's activated destination. Read historical source data separately, never as fallback. */
 class SerialSagaAuthorityRead(private val target: DbContext, private val plan: SerialSagaMigrationPlan,
     private val readTrustedProof: suspend (SerialSagaMigrationPlan) -> SerialSagaRetirementProof?) {
@@ -56,20 +64,49 @@ class SerialSagaAuthorityRead(private val target: DbContext, private val plan: S
         require(receiptId.matches(Regex("[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")))
         require(actor.length in 1..128 && '\u0000' !in actor)
         return atTarget({ throw CommandDenied() }, AuthorityLookup.Unknown, authorize) {
-            val row = fetchAll("""
-                SELECT c.command_id,c.outcome,a.outcome AS audit_outcome,
-                       floor(extract(epoch FROM a.decided_at)*1000)::bigint AS decided
-                FROM nd_management_command c LEFT JOIN nd_management_audit a USING (receipt_id)
-                JOIN ns_serial_saga_command_scope m ON m.command_scope=c.scope
-                WHERE m.namespace=:ns AND m.tenant=:tenant AND m.caller_scope=:caller
-                  AND c.receipt_id=CAST(:receipt AS uuid) AND c.actor=:actor
-            """.trimIndent(), plan.scope.serialArgs + mapOf("receipt" to receiptId, "actor" to actor)).singleOrNull()
-                ?: return@atTarget AuthorityLookup.NotFound
-            val outcome = row.string("outcome")
-            check(row.stringOrNull("audit_outcome") == outcome) { "Incomplete Saga management audit" }
-            AuthorityLookup.Found(SerialSagaManagementAudit(CommandReceipt(receiptId, CommandDecision.valueOf(outcome)),
-                row.string("command_id"), row.long("decided")))
+            // A receipt UUID alone cannot identify the scope. Hide unrelated domains.
+            readAudit(actor, "c.receipt_id=CAST(:receipt AS uuid) AND m.command_scope IS NOT NULL",
+                mapOf("receipt" to receiptId))
         }
+    }
+
+    /** Lost response lookup, not a retry or a check that a new payload matches the original. */
+    suspend fun findManagementAudit(key: SerialSagaCommandKey, actor: String,
+        authorize: suspend () -> Boolean): AuthorityLookup<SerialSagaManagementAudit> {
+        require(actor.length in 1..128 && '\u0000' !in actor)
+        when (key) {
+            is SerialSagaCommandKey.Cancel -> require(serialKey(key.commandScope) &&
+                key.commandId.length in 1..128 && '\u0000' !in key.commandId)
+            is SerialSagaCommandKey.Recovery -> require(serialKey(key.commandScope) && serialKey(key.commandId))
+            is SerialSagaCommandKey.Archive -> require(serialKey(key.commandId))
+        }
+        return atTarget({ throw CommandDenied() }, AuthorityLookup.Unknown, authorize) {
+            val domain = when (key) {
+                is SerialSagaCommandKey.Cancel -> serialSagaCommandScope(plan.scope, "cancel", key.commandScope)
+                is SerialSagaCommandKey.Recovery -> serialSagaCommandScope(plan.scope, "recovery", key.commandScope)
+                is SerialSagaCommandKey.Archive -> serialSagaArchiveScope(plan.scope)
+            }
+            readAudit(actor, "c.scope=:domain AND c.command_id=:cmd", mapOf("domain" to domain, "cmd" to key.commandId))
+        }
+    }
+
+    private suspend fun DbContext.readAudit(actor: String, predicate: String,
+        args: Map<String, String>): AuthorityLookup<SerialSagaManagementAudit> {
+        val row = fetchAll("""
+            SELECT c.receipt_id::text AS receipt,c.command_id,c.outcome,a.outcome AS audit_outcome,
+                   m.command_scope IS NOT NULL AS registered,
+                   floor(extract(epoch FROM a.decided_at)*1000)::bigint AS decided
+            FROM nd_management_command c LEFT JOIN nd_management_audit a USING (receipt_id)
+            LEFT JOIN ns_serial_saga_command_scope m ON m.command_scope=c.scope
+              AND m.namespace=:ns AND m.tenant=:tenant AND m.caller_scope=:caller
+            WHERE $predicate AND c.actor=:actor
+        """.trimIndent(), plan.scope.serialArgs + args + ("actor" to actor)).singleOrNull()
+            ?: return AuthorityLookup.NotFound
+        if (!row.boolean("registered")) return AuthorityLookup.Unknown
+        val outcome = row.string("outcome")
+        check(row.stringOrNull("audit_outcome") == outcome) { "Incomplete Saga management audit" }
+        val receipt = CommandReceipt(row.string("receipt"), CommandDecision.valueOf(outcome))
+        return AuthorityLookup.Found(SerialSagaManagementAudit(receipt, row.string("command_id"), row.long("decided")))
     }
 
     private suspend fun observe(predicate: String, args: Map<String, String>,

@@ -56,6 +56,7 @@ import neton.saga.SerialSagaRetirement
 import neton.saga.RecoveryQueueGateBusy
 import neton.saga.SerialSagaCapacity
 import neton.saga.SerialSagaCapacityLimits
+import neton.saga.SerialSagaCommandKey
 import neton.saga.SerialSagaDefinition
 import neton.saga.SerialSagaPendingCapacityPaused
 import neton.saga.SerialSagaRecoveryCommand
@@ -81,7 +82,8 @@ private data class SerialEvidence(val ref: SagaInvocationRef, val result: SagaSt
 private data class SerialCancel(val sagaId: String, val commandId: String, val expectedVersion: Int, val reason: String)
 
 @Serializable
-private data class SerialAuditQuery(val plan: SerialSagaMigrationPlan, val receiptId: String)
+private data class SerialAuditQuery(val plan: SerialSagaMigrationPlan, val receiptId: String? = null,
+    val kind: String? = null, val commandId: String? = null)
 
 internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, auth: String, db: DbContext) {
     require(role in setOf("coordinator", "stock", "payment"))
@@ -255,9 +257,23 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
                         val reader = SerialSagaAuthorityRead(db, query.plan) { plan ->
                             proof("move-retirement", plan)?.let { json.decodeFromString<SerialSagaRetirement>(it).authorityProof() }
                         }
-                        when (val audit = reader.managementAudit(query.receiptId, "operator") {
+                        val allowed: suspend () -> Boolean = {
                             operator != null && ctx.request.headers["Authorization"] == operator
-                        }) {
+                        }
+                        val audit = if (query.receiptId != null) {
+                            require(query.kind == null && query.commandId == null)
+                            reader.managementAudit(query.receiptId, "operator", allowed)
+                        } else {
+                            val id = requireNotNull(query.commandId)
+                            val key = when (query.kind) {
+                                "archive" -> SerialSagaCommandKey.Archive(id)
+                                "cancel" -> SerialSagaCommandKey.Cancel("checkout", id)
+                                "recover" -> SerialSagaCommandKey.Recovery("checkout", id)
+                                else -> throw IllegalArgumentException()
+                            }
+                            reader.findManagementAudit(key, "operator", allowed)
+                        }
+                        when (audit) {
                             is AuthorityLookup.Found -> "${audit.value.receipt.receiptId}|${audit.value.commandId}|${audit.value.receipt.decision}"
                             AuthorityLookup.NotFound -> null
                             AuthorityLookup.Unknown -> {

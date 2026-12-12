@@ -1317,6 +1317,9 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             print("DC-49 serial Saga maintenance PASS: busy scope returns without changing phase; original plan retries")
             expect(coordinator(pending), "")
             audit_wire = json.dumps({"plan": json.loads(plan), "receiptId": pre_terminal["receiptId"]})
+            audit_key = json.dumps(dict(plan=json.loads(plan), kind="archive", commandId="pre-terminal"))
+            for peer_port in (target_port, port):
+                expect(request(peer_port, "/serial/management-audit", audit_key, operator), (503, b"UNKNOWN"))
             expect(request(target_port, "/serial/management-audit", audit_wire, operator), (503, b"UNKNOWN"))
             expect(call("management-audit", audit_wire, operator), (503, b"UNKNOWN"))
             expect(call("start-status", "original"), (409, b"FENCED"))
@@ -1459,7 +1462,16 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             expect(call("management-audit", audit_wire), (401, b"UNAUTHORIZED"))
             expect(call("management-audit", audit_wire, operator),
                    (200, f"{pre_terminal['receiptId']}|pre-terminal|CONFLICT".encode()))
+            expect(call("management-audit", audit_key), (401, b"UNAUTHORIZED"))
+            expect(call("management-audit", audit_key, operator),
+                   (200, f"{pre_terminal['receiptId']}|pre-terminal|CONFLICT".encode()))
+            wrong_kind = json.dumps(dict(plan=json.loads(plan), kind="cancel", commandId="pre-terminal"))
+            expect(call("management-audit", wrong_kind, operator), (404, b"UNKNOWN"))
             for route, wire, reply in receipt_checks:
+                command_id = json.loads(wire)["commandId"]
+                key = json.dumps(dict(plan=json.loads(plan), kind=route.removesuffix("-status"), commandId=command_id))
+                expect(call("management-audit", key, operator),
+                       (200, f"{json.loads(reply[1])['receiptId']}|{command_id}|CONFLICT".encode()))
                 expect(call(route, wire, operator), reply)
                 expect(request(ports["source"], f"/serial/{route}", wire, operator), (409, b"FENCED"))
             if receipt_checks:
@@ -1819,6 +1831,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                         expect(waiting_audit.result(timeout=5), (503, b"UNKNOWN"))
                         proof_reads = control_reads.copy()
                         expect(call("management-audit", audit_wire, operator), (503, b"UNKNOWN"))
+                        expect(call("management-audit", audit_key, operator), (503, b"UNKNOWN"))
                         expect(control_reads, proof_reads)
                         _, errors = restoring.communicate(
                             f"\\i '{sql}'\n\\i '{scripts / 'quarantine_restored_serial_saga.sql'}'\nCOMMIT;\n",
@@ -1831,6 +1844,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 expect(target(cutover), saved_cutover)
                 expect(target("SELECT restore_epoch FROM ns_serial_saga_restore_quarantine;"), "2")
                 expect(target(pending), saved_pending)
+                expect(call("management-audit", audit_key, operator), (503, b"UNKNOWN"))
                 verify_restore_seals(target)
                 for route in ("move-activation", "move-activate"):
                     expect(call(route, plan, operator), (409, b"FENCED"))
@@ -1891,10 +1905,13 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             expect(call("archive-status", changed, operator), decision)
             expect(call("result", json.dumps(capture)), (200, b"DUPLICATE"))
             expect(call("tick"), (200, b"IDLE"))
-            for identity, command_id in ((receipt, "refund-recovery"),
-                                         (json.loads(archived_receipt)["receiptId"], "archive-first")):
+            recovery_key = json.dumps(dict(plan=json.loads(plan), kind="recover", commandId="refund-recovery"))
+            archive_key = json.dumps(dict(plan=json.loads(plan), kind="archive", commandId="archive-first"))
+            for identity, command_id, by_key in ((receipt, "refund-recovery", recovery_key),
+                                                 (json.loads(archived_receipt)["receiptId"], "archive-first", archive_key)):
                 lookup = json.dumps(dict(plan=json.loads(plan), receiptId=identity))
                 expect(call("management-audit", lookup, operator), (200, f"{identity}|{command_id}|APPLIED".encode()))
+                expect(call("management-audit", by_key, operator), (200, f"{identity}|{command_id}|APPLIED".encode()))
             expect(target("SELECT receipt_id,evidence_id FROM ns_serial_saga_recovery_evidence;"), f"{receipt}|proof-01")
             for store in (target, coordinator):
                 expect((store(audit_sql), store(archived_sql)), before)
@@ -1920,6 +1937,8 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                                          ("result", json.dumps(capture), token)):
                 expect(request(replica, "/serial/" + route, payload, auth), (409, b"FENCED"))
             expect(request(replica, "/serial/management-audit", lookup, operator), (503, b"UNKNOWN"))
+            for key in (archive_key, recovery_key):
+                expect(request(replica, "/serial/management-audit", key, operator), (503, b"UNKNOWN"))
             stop(worker)
             expect(control_reads, proof_reads)
             expect((restored(audit_sql), restored(archived_sql)), before)
@@ -1929,6 +1948,15 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             expect(call("archive-status", archive_wire, operator), (200, archived_receipt))
             expect((target(audit_sql), target(archived_sql)), before)
             expect(traffic, seen)
+            # Damage only the isolated destination after verifying the intact restore.
+            target("""DELETE FROM nd_management_audit WHERE receipt_id=:'receipt';""", receipt=receipt)
+            expect(call("management-audit", recovery_key, operator), (503, b"UNKNOWN"))
+            target("""DELETE FROM ns_serial_saga_command_scope WHERE command_scope=(
+                        SELECT scope FROM nd_management_command WHERE receipt_id=:'receipt');""",
+                   receipt=json.loads(archived_receipt)["receiptId"])
+            expect(call("management-audit", archive_key, operator), (503, b"UNKNOWN"))
+            expect(traffic, seen)
+            print("DC-31/DC-39 audit key PASS: original decisions after restore; missing audit or registry stays unknown")
             print("DC-21 archived restore PASS: evidence, capacity and audit sealed; only live target serves original keys")
             print("DC-28/DC-39 archived migration PASS: interrupted audit import rolls back; original evidence and keys resume")
             print("Serial Saga evidence recovery PASS: unauthorized and stale denied; original receipt and audit survive lost reply and restart")

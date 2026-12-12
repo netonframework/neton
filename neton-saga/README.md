@@ -107,7 +107,11 @@ V013 supports moving a dedicated scope once between fenced writer epochs.
 Install the same retention schema on both databases, reserve the pinned
 target, then freeze the source. The first eligible freeze publishes the drain
 deadline. Use the original plan to retry activation, and route status and known
-management receipt audits through `SerialSagaAuthorityRead`. Derive the actor
+management receipt audits through `SerialSagaAuthorityRead`. If the reply
+was lost, use `findManagementAudit` with the original `SerialSagaCommandKey`
+(`Cancel`, `Recovery` or `Archive`). Bind the command scope in the host, just
+as for writes. This returns the stored decision, not proof that a new command
+body matches it. Use the full command APIs to check request identity. Derive the actor
 and lookup permission from trusted authentication. An unknown audit is not a
 missing receipt or authorization to retry a command. With V015, bind both
 migration instances to the same pool key from the plan; the target must reserve imported pending slots
