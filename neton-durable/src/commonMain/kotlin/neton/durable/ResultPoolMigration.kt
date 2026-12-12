@@ -250,7 +250,7 @@ class ResultPoolMigration private constructor(
         reservationWithGroup(plan, requireGroup(expectedActivationGroup))
 
     private suspend fun reservationWithGroup(plan: ResultPoolMigrationPlan, activationGroup: String?): ResultPoolMigrationPlan? {
-        val verified = batches.verifiedPoolReservation(plan.cutover) { version ->
+        val verified = batches.verifiedInboxReservation(plan.cutover) { version ->
             validate(plan, standby = true)
             lockRoster(plan.snapshot.offer.move)
             ready(plan, version, activationGroup)

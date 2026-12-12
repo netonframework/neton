@@ -215,6 +215,12 @@ internal suspend fun inboxMigrationHarness(source: DbContext, target: DbContext)
         val sourceAuthority = MigrationAuthority(move.migration, plan.cutover.planDigest, "source-token")
         val targetAuthority = sourceAuthority.copy(controllerToken = "target-token")
         expectInboxFailure<MigrationBatchConflict> { to.verify(targetAuthority, plan, 0) }
+        suspend fun blockedRetirement() {
+            expectInboxFailure<MigrationBatchConflict> { from.retire(sourceAuthority, plan, to::reservation) }
+            check(from.retirement(plan) == null)
+            unavailable()
+        }
+        blockedRetirement()
         var cursor = 0L
         var version = 0L
         var injected = false
@@ -245,11 +251,40 @@ internal suspend fun inboxMigrationHarness(source: DbContext, target: DbContext)
             cursor = receipt.cursor
             version = receipt.manifestVersion
         }
+        blockedRetirement()
         check(cursor == identities.size.toLong() && to.verify(targetAuthority, plan, version))
+        expectInboxFailure<MigrationBatchConflict> {
+            MigrationBatches(source, move.sourceResource).retire(sourceAuthority, plan.cutover,
+                MigrationBatches(target, move.targetResource)::reservation)
+        }
+        expectInboxFailure<MigrationBatchConflict> { to.reservation(plan, "f".repeat(64)) }
+        val resource = mapOf("resource" to move.targetResource)
+        suspend fun changeControl(change: String) {
+            check(target.execute("UPDATE nd_migration_control SET $change WHERE resource_id=:resource", resource) == 1L)
+        }
+        changeControl("verified_version=NULL,verified_digest=NULL")
+        blockedRetirement()
+        check(to.verify(targetAuthority, plan, version))
+        changeControl("cursor_pos=cursor_pos+1")
+        blockedRetirement()
+        changeControl("cursor_pos=cursor_pos-1")
+        val table = if (profile == InboxProfile.ASYNC) "nd_async_inbox" else "nd_dc03_inbox"
+        for (store in listOf(target, source)) {
+            suspend fun changeDigest(value: String) {
+                check(store.execute("UPDATE $table SET digest=:digest WHERE namespace=:ns AND invocation_id=:id",
+                    mapOf("digest" to value.repeat(64), "ns" to scope.namespace,
+                        "id" to if (profile == InboxProfile.ASYNC) "pending" else "invocation")) ==
+                    if (profile == InboxProfile.ASYNC) 1L else 2L)
+            }
+            changeDigest("b")
+            blockedRetirement()
+            changeDigest("a")
+        }
         expectInboxFailure<MigrationBatchConflict> { to.activate(targetAuthority, plan, version, from::retirement) }
         check(from.retire(sourceAuthority, plan, to::reservation) == from.retirement(plan))
         val activation = to.activate(targetAuthority, plan, version, from::retirement)
         check(to.activate(targetAuthority, plan, version, from::retirement) == activation)
+        check(from.retire(sourceAuthority, plan) { error("retirement replay consulted target") } == from.retirement(plan))
         if (returnIdentity != null) {
             check(injected)
             val projection = """

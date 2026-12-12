@@ -55,9 +55,11 @@ internal object InboxSnapshot {
         if (shape.returns && count(db, move, "nd_async_result_outbox") != 0L) throw MigrationBatchConflict()
     }
 
-    suspend fun manifest(db: DbContext, move: InboxMove): String {
+    suspend fun manifest(db: DbContext, move: InboxMove, expectedRows: Long? = null): String {
         val shape = shape(db, move)
-        if (count(db, move, shape.table) > maxRows || count(db, move, shape.other) != 0L) throw MigrationBatchConflict()
+        val rows = count(db, move, shape.table)
+        if (rows > maxRows || (expectedRows != null && rows != expectedRows) || count(db, move, shape.other) != 0L)
+            throw MigrationBatchConflict()
         requireBoundResults(db, move, shape)
         if (shape.returns && db.fetchAll("""
             SELECT 1 FROM nd_async_result_outbox q WHERE $inboxWhere AND

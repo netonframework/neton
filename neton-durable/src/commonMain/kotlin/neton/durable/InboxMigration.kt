@@ -58,8 +58,13 @@ internal suspend fun DbContext.inboxAuthorityAdmission(scope: InboxScope, profil
         throw InboxUnavailable()
 }
 
+internal suspend fun DbContext.isInboxSource(resource: String): Boolean =
+    fetchAll("SELECT to_regclass('public.nd_inbox_cutover') IS NOT NULL AS present").single().boolean("present") &&
+        fetchAll("SELECT 1 FROM public.nd_inbox_cutover WHERE resource_id=:resource LIMIT 1",
+            mapOf("resource" to resource)).isNotEmpty()
+
 private suspend fun DbContext.inboxFence(scope: InboxScope): Row? = fetchAll("""
-    SELECT f.profile,f.standby,f.opened,f.resource_id,p.source_snapshot_digest,p.activation_group,c.plan_digest
+    SELECT f.profile,f.standby,f.opened,f.resource_id,p.source_snapshot_digest,p.activation_group,c.plan_digest,c.cursor_pos
     FROM nd_inbox_cutover f JOIN nd_migration_cutover p USING (resource_id)
     JOIN nd_migration_control c USING (resource_id,migration_id)
     WHERE $inboxWhere
@@ -138,18 +143,33 @@ class InboxMigration(private val db: DbContext, private val resource: String, pr
             validatePlan(plan, standby = true)
             requireAuthority(authority, plan)
             inboxLock(plan.move.scope)
-            requireFence(plan, inboxFence(plan.move.scope), standby = true)
-            InboxSnapshot.manifest(this, plan.move)
+            standbyManifest(plan)
         }
         if (digest != plan.cutover.sourceSnapshotDigest) throw MigrationBatchConflict()
         return batches.recordVerified(authority, version, digest)
     }
 
-    suspend fun reservation(plan: InboxMigrationPlan): InboxMigrationPlan? {
-        check(!db.inTransaction())
-        db.validatePlan(plan, standby = true)
-        requireFence(plan, db.inboxFence(plan.move.scope), standby = true, allowOpened = true)
-        return batches.reservation(plan.cutover)?.let { plan }
+    private suspend fun DbContext.standbyManifest(plan: InboxMigrationPlan): String {
+        val fence = inboxFence(plan.move.scope) ?: throw MigrationBatchConflict()
+        requireFence(plan, fence, standby = true)
+        return InboxSnapshot.manifest(this, plan.move, fence.long("cursor_pos"))
+    }
+
+    suspend fun reservation(plan: InboxMigrationPlan): InboxMigrationPlan? = reservationWithGroup(plan, null)
+
+    suspend fun reservation(plan: InboxMigrationPlan, expectedActivationGroup: String): InboxMigrationPlan? {
+        require(inboxHash(expectedActivationGroup))
+        return reservationWithGroup(plan, expectedActivationGroup)
+    }
+
+    private suspend fun reservationWithGroup(plan: InboxMigrationPlan, group: String?): InboxMigrationPlan? {
+        val verified = batches.verifiedInboxReservation(plan.cutover) {
+            validatePlan(plan, standby = true)
+            inboxLock(plan.move.scope, exclusive = true)
+            if (inboxFence(plan.move.scope)?.stringOrNull("activation_group") != group ||
+                standbyManifest(plan) != plan.cutover.sourceSnapshotDigest) throw MigrationBatchConflict()
+        }
+        return plan.takeIf { verified }
     }
 
     suspend fun retirement(plan: InboxMigrationPlan): MigrationRetirementReceipt? {
@@ -163,7 +183,14 @@ class InboxMigration(private val db: DbContext, private val resource: String, pr
         trustedReservation: suspend (InboxMigrationPlan) -> InboxMigrationPlan?): MigrationRetirementReceipt {
         requireAuthority(authority, plan)
         retirement(plan)?.let { return it }
-        return batches.retire(authority, plan.cutover) { trustedReservation(plan)?.takeIf { it == plan }?.cutover }
+        return batches.retireInbox(authority, plan, this, trustedReservation)
+    }
+
+    internal suspend fun checkFrozenInbox(tx: DbContext, plan: InboxMigrationPlan) = with(tx) {
+        check(this === db)
+        inboxLock(plan.move.scope, exclusive = true)
+        requireFence(plan, inboxFence(plan.move.scope), standby = false)
+        if (InboxSnapshot.manifest(this, plan.move) != plan.cutover.sourceSnapshotDigest) throw MigrationBatchConflict()
     }
 
     suspend fun activate(authority: MigrationAuthority, plan: InboxMigrationPlan, version: Long,
@@ -182,8 +209,7 @@ class InboxMigration(private val db: DbContext, private val resource: String, pr
         requireFence(plan, db.inboxFence(plan.move.scope), standby = true, allowOpened = true)
         val admit: suspend DbContext.() -> Unit = {
             inboxLock(plan.move.scope, exclusive = true)
-            requireFence(plan, inboxFence(plan.move.scope), standby = true)
-            if (InboxSnapshot.manifest(this, plan.move) != plan.cutover.sourceSnapshotDigest) throw MigrationBatchConflict()
+            if (standbyManifest(plan) != plan.cutover.sourceSnapshotDigest) throw MigrationBatchConflict()
             check(execute("UPDATE nd_inbox_cutover SET opened=true WHERE $inboxWhere", plan.move.scope.params()) == 1L)
         }
         val member = MigrationGroupMember(plan.cutover, version, plan.cutover.sourceSnapshotDigest)

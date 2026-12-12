@@ -86,6 +86,15 @@ wire, attempts, schedule, deadline and known failure, never with the old token. 
 manifest binds these records and commits them with their canonical receipt.
 Scopes without a RESULT record keep the same snapshot format.
 
+For a single COMMITTED or ASYNC scope, finish copying and call
+`InboxMigration.verify` before retiring the source. Use `InboxMigration.retire`
+with the trusted target's `reservation(plan)` or, for a grouped target,
+`reservation(plan, expectedActivationGroup)` pinned by the deployment.
+Neither an empty standby reservation nor generic batch retirement suffices.
+The target checks the verified manifest and copied row count under its gate;
+the source independently rechecks its frozen snapshot before recording retirement.
+After an ambiguous commit, query `retirement(plan)` on the original source.
+
 V037 also lets the CALLBACK Inbox retain the HTTP trace ID and receiver span ID
 on first acceptance of the canonical message. Deploy V037 on both writers before
 migrating a traced Inbox. Only explicitly configured result peers receive a new

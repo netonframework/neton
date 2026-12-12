@@ -503,7 +503,7 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
         }?.let { MigrationStandbyReservation(plan) }
     }
 
-    internal suspend fun verifiedPoolReservation(plan: MigrationCutoverPlan,
+    internal suspend fun verifiedInboxReservation(plan: MigrationCutoverPlan,
         checkSnapshot: suspend DbContext.(Long) -> Unit): Boolean {
         check(!db.inTransaction())
         requirePlan(plan, resource == plan.targetResource && !plan.outboxManaged)
@@ -562,8 +562,15 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
         readTrustedReservation(plan)?.takeIf { it == plan }?.let { MigrationStandbyReservation(it.cutover) }
     }
 
+    internal suspend fun retireInbox(authority: MigrationAuthority, plan: InboxMigrationPlan,
+        inbox: InboxMigration, readTrustedReservation: suspend (InboxMigrationPlan) -> InboxMigrationPlan?
+    ): MigrationRetirementReceipt = retirePlan(authority, plan.cutover, checkInbox = { inbox.checkFrozenInbox(this, plan) }) {
+        readTrustedReservation(plan)?.takeIf { it == plan }?.let { MigrationStandbyReservation(it.cutover) }
+    }
+
     private suspend fun retirePlan(authority: MigrationAuthority, plan: MigrationCutoverPlan,
         checkPool: (suspend DbContext.() -> Unit)? = null,
+        checkInbox: (suspend DbContext.() -> Unit)? = null,
         readTrustedReservation: suspend (MigrationCutoverPlan) -> MigrationStandbyReservation?,
     ): MigrationRetirementReceipt {
         requireAuthorityPlan(authority, plan)
@@ -581,7 +588,11 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
             if (plan.outboxManaged) OutboxCopy.requireFrozenSource(this, plan, proof.continuation)
             else {
                 if (isResultPoolSource(resource) != (checkPool != null)) throw MigrationBatchConflict()
-                checkPool?.invoke(this)
+                if (checkPool != null) checkPool.invoke(this)
+                else {
+                    if (isInboxSource(resource) != (checkInbox != null)) throw MigrationBatchConflict()
+                    checkInbox?.invoke(this)
+                }
             }
             val manifest = plan.sourceSnapshotDigest.takeIf { plan.outboxManaged }
             val receipt = fetchAll("""
