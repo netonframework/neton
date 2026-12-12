@@ -92,8 +92,7 @@ class ExternalMultipartPayloads internal constructor(
         catalog.outsideTransaction()
         require(sha256.length == 64 && sha256.all { it in '0'..'9' || it in 'a'..'f' })
         val params = scope(owner, upload)
-        if (!catalog.canVerifyMultipart(params) || storage.multipartSha256(upload.key) != sha256) return false
-        return catalog.stageMultipart(params, sha256)
+        return catalog.verifyAndStageMultipart(params, sha256) { storage.multipartSha256(upload.key) == sha256 }
     }
 
     internal suspend fun <R> referenceTransaction(context: DbContext, block: suspend DbContext.() -> R): R =

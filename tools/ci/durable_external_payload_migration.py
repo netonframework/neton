@@ -98,7 +98,7 @@ def object_relay(stack, endpoint, observe=None):
                     if gate is None:
                         raise
 
-        do_PUT = do_DELETE = do_HEAD = do_GET = forward
+        do_PUT = do_POST = do_DELETE = do_HEAD = do_GET = forward
 
         def log_message(self, *args):
             pass
@@ -834,14 +834,252 @@ def run_direct_http_closure(binary):
         print("DC-38 direct HTTP PASS: late owner-bound PUT stays fenced across restart and is reclaimed only after closure")
 
 
+def run_closed_external_drain(binary):
+    with ExitStack() as stack:
+        work = Path(stack.enter_context(TemporaryDirectory()))
+        store = Minio(stack, work)
+        storage_calls = []
+        endpoint, hold_object = object_relay(stack, f"http://127.0.0.1:{store.port}",
+                                            lambda verb, path: storage_calls.append((verb, path)))
+        uri, sql = stack.enter_context(database("migration"))
+        sql((ROOT / "examples/durable-dc03/sql/payload.sql").read_text())
+        migrations = ROOT / "neton-durable/sql/postgresql"
+        for migration in ("V027__payload_io_drain.sql", "V031__payload_migration_quiescence.sql",
+                          "V038__payload_external_upload_closure.sql", "V040__payload_multipart_fence.sql",
+                          "V041__payload_multipart_part_receipts.sql", "V042__payload_direct_owner.sql",
+                          "V043__payload_external_drain_exclusion.sql"):
+            sql((migrations / migration).read_text())
+        sql((migrations / "V052__payload_closed_external_drain.sql").read_text())
+        sql("""
+            CREATE TABLE fixture_external_closure (
+                tenant text NOT NULL, object_key uuid NOT NULL, token uuid NOT NULL,
+                PRIMARY KEY (tenant,object_key,token)
+            );
+            INSERT INTO nd_migration_control(resource_id,migration_id,plan_digest,controller_token,controller_until,
+                phase,verified_version,verified_digest)
+            VALUES ('external-origin','closed-external',repeat('a',64),'controller',
+                clock_timestamp()+interval '1 hour','FROZEN',0,repeat('c',64));
+            INSERT INTO nd_migration_cutover(resource_id,migration_id,source_resource,source_epoch,target_resource,
+                target_incarnation,target_epoch,source_snapshot_digest)
+            VALUES ('external-origin','closed-external','external-origin',1,'external-target',
+                '8ccaab66-2096-4d8b-9e70-e4116257b588',2,repeat('c',64));
+        """)
+        tenant = "payload-external-proof"
+        auth = secrets.token_hex(32)
+        plan = "closed-external|120000"
+        refused = (409, b"REFUSED")
+
+        def boot():
+            access, secret = store.credentials
+            return start(stack, binary, "payload", uri, auth, payload={
+                "ENDPOINT": endpoint, "BUCKET": "neton-payload-proof", "ACCESS": access, "SECRET": secret,
+                "DIRECT": "1", "DIRECT_TENANT": tenant, "MULTIPART": "1", "CLOSED_EXTERNAL_DRAIN": "1",
+                "IO_DRAIN": "0", "AUTO": "0",
+            })
+
+        proc, port = boot()
+
+        def call(op, body=""):
+            return request(port, f"/payload/{op}", body, auth)
+
+        def ok(op, body=""):
+            status, raw = call(op, body)
+            if status != 200:
+                raise AssertionError(f"{op}: HTTP {status}: {raw!r}")
+            return raw.decode()
+
+        def start_refused():
+            expect(call("io-drain/start", plan), refused)
+            expect(sql("SELECT count(*) FROM nd_payload_io_drain;"), "0")
+
+        def expire(key):
+            sql("""
+                UPDATE nd_payload SET upload_until=now(),retain_until=now(),next_cleanup_at='-infinity'
+                WHERE tenant=:'tenant' AND object_key=:'key';
+            """, tenant=tenant, key=key)
+
+        def keep_live_window(key):
+            sql("""
+                UPDATE nd_payload SET upload_until=now()+interval '5 minutes',retain_until=now()+interval '5 minutes'
+                WHERE tenant=:'tenant' AND object_key=:'key';
+            """, tenant=tenant, key=key)
+
+        def phase(key):
+            return sql("""
+                SELECT tenant,state,upload_phase,coalesce(multipart_step,'-'),cleanup_final
+                FROM nd_payload WHERE object_key=:'key';
+            """, key=key)
+
+        direct_expired = ok("direct-begin")
+        expired_key, expired_token = direct_expired.split("|")
+        expect(phase(expired_key), f"{tenant}|UPLOADING|EXTERNAL_RESERVED|-|f")
+        start_refused()
+        expect(ok("direct-claim", direct_expired), "CLAIMED")
+        expire(expired_key)
+        start_refused()  # Expiry does not settle a committed direct grant.
+        expect(store.call("put", tenant, expired_key, expired_token), "stored")
+        expect(call("direct-close", direct_expired), refused)
+        expect(call("direct-collect", expired_key), refused)
+        expect(store.call("exists", expired_key), "present")
+
+        direct = ok("direct-begin")
+        direct_key, direct_token = direct.split("|")
+        keep_live_window(direct_key)
+        expect(ok("direct-claim", direct), "CLAIMED")
+        expect(store.call("put", tenant, direct_key, direct_token), "stored")
+        stop(proc)
+        expect(store.call("rotate"), "rotated")
+        proc, port = boot()
+        start_refused()  # Rotation alone is not a per-grant catalog closure receipt.
+        sql("INSERT INTO fixture_external_closure VALUES (:'tenant',:'key',gen_random_uuid());",
+            tenant=tenant, key=direct_key)
+        expect(call("direct-close", direct), refused)
+        for key, upload_token in ((expired_key, expired_token), (direct_key, direct_token)):
+            expect(store.call("verify", tenant, key, upload_token), "closed")
+            sql("INSERT INTO fixture_external_closure VALUES (:'tenant',:'key',:'token');",
+                tenant=tenant, key=key, token=upload_token)
+        expect(ok("direct-reconcile"), "1")
+        expect(ok("direct-collect", expired_key), "COLLECTED")
+        expect(phase(expired_key), f"{tenant}|DELETED|EXTERNAL_CLOSED|-|t")
+        expect(store.call("exists", expired_key), "missing")
+
+        expect(ok("direct-close", direct), "CLOSED")
+        expect(sql("SELECT count(*) FROM nd_payload_external_probe;"), "0")
+        direct_digest = hashlib.sha256(store.body.read_bytes()).hexdigest()
+        expect(call("direct-stage-legacy", f"{direct}|{direct_digest}"), refused)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with hold_object("GET") as arrived:
+                staging = pool.submit(call, "direct-stage", direct)
+                expect(arrived(), direct_key)
+                expect(phase(direct_key), f"{tenant}|UPLOADING|EXTERNAL_CLOSED|-|f")
+                expect(sql("SELECT kind FROM nd_payload_external_probe WHERE tenant=:'tenant' AND object_key=:'key';",
+                           tenant=tenant, key=direct_key), "DIRECT_VERIFY")
+                expect(call("direct-stage", direct), refused)
+                start_refused()
+            expect(staging.result(timeout=10), (200, b"STAGED"))
+        expect(sql("SELECT count(*) FROM nd_payload_external_probe;"), "0")
+        start_refused()  # Staged, verified bytes without a live reference are not eligible.
+        expect(ok("direct-attach", direct), "ATTACHED")
+
+        abandoned = ok("multipart-begin")
+        abandoned_key = abandoned.split("|")[0]
+        expect(phase(abandoned_key), f"{tenant}|UPLOADING|EXTERNAL_CLAIMED|OPEN|f")
+        abandoned_id = sql("SELECT multipart_id FROM nd_payload WHERE object_key=:'key';", key=abandoned_key)
+        assert ok("multipart-part", f"{abandoned}|abandoned")
+        expire(abandoned_key)
+        start_refused()
+        uploads = json.loads(store.aws("list-multipart-uploads", check=True).stdout)
+        expect([(entry["Key"], entry["UploadId"]) for entry in uploads.get("Uploads", [])],
+               [(abandoned_key, abandoned_id)])
+        expect(ok("multipart-abort-expired"), "1")
+        expect(ok("multipart-collect", abandoned_key), "COLLECTED")
+        expect(phase(abandoned_key), f"{tenant}|DELETED|EXTERNAL_CLOSED|ABORTED|t")
+        uploads = json.loads(store.aws("list-multipart-uploads", check=True).stdout)
+        expect(uploads.get("Uploads", []), [])
+
+        broker = ok("multipart-begin")
+        broker_key = broker.split("|")[0]
+        keep_live_window(broker_key)
+        body = "verified-broker-payload"
+        etag = ok("multipart-part", f"{broker}|{body}")
+        complete = f"{broker}|{etag}"
+        expect(ok("multipart-complete", complete), "COMPLETED")
+        expect(store.call("exists", broker_key), "present")
+        start_refused()  # MinIO Complete does not verify bytes or establish a business reference.
+        broker_digest = hashlib.sha256(body.encode()).hexdigest()
+        expect(ok("multipart-stage", f"{broker}|{broker_digest}"), "STAGED")
+        expect(ok("multipart-attach", broker), "ATTACHED")
+        expect(phase(direct_key), f"{tenant}|LIVE|EXTERNAL_CLOSED|-|f")
+        expect(phase(broker_key), f"{tenant}|LIVE|EXTERNAL_CLOSED|VERIFIED|f")
+
+        reader = str(uuid.uuid4())
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with hold_object("GET") as arrived:
+                reading = pool.submit(call, "read", f"{broker_key}|owner|{reader}")
+                expect(arrived(), broker_key)
+                sql("UPDATE nd_payload_reader SET expires_at=now() WHERE token=:'token';", token=reader)
+                expect(ok("sweep"), "0")
+                expect(sql("SELECT available FROM nd_payload_reader WHERE token=:'token';", token=reader), "f")
+                expect(ok("io-drain/start", plan), "WAITING")
+                expect(call("io-drain/seal"), refused)  # No retirement yet.
+                retirement = sql("""
+                    BEGIN;
+                    INSERT INTO nd_migration_retirement(resource_id,migration_id)
+                    VALUES ('external-origin','closed-external') RETURNING receipt_id;
+                    UPDATE nd_migration_control SET phase='RETIRED' WHERE resource_id='external-origin';
+                    COMMIT;
+                """)
+                expect(call("io-drain/seal"), refused)  # Expired, claimed GET still in flight.
+                expect(sql("SELECT count(*) FROM nd_payload_migration_quiescence;"), "0")
+            expect(reading.result(timeout=10), (200, body.encode()))
+        expect(sql("SELECT count(*) FROM nd_payload_reader;"), "0")
+
+        expect(ok("io-drain/start", plan), "QUIESCENT")
+        expect(ok("io-drain/seal"), "SEALED")
+        seal = sql("""
+            SELECT retirement_id,tenant,drain_id,profile FROM nd_payload_migration_quiescence;
+        """)
+        expect(seal, f"{retirement}|{tenant}|closed-external|CLOSED_EXTERNAL")
+        deadline = sql("SELECT deadline FROM nd_payload_io_drain WHERE tenant=:'tenant';", tenant=tenant)
+        assert deadline
+        before = sql("SELECT object_key,to_jsonb(p) FROM nd_payload p ORDER BY object_key;")
+        refs = sql("SELECT object_key,owner FROM nd_payload_ref WHERE tenant=:'tenant' ORDER BY object_key;", tenant=tenant)
+        expect(set(refs.splitlines()), {f"{direct_key}|owner", f"{broker_key}|owner"})
+
+        def fenced():
+            count = len(storage_calls)
+            expect(ok("io-drain/status", "closed-external"), "QUIESCENT")
+            expect(ok("io-drain/start", plan), "QUIESCENT")
+            expect(ok("io-drain/seal"), "SEALED")
+            expect(call("io-drain/start", "different|120000"), refused)
+            for op in ("direct-begin", "multipart-begin", "begin"):
+                expect(call(op, "managed" if op == "begin" else ""), (503, b"PAYLOAD_UPLOAD_PAUSED"))
+            for op, input_ in (
+                ("direct-claim", direct), ("direct-stage", direct), ("direct-attach", direct),
+                ("direct-detach", direct), ("multipart-part", f"{broker}|late"), ("multipart-complete", complete),
+                ("multipart-abort", broker), ("multipart-stage", f"{broker}|{broker_digest}"),
+                ("multipart-attach", broker), ("multipart-detach", broker),
+                ("read", f"{broker_key}|owner|{uuid.uuid4()}"),
+                ("direct-collect", expired_key), ("multipart-collect", abandoned_key),
+                ("direct-collect", direct_key), ("multipart-collect", broker_key),
+            ):
+                expect(call(op, input_), refused)
+            for op in ("sweep", "direct-reconcile", "multipart-abort-expired", "multipart-sweep"):
+                expect(ok(op), "0")
+            expect(ok("direct-close", direct), "CLOSED")  # Read-only receipt replay, no new verifier.
+            expect(len(storage_calls), count)
+            expect(sql("SELECT object_key,to_jsonb(p) FROM nd_payload p ORDER BY object_key;"), before)
+            expect(sql("SELECT object_key,owner FROM nd_payload_ref WHERE tenant=:'tenant' ORDER BY object_key;", tenant=tenant),
+                   refs)
+            expect(sql("SELECT deadline FROM nd_payload_io_drain WHERE tenant=:'tenant';", tenant=tenant), deadline)
+            expect(store.call("exists", direct_key), "present")
+            expect(store.call("exists", broker_key), "present")
+
+        fenced()
+        stop(proc)
+        proc, port = boot()
+        fenced()
+        expect(sql("SELECT retirement_id,tenant,drain_id,profile FROM nd_payload_migration_quiescence;"), seal)
+        expect(sql("SELECT count(*) FROM nd_migration_activation;"), "0")
+        expect(request(port, "/external-payload/joint-activate", "", auth)[0], 404)
+        print("DC-51 closed external drain PASS: direct and broker closure, held MinIO verification, restart and no post-cut I/O")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
-    parser.add_argument("--external-evidence-only", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--external-evidence-only", action="store_true")
+    mode.add_argument("--closed-drain-only", action="store_true")
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
-    if not args.external_evidence_only:
+    if args.closed_drain_only:
+        run_closed_external_drain(binary)
+    elif args.external_evidence_only:
+        run_external_evidence(binary)
+    else:
         run(binary)
         run_upload_restore(binary)
         run_direct_http_closure(binary)
-    run_external_evidence(binary)
+        run_external_evidence(binary)
+        run_closed_external_drain(binary)

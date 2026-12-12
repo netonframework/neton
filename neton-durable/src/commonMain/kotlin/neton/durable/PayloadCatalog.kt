@@ -46,10 +46,20 @@ class PayloadCatalog private constructor(
     internal val tenant: String,
     ioDrainEnabled: Boolean,
     private val externalClosureVerifier: PayloadUploadClosureVerifier?,
+    private val closedExternal: Boolean = false,
 ) {
     constructor(db: DbContext, tenant: String, ioDrainEnabled: Boolean) : this(db, tenant, ioDrainEnabled, null)
     constructor(db: DbContext, tenant: String) : this(db, tenant, false)
     constructor(db: DbContext, tenant: String, verifier: PayloadUploadClosureVerifier) : this(db, tenant, false, verifier)
+
+    companion object {
+        /**
+         * V052 opt-in for a dedicated tenant with every writer and reader using this profile.
+         * Stop and fence legacy actors before enabling it. Unknown storage outcomes keep the cut closed.
+         */
+        fun closedExternalDrain(db: DbContext, tenant: String, verifier: PayloadUploadClosureVerifier? = null): PayloadCatalog =
+            PayloadCatalog(db, tenant, true, verifier, closedExternal = true)
+    }
 
     init {
         require(db.dialect is PostgresDialect)
@@ -57,22 +67,22 @@ class PayloadCatalog private constructor(
     }
 
     private val predicate = "tenant=:tenant AND object_key=CAST(:key AS uuid)"
-    private val ioDrain = if (ioDrainEnabled) PayloadIoDrain(db, tenant) else null
+    private val ioDrain = if (ioDrainEnabled) PayloadIoDrain(db, tenant, closedExternal) else null
     private val references = ioDrain?.let { PayloadReferenceTransaction(db, it::admitReferenceChange) }
     // Old catalog profiles do not require V040.
     private val unboundUpload = "(to_jsonb(nd_payload)->>'multipart_owner') IS NULL"
     private val directOwner = "(to_jsonb(nd_payload)->>'direct_owner')"
     private val directReferences = externalClosureVerifier?.let {
-        PayloadReferenceTransaction(db, ::requireReferenceIsolation)
+        references ?: PayloadReferenceTransaction(db, ::requireReferenceIsolation)
     }
 
     /** V040; the application authenticates the owner before calling the broker. */
     fun multipart(storage: S3MultipartStorage): ExternalMultipartPayloads {
-        check(ioDrain == null) { "I/O drain does not support external multipart" }
+        check(ioDrain == null || closedExternal) { "Managed-only I/O drain does not support external multipart" }
         return ExternalMultipartPayloads(this, storage)
     }
 
-    /** Requires V027 and a dedicated managed-only tenant with all catalog actors opted in.
+    /** Requires V027 for managed catalogs, or V052 for the explicit closed external profile.
      * Reference changes are fenced in the owner transaction. Unknown managed PUTs and DELETEs
      * prevent quiescence. Legacy delete workers must be stopped before opting in.
      * Null means busy or a different plan; replay never extends the deadline. No automatic reopening.
@@ -86,6 +96,18 @@ class PayloadCatalog private constructor(
     suspend fun ioDrainStatus(id: String): PayloadIoDrainStatus? {
         outsideTransaction()
         return checkNotNull(ioDrain).status(id)
+    }
+
+    /**
+     * Prove the local closed-external catalog is quiescent for this exact committed retirement.
+     * This does not authorize target activation or prove independent object-store isolation.
+     * Use only a deployment-pinned [plan].
+     */
+    suspend fun sealClosedExternalDrain(plan: MigrationCutoverPlan): Boolean {
+        outsideTransaction()
+        check(closedExternal) { "Closed external drain proof requires its configured profile" }
+        val retirement = MigrationBatches(db, plan.sourceResource).retirement(plan) ?: return false
+        return checkNotNull(ioDrain).seal(retirement)
     }
 
     /** Register before granting an upload capability. Throws [PayloadUploadUnavailable] when admission is busy or full. */
@@ -108,7 +130,10 @@ class PayloadCatalog private constructor(
     private suspend fun beginWithPhase(uploadMillis: Long, retainMillis: Long, phase: String, owner: String? = null): PayloadUpload {
         outsideTransaction()
         require(uploadMillis in 1..86_400_000 && retainMillis in uploadMillis..2_592_000_000)
-        require(ioDrain == null || phase == "UNCLAIMED") { "I/O drain does not support direct uploads" }
+        require(ioDrain == null || phase == "UNCLAIMED" ||
+            (closedExternal && phase == "EXTERNAL_RESERVED" && owner != null)) {
+            "Drained catalogs require managed or owner-bound uploads"
+        }
         return storageTransaction {
             execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
             execute("SET LOCAL statement_timeout='5s'")
@@ -168,7 +193,7 @@ class PayloadCatalog private constructor(
 
     private suspend fun claimDirect(owner: String?, upload: PayloadUpload): Boolean {
         outsideTransaction()
-        if (externalClosureVerifier == null) return false
+        if (externalClosureVerifier == null || (closedExternal && owner == null)) return false
         val scope = directScope(owner)
         return updateCurrentUpload(directParams(owner, upload), """
             UPDATE nd_payload SET upload_phase='EXTERNAL_CLAIMED' WHERE $scope
@@ -197,21 +222,23 @@ class PayloadCatalog private constructor(
             "EXTERNAL_CLAIMED" -> Unit
             else -> return false
         }
-        val proof = try {
-            withTimeoutOrNull(EXTERNAL_PROOF_TIMEOUT_MILLIS) { verifier.verifyClosed(tenant, upload) }
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (error: Exception) {
-            if (onVerifierFailure == null) throw error
-            reportWorkerFailure(onVerifierFailure)
-            return false
-        }
-        if (proof == null && onVerifierFailure != null) reportWorkerFailure(onVerifierFailure)
-        if (proof != true) return false
-        return updateCurrentUpload(params, """
-            UPDATE nd_payload SET upload_phase='EXTERNAL_CLOSED',next_cleanup_at=clock_timestamp()
-            WHERE $scope AND upload_phase='EXTERNAL_CLAIMED'
-        """.trimIndent(), lockPredicate = scope) || phase() == "EXTERNAL_CLOSED"
+        return externalProbe("DIRECT_CLOSE", params, "$scope AND upload_phase='EXTERNAL_CLAIMED'") {
+            val proof = try {
+                withTimeoutOrNull(EXTERNAL_PROOF_TIMEOUT_MILLIS) { verifier.verifyClosed(tenant, upload) }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                if (onVerifierFailure == null) throw error
+                reportWorkerFailure(onVerifierFailure)
+                return@externalProbe null
+            }
+            if (proof == null && onVerifierFailure != null) reportWorkerFailure(onVerifierFailure)
+            if (proof != true) return@externalProbe proof
+            updateCurrentUpload(params, """
+                UPDATE nd_payload SET upload_phase='EXTERNAL_CLOSED',next_cleanup_at=clock_timestamp()
+                WHERE $scope AND upload_phase='EXTERNAL_CLAIMED'
+            """.trimIndent(), lockPredicate = scope) || phase() == "EXTERNAL_CLOSED"
+        } == true
     }
 
     /** Trusted janitor for this catalog's direct upload profile. Each probe must be safe to retry.
@@ -226,9 +253,15 @@ class PayloadCatalog private constructor(
         repeat(limit) {
             val candidate = storageTransaction {
                 execute("SET LOCAL statement_timeout='5s'")
+                if (closedExternal) {
+                    execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+                    if (!checkNotNull(ioDrain).admit(this)) return@storageTransaction null
+                }
                 fetchAll("""
                     WITH due AS (
                         SELECT object_key FROM nd_payload WHERE tenant=:tenant AND $migrationRestoreOpen
+                          ${if (closedExternal) """AND NOT EXISTS (SELECT 1 FROM nd_payload_external_probe p
+                             WHERE (p.tenant,p.object_key)=(nd_payload.tenant,nd_payload.object_key))""" else ""}
                           AND $unboundUpload AND upload_phase='EXTERNAL_CLAIMED' AND state='UPLOADING'
                           AND upload_until<=clock_timestamp() AND next_cleanup_at<=clock_timestamp()
                         ORDER BY next_cleanup_at,object_key LIMIT 1 FOR UPDATE SKIP LOCKED
@@ -295,6 +328,24 @@ class PayloadCatalog private constructor(
     /** Call only after verifying the immutable stored bytes against the supplied digest. */
     suspend fun stageExternal(owner: String, upload: PayloadUpload, digest: String): Boolean {
         outsideTransaction()
+        check(!closedExternal) { "Closed external drain requires witnessed storage verification" }
+        return markExternalStaged(owner, upload, digest)
+    }
+
+    /** Verify the immutable object while durable admission protects this storage callback. */
+    suspend fun stageExternal(owner: String, upload: PayloadUpload, verify: suspend (key: String) -> String?): Boolean {
+        outsideTransaction()
+        check(closedExternal) { "Witnessed verification requires the closed external drain profile" }
+        if (externalClosureVerifier == null) return false
+        val scope = directScope(owner)
+        return externalProbe("DIRECT_VERIFY", directParams(owner, upload),
+            "$scope AND state='UPLOADING' AND upload_phase='EXTERNAL_CLOSED' AND upload_until>clock_timestamp()") {
+            val digest = verify(upload.key) ?: return@externalProbe false
+            markExternalStaged(owner, upload, digest)
+        } == true
+    }
+
+    private suspend fun markExternalStaged(owner: String, upload: PayloadUpload, digest: String): Boolean {
         if (externalClosureVerifier == null) return false
         require(digest.length == 64 && digest.all { it in '0'..'9' || it in 'a'..'f' })
         val scope = directScope(owner)
@@ -327,6 +378,7 @@ class PayloadCatalog private constructor(
     internal fun multipartReferenceBridge() = PayloadReferenceTransaction(db, ::requireReferenceIsolation)
 
     private suspend fun requireReferenceIsolation(tx: DbContext): Boolean {
+        if (closedExternal) return checkNotNull(ioDrain).admitReferenceChange(tx)
         check(tx.fetchAll("SELECT current_setting('transaction_isolation') AS level").single().string("level") == "read committed") {
             "External payload references require READ COMMITTED"
         }
@@ -381,6 +433,7 @@ class PayloadCatalog private constructor(
         return storageTransaction {
             execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
             execute("SET LOCAL statement_timeout='5s'")
+            if (ioDrain?.admit(this) == false) return@storageTransaction null
             if (!reserveCleanupCapacity()) return@storageTransaction null
             fetchAll("""
                 INSERT INTO nd_payload(tenant,upload_until,retain_until,upload_phase,multipart_owner,multipart_store,multipart_step)
@@ -400,6 +453,10 @@ class PayloadCatalog private constructor(
         check((operation == MultipartOperation.COMPLETING) == manifest.isNotEmpty())
         return storageTransaction {
             execute("SET LOCAL statement_timeout='5s'")
+            if (closedExternal) {
+                execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+                if (!checkNotNull(ioDrain).admit(this)) return@storageTransaction null
+            }
             if (fetchAll("SELECT 1 FROM nd_payload WHERE $multipartScope AND $migrationRestoreOpen FOR UPDATE",
                     params).isEmpty()) return@storageTransaction null
             val live = if (operation == MultipartOperation.ABORTING) "" else "AND upload_until>clock_timestamp()"
@@ -427,6 +484,7 @@ class PayloadCatalog private constructor(
         storageTransaction {
             execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
             execute("SET LOCAL statement_timeout='5s'")
+            if (ioDrain?.admit(this) == false) return@storageTransaction null
             // Claim one at a time: a process loss must not strand a whole batch before I/O.
             fetchAll("""
                 WITH candidate AS (
@@ -471,14 +529,23 @@ class PayloadCatalog private constructor(
         }
     }
 
-    internal suspend fun canVerifyMultipart(params: Map<String, String>): Boolean =
+    private suspend fun canVerifyMultipart(params: Map<String, String>): Boolean =
         db.fetchAll("""
             SELECT 1 FROM nd_payload WHERE $multipartScope AND multipart_step='COMPLETE'
               AND state='UPLOADING' AND upload_until>clock_timestamp()
               AND $migrationRestoreOpen
         """.trimIndent(), params).isNotEmpty()
 
-    internal suspend fun stageMultipart(params: Map<String, String>, digest: String): Boolean =
+    internal suspend fun verifyAndStageMultipart(params: Map<String, String>, digest: String,
+        verify: suspend () -> Boolean): Boolean {
+        if (!closedExternal && !canVerifyMultipart(params)) return false
+        return externalProbe("MULTIPART_VERIFY", params,
+            "$multipartScope AND multipart_step='COMPLETE' AND state='UPLOADING' AND upload_until>clock_timestamp()") {
+            verify() && stageMultipart(params, digest)
+        } == true
+    }
+
+    private suspend fun stageMultipart(params: Map<String, String>, digest: String): Boolean =
         updateCurrentUpload(params + ("digest" to digest), """
             UPDATE nd_payload SET state='STAGED', multipart_step='VERIFIED', digest=:digest WHERE $multipartScope
               AND multipart_step='COMPLETE' AND state='UPLOADING' AND upload_until>clock_timestamp()
@@ -634,6 +701,34 @@ class PayloadCatalog private constructor(
     private suspend fun DbContext.lockReader(params: Map<String, String>): Boolean =
         fetchAll("SELECT 1 FROM nd_payload_reader WHERE $predicate AND token=CAST(:token AS uuid) FOR UPDATE", params).isNotEmpty()
 
+    private suspend fun <T : Any> externalProbe(kind: String, params: Map<String, String>, eligible: String,
+        work: suspend () -> T?): T? {
+        if (!closedExternal) return work()
+        val token = storageTransaction {
+            execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            execute("SET LOCAL statement_timeout='5s'")
+            if (!checkNotNull(ioDrain).admit(this)) return@storageTransaction null
+            if (fetchAll("SELECT 1 FROM nd_payload WHERE $eligible AND $migrationRestoreOpen FOR UPDATE", params).isEmpty())
+                return@storageTransaction null
+            fetchAll("""
+                INSERT INTO nd_payload_external_probe(tenant,object_key,kind)
+                VALUES (:tenant,CAST(:key AS uuid),:kind)
+                ON CONFLICT DO NOTHING RETURNING token::text AS token
+            """.trimIndent(), mapOf("tenant" to tenant, "key" to params.getValue("key"), "kind" to kind))
+                .singleOrNull()?.string("token")
+        } ?: return null
+        // A timeout, cancellation, process loss or ambiguous commit leaves its durable witness.
+        val value = work() ?: return null
+        storageTransaction {
+            execute("SET LOCAL statement_timeout='5s'")
+            check(execute("""
+                DELETE FROM nd_payload_external_probe WHERE $predicate AND token=CAST(:token AS uuid)
+                  AND $migrationRestoreOpen
+            """.trimIndent(), mapOf("tenant" to tenant, "key" to params.getValue("key"), "token" to token)) == 1L)
+        }
+        return value
+    }
+
     private suspend fun <T : Any> readWithLease(objectKey: String, params: Map<String, String>, digest: String,
         leaseMillis: Long, start: TimeMark, initialBudget: Long, initialVersion: Long,
         getVerified: suspend (key: String, digest: String, lease: PayloadReadLease) -> T): T {
@@ -641,6 +736,8 @@ class PayloadCatalog private constructor(
         var budget = initialBudget
         var version = initialVersion
         var callbackActive = true
+        var callbackStarted = false
+        var callbackSettled = false
         var observed: PayloadIntegrityFailure? = null
         var quarantined: PayloadIntegrityProblem?
         var drainDeliveryDeadline: TimeMark? = null
@@ -652,6 +749,7 @@ class PayloadCatalog private constructor(
         }
         val result = try {
             requireLive()
+            callbackStarted = true
             getVerified(objectKey, digest, PayloadReadLease(::requireLive) {
                 requireLive()
                 started = TimeSource.Monotonic.markNow()
@@ -675,13 +773,14 @@ class PayloadCatalog private constructor(
                 }
                 version++
                 requireLive()
-            })
+            }).also { callbackSettled = true }
         } catch (failure: PayloadIntegrityFailure) {
+            callbackSettled = true
             observed = failure
             throw failure
         } finally {
             callbackActive = false
-            // On cancellation or an unknown release the lease stops protecting the object at its fixed expiry.
+            // The external profile never treats the fixed expiry as evidence that storage I/O stopped.
             quarantined = storageTransaction {
                 if (ioDrain != null) execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
                 // A late failure still rejects the read, but cannot change the catalog after the cut.
@@ -696,7 +795,8 @@ class PayloadCatalog private constructor(
                     execute("UPDATE nd_payload SET integrity_problem=:problem WHERE $predicate AND state='LIVE' AND digest=:digest AND integrity_problem IS NULL",
                         key(objectKey) + mapOf("problem" to failure.problem.name, "digest" to digest))
                 }
-                execute("DELETE FROM nd_payload_reader WHERE $predicate AND token=CAST(:token AS uuid) AND version=:version",
+                if (!closedExternal || !callbackStarted || callbackSettled) execute(
+                    "DELETE FROM nd_payload_reader WHERE $predicate AND token=CAST(:token AS uuid) AND version=:version",
                     params + ("version" to version))
                 if (ioDrain != null) {
                     // Start before reading the DB clock so query and commit latency cannot extend the cutoff.
@@ -745,7 +845,9 @@ class PayloadCatalog private constructor(
                 UPDATE nd_payload SET state='RETIRING' WHERE $predicate
                   AND retain_until<=clock_timestamp() AND upload_until<=clock_timestamp()
                   AND NOT EXISTS (SELECT 1 FROM nd_payload_ref WHERE $predicate)
-                  AND NOT EXISTS (SELECT 1 FROM nd_payload_reader WHERE $predicate AND expires_at>clock_timestamp())
+                  AND NOT EXISTS (SELECT 1 FROM nd_payload_reader WHERE $predicate AND
+                      (expires_at>clock_timestamp() ${if (closedExternal) "OR NOT available" else ""}))
+                  ${if (closedExternal) "AND NOT EXISTS (SELECT 1 FROM nd_payload_external_probe WHERE $predicate)" else ""}
             """.trimIndent(), params) != 1L) return@storageTransaction null
             row.string("upload_phase")
         }
@@ -776,6 +878,7 @@ class PayloadCatalog private constructor(
             WITH expired AS (
                 SELECT object_key,token FROM nd_payload_reader WHERE tenant=:tenant AND expires_at<=statement_timestamp()
                   AND $migrationRestoreOpen
+                  ${if (closedExternal) "AND available" else ""}
                 ORDER BY expires_at,object_key,token LIMIT :limit FOR UPDATE SKIP LOCKED
             ) DELETE FROM nd_payload_reader r USING expired e
             WHERE r.tenant=:tenant AND r.object_key=e.object_key AND r.token=e.token

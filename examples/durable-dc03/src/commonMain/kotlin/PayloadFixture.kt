@@ -19,6 +19,7 @@ import neton.durable.AuthorityLookup
 import neton.durable.CommandDenied
 import neton.durable.DurableStoragePaused
 import neton.durable.MigrationBatchConflict
+import neton.durable.MigrationCutoverPlan
 import neton.durable.MigrationPayloadCopyRejected
 import neton.durable.PayloadCatalog
 import neton.durable.PayloadIntegrityFailure
@@ -48,6 +49,10 @@ import neton.storage.s3.S3MultipartStorage
 
 internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: DbContext, auto: Boolean,
     migrationDb: DbContext = db, env: (String) -> String) {
+    val closedExternalDrain = getEnv("DC03_PAYLOAD_CLOSED_EXTERNAL_DRAIN") == "1"
+    require(!closedExternalDrain || getEnv("DC03_PAYLOAD_TARGET_ENDPOINT") == null) {
+        "Closed external drain fixture does not expose migration activation"
+    }
     runBlocking {
         for (catalogDb in if (migrationDb === db) listOf(db) else listOf(db, migrationDb)) {
             check(catalogDb.fetchAll("""
@@ -59,17 +64,20 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
     val client = HttpClient.create { }
     val storage = StorageOperatorFactory.create(SourceConfig(type = "s3", endpoint = env("ENDPOINT"),
         region = "us-east-1", bucket = env("BUCKET"), accessKey = env("ACCESS"), secretKey = env("SECRET"), pathStyle = true), client)
-    val drainEnabled = getEnv("DC03_PAYLOAD_IO_DRAIN") == "1"
-    val catalog = PayloadCatalog(db, "local", drainEnabled)
+    val drainEnabled = closedExternalDrain || getEnv("DC03_PAYLOAD_IO_DRAIN") == "1"
+    val directEnabled = getEnv("DC03_PAYLOAD_DIRECT") == "1"
+    val externalTenant = getEnv("DC03_PAYLOAD_DIRECT_TENANT") ?: "payload-external-proof"
+    val closureVerifier = PayloadUploadClosureVerifier { tenant, upload ->
+        db.fetchAll("""
+            SELECT 1 FROM fixture_external_closure WHERE tenant=:tenant
+              AND object_key=CAST(:key AS uuid) AND token=CAST(:token AS uuid)
+        """.trimIndent(), mapOf("tenant" to tenant, "key" to upload.key, "token" to upload.token)).isNotEmpty()
+    }
+    val catalog = if (closedExternalDrain) PayloadCatalog.closedExternalDrain(db, externalTenant,
+        verifier = closureVerifier.takeIf { directEnabled }) else PayloadCatalog(db, "local", drainEnabled)
     val multipart = if (getEnv("DC03_PAYLOAD_MULTIPART") == "1") catalog.multipart(storage as S3MultipartStorage) else null
-    val direct = if (getEnv("DC03_PAYLOAD_DIRECT") == "1") {
-        PayloadCatalog(db, getEnv("DC03_PAYLOAD_DIRECT_TENANT") ?: "payload-external-proof", PayloadUploadClosureVerifier { tenant, upload ->
-            db.fetchAll("""
-                SELECT 1 FROM fixture_external_closure WHERE tenant=:tenant
-                  AND object_key=CAST(:key AS uuid) AND token=CAST(:token AS uuid)
-            """.trimIndent(), mapOf("tenant" to tenant, "key" to upload.key, "token" to upload.token)).isNotEmpty()
-        })
-    } else null
+    val direct = if (!directEnabled) null else if (closedExternalDrain) catalog
+        else PayloadCatalog(db, externalTenant, closureVerifier)
     var worker: Job? = null
 
     suspend fun delete(key: String) {
@@ -125,6 +133,18 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
             }
             routing {
                 get("/ready") { it.response.text("payload") }
+                if (closedExternalDrain) post("/payload/io-drain/seal") { ctx ->
+                    if (ctx.request.headers["Authorization"] != auth) {
+                        ctx.response.status = HttpStatus.UNAUTHORIZED
+                        return@post ctx.response.text("unauthorized")
+                    }
+                    val plan = MigrationCutoverPlan("closed-external", "a".repeat(64), "external-origin", 1,
+                        "external-target", "8ccaab66-2096-4d8b-9e70-e4116257b588", 2, "c".repeat(64))
+                    val sealed = try { catalog.sealClosedExternalDrain(plan) }
+                    catch (_: MigrationBatchConflict) { false }
+                    if (!sealed) ctx.response.status = HttpStatus.CONFLICT
+                    ctx.response.text(if (sealed) "SEALED" else "REFUSED")
+                }
                 if (drainEnabled) for (op in listOf("start", "status")) post("/payload/io-drain/$op") { ctx ->
                     if (ctx.request.headers["Authorization"] != auth) {
                         ctx.response.status = HttpStatus.UNAUTHORIZED
@@ -205,12 +225,14 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
                             ctx.response.text(result ?: "REFUSED")
                         }
                     }
+                val closedOps = if (closedExternalDrain) listOf("direct-stage-legacy", "direct-detach", "multipart-stage",
+                    "multipart-attach", "multipart-detach", "multipart-sweep") else emptyList()
                 for (op in listOf("begin", "put", "managed-put", "stage", "attach", "detach", "read", "renew-read",
                     "reference-bridge-check", "read-in-transaction", "prepare-read", "prepare-read-short", "read-prepared", "collect", "sweep",
                     "multipart-begin", "multipart-part", "multipart-complete", "multipart-abort",
                     "multipart-abort-expired", "multipart-collect",
                     "direct-begin", "direct-claim", "direct-close", "direct-stage", "direct-attach", "direct-collect",
-                    "direct-reconcile")) post("/payload/$op") { ctx ->
+                    "direct-reconcile") + closedOps) post("/payload/$op") { ctx ->
                     if (ctx.request.headers["Authorization"] != auth) {
                         ctx.response.status = HttpStatus.UNAUTHORIZED
                         ctx.response.text("unauthorized")
@@ -226,15 +248,40 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
                             "multipart-abort" -> if (multipart?.abort("owner", PayloadUpload(key, fields[1])) == true) "ABORTED" else null
                             "multipart-abort-expired" -> multipart?.abortExpiredBatch(10)?.toString()
                             "multipart-collect" -> if (multipart?.collect(key) == true) "COLLECTED" else null
+                            "multipart-sweep" -> multipart?.cleanupBatch(10, 500)?.toString()
+                            "multipart-stage" -> if (multipart?.stage("owner", PayloadUpload(key, fields[1]), fields[2]) == true)
+                                "STAGED" else null
+                            "multipart-attach", "multipart-detach" -> multipart?.let { broker ->
+                                db.transaction(broker) {
+                                    val upload = PayloadUpload(key, fields[1])
+                                    if (fetchAll("SELECT id FROM fixture_payload_owner WHERE id='owner' FOR UPDATE").isEmpty()) null
+                                    else if (op == "multipart-attach") "ATTACHED".takeIf { broker.attach("owner", upload) }
+                                    else "DETACHED".takeIf { broker.detach("owner", upload) }
+                                }
+                            }
                             "direct-begin" -> direct?.beginExternal("owner", 60_000, 60_000)?.let { "${it.key}|${it.token}" }
                             "direct-claim" -> if (direct?.claimExternalUpload("owner", PayloadUpload(key, fields[1])) == true) "CLAIMED" else null
                             "direct-close" -> if (direct?.closeExternalUpload("owner", PayloadUpload(key, fields[1])) == true) "CLOSED" else null
-                            "direct-stage" -> if (direct?.stageExternal("owner", PayloadUpload(key, fields[1]),
-                                    digest(storage.read(key).decodeToString(throwOnInvalidSequence = true))) == true) "STAGED" else null
-                            "direct-attach" -> direct?.let { external ->
+                            "direct-stage" -> direct?.let { external ->
+                                val upload = PayloadUpload(key, fields[1])
+                                val staged = if (closedExternalDrain) external.stageExternal("owner", upload) { admittedKey ->
+                                    digest(storage.read(admittedKey).decodeToString(throwOnInvalidSequence = true))
+                                } else external.stageExternal("owner", upload,
+                                    digest(storage.read(key).decodeToString(throwOnInvalidSequence = true)))
+                                "STAGED".takeIf { staged }
+                            }
+                            "direct-stage-legacy" -> try {
+                                if (direct?.stageExternal("owner", PayloadUpload(key, fields[1]), fields[2]) == true) "STAGED" else null
+                            } catch (error: IllegalStateException) {
+                                if (error.message != "Closed external drain requires witnessed storage verification") throw error
+                                null
+                            }
+                            "direct-attach", "direct-detach" -> direct?.let { external ->
                                 db.transaction(external) {
+                                    val upload = PayloadUpload(key, fields[1])
                                     if (fetchAll("SELECT id FROM fixture_payload_owner WHERE id='owner' FOR UPDATE").isEmpty()) null
-                                    else if (external.attachExternal("owner", PayloadUpload(key, fields[1]))) "ATTACHED" else null
+                                    else if (op == "direct-attach") "ATTACHED".takeIf { external.attachExternal("owner", upload) }
+                                    else "DETACHED".takeIf { external.detachExternal("owner", upload) }
                                 }
                             }
                             "direct-collect" -> if (direct?.collect(key, ::delete) == true) "COLLECTED" else null
