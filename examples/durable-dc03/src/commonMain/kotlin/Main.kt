@@ -174,7 +174,15 @@ fun main(args: Array<String>) {
         return
     }
     if (role == "control") {
-        try { durableControlFixture(args, env("PORT").toInt(), auth, db) }
+        try {
+            val poolTarget = getEnv("DC03_RESULT_POOL_TARGET_DB")
+            if (poolTarget == null) durableControlFixture(args, env("PORT").toInt(), auth, db)
+            else runBlocking {
+                SqlxDatabase.withIsolatedContext(DatabaseConfig(DatabaseDriver.POSTGRESQL, poolTarget)) {
+                    resultPoolFixture(args, env("PORT").toInt(), auth, db, it)
+                }
+            }
+        }
         finally { runBlocking { SqlxDatabase.close() } }
         return
     }

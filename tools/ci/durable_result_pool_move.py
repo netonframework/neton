@@ -1,0 +1,222 @@
+"""Move a full RESULT pool through real Neton HTTP and independent PostgreSQL writers."""
+import hashlib
+import json
+import os
+import secrets
+import sys
+import threading
+import uuid
+from contextlib import ExitStack
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from queue import Queue
+from unittest.mock import patch
+
+from durable_dc03 import ROOT, _hold_fixture_lock, database, expect, request, start
+from durable_outbox_copy import wait_for
+from saga_forward_cutover import kill, unread_post
+
+
+def run(binary):
+    with ExitStack() as stack:
+        source_uri, source = stack.enter_context(database("receiver"))
+        target_uri, target = stack.enter_context(database("receiver"))
+        sender_uri, sender = stack.enter_context(database("outbox"))
+        migrations = ROOT / "neton-durable/sql/postgresql"
+        for sql in (source, target):
+            for file in ("V032__async_result_outbox.sql", "V033__async_result_failure.sql",
+                         "V037__callback_inbox_trace.sql", "V044__async_inbox_result_binding.sql",
+                         "V045__async_inbox_result_terminal_fence.sql", "V048__async_result_reservation_capacity.sql",
+                         "V057__async_result_outstanding_pool.sql", "V059__async_result_pool_transfer.sql"):
+                sql((migrations / file).read_text())
+            sql("CREATE TABLE receipt_gate(id integer PRIMARY KEY); INSERT INTO receipt_gate VALUES (1);")
+        a, b, empty = "dc03", "dc03-alt", "dc03-empty"
+        source("""
+            INSERT INTO nd_async_result_pool VALUES ('outcomes',2);
+            INSERT INTO nd_async_result_pool_member VALUES ('dc03','local','orders','ledger','outcomes'),
+              ('dc03-alt','local','orders','ledger','outcomes'),('dc03-empty','local','orders','ledger','outcomes');
+        """)
+        auth, push_auth = secrets.token_hex(32), secrets.token_hex(32)
+        expiry = int(source("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint+600;"))
+        scopes = {ns: dict(namespace=ns, tenant="local", source="orders", target="ledger") for ns in (a, b, empty)}
+        senders, operations, envelopes = {}, {}, {}
+        for ns in (a, b):
+            with patch.dict(os.environ, DC03_RESULT_NAMESPACE=ns,
+                            DC03_RESULT_PEER_LEDGER="http://127.0.0.1:1", DC03_RESULT_PEER_AUDIT="http://127.0.0.1:1",
+                            DC03_RESULT_PUSH_TOKEN_LEDGER=push_auth):
+                _, senders[ns] = start(stack, binary, "outbox", sender_uri, auth)
+            identity = dict(scopes[ns], protocolVersion=1, messageId=f"{ns}-message", invocationId=f"{ns}-call",
+                            requestDigest=hashlib.sha256(b"credit:v1:7").hexdigest())
+            envelopes[ns] = dict(identity=identity, amount=7, expiresAt=expiry)
+            status, operation = request(senders[ns], "/outbox/results/register", json.dumps(dict(
+                key="pool-transfer", retentionUntil=expiry + 600, targets=[dict(identity=identity, acceptUntil=expiry)])), auth)
+            expect(status, 200)
+            operations[ns] = operation.decode()
+
+        observed = Queue()
+        release_lost = threading.Event()
+        allow_ack = threading.Event()
+        first = True
+        relay_lock = threading.Lock()
+
+        class Relay(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_POST(self):
+                nonlocal first
+                expect(self.path, "/result")
+                expect(self.headers["Authorization"], "Bearer " + push_auth)
+                raw = self.rfile.read(int(self.headers["Content-Length"]))
+                wire = json.loads(raw)
+                ns = wire["receipt"]["identity"]["namespace"]
+                status, ack = request(senders[ns], "/outbox/results/observe", raw, push_auth)
+                expect(status, 200)
+                expect(json.loads(ack), dict(protocolVersion=1, result=wire))
+                with relay_lock:
+                    loses_ack, first = first, False
+                observed.put((ns, raw))
+                if loses_ack:
+                    assert release_lost.wait(45)
+                    return
+                assert allow_ack.wait(45)
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(ack)))
+                self.end_headers()
+                self.wfile.write(ack)
+
+        relay = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), Relay))
+        thread = threading.Thread(target=relay.serve_forever, daemon=True)
+        thread.start()
+        stack.callback(thread.join, 5)
+        stack.callback(relay.shutdown)
+        stack.callback(release_lost.set)
+        stack.callback(allow_ack.set)
+
+        def boot(db, ns):
+            with patch.dict(os.environ, DC03_RESULT_NAMESPACE=ns, DC03_RESULT_HTTP_TIMEOUT_MS="45000",
+                            DC03_ASYNC_RESULT_URL=f"http://127.0.0.1:{relay.server_port}/result",
+                            DC03_ASYNC_RESULT_TOKEN=push_auth, DC03_ASYNC_RESULT_OPERATION=operations[ns],
+                            DC03_ASYNC_RESULT_DEADLINE=str(expiry + 600), DC03_ASYNC_RESULT_POOL="outcomes"):
+                return start(stack, binary, "receiver", db, auth, async_inbox=True)
+
+        def start_control():
+            with patch.dict(os.environ, DC03_RESULT_POOL_TARGET_DB=target_uri):
+                return start(stack, binary, "control", source_uri, auth)
+
+        def accept(port, ns, op="accept", envelope=None):
+            return request(port, f"/async/{op}", json.dumps(envelope or envelopes[ns]), auth)
+
+        def charges(sql):
+            return sql("SELECT receipt_id FROM nd_async_result_pool_charge ORDER BY receipt_id;").splitlines()
+
+        control, port = start_control()
+
+        def call(op, data):
+            return request(port, f"/pool/{op}", json.dumps(data), auth)
+
+        def ok(op, data):
+            status, body = call(op, data)
+            assert status == 200, (op, status, body)
+            return body
+
+        move = dict(poolId="outcomes", outstandingLimit=2, scopes=list(scopes.values()), offerId=str(uuid.uuid4()),
+                    migration="pooled-result-http", sourceResource="result-pool-source", sourceEpoch=1,
+                    targetResource="result-pool-target", targetEpoch=2, targetIncarnation="8ccaab66-2096-4d8b-9e70-e4116257b588")
+        old_a, old_a_port = boot(source_uri, a)
+        result_a = accept(old_a_port, a)
+        expect(result_a[0], 202)
+        receipt_a = json.loads(result_a[1])["receiptId"]
+        ns, first_wire = observed.get(timeout=12)
+        expect(ns, a)
+        expect(json.loads(first_wire)["receipt"]["receiptId"], receipt_a)
+        expect(source("SELECT balance,applies FROM ledger;"), "7|1")
+        old_b, old_b_port = boot(source_uri, b)
+        with _hold_fixture_lock(source, "SELECT pg_backend_pid() FROM ledger FOR UPDATE;", "hold the second business effect"):
+            result_b = accept(old_b_port, b)
+            expect(result_b[0], 202)
+            receipt_b = json.loads(result_b[1])["receiptId"]
+            kill(old_b)
+        original_charges = sorted((receipt_a, receipt_b))
+        expect(charges(source), original_charges)
+        expect(source("SELECT (result IS NULL) FROM nd_async_inbox WHERE receipt_id=:'id';", id=receipt_b), "t")
+        expect(source("SELECT count(*) FROM nd_async_result_outbox WHERE receipt_id=:'id';", id=receipt_b), "0")
+        expect(source("SELECT state FROM nd_async_result_outbox WHERE receipt_id=:'id';", id=receipt_a), "LEASED")
+        ok("reserve", move)
+        standby, standby_port = boot(target_uri, a)
+        expect(accept(standby_port, a), (503, b"UNKNOWN"))
+        expect(target("SELECT count(*) FROM nd_async_inbox;"), "0")
+        kill(standby)
+        expect(call("reserve", dict(move, scopes=[scopes[a], scopes[b]])), (409, b"REFUSED"))
+        assert call("freeze", move)[0] in (409, 503), "live RESULT lease allowed source freeze"
+        expect(source("SELECT count(*) FROM nd_result_pool_move_scope;"), "0")
+        expect(source("SELECT count(*) FROM nd_inbox_cutover;"), "0")
+        kill(old_a)
+        release_lost.set()
+        source("UPDATE nd_async_result_outbox SET lease_until=clock_timestamp()-interval '1 second' WHERE receipt_id=:'id';", id=receipt_a)
+        plan = json.loads(ok("freeze", move))
+        expect(plan["snapshot"]["chargeIds"], original_charges)
+        expect([x["rows"] for x in plan["snapshot"]["scopes"]], [1, 1, 0])
+        expect(json.loads(ok("freeze", move)), plan)
+        version = int(ok("copy", dict(plan=plan)))
+        expect(version, 2)
+        expect(int(ok("copy", dict(plan=plan))), version)
+        bindings = dict(plan=plan, version=version)
+        lookup = dict(bindings, scope=scopes[a], receipt=receipt_a)
+        expect(ok("lookup", lookup), b"UNKNOWN")
+        expect(call("open", bindings), (409, b"REFUSED"))
+        ok("retire", bindings)
+        expect(ok("lookup", lookup), b"UNKNOWN")
+        expect(target("SELECT count(*) FROM nd_inbox_cutover WHERE opened;"), "0")
+        expect(charges(target), [])
+        target("""
+            CREATE FUNCTION fixture_reject_pool_charge() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+                RAISE EXCEPTION 'activation fault after all memberships'; END $$;
+            CREATE TRIGGER fixture_reject_pool_charge BEFORE INSERT ON nd_async_result_pool_charge
+                FOR EACH ROW EXECUTE FUNCTION fixture_reject_pool_charge();
+        """)
+        expect(call("open", bindings)[0], 500)
+        expect(target("SELECT count(*) FROM nd_inbox_cutover WHERE opened;"), "0")
+        expect(target("SELECT count(*) FROM nd_async_result_pool_member;"), "0")
+        expect(ok("activation", bindings), b"UNKNOWN")
+        target("DROP TRIGGER fixture_reject_pool_charge ON nd_async_result_pool_charge;")
+        with unread_post(port, "/pool/open", json.dumps(bindings), auth):
+            wait_for(lambda: target("SELECT count(*) FROM nd_inbox_cutover WHERE opened;"),
+                     lambda value: value == "3", "all target fences open in one committed activation")
+            kill(control)
+        _, port = start_control()
+        committed = ok("activation", bindings)
+        assert committed != b"UNKNOWN"
+        expect(ok("open", bindings), committed)
+        expect(ok("lookup", lookup), b"PENDING")
+        expect(charges(target), original_charges)
+        expect(target("SELECT outstanding_limit FROM nd_async_result_pool;"), "2")
+        expect(target("SELECT count(*) FROM nd_async_result_pool_member;"), "3")
+        expect(target("SELECT result IS NULL FROM nd_async_inbox WHERE receipt_id=:'id';", id=receipt_b), "t")
+        expect(target("SELECT count(*) FROM nd_async_result_outbox WHERE receipt_id=:'id';", id=receipt_b), "0")
+        expect(target("SELECT balance,applies FROM ledger;"), "0|0")
+        _, old_port = boot(source_uri, b)
+        expect(accept(old_port, b), (503, b"UNKNOWN"))
+        expect(source("SELECT balance,applies FROM ledger;"), "7|1")
+        _, new_a = boot(target_uri, a)
+        _, new_b = boot(target_uri, b)
+        pending = dict(envelopes[a], identity=dict(envelopes[a]["identity"], messageId="new", invocationId="new"))
+        expect(accept(new_a, a, envelope=pending), (503, b"RESULT_CAPACITY"))
+        expect(json.loads(accept(new_b, b)[1])["receiptId"], receipt_b)
+        wires = dict(observed.get(timeout=12) for _ in range(2))
+        expect(wires[a], first_wire)
+        expect(json.loads(wires[b])["receipt"]["receiptId"], receipt_b)
+        expect(charges(target), original_charges)
+        allow_ack.set()
+        wait_for(lambda: charges(target), lambda value: value == [], "the same two original receipts release both transferred permits")
+        expect(ok("lookup", lookup), b"CONFIRMED")
+        expect(accept(new_a, a, "result")[0], 200)
+        expect(accept(new_b, b, "result")[0], 200)
+        expect(source("SELECT balance,applies FROM ledger;"), "7|1")
+        expect(target("SELECT balance,applies FROM ledger;"), "7|1")
+        expect(sender("SELECT count(*) FROM nd_remote_result;"), "2")
+        print("DC-18/DC-40 pooled RESULT transfer PASS: original full roster and charges activate together; both original effects execute once")
+
+
+if __name__ == "__main__":
+    run(Path(sys.argv[1]).resolve(strict=True))

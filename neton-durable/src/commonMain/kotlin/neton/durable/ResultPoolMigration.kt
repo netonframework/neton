@@ -1,0 +1,468 @@
+package neton.durable
+
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+import neton.database.api.DbContext
+import neton.database.api.Row
+import neton.database.sql.PostgresDialect
+
+/** One pinned offer on a distinct, empty writer. The roster includes inactive/empty scopes. */
+@Serializable
+data class ResultPoolMove(
+    val poolId: String, val outstandingLimit: Int, val scopes: List<InboxScope>, val offerId: String,
+    val migration: String, val sourceResource: String, val sourceEpoch: Long,
+    val targetResource: String, val targetEpoch: Long, val targetIncarnation: String,
+)
+
+@Serializable
+data class ResultPoolOffer(val move: ResultPoolMove)
+
+@Serializable
+data class ResultPoolScopeSnapshot(val scope: InboxScope, val rows: Long, val digest: String)
+
+@Serializable
+data class ResultPoolSnapshot(
+    val offer: ResultPoolOffer, val scopes: List<ResultPoolScopeSnapshot>, val chargeIds: List<String>,
+)
+
+@Serializable
+data class ResultPoolMigrationPlan(val snapshot: ResultPoolSnapshot, val cutover: MigrationCutoverPlan) {
+    /** Use with InboxAuthorityRead for the original key on any enrolled scope. */
+    fun inbox(scope: InboxScope): InboxMigrationPlan {
+        val move = snapshot.offer.move
+        require(scope in move.scopes)
+        return InboxMigrationPlan(move.inbox(scope), cutover)
+    }
+}
+
+@Serializable
+data class ResultPoolCopyPage(val cursor: Long, val scope: InboxScope, val page: InboxCopyPage, val digest: String)
+
+/**
+ * PostgreSQL-only whole-pool transfer. The caller owns trusted control channels and must not expose
+ * the target as a writer until it has committed activation. Migration work requires a maintenance role.
+ */
+class ResultPoolMigration(
+    private val db: DbContext, private val resource: String, private val epoch: Long,
+    private val incarnation: String? = null,
+) {
+    init { require(db.dialect is PostgresDialect && epoch >= 0) }
+
+    private val batches = MigrationBatches(db, resource)
+    private val key = mapOf("resource" to resource)
+
+    suspend fun reserveTarget(move: ResultPoolMove): ResultPoolOffer {
+        val offer = ResultPoolOffer(canonical(move, standby = true))
+        return maintenance {
+            lockRoster(offer.move, ddlFence = true)
+            val existing = moveRow()
+            if (existing != null) {
+                requireOffer(existing, offer, standby = true)
+                requireRoster(offer.move)
+            } else {
+                if (fetchAll("SELECT 1 FROM nd_async_result_pool WHERE pool_id=:pool", pool(offer.move)).isNotEmpty())
+                    throw MigrationBatchConflict()
+                for (scope in offer.move.scopes) {
+                    noExistingFence(scope)
+                    if (fetchAll("SELECT 1 FROM nd_async_result_pool_member WHERE $inboxWhere", scope.params()).isNotEmpty())
+                        throw MigrationBatchConflict()
+                    InboxSnapshot.requireEmpty(this, offer.move.inbox(scope))
+                }
+                insertMove(offer, standby = true)
+            }
+            offer
+        }
+    }
+
+    /** Use only on the authenticated, pinned target control channel. */
+    suspend fun offer(move: ResultPoolMove): ResultPoolOffer? = maintenance {
+        val expected = ResultPoolOffer(canonical(move, standby = true))
+        val row = moveRow() ?: return@maintenance null
+        requireOffer(row, expected, standby = true)
+        requireRoster(expected.move)
+        expected
+    }
+
+    suspend fun freeze(move: ResultPoolMove, controller: String, leaseMillis: Long,
+        readTrustedOffer: suspend (ResultPoolMove) -> ResultPoolOffer?): ResultPoolMigrationPlan {
+        check(!db.inTransaction())
+        val expected = ResultPoolOffer(canonical(move, standby = false))
+        // A lost source response can be recovered even if the target is temporarily unreachable.
+        db.moveRow()?.let { return db.existingSource(it, expected) }
+        if (readTrustedOffer(expected.move) != expected) throw MigrationBatchConflict()
+        return maintenance {
+            lockRoster(expected.move, ddlFence = true)
+            val existing = moveRow()
+            if (existing != null) return@maintenance existingSource(existing, expected)
+            if (fetchAll("SELECT outstanding_limit FROM nd_async_result_pool WHERE pool_id=:pool", pool(expected.move))
+                    .singleOrNull()?.int("outstanding_limit") != expected.move.outstandingLimit ||
+                enrolled(expected.move) != expected.move.scopes) throw MigrationBatchConflict()
+            expected.move.scopes.forEach { noExistingFence(it) }
+            insertMove(expected, standby = false)
+            val scopes = scopeSnapshots(expected)
+            val charges = requiredCharges()
+            if (charges != storedCharges(expected.move) || charges.size > expected.move.outstandingLimit)
+                throw MigrationBatchConflict()
+            val snapshot = ResultPoolSnapshot(expected, scopes, charges)
+            val plan = digestPlan(snapshot)
+            register(plan, controller, leaseMillis, standby = false)
+            plan
+        }
+    }
+
+    /** Read the committed aggregate source freeze without starting or changing it. */
+    suspend fun frozen(move: ResultPoolMove): ResultPoolMigrationPlan? {
+        check(!db.inTransaction())
+        val offer = ResultPoolOffer(canonical(move, standby = false))
+        return db.moveRow()?.let { db.existingSource(it, offer) }
+    }
+
+    suspend fun bindTarget(plan: ResultPoolMigrationPlan, controller: String, leaseMillis: Long,
+        readTrustedFrozen: suspend (ResultPoolMove) -> ResultPoolMigrationPlan?) {
+        check(!db.inTransaction())
+        db.validate(plan, standby = true)
+        val offer = plan.snapshot.offer
+        val initial = db.moveRow() ?: throw MigrationBatchConflict()
+        requireOffer(initial, offer, standby = true)
+        if (initial.stringOrNull("snapshot") != null) {
+            db.requireBound(plan, standby = true, opened = null)
+            return
+        }
+        if (readTrustedFrozen(offer.move) != plan) throw MigrationBatchConflict()
+        maintenance {
+            lockRoster(offer.move)
+            val row = moveRow() ?: throw MigrationBatchConflict()
+            requireOffer(row, offer, standby = true)
+            requireRoster(offer.move)
+            if (row.stringOrNull("snapshot") != null) {
+                requireBound(plan, standby = true, opened = null)
+            } else {
+                // Provisional fences have blocked new writes since reserveTarget.
+                offer.move.scopes.forEach { InboxSnapshot.requireEmpty(this, offer.move.inbox(it)) }
+                register(plan, controller, leaseMillis, standby = true)
+            }
+        }
+    }
+
+    suspend fun exportPage(plan: ResultPoolMigrationPlan, cursor: Long, limit: Int): ResultPoolCopyPage? = maintenance {
+        validate(plan, standby = false)
+        requireBound(plan, standby = false)
+        require(limit in 1..4 && cursor in 0..plan.totalRows())
+        if (cursor == plan.totalRows()) return@maintenance null
+        val (scope, offset) = segment(plan, cursor)
+        inboxLock(scope.scope)
+        val page = InboxSnapshot.export(this, plan.snapshot.offer.move.inbox(scope.scope), cursor - offset, limit)
+            ?: throw MigrationBatchConflict()
+        ResultPoolCopyPage(cursor, scope.scope, page, pageDigest(plan, cursor, scope.scope, page.digest))
+    }
+
+    suspend fun copy(authority: MigrationAuthority, plan: ResultPoolMigrationPlan, batch: MigrationBatch,
+        page: ResultPoolCopyPage): MigrationBatchReceipt {
+        check(!db.inTransaction())
+        db.validate(plan, standby = true)
+        requireAuthority(authority, plan)
+        val (scope, offset) = segment(plan, page.cursor)
+        if (page.scope != scope.scope || page.page.cursor != page.cursor - offset ||
+            page.page.cursor + page.page.rowCount > scope.rows ||
+            batch.cursor != page.cursor || batch.nextCursor != page.cursor + page.page.rowCount ||
+            batch.requestDigest != page.digest ||
+            page.digest != db.pageDigest(plan, page.cursor, page.scope, page.page.digest)) throw MigrationBatchConflict()
+        val move = plan.snapshot.offer.move.inbox(page.scope)
+        InboxSnapshot.validate(db, move, batch.copy(requestDigest = page.page.digest, cursor = page.page.cursor,
+            nextCursor = page.page.cursor + page.page.rowCount), page.page)
+        db.requireBound(plan, standby = true)
+        return batches.commit(authority, batch) {
+            inboxLock(page.scope)
+            requireBound(plan, standby = true)
+            work("COPY")
+            InboxSnapshot.applyPage(this, move, page.page)
+            check(execute("DELETE FROM nd_result_pool_move_work WHERE resource_id=:resource", key) == 1L)
+        }
+    }
+
+    suspend fun verify(authority: MigrationAuthority, plan: ResultPoolMigrationPlan, version: Long): Boolean {
+        requireAuthority(authority, plan)
+        maintenance {
+            validate(plan, standby = true)
+            ready(plan, version)
+        }
+        return batches.recordVerified(authority, version, plan.cutover.sourceSnapshotDigest)
+    }
+
+    suspend fun reservation(plan: ResultPoolMigrationPlan): ResultPoolMigrationPlan? {
+        check(!db.inTransaction())
+        db.validate(plan, standby = true)
+        db.requireBound(plan, standby = true, opened = null)
+        return batches.reservation(plan.cutover)?.let { plan }
+    }
+
+    suspend fun retirement(plan: ResultPoolMigrationPlan): MigrationRetirementReceipt? {
+        check(!db.inTransaction())
+        db.validate(plan, standby = false)
+        db.requireBound(plan, standby = false)
+        return batches.retirement(plan.cutover)
+    }
+
+    suspend fun retire(authority: MigrationAuthority, plan: ResultPoolMigrationPlan,
+        readTrustedReservation: suspend (ResultPoolMigrationPlan) -> ResultPoolMigrationPlan?): MigrationRetirementReceipt {
+        requireAuthority(authority, plan)
+        retirement(plan)?.let { return it }
+        return batches.retire(authority, plan.cutover) { readTrustedReservation(plan)?.takeIf { it == plan }?.cutover }
+    }
+
+    suspend fun activation(plan: ResultPoolMigrationPlan, version: Long): MigrationActivationReceipt? {
+        check(!db.inTransaction())
+        db.validate(plan, standby = true)
+        db.requireBound(plan, standby = true, opened = null)
+        val receipt = batches.activation(plan.cutover, version, plan.cutover.sourceSnapshotDigest) ?: return null
+        db.requireBound(plan, standby = true, opened = true)
+        return receipt
+    }
+
+    suspend fun activate(authority: MigrationAuthority, plan: ResultPoolMigrationPlan, version: Long,
+        readTrustedRetirement: suspend (ResultPoolMigrationPlan) -> MigrationRetirementReceipt?): MigrationActivationReceipt {
+        requireAuthority(authority, plan)
+        activation(plan, version)?.let { return it }
+        val move = plan.snapshot.offer.move
+        val receipt = batches.activate(authority, plan.cutover, version, plan.cutover.sourceSnapshotDigest, {
+            readTrustedRetirement(plan)
+        }) {
+            lockRoster(move)
+            ready(plan, version)
+            work("ACTIVATE")
+            check(execute("INSERT INTO nd_async_result_pool(pool_id,outstanding_limit) VALUES (:pool,:bound)",
+                pool(move) + ("bound" to move.outstandingLimit)) == 1L)
+            check(execute("""
+                INSERT INTO nd_async_result_pool_member(namespace,tenant,source_id,target_id,pool_id)
+                SELECT namespace,tenant,source_id,target_id,:pool FROM nd_result_pool_move_scope WHERE resource_id=:resource
+            """.trimIndent(), key + pool(move)) == move.scopes.size.toLong())
+            check(execute("""
+                INSERT INTO nd_async_result_pool_charge(receipt_id,pool_id)
+                SELECT receipt_id,:pool FROM nd_result_pool_move_required_charge WHERE resource_id=:resource
+            """.trimIndent(), key + pool(move)) == plan.snapshot.chargeIds.size.toLong())
+            check(execute("UPDATE nd_inbox_cutover SET opened=true WHERE resource_id=:resource AND result_pool_managed",
+                key) == move.scopes.size.toLong())
+            // The DB phase guard checks every fence and charge, then removes the transaction marker.
+        }
+        db.requireBound(plan, standby = true, opened = true)
+        return receipt
+    }
+
+    suspend fun takeover(previous: MigrationAuthority, leaseMillis: Long): MigrationAuthority =
+        batches.takeover(previous, leaseMillis)
+
+    suspend fun renewController(authority: MigrationAuthority, leaseMillis: Long) =
+        batches.renewController(authority, leaseMillis)
+
+    private suspend fun DbContext.ready(plan: ResultPoolMigrationPlan, version: Long) {
+        requireBound(plan, standby = true)
+        val checkpoint = fetchAll("""
+            SELECT cursor_pos,manifest_version FROM nd_migration_control WHERE resource_id=:resource
+        """.trimIndent(), key).single()
+        if (checkpoint.long("cursor_pos") != plan.totalRows() || checkpoint.long("manifest_version") != version ||
+            scopeSnapshots(plan.snapshot.offer) != plan.snapshot.scopes ||
+            requiredCharges() != plan.snapshot.chargeIds) throw MigrationBatchConflict()
+    }
+
+    private suspend fun DbContext.scopeSnapshots(offer: ResultPoolOffer) = offer.move.scopes.map { scope ->
+        val digest = InboxSnapshot.manifest(this, offer.move.inbox(scope))
+        val count = fetchAll("SELECT count(*) AS n FROM nd_async_inbox WHERE $inboxWhere", scope.params()).single().long("n")
+        ResultPoolScopeSnapshot(scope, count, digest)
+    }
+
+    private suspend fun DbContext.requiredCharges(): List<String> = fetchAll("""
+        SELECT receipt_id::text AS receipt FROM nd_result_pool_move_required_charge
+        WHERE resource_id=:resource ORDER BY receipt_id LIMIT 65537
+    """.trimIndent(), key).map { it.string("receipt") }
+
+    private suspend fun DbContext.storedCharges(move: ResultPoolMove): List<String> = fetchAll("""
+        SELECT receipt_id::text AS receipt FROM nd_async_result_pool_charge WHERE pool_id=:pool ORDER BY receipt_id LIMIT 65537
+    """.trimIndent(), pool(move)).map { it.string("receipt") }
+
+    private suspend fun DbContext.enrolled(move: ResultPoolMove): List<InboxScope> = fetchAll("""
+        SELECT namespace,tenant,source_id,target_id FROM nd_async_result_pool_member WHERE pool_id=:pool LIMIT 17
+    """.trimIndent(), pool(move)).map(::scope).sortedWith(scopeOrder)
+
+    private suspend fun DbContext.lockRoster(move: ResultPoolMove, ddlFence: Boolean = false) {
+        move.scopes.forEach { inboxLock(it, exclusive = true) }
+        if (ddlFence) execute("""
+            LOCK TABLE nd_inbox_cutover,nd_async_inbox,nd_async_result_outbox,nd_dc03_inbox
+                IN SHARE ROW EXCLUSIVE MODE NOWAIT
+        """.trimIndent())
+        if (!fetchAll("""
+            SELECT pg_try_advisory_xact_lock(hashtextextended(jsonb_build_array('neton-result-pool-v1',
+                CAST(:pool AS text))::text,0)) AS held
+        """.trimIndent(), pool(move)).single().boolean("held")) throw InboxUnavailable()
+    }
+
+    private suspend fun DbContext.noExistingFence(scope: InboxScope) {
+        if (fetchAll("SELECT 1 FROM nd_inbox_cutover WHERE $inboxWhere", scope.params()).isNotEmpty())
+            throw MigrationBatchConflict()
+    }
+
+    private suspend fun DbContext.work(mode: String) {
+        check(execute("INSERT INTO nd_result_pool_move_work(resource_id,mode) VALUES (:resource,:mode)",
+            key + ("mode" to mode)) == 1L)
+    }
+
+    private suspend fun DbContext.moveRow() = fetchAll("""
+        SELECT standby,offer::text AS offer,snapshot::text AS snapshot FROM nd_result_pool_move
+        WHERE resource_id=:resource AND $migrationRestoreOpen
+    """.trimIndent(), key).singleOrNull()
+
+    private fun requireOffer(row: Row, offer: ResultPoolOffer, standby: Boolean) {
+        if (row.boolean("standby") != standby || Json.decodeFromString<ResultPoolOffer>(row.string("offer")) != offer)
+            throw MigrationBatchConflict()
+    }
+
+    private suspend fun DbContext.requireRoster(move: ResultPoolMove) {
+        val actual = fetchAll("""
+            SELECT namespace,tenant,source_id,target_id FROM nd_result_pool_move_scope WHERE resource_id=:resource LIMIT 17
+        """.trimIndent(), key).map(::scope).sortedWith(scopeOrder)
+        if (actual != move.scopes) throw MigrationBatchConflict()
+    }
+
+    private suspend fun DbContext.existingSource(row: Row, offer: ResultPoolOffer): ResultPoolMigrationPlan {
+        requireOffer(row, offer, standby = false)
+        val snapshot = Json.decodeFromString<ResultPoolSnapshot>(row.stringOrNull("snapshot") ?: throw MigrationBatchConflict())
+        if (snapshot.offer != offer) throw MigrationBatchConflict()
+        val value = digestPlan(snapshot)
+        requireBound(value, standby = false)
+        return value
+    }
+
+    private suspend fun DbContext.requireBound(plan: ResultPoolMigrationPlan, standby: Boolean, opened: Boolean? = false) {
+        val row = moveRow() ?: throw MigrationBatchConflict()
+        requireOffer(row, plan.snapshot.offer, standby)
+        if (Json.decodeFromString<ResultPoolSnapshot>(row.stringOrNull("snapshot") ?: throw MigrationBatchConflict()) != plan.snapshot)
+            throw MigrationBatchConflict()
+        requireRoster(plan.snapshot.offer.move)
+        val fences = fetchAll("""
+            SELECT f.namespace,f.tenant,f.source_id,f.target_id,f.opened FROM nd_inbox_cutover f
+            JOIN nd_migration_cutover p USING(resource_id) JOIN nd_migration_control c USING(resource_id,migration_id)
+            WHERE f.resource_id=:resource AND f.result_pool_managed AND f.standby=:standby
+              AND f.profile='ASYNC' AND c.migration_id=:migration AND c.plan_digest=:plan
+              AND p.source_snapshot_digest=:snapshot AND p.activation_group IS NULL AND NOT p.outbox_managed
+            LIMIT 17
+        """.trimIndent(), key + mapOf("standby" to standby, "migration" to plan.cutover.migration,
+            "plan" to plan.cutover.planDigest, "snapshot" to plan.cutover.sourceSnapshotDigest))
+        if (fences.map(::scope).sortedWith(scopeOrder) != plan.snapshot.offer.move.scopes ||
+            fences.map { it.boolean("opened") }.distinct().size != 1 ||
+            (opened != null && fences.any { it.boolean("opened") != opened })) throw MigrationBatchConflict()
+    }
+
+    private suspend fun DbContext.insertMove(offer: ResultPoolOffer, standby: Boolean) {
+        val move = offer.move
+        check(execute("""
+            INSERT INTO nd_result_pool_move(resource_id,pool_id,offer_id,outstanding_limit,standby,offer)
+            VALUES (:resource,:pool,CAST(:offer_id AS uuid),:bound,:standby,CAST(:offer AS jsonb))
+        """.trimIndent(), key + pool(move) + mapOf("offer_id" to move.offerId, "bound" to move.outstandingLimit,
+            "standby" to standby, "offer" to Json.encodeToString(ResultPoolOffer.serializer(), offer))) == 1L)
+        for (scope in move.scopes) check(execute("""
+            INSERT INTO nd_result_pool_move_scope(namespace,tenant,source_id,target_id,resource_id)
+            VALUES (:ns,:tenant,:src,:dst,:resource)
+        """.trimIndent(), key + scope.params()) == 1L)
+    }
+
+    private suspend fun DbContext.register(plan: ResultPoolMigrationPlan, controller: String, leaseMillis: Long,
+        standby: Boolean) {
+        require(controller.length in 1..128 && '\u0000' !in controller && leaseMillis in 1..120_000)
+        val p = plan.cutover
+        val args = key + mapOf("migration" to p.migration, "plan" to p.planDigest, "snapshot" to p.sourceSnapshotDigest)
+        if (execute("""
+            INSERT INTO nd_migration_control(resource_id,migration_id,plan_digest,controller_token,controller_until,phase,
+                verified_version,verified_digest)
+            VALUES (:resource,:migration,:plan,:controller,clock_timestamp()+CAST(:lease AS bigint)*interval '1 millisecond',
+                'FROZEN',CASE WHEN :standby THEN NULL ELSE 0 END,CASE WHEN :standby THEN NULL ELSE :snapshot END)
+            ON CONFLICT DO NOTHING
+        """.trimIndent(), args + mapOf("controller" to controller, "lease" to leaseMillis, "standby" to standby)) != 1L)
+            throw MigrationBatchConflict()
+        check(execute("""
+            INSERT INTO nd_migration_cutover(resource_id,migration_id,source_resource,source_epoch,target_resource,
+                target_incarnation,target_epoch,source_snapshot_digest)
+            VALUES (:resource,:migration,:src,:src_epoch,:dst,CAST(:incarnation AS uuid),:dst_epoch,:snapshot)
+        """.trimIndent(), args - "plan" + mapOf("src" to p.sourceResource, "src_epoch" to p.sourceEpoch,
+            "dst" to p.targetResource, "dst_epoch" to p.targetEpoch, "incarnation" to p.targetIncarnation)) == 1L)
+        check(execute("""
+            UPDATE nd_result_pool_move SET snapshot=CAST(:snapshot AS jsonb)
+            WHERE resource_id=:resource AND snapshot IS NULL
+        """.trimIndent(), key + ("snapshot" to Json.encodeToString(ResultPoolSnapshot.serializer(), plan.snapshot))) == 1L)
+        check(execute("""
+            INSERT INTO nd_inbox_cutover(namespace,tenant,source_id,target_id,profile,resource_id,standby,result_pool_managed)
+            SELECT namespace,tenant,source_id,target_id,'ASYNC',s.resource_id,m.standby,true
+            FROM nd_result_pool_move_scope s JOIN nd_result_pool_move m USING (resource_id)
+            WHERE s.resource_id=:resource
+        """.trimIndent(), key) == plan.snapshot.scopes.size.toLong())
+    }
+
+    private suspend fun DbContext.validate(plan: ResultPoolMigrationPlan, standby: Boolean) {
+        val value = plan.snapshot
+        val move = canonical(value.offer.move, standby)
+        if (move != value.offer.move || value.scopes.map { it.scope } != move.scopes ||
+            value.scopes.any { it.rows !in 0..512 || !inboxHash(it.digest) } ||
+            value.chargeIds.size > move.outstandingLimit || value.chargeIds.size.toLong() > plan.totalRows() ||
+            value.chargeIds.any { !outboxUuid.matches(it) } ||
+            value.chargeIds.zipWithNext().any { (a, b) -> a >= b } || digestPlan(value) != plan) throw MigrationBatchConflict()
+    }
+
+    private suspend fun DbContext.digestPlan(value: ResultPoolSnapshot): ResultPoolMigrationPlan {
+        val move = value.offer.move
+        val snapshot = hash("neton-result-pool-snapshot-v1:" + Json.encodeToString(ResultPoolSnapshot.serializer(), value))
+        return ResultPoolMigrationPlan(value, MigrationCutoverPlan(move.migration, hash("neton-result-pool-plan-v1:$snapshot"),
+            move.sourceResource, move.sourceEpoch, move.targetResource, move.targetIncarnation, move.targetEpoch, snapshot))
+    }
+
+    private suspend fun DbContext.pageDigest(plan: ResultPoolMigrationPlan, cursor: Long, scope: InboxScope, digest: String) =
+        hash("neton-result-pool-page-v1:${plan.cutover.planDigest}:$cursor:" +
+            Json.encodeToString(InboxScope.serializer(), scope) + ":$digest")
+
+    private suspend fun DbContext.hash(input: String) = fetchAll(
+        "SELECT encode(sha256(convert_to(:input,'UTF8')),'hex') AS digest", mapOf("input" to input)).single().string("digest")
+
+    private suspend fun <T> maintenance(work: suspend DbContext.() -> T): T {
+        check(!db.inTransaction())
+        return durableStorageBoundary {
+            db.transaction {
+                execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+                execute("SET LOCAL lock_timeout='2s'")
+                execute("SET LOCAL statement_timeout='8s'")
+                work()
+            }
+        }
+    }
+
+    private fun canonical(move: ResultPoolMove, standby: Boolean): ResultPoolMove {
+        require(move.scopes.size in 1..16 && move.scopes.distinct().size == move.scopes.size &&
+            move.outstandingLimit in 1..65536 && outboxUuid.matches(move.offerId) && outboxUuid.matches(move.targetIncarnation))
+        require(move.poolId.isNotBlank() && '\u0000' !in move.poolId &&
+            move.poolId.encodeToByteArray(throwOnInvalidSequence = true).size <= 128)
+        require(listOf(move.migration, move.sourceResource, move.targetResource).all { it.length in 1..128 && '\u0000' !in it })
+        require(move.sourceResource != move.targetResource && move.sourceEpoch >= 0 && move.targetEpoch >= 0 &&
+            (if (standby) resource == move.targetResource && epoch == move.targetEpoch && incarnation == move.targetIncarnation
+            else resource == move.sourceResource && epoch == move.sourceEpoch))
+        return move.copy(scopes = move.scopes.sortedWith(scopeOrder))
+    }
+
+    private fun requireAuthority(authority: MigrationAuthority, plan: ResultPoolMigrationPlan) {
+        if (authority.migration != plan.cutover.migration || authority.planDigest != plan.cutover.planDigest)
+            throw MigrationBatchConflict()
+    }
+
+    private fun segment(plan: ResultPoolMigrationPlan, cursor: Long): Pair<ResultPoolScopeSnapshot, Long> {
+        if (cursor < 0) throw MigrationBatchConflict()
+        var offset = 0L
+        for (scope in plan.snapshot.scopes) {
+            if (cursor < offset + scope.rows) return scope to offset
+            offset += scope.rows
+        }
+        throw MigrationBatchConflict()
+    }
+
+    private fun pool(move: ResultPoolMove) = mapOf("pool" to move.poolId)
+    private fun scope(row: Row) = InboxScope(row.string("namespace"), row.string("tenant"), row.string("source_id"), row.string("target_id"))
+}
+
+private val scopeOrder = compareBy<InboxScope>({ it.namespace }, { it.tenant }, { it.source }, { it.target })
+private fun ResultPoolMove.inbox(scope: InboxScope) =
+    InboxMove(scope, InboxProfile.ASYNC, migration, sourceResource, sourceEpoch, targetResource, targetEpoch, targetIncarnation)
+private fun ResultPoolMigrationPlan.totalRows() = snapshot.scopes.sumOf { it.rows }
