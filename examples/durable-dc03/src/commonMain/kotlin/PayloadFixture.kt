@@ -526,6 +526,19 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
                                         throw rollback
                                     }
                                 }.exceptionOrNull() === rollback)
+                                check(runCatching {
+                                    db.transaction<Unit>(catalog) {
+                                        val failure = runCatching {
+                                            transaction<Unit>(catalog) {
+                                                check(fetchAll("SELECT 1 FROM fixture_payload_owner WHERE id=:id FOR UPDATE",
+                                                    mapOf("id" to owner)).isNotEmpty())
+                                                check(catalog.attach(key, owner))
+                                                throw rollback
+                                            }
+                                        }.exceptionOrNull()
+                                        check(failure === rollback)
+                                    }
+                                }.exceptionOrNull() === rollback)
                                 "VERIFIED"
                             }
                             "read-in-transaction" -> db.transaction {

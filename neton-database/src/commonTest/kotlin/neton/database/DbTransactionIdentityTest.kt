@@ -13,6 +13,7 @@ import neton.database.api.DbSession
 import neton.database.api.DbTransactionBridgeApi
 import neton.database.api.DbTransactionRunner
 import neton.database.api.Row
+import neton.database.api.markTransactionRollbackOnly
 import neton.database.api.transactionIdentity
 import neton.database.sql.PostgresDialect
 import kotlin.coroutines.CoroutineContext
@@ -25,6 +26,25 @@ import kotlin.test.assertSame
 
 @OptIn(DbTransactionBridgeApi::class)
 class DbTransactionIdentityTest {
+    @Test
+    fun rollbackOnlyPreservesFirstFailureAndDoesNotFollowTheReusedSession() = runTest {
+        val db: DbContext = dbWith(BridgeRunner())
+        val foreign: DbContext = dbWith(BridgeRunner())
+        val first = IllegalStateException("first")
+        assertFailsWith<IllegalStateException> { db.markTransactionRollbackOnly(first) }
+        db.transaction {
+            assertFailsWith<IllegalStateException> { foreign.markTransactionRollbackOnly(first) }
+        }
+        val failure = assertFailsWith<IllegalStateException> {
+            db.transaction {
+                transaction { markTransactionRollbackOnly(first) }
+                markTransactionRollbackOnly(IllegalStateException("later"))
+            }
+        }
+        assertSame(first, failure)
+        assertEquals(42, db.transaction { 42 })
+    }
+
     @Test
     fun identityIsScopedToOneTransactionEvenWhenTheRunnerReusesItsSession() = runTest {
         val runner = BridgeRunner()

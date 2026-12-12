@@ -42,6 +42,10 @@ def run(binary):
             expect(sql("SELECT count(*) FROM receipt_outbox;"), "0")
 
         wire = credit("nested")
+        expect(call("/caught-effect", wire), (409, b"ROLLED_BACK"))
+        expect(call("/lookup", wire), (404, b"UNKNOWN"))
+        untouched()
+        print("DC-54 Inbox PASS: caught effect failure rolls back the receipt, ledger and subsequent outer write")
         expect(call("/nested-ack", wire), (409, b"WRONG_TRANSACTION"))
         expect(call("/no-transaction", wire), (409, b"WRONG_TRANSACTION"))
         expect(call("/foreign-transaction", wire), (409, b"WRONG_TRANSACTION"))

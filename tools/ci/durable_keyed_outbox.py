@@ -67,6 +67,10 @@ def run(binary):
         # Let the real HTTP request commit but do not read the response.
         worker, second = start(stack, binary, "outbox", uri, token)
         original = body("killed-after", deadline=end, payload="after")
+        expect(call("caught-join", original, second), (409, b"ROLLED_BACK"))
+        expect(call("find", body("killed-after")), (200, b"NOT_FOUND"))
+        expect(counts(), "0|0|0")
+        print("DC-54 Outbox PASS: caught JOIN failure cannot commit an envelope or subsequent business write")
         with socket.create_connection(("127.0.0.1", second), timeout=10) as conn:
             head = (f"POST /outbox/join HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n"
                     f"Content-Type: application/json\r\nContent-Length: {len(original)}\r\nConnection: close\r\n\r\n").encode()

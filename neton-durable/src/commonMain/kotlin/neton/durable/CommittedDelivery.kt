@@ -36,10 +36,10 @@ class CommittedDelivery(private val db: DbContext) {
         return DeliveryReceipt(id, receiptId, "SUCCEEDED", 1)
     }
 
-    /** Join without a wire ACK. The caller must let effect failures roll back its transaction. */
+    /** Join without a wire ACK. A failed effect makes the caller's transaction rollback-only. */
     suspend fun applyInTransaction(id: DeliveryIdentity, expiresAt: Long, effect: suspend DbContext.() -> Unit) {
         db.joinCommittedInbox(id.inboxScope()) {
-            receiveInTransaction(id, expiresAt, effect)
+            receiveInTransaction(id, expiresAt) { joinedMutation(effect) }
         }
     }
 

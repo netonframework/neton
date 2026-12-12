@@ -26,7 +26,7 @@ internal class PayloadReferenceTransaction(private val db: DbContext, private va
         check(context === db) { "Payload references require their exact bound DbContext" }
         if (db.transactionIdentity() != null) {
             requireEnlisted()
-            return block(db)
+            return db.joinedMutation(block)
         }
         check(currentCoroutineContext()[Proof] == null) { "Unexpected payload reference transaction scope" }
         return durableStorageBoundary {

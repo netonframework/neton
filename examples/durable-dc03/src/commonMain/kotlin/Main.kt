@@ -818,7 +818,7 @@ fun main(args: Array<String>) {
                     }
                 }
                 if (role == "receiver" && async == null) for (operation in listOf("receive", "lookup", "nested",
-                    "nested-ack", "nested-expiry", "no-transaction", "foreign-transaction", "different-session")) post("/$operation") { ctx ->
+                    "nested-ack", "nested-expiry", "caught-effect", "no-transaction", "foreign-transaction", "different-session")) post("/$operation") { ctx ->
                     if (ctx.request.headers["Authorization"] != auth) {
                         ctx.response.status = HttpStatus.UNAUTHORIZED
                         ctx.response.text("unauthorized")
@@ -828,6 +828,22 @@ fun main(args: Array<String>) {
                         val delivery = CommittedDelivery(db)
                         val receipt = when (operation) {
                             "lookup" -> delivery.lookup(msg.identity, msg.expiresAt)
+                            "caught-effect" -> {
+                                db.transaction {
+                                    try {
+                                        transaction {
+                                            delivery.applyInTransaction(msg.identity, msg.expiresAt) {
+                                                applyCredit(msg, receiptTenant)
+                                                throw OuterRollback()
+                                            }
+                                        }
+                                    } catch (_: OuterRollback) {
+                                        execute("INSERT INTO receipt_outbox(message_id) VALUES (:id)",
+                                            mapOf("id" to msg.identity.messageId))
+                                    }
+                                }
+                                error("Joined effect failure escaped rollback")
+                            }
                             "nested" -> db.transaction {
                                 transaction {
                                     delivery.applyInTransaction(msg.identity, msg.expiresAt) {

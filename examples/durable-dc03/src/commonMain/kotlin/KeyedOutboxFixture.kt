@@ -593,7 +593,7 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
                 }
             }
             for (op in listOf("submit", "submit-other", "find", "find-other", "find-tenant", "find-next",
-                "join", "rollback", "misuse")) post("/outbox/$op") { ctx ->
+                "join", "rollback", "caught-join", "misuse")) post("/outbox/$op") { ctx ->
                 if (ctx.request.headers["Authorization"] != auth) {
                     ctx.response.status = HttpStatus.UNAUTHORIZED
                     ctx.response.text("unauthorized")
@@ -615,6 +615,18 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
                                 SubmissionLookup.Expired -> "EXPIRED"
                                 SubmissionLookup.Unknown -> "UNKNOWN"
                             }
+                        }
+                        "caught-join" -> db.transaction(outbox) {
+                            try {
+                                transaction(outbox) {
+                                    outbox.enqueue(input.submission())
+                                    throw FixtureOutboxRollback()
+                                }
+                            } catch (_: FixtureOutboxRollback) {
+                                execute("INSERT INTO outbox_fixture_business(submission_key) VALUES (:key)",
+                                    mapOf("key" to input.key))
+                            }
+                            "UNEXPECTED_COMMIT"
                         }
                         "join", "rollback" -> db.transaction(outbox) {
                             execute("INSERT INTO outbox_fixture_business(submission_key) VALUES (:key)",

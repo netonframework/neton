@@ -7,6 +7,7 @@ import kotlinx.coroutines.withContext
 import neton.database.api.DbContext
 import neton.database.api.DbTransactionBridgeApi
 import neton.database.api.Row
+import neton.database.api.markTransactionRollbackOnly
 import neton.database.api.transactionIdentity
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
@@ -20,6 +21,17 @@ internal suspend fun DbContext.lockOutboxOperation(scope: OutboxScope, operation
       AND operation_id=CAST(CAST(:id AS text) AS uuid) FOR UPDATE
 """.trimIndent(), outboxOperationKey(scope, operationId)).isNotEmpty()
 
+/** Only wrap admitted mutations, never a read-only conflict or pre-admission rejection. */
+@OptIn(DbTransactionBridgeApi::class)
+internal suspend fun <R> DbContext.joinedMutation(block: suspend DbContext.() -> R): R = try {
+    val result = block()
+    currentCoroutineContext().ensureActive()
+    result
+} catch (failure: Throwable) {
+    markTransactionRollbackOnly(failure)
+    throw failure
+}
+
 /** A local PostgreSQL writer gate. DbContext alone owns commit and rollback. */
 @OptIn(DbTransactionBridgeApi::class)
 internal class DurableTransactionBridge(private val db: DbContext, private val writer: OutboxWriter) {
@@ -27,7 +39,7 @@ internal class DurableTransactionBridge(private val db: DbContext, private val w
         check(context === db) { "Outbox requires its exact bound DbContext" }
         if (db.transactionIdentity() != null) {
             requireEnlisted()
-            return block(db)
+            return db.joinedMutation(block)
         }
         return open(write = true, block)
     }

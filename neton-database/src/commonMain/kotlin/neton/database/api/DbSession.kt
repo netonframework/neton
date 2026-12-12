@@ -1,10 +1,12 @@
 package neton.database.api
 
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import neton.database.adapter.sqlx.SqlxDbContext
 import neton.database.sql.Dialect
 import kotlin.concurrent.atomics.AtomicBoolean
+import kotlin.concurrent.atomics.AtomicReference
 import kotlin.concurrent.atomics.ExperimentalAtomicApi
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
@@ -52,6 +54,14 @@ internal suspend fun DbSessionProvider.transactionIdentity(): Any? {
     return scope.session.identity
 }
 
+/** A joined framework mutation failed after writes. Only the outer runner may roll back. */
+@DbTransactionBridgeApi
+suspend fun DbContext.markTransactionRollbackOnly(cause: Throwable) {
+    val session = checkNotNull(currentCoroutineContext()[TransactionSession]).session
+    check(transactionIdentity() === session.identity)
+    session.markFailed(cause)
+}
+
 /** Shared coroutine-scoping behavior used by every database adapter. */
 internal class CoroutineDbSessionProvider(
     private val root: DbSession,
@@ -75,7 +85,11 @@ internal class CoroutineDbSessionProvider(
         return transactions.run { transactionSession ->
             val scoped = ScopedDbSession(transactionSession)
             try {
-                withContext(TransactionSession(this, scoped)) { block() }
+                val result = withContext(TransactionSession(this, scoped)) { block() }
+                // Check after structured children finish, before returning to the driver's COMMIT.
+                currentCoroutineContext().ensureActive()
+                scoped.requireCommittable()
+                result
             } finally {
                 scoped.close()
             }
@@ -88,6 +102,7 @@ private class ScopedDbSession(
     private val delegate: DbSession,
 ) : DbSession {
     private val active = AtomicBoolean(true)
+    private val failure = AtomicReference<Throwable?>(null)
     val identity = Any()
 
     override val dialect: Dialect get() = delegate.dialect
@@ -103,6 +118,13 @@ private class ScopedDbSession(
     }
 
     fun requireActive() = check(active.load()) { "Transaction session is no longer active" }
+
+    fun markFailed(cause: Throwable) {
+        requireActive()
+        failure.compareAndSet(null, cause)
+    }
+
+    fun requireCommittable() { failure.load()?.let { throw it } }
 
     fun close() = active.store(false)
 }
