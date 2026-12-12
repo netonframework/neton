@@ -60,7 +60,7 @@ def restore_quarantined_target(stack, archive, profile="inbox"):
     return restored, restored_sql
 
 
-def object_relay(stack, endpoint, observe=None, after_response=None):
+def object_relay(stack, endpoint, observe=None, after_response=None, inject_status=None):
     """Pause one signed request per verb; optionally intercept a committed response."""
     upstream = urlsplit(endpoint)
     armed = {}
@@ -76,6 +76,11 @@ def object_relay(stack, endpoint, observe=None, after_response=None):
                 gate = armed.pop(self.command, None)
                 if observe is not None:
                     observe(self.command, self.path)
+            if inject_status is not None:
+                status = inject_status(self.command, self.path)
+                if status is not None:
+                    self.send_error(status, "Injected object relay status")
+                    return
             if gate is not None:
                 arrived, release, paths = gate
                 paths.append(self.path)

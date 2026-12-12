@@ -9,6 +9,8 @@ data class StorageObjectVersion(val id: String) {
     }
 }
 
+enum class StorageVersionAbsence { CONFIRMED_ABSENT, PRESENT, INCONCLUSIVE }
+
 /** Optional capability for exact object versions. A version identifies bytes; it does not protect them from deletion. */
 interface VersionedStorageOperator : StorageOperator {
     /**
@@ -25,7 +27,14 @@ interface VersionedStorageOperator : StorageOperator {
 
     /**
      * Make one bounded attempt to delete [version] only. Acknowledgement is not proof of absence;
-     * if required, verify with [readVersion] on the same operator and path.
+     * if required, verify with [probeVersionAbsence] on the same operator and path.
      */
     suspend fun deleteVersion(path: String, version: StorageObjectVersion)
+
+    /**
+     * Read-only check of the pinned version. Only [StorageVersionAbsence.CONFIRMED_ABSENT] proves
+     * provider-reported absence; lack of support, ambiguous responses and failures are inconclusive.
+     */
+    suspend fun probeVersionAbsence(path: String, version: StorageObjectVersion): StorageVersionAbsence =
+        StorageVersionAbsence.INCONCLUSIVE
 }

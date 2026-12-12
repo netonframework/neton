@@ -13,6 +13,7 @@ import neton.http.testkit.ScriptedHttpClient
 import neton.storage.StorageException
 import neton.storage.StorageNotFoundException
 import neton.storage.StorageObjectVersion
+import neton.storage.StorageVersionAbsence
 import neton.storage.VersionedStorageOperator
 import neton.storage.WriteOptions
 import kotlin.test.Test
@@ -131,6 +132,63 @@ class S3StorageOperatorTest {
             assertFalse(error is StorageNotFoundException)
             assertEquals(url, http.recorded.single().url)
         }
+    }
+
+    @Test
+    fun absenceProbeRequiresMinioNoSuchVersionForTheExactBucketAndKey() = runTest {
+        val path = "dir/object & name"
+        val url = "https://s3.example.test/bkt/dir/object%20%26%20name?versionId=first%2F%2B"
+        val version = StorageObjectVersion("first/+")
+        val keyAndBucket = "<Key>dir/object &amp; name</Key><BucketName>bkt</BucketName>"
+        fun evidence(code: String, fields: String = keyAndBucket) = """<?xml version="1.0" encoding="UTF-8"?>
+            <Error><Code>$code</Code><Message>MinIO response</Message>$fields</Error>""".trimIndent()
+        suspend fun verify(status: Int, body: String?, result: StorageVersionAbsence, headers: HttpHeaders = HttpHeaders.EMPTY) {
+            val http = ScriptedHttpClient().onStream(HttpClientMethod.Get, url) {
+                throw HttpClientException(HttpClientError.Http(status, "HTTP $status", body, headers))
+            }
+            assertEquals(result, operator(http).probeVersionAbsence(path, version))
+            assertEquals(url, http.recorded.single().url)
+            assertNotNull(http.recorded.single().headers.get("Authorization"))
+        }
+        verify(404, evidence("NoSuchVersion"), StorageVersionAbsence.CONFIRMED_ABSENT)
+        verify(404, evidence("NoSuchVersion", "$keyAndBucket<VersionId>first/+</VersionId>"), StorageVersionAbsence.CONFIRMED_ABSENT)
+        for ((status, body, headers) in listOf(
+            Triple(404, null, HttpHeaders.EMPTY),
+            Triple(404, evidence("NoSuchKey"), HttpHeaders.EMPTY),
+            Triple(404, evidence("NoSuchBucket"), HttpHeaders.EMPTY),
+            Triple(404, evidence("NoSuchVersion", "<Key>other</Key><BucketName>bkt</BucketName>"), HttpHeaders.EMPTY),
+            Triple(404, evidence("NoSuchVersion", "<Key>dir/object &amp; name</Key><BucketName>other</BucketName>"), HttpHeaders.EMPTY),
+            Triple(404, evidence("NoSuchVersion", "$keyAndBucket<Key>other</Key>"), HttpHeaders.EMPTY),
+            Triple(404, evidence("NoSuchVersion", ""), HttpHeaders.EMPTY),
+            Triple(404, evidence("NoSuchVersion", "$keyAndBucket<VersionId>other</VersionId>"), HttpHeaders.EMPTY),
+            Triple(404, evidence("NoSuchVersion"), HttpHeaders.of("x-amz-version-id" to "other")),
+            Triple(404, evidence("NoSuchVersion"), HttpHeaders.of("x-amz-delete-marker" to "true")),
+            Triple(405, evidence("MethodNotAllowed"), HttpHeaders.of("x-amz-delete-marker" to "true")),
+            Triple(403, evidence("AccessDenied"), HttpHeaders.EMPTY),
+            Triple(404, "<Error><Details><Code>NoSuchVersion</Code></Details>$keyAndBucket</Error>", HttpHeaders.EMPTY),
+            Triple(404, evidence("NoSuchVersion", "$keyAndBucket<Details>${"a".repeat(16 * 1024)}</Details>"), HttpHeaders.EMPTY),
+        )) verify(status, body, StorageVersionAbsence.INCONCLUSIVE, headers)
+    }
+
+    @Test
+    fun absenceProbeStopsAtTheExactResponseHeadAndBoundsUnknownOutcomes() = runTest {
+        val url = "https://s3.example.test/bkt/blob?versionId=original"
+        val version = StorageObjectVersion("original")
+        for ((headers, expected) in listOf(
+            HttpHeaders.of("x-amz-version-id" to "original", "Content-Length" to "999999") to StorageVersionAbsence.PRESENT,
+            HttpHeaders.of("x-amz-version-id" to "latest") to StorageVersionAbsence.INCONCLUSIVE,
+            HttpHeaders.of("x-amz-version-id" to "original", "x-amz-delete-marker" to "true") to StorageVersionAbsence.INCONCLUSIVE,
+            HttpHeaders.EMPTY to StorageVersionAbsence.INCONCLUSIVE,
+        )) {
+            val http = ScriptedHttpClient().onStream(HttpClientMethod.Get, url) {
+                listOf(HttpClientStreamChunk.Start(200, headers))
+            }
+            assertEquals(expected, operator(http).probeVersionAbsence("blob", version))
+            assertEquals(url, http.recorded.single().url)
+        }
+        val stalled = ScriptedHttpClient().onStream(HttpClientMethod.Get, url) { awaitCancellation() }
+        assertEquals(StorageVersionAbsence.INCONCLUSIVE, operator(stalled).probeVersionAbsence("blob", version))
+        assertEquals(url, stalled.recorded.single().url)
     }
 
     @Test

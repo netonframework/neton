@@ -1,6 +1,7 @@
 package neton.storage.s3
 
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.withTimeoutOrNull
 import neton.core.http.HttpHeaders
 import neton.http.client.HttpClient
@@ -201,6 +202,40 @@ internal class S3StorageOperator(
             "NoSuchVersion", "NoSuchKey" -> true
             else -> false
         }
+    }
+
+    override suspend fun probeVersionAbsence(path: String, version: StorageObjectVersion): StorageVersionAbsence {
+        val url = versionedUrl(path, version)
+        val headers = mapOf("Host" to S3Utils.buildHostHeader(endpoint, bucket, pathStyle))
+        val signature = AwsV4Signer.sign("GET", url, headers, ByteArray(0), accessKey, secretKey, region, canonicalUrl = true)
+        val request = HttpClientRequest(HttpClientMethod.Get, url, toHeaders(headers + signature))
+        return try {
+            // Only the response head is needed to prove presence. Neton's streaming client caps error bodies.
+            val start = withTimeoutOrNull(VERSION_ABSENCE_TIMEOUT_MS) { httpClient.stream(request).firstOrNull() }
+                as? HttpClientStreamChunk.Start
+            if (start?.statusCode == 200 && versionReceipt(start.headers) == version) StorageVersionAbsence.PRESENT
+            else StorageVersionAbsence.INCONCLUSIVE
+        } catch (e: HttpClientException) {
+            val http = e.error as? HttpClientError.Http
+            if (http != null && provesVersionAbsence(http, path, version)) StorageVersionAbsence.CONFIRMED_ABSENT
+            else StorageVersionAbsence.INCONCLUSIVE
+        } catch (_: StorageException) {
+            StorageVersionAbsence.INCONCLUSIVE
+        }
+    }
+
+    private fun provesVersionAbsence(error: HttpClientError.Http, path: String, version: StorageObjectVersion): Boolean {
+        if (error.statusCode != 404 || !error.headers.hasNoDeleteMarker()) return false
+        val ids = error.headers.getAll("x-amz-version-id")
+        if (ids.isNotEmpty() && ids != listOf(version.id)) return false
+        val xml = error.body?.takeIf { it.length <= VERSION_ABSENCE_ERROR_LIMIT }?.trim()
+            ?.replaceFirst(XML_DECLARATION, "") ?: return false
+        val errorXml = S3_ERROR.matchEntire(xml)?.groupValues?.get(1) ?: return false
+        val fields = s3XmlChildren(errorXml) ?: return false
+        fun values(name: String) = fields.filter { it.first == name }.map { decodeS3XmlText(it.second) }
+        val bodyIds = values("VersionId")
+        return values("Code") == listOf("NoSuchVersion") && values("BucketName") == listOf(bucket) &&
+            values("Key") == listOf(path) && (bodyIds.isEmpty() || bodyIds == listOf(version.id))
     }
 
     override suspend fun deleteVersion(path: String, version: StorageObjectVersion) {
@@ -644,6 +679,8 @@ internal class S3StorageOperator(
 
     companion object {
         private const val VERSION_DELETE_TIMEOUT_MS = 8_000L
+        private const val VERSION_ABSENCE_TIMEOUT_MS = 8_000L
+        private const val VERSION_ABSENCE_ERROR_LIMIT = 16 * 1024
         private const val MULTIPART_LOOKUP_TIMEOUT_MS = 10_000L
         private const val MULTIPART_MUTATION_TIMEOUT_MS = 30_000L
         private const val MULTIPART_RECEIPT_MAX_BYTES = 16 * 1024

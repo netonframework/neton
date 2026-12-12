@@ -89,6 +89,21 @@ class PayloadCatalog private constructor(
         return ExternalMultipartPayloads(this, storage, storage)
     }
 
+    /** V061; host-owned exact deletion and positive recovery proof for versioned direct uploads. */
+    fun recoverableVersionCollection(storage: PayloadVersionCollectionStorage,
+        quiescence: PayloadDeleteQuiescenceVerifier): PayloadVersionCollection {
+        check(closedExternal) { "Exact deletion recovery requires the closed external drain profile" }
+        return PayloadVersionCollection(this, null, storage, quiescence)
+    }
+
+    /** V061 versioned multipart broker with the same immutable namespace for upload and cleanup. */
+    fun versionedMultipart(storage: S3VersionedMultipartStorage, collection: PayloadVersionCollectionStorage,
+        quiescence: PayloadDeleteQuiescenceVerifier): ExternalMultipartPayloads {
+        check(closedExternal) { "Exact deletion recovery requires the closed external drain profile" }
+        return ExternalMultipartPayloads(this, storage, storage,
+            PayloadVersionCollection(this, storage.multipartNamespace, collection, quiescence))
+    }
+
     /** Requires V027 for managed catalogs, or V052 for the explicit closed external profile.
      * Reference changes are fenced in the owner transaction. Unknown managed PUTs and DELETEs
      * prevent quiescence. Legacy delete workers must be stopped before opting in.
@@ -964,7 +979,7 @@ class PayloadCatalog private constructor(
         throw error
     }
 
-    private data class CollectionClaim(val phase: String, val version: String?)
+    private data class CollectionClaim(val phase: String, val version: String?, val attempt: PayloadVersionDeleteAttempt? = null)
 
     private fun usesVersionedCollection(store: String?, versioned: Boolean): String = when {
         store != null -> multipartMode(versioned)
@@ -972,7 +987,8 @@ class PayloadCatalog private constructor(
         else -> "(to_jsonb(nd_payload)->>'provider_version') IS NULL"
     }
 
-    private suspend fun claimCollection(objectKey: String, store: String?, versioned: Boolean): CollectionClaim? =
+    private suspend fun claimCollection(objectKey: String, store: String?, versioned: Boolean,
+        recoveryStore: String?): CollectionClaim? =
         storageTransaction {
             execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
             if (ioDrain != null) {
@@ -999,7 +1015,13 @@ class PayloadCatalog private constructor(
                       (expires_at>clock_timestamp() ${if (closedExternal) "OR NOT available" else ""}))
                   ${if (closedExternal) "AND NOT EXISTS (SELECT 1 FROM nd_payload_external_probe WHERE $predicate)" else ""}
             """.trimIndent(), params) != 1L) return@storageTransaction null
-            CollectionClaim(row.string("upload_phase"), version)
+            val attempt = if (recoveryStore == null || version == null) null else fetchAll("""
+                INSERT INTO nd_payload_version_delete(tenant,object_key,storage_id,version_id)
+                VALUES (:tenant,CAST(:key AS uuid),:storage,:version) RETURNING attempt_id::text AS attempt
+            """.trimIndent(), params + ("storage" to recoveryStore) + ("version" to version)).single().let {
+                PayloadVersionDeleteAttempt(tenant, objectKey, recoveryStore, version, it.string("attempt"))
+            }
+            CollectionClaim(row.string("upload_phase"), version, attempt)
         }
 
     internal suspend fun collectScoped(objectKey: String, store: String?, delete: suspend (String) -> Unit): Boolean =
@@ -1012,11 +1034,21 @@ class PayloadCatalog private constructor(
     internal suspend fun collectMultipartVersion(objectKey: String, store: String, delete: suspend (String, String) -> Unit): Boolean =
         collectScoped(objectKey, store, true) { key, version -> if (version != null) delete(key, version) }
 
+    internal suspend fun collectRecoverableVersion(objectKey: String, store: String?, collection: PayloadVersionCollection): Boolean =
+        collectScoped(objectKey, store, true, collection) { _, version -> check(version == null) }
+
     private suspend fun collectScoped(objectKey: String, store: String?, versioned: Boolean,
+        recovery: PayloadVersionCollection? = null,
         delete: suspend (String, String?) -> Unit): Boolean {
         outsideTransaction()
-        val proof = claimCollection(objectKey, store, versioned) ?: return false
+        val proof = claimCollection(objectKey, store, versioned, recovery?.storageId) ?: return false
         if (proof.phase == "FINAL") return true
+        proof.attempt?.let {
+            val storage = checkNotNull(recovery).storage
+            storage.deleteOnce(it)
+            if (!storage.proveAbsent(it)) return false
+            return settleExactDelete(it, store)
+        }
         delete(objectKey, proof.version)
         // Keep the tombstone: DELETE does not prove a previously issued PUT cannot complete later.
         val settled = durableStorageBoundary {
@@ -1042,7 +1074,11 @@ class PayloadCatalog private constructor(
         delete: suspend (String, String) -> Unit): Int =
         cleanupScoped(limit, retryMillis, store, true) { key, version -> if (version != null) delete(key, version) }
 
+    internal suspend fun cleanupRecoverableVersions(limit: Int, retryMillis: Long, store: String?, collection: PayloadVersionCollection): Int =
+        cleanupScoped(limit, retryMillis, store, true, collection) { _, version -> check(version == null) }
+
     private suspend fun cleanupScoped(limit: Int, retryMillis: Long, store: String?, versioned: Boolean,
+        recovery: PayloadVersionCollection? = null,
         delete: suspend (String, String?) -> Unit): Int {
         outsideTransaction()
         require(limit in 1..100 && retryMillis in 100..60_000)
@@ -1075,7 +1111,72 @@ class PayloadCatalog private constructor(
             FROM due WHERE nd_payload.tenant=:tenant AND nd_payload.object_key=due.object_key
               RETURNING nd_payload.object_key::text AS key
         """.trimIndent(), if (store == null) params else params + ("store" to store)) } ?: return 0
-        return batch.count { collectScoped(it.string("key"), store, versioned, delete) }
+        return batch.count { collectScoped(it.string("key"), store, versioned, recovery, delete) }
+    }
+
+    private fun PayloadVersionDeleteAttempt.params() = key(objectKey) +
+        mapOf("attempt" to attemptId, "storage" to storageId, "version" to versionId)
+
+    private val deleteAttemptMatch get() = "$predicate AND attempt_id=CAST(:attempt AS uuid) AND storage_id=:storage AND version_id=:version"
+
+    private suspend fun settleExactDelete(attempt: PayloadVersionDeleteAttempt, store: String?): Boolean = storageTransaction {
+        execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+        execute("SET LOCAL statement_timeout='5s'")
+        if (!checkNotNull(ioDrain).admit(this)) return@storageTransaction false
+        val row = lock(attempt.objectKey) ?: return@storageTransaction false
+        if (row.stringOrNull("multipart_store") != store || row.integrityProblem() != null ||
+            row.string("upload_phase") != "EXTERNAL_CLOSED" ||
+            (row.stringOrNull("multipart_completed_version") ?: row.stringOrNull("provider_version")) != attempt.versionId)
+            return@storageTransaction false
+        val args = attempt.params()
+        val original = fetchAll("""
+            SELECT settled_at IS NOT NULL AS settled FROM nd_payload_version_delete WHERE $deleteAttemptMatch FOR UPDATE
+        """.trimIndent(), args).singleOrNull() ?: return@storageTransaction false
+        if (original.boolean("settled")) return@storageTransaction row.long("finalized") == 1L
+        if (execute("""
+            UPDATE nd_payload SET state='DELETED',cleanup_final=true WHERE $predicate AND state='RETIRING'
+              AND NOT cleanup_final AND retain_until<=clock_timestamp() AND upload_until<=clock_timestamp()
+              AND NOT EXISTS (SELECT 1 FROM nd_payload_ref WHERE $predicate)
+              AND NOT EXISTS (SELECT 1 FROM nd_payload_reader WHERE $predicate AND (expires_at>clock_timestamp() OR NOT available))
+        """.trimIndent(), key(attempt.objectKey)) != 1L) return@storageTransaction false
+        check(execute("""
+            UPDATE nd_payload_version_delete SET settled_at=clock_timestamp() WHERE $deleteAttemptMatch AND settled_at IS NULL
+        """.trimIndent(), args) == 1L)
+        true
+    }
+
+    internal suspend fun recoverExactDelete(objectKey: String, store: String?, collection: PayloadVersionCollection): Boolean {
+        outsideTransaction()
+        val scope = if (store == null) unboundUpload else "multipart_store=:storage"
+        val args = key(objectKey) + ("storage" to collection.storageId)
+        val attempt = db.fetchAll("""
+            SELECT d.attempt_id::text AS attempt,d.version_id,d.settled_at IS NOT NULL AS settled
+            FROM nd_payload JOIN nd_payload_version_delete d USING (tenant,object_key)
+            WHERE $predicate AND d.storage_id=:storage AND $scope AND $migrationRestoreOpen
+        """.trimIndent(), args).singleOrNull() ?: return false
+        if (attempt.boolean("settled")) return true
+        val identity = PayloadVersionDeleteAttempt(tenant, objectKey, collection.storageId, attempt.string("version_id"), attempt.string("attempt"))
+        return externalProbe("VERSION_DELETE_PROOF", key(objectKey), "$predicate AND state='RETIRING' AND NOT cleanup_final") {
+            if (!collection.quiescence.verify(identity) || !collection.storage.proveAbsent(identity)) return@externalProbe false
+            settleExactDelete(identity, store)
+        } == true
+    }
+
+    internal suspend fun reconcileExactDeletes(limit: Int, retryMillis: Long, store: String?, collection: PayloadVersionCollection): Int {
+        outsideTransaction()
+        require(limit in 1..100 && retryMillis in 100..60_000)
+        val scope = if (store == null) unboundUpload else "multipart_store=:storage"
+        val keys = sweepWhenOpen { fetchAll("""
+            WITH due AS (
+                SELECT object_key FROM nd_payload JOIN nd_payload_version_delete d USING (tenant,object_key)
+                WHERE tenant=:tenant AND d.storage_id=:storage AND $scope AND d.settled_at IS NULL
+                  AND state='RETIRING' AND next_cleanup_at<=clock_timestamp() AND $migrationRestoreOpen
+                ORDER BY next_cleanup_at,object_key LIMIT :limit FOR UPDATE OF nd_payload SKIP LOCKED
+            ) UPDATE nd_payload p SET next_cleanup_at=clock_timestamp()+CAST(:retry AS bigint)*interval '1 millisecond'
+            FROM due WHERE p.tenant=:tenant AND p.object_key=due.object_key RETURNING p.object_key::text AS key
+        """.trimIndent(), mapOf("tenant" to tenant, "storage" to collection.storageId, "limit" to limit, "retry" to retryMillis)) }
+            ?: return 0
+        return keys.count { recoverExactDelete(it.string("key"), store, collection) }
     }
 
     private suspend fun <T : Any> sweepWhenOpen(work: suspend DbContext.() -> T): T? {

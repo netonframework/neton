@@ -11,7 +11,7 @@ private val entity = Regex("""&(#x[0-9a-fA-F]+|#[0-9]+|amp|quot|apos|lt|gt);""")
 internal fun multipartVersionCandidates(xml: String, bucket: String, path: String,
     limit: Int): List<StorageObjectVersion>? {
     val root = listRoot.matchEntire(xml.trim().replaceFirst(declaration, ""))?.groupValues?.get(1) ?: return null
-    val fields = children(root) ?: return null
+    val fields = s3XmlChildren(root) ?: return null
     fun field(name: String) = fields.filter { it.first == name }.singleOrNull()?.second
     if (field("Name") != bucket || field("Prefix") != path || field("EncodingType") != "url" ||
         field("IsTruncated") != "false") return null
@@ -24,13 +24,13 @@ internal fun multipartVersionCandidates(xml: String, bucket: String, path: Strin
 
     val versions = linkedSetOf<StorageObjectVersion>()
     for ((name, entry) in entries) {
-        val content = children(entry) ?: return null
+        val content = s3XmlChildren(entry) ?: return null
         // Both the requested prefix and catalog key are canonical UUIDs (unreserved URI bytes).
         val key = content.filter { it.first == "Key" }.singleOrNull()?.second ?: return null
         if (!key.startsWith(path) || '<' in key) return null
         if (name == "DeleteMarker" || key != path) continue
         val encoded = content.filter { it.first == "VersionId" }.singleOrNull()?.second ?: return null
-        val id = decodeId(encoded) ?: return null
+        val id = decodeS3XmlText(encoded) ?: return null
         val version = runCatching { StorageObjectVersion(id) }.getOrNull() ?: return null
         if (!versions.add(version)) return null
     }
@@ -40,7 +40,7 @@ internal fun multipartVersionCandidates(xml: String, bucket: String, path: Strin
 private val listingFields = setOf("Name", "Prefix", "EncodingType", "IsTruncated", "MaxKeys", "Version", "DeleteMarker")
 
 // Walk immediate children without silently skipping an entry with unsupported XML or invalid nesting.
-private fun children(xml: String): List<Pair<String, String>>? {
+internal fun s3XmlChildren(xml: String): List<Pair<String, String>>? {
     val result = mutableListOf<Pair<String, String>>()
     var cursor = 0
     while (cursor < xml.length) {
@@ -76,7 +76,7 @@ private fun children(xml: String): List<Pair<String, String>>? {
     return result
 }
 
-private fun decodeId(value: String): String? {
+internal fun decodeS3XmlText(value: String): String? {
     if ('<' in value) return null
     if ('&' !in value) return value
     val result = StringBuilder(value.length)
@@ -86,15 +86,21 @@ private fun decodeId(value: String): String? {
         if ('&' in plain) return null
         val code = match.groupValues[1]
         val decoded = when (code) {
-            "amp" -> '&'
-            "quot" -> '"'
-            "apos" -> '\''
-            "lt" -> '<'
-            "gt" -> '>'
+            "amp" -> '&'.code
+            "quot" -> '"'.code
+            "apos" -> '\''.code
+            "lt" -> '<'.code
+            "gt" -> '>'.code
             else -> (if (code.startsWith("#x")) code.drop(2).toIntOrNull(16) else code.drop(1).toIntOrNull())
-                ?.takeIf { it in 0x21..0x7e }?.toChar() ?: return null
+                ?.takeIf { it == 9 || it == 10 || it == 13 || it in 0x20..0xD7FF || it in 0xE000..0xFFFD || it in 0x10000..0x10FFFF }
+                ?: return null
         }
-        result.append(plain).append(decoded)
+        result.append(plain)
+        if (decoded <= 0xFFFF) result.append(decoded.toChar()) else {
+            val supplementary = decoded - 0x10000
+            result.append((0xD800 + (supplementary shr 10)).toChar())
+            result.append((0xDC00 + (supplementary and 0x3FF)).toChar())
+        }
         cursor = match.range.last + 1
     }
     val rest = value.substring(cursor)

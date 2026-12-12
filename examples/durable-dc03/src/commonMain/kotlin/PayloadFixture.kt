@@ -47,7 +47,11 @@ import neton.storage.SourceConfig
 import neton.storage.StorageOperatorFactory
 import neton.storage.StorageNotFoundException
 import neton.storage.StorageObjectVersion
+import neton.storage.StorageVersionAbsence
 import neton.storage.VersionedStorageOperator
+import neton.durable.PayloadDeleteQuiescenceVerifier
+import neton.durable.PayloadVersionCollectionStorage
+import neton.durable.PayloadVersionDeleteAttempt
 import neton.storage.WriteOptions
 import neton.storage.s3.S3CompletedPart
 import neton.storage.s3.S3MultipartStorage
@@ -61,6 +65,7 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
     val closedExternalDrain = getEnv("DC03_PAYLOAD_CLOSED_EXTERNAL_DRAIN") == "1"
     val versionedDirect = getEnv("DC03_PAYLOAD_VERSIONED_DIRECT") == "1"
     val versionedMultipart = getEnv("DC03_PAYLOAD_VERSIONED_MULTIPART") == "1"
+    val deleteRecovery = getEnv("DC03_PAYLOAD_VERSION_DELETE_RECOVERY") == "1"
     val closedActivation = getEnv("DC03_PAYLOAD_CLOSED_ACTIVATION") == "1"
     val targetEndpoint = getEnv("DC03_PAYLOAD_TARGET_ENDPOINT")
     require(!closedActivation || (closedExternalDrain && targetEndpoint != null && migrationDb !== db)) {
@@ -93,7 +98,28 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
     }
     val catalog = if (closedExternalDrain) PayloadCatalog.closedExternalDrain(db, externalTenant,
         verifier = closureVerifier.takeIf { directEnabled }) else PayloadCatalog(db, "local", drainEnabled)
+    require(!deleteRecovery || (versionedDirect || versionedMultipart))
+    val deleteQuiescence = PayloadDeleteQuiescenceVerifier { attempt ->
+        db.fetchAll("""
+            SELECT 1 FROM fixture_delete_quiescence WHERE tenant=:tenant AND object_key=CAST(:key AS uuid)
+              AND attempt_id=CAST(:attempt AS uuid) AND storage_id=:store AND version_id=:version
+        """.trimIndent(), mapOf("tenant" to attempt.tenant, "key" to attempt.objectKey, "attempt" to attempt.attemptId,
+            "store" to attempt.storageId, "version" to attempt.versionId)).isNotEmpty()
+    }
+    fun collectionStorage(id: String) = object : PayloadVersionCollectionStorage {
+        private val operator = storage as VersionedStorageOperator
+        override val storageId = id
+        override suspend fun deleteOnce(attempt: PayloadVersionDeleteAttempt) =
+            operator.deleteVersion(attempt.objectKey, StorageObjectVersion(attempt.versionId))
+        override suspend fun proveAbsent(attempt: PayloadVersionDeleteAttempt): Boolean =
+            operator.probeVersionAbsence(attempt.objectKey, StorageObjectVersion(attempt.versionId)) == StorageVersionAbsence.CONFIRMED_ABSENT
+    }
+    val directCollection = if (deleteRecovery && versionedDirect)
+        catalog.recoverableVersionCollection(collectionStorage(env("BUCKET") + "-direct"), deleteQuiescence) else null
     val multipart = when {
+        versionedMultipart && deleteRecovery -> (storage as S3VersionedMultipartStorage).let {
+            catalog.versionedMultipart(it, collectionStorage(it.multipartNamespace), deleteQuiescence)
+        }
         versionedMultipart -> catalog.versionedMultipart(storage as S3VersionedMultipartStorage)
         getEnv("DC03_PAYLOAD_MULTIPART") == "1" -> catalog.multipart(storage as S3MultipartStorage)
         else -> null
@@ -162,6 +188,8 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
                     while (isActive) {
                         try {
                             direct?.reconcileExpiredExternalUploads(1, 500) { println("PAYLOAD_EXTERNAL_PROOF_FAILED") }
+                            directCollection?.reconcile(1, 500)
+                            directCollection?.cleanupBatch(1, 500)
                             (direct ?: catalog).cleanupBatch(1, 500, ::delete)
                         }
                         catch (error: CancellationException) { throw error }
@@ -276,12 +304,16 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
                 val versionedOps = if (versionedDirect) listOf("direct-put-version", "direct-stage-version", "direct-read-version",
                     "direct-collect-version") else emptyList()
                 val multipartVersionOps = if (versionedMultipart) listOf("multipart-recover-version", "multipart-read-version") else emptyList()
+                val recoveryOps = if (!deleteRecovery) emptyList() else buildList {
+                    if (versionedDirect) add("direct-recover-delete")
+                    if (versionedMultipart) add("multipart-recover-delete")
+                }
                 for (op in listOf("begin", "put", "managed-put", "stage", "attach", "detach", "read", "renew-read",
                     "reference-bridge-check", "read-in-transaction", "prepare-read", "prepare-read-short", "read-prepared", "collect", "sweep",
                     "multipart-begin", "multipart-part", "multipart-complete", "multipart-abort",
                     "multipart-abort-expired", "multipart-collect",
                     "direct-begin", "direct-claim", "direct-close", "direct-stage", "direct-attach", "direct-collect",
-                    "direct-reconcile") + closedOps + versionedOps + multipartVersionOps) post("/payload/$op") { ctx ->
+                    "direct-reconcile") + closedOps + versionedOps + multipartVersionOps + recoveryOps) post("/payload/$op") { ctx ->
                     if (ctx.request.headers["Authorization"] != auth) {
                         ctx.response.status = HttpStatus.UNAUTHORIZED
                         ctx.response.text("unauthorized")
@@ -309,6 +341,8 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
                             "multipart-abort" -> if (multipart?.abort("owner", PayloadUpload(key, fields[1])) == true) "ABORTED" else null
                             "multipart-abort-expired" -> multipart?.abortExpiredBatch(10)?.toString()
                             "multipart-collect" -> if (multipart?.collect(key) == true) "COLLECTED" else null
+                            "multipart-recover-delete" -> if (checkNotNull(multipart).recoverCollection(key)) "COLLECTED" else null
+                            "direct-recover-delete" -> if (checkNotNull(directCollection).recover(key)) "COLLECTED" else null
                             "multipart-sweep" -> multipart?.cleanupBatch(10, 500)?.toString()
                             "multipart-stage" -> if (multipart?.stage("owner", PayloadUpload(key, fields[1]), fields[2]) == true)
                                 "STAGED" else null
@@ -345,7 +379,7 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
                                 check(digest(value) == expected)
                                 value
                             }
-                            "direct-collect-version" -> if (checkNotNull(direct).collectVersion(key) { objectKey, exact ->
+                            "direct-collect-version" -> if (directCollection?.collect(key) ?: checkNotNull(direct).collectVersion(key) { objectKey, exact ->
                                 val version = StorageObjectVersion(exact)
                                 val operator = checkNotNull(versionedStorage)
                                 operator.deleteVersion(objectKey, version)

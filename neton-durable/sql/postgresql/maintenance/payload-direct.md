@@ -48,5 +48,6 @@ create a delete marker and is not collection proof. Legacy read and collection
 entry points refuse pinned rows. Neither the catalog nor exact-version cleanup
 automatically owns other versions of the same key. An interrupted collection
 remains fenced under the closed-external procedure; do not start a key-only
-delete to recover it. V058 does not enable versioned multipart staging or
-cross-store migration of pinned versions.
+delete to recover it. To opt into V061 recovery for new deletion attempts, see
+[Recovering exact-version deletion](payload-version-delete.md). V058 itself
+does not enable versioned multipart staging or cross-store migration of pinned versions.

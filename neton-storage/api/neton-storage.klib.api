@@ -6,6 +6,18 @@
 // - Show declarations: true
 
 // Library unique name: <com.netonstream:neton-storage>
+final enum class neton.storage/StorageVersionAbsence : kotlin/Enum<neton.storage/StorageVersionAbsence> { // neton.storage/StorageVersionAbsence|null[0]
+    enum entry CONFIRMED_ABSENT // neton.storage/StorageVersionAbsence.CONFIRMED_ABSENT|null[0]
+    enum entry INCONCLUSIVE // neton.storage/StorageVersionAbsence.INCONCLUSIVE|null[0]
+    enum entry PRESENT // neton.storage/StorageVersionAbsence.PRESENT|null[0]
+
+    final val entries // neton.storage/StorageVersionAbsence.entries|#static{}entries[0]
+        final fun <get-entries>(): kotlin.enums/EnumEntries<neton.storage/StorageVersionAbsence> // neton.storage/StorageVersionAbsence.entries.<get-entries>|<get-entries>#static(){}[0]
+
+    final fun valueOf(kotlin/String): neton.storage/StorageVersionAbsence // neton.storage/StorageVersionAbsence.valueOf|valueOf#static(kotlin.String){}[0]
+    final fun values(): kotlin/Array<neton.storage/StorageVersionAbsence> // neton.storage/StorageVersionAbsence.values|values#static(){}[0]
+}
+
 abstract interface neton.storage.s3/S3MultipartStorage : neton.storage/StorageOperator { // neton.storage.s3/S3MultipartStorage|null[0]
     abstract val multipartNamespace // neton.storage.s3/S3MultipartStorage.multipartNamespace|{}multipartNamespace[0]
         abstract fun <get-multipartNamespace>(): kotlin/String // neton.storage.s3/S3MultipartStorage.multipartNamespace.<get-multipartNamespace>|<get-multipartNamespace>(){}[0]
@@ -55,6 +67,7 @@ abstract interface neton.storage/VersionedStorageOperator : neton.storage/Storag
     abstract suspend fun deleteVersion(kotlin/String, neton.storage/StorageObjectVersion) // neton.storage/VersionedStorageOperator.deleteVersion|deleteVersion(kotlin.String;neton.storage.StorageObjectVersion){}[0]
     abstract suspend fun readVersion(kotlin/String, neton.storage/StorageObjectVersion, kotlin/Int): kotlin/ByteArray // neton.storage/VersionedStorageOperator.readVersion|readVersion(kotlin.String;neton.storage.StorageObjectVersion;kotlin.Int){}[0]
     abstract suspend fun writeVersioned(kotlin/String, kotlin/ByteArray, neton.storage/WriteOptions = ...): neton.storage/StorageObjectVersion // neton.storage/VersionedStorageOperator.writeVersioned|writeVersioned(kotlin.String;kotlin.ByteArray;neton.storage.WriteOptions){}[0]
+    open suspend fun probeVersionAbsence(kotlin/String, neton.storage/StorageObjectVersion): neton.storage/StorageVersionAbsence // neton.storage/VersionedStorageOperator.probeVersionAbsence|probeVersionAbsence(kotlin.String;neton.storage.StorageObjectVersion){}[0]
 }
 
 sealed interface neton.storage.s3/S3MultipartVersionLookup { // neton.storage.s3/S3MultipartVersionLookup|null[0]

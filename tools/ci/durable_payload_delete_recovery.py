@@ -1,0 +1,153 @@
+"""Exact-version DELETE recovery over real PostgreSQL, Neton HTTP and MinIO."""
+import hashlib
+import json
+import secrets
+import sys
+import uuid
+from contextlib import ExitStack
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Event
+from urllib.parse import parse_qs, urlsplit
+
+from durable_dc03 import ROOT, database, expect, request, start
+from durable_external_payload_migration import object_relay
+from durable_outbox_copy import wait_for
+from durable_payload_external_closure import Minio
+from saga_forward_cutover import kill, unread_post
+
+
+def run(binary, multipart):
+    with ExitStack() as stack:
+        store = Minio(stack, Path(stack.enter_context(TemporaryDirectory())))
+        store.aws("put-bucket-versioning", "--versioning-configuration", "Status=Enabled", check=True)
+        uri, sql = stack.enter_context(database("migration"))
+        sql((ROOT / "examples/durable-dc03/sql/payload.sql").read_text())
+        migrations = ROOT / "neton-durable/sql/postgresql"
+        for number in (27, 31, 38, 40, 41, 42, 43, 52, 58, 60, 61):
+            migration, = migrations.glob(f"V{number:03d}__*.sql")
+            sql(migration.read_text())
+        sql("""
+            CREATE TABLE fixture_external_closure (tenant text,object_key uuid,token uuid);
+            CREATE TABLE fixture_external_version (object_key uuid,token uuid,version text,PRIMARY KEY(object_key,token));
+            CREATE TABLE fixture_delete_quiescence (tenant text,object_key uuid,attempt_id uuid,storage_id text,version_id text);
+        """)
+        tenant = "payload-external-proof"
+        committed, release, exited, fake_404 = Event(), Event(), Event(), Event()
+        deletes, probes = [], []
+        original = None
+
+        def pinned(path):
+            return original is not None and parse_qs(urlsplit(path).query).get("versionId") == [original]
+
+        def observe(method, path):
+            if method == "DELETE":
+                deletes.append(path)
+            if method == "GET" and pinned(path):
+                probes.append(path)
+
+        def inject(method, path):
+            return 404 if fake_404.is_set() and method == "GET" and pinned(path) else None
+
+        def hold_reply(method, path, reply):
+            if method != "DELETE" or not pinned(path):
+                return False
+            expect(reply.status, 204)
+            committed.set()
+            assert release.wait(8), "DELETE response barrier did not release"
+            exited.set()
+            return True
+
+        endpoint, _ = object_relay(stack, f"http://127.0.0.1:{store.port}", observe, hold_reply, inject)
+        stack.callback(release.set)
+        auth = secrets.token_hex(32)
+
+        def boot(auto=False):
+            access, secret = store.credentials
+            return start(stack, binary, "payload", uri, auth, payload={
+                "ENDPOINT": endpoint, "BUCKET": "neton-payload-proof", "ACCESS": access, "SECRET": secret,
+                "CLOSED_EXTERNAL_DRAIN": "1", "VERSION_DELETE_RECOVERY": "1",
+                "VERSIONED_MULTIPART": "1" if multipart else "0", "VERSIONED_DIRECT": "0" if multipart else "1",
+                "DIRECT": "0" if multipart else "1", "AUTO": "1" if auto else "0",
+            })
+
+        proc, port = boot()
+
+        def call(op, body=""):
+            return request(port, f"/payload/{op}", body, auth)
+
+        def ok(op, body=""):
+            status, raw = call(op, body)
+            assert status == 200, (op, status, raw)
+            return raw.decode()
+
+        content = store.body.read_bytes()
+        digest = hashlib.sha256(content).hexdigest()
+        prefix = "multipart" if multipart else "direct"
+        upload = ok(f"{prefix}-begin")
+        key, token = upload.split("|")
+        if multipart:
+            etag = ok("multipart-part", f"{upload}|{content.decode()}")
+            expect(ok("multipart-complete", f"{upload}|{etag}"), "COMPLETED")
+            expect(ok("multipart-stage", f"{upload}|{digest}"), "STAGED")
+        else:
+            expect(ok("direct-claim", upload), "CLAIMED")
+            receipt = ok("direct-put-version", f"{key}|{content.decode()}")
+            sql("INSERT INTO fixture_external_closure VALUES (:'tenant',:'key',:'token');", tenant=tenant, key=key, token=token)
+            sql("INSERT INTO fixture_external_version VALUES (:'key',:'token',:'version');", key=key, token=token, version=receipt)
+            expect(ok("direct-close", upload), "CLOSED")
+            expect(ok("direct-stage-version", upload), "STAGED")
+        expect(ok(f"{prefix}-attach", upload), "ATTACHED")
+        expect(ok(f"{prefix}-detach", upload), "DETACHED")
+        original = sql("SELECT provider_version FROM nd_payload WHERE object_key=:'key';", key=key)
+        assert original
+        alternate = json.loads(store.aws("put-object", "--key", key, "--body", str(store.body), check=True).stdout)["VersionId"]
+        assert alternate != original
+        sql("UPDATE nd_payload SET retain_until=clock_timestamp(),upload_until=clock_timestamp() WHERE object_key=:'key';", key=key)
+        collect = "multipart-collect" if multipart else "direct-collect-version"
+        recover = f"{prefix}-recover-delete"
+        refused = (409, b"REFUSED")
+        with unread_post(port, f"/payload/{collect}", key, auth):
+            assert committed.wait(8), "MinIO never committed the exact DELETE"
+            attempt, storage_id, version = sql("""
+                SELECT attempt_id,storage_id,version_id FROM nd_payload_version_delete WHERE object_key=:'key' AND settled_at IS NULL;
+            """, key=key).split("|")
+            expect(version, original)
+            expect(call(recover, key), refused)
+            expect(call(collect, key), refused)
+            expect(call("io-drain/start", "test-cut|10000"), refused)
+            expect(len(probes), 0)
+            kill(proc)
+        release.set()
+        assert exited.wait(5), "original executor response is not drained"
+        proc, port = boot()
+        sql("INSERT INTO fixture_delete_quiescence VALUES (:'tenant',:'key',:'attempt',:'store',:'version');",
+            tenant=tenant, key=key, attempt=str(uuid.uuid4()), store=storage_id, version=original)
+        expect(call(recover, key), refused)
+        expect(len(probes), 0)
+        sql("INSERT INTO fixture_delete_quiescence VALUES (:'tenant',:'key',:'attempt',:'store',:'version');",
+            tenant=tenant, key=key, attempt=attempt, store=storage_id, version=original)
+        fake_404.set()
+        expect(call(recover, key), refused)
+        expect(len(probes), 1)
+        expect(sql("SELECT state,cleanup_final FROM nd_payload WHERE object_key=:'key';", key=key), "RETIRING|f")
+        fake_404.clear()
+        kill(proc)
+        _, port = boot(auto=True)
+        wait_for(lambda: sql("SELECT settled_at IS NOT NULL FROM nd_payload_version_delete WHERE attempt_id=:'id';", id=attempt),
+                 lambda value: value == "t", "restart worker finalizes original exact deletion")
+        expect(ok(recover, key), "COLLECTED")
+        expect(ok(collect, key), "COLLECTED")
+        expect(len(deletes), 1)
+        expect(len(probes), 2)
+        expect(sql("SELECT state,cleanup_final FROM nd_payload WHERE object_key=:'key';", key=key), "DELETED|t")
+        store.aws("head-object", "--key", key, "--version-id", alternate, check=True)
+        wait_for(lambda: call("io-drain/start", "test-cut|10000"), lambda response: response == (200, b"QUIESCENT"),
+                 "ordinary drain only opens after the recovery probe retires")
+        print(f"DC-33/DC-38 exact DELETE recovery PASS: {prefix}; one DELETE, original tombstone settled, newer version intact")
+
+
+if __name__ == "__main__":
+    fixture = Path(sys.argv[1]).resolve(strict=True)
+    run(fixture, multipart=False)
+    run(fixture, multipart=True)

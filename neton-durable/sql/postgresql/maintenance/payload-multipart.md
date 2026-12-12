@@ -79,6 +79,7 @@ Stage verifies the pinned version's SHA-256 before publishing a reference. Pass
 the original owner and handle to `verifiedVersion`, then use the catalog's
 owner-fenced `readVersion`. Collection removes and proves
 absence of the exact version; an aborted upload without a version does not issue
-a key-only DELETE. This profile does not prove closure for an unknown initiation
-or abort, resume a crashed exact-version DELETE, or carry the pinned object
-through cross-store migration.
+a key-only DELETE. For optional V061 recovery of an exact DELETE, see
+[Recovering exact-version deletion](payload-version-delete.md). This profile
+does not prove closure for an unknown initiation or abort, or carry the pinned
+object through cross-store migration.

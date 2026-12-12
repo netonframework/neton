@@ -31,6 +31,7 @@ class ExternalMultipartPayloads internal constructor(
     private val catalog: PayloadCatalog,
     private val storage: S3MultipartStorage,
     private val versionedStorage: S3VersionedMultipartStorage? = null,
+    private val collection: PayloadVersionCollection? = null,
 ) {
     private val namespace = storage.multipartNamespace.also { require(it.length in 1..1024) }
     private val references = catalog.multipartReferenceBridge()
@@ -153,13 +154,16 @@ class ExternalMultipartPayloads internal constructor(
     }
 
     /** Trusted janitor operations are scoped to this tenant and storage namespace, not exposed to clients. */
-    suspend fun collect(objectKey: String): Boolean = if (versionedStorage == null)
+    suspend fun collect(objectKey: String): Boolean = collection?.collect(objectKey) ?: if (versionedStorage == null)
         catalog.collectScoped(objectKey, namespace, storage::deleteMultipartObject)
     else catalog.collectMultipartVersion(objectKey, namespace, ::deleteVersion)
 
-    suspend fun cleanupBatch(limit: Int, retryMillis: Long): Int = if (versionedStorage == null)
+    suspend fun cleanupBatch(limit: Int, retryMillis: Long): Int = collection?.cleanupBatch(limit, retryMillis) ?: if (versionedStorage == null)
         catalog.cleanupScoped(limit, retryMillis, namespace, storage::deleteMultipartObject)
     else catalog.cleanupMultipartVersions(limit, retryMillis, namespace, ::deleteVersion)
+
+    /** V061; the replacement worker only verifies absence after positive executor quiescence. */
+    suspend fun recoverCollection(objectKey: String): Boolean = checkNotNull(collection).recover(objectKey)
 
     private suspend fun deleteVersion(key: String, id: String) {
         val exact = checkNotNull(versionedStorage)
@@ -188,9 +192,10 @@ class ExternalMultipartPayloads internal constructor(
             }
             val aborted = cleanupPhase(onWorkerFailure) { abortExpiredBatch(limit) }
             val deleted = cleanupPhase(onWorkerFailure) { cleanupBatch(limit, retryMillis) }
-            if (recovered && aborted && deleted) pause = pollMillis
+            val collected = cleanupPhase(onWorkerFailure) { collection?.reconcile(limit, retryMillis) }
+            if (recovered && aborted && deleted && collected) pause = pollMillis
             delay(pause)
-            if (!recovered || !aborted || !deleted) pause = (pause * 2).coerceAtMost(60_000L)
+            if (!recovered || !aborted || !deleted || !collected) pause = (pause * 2).coerceAtMost(60_000L)
         }
     }
 
