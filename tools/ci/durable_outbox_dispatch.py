@@ -10,7 +10,7 @@ from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from durable_dc03 import _hold_fixture_lock, database, expect, request, start, stop
+from durable_dc03 import _hold_fixture_lock, database, expect, install_target_timeout_checks, request, start, stop
 from durable_outbox_copy import wait_for
 
 
@@ -26,6 +26,7 @@ def run(binary):
         finish_third = threading.Event()
         observed = []
         disconnects = []
+        stalled = []
 
         class Relay(BaseHTTPRequestHandler):
             def log_message(self, *_):
@@ -37,7 +38,10 @@ def run(binary):
                 expect(self.headers["Authorization"], "Bearer " + token)
                 status, reply = request(receiver, self.path, wire, token)
                 expect(status, 200)
-                if json.loads(wire)["payload"] == "11":
+                if json.loads(wire)["payload"] == "17":
+                    stalled.append((wire, reply))
+                    attempt = 0
+                elif json.loads(wire)["payload"] == "11":
                     disconnects.append((wire, reply))
                     if len(disconnects) == 1:
                         return  # Live sender receives EOF after the receiver committed.
@@ -135,6 +139,54 @@ def run(binary):
         expect(recv_sql("SELECT count(*) FROM nd_dc03_inbox;"), "2")
         print("Automatic Neton HTTP Outbox PASS: cross-process claim cap, lost/wrong receipt recovery, stable identity, one effect")
         print("DC-02 PASS: live sender recovered post-commit connection loss without duplicate effect")
+
+        stop(restarted)
+        # The receiver has committed. Stall only the first matching ACK write, not claim or replay.
+        send_sql("""
+            CREATE SEQUENCE fixture_ack_attempt;
+            CREATE FUNCTION stall_first_ack() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                IF NEW.delivery_state='HANDED_OFF' AND nextval('fixture_ack_attempt')=1 THEN
+                    PERFORM pg_sleep(30);
+                END IF;
+                RETURN NEW;
+            END $$;
+            CREATE TRIGGER stall_ack BEFORE UPDATE ON nd_outbox FOR EACH ROW EXECUTE FUNCTION stall_first_ack();
+        """)
+        worker, port = start(stack, binary, "outbox", sender_uri, token, proxy.server_port, outbox_drain=True)
+        status, key = request(port, "/outbox/join",
+            json.dumps({"key": "slow-ack", "payload": "17", "deadline": expiry}), token)
+        expect(status, 200)
+        wait_for(lambda: send_sql("SELECT is_called FROM fixture_ack_attempt;"), lambda called: called == "t",
+                 "settlement did not reach the slow statement")
+        wait_for(lambda: send_sql("""
+            SELECT count(*) FROM pg_stat_activity WHERE datname=current_database()
+              AND wait_event='PgSleep' AND query LIKE '%UPDATE nd_outbox SET lease_token%';
+        """), lambda n: n == "1", "settlement did not stall")
+        wait_for(lambda: send_sql("""
+            SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event='PgSleep';
+        """), lambda n: n == "0", "settlement statement was not bounded")
+        expect(request(port, "/outbox/await-relay", "", token), (200, b"WORKER_FAILED"))
+        expect(send_sql("""
+            SELECT delivery_state,attempts,receipt_id IS NULL,lease_until>clock_timestamp()
+            FROM nd_outbox WHERE operation_id=:'id' FOR UPDATE NOWAIT;
+        """, id=key.decode()), "LEASED|1|t|t")
+        expect(recv_sql("SELECT balance,applies FROM ledger;"), "35|3")
+        stop(worker)
+        install_target_timeout_checks(send_sql)
+        send_sql("""
+            UPDATE nd_outbox SET lease_until=clock_timestamp() WHERE operation_id=:'id';
+            CREATE TRIGGER verify_dispatch_limits BEFORE UPDATE ON nd_outbox
+                FOR EACH ROW EXECUTE FUNCTION dc42_check_timeouts(:'DBNAME');
+        """, id=key.decode())
+        _, port = start(stack, binary, "outbox", sender_uri, token, proxy.server_port, outbox_drain=True)
+        original = json.loads(stalled[0][1])["receiptId"]
+        expect(request(port, "/outbox/await-relay", "", token), (200, original.encode()))
+        expect(send_sql("SELECT delivery_state,attempts,receipt_id FROM nd_outbox WHERE operation_id=:'id';",
+                        id=key.decode()), f"HANDED_OFF|2|{original}")
+        expect(stalled, [stalled[0], stalled[0]])
+        expect(recv_sql("SELECT balance,applies FROM ledger;"), "35|3")
+        print("DC-05/DC-42 Outbox PASS: bounded ACK rollback, tighter host limits, exact replay after restart")
 
 
 def recover_saturated_outage(binary):

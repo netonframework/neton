@@ -98,10 +98,12 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
     suspend fun run(onStoragePaused: () -> Unit) {
         check(!db.inTransaction()) { "Outbox dispatch must not join a caller transaction" }
         // Fail early for a missing or incorrectly installed schema, before accepting worker traffic.
-        db.fetchAll("""
-            SELECT o.lease_until,o.fanout_invocation_id,w.dispatch_limit,w.drain_deadline
-            FROM nd_outbox o CROSS JOIN nd_outbox_writer w LIMIT 0
-        """.trimIndent())
+        dispatchTransaction {
+            fetchAll("""
+                SELECT o.lease_until,o.fanout_invocation_id,w.dispatch_limit,w.drain_deadline
+                FROM nd_outbox o CROSS JOIN nd_outbox_writer w LIMIT 0
+            """.trimIndent())
+        }
         coroutineScope {
             repeat(concurrency) {
                 launch {
@@ -128,11 +130,15 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
 
     private val binding = mapOf("resource" to writer.resourceId, "generation" to writer.generation)
 
+    private suspend fun <T> dispatchTransaction(block: suspend DbContext.() -> T): T =
+        durableStorageBoundary {
+            db.transaction {
+                limitDurableWaits(lockMillis = 2_000, statementMillis = leaseMillis.coerceAtMost(8_000).toInt())
+                block()
+            }
+        }
+
     private suspend fun DbContext.authoritative(claim: Boolean): Int? {
-        fetchAll("""
-            SELECT set_config('lock_timeout','2s',true) FROM pg_settings
-            WHERE name='lock_timeout' AND setting::integer NOT BETWEEN 1 AND 2000
-        """.trimIndent())
         return fetchAll("""
             SELECT dispatch_limit FROM nd_outbox_writer WHERE singleton AND writable AND resource_id=:resource
               AND generation=:generation ${if (claim) "AND drain_deadline IS NULL" else ""}
@@ -140,9 +146,9 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
         """.trimIndent(), binding).singleOrNull()?.int("dispatch_limit")
     }
 
-    private suspend fun claim(): Claim? = db.transaction {
+    private suspend fun claim(): Claim? = dispatchTransaction {
         // The shared writer binding serializes only short claim transactions, so the cap is cross-process.
-        val limit = authoritative(claim = true) ?: return@transaction null
+        val limit = authoritative(claim = true) ?: return@dispatchTransaction null
         val limits = mapOf("attempts" to maxAttempts, "lease" to leaseMillis)
         execute("""
             WITH expired AS (
@@ -160,7 +166,7 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
             SELECT count(*) AS n FROM nd_outbox WHERE delivery_state='LEASED'
               AND LEAST(lease_until,to_timestamp(accept_until))>clock_timestamp()
         """.trimIndent())
-            .single().long("n") >= limit) return@transaction null
+            .single().long("n") >= limit) return@dispatchTransaction null
         val row = fetchAll("""
             WITH dispatcher AS MATERIALIZED (SELECT set_config('neton.outbox_fanout_dispatch','1',true)), due AS (
                 SELECT message_id FROM nd_outbox WHERE attempts < CASE WHEN replay_limit>0 THEN replay_limit ELSE :attempts END
@@ -176,23 +182,25 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
               o.destination,o.subscription_version,
               o.operation_type,o.schema_version,o.payload,o.accept_until,o.execute_until,o.lease_token::text AS lease_token,o.attempts,
               o.delivery_trace_id,o.delivery_parent_span_id
-        """.trimIndent(), limits).singleOrNull() ?: return@transaction null
+        """.trimIndent(), limits).singleOrNull() ?: return@dispatchTransaction null
         val trace = row.stringOrNull("delivery_trace_id")?.let { OutboxDeliveryTrace(it, row.string("delivery_parent_span_id")) }
         Claim(row.outboxEvent(db), row.string("lease_token"), row.int("attempts"), trace)
     }
 
     private suspend fun dispatchOne(): Boolean {
         check(!db.inTransaction()) { "Outbox dispatch must not join a caller transaction" }
-        val claim = durableStorageBoundary { claim() } ?: return false
+        val claim = claim() ?: return false
         val key = mapOf("message" to claim.event.identity.messageId, "token" to claim.token)
         val beforeAuthorization = TimeSource.Monotonic.markNow()
-        val budget = db.fetchAll("""
-            SELECT floor(extract(epoch FROM (LEAST(o.lease_until,w.drain_deadline,
-                to_timestamp(o.accept_until))-clock_timestamp()))*1000)::bigint AS millis
-            FROM nd_outbox o CROSS JOIN nd_outbox_writer w WHERE w.singleton AND w.writable
-              AND w.resource_id=:resource AND w.generation=:generation
-              AND o.message_id=CAST(:message AS uuid) AND o.lease_token=CAST(:token AS uuid)
-        """.trimIndent(), binding + key).singleOrNull()?.long("millis") ?: return true
+        val budget = dispatchTransaction {
+            fetchAll("""
+                SELECT floor(extract(epoch FROM (LEAST(o.lease_until,w.drain_deadline,
+                    to_timestamp(o.accept_until))-clock_timestamp()))*1000)::bigint AS millis
+                FROM nd_outbox o CROSS JOIN nd_outbox_writer w WHERE w.singleton AND w.writable
+                  AND w.resource_id=:resource AND w.generation=:generation
+                  AND o.message_id=CAST(:message AS uuid) AND o.lease_token=CAST(:token AS uuid)
+            """.trimIndent(), binding + key).singleOrNull()?.long("millis")
+        } ?: return true
         val permitted = (budget - beforeAuthorization.elapsedNow().inWholeMilliseconds).coerceAtMost(sendMillis)
         // A claim can cross the send cutoff before I/O starts. The sweep handles expired claims.
         val ack = if (permitted <= 0) null else withTimeoutOrNull(permitted) {
@@ -204,16 +212,16 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
         val shift = (claim.attempts - 1).coerceAtMost(14)
         val cap = (initialBackoffMillis shl shift).coerceAtMost(maxBackoffMillis)
         val jitter = Random.nextLong(cap / 2, cap + 1)
-        durableStorageBoundary { settle(key, valid?.receiptId, jitter) }
+        settle(key, valid?.receiptId, jitter)
         return true
     }
 
     private suspend fun settle(key: Map<String, String>, receiptId: String?, jitter: Long) {
-        db.transaction {
-            if (authoritative(claim = false) == null) return@transaction
+        dispatchTransaction {
+            if (authoritative(claim = false) == null) return@dispatchTransaction
             if (fetchAll("""
                 SELECT 1 FROM nd_outbox WHERE message_id=CAST(:message AS uuid) AND lease_token=CAST(:token AS uuid) FOR UPDATE
-            """.trimIndent(), key).isEmpty()) return@transaction
+            """.trimIndent(), key).isEmpty()) return@dispatchTransaction
             execute("""
                 UPDATE nd_outbox SET lease_token=NULL,lease_until=NULL,receipt_id=:receipt,
                     delivery_state=CASE WHEN CAST(:receipt AS text) IS NOT NULL THEN 'HANDED_OFF'

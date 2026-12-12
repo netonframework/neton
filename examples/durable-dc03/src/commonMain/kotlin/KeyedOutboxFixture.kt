@@ -124,9 +124,12 @@ private class OutboxRelayWitness(private val db: DbContext) : DbContext by db {
     val decodedReceipt = CompletableDeferred<String>()
     val nextTurn = CompletableDeferred<String>()
     private val settlement = CompletableDeferred<Unit>()
+    private val schemaProbe = CompletableDeferred<Unit>()
 
     override suspend fun <R> transaction(block: suspend DbContext.() -> R): R {
         val result = db.transaction(block)
+        // The bounded schema probe runs once before the first actual polling transaction.
+        if (schemaProbe.complete(Unit)) return result
         firstTurn.complete(true)
         // After decoding proof, observe both the settlement and the next claim transaction return.
         if (decodedReceipt.isCompleted && !nextTurn.isCompleted && !settlement.complete(Unit)) {
