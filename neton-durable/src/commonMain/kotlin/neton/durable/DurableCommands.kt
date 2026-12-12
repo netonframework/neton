@@ -33,28 +33,22 @@ class DurableCommands(private val db: DbContext, private val scope: String) {
     suspend fun execute(actor: String, commandId: String, digest: String, timers: DurableTimers,
         authorize: suspend () -> Boolean, decide: suspend DbContext.(EnlistedTimers) -> CommandDecision): CommandReceipt {
         check(timers.database === db) { "Command and timer scope require the same bound DbContext" }
-        return durableStorageBoundary {
-            executeGuarded(actor, commandId, digest, authorize, {}) {
-                TimerTransaction.enlistCommand(this, timers, decide)
-            }
+        return executeGuarded(actor, commandId, digest, authorize, {}) {
+            TimerTransaction.enlistCommand(this, timers, decide)
         }
     }
 
     internal suspend fun executeGuarded(actor: String, commandId: String, digest: String, authorize: suspend () -> Boolean,
         fence: suspend DbContext.() -> Unit, decide: suspend DbContext.(String) -> CommandDecision): CommandReceipt {
         val key = preflight(actor, commandId, digest, authorize)
-        return deliverAuthorized(authorize) { commit(key, digest, authorize, fence, decide) }
+        return deliverAuthorized(authorize) {
+            durableStorageBoundary { commit(key, digest, authorize, fence, decide) }
+        }
     }
 
     private suspend fun commit(key: Map<String, String>, digest: String, authorize: suspend () -> Boolean, fence: suspend DbContext.() -> Unit,
         decide: suspend DbContext.(String) -> CommandDecision): CommandReceipt = db.transaction {
-        val settings = fetchAll("""
-            SELECT current_setting('transaction_isolation') AS isolation,
-                CASE WHEN setting::integer NOT BETWEEN 1 AND 5000
-                    THEN set_config('lock_timeout','5s',true) END AS capped
-            FROM pg_settings WHERE name='lock_timeout'
-        """.trimIndent()).single()
-        check(settings.string("isolation") == "read committed") { "Durable commands require READ COMMITTED" }
+        limitDurableWaits(requireReadCommitted = true)
         fence()
         val inserted = fetchAll("""
             INSERT INTO nd_management_command(scope,actor,command_id,digest) VALUES (:scope,:actor,:id,:digest)

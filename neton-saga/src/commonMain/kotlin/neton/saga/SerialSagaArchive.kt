@@ -41,6 +41,14 @@ class SerialSagaArchive(private val db: DbContext, private val scope: SagaStartS
             if (saga.int("revision") != command.expectedRevision || saga.string("state") !in setOf("SUCCEEDED", "COMPENSATED"))
                 return@decide CommandDecision.CONFLICT
 
+            // Pin the exact payload set before computing digests. A concurrent update that
+            // finishes during the lock wait must be visible to the eligibility check.
+            val intents = fetchAll("""
+                SELECT invocation_id FROM ns_serial_saga_intent WHERE saga_id=CAST(:id AS uuid)
+                ORDER BY invocation_id FOR UPDATE
+            """.trimIndent(), key)
+            if (!authorize()) throw CommandDenied()
+            if (intents.isEmpty()) return@decide CommandDecision.CONFLICT
             val archived = execute("""
                 UPDATE ns_serial_saga_retention r SET archived_at=clock_timestamp(),
                     input_sha256=encode(sha256(convert_to(s.input_json,'UTF8')),'hex'),
@@ -58,7 +66,8 @@ class SerialSagaArchive(private val db: DbContext, private val scope: SagaStartS
                 UPDATE ns_serial_saga SET input_json='null',revision=revision+1
                 WHERE saga_id=CAST(:id AS uuid) AND revision=:revision
             """.trimIndent(), key + ("revision" to command.expectedRevision)) == 1L)
-            execute("UPDATE ns_serial_saga_intent SET payload_json='null' WHERE saga_id=CAST(:id AS uuid)", key)
+            check(execute("UPDATE ns_serial_saga_intent SET payload_json='null' WHERE saga_id=CAST(:id AS uuid)", key)
+                == intents.size.toLong()) { "Serial Saga archive intent set changed" }
             CommandDecision.APPLIED
         }
     }

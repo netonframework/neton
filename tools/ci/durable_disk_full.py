@@ -1266,6 +1266,48 @@ def run_serial_saga_capacity(binary, mount, tablespace, pg_log):
         expect(participants["payment"]("SELECT string_agg(operation,',' ORDER BY operation) FROM serial_fixture_effect;"),
                "capture,refund")
         print("DC-18 serial Saga disk-full PASS: start and claim roll back; original workflow and recovery lanes complete once")
+        stop(worker)
+
+        # The audit is the last write, after redaction and the command decision.
+        operator = secrets.token_hex(32)
+        audit_relation, block = restrict_empty_table(sql, "nd_management_audit", mount, tablespace)
+        sql("""
+            UPDATE ns_serial_saga_retention SET terminal_at=clock_timestamp()-interval '2 minutes';
+            UPDATE ns_serial_saga_intent SET deadline_ms=1,due_ms=0;
+        """)
+        snapshot = """
+            SELECT md5(row_to_json(s)::text),md5(row_to_json(r)::text),
+                   md5((SELECT json_agg(i ORDER BY invocation_id)::text FROM ns_serial_saga_intent i))
+            FROM ns_serial_saga s JOIN ns_serial_saga_retention r USING(saga_id);
+        """
+        before = sql(snapshot)
+        archive = json.dumps(dict(sagaId=saga.decode(), commandId="disk-archive",
+                                  expectedRevision=int(sql("SELECT revision FROM ns_serial_saga;"))))
+        admin, port = start(stack, binary, "coordinator", uri, auth, trace=trace, operator=operator)
+        fill_image(mount, fill, block)
+        offset = pg_log.stat().st_size
+        expect(request(port, "/serial/archive", archive, operator), PAUSED)
+        check_pause(admin, offset, audit_relation)
+        expect(sql(snapshot), before)
+        expect(sql("SELECT count(*) FROM nd_management_command;"), "0")
+        expect(sql("SELECT count(*) FROM nd_management_audit;"), "0")
+        expect(request(port, "/serial/archive-status", archive, operator), (404, b"UNKNOWN"))
+        stop(admin)
+        fill.unlink()
+        _, port = start(stack, binary, "coordinator", uri, auth, trace=trace, operator=operator)
+        applied = request(port, "/serial/archive", archive, operator)
+        expect(applied[0], 200)
+        expect(json.loads(applied[1])["decision"], "APPLIED")
+        expect(request(port, "/serial/archive-status", archive, operator), applied)
+        expect(request(port, "/serial/archive", archive, operator), applied)
+        expect(begin(), (200, saga))
+        expect(sql("""
+            SELECT (SELECT count(*) FROM nd_management_audit),
+                   (SELECT count(*) FROM ns_serial_saga WHERE input_json='null'),
+                   (SELECT count(*) FROM ns_serial_saga_intent WHERE payload_json='null' AND result_json IS NOT NULL);
+        """), "1|1|5")
+        expect(request(port, "/serial/tick", "", auth), (200, b"IDLE"))
+        print("DC-12/DC-18 Saga archive disk-full PASS: audit failure rolls back redaction, original key commits once")
 
 
 def run_serial_saga_settlement(binary, mount, tablespace, pg_log):

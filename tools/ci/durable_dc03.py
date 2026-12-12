@@ -178,9 +178,10 @@ def install_target_timeout_checks(target, *tables):
 
 
 @contextmanager
-def _hold_fixture_lock(sql, query, label):
-    locker = subprocess.Popen(["psql", "-XqAtw", "-h", "127.0.0.1", "-d", sql("SELECT current_database();")],
+def _hold_fixture_lock(sql, query, label, *, commit_on_release=False):
+    locker = subprocess.Popen(["psql", "-XqAtw", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-d", sql("SELECT current_database();")],
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    finish = "ROLLBACK;"
     try:
         locker.stdin.write(f"BEGIN; {query}\n")
         locker.stdin.flush()
@@ -197,8 +198,11 @@ def _hold_fixture_lock(sql, query, label):
                     raise AssertionError(f"{n} writers did not reach the {label} lock")
                 time.sleep(.02)
         yield wait_for
+        if commit_on_release:
+            finish = "COMMIT;"
     finally:
-        locker.communicate("ROLLBACK;\n", timeout=5)
+        locker.communicate(finish + "\n", timeout=5)
+        expect(locker.returncode, 0)
 
 
 def stop(proc):

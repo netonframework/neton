@@ -62,7 +62,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
         control_reads = Counter()
         hold_retirement, retirement_ready, release_retirement = (threading.Event() for _ in range(3))
         control = {}
-        if migrate:
+        if migrate or manual:
             target_uri, target = stack.enter_context(database("coordinator"))
             install(target)
             if dependency_group:
@@ -255,9 +255,9 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 **({"SERIAL_LEASE_MS": "1000"} if claim_expiry else {}),
                 **({"SERIAL_LEASE_MS": "30000", "SERIAL_HTTP_TIMEOUT_MS": "10000"}
                    if compensation_query_reserve else {}),
-                **(dict(control, MIGRATION_ENDPOINT=json.dumps(endpoint)) if migrate or backup else {}),
+                **(dict(control, MIGRATION_ENDPOINT=json.dumps(endpoint)) if migrate or manual or backup else {}),
             })
-            if migrate:
+            if migrate or manual:
                 ports["target" if endpoint == target_endpoint else "source"] = started_port
                 attempt_logs.append(process_log_path(proc.pid))
             return proc, started_port
@@ -1273,13 +1273,31 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             wrong = dict(command, commandId="old-revision", expectedRevision=revision - 1)
             expect(json.loads(call("recover", json.dumps(wrong), operator)[1])["decision"], "CONFLICT")
             expect(coordinator("SELECT count(*) FROM ns_serial_saga_recovery_evidence;"), "0")
-            with unread_post(port, "/serial/recover", wire, operator):
+            peer, peer_port = boot()
+            racing_archive = json.dumps(dict(sagaId=saga, commandId="archive-during-recovery", expectedRevision=revision))
+            # Recovery holds the checkpoint while its evidence INSERT waits. The peer must
+            # decide against the post-recovery revision, without erasing the pending release.
+            with ExitStack() as lost_reply, ThreadPoolExecutor(1) as pool:
+                with _hold_fixture_lock(coordinator, """
+                    LOCK TABLE ns_serial_saga_recovery_evidence IN EXCLUSIVE MODE; SELECT pg_backend_pid();
+                """.strip(), "recovery before archive") as waiting:
+                    lost_reply.enter_context(unread_post(port, "/serial/recover", wire, operator))
+                    waiting(1)
+                    race = pool.submit(request, peer_port, "/serial/archive", racing_archive, operator)
+                    waiting(2)
+                refused = race.result(timeout=6)
+                expect(refused[0], 200)
+                expect(json.loads(refused[1])["decision"], "CONFLICT")
+                expect(coordinator("SELECT count(*) FROM ns_serial_saga_intent WHERE payload_json='null';"), "0")
+                expect(coordinator("SELECT count(*) FROM ns_serial_saga_retention;"), "0")
                 deadline = time.monotonic() + 8
                 while not (receipt := coordinator("SELECT receipt_id FROM ns_serial_saga_recovery_evidence;")):
                     assert time.monotonic() < deadline, "evidence recovery did not commit"
                     time.sleep(.025)
                 kill(proc)
+            stop(peer)
             proc, port = boot()
+            expect(call("archive-status", racing_archive, operator), refused)
             code, body = call("recover-status", wire, operator)
             expect(code, 200)
             expect(json.loads(body), {"receiptId": receipt, "decision": "APPLIED"})
@@ -1332,8 +1350,47 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
         expect(coordinator("SELECT count(*) FROM ns_serial_saga_intent WHERE payload_json='null';"), "0")
         # Replace only fixture deadlines to advance the replay clock, not the invocation or accepted results.
         coordinator("UPDATE ns_serial_saga_intent SET deadline_ms=1,due_ms=0;")
+        if manual:
+            # A maintenance transaction extends an intent's protection before the archive
+            # acquires that row. Checking only the checkpoint snapshot would miss this change.
+            changed = json.dumps(dict(archived, commandId="archive-raced-deadline"))
+            with ThreadPoolExecutor(1) as pool:
+                with _hold_fixture_lock(coordinator, """
+                    UPDATE ns_serial_saga_intent SET deadline_ms=253402300799000
+                    WHERE operation='capture' RETURNING pg_backend_pid();
+                """.strip(), "archive intent protection", commit_on_release=True) as waiting:
+                    race = pool.submit(call, "archive", changed, operator)
+                    waiting(1)
+                decision = race.result(timeout=6)
+            expect(decision[0], 200)
+            expect(json.loads(decision[1])["decision"], "CONFLICT")
+            expect(coordinator("SELECT deadline_ms FROM ns_serial_saga_intent WHERE operation='capture';"), "253402300799000")
+            expect(coordinator("SELECT archived_at IS NULL FROM ns_serial_saga_retention;"), "t")
+            expect(coordinator("SELECT count(*) FROM ns_serial_saga_intent WHERE payload_json='null';"), "0")
+            coordinator("UPDATE ns_serial_saga_intent SET deadline_ms=1 WHERE operation='capture';")
         archived.update(commandId="archive-first")
         archive_wire = json.dumps(archived)
+        digest_sql = """
+            SELECT encode(sha256(convert_to(input_json,'UTF8')),'hex'),
+                   (SELECT jsonb_object_agg(invocation_id,encode(sha256(convert_to(payload_json,'UTF8')),'hex'))
+                    FROM ns_serial_saga_intent)
+            FROM ns_serial_saga FOR UPDATE;
+        """
+        original_digests = coordinator(digest_sql)
+        if manual:
+            # The archive has already redacted the payloads in its own transaction, but
+            # cannot commit until the audit INSERT succeeds. Kill before releasing it.
+            with _hold_fixture_lock(coordinator, """
+                LOCK TABLE nd_management_audit IN EXCLUSIVE MODE; SELECT pg_backend_pid();
+            """.strip(), "archive before audit") as waiting:
+                with unread_post(port, "/serial/archive", archive_wire, operator):
+                    waiting(1)
+                    kill(proc)
+            expect(coordinator(digest_sql), original_digests)
+            expect(coordinator("SELECT archived_at IS NULL FROM ns_serial_saga_retention;"), "t")
+            expect(coordinator("SELECT count(*) FROM nd_management_command WHERE command_id='archive-first';"), "0")
+            proc, port = boot()
+            expect(call("archive-status", archive_wire, operator), (404, b"UNKNOWN"))
         with unread_post(port, "/serial/archive", archive_wire, operator):
             deadline = time.monotonic() + 8
             while coordinator("SELECT archived_at IS NOT NULL FROM ns_serial_saga_retention;") != "t":
@@ -1344,7 +1401,19 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
         code, archived_receipt = call("archive-status", archive_wire, operator)
         expect(code, 200)
         expect(json.loads(archived_receipt)["decision"], "APPLIED")
+        expect(coordinator("SELECT input_sha256,intent_payload_digests FROM ns_serial_saga_retention;"),
+               original_digests)
         expect(call("archive", archive_wire, operator), (200, archived_receipt))
+        if manual:
+            expect(call("archive", changed, operator), decision)
+            expect(call("archive-status", racing_archive, operator), refused)
+            expect(call("recover-status", wire, operator), (200, body))
+            expect(call("recover", wire, operator), (200, body))
+            expect(coordinator("""
+                SELECT count(*) FROM ns_serial_saga_recovery_evidence JOIN nd_management_audit USING(receipt_id)
+                WHERE receipt_id=CAST(:'id' AS uuid) AND evidence_id='proof-01';
+            """, id=receipt), "1")
+            print("DC-28/DC-31 Saga archive race PASS: recovery evidence, live deadlines and original decisions survive restart")
         expect(coordinator("SELECT conflicting_result_seen,succeeded FROM ns_serial_saga_intent WHERE operation='capture';"),
                "t|t")
         expect(call("start", start_wire), first)
@@ -1461,6 +1530,63 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 print("DC-21/DC-39 dependency audit restore PASS: committed evidence preserved but never authoritative")
                 print("DC-21/DC-18 active restore PASS: an eligible Saga intent keeps its slot without claiming or dispatching")
         elif manual:
+            plan = json.dumps(dict(migrationId="move-archived", source=source_endpoint, target=target_endpoint,
+                                   scope=dict(namespace="serial-fixture", tenant="local", caller="checkout"),
+                                   legacyCommandScopes=["checkout"], capacityPool="serial-fixture"))
+            audit_sql = """
+                SELECT c.command_id,c.receipt_id,c.digest,c.outcome,a.outcome
+                FROM nd_management_command c JOIN nd_management_audit a USING(receipt_id)
+                ORDER BY c.command_id;
+            """
+            archived_sql = """
+                SELECT input_sha256,intent_payload_digests,archived_at IS NOT NULL,
+                       (SELECT count(*) FROM ns_serial_saga_intent WHERE payload_json='null'),
+                       (SELECT input_json FROM ns_serial_saga)
+                FROM ns_serial_saga_retention;
+            """
+            before = coordinator(audit_sql), coordinator(archived_sql)
+            seen = traffic.copy()
+            standby, destination = boot(target_uri, target_endpoint)
+            expect(call("move-prepare", plan, operator), (200, b"PREPARED"))
+            expect(request(destination, "/serial/move-reserve", plan, operator), (200, b"RESERVED"))
+            retired = call("move-freeze", plan, operator)
+            expect(retired[0], 200)
+            expect(call("recover", wire, operator), (409, b"FENCED"))
+            expect(call("archive", archive_wire, operator), (409, b"FENCED"))
+            with _hold_fixture_lock(target, """
+                LOCK TABLE nd_management_audit IN EXCLUSIVE MODE; SELECT pg_backend_pid();
+            """.strip(), "archived target audit import") as waiting:
+                with unread_post(destination, "/serial/move-activate", plan, operator):
+                    waiting(1)
+                    kill(standby)
+            expect(target("SELECT phase FROM ns_serial_saga_cutover FOR UPDATE;"), "STANDBY")
+            expect(target(audit_sql), "")
+            expect(target(archived_sql), "")
+            expect(target("SELECT count(*) FROM ns_saga_start;"), "0")
+            expect(call("move-freeze", plan, operator), retired)
+            _, port = boot(target_uri, target_endpoint)
+            expect(call("move-activate", plan.replace("move-archived", "other-plan"), operator), (409, b"FENCED"))
+            activated = call("move-activate", plan, operator)
+            expect(activated[0], 200)
+            expect(call("move-activation", plan, operator), activated)
+            expect(call("start", start_wire), first)
+            expect(call("recover-status", wire, operator), (200, body))
+            expect(call("recover", wire, operator), (200, body))
+            expect(call("archive-status", archive_wire, operator), (200, archived_receipt))
+            expect(call("archive", archive_wire, operator), (200, archived_receipt))
+            expect(call("archive-status", racing_archive, operator), refused)
+            expect(call("archive-status", changed, operator), decision)
+            expect(call("result", json.dumps(capture)), (200, b"DUPLICATE"))
+            expect(call("tick"), (200, b"IDLE"))
+            for identity, command_id in ((receipt, "refund-recovery"),
+                                         (json.loads(archived_receipt)["receiptId"], "archive-first")):
+                lookup = json.dumps(dict(plan=json.loads(plan), receiptId=identity))
+                expect(call("management-audit", lookup, operator), (200, f"{identity}|{command_id}|APPLIED".encode()))
+            expect(target("SELECT receipt_id,evidence_id FROM ns_serial_saga_recovery_evidence;"), f"{receipt}|proof-01")
+            for store in (target, coordinator):
+                expect((store(audit_sql), store(archived_sql)), before)
+            expect(traffic, seen)
+            print("DC-28/DC-39 archived migration PASS: interrupted audit import rolls back; original evidence and keys resume")
             print("Serial Saga evidence recovery PASS: unauthorized and stale denied; original receipt and audit survive lost reply and restart")
         else:
             print("Serial Saga HTTP PASS: stable start, restart query-only recovery, reverse refund order and late-result fencing")

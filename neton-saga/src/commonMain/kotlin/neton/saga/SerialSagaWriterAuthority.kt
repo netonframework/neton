@@ -127,6 +127,9 @@ internal class SerialSagaWriterDb(
             check(commandScope == null)
             execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED, READ ONLY")
             limitSerialSagaWaits()
+        } else if (commandScope != null) {
+            // DurableCommands enters its transaction body only after this writer fence.
+            limitSerialSagaWaits(5000, 8000)
         }
         val installed = try {
             serialSagaScopeLock(scope, exclusive = false, tryShared = receiptRead)
