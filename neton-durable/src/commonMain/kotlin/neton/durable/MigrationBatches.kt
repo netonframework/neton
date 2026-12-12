@@ -1,5 +1,7 @@
 package neton.durable
 
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import neton.database.api.DbContext
@@ -48,9 +50,11 @@ data class MigrationCutoverPlan(
 data class MigrationRetirementReceipt(val plan: MigrationCutoverPlan, val receiptId: String, val outboxManifest: String? = null)
 
 @Serializable
+@OptIn(ExperimentalSerializationApi::class)
 data class MigrationActivationReceipt(
     val plan: MigrationCutoverPlan, val retirementId: String, val receiptId: String,
     val manifestVersion: Long, val manifestDigest: String,
+    @EncodeDefault(EncodeDefault.Mode.NEVER) val activationGroup: String? = null,
 )
 
 class MigrationBatchConflict : IllegalStateException("Migration batch conflicts with its committed identity or current checkpoint")
@@ -511,6 +515,23 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
         return activationReceipt(plan, version, digest, db.cutover(plan))
     }
 
+    /** Read committed group evidence from the pinned target. [expectedActivationGroup] is the canonical group digest. */
+    suspend fun activation(plan: MigrationCutoverPlan, version: Long, digest: String,
+        expectedActivationGroup: String): MigrationActivationReceipt? {
+        check(!db.inTransaction())
+        requirePlan(plan, resource == plan.targetResource)
+        require(version >= 0 && hash(digest) && hash(expectedActivationGroup))
+        // One snapshot binds the target, committed receipt, and the persisted activation requirement.
+        val row = db.cutover(plan, includeGroupedEvidence = true)
+        val group = row.stringOrNull("activation_group")?.takeIf { it == expectedActivationGroup } ?: return null
+        val receipt = activationReceipt(plan, version, digest, row) ?: return null
+        val profile = row.stringOrNull("closed_external_profile_digest")
+        if (row.stringOrNull("activation_payload_profile") != profile || (profile != null && (
+                row.longOrNull("grouped_manifest_version") != version ||
+                    row.stringOrNull("grouped_manifest_digest") != digest))) return null
+        return receipt.copy(activationGroup = group)
+    }
+
     /**
      * Activate only from the preconfigured trusted source's committed retirement lookup. The first activation
      * checks current verification and runs [admit] for bounded local readiness checks/writes (no external I/O).
@@ -615,14 +636,19 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
         }
     }
 
-    private suspend fun DbContext.cutover(plan: MigrationCutoverPlan): Row {
+    private suspend fun DbContext.cutover(plan: MigrationCutoverPlan, includeGroupedEvidence: Boolean = false): Row {
+        val groupedEvidence = if (includeGroupedEvidence) """
+            ,to_jsonb(p)->>'grouped_manifest_version' AS grouped_manifest_version,
+            to_jsonb(p)->>'grouped_manifest_digest' AS grouped_manifest_digest,
+            to_jsonb(a)->>'closed_external_profile_digest' AS activation_payload_profile
+        """.trimIndent() else ""
         val row = fetchAll("""
             SELECT c.plan_digest,c.phase,p.source_resource,p.source_epoch,p.target_resource,p.target_epoch,
                 p.target_incarnation::text AS target_incarnation,p.source_snapshot_digest,p.outbox_managed,p.activation_group,
                 to_jsonb(p)->>'closed_external_profile_digest' AS closed_external_profile_digest,
                 to_jsonb(p)->>'closed_external_group_roster_digest' AS closed_external_group_roster_digest,
                 r.receipt_id::text AS retirement,r.outbox_manifest,a.receipt_id::text AS activation,a.retirement_id::text AS activation_proof,
-                a.manifest_version AS activation_version,a.manifest_digest AS activation_digest
+                a.manifest_version AS activation_version,a.manifest_digest AS activation_digest$groupedEvidence
             FROM nd_migration_control c JOIN nd_migration_cutover p USING (resource_id,migration_id)
             LEFT JOIN nd_migration_retirement r USING (resource_id,migration_id)
             LEFT JOIN nd_migration_activation a USING (resource_id,migration_id)

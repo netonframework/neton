@@ -35,7 +35,7 @@ internal class ExternalPayloadMigrationFixture(private val db: DbContext, privat
     private val target = PayloadCatalog(db, "migration-target")
     private val batches = MigrationBatches(db, "target")
     private val origin = MigrationBatches(sourceDb, "origin")
-    private val peerPlan = MigrationCutoverPlan("peer", "1".repeat(64), "peer-origin", 1, "peer-target",
+    private val peerPlan = MigrationCutoverPlan("plan", "1".repeat(64), "peer-origin", 1, "peer-target",
         "75aca00b-36bc-4628-9a35-e828d889bebf", 2, "2".repeat(64))
     private val peerOrigin = MigrationBatches(sourceDb, peerPlan.sourceResource)
     private val peerTarget = MigrationBatches(db, peerPlan.targetResource)
@@ -189,8 +189,9 @@ internal class ExternalPayloadMigrationFixture(private val db: DbContext, privat
         val authority = MigrationAuthority("plan", member.plan.planDigest, fields[1])
         val actual = member.copy(manifestDigest = fields[2])
         val owned = cutover(actual)
-        fun group(other: MigrationCutoverPlan = peerPlan) = MultiResourceMigration(db,
-            listOf(actual, MigrationGroupMember(other, 0, other.sourceSnapshotDigest)))
+        fun peer(other: MigrationCutoverPlan = peerPlan) =
+            MigrationGroupMember(other, 0, other.sourceSnapshotDigest)
+        fun group(other: MigrationCutoverPlan = peerPlan) = MultiResourceMigration(db, listOf(actual, peer(other)))
         suspend fun groupBarrier() = group().authorize {
             if (it == peerPlan) peerOrigin.retirement(it) else origin.retirement(it)
         } ?: throw MigrationPayloadCopyRejectedForFixture()
@@ -204,6 +205,12 @@ internal class ExternalPayloadMigrationFixture(private val db: DbContext, privat
             }
             "joint-retire-peer" -> peerOrigin.retire(
                 MigrationAuthority(peerPlan.migration, peerPlan.planDigest, fields[1]), peerPlan, peerTarget::reservation).receiptId
+            "joint-peer-member" -> Json.encodeToString(peer())
+            "joint-peer-activation" -> Json.encodeToString(
+                peerTarget.activation(peerPlan, 0, peerPlan.sourceSnapshotDigest, group().groupDigest())
+                    ?: throw MigrationPayloadCopyRejectedForFixture())
+            "joint-peer-activate" -> peerTarget.activateGrouped(
+                MigrationAuthority(peerPlan.migration, peerPlan.planDigest, "peer-controller"), peer(), groupBarrier()) {}.receiptId
             "joint-profile" -> when {
                 fields[1] == "profile" && closedActivation -> owned.closedExternalOwnerProfileDigest("migration-target")
                 fields[1] == "profile" -> owned.ownerProfileDigest("migration-target")
@@ -212,6 +219,8 @@ internal class ExternalPayloadMigrationFixture(private val db: DbContext, privat
             }
             "joint-activation" -> Json.encodeToString(batches.activation(actual.plan, actual.manifestVersion, actual.manifestDigest)
                 ?: throw MigrationPayloadCopyRejectedForFixture())
+            "joint-group-activation" -> Json.encodeToString(batches.activation(actual.plan, actual.manifestVersion,
+                actual.manifestDigest, group().groupDigest()) ?: throw MigrationPayloadCopyRejectedForFixture())
             "joint-generic" -> batches.activate(authority, actual.plan, actual.manifestVersion, actual.manifestDigest,
                 origin::retirement) { error("Generic activation bypassed the owned payload profile") }.receiptId
             "joint-group-generic" -> batches.activateGrouped(authority, actual, groupBarrier()) {

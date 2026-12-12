@@ -34,9 +34,10 @@ def install(sql):
 
 def run(binary, manual=False, migrate=False, takeover=False, automatic=False, claim_expiry=False, capacity_pressure=False,
         capacity_expiry=False, result_race=None, backup=False, interruption=None, dependencies=(), timer_dependency=None,
-        late_drain=None, version_rollout=False, compensation_query_reserve=False):
+        late_drain=None, version_rollout=False, compensation_query_reserve=False, dependency_group=None):
     assert not dependencies or migrate
     assert not timer_dependency or dependencies
+    assert not dependency_group or len(dependencies) >= 2
     assert not late_drain or (migrate and not dependencies)
     assert late_drain in (None, "evidence-first", "freeze-first", "attention-evidence", "attention-freeze-first",
                           "exhausted-evidence", "exhausted-freeze-first")
@@ -55,6 +56,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
         if members:
             target_endpoint["resource"] = "saga-target"
         dependency_reads = []
+        change_group_once = False
         control_reads = Counter()
         hold_retirement, retirement_ready, release_retirement = (threading.Event() for _ in range(3))
         control = {}
@@ -67,6 +69,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                     pass
 
                 def do_POST(self):
+                    nonlocal change_group_once
                     expect(self.headers["Authorization"], "Bearer " + operator)
                     control_reads[self.path] += 1
                     wire = self.rfile.read(int(self.headers["Content-Length"]))
@@ -74,6 +77,12 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                         candidate = json.loads(wire)
                         member, lookup, _ = next(item for item in members if item[0] == candidate)
                         status, reply = lookup(wire)
+                        if change_group_once and candidate == members[-1][0] and status == 200:
+                            evidence = json.loads(reply)
+                            expect(evidence["activationGroup"], dependency_group)
+                            evidence["activationGroup"] = "0" * 64
+                            reply = json.dumps(evidence).encode()
+                            change_group_once = False
                         dependency_reads.append((member["plan"]["sourceResource"], status))
                     elif self.path == "/serial/move-timer-dependency" and timer_dependency:
                         expect(json.loads(wire), timer_dependency[0])
@@ -868,6 +877,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                                "source": source_endpoint, "target": target_endpoint, "legacyCommandScopes": ["checkout"],
                                "capacityPool": "serial-fixture",
                                **({"dependencies": [member for member, _, _ in members]} if members else {}),
+                               **({"dependencyGroup": dependency_group} if dependency_group else {}),
                                **({"timerDependencies": [timer_dependency[0]]} if timer_dependency else {})})
             target_proc, target_port = boot(target_uri, target_endpoint)
             expect(call("move-prepare", plan, operator), (200, b"PREPARED"))
@@ -1003,11 +1013,12 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 expect(dependency_reads, [(members[0][0]["plan"]["sourceResource"], 409)])
                 expect(target("SELECT phase FROM ns_serial_saga_cutover;"), "STANDBY")
                 expect(target("SELECT count(*) FROM ns_serial_saga_pending_capacity;"), "0")
-                expect(request(target_port, activate, json.dumps(dict(json.loads(plan), dependencies=[])), operator),
-                       (409, b"FENCED"))
+                reduced = dict(json.loads(plan), dependencies=[])
+                reduced.pop("dependencyGroup", None)
+                expect(request(target_port, activate, json.dumps(reduced), operator), (409, b"FENCED"))
                 for index, (member, _, open_target) in enumerate(members):
                     open_target()
-                    if index == 0:
+                    if index == 0 and not dependency_group:
                         # The first target deliberately returns a different manifest on its first read.
                         expect(request(target_port, activate, plan, operator), (409, b"FENCED"))
                         expect(dependency_reads[-1], (member["plan"]["sourceResource"], 200))
@@ -1021,8 +1032,15 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                         expect(request(target_port, "/serial/start", start_wire, token), (409, b"FENCED"))
                         reads = len(dependency_reads)
                         reduced = dict(json.loads(plan), dependencies=[entry[0] for entry in members[:index + 1]])
+                        reduced.pop("dependencyGroup", None)
                         expect(request(target_port, activate, json.dumps(reduced), operator), (409, b"FENCED"))
                         expect(len(dependency_reads), reads)
+                if dependency_group:
+                    change_group_once = True
+                    expect(request(target_port, activate, plan, operator), (409, b"FENCED"))
+                    assert not change_group_once, "the mismatched group receipt was never delivered"
+                    expect(target("SELECT phase FROM ns_serial_saga_cutover;"), "STANDBY")
+                    expect(target(pending), "")
                 if timer_dependency:
                     expect(request(target_port, activate, plan, operator), (409, b"FENCED"))
                     expect(dependency_reads[-1][0], timer_dependency[0]["source"])
@@ -1084,6 +1102,9 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 saved = json.loads(target("SELECT dependency_evidence FROM ns_serial_saga_cutover;"))
                 expect(saved, json.loads(receipt)["dependencyEvidence"])
                 expect(saved, [json.loads(lookup(json.dumps(member))[1]) for member, lookup, _ in members])
+                if dependency_group:
+                    expect([receipt["activationGroup"] for receipt in saved], [dependency_group] * len(members))
+                    print("DC-39/DC-41 shared Saga dependency group PASS: coordinator opens last under the original group and audits each receipt")
                 expect(call("move-activation", plan, operator), (status, receipt))
                 if timer_dependency:
                     saved_timers = json.loads(target("SELECT timer_dependency_evidence FROM ns_serial_saga_cutover;"))

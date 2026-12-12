@@ -1,12 +1,15 @@
 package neton.saga
 
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import neton.database.api.DbContext
 import neton.database.sql.PostgresDialect
 import neton.durable.MigrationActivationReceipt
 import neton.durable.MigrationGroupMember
+import neton.durable.MultiResourceMigration
 import neton.durable.TimerActivationReceipt
 import neton.durable.TimerMove
 
@@ -16,6 +19,7 @@ data class SerialSagaMigrationEndpoint(val resource: String, val incarnation: St
 }
 
 @Serializable
+@OptIn(ExperimentalSerializationApi::class)
 data class SerialSagaMigrationPlan(
     val migrationId: String,
     val scope: SagaStartScope,
@@ -26,6 +30,7 @@ data class SerialSagaMigrationPlan(
     val capacityPool: String? = null,
     val dependencies: List<MigrationGroupMember> = emptyList(),
     val timerDependencies: List<TimerMove> = emptyList(),
+    @EncodeDefault(EncodeDefault.Mode.NEVER) val dependencyGroup: String? = null,
 ) {
     init {
         require(serialKey(migrationId) && source.resource != target.resource && source.epoch < target.epoch)
@@ -39,6 +44,7 @@ data class SerialSagaMigrationPlan(
         require(dependencies == dependencies.sortedBy { it.plan.sourceResource })
         require(timerDependencies == timerDependencies.sortedBy { it.source } &&
             timerDependencies.all { it.id == migrationId && serialKey(it.scope) })
+        require(dependencyGroup == null || (dependencies.size >= 2 && dependencyGroup.matches(Regex("[0-9a-f]{64}"))))
         require(dependencies.all {
             it.plan.migration == migrationId && it.plan.sourceEpoch >= 0 &&
                 it.plan.sourceEpoch < it.plan.targetEpoch && it.manifestVersion >= 0 &&
@@ -156,6 +162,8 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
         trustedTimerActivation: suspend (TimerMove) -> TimerActivationReceipt?): SerialSagaActivation? {
         activation(plan)?.let { return it }
         val standby = reservation(plan) ?: return activation(plan)
+        val dependencies = plan.dependencies.toList()
+        if (!matchesDependencyGroup(plan, dependencies)) return null
         val proof = withTimeoutOrNull(8_000) { trustedRetirement(plan) } ?: return activation(plan)
         if (proof.plan != plan || !uuid.matches(proof.receiptId) || !hash.matches(proof.digest) ||
             proof.snapshot.length > MAX_BYTES || proof.snapshot.encodeToByteArray().size > MAX_BYTES ||
@@ -163,11 +171,9 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
         val (evidence, timerEvidence) = withTimeoutOrNull(8_000) {
             val receiptIds = mutableSetOf(proof.receiptId)
             val matched = mutableListOf<MigrationActivationReceipt>()
-            for (member in plan.dependencies) {
+            for (member in dependencies) {
                 val dependency = trustedActivation(member) ?: return@withTimeoutOrNull null
-                if (dependency.plan != member.plan || dependency.manifestVersion != member.manifestVersion ||
-                    dependency.manifestDigest != member.manifestDigest || !uuid.matches(dependency.receiptId) ||
-                    !uuid.matches(dependency.retirementId) || !receiptIds.add(dependency.receiptId) ||
+                if (!matchesDependency(member, dependency, plan.dependencyGroup) || !receiptIds.add(dependency.receiptId) ||
                     !receiptIds.add(dependency.retirementId)) {
                     return@withTimeoutOrNull null
                 }
@@ -243,19 +249,35 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
         }
     }
 
+    private suspend fun matchesDependencyGroup(plan: SerialSagaMigrationPlan, dependencies: List<MigrationGroupMember>): Boolean {
+        val group = plan.dependencyGroup ?: return true
+        return MultiResourceMigration(db, dependencies).groupDigest() == group
+    }
+
+    private fun matchesDependency(member: MigrationGroupMember, evidence: MigrationActivationReceipt, group: String?): Boolean =
+        evidence.plan == member.plan && evidence.manifestVersion == member.manifestVersion &&
+            evidence.manifestDigest == member.manifestDigest && uuid.matches(evidence.receiptId) &&
+            uuid.matches(evidence.retirementId) && (group == null || evidence.activationGroup == group)
+
     private suspend fun pin(plan: SerialSagaMigrationPlan, expected: SerialSagaMigrationEndpoint,
-        initial: String, committed: String): Boolean = maintenance(plan, expected) {
-        val row = serialSagaCutover(plan.scope)
-        if (row != null) return@maintenance row.string("plan") == canonical(plan) &&
-            row.long("writer_epoch") == endpoint.epoch && (row.string("phase") == committed ||
-                (initial == "SOURCE" && row.string("phase") == "DRAINING") ||
-                (row.string("phase") == initial && row.boolean("retention_enabled") == retentionInstalled()))
-        if (initial == "STANDBY" && !emptyTarget(plan)) return@maintenance false
-        execute("""
-            INSERT INTO ns_serial_saga_cutover(namespace,tenant,caller_scope,plan,writer_epoch,phase,retention_enabled)
-            VALUES(:ns,:tenant,:caller,:plan,:epoch,:phase,:retention)
-        """.trimIndent(), plan.scope.serialArgs + mapOf("plan" to canonical(plan), "epoch" to endpoint.epoch,
-            "phase" to initial, "retention" to retentionInstalled())) == 1L
+        initial: String, committed: String): Boolean {
+        if (plan.dependencyGroup != null) {
+            boundary(expected)
+            if (!matchesDependencyGroup(plan, plan.dependencies)) return false
+        }
+        return maintenance(plan, expected) {
+            val row = serialSagaCutover(plan.scope)
+            if (row != null) return@maintenance row.string("plan") == canonical(plan) &&
+                row.long("writer_epoch") == endpoint.epoch && (row.string("phase") == committed ||
+                    (initial == "SOURCE" && row.string("phase") == "DRAINING") ||
+                    (row.string("phase") == initial && row.boolean("retention_enabled") == retentionInstalled()))
+            if (initial == "STANDBY" && !emptyTarget(plan)) return@maintenance false
+            execute("""
+                INSERT INTO ns_serial_saga_cutover(namespace,tenant,caller_scope,plan,writer_epoch,phase,retention_enabled)
+                VALUES(:ns,:tenant,:caller,:plan,:epoch,:phase,:retention)
+            """.trimIndent(), plan.scope.serialArgs + mapOf("plan" to canonical(plan), "epoch" to endpoint.epoch,
+                "phase" to initial, "retention" to retentionInstalled())) == 1L
+        }
     }
 
     private suspend fun DbContext.reserved(plan: SerialSagaMigrationPlan): SerialSagaReservation? {
@@ -288,6 +310,10 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
         .singleOrNull()?.let {
             val evidence = it.stringOrNull("evidence")?.let { raw -> Json.decodeFromString<List<MigrationActivationReceipt>>(raw) }
                 .orEmpty()
+            if (plan.dependencyGroup != null) check(evidence.size == plan.dependencies.size &&
+                plan.dependencies.zip(evidence).all { (member, receipt) -> matchesDependency(member, receipt, plan.dependencyGroup) }) {
+                "Grouped Serial Saga activation is missing its committed dependency evidence"
+            }
             val timerEvidence = it.stringOrNull("timer_evidence")
                 ?.let { raw -> Json.decodeFromString<List<TimerActivationReceipt>>(raw) }.orEmpty()
             SerialSagaActivation(plan, it.string("receipt"), it.string("source_receipt"), it.string("digest"), evidence, timerEvidence)

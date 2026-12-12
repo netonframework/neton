@@ -1067,7 +1067,8 @@ def run_closed_external_drain(binary):
         print("DC-51 closed external drain PASS: direct and broker closure, held MinIO verification, restart and no post-cut I/O")
 
 
-def run_closed_external_activation(binary, *, stale, grouped=False):
+def run_closed_external_activation(binary, *, stale, grouped=False, live_saga=False):
+    assert not live_saga or (grouped and not stale)
     with ExitStack() as stack:
         work = Path(stack.enter_context(TemporaryDirectory()))
         origin_dir, target_dir = work / "origin", work / "target"
@@ -1285,11 +1286,11 @@ def run_closed_external_activation(binary, *, stale, grouped=False):
             peer = """
                 INSERT INTO nd_migration_control(resource_id,migration_id,plan_digest,controller_token,controller_until,
                     phase,verified_version,verified_digest)
-                VALUES (:'resource','peer',repeat('1',64),'peer-controller',clock_timestamp()+interval '1 hour',
+                VALUES (:'resource','plan',repeat('1',64),'peer-controller',clock_timestamp()+interval '1 hour',
                     'FROZEN',0,repeat('2',64));
                 INSERT INTO nd_migration_cutover(resource_id,migration_id,source_resource,source_epoch,target_resource,
                     target_incarnation,target_epoch,source_snapshot_digest,activation_group)
-                VALUES (:'resource','peer','peer-origin',1,'peer-target','75aca00b-36bc-4628-9a35-e828d889bebf',
+                VALUES (:'resource','plan','peer-origin',1,'peer-target','75aca00b-36bc-4628-9a35-e828d889bebf',
                     2,repeat('2',64),NULLIF(:'group',''));
             """
             origin(peer, resource="peer-origin", group="")
@@ -1369,17 +1370,36 @@ def run_closed_external_activation(binary, *, stale, grouped=False):
             print("DC-51 joined closed external stale copy PASS: detached and collected source cannot activate under valid local seal and write fence")
             return
 
-        with unread_post(port, endpoint(activate_op), activation, auth):
-            committed = wait_for(lambda: destination("SELECT receipt_id FROM nd_migration_activation;"),
-                                 bool, "joined owned activation committed before closing its HTTP response")
-            kill(proc)
+        def activate_payload():
+            nonlocal port, proc
+            with unread_post(port, endpoint(activate_op), activation, auth):
+                committed = wait_for(lambda: destination(
+                    "SELECT receipt_id FROM nd_migration_activation WHERE resource_id='target';"),
+                    bool, "joined owned activation committed before closing its HTTP response")
+                kill(proc)
+            proc, port = boot()
+            return committed
+
+        if live_saga:
+            from serial_saga_runtime import run as serial_saga
+            payload_member = expected_proof["second"]
+            peer_member = json.loads(ok(endpoint("peer-member"), activation))
+            serial_saga(binary, migrate=True, dependency_group=group_digest, dependencies=(
+                (payload_member, lambda _: call(endpoint("group-activation"), activation), activate_payload),
+                (peer_member, lambda _: call(endpoint("peer-activation"), activation),
+                    lambda: ok(endpoint("peer-activate"), activation)),
+            ))
+            committed = destination("SELECT receipt_id FROM nd_migration_activation WHERE resource_id='target';")
+            expect(destination("SELECT phase FROM nd_migration_control WHERE resource_id='peer-target';"), "ACTIVATED")
+        else:
+            committed = activate_payload()
         expect(decisions, [(expected_proof, False), (expected_proof, True)])
         expect((source_wire, target_wire), before_activation)
         deployment_fenced = False  # Replay must not consult the verifier or copy again.
-        proc, port = boot()
         expect(ok(endpoint(activate_op), activation), committed)
         if grouped:
-            expect(destination("SELECT closed_external_profile_digest FROM nd_migration_activation;"), profile)
+            expect(destination("SELECT closed_external_profile_digest FROM nd_migration_activation WHERE resource_id='target';"),
+                   profile)
         else:
             expect(ok(endpoint("activate-rollback"), activation), committed)
         receipt = json.loads(ok(endpoint("activation"), activation))
@@ -1429,9 +1449,12 @@ if __name__ == "__main__":
     mode.add_argument("--closed-drain-only", action="store_true")
     mode.add_argument("--closed-activation-only", action="store_true")
     mode.add_argument("--grouped-closed-activation-only", action="store_true")
+    mode.add_argument("--grouped-closed-saga-only", action="store_true")
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
-    if args.grouped_closed_activation_only:
+    if args.grouped_closed_saga_only:
+        run_closed_external_activation(binary, stale=False, grouped=True, live_saga=True)
+    elif args.grouped_closed_activation_only:
         run_closed_external_activation(binary, stale=False, grouped=True)
     elif args.closed_activation_only:
         run_closed_activations(binary)
@@ -1446,4 +1469,4 @@ if __name__ == "__main__":
         run_external_evidence(binary)
         run_closed_external_drain(binary)
         run_closed_activations(binary)
-        run_closed_external_activation(binary, stale=False, grouped=True)
+        run_closed_external_activation(binary, stale=False, grouped=True, live_saga=True)
