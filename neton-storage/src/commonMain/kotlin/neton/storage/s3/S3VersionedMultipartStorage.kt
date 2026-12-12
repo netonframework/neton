@@ -10,6 +10,15 @@ sealed interface S3MultipartVersionLookup {
     data object ScanIncomplete : S3MultipartVersionLookup
 }
 
+sealed interface S3MultipartUploadLookup {
+    data object NoMatch : S3MultipartUploadLookup
+    data class Unique(val uploadId: String) : S3MultipartUploadLookup
+    data object Multiple : S3MultipartUploadLookup
+    data object Incomplete : S3MultipartUploadLookup
+}
+
+enum class S3MultipartUploadAbsence { CONFIRMED_ABSENT, PRESENT, INCONCLUSIVE }
+
 /**
  * Opt-in multipart capability for a private, versioned MinIO namespace. Use a one-shot client
  * with no internal retries or redirects. Only the broker may initiate, complete or copy objects
@@ -31,4 +40,18 @@ interface S3VersionedMultipartStorage : S3MultipartStorage, VersionedStorageOper
      * is an observation, not proof that a late completion cannot still publish an object.
      */
     suspend fun findMultipartVersion(path: String, nonce: String, maxCandidates: Int = 32): S3MultipartVersionLookup
+
+    /**
+     * Scan one authenticated page (1..100 rows) for the exact catalog key, not other keys sharing its prefix.
+     * A truncated or unrecognizable page is incomplete. No result proves that a writer has drained.
+     */
+    suspend fun findMultipartUpload(path: String, maxUploads: Int = 32): S3MultipartUploadLookup =
+        S3MultipartUploadLookup.Incomplete
+
+    /**
+     * List parts of the exact upload. Only a matching MinIO NoSuchUpload proves the session absent;
+     * it does not distinguish abort from completion or prove the original worker is quiescent.
+     */
+    suspend fun probeMultipartUploadAbsence(path: String, uploadId: String): S3MultipartUploadAbsence =
+        S3MultipartUploadAbsence.INCONCLUSIVE
 }

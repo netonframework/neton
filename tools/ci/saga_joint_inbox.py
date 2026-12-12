@@ -136,7 +136,14 @@ def prepare_inbox(stack, binary, migration_id):
     expect(lookup(activation_wire), (404, b"NOT_FOUND"))
 
     def activate():
+        # The prepare process is gone. Exercise takeover instead of racing its wall-clock lease.
+        for sql in (source_sql, target_sql):
+            sql("UPDATE nd_migration_control SET controller_until=clock_timestamp() "
+                "WHERE migration_id=:'migration' AND phase='FROZEN';", migration=migration_id)
         cutover("activate")
+        for sql, old_token in ((source_sql, "source-controller"), (target_sql, "target-controller")):
+            expect(sql("SELECT controller_token <> :'token' FROM nd_migration_control "
+                       "WHERE migration_id=:'migration';", migration=migration_id, token=old_token), "t")
 
     def verify():
         status, raw = lookup(activation_wire)

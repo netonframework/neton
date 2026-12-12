@@ -34,8 +34,26 @@ internal suspend fun resultInboxCutover(source: DbContext, target: DbContext, ac
     val to = InboxMigration(target, move.targetResource, move.targetEpoch, incarnation)
     val plan = from.freeze(move, "source-controller", 120_000)
     to.reserve(plan, "target-controller", 120_000)
-    val sourceOwner = MigrationAuthority(move.migration, plan.cutover.planDigest, "source-controller")
-    val targetOwner = sourceOwner.copy(controllerToken = "target-controller")
+    suspend fun controller(db: DbContext, resource: String, originalToken: String): MigrationAuthority {
+        val original = MigrationAuthority(move.migration, plan.cutover.planDigest, originalToken)
+        if (!activate) return original
+        val current = db.fetchAll("""
+            SELECT controller_token,phase,controller_until>clock_timestamp() AS live
+            FROM nd_migration_control WHERE resource_id=:resource AND migration_id=:migration AND plan_digest=:digest
+        """.trimIndent(), mapOf("resource" to resource, "migration" to move.migration,
+            "digest" to plan.cutover.planDigest)).single()
+        val authority = original.copy(controllerToken = current.string("controller_token"))
+        if (current.string("phase") != "FROZEN") return authority
+        val batches = MigrationBatches(db, resource)
+        return if (current.boolean("live")) {
+            batches.renewController(authority, 120_000)
+            authority
+        } else {
+            batches.takeover(authority, 120_000)
+        }
+    }
+    val sourceOwner = controller(source, move.sourceResource, "source-controller")
+    val targetOwner = controller(target, move.targetResource, "target-controller")
     val page = checkNotNull(from.exportPage(plan, 0, 1))
     check(page.rowCount == 1 && "\"result_delivery\"" in page.rows && from.exportPage(plan, 1, 1) == null)
     val batch = MigrationBatch("result-page", page.digest, 0, 0, 1)

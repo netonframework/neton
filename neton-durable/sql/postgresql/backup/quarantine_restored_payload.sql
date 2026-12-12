@@ -24,7 +24,8 @@ DO $$
 DECLARE relation text;
 BEGIN
     FOREACH relation IN ARRAY ARRAY['nd_payload','nd_payload_ref','nd_payload_reader','nd_payload_external_probe',
-        'nd_payload_io_drain','nd_payload_migration_quiescence','nd_payload_version_delete','nd_migration_control',
+        'nd_payload_io_drain','nd_payload_migration_quiescence','nd_payload_version_delete','nd_payload_multipart_lifecycle_proof',
+        'nd_migration_control',
         'nd_migration_batch','nd_migration_batch_payload','nd_migration_mapping',
         'nd_migration_cutover','nd_migration_retirement','nd_migration_activation',
         'nd_frozen_version_source','nd_frozen_version_inventory','nd_frozen_version_retirement',

@@ -285,7 +285,7 @@ internal class S3StorageOperator(
         val response = multipartRequest(HttpClientMethod.Post, path, "uploads=", ByteArray(0),
             versioned = nonce != null, nonce = nonce)
         val result = multipartResult(response, "InitiateMultipartUploadResult", path)
-        return xmlField(result, "UploadId").takeIf(MINIO_UPLOAD_ID::matches)
+        return xmlField(result, "UploadId").takeIf(minioUploadId::matches)
             ?: throw StorageException("Unsupported MinIO multipart upload ID")
     }
 
@@ -352,6 +352,50 @@ internal class S3StorageOperator(
         }
     }
 
+    override suspend fun findMultipartUpload(path: String, maxUploads: Int): S3MultipartUploadLookup {
+        require(MULTIPART_KEY.matches(path)) { "Multipart requires a catalog UUID key" }
+        require(maxUploads in 1..100)
+        val base = S3Utils.buildS3BaseUrl(endpoint, bucket, pathStyle).let { if (pathStyle) it else "$it/" }
+        val request = multipartSignedRequest(HttpClientMethod.Get, "$base?max-uploads=$maxUploads&prefix=$path&uploads=")
+        return try {
+            withTimeoutOrNull(MULTIPART_LOOKUP_TIMEOUT_MS) {
+                multipartUploads(boundedMultipartResponse(request, MULTIPART_LIST_MAX_BYTES).body, bucket, path, maxUploads)
+            } ?: S3MultipartUploadLookup.Incomplete
+        } catch (_: StorageException) {
+            S3MultipartUploadLookup.Incomplete
+        }
+    }
+
+    override suspend fun probeMultipartUploadAbsence(path: String, uploadId: String): S3MultipartUploadAbsence {
+        require(MULTIPART_KEY.matches(path)) { "Multipart requires a catalog UUID key" }
+        val base = S3Utils.buildS3Url(endpoint, bucket, path, pathStyle)
+        val request = multipartSignedRequest(HttpClientMethod.Get, "$base?max-parts=1&${uploadQuery(uploadId)}")
+        return try {
+            val response = withTimeoutOrNull(MULTIPART_LOOKUP_TIMEOUT_MS) {
+                boundedMultipartResponse(request, MULTIPART_RECEIPT_MAX_BYTES, preserveHttpError = true)
+            }
+            if (response != null && hasExactMultipartUpload(response.body, bucket, path, uploadId))
+                S3MultipartUploadAbsence.PRESENT else S3MultipartUploadAbsence.INCONCLUSIVE
+        } catch (e: HttpClientException) {
+            val http = e.error as? HttpClientError.Http
+            if (http != null && provesMultipartUploadAbsence(http, path, uploadId))
+                S3MultipartUploadAbsence.CONFIRMED_ABSENT else S3MultipartUploadAbsence.INCONCLUSIVE
+        } catch (_: StorageException) {
+            S3MultipartUploadAbsence.INCONCLUSIVE
+        }
+    }
+
+    private fun provesMultipartUploadAbsence(error: HttpClientError.Http, path: String, uploadId: String): Boolean {
+        if (error.statusCode != 404 || !error.headers.hasNoDeleteMarker()) return false
+        val xml = error.body?.takeIf { it.length <= MULTIPART_RECEIPT_MAX_BYTES }?.trim()
+            ?.replaceFirst(XML_DECLARATION, "") ?: return false
+        val errorXml = S3_ERROR.matchEntire(xml)?.groupValues?.get(1) ?: return false
+        val fields = s3XmlChildren(errorXml) ?: return false
+        val ids = fields.texts("UploadId")
+        return fields.texts("Code") == listOf("NoSuchUpload") && fields.texts("BucketName") == listOf(bucket) &&
+            fields.texts("Key") == listOf(path) && (ids.isEmpty() || ids == listOf(uploadId))
+    }
+
     override suspend fun abortMultipart(path: String, uploadId: String) {
         val response = multipartRequest(HttpClientMethod.Delete, path, uploadQuery(uploadId), ByteArray(0))
         if (response.statusCode != 204) throw StorageException("No successful MinIO abort receipt")
@@ -371,7 +415,7 @@ internal class S3StorageOperator(
     }
 
     private fun uploadQuery(id: String): String {
-        require(MINIO_UPLOAD_ID.matches(id))
+        require(minioUploadId.matches(id))
         return "uploadId=$id"
     }
 
@@ -410,7 +454,8 @@ internal class S3StorageOperator(
             if (bytes.isEmpty()) null else HttpClientBody.Bytes(bytes, headers.getValue("Content-Type")))
     }
 
-    private suspend fun boundedMultipartResponse(request: HttpClientRequest, limit: Int): HttpClientResponse {
+    private suspend fun boundedMultipartResponse(request: HttpClientRequest, limit: Int,
+        preserveHttpError: Boolean = false): HttpClientResponse {
         val buffer = ByteArray(limit)
         var size = 0
         var headers: HttpHeaders? = null
@@ -436,7 +481,8 @@ internal class S3StorageOperator(
                     }
                 }
             }
-        } catch (_: HttpClientException) {
+        } catch (e: HttpClientException) {
+            if (preserveHttpError) throw e
             throw StorageException("MinIO multipart request failed or has an unknown outcome")
         }
         if (!ended) throw StorageException("Incomplete MinIO multipart response")
@@ -691,7 +737,6 @@ internal class S3StorageOperator(
         private val XML_DECLARATION = Regex("""^<\?xml[^?]*\?>\s*""")
         private val S3_ERROR = Regex("""<Error(?: xmlns="http://s3\.amazonaws\.com/doc/2006-03-01/")?>([\s\S]*)</Error>""")
         private val MULTIPART_KEY = Regex("[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
-        private val MINIO_UPLOAD_ID = Regex("[A-Za-z0-9_.-]{1,512}")
         private val MONTH_MAP = mapOf(
             "jan" to 1, "feb" to 2, "mar" to 3, "apr" to 4,
             "may" to 5, "jun" to 6, "jul" to 7, "aug" to 8,

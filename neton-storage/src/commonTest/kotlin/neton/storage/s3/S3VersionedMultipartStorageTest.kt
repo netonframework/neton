@@ -55,6 +55,72 @@ class S3VersionedMultipartStorageTest {
         }
 
     @Test
+    fun openUploadLookupSignsOneBoundedPageAndMatchesTheExactKey() = runTest {
+        val url = "$base?max-uploads=2&prefix=$objectPath&uploads="
+        fun upload(id: String, key: String = objectPath) = "<Upload><Key>$key</Key><UploadId>$id</UploadId></Upload>"
+        fun page(entries: String = "", truncated: Boolean = false) = """
+            <ListMultipartUploadsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+                <Bucket>bkt</Bucket><KeyMarker/><UploadIdMarker/><NextKeyMarker/><NextUploadIdMarker/>
+                <Prefix>$objectPath</Prefix><MaxUploads>2</MaxUploads><IsTruncated>$truncated</IsTruncated>$entries
+            </ListMultipartUploadsResult>
+        """.trimIndent()
+        suspend fun verify(expected: S3MultipartUploadLookup, body: String) {
+            val http = ScriptedHttpClient().onStream(HttpClientMethod.Get, url) { response(body) }
+            assertEquals(expected, operator(http).findMultipartUpload(objectPath, 2))
+            assertTrue(http.recorded.single().headers.get("Authorization").orEmpty().startsWith("AWS4-HMAC-SHA256"))
+        }
+        val suffix = upload("unrelated", "$objectPath-suffix")
+        val original = upload("original")
+        verify(S3MultipartUploadLookup.NoMatch, page(suffix))
+        verify(S3MultipartUploadLookup.Unique("original"), page(suffix + original))
+        verify(S3MultipartUploadLookup.Multiple, page(original + upload("another")))
+        verify(S3MultipartUploadLookup.Incomplete, page(original, truncated = true))
+        verify(S3MultipartUploadLookup.Incomplete, page(original + original))
+        verify(S3MultipartUploadLookup.Incomplete, page(suffix + original + upload("another")))
+        verify(S3MultipartUploadLookup.Incomplete, page(original).replace("<Bucket>bkt</Bucket>", "<Bucket>wrong</Bucket>"))
+        verify(S3MultipartUploadLookup.Incomplete, page(original).replace("<Prefix>$objectPath</Prefix>", "<Prefix/>"))
+        verify(S3MultipartUploadLookup.Incomplete, page(upload("broken", "different")))
+        verify(S3MultipartUploadLookup.Incomplete, page(upload("invalid/id")))
+        verify(S3MultipartUploadLookup.Incomplete, page() + "x".repeat(128 * 1024))
+        val stalled = ScriptedHttpClient().onStream(HttpClientMethod.Get, url) { awaitCancellation() }
+        assertEquals(S3MultipartUploadLookup.Incomplete, operator(stalled).findMultipartUpload(objectPath, 2))
+        assertEquals(1, stalled.recorded.size)
+    }
+
+    @Test
+    fun exactUploadProbeRequiresPositiveMinioEvidenceAndDoesNotRetry() = runTest {
+        val id = "exact-upload"
+        val url = "$objectUrl?max-parts=1&uploadId=$id"
+        val present = "<ListPartsResult><Bucket>bkt</Bucket><Key>$objectPath</Key><UploadId>$id</UploadId>" +
+            "<MaxParts>1</MaxParts><IsTruncated>true</IsTruncated><Part><PartNumber>1</PartNumber></Part></ListPartsResult>"
+        val http = ScriptedHttpClient().onStream(HttpClientMethod.Get, url) { response(present) }
+        assertEquals(S3MultipartUploadAbsence.PRESENT, operator(http).probeMultipartUploadAbsence(objectPath, id))
+        val wrong = ScriptedHttpClient().onStream(HttpClientMethod.Get, url) { response(present.replace(id, "other-id")) }
+        assertEquals(S3MultipartUploadAbsence.INCONCLUSIVE, operator(wrong).probeMultipartUploadAbsence(objectPath, id))
+        val identity = "<BucketName>bkt</BucketName><Key>$objectPath</Key>"
+        fun error(code: String, facts: String = identity) =
+            "<?xml version=\"1.0\"?><Error><Code>$code</Code>$facts</Error>"
+        suspend fun verify(expected: S3MultipartUploadAbsence, status: Int, body: String?) {
+            val client = ScriptedHttpClient().onStream(HttpClientMethod.Get, url) {
+                throw HttpClientException(HttpClientError.Http(status, "status", body))
+            }
+            assertEquals(expected, operator(client).probeMultipartUploadAbsence(objectPath, id))
+            assertTrue(client.recorded.single().headers.get("Authorization").orEmpty().startsWith("AWS4-HMAC-SHA256"))
+        }
+        verify(S3MultipartUploadAbsence.CONFIRMED_ABSENT, 404, error("NoSuchUpload"))
+        verify(S3MultipartUploadAbsence.CONFIRMED_ABSENT, 404, error("NoSuchUpload", "$identity<UploadId>$id</UploadId>"))
+        verify(S3MultipartUploadAbsence.INCONCLUSIVE, 404, null)
+        verify(S3MultipartUploadAbsence.INCONCLUSIVE, 404, error("NoSuchBucket"))
+        verify(S3MultipartUploadAbsence.INCONCLUSIVE, 404, error("NoSuchUpload", ""))
+        verify(S3MultipartUploadAbsence.INCONCLUSIVE, 404, error("NoSuchUpload", "$identity<UploadId>other</UploadId>"))
+        verify(S3MultipartUploadAbsence.INCONCLUSIVE, 404, error("NoSuchUpload", "$identity<Key>other</Key>"))
+        verify(S3MultipartUploadAbsence.INCONCLUSIVE, 404, error("NoSuchUpload", identity.replace("bkt", "other")))
+        verify(S3MultipartUploadAbsence.INCONCLUSIVE, 404, error("NoSuchUpload", identity.replace(objectPath, "other")))
+        verify(S3MultipartUploadAbsence.INCONCLUSIVE, 404, error("NoSuchUpload") + "x".repeat(16 * 1024))
+        verify(S3MultipartUploadAbsence.INCONCLUSIVE, 403, error("NoSuchUpload"))
+    }
+
+    @Test
     fun initiationSignsNonceAndCompletionReturnsTheVersionFromThatReply() = runTest {
         val completeUrl = "$objectUrl?uploadId=upload-id"
         val complete = "<CompleteMultipartUploadResult><Bucket>bkt</Bucket><Key>$objectPath</Key><ETag>&quot;abcd-1&quot;</ETag></CompleteMultipartUploadResult>"

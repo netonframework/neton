@@ -4,6 +4,8 @@ import neton.storage.StorageObjectVersion
 
 private val declaration = Regex("""^<\?xml[^?]*\?>\s*""")
 private val listRoot = Regex("""<ListVersionsResult(?: xmlns="http://s3\.amazonaws\.com/doc/2006-03-01/")?>([\s\S]*)</ListVersionsResult>""")
+private val uploadsRoot = Regex("""<ListMultipartUploadsResult(?: xmlns="http://s3\.amazonaws\.com/doc/2006-03-01/")?>([\s\S]*)</ListMultipartUploadsResult>""")
+private val partsRoot = Regex("""<ListPartsResult(?: xmlns="http://s3\.amazonaws\.com/doc/2006-03-01/")?>([\s\S]*)</ListPartsResult>""")
 private val tag = Regex("""</?([A-Za-z][A-Za-z0-9_-]*)\s*/?>""")
 private val entity = Regex("""&(#x[0-9a-fA-F]+|#[0-9]+|amp|quot|apos|lt|gt);""")
 
@@ -38,6 +40,54 @@ internal fun multipartVersionCandidates(xml: String, bucket: String, path: Strin
 }
 
 private val listingFields = setOf("Name", "Prefix", "EncodingType", "IsTruncated", "MaxKeys", "Version", "DeleteMarker")
+
+internal val minioUploadId = Regex("[A-Za-z0-9_.-]{1,512}")
+private val uploadMarkers = setOf("KeyMarker", "UploadIdMarker", "NextKeyMarker", "NextUploadIdMarker", "Delimiter")
+private val uploadFields = uploadMarkers + setOf("Bucket", "Prefix", "IsTruncated", "MaxUploads", "Upload")
+
+internal fun multipartUploads(xml: String, bucket: String, path: String, limit: Int): S3MultipartUploadLookup {
+    val incomplete = S3MultipartUploadLookup.Incomplete
+    val fields = xmlChildrenOf(xml, uploadsRoot) ?: return incomplete
+    if (fields.texts("Bucket") != listOf(bucket) || fields.texts("Prefix") != listOf(path) ||
+        fields.texts("MaxUploads") != listOf(limit.toString()) || fields.texts("IsTruncated") != listOf("false") ||
+        fields.any { (name, value) -> name !in uploadFields || (name in uploadMarkers && value.isNotEmpty()) })
+        return incomplete
+    val singletonNames = fields.map { it.first }.filterNot { it == "Upload" }
+    val uploads = fields.filter { it.first == "Upload" }
+    if (singletonNames.size != singletonNames.toSet().size || uploads.size > limit) return incomplete
+    val observed = mutableSetOf<Pair<String, String>>()
+    var exact = 0
+    var match: String? = null
+    for ((_, upload) in uploads) {
+        val entry = s3XmlChildren(upload) ?: return incomplete
+        val key = entry.texts("Key").singleOrNull()?.takeIf { it.startsWith(path) } ?: return incomplete
+        val id = entry.texts("UploadId").singleOrNull()?.takeIf(minioUploadId::matches) ?: return incomplete
+        if (!observed.add(key to id)) return incomplete
+        if (key == path) {
+            exact++
+            match = id
+        }
+    }
+    return when (exact) {
+        0 -> S3MultipartUploadLookup.NoMatch
+        1 -> S3MultipartUploadLookup.Unique(checkNotNull(match))
+        else -> S3MultipartUploadLookup.Multiple
+    }
+}
+
+internal fun hasExactMultipartUpload(xml: String, bucket: String, path: String, uploadId: String): Boolean {
+    val fields = xmlChildrenOf(xml, partsRoot) ?: return false
+    return fields.texts("Bucket") == listOf(bucket) && fields.texts("Key") == listOf(path) &&
+        fields.texts("UploadId") == listOf(uploadId) && fields.texts("MaxParts") == listOf("1") &&
+        fields.texts("IsTruncated").singleOrNull() in setOf("true", "false") &&
+        fields.count { it.first == "Part" } <= 1 && fields.none { it.first == "Error" }
+}
+
+private fun xmlChildrenOf(xml: String, root: Regex): List<Pair<String, String>>? =
+    root.matchEntire(xml.trim().replaceFirst(declaration, ""))?.groupValues?.get(1)?.let(::s3XmlChildren)
+
+internal fun List<Pair<String, String>>.texts(name: String): List<String?> =
+    filter { it.first == name }.map { decodeS3XmlText(it.second) }
 
 // Walk immediate children without silently skipping an entry with unsupported XML or invalid nesting.
 internal fun s3XmlChildren(xml: String): List<Pair<String, String>>? {

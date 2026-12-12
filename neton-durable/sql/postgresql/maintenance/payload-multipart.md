@@ -80,6 +80,26 @@ the original owner and handle to `verifiedVersion`, then use the catalog's
 owner-fenced `readVersion`. Collection removes and proves
 absence of the exact version; an aborted upload without a version does not issue
 a key-only DELETE. For optional V061 recovery of an exact DELETE, see
-[Recovering exact-version deletion](payload-version-delete.md). This profile
-does not prove closure for an unknown initiation or abort, or carry the pinned
-object through cross-store migration.
+[Recovering exact-version deletion](payload-version-delete.md).
+
+## Recovering an unresolved initiation or abort
+
+Apply V065 and create the versioned broker with
+`PayloadCatalog.recoverableMultipartLifecycle` to opt in for new reservations.
+Supply an independent `PayloadMultipartQuiescenceVerifier`. It must prove that
+the original executor and request can no longer produce a provider effect for
+the exact tenant, store, key, nonce, operation and, for Abort, upload ID.
+Lease expiry, elapsed time and process restart alone are not proof. Keep the
+private bucket and catalog-generated keys exclusive to this broker.
+
+After attestation, initiation recovery adopts one upload ID from a complete
+authenticated exact-key scan. Multiple IDs or incomplete evidence leave the
+row unresolved. A complete empty scan closes the reservation without creating
+an upload ID. Abort recovery requires a provider-confirmed absence for the exact
+upload ID on the existing ABORTING fence; a bare 404 does not count. The broker
+commits the evidence and state transition together and never replays Create or
+Abort. A crash during proof collection may leave a drain witness requiring
+independent reconciliation. An unresolved part remains fail-closed.
+
+The object contract suite runs `tools/ci/durable_multipart_lifecycle.py`
+against real Neton HTTP, PostgreSQL and MinIO.

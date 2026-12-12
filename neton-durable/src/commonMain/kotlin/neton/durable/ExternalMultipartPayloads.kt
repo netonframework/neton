@@ -7,13 +7,15 @@ import neton.storage.StorageNotFoundException
 import neton.storage.StorageObjectVersion
 import neton.storage.s3.S3CompletedPart
 import neton.storage.s3.S3MultipartStorage
+import neton.storage.s3.S3MultipartUploadAbsence
+import neton.storage.s3.S3MultipartUploadLookup
 import neton.storage.s3.S3MultipartVersionLookup
 import neton.storage.s3.S3VersionedMultipartStorage
 
 internal enum class MultipartOperation { PART, COMPLETING, ABORTING }
 internal data class ExpiredMultipartAbort(val owner: String, val upload: PayloadUpload, val id: String)
 internal data class MultipartReservation(val upload: PayloadUpload, val nonce: String?)
-internal data class MultipartRecovery(val owner: String, val upload: PayloadUpload)
+internal data class MultipartRecovery(val owner: String, val upload: PayloadUpload, val step: String)
 
 /**
  * Brokered external uploads for a dedicated catalog tenant backed by a private MinIO
@@ -32,13 +34,15 @@ class ExternalMultipartPayloads internal constructor(
     private val storage: S3MultipartStorage,
     private val versionedStorage: S3VersionedMultipartStorage? = null,
     private val collection: PayloadVersionCollection? = null,
+    private val lifecycleQuiescence: PayloadMultipartQuiescenceVerifier? = null,
 ) {
     private val namespace = storage.multipartNamespace.also { require(it.length in 1..1024) }
     private val references = catalog.multipartReferenceBridge()
 
     suspend fun begin(owner: String, uploadMillis: Long, retainMillis: Long): PayloadUpload {
         require(owner.isNotBlank() && owner.length <= 512)
-        val (upload, nonce) = catalog.reserveMultipart(owner, namespace, uploadMillis, retainMillis, versionedStorage != null)
+        val (upload, nonce) = catalog.reserveMultipart(owner, namespace, uploadMillis, retainMillis,
+            versionedStorage != null, lifecycleQuiescence != null)
         val id = if (versionedStorage == null) storage.createMultipart(upload.key)
             else versionedStorage.createMultipartVersioned(upload.key, checkNotNull(nonce))
         catalog.recordMultipartCreated(scope(owner, upload), id, versionedStorage != null)
@@ -89,6 +93,36 @@ class ExternalMultipartPayloads internal constructor(
         repeat(limit) {
             val candidate = catalog.claimMultipartVersionLookup(namespace, retryMillis) ?: return settled
             if (recoverCompletion(candidate.owner, candidate.upload)) settled++
+        }
+        return settled
+    }
+
+    /** Recover the original attempt only after independent executor quiescence. Never initiate or abort again here. */
+    suspend fun recoverLifecycle(owner: String, upload: PayloadUpload, mutation: PayloadMultipartMutation): Boolean {
+        val exact = checkNotNull(versionedStorage)
+        return catalog.recoverMultipartLifecycle(scope(owner, upload), mutation, checkNotNull(lifecycleQuiescence)) { attempt ->
+            when (mutation) {
+                PayloadMultipartMutation.INITIATE -> when (val found = exact.findMultipartUpload(upload.key)) {
+                    is S3MultipartUploadLookup.Unique -> MultipartMutationObservation.Open(found.uploadId)
+                    S3MultipartUploadLookup.NoMatch -> MultipartMutationObservation.Absent
+                    else -> null
+                }
+                PayloadMultipartMutation.ABORT -> if (exact.probeMultipartUploadAbsence(upload.key, checkNotNull(attempt.uploadId)) ==
+                    S3MultipartUploadAbsence.CONFIRMED_ABSENT) MultipartMutationObservation.Absent else null
+            }
+        }
+    }
+
+    /** Bound recovery for original initiation/abort obligations; unproved operations remain pending. */
+    suspend fun reconcileLifecycle(limit: Int, retryMillis: Long): Int {
+        catalog.outsideTransaction()
+        checkNotNull(lifecycleQuiescence)
+        require(limit in 1..100 && retryMillis in 100..60_000)
+        var settled = 0
+        repeat(limit) {
+            val candidate = catalog.claimMultipartLifecycleLookup(namespace, retryMillis) ?: return settled
+            val mutation = if (candidate.step == "CREATING") PayloadMultipartMutation.INITIATE else PayloadMultipartMutation.ABORT
+            if (recoverLifecycle(candidate.owner, candidate.upload, mutation)) settled++
         }
         return settled
     }
@@ -190,12 +224,15 @@ class ExternalMultipartPayloads internal constructor(
             val recovered = cleanupPhase(onWorkerFailure) {
                 if (versionedStorage != null) reconcileCompletions(limit, retryMillis)
             }
+            val lifecycleRecovered = cleanupPhase(onWorkerFailure) {
+                if (lifecycleQuiescence != null) reconcileLifecycle(limit, retryMillis)
+            }
             val aborted = cleanupPhase(onWorkerFailure) { abortExpiredBatch(limit) }
             val deleted = cleanupPhase(onWorkerFailure) { cleanupBatch(limit, retryMillis) }
             val collected = cleanupPhase(onWorkerFailure) { collection?.reconcile(limit, retryMillis) }
-            if (recovered && aborted && deleted && collected) pause = pollMillis
+            if (recovered && lifecycleRecovered && aborted && deleted && collected) pause = pollMillis
             delay(pause)
-            if (!recovered || !aborted || !deleted || !collected) pause = (pause * 2).coerceAtMost(60_000L)
+            if (!recovered || !lifecycleRecovered || !aborted || !deleted || !collected) pause = (pause * 2).coerceAtMost(60_000L)
         }
     }
 
