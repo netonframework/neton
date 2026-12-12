@@ -197,14 +197,19 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
             val keyArgs = args + mapOf("key" to key, "input" to input)
             val existing = fetchAll("""
                 SELECT operation_id::text AS id,request_digest=$DIGEST AS matches,
-                    retention_until<=extract(epoch FROM clock_timestamp()) AS expired,
-                    EXISTS (SELECT 1 FROM nd_result_plan p WHERE p.operation_id=nd_submission.operation_id) AS planned
+                    (details_compacted OR retention_until<=extract(epoch FROM clock_timestamp())) AS expired
                 FROM nd_submission WHERE $SCOPE AND submission_key=:key
             """.trimIndent(), keyArgs).singleOrNull()
             if (existing != null) {
                 val id = existing.string("id")
-                if (!existing.boolean("matches") || !existing.boolean("planned")) throw SubmissionConflict()
+                if (!existing.boolean("matches")) throw SubmissionConflict()
                 if (existing.boolean("expired")) throw SubmissionExpired()
+                when (val plan = readPlan(id)) {
+                    SenderResultPlanStatus.Expired -> throw SubmissionExpired()
+                    is SenderResultPlanStatus.Found -> if (plan.targets.map { it.target }.sortedBy { it.identity.target } != fixed)
+                        throw OutboxWriterUnavailable()
+                    else -> throw OutboxWriterUnavailable()
+                }
                 return@persist SubmissionReceipt(id)
             }
             for (command in commands.values) require(command.identity.requestDigest == queryCommandDigest(command))

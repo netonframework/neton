@@ -123,12 +123,14 @@ class DurableClient(
         return try {
             bridge.standalone(write = false) {
                 val row = fetchAll("""
-                    SELECT operation_id::text AS id, (details_compacted OR retention_until <= extract(epoch FROM clock_timestamp())) AS expired
+                    SELECT operation_id::text AS id, $HAS_EVENT AS published,
+                        (details_compacted OR retention_until <= extract(epoch FROM clock_timestamp())) AS expired
                     FROM nd_submission WHERE $SCOPED_KEY
                 """.trimIndent(), keyArgs(key)).singleOrNull()
                 when {
                     row == null -> SubmissionLookup.NotFound(writer)
                     row.boolean("expired") -> SubmissionLookup.Expired
+                    !row.boolean("published") && !hasResultPlan(row.string("id")) -> SubmissionLookup.Unknown
                     else -> SubmissionLookup.Found(SubmissionReceipt(row.string("id")))
                 }
             }
@@ -138,6 +140,16 @@ class DurableClient(
             currentCoroutineContext().ensureActive()
             SubmissionLookup.Unknown
         }
+    }
+
+    // V030 query plans share the key space but deliberately have no event envelope.
+    private suspend fun hasResultPlan(id: String): Boolean {
+        if (db.fetchAll("SELECT 1 WHERE to_regclass('nd_result_plan') IS NOT NULL").isEmpty()) return false
+        return db.fetchAll("""
+            SELECT 1 FROM nd_result_plan p JOIN nd_result_target t USING (operation_id)
+            WHERE p.operation_id=CAST(CAST(:id AS text) AS uuid)
+            GROUP BY p.operation_id HAVING count(*) BETWEEN 1 AND 16
+        """.trimIndent(), mapOf("id" to id)).isNotEmpty()
     }
 
     suspend fun enqueue(submission: Submission): EnlistedMessage {
@@ -197,12 +209,14 @@ class DurableClient(
         val input = submission.digestInput()
         val prior = db.fetchAll("""
             SELECT operation_id::text AS id, request_digest = $OUTBOX_SUBMISSION_DIGEST AS matches,
+                $HAS_EVENT AS published,
                 (details_compacted OR retention_until <= extract(epoch FROM clock_timestamp())) AS expired
             FROM nd_submission WHERE $SCOPED_KEY
         """.trimIndent(), key + ("input" to input)).singleOrNull()
         if (prior == null) return null
         if (!prior.boolean("matches")) throw SubmissionConflict()
         if (prior.boolean("expired")) throw SubmissionExpired()
+        if (!prior.boolean("published")) throw OutboxWriterUnavailable()
         return prior.string("id")
     }
 
@@ -257,6 +271,7 @@ private fun requireOutboxKeys(vararg values: String) {
 }
 
 private const val MAX_PAYLOAD = 16_384
+private const val HAS_EVENT = "EXISTS (SELECT 1 FROM nd_outbox o WHERE o.operation_id=nd_submission.operation_id)"
 internal const val MAX_OUTBOX_SUBMISSIONS = 4096L
 private const val SCOPED_KEY = "namespace=:ns AND tenant=:tenant AND caller_scope=:caller AND submission_key=:key"
 internal const val OUTBOX_SUBMISSION_DIGEST = "'v1:sha256:' || encode(sha256(convert_to(:input, 'UTF8')), 'hex')"

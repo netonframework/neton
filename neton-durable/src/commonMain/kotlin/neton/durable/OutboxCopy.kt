@@ -74,6 +74,7 @@ internal object OutboxCopy {
                 (SELECT count(*) FROM nd_submission) AS submitted_count,
                 (SELECT count(*) FROM nd_outbox) AS outbox_count,
                 (SELECT count(*) FROM nd_result_plan) AS result_plan_count,
+                EXISTS (SELECT 1 FROM nd_result_plan JOIN nd_outbox USING (operation_id)) AS overlapping,
                 count(*) FILTER (WHERE cursor LIKE 's:%' AND
                     coalesce(jsonb_array_length(item->'targets') BETWEEN 1 AND 16,false)=false) AS invalid_plans,
                 (SELECT count(*) $recoveryCommands) AS command_count,
@@ -90,7 +91,7 @@ internal object OutboxCopy {
             total - history > MAX_OUTBOX_SUBMISSIONS || total - history != row.long("submitted_count") ||
             total - history - plans != row.long("outbox_count") || history != row.long("command_count") ||
             plans > 64 || plans != row.long("result_plan_count") || row.long("invalid_plans") != 0L ||
-            history != row.long("recovery_audit_count") ||
+            row.boolean("overlapping") || history != row.long("recovery_audit_count") ||
             row.long("leased_count") != 0L) throw MigrationBatchConflict()
         if (db.fetchAll("""
             SELECT 1 $joined WHERE o.fanout_invocation_id IS NOT NULL

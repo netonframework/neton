@@ -98,6 +98,17 @@ def run(binary):
         _, second = start(stack, binary, "outbox", uri, token)
         expect(call("find", body("killed-after"), second), (200, operation))
         expect(call("submit", original, second), (200, operation))
+        sql("""
+            CREATE TABLE saved_event AS SELECT * FROM nd_outbox;
+            DELETE FROM nd_outbox;
+        """)
+        expect(call("find", body("killed-after")), (200, b"UNKNOWN"))
+        expect(call("submit", original, second), (503, b"UNKNOWN"))
+        expect(counts(), "1|1|0")
+        sql("INSERT INTO nd_outbox SELECT * FROM saved_event; DROP TABLE saved_event;")
+        expect(call("find", body("killed-after")), (200, operation))
+        expect(call("submit", original, second), (200, operation))
+        expect(counts(), "1|1|1")
         expect(call("find-other", body("killed-after")), (200, b"NOT_FOUND"))
         expect(call("find-tenant", body("killed-after")), (200, b"NOT_FOUND"))
         for field, value in {"payload": "changed", "target": "changed", "destination": "changed",

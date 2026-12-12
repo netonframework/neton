@@ -134,6 +134,23 @@ def run(binary):
         status, source_digest = outbox(sender, "manifest")
         expect(status, 200)
         digest = source_digest.decode()
+        # Equal totals hide one orphan key and one operation represented twice.
+        source_sql("""
+            CREATE TABLE saved_pending AS SELECT * FROM nd_outbox WHERE operation_id=:'pending';
+            DELETE FROM nd_outbox WHERE operation_id=:'pending';
+            INSERT INTO nd_result_plan(operation_id,namespace,tenant,caller_scope,invocation_id)
+                SELECT operation_id,namespace,tenant,caller_scope,'duplicate' FROM nd_outbox;
+            INSERT INTO nd_result_target(operation_id,target_id,message_id,request_digest,accept_until)
+                SELECT operation_id,'ledger','duplicate',repeat('a',64),accept_until FROM nd_outbox;
+        """, pending=pending_op.decode())
+        expect(outbox(sender, "manifest"), (409, b"CONFLICT"))
+        source_sql("""
+            DELETE FROM nd_result_target;
+            DELETE FROM nd_result_plan;
+            INSERT INTO nd_outbox SELECT * FROM saved_pending;
+            DROP TABLE saved_pending;
+        """)
+        expect(outbox(sender, "manifest"), (200, source_digest))
 
         def export(after=None):
             return outbox(sender, "export", json.dumps(dict(after=after, limit=1)))

@@ -96,6 +96,13 @@ def run(binary):
         status, raw = result(origin, "register", register)
         expect(status, 200)
         operation = raw.decode()
+        expect(call(origin, "/outbox/find", dict(key="original")), (200, raw))
+        src("""
+            CREATE TABLE saved_target AS SELECT * FROM nd_result_target WHERE target_id='audit';
+            DELETE FROM nd_result_target WHERE target_id='audit';
+        """)
+        expect(result(origin, "register", register), (503, b"UNKNOWN"))
+        src("INSERT INTO nd_result_target SELECT * FROM saved_target; DROP TABLE saved_target;")
         q = dict(operationId=operation)
         expect(result(origin, "register", dict(register, targets=register["targets"][::-1])), (200, raw))
         expect(result(origin, "register", dict(register, targets=register["targets"][:1]))[0], 409)
@@ -306,6 +313,7 @@ def run(binary):
         expect(view(destination), before)
         expect(diagnostic(dst, "audit"), original_diagnostic)
         expect(result(destination, "register", register), (200, raw))
+        expect(call(destination, "/outbox/find", dict(key="original")), (200, raw))
         expect(call(destination, "/outbox/query-commands", intent_input), (200, intent_id))
         expect(dst("SELECT json_agg(query_wire ORDER BY target_id) FROM nd_result_target WHERE query_wire IS NOT NULL;"), saved_wires)
         mode = "drop"
