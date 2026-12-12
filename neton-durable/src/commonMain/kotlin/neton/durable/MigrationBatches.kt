@@ -476,6 +476,22 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
     suspend fun reservation(plan: MigrationCutoverPlan): MigrationCutoverPlan? {
         check(!db.inTransaction())
         requirePlan(plan, resource == plan.targetResource)
+        // Ordinary Outbox moves allow copying after retirement. A pinned recovery pool must
+        // instead prove that the standby can take over its outstanding reservations first.
+        if (plan.outboxManaged && OutboxContinuationTransfer.hasTargetOffer(db)) {
+            return storageTransaction {
+                execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+                limitDurableWaits(lockMillis = 500, statementMillis = 2_000)
+                if (!fetchAll("SELECT pg_try_advisory_xact_lock(hashtextextended(:gate,0)) AS held",
+                        mapOf("gate" to "neton-durable:$resource")).single().boolean("held"))
+                    throw MigrationBatchConflict()
+                if (cutover(plan).string("phase") != "FROZEN") return@storageTransaction null
+                OutboxCopy.requireClosedWriter(this, plan)
+                OutboxContinuationTransfer.requireReady(this, plan)
+                if (OutboxCopy.manifest(this) != plan.sourceSnapshotDigest) throw MigrationBatchConflict()
+                plan
+            }
+        }
         return db.cutover(plan).takeIf {
             it.string("phase") == "FROZEN" &&
                 (it.stringOrNull("closed_external_profile_digest") == null || it.stringOrNull("activation_group") != null) &&

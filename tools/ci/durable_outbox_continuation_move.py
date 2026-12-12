@@ -339,11 +339,38 @@ def run(binary, with_restore=False, with_saga_group=False, with_frozen_saga_grou
                         :'targetIncarnation',:'targetEpoch',:'sourceSnapshotDigest',true,NULLIF(:'group',''));
                 """, local=binding[0], token=controller, group=group if binding == target_binding and group else "", **plan)
             importer_proc, importer = control(target_uri, target_binding, origin, peers)
+            expect(cut(origin, "verify", 0), (200, b"VERIFIED"))
+
+            def refused_retirement():
+                expect(cut(origin, "retire-outbox", 0), (409, b"CONFLICT"))
+                expect(source("""
+                    SELECT phase,(SELECT count(*) FROM nd_migration_retirement)
+                    FROM nd_migration_control WHERE resource_id=:'resource' AND migration_id=:'migration';
+                """, resource=source_binding[0], migration=migration), "FROZEN|0")
+
+            refused_retirement()
             for index, page in enumerate(pages):
                 importer_proc, importer = import_page(importer_proc, importer, peers, index, page, seen[index])
+            refused_retirement()
             expect(cut(importer, "verify", len(pages)), (200, b"VERIFIED"))
             expect(cut(importer, "activate-outbox", len(pages)), (409, b"CONFLICT"))
-            expect(cut(origin, "verify", 0), (200, b"VERIFIED"))
+            target("ALTER VIEW nd_outbox_continuation_state_v1 RENAME TO missing_state;")
+            refused_retirement()
+            target("ALTER VIEW missing_state RENAME TO nd_outbox_continuation_state_v1;")
+            target("DROP TRIGGER fixture_install_state ON nd_outbox_continuation_state_v1;")
+            refused_retirement()
+            target("""CREATE TRIGGER fixture_install_state INSTEAD OF INSERT ON nd_outbox_continuation_state_v1
+                      FOR EACH ROW EXECUTE FUNCTION fixture_install_state();""")
+            target("INSERT INTO fixture_continuation_workflow VALUES ('beta',:'parent','stale','7',:'deadline');",
+                   parent=unspent_parent, deadline=deadline)
+            refused_retirement()
+            target("DELETE FROM fixture_continuation_workflow WHERE parent=:'parent';", parent=unspent_parent)
+            target("UPDATE nd_outbox SET payload='9' WHERE operation_id=:'parent';", parent=unspent_parent)
+            refused_retirement()
+            target("UPDATE nd_outbox SET payload='7' WHERE operation_id=:'parent';", parent=unspent_parent)
+            with _hold_fixture_lock(target, "SELECT pg_backend_pid() FROM pg_advisory_xact_lock_shared(hashtextextended("
+                                    "'neton-durable:continuation-target',0));", "target gate"):
+                refused_retirement()
             group_path = "/migration/cutover/activate-grouped-outbox"
             group_request = dict(member=member, members=[member, payload_member], token=controller, expectedGroup=group)
             if group is not None:
@@ -352,7 +379,7 @@ def run(binary, with_restore=False, with_saga_group=False, with_frozen_saga_grou
 
             def retire():
                 source("UPDATE fixture_continuation_workflow SET body='9' WHERE namespace='beta';")
-                expect(cut(origin, "retire-outbox", 0), (409, b"CONFLICT"))
+                refused_retirement()
                 source("UPDATE fixture_continuation_workflow SET body='7' WHERE namespace='beta';")
                 expect(cut(origin, "retire-outbox", 0)[0], 200)
 

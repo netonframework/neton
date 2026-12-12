@@ -237,20 +237,42 @@ internal object OutboxContinuationTransfer {
         if (!valid) throw MigrationBatchConflict()
     }
 
-    suspend fun install(db: DbContext, plan: MigrationCutoverPlan) {
-        if (!installed(db)) return
-        val target = offer(db, "TARGET") ?: return
-        if (!target.move.matches(plan) || hasProfile(db) ||
+    suspend fun hasTargetOffer(db: DbContext): Boolean =
+        db.fetchAll("SELECT to_regclass('public.nd_outbox_continuation_move') IS NOT NULL AS present")
+            .single().boolean("present") && offer(db, "TARGET") != null
+
+    /** Check the standby without executing application callbacks. Repeated under the activation gate. */
+    suspend fun requireReady(db: DbContext, plan: MigrationCutoverPlan): Boolean {
+        if (!installed(db) || offer(db, "TARGET")?.move?.matches(plan) != true || hasProfile(db) ||
             !db.fetchAll("SELECT nd_outbox_continuation_target_ready() AS ready").single().boolean("ready"))
             throw MigrationBatchConflict()
-        val (last, total) = checkpoint(db)
-        if (last != PROFILE) throw MigrationBatchConflict()
         val project = projectsState(db)
         val marked = db.fetchAll("""
             SELECT coalesce(item->'state_version'='1'::jsonb,false) AS marked
             FROM nd_outbox_continuation_import WHERE cursor='z:profile'
         """.trimIndent()).single().boolean("marked")
         if (project != marked) throw MigrationBatchConflict()
+        if (project) {
+            // PostgreSQL INSERT bit (8), or an enabled ROW | INSERT | INSTEAD OF trigger (1 | 4 | 64).
+            val usable = db.fetchAll("""
+                SELECT relkind='v' AND has_table_privilege(oid,'SELECT') AND has_table_privilege(oid,'INSERT')
+                  AND ((pg_relation_is_updatable(oid,false) & 8)<>0 OR EXISTS (
+                    SELECT 1 FROM pg_catalog.pg_trigger
+                    WHERE tgrelid=c.oid AND NOT tgisinternal AND tgenabled IN ('O','A')
+                      AND (tgtype & 69)=69
+                  )) AS usable
+                FROM pg_catalog.pg_class c WHERE oid=to_regclass('$STATE')
+            """.trimIndent()).singleOrNull()?.boolean("usable") == true
+            if (!usable || db.fetchAll("SELECT 1 FROM $STATE LIMIT 1").isNotEmpty()) throw MigrationBatchConflict()
+        }
+        return project
+    }
+
+    suspend fun install(db: DbContext, plan: MigrationCutoverPlan) {
+        if (!hasTargetOffer(db)) return
+        val project = requireReady(db, plan)
+        val (last, total) = checkpoint(db)
+        if (last != PROFILE) throw MigrationBatchConflict()
         if (db.execute("""
             INSERT INTO nd_outbox_continuation_profile(resource_id,generation,physical_limit,continuation_reserve)
             SELECT :resource,:epoch,(item->'profile'->>'physical_limit')::int,(item->'profile'->>'continuation_reserve')::int

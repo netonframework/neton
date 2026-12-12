@@ -22,6 +22,17 @@ Before freezing, provision the following view on both primaries:
   restores local rows and returns NEW. Do not perform network calls, emit new
   messages, replace conflicting rows or repeat an already recorded effect.
 
+For a V056 target offer, finish copying and verify the current target manifest
+before retiring the source. The reservation lookup takes the target's exclusive
+migration gate without waiting, checks the closed writer and recomputes the
+manifest. If a projection is marked, the maintenance role needs SELECT and INSERT
+on an empty, insertable view. A busy gate or an incomplete target is not proof
+of readiness. Keep the source frozen and retry with the same plan.
+
+This preflight does not run application triggers or hold a lock across the
+network. Activation repeats the checks. A later schema change or a failing
+installer still requires repair at the original target, not reopening the source.
+
 The source manifest covers the state and projection marker. The target stages
 each record with its reservation, cursor and batch receipt. No application rows
 are published by staging. Activation inserts the reservations and application
