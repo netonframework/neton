@@ -56,7 +56,7 @@ internal class ExternalPayloadMigrationFixture(private val db: DbContext, privat
     private val reader = if (jointDrain) reader(member) else null
 
     private fun reader(member: MigrationGroupMember) = ExternalPayloadAuthorityRead(db, member.plan, member.manifestVersion,
-        member.manifestDigest, "migration-target", origin::retirement,
+        member.manifestDigest, "migration-target", neton.core.config.getEnv("DC03_PAYLOAD_AUTHORITY_GROUP"), origin::retirement,
         readTarget = { key, limit, lease ->
             val url = targetStore.presignRead(key, 5.seconds)
             val bytes = ByteArray(limit)

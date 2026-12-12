@@ -14,15 +14,20 @@ class OutboxAuthorityRead(
     private val targetDb: DbContext,
     plan: MigrationCutoverPlan,
     manifestVersion: Long,
+    expectedGroup: String?,
     readSourceRetirement: suspend (MigrationCutoverPlan) -> MigrationRetirementReceipt?,
 ) {
+    constructor(targetDb: DbContext, plan: MigrationCutoverPlan, manifestVersion: Long,
+        readSourceRetirement: suspend (MigrationCutoverPlan) -> MigrationRetirementReceipt?) :
+        this(targetDb, plan, manifestVersion, null, readSourceRetirement)
+
     init { require(plan.outboxManaged) }
 
     private val writer = OutboxWriter(plan.targetResource, plan.targetEpoch)
     private val resolver = MigrationAuthorityResolver(plan, manifestVersion, plan.sourceSnapshotDigest,
-        readSourceRetirement, MigrationBatches(targetDb, plan.targetResource)::activation)
+        readSourceRetirement, MigrationBatches(targetDb, plan.targetResource).authorityReader(expectedGroup))
     private val boundedResolver = MigrationAuthorityResolver(plan, manifestVersion, plan.sourceSnapshotDigest,
-        readSourceRetirement, MigrationBatches(BoundedActivationRead(targetDb), plan.targetResource)::activation)
+        readSourceRetirement, MigrationBatches(BoundedActivationRead(targetDb), plan.targetResource).authorityReader(expectedGroup))
 
     /**
      * Submit once, only after proving authority. The proof deadline never wraps the write transaction.

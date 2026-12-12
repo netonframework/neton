@@ -131,7 +131,9 @@ internal fun resultPoolFixture(args: Array<String>, port: Int, auth: String, sou
                                         else to.activation(plan, input.version, input.group))?.let { Json.encodeToString(it) } ?: "UNKNOWN"
                                     else -> {
                                         val scope = checkNotNull(input.scope)
-                                        val lookup = InboxAuthorityRead(target, plan.inbox(scope), input.version) { from.retirement(plan) }
+                                        val lookup = InboxAuthorityRead(target, plan.inbox(scope), input.version, input.group) {
+                                            from.retirement(plan)
+                                        }
                                         when (val row = lookup.lookupResultDelivery(checkNotNull(input.receipt))) {
                                             is AuthorityLookup.Found -> row.value.state.name
                                             AuthorityLookup.NotFound -> "NOT_FOUND"

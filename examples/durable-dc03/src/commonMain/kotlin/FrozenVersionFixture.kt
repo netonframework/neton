@@ -225,7 +225,7 @@ internal class FrozenVersionFixture(private val source: DbContext, private val t
                         val ready = (if (req.expectedGroup == null) target.ready() else target.groupedReady(req.expectedGroup))
                             ?: throw MigrationBatchConflict()
                         val reader = ExternalPayloadAuthorityRead(targetDb, scope.plan, ready.manifestVersion, ready.manifestDigest,
-                            scope.targetTenant, sourceBatches::retirement, { key, bytes, lease ->
+                            scope.targetTenant, req.expectedGroup, sourceBatches::retirement, { key, bytes, lease ->
                                 lease.checkLive()
                                 readTarget(key, bytes).also { lease.checkLive() }
                             }, { Sha256.hex(it) })

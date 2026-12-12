@@ -22,8 +22,13 @@ class InboxAuthorityRead(
     private val targetDb: DbContext,
     private val plan: InboxMigrationPlan,
     manifestVersion: Long,
+    expectedGroup: String?,
     readSourceRetirement: suspend (InboxMigrationPlan) -> MigrationRetirementReceipt?,
 ) {
+    constructor(targetDb: DbContext, plan: InboxMigrationPlan, manifestVersion: Long,
+        readSourceRetirement: suspend (InboxMigrationPlan) -> MigrationRetirementReceipt?) :
+        this(targetDb, plan, manifestVersion, null, readSourceRetirement)
+
     init {
         val (move, cutover) = plan
         require(!cutover.outboxManaged && move.migration == cutover.migration &&
@@ -33,7 +38,7 @@ class InboxAuthorityRead(
     }
 
     private val resolver = MigrationAuthorityResolver(plan.cutover, manifestVersion, plan.cutover.sourceSnapshotDigest,
-        { readSourceRetirement(plan) }, MigrationBatches(targetDb, plan.move.targetResource)::activation)
+        { readSourceRetirement(plan) }, MigrationBatches(targetDb, plan.move.targetResource).authorityReader(expectedGroup))
 
     suspend fun lookupCommitted(id: DeliveryIdentity, expiresAt: Long): AuthorityLookup<DeliveryReceipt> {
         validateLookup(id, InboxProfile.COMMITTED)

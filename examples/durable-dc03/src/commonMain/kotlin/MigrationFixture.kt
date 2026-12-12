@@ -113,7 +113,8 @@ internal fun migrationFixture(args: Array<String>, port: Int, auth: String, db: 
     }
     val authorityRead = getEnv("DC03_MIGRATION_AUTHORITY_PLAN")?.let {
         OutboxAuthorityRead(db, Json.decodeFromString<MigrationCutoverPlan>(it),
-            checkNotNull(getEnv("DC03_MIGRATION_AUTHORITY_VERSION")).toLong(), ::trustedRetirement)
+            checkNotNull(getEnv("DC03_MIGRATION_AUTHORITY_VERSION")).toLong(),
+            getEnv("DC03_MIGRATION_AUTHORITY_GROUP"), ::trustedRetirement)
     }
     try { Neton.run(args) {
         http { this.port = port }

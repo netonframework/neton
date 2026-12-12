@@ -193,6 +193,7 @@ def run(binary, successor=False):
         assert committed != b"UNKNOWN"
         expect(ok("open", bindings), committed)
         expect(ok("lookup", lookup), b"PENDING")
+        expect(ok("lookup", dict(lookup, group="0" * 64)), b"UNKNOWN")
         expect(charges(target), original_charges)
         expect(target("SELECT outstanding_limit FROM nd_async_result_pool;"), "2")
         expect(target("SELECT count(*) FROM nd_async_result_pool_member;"), "3")

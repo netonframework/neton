@@ -40,7 +40,8 @@ def prepare_outbox(stack, binary, auth, deadline, migration):
         sql("UPDATE nd_outbox_writer SET resource_id=:'resource',generation=:'epoch',writable=:'writable';",
             resource=resource, epoch=epoch, writable=writable)
     _, writer = start(stack, binary, "outbox", source_uri, auth, outbox_binding=src, outbox_drain=True)
-    checked(post(writer, "/outbox/submit", auth, dict(key="group-peer-event", payload="7", deadline=deadline)), "submit")
+    operation = checked(post(writer, "/outbox/submit", auth,
+                             dict(key="group-peer-event", payload="7", deadline=deadline)), "submit")
     checked(post(writer, "/outbox/drain", auth, "60000"), "drain")
     source("UPDATE nd_outbox_writer SET drain_deadline=clock_timestamp()-interval '1 millisecond';")
     expect(post(writer, "/outbox/freeze", auth), (200, b"true"))
@@ -92,6 +93,19 @@ def prepare_outbox(stack, binary, auth, deadline, migration):
             expect(receipt, json.loads(checked(lookup(None), "peer activation lookup")))
             expect(receipt["activationGroup"], group)
             expect(target("SELECT writable FROM nd_outbox_writer;"), "t")
+            for pin in (None, "0" * 64, group):
+                config = dict(RESOURCE=dst[0], PEER=peer_urls[src[0]], AUTHORITY_PLAN=json.dumps(plan),
+                              AUTHORITY_VERSION="1")
+                if pin is not None:
+                    config["AUTHORITY_GROUP"] = pin
+                process, port = start(stack, binary, "migration", target_uri, auth, cutover=config)
+                if pin != group:
+                    expect(post(port, "/outbox/authority-submit", auth,
+                                dict(key="never-submitted", payload="8", deadline=deadline)), (503, b"UNKNOWN"))
+                for key, proven in (("group-peer-event", (200, operation)), ("never-submitted", (404, b"NOT_FOUND"))):
+                    expect(post(port, "/outbox/authority-find", auth, dict(key=key)),
+                           proven if pin == group else (503, b"UNKNOWN"))
+                kill(process)
 
         return retire, lookup, activate
 
@@ -373,6 +387,8 @@ def run(binary, *, mixed=False):
                 expect(pool("open", bindings), refused)
                 expect(pool("activation", dict(bindings, group=wrong_group)), refused)
                 expect(pool("lookup", lookup), (200, b"PENDING"))
+                for pin in (wrong_group, None):
+                    expect(pool("lookup", dict(lookup, group=pin)), (200, b"UNKNOWN"))
                 expect(json.loads(wire), dict(plan=member["plan"], retirementId=retirement["receiptId"], receiptId=receipt,
                                               manifestVersion=version, manifestDigest=member["manifestDigest"], activationGroup=group))
                 expect(target("SELECT count(*) FROM nd_inbox_cutover WHERE opened;"), "3")
@@ -435,6 +451,9 @@ def run(binary, *, mixed=False):
             allow_ack.set()
         wait_for(lambda: charges(target), lambda value: value == [], "original ACKs release transferred pool charges")
         expect(pool("lookup", lookup), (200, b"CONFIRMED"))
+        absent = dict(lookup, receipt=str(uuid.uuid4()))
+        expect(pool("lookup", absent), (200, b"NOT_FOUND"))
+        expect(pool("lookup", dict(absent, group="0" * 64)), (200, b"UNKNOWN"))
         expect(source("SELECT balance,applies FROM ledger;"), "7|1")
         expect(target("SELECT balance,applies FROM ledger;"), "7|1")
         expect(sender("SELECT count(*) FROM nd_remote_result;"), "2")

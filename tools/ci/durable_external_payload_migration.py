@@ -1149,10 +1149,11 @@ def run_closed_external_activation(binary, *, stale, grouped=False, live_saga=Fa
         verifier_endpoint = f"http://127.0.0.1:{verifier.server_port}/proof"
         service_credentials = source.credentials
 
-        def boot():
+        def boot(pin=None):
             access, secret = service_credentials
             target_access, target_secret = target.credentials
             return start(stack, binary, "payload", source_uri, auth, payload={
+                **({"AUTHORITY_GROUP": pin} if pin is not None else {}),
                 "ENDPOINT": source_endpoint, "BUCKET": "neton-payload-proof", "ACCESS": access, "SECRET": secret,
                 "DIRECT": "1", "DIRECT_TENANT": tenant, "MULTIPART": "1", "CLOSED_EXTERNAL_DRAIN": "1",
                 "IO_DRAIN": "0", "AUTO": "0", "CLOSED_ACTIVATION": "1", "CLOSED_ACTIVATION_VERSION": str(version),
@@ -1397,7 +1398,13 @@ def run_closed_external_activation(binary, *, stale, grouped=False, live_saga=Fa
                     "SELECT receipt_id FROM nd_migration_activation WHERE resource_id='target';"),
                     bool, "joined owned activation committed before closing its HTTP response")
                 kill(proc)
-            proc, port = boot()
+            if grouped:
+                for pin in (None, "0" * 64):
+                    proc, port = boot(pin)
+                    batch = sources[0][0]
+                    expect(lookup(batch, "target-" + batch), (503, b"UNKNOWN"))
+                    kill(proc)
+            proc, port = boot(group_digest if grouped else None)
             return committed
 
         if live_saga:

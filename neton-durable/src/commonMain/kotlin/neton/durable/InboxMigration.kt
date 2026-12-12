@@ -50,8 +50,10 @@ internal suspend fun DbContext.inboxAuthorityAdmission(scope: InboxScope, profil
         JOIN nd_migration_activation a USING (resource_id,migration_id)
         WHERE $inboxWhere AND f.standby AND f.opened AND f.profile=:profile
           AND f.resource_id=:target_resource AND c.migration_id=:migration
+          AND p.activation_group IS NOT DISTINCT FROM NULLIF(:activation_group,'')
           AND c.phase='ACTIVATED' AND c.plan_digest=:plan AND a.receipt_id=CAST(:receipt AS uuid)
     """.trimIndent(), scope.params() + mapOf("profile" to profile.name, "target_resource" to plan.targetResource,
+        "activation_group" to proof.activationGroup.orEmpty(),
         "migration" to plan.migration, "plan" to plan.planDigest, "receipt" to proof.receiptId)).isEmpty())
         throw InboxUnavailable()
 }

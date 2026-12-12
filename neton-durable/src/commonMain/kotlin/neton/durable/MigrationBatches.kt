@@ -533,11 +533,26 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
     }
 
     /** Authoritative target lookup, including after controller expiry. Match the original manifest to recover. */
-    suspend fun activation(plan: MigrationCutoverPlan, version: Long, digest: String): MigrationActivationReceipt? {
+    suspend fun activation(plan: MigrationCutoverPlan, version: Long, digest: String): MigrationActivationReceipt? =
+        readActivation(plan, version, digest, standaloneOnly = false)
+
+    /** Historical receipts are not routing proof. A missing deployment pin permits standalone targets only. */
+    internal fun authorityReader(expectedGroup: String?):
+        suspend (MigrationCutoverPlan, Long, String) -> MigrationActivationReceipt? {
+        require(expectedGroup == null || hash(expectedGroup))
+        return { plan, version, digest ->
+            if (expectedGroup == null) readActivation(plan, version, digest, standaloneOnly = true)
+            else activation(plan, version, digest, expectedGroup)
+        }
+    }
+
+    private suspend fun readActivation(plan: MigrationCutoverPlan, version: Long, digest: String,
+        standaloneOnly: Boolean): MigrationActivationReceipt? {
         check(!db.inTransaction())
         requirePlan(plan, resource == plan.targetResource)
         require(version >= 0 && hash(digest))
         val row = db.cutover(plan, includeGroupedEvidence = true)
+        if (standaloneOnly && row.stringOrNull("activation_group") != null) return null
         return activationReceipt(plan, version, digest, row)?.takeIf { matchesFrozenGroupReceipt(row, it) }
     }
 

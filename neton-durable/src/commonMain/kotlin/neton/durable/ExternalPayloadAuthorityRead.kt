@@ -17,10 +17,17 @@ class ExternalPayloadAuthorityRead(
     manifestVersion: Long,
     manifestDigest: String,
     private val targetTenant: String,
+    expectedGroup: String?,
     readSourceRetirement: suspend (MigrationCutoverPlan) -> MigrationRetirementReceipt?,
     private val readTarget: suspend (key: String, maxBytes: Int, lease: PayloadReadLease) -> ByteArray,
     private val sha256: suspend (ByteArray) -> String,
 ) {
+    constructor(targetDb: DbContext, plan: MigrationCutoverPlan, manifestVersion: Long, manifestDigest: String,
+        targetTenant: String, readSourceRetirement: suspend (MigrationCutoverPlan) -> MigrationRetirementReceipt?,
+        readTarget: suspend (key: String, maxBytes: Int, lease: PayloadReadLease) -> ByteArray,
+        sha256: suspend (ByteArray) -> String) :
+        this(targetDb, plan, manifestVersion, manifestDigest, targetTenant, null, readSourceRetirement, readTarget, sha256)
+
     init {
         require(!plan.outboxManaged)
         require(targetTenant.length in 1..128 && '\u0000' !in targetTenant)
@@ -28,7 +35,7 @@ class ExternalPayloadAuthorityRead(
 
     private val catalog = PayloadCatalog(targetDb, targetTenant)
     private val resolver = MigrationAuthorityResolver(plan, manifestVersion, manifestDigest,
-        readSourceRetirement, MigrationBatches(targetDb, plan.targetResource)::activation)
+        readSourceRetirement, MigrationBatches(targetDb, plan.targetResource).authorityReader(expectedGroup))
 
     /** A catalog/lease/store failure is Unknown, never evidence that the original slot did not exist. */
     suspend fun lookup(batchId: String, slot: String, readerToken: String): AuthorityLookup<ByteArray> =
@@ -97,10 +104,13 @@ class ExternalPayloadAuthorityRead(
             val scope = mapOf("resource" to plan.targetResource, "migration" to plan.migration)
             val live = fetchAll("""
                 SELECT 1 FROM nd_migration_control c JOIN nd_migration_activation a USING (resource_id,migration_id)
-                WHERE c.resource_id=:resource AND c.migration_id=:migration AND c.phase='ACTIVATED'
+                JOIN nd_migration_cutover p USING (resource_id,migration_id)
+                WHERE p.activation_group IS NOT DISTINCT FROM NULLIF(:activation_group,'')
+                  AND c.resource_id=:resource AND c.migration_id=:migration AND c.phase='ACTIVATED'
                   AND c.plan_digest=:plan AND a.receipt_id=CAST(:receipt AS uuid)
                   AND $migrationRestoreOpen
-            """.trimIndent(), scope + mapOf("plan" to plan.planDigest, "receipt" to activation.receiptId))
+            """.trimIndent(), scope + mapOf("plan" to plan.planDigest, "receipt" to activation.receiptId,
+                "activation_group" to activation.activationGroup.orEmpty()))
             if (live.isEmpty()) throw MigrationBatchConflict()
             val row = fetchAll("""
                 SELECT p.object_key::text AS key,p.digest,p.size_bytes,b.receipt_id::text AS receipt,
