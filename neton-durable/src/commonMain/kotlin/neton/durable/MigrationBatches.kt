@@ -473,7 +473,10 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
     }
 
     /** Target-side reservation for a trusted source caller. Authorization belongs to the control channel. */
-    suspend fun reservation(plan: MigrationCutoverPlan): MigrationCutoverPlan? {
+    suspend fun reservation(plan: MigrationCutoverPlan): MigrationCutoverPlan? = standbyReservation(plan)?.plan
+
+    /** A continuation standby must return its original offer, not just echo the cutover plan. */
+    suspend fun standbyReservation(plan: MigrationCutoverPlan): MigrationStandbyReservation? {
         check(!db.inTransaction())
         requirePlan(plan, resource == plan.targetResource)
         // Ordinary Outbox moves allow copying after retirement. A pinned recovery pool must
@@ -489,14 +492,15 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
                 OutboxCopy.requireClosedWriter(this, plan)
                 OutboxContinuationTransfer.requireReady(this, plan)
                 if (OutboxCopy.manifest(this) != plan.sourceSnapshotDigest) throw MigrationBatchConflict()
-                plan
+                MigrationStandbyReservation(plan,
+                    OutboxContinuationTransfer.offer(this, "TARGET") ?: throw MigrationBatchConflict())
             }
         }
         return db.cutover(plan).takeIf {
             it.string("phase") == "FROZEN" &&
                 (it.stringOrNull("closed_external_profile_digest") == null || it.stringOrNull("activation_group") != null) &&
                 (it.stringOrNull("frozen_version_profile_digest") == null || frozenVersionReady(plan))
-        }?.let { plan }
+        }?.let { MigrationStandbyReservation(plan) }
     }
 
     /** Authoritative source lookup. A null means the matching source plan is still frozen, not redirected. */
@@ -514,30 +518,38 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
         readTrustedReservation: suspend (MigrationCutoverPlan) -> MigrationCutoverPlan?,
     ): MigrationRetirementReceipt {
         if (plan.outboxManaged) throw MigrationBatchConflict()
-        return retirePlan(authority, plan, readTrustedReservation)
+        return retirePlan(authority, plan) { key -> readTrustedReservation(key)?.let { MigrationStandbyReservation(it) } }
     }
 
     suspend fun retireOutbox(authority: MigrationAuthority, plan: MigrationCutoverPlan,
         readTrustedReservation: suspend (MigrationCutoverPlan) -> MigrationCutoverPlan?): MigrationRetirementReceipt {
         if (!plan.outboxManaged) throw MigrationBatchConflict()
+        return retirePlan(authority, plan) { key -> readTrustedReservation(key)?.let { MigrationStandbyReservation(it) } }
+    }
+
+    /** Read [standbyReservation] from the configured target before taking the source gate. */
+    suspend fun retireReservedOutbox(authority: MigrationAuthority, plan: MigrationCutoverPlan,
+        readTrustedReservation: suspend (MigrationCutoverPlan) -> MigrationStandbyReservation?): MigrationRetirementReceipt {
+        if (!plan.outboxManaged) throw MigrationBatchConflict()
         return retirePlan(authority, plan, readTrustedReservation)
     }
 
     private suspend fun retirePlan(authority: MigrationAuthority, plan: MigrationCutoverPlan,
-        readTrustedReservation: suspend (MigrationCutoverPlan) -> MigrationCutoverPlan?,
+        readTrustedReservation: suspend (MigrationCutoverPlan) -> MigrationStandbyReservation?,
     ): MigrationRetirementReceipt {
         requireAuthorityPlan(authority, plan)
         val prior = retirement(plan)
         if (!plan.outboxManaged && db.requiresFrozenVersionRetirement(plan)) throw MigrationBatchConflict()
         if (prior != null) return prior
-        if (readTrustedReservation(plan) != plan) throw MigrationBatchConflict()
+        val proof = readTrustedReservation(plan) ?: throw MigrationBatchConflict()
+        if (proof.plan != plan) throw MigrationBatchConflict()
         return controlled(authority, exclusive = true, terminalPhase = "RETIRED") { control ->
             val row = cutover(plan)
             if (!plan.outboxManaged && requiresFrozenVersionRetirement(plan)) throw MigrationBatchConflict()
             retirementReceipt(plan, row)?.let { return@controlled it }
             if (!verified(control, control.long("manifest_version"), plan.sourceSnapshotDigest))
                 throw MigrationBatchConflict()
-            if (plan.outboxManaged) OutboxCopy.requireFrozenSource(this, plan)
+            if (plan.outboxManaged) OutboxCopy.requireFrozenSource(this, plan, proof.continuation)
             val manifest = plan.sourceSnapshotDigest.takeIf { plan.outboxManaged }
             val receipt = fetchAll("""
                 INSERT INTO nd_migration_retirement(resource_id,migration_id,outbox_manifest) VALUES (:resource,:migration,:outbox)

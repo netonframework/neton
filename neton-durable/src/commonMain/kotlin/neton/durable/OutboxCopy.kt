@@ -165,9 +165,10 @@ internal object OutboxCopy {
             OutboxContinuationTransfer.offer(db, "TARGET")?.move?.matches(plan) == false) throw MigrationBatchConflict()
     }
 
-    suspend fun requireFrozenSource(db: DbContext, plan: MigrationCutoverPlan) {
-        if (OutboxContinuationTransfer.hasProfile(db) && (!OutboxContinuationTransfer.installed(db) ||
-                OutboxContinuationTransfer.offer(db, "SOURCE")?.move?.matches(plan) != true))
+    suspend fun requireFrozenSource(db: DbContext, plan: MigrationCutoverPlan, standby: OutboxContinuationOffer?) {
+        if (OutboxContinuationTransfer.hasProfile(db) != (standby != null)) throw MigrationBatchConflict()
+        if (standby != null && (!standby.move.matches(plan) || !OutboxContinuationTransfer.installed(db) ||
+                OutboxContinuationTransfer.offer(db, "SOURCE") != standby))
             throw MigrationBatchConflict()
         if (db.fetchAll("""
             SELECT 1 FROM nd_outbox_writer WHERE singleton AND resource_id=:resource AND generation=:epoch

@@ -18,6 +18,7 @@ import neton.durable.MigrationPayloadBinding
 import neton.durable.MigrationRetirementReceipt
 import neton.durable.MigrationSourceIdentity
 import neton.durable.MigrationSourceRecord
+import neton.durable.MigrationStandbyReservation
 import neton.durable.MultiResourceMigration
 import neton.durable.OutboxCopyPage
 import neton.durable.OutboxAuthorityRead
@@ -144,7 +145,8 @@ internal fun migrationFixture(args: Array<String>, port: Int, auth: String, db: 
                     ctx.response.text("INVALID")
                 }
             }
-            for (operation in listOf("reservation", "verify", "retire", "retire-outbox", "retirement",
+            for (operation in listOf("reservation", "standby", "verify", "retire", "retire-outbox", "retirement",
+                "retire-outbox-plan-only",
                 "activate", "activate-outbox", "activation", "activate-grouped-outbox", "grouped-activation"))
                 post("/migration/cutover/$operation") { ctx ->
                     if (ctx.request.headers["Authorization"] != auth) {
@@ -164,12 +166,16 @@ internal fun migrationFixture(args: Array<String>, port: Int, auth: String, db: 
                         }
                         val result = when (operation) {
                             "reservation" -> batches.reservation(plan)?.let { Json.encodeToString(it) }
+                            "standby" -> batches.standbyReservation(plan)?.let { Json.encodeToString(it) }
                             "verify" -> {
                                 if (!batches.recordVerified(authority, version, digest)) throw MigrationBatchConflict()
                                 "VERIFIED"
                             }
                             "retire" -> Json.encodeToString(batches.retire(authority, plan, ::trustedReservation))
-                            "retire-outbox" -> Json.encodeToString(batches.retireOutbox(authority, plan, ::trustedReservation))
+                            "retire-outbox-plan-only" -> Json.encodeToString(batches.retireOutbox(authority, plan, ::trustedReservation))
+                            "retire-outbox" -> Json.encodeToString(batches.retireReservedOutbox(authority, plan) { key ->
+                                lookup("standby", key)?.let { Json.decodeFromString<MigrationStandbyReservation>(it) }
+                            })
                             "retirement" -> batches.retirement(plan)?.let { Json.encodeToString(it) }
                             "activate-outbox" -> Json.encodeToString(
                                 batches.activateOutbox(authority, plan, version, digest, ::trustedRetirement))

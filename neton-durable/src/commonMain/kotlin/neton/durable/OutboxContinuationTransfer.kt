@@ -27,6 +27,9 @@ data class OutboxContinuationOffer(val move: OutboxContinuationMove, val offerId
     init { require(outboxUuid.matches(offerId)) }
 }
 
+@Serializable
+data class MigrationStandbyReservation(val plan: MigrationCutoverPlan, val continuation: OutboxContinuationOffer? = null)
+
 internal object OutboxContinuationTransfer {
     const val PROFILE = "z:profile"
     const val MAX_TAIL = 4096

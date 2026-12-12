@@ -348,6 +348,9 @@ def run(binary, with_restore=False, with_saga_group=False, with_frozen_saga_grou
                     FROM nd_migration_control WHERE resource_id=:'resource' AND migration_id=:'migration';
                 """, resource=source_binding[0], migration=migration), "FROZEN|0")
 
+            target("ALTER TABLE nd_outbox_continuation_move RENAME TO unavailable_move;")
+            refused_retirement()
+            target("ALTER TABLE unavailable_move RENAME TO nd_outbox_continuation_move;")
             refused_retirement()
             for index, page in enumerate(pages):
                 importer_proc, importer = import_page(importer_proc, importer, peers, index, page, seen[index])
@@ -378,6 +381,7 @@ def run(binary, with_restore=False, with_saga_group=False, with_frozen_saga_grou
                 expect(target("SELECT writable FROM nd_outbox_writer;"), "f")
 
             def retire():
+                expect(cut(origin, "retire-outbox-plan-only", 0), (409, b"CONFLICT"))
                 source("UPDATE fixture_continuation_workflow SET body='9' WHERE namespace='beta';")
                 refused_retirement()
                 source("UPDATE fixture_continuation_workflow SET body='7' WHERE namespace='beta';")
@@ -416,6 +420,9 @@ def run(binary, with_restore=False, with_saga_group=False, with_frozen_saga_grou
                     kill(importer_proc)
                 importer_proc, importer = control(target_uri, target_binding, origin, peers)
                 expect(json.loads(ok(importer, path, input))["receiptId"], receipt_id)
+                prior = cut(origin, "retirement", 0)
+                expect(prior[0], 200)
+                expect(cut(origin, "retire-outbox", 0), prior)
                 expect(target(state), source(state))
 
             return retire, activation, activate

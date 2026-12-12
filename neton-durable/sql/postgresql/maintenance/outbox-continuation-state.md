@@ -29,6 +29,12 @@ manifest. If a projection is marked, the maintenance role needs SELECT and INSER
 on an empty, insertable view. A busy gate or an incomplete target is not proof
 of readiness. Keep the source frozen and retry with the same plan.
 
+Use `MigrationBatches.retireReservedOutbox` with a trusted lookup of the target's
+`standbyReservation`. The source compares the full offer, including its ID, to
+the one pinned before drain. A missing offer cannot downgrade the move to an
+ordinary Outbox transfer. The plan-only `retireOutbox` API remains available for
+ordinary transfers and for reading an already committed retirement receipt.
+
 This preflight does not run application triggers or hold a lock across the
 network. Activation repeats the checks. A later schema change or a failing
 installer still requires repair at the original target, not reopening the source.
