@@ -21,6 +21,7 @@ kotlin {
         implementation(project(":neton-durable"))
         implementation(project(":neton-saga"))
         implementation(project(":neton-storage"))
+        implementation(project(":neton-security"))
         implementation(libs.kotlinx.serialization.json)
         implementation(libs.kotlinx.coroutines.core)
     }

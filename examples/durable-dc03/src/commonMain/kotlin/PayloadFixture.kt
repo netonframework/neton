@@ -19,6 +19,7 @@ import neton.database.api.DbContext
 import neton.durable.AuthorityLookup
 import neton.durable.CommandDenied
 import neton.durable.DurableStoragePaused
+import neton.durable.FrozenVersionScope
 import neton.durable.MigrationBatchConflict
 import neton.durable.MigrationCutoverPlan
 import neton.durable.MigrationGroupMember
@@ -67,11 +68,12 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
     val versionedMultipart = getEnv("DC03_PAYLOAD_VERSIONED_MULTIPART") == "1"
     val deleteRecovery = getEnv("DC03_PAYLOAD_VERSION_DELETE_RECOVERY") == "1"
     val closedActivation = getEnv("DC03_PAYLOAD_CLOSED_ACTIVATION") == "1"
+    val frozenScope = getEnv("DC03_PAYLOAD_FROZEN_SCOPE")?.let { Json.decodeFromString<FrozenVersionScope>(it) }
     val targetEndpoint = getEnv("DC03_PAYLOAD_TARGET_ENDPOINT")
     require(!closedActivation || (closedExternalDrain && targetEndpoint != null && migrationDb !== db)) {
         "Joined closed external activation requires a closed external source and an independent target"
     }
-    require(!closedExternalDrain || targetEndpoint == null || closedActivation) {
+    require(!closedExternalDrain || targetEndpoint == null || closedActivation || frozenScope != null) {
         "Closed external drain fixture does not expose migration activation"
     }
     runBlocking {
@@ -90,6 +92,7 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
     require(!versionedDirect || (closedExternalDrain && directEnabled && !closedActivation))
     val versionedStorage = if (versionedDirect) storage as VersionedStorageOperator else null
     val externalTenant = getEnv("DC03_PAYLOAD_DIRECT_TENANT") ?: "payload-external-proof"
+    require(frozenScope == null || (closedExternalDrain && !closedActivation && frozenScope.sourceTenant == externalTenant))
     val closureVerifier = PayloadUploadClosureVerifier { tenant, upload ->
         db.fetchAll("""
             SELECT 1 FROM fixture_external_closure WHERE tenant=:tenant
@@ -148,7 +151,7 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
     }
 
     try {
-        val migration = targetEndpoint?.let { endpoint ->
+        val migration = targetEndpoint?.takeIf { frozenScope == null }?.let { endpoint ->
             val bucket = env("TARGET_BUCKET")
             require(endpoint != env("ENDPOINT") || bucket != env("BUCKET"))
             val target = StorageOperatorFactory.create(SourceConfig(type = "s3", endpoint = endpoint,
@@ -174,6 +177,15 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
                     response.statusCode == 200 && response.body == "ISOLATED"
                 } catch (_: HttpClientException) { false }
             }
+        }
+        val frozen = frozenScope?.let {
+            val endpoint = checkNotNull(targetEndpoint)
+            require(migrationDb !== db && (endpoint != env("ENDPOINT") || env("TARGET_BUCKET") != env("BUCKET")))
+            val target = StorageOperatorFactory.create(SourceConfig(type = "s3", endpoint = endpoint,
+                region = "us-east-1", bucket = env("TARGET_BUCKET"), accessKey = env("TARGET_ACCESS"),
+                secretKey = env("TARGET_SECRET"), pathStyle = true), client)
+            FrozenVersionFixture(db, migrationDb, it, storage as S3VersionedMultipartStorage, target, client, auth,
+                env("FROZEN_ISOLATION_VERIFIER"))
         }
         Neton.run(args) {
             http { this.port = port }
@@ -201,6 +213,7 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
             }
             routing {
                 get("/ready") { it.response.text("payload") }
+                frozen?.routes(this, auth)
                 if (closedExternalDrain) post("/payload/io-drain/seal") { ctx ->
                     if (ctx.request.headers["Authorization"] != auth) {
                         ctx.response.status = HttpStatus.UNAUTHORIZED

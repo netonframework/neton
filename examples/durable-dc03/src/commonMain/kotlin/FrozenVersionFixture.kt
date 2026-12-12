@@ -1,0 +1,177 @@
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+import kotlinx.coroutines.flow.collect
+import neton.core.http.HttpHeaders
+import neton.core.http.HttpStatus
+import neton.core.interfaces.RequestEngine
+import neton.database.api.DbContext
+import neton.durable.AuthorityLookup
+import neton.durable.ExternalPayloadAuthorityRead
+import neton.durable.FrozenVersionInventory
+import neton.durable.FrozenVersionIsolation
+import neton.durable.FrozenVersionIsolationVerifier
+import neton.durable.FrozenVersionScope
+import neton.durable.FrozenVersionRetiredProof
+import neton.durable.FrozenVersionTarget
+import neton.durable.MigrationAuthority
+import neton.durable.MigrationBatch
+import neton.durable.MigrationBatchConflict
+import neton.durable.MigrationBatches
+import neton.durable.MigrationPayloadCopyRejected
+import neton.http.client.HttpClient
+import neton.http.client.HttpClientBody
+import neton.http.client.HttpClientException
+import neton.http.client.HttpClientMethod
+import neton.http.client.HttpClientRequest
+import neton.http.client.HttpClientStreamChunk
+import neton.routing.post
+import neton.security.digest.Sha256
+import neton.storage.StorageException
+import neton.storage.StorageOperator
+import neton.storage.WriteOptions
+import neton.storage.s3.S3VersionedMultipartStorage
+import kotlin.time.Duration.Companion.seconds
+
+@Serializable
+private data class FrozenFixtureAuthority(val migration: String, val planDigest: String, val controllerToken: String) {
+    fun authority() = MigrationAuthority(migration, planDigest, controllerToken)
+}
+
+@Serializable
+private data class FrozenFxBatch(val id: String, val requestDigest: String, val expectedVersion: Long,
+    val cursor: Long, val nextCursor: Long) {
+    fun batch() = MigrationBatch(id, requestDigest, expectedVersion, cursor, nextCursor)
+}
+
+@Serializable
+private data class FrozenFxCopy(val authority: FrozenFixtureAuthority, val batch: FrozenFxBatch,
+    val inventoryDigest: String, val sourceKey: String, val slot: String, val sizeBytes: Long, val targetOwner: String)
+
+@Serializable
+private data class FrozenFxLookup(val batch: String, val slot: String, val token: String, val owner: String)
+
+internal class FrozenVersionFixture(private val source: DbContext, private val targetDb: DbContext, private val scope: FrozenVersionScope,
+    sourceStore: S3VersionedMultipartStorage, private val targetStore: StorageOperator,
+    private val client: HttpClient, auth: String, isolationUrl: String) {
+    private val inventory = FrozenVersionInventory(source, scope, FrozenVersionIsolationVerifier { proposal ->
+        try {
+            val response = client.request(HttpClientRequest(HttpClientMethod.Post, isolationUrl,
+                HttpHeaders.of("Authorization" to auth), HttpClientBody.Json(Json.encodeToString(proposal))))
+            if (response.statusCode == 200) Json.decodeFromString<FrozenVersionIsolation>(response.body) else null
+        } catch (_: HttpClientException) {
+            null
+        }
+    })
+    private val sourceBatches = MigrationBatches(source, scope.plan.sourceResource)
+    private val targetBatches = MigrationBatches(targetDb, scope.plan.targetResource)
+    private val keys = mapOf("source" to scope.plan.sourceResource, "migration" to scope.plan.migration)
+    private val target = FrozenVersionTarget(targetDb, scope, buildMap {
+        scope.directStore?.let { put(it, sourceStore) }
+        put(sourceStore.multipartNamespace, sourceStore)
+    }, readTrustedProof = { expected ->
+        check(expected == scope)
+        val current = source.fetchAll("""
+            SELECT controller_token FROM nd_migration_control WHERE resource_id=:source AND migration_id=:migration AND phase='FROZEN'
+        """.trimIndent(), keys).singleOrNull()?.string("controller_token")
+        current?.let { inventory.proof(MigrationAuthority(scope.plan.migration, scope.plan.planDigest, it)) }
+    }, putTargetOnce = { key, bytes -> targetStore.write(key, bytes, WriteOptions(overwrite = false)) },
+        readTarget = ::readTarget, sha256 = Sha256::hex)
+
+    private suspend fun readTarget(key: String, maxBytes: Int): ByteArray {
+        require(maxBytes in 0..1_048_576)
+        val bytes = ByteArray(maxBytes)
+        var size = 0
+        var ended = false
+        client.stream(HttpClientRequest(HttpClientMethod.Get, targetStore.presignRead(key, 15.seconds))).collect { chunk ->
+            when (chunk) {
+                is HttpClientStreamChunk.Start -> require(chunk.statusCode == 200)
+                is HttpClientStreamChunk.Bytes -> {
+                    require(chunk.bytes.size <= maxBytes - size)
+                    chunk.bytes.copyInto(bytes, size)
+                    size += chunk.bytes.size
+                }
+                is HttpClientStreamChunk.End -> ended = true
+                else -> throw MigrationBatchConflict()
+            }
+        }
+        if (!ended) throw MigrationBatchConflict()
+        return bytes.copyOf(size)
+    }
+
+    fun routes(router: RequestEngine, auth: String) = with(router) {
+        for (op in listOf("profile", "pin-source", "publish", "proof", "source-takeover", "target-takeover",
+            "target-pin", "copy", "seal", "retire", "plain-retire", "activate", "plain-activate", "lookup")) post("/frozen-versions/$op") { ctx ->
+            if (ctx.request.headers["Authorization"] != auth) {
+                ctx.response.status = HttpStatus.UNAUTHORIZED
+                return@post ctx.response.text("unauthorized")
+            }
+            try {
+                val body = ctx.request.text()
+                fun authority() = Json.decodeFromString<FrozenFixtureAuthority>(body).authority()
+                val result = when (op) {
+                    "profile" -> target.profileDigest()
+                    "pin-source" -> "PINNED".also { inventory.pinSource(authority()) }
+                    "publish" -> Json.encodeToString(inventory.publish(authority()))
+                    "proof" -> inventory.proof(authority())?.let { Json.encodeToString(it) } ?: "UNKNOWN"
+                    "source-takeover", "target-takeover" -> (if (op == "source-takeover") sourceBatches else targetBatches)
+                        .takeover(authority(), 120_000).let {
+                        Json.encodeToString(FrozenFixtureAuthority(it.migration, it.planDigest, it.controllerToken))
+                    }
+                    "target-pin" -> Json.encodeToString(target.pin(authority()))
+                    "copy" -> {
+                        val req = Json.decodeFromString<FrozenFxCopy>(body)
+                        Json.encodeToString(target.copyOrRecover(req.authority.authority(), req.batch.batch(), req.inventoryDigest,
+                            req.sourceKey, req.slot, req.sizeBytes, req.targetOwner) { binding, _ ->
+                            check(execute("INSERT INTO fixture_frozen_copy VALUES (:batch,CAST(:key AS uuid))",
+                                mapOf("batch" to req.batch.id, "key" to binding.objectKey)) == 1L)
+                        })
+                    }
+                    "seal" -> Json.encodeToString(target.verifyAndSeal(authority()))
+                    "retire" -> Json.encodeToString(inventory.retire(authority()) { plan ->
+                        target.ready()?.takeIf { it.plan == plan }
+                    })
+                    "plain-retire" -> Json.encodeToString(sourceBatches.retire(authority(), scope.plan) { it })
+                    "plain-activate" -> {
+                        val ready = target.ready() ?: throw MigrationBatchConflict()
+                        Json.encodeToString(targetBatches.activate(authority(), scope.plan, ready.manifestVersion,
+                            ready.manifestDigest, sourceBatches::retirement) {})
+                    }
+                    "activate" -> Json.encodeToString(target.activate(authority(), { expected ->
+                        check(expected == scope)
+                        val receipt = sourceBatches.retirement(scope.plan) ?: return@activate null
+                        val proof = inventory.retiredProof(receipt) ?: return@activate null
+                        val ready = inventory.retirementReadiness(receipt) ?: return@activate null
+                        FrozenVersionRetiredProof(receipt, proof, ready)
+                    }) { owners ->
+                        for (owner in owners) check(execute("INSERT INTO fixture_installed_payload_owner VALUES (:owner,CAST(:key AS uuid))",
+                            mapOf("owner" to owner.owner, "key" to owner.binding.objectKey)) == 1L)
+                    })
+                    else -> {
+                        val req = Json.decodeFromString<FrozenFxLookup>(body)
+                        val ready = target.ready() ?: throw MigrationBatchConflict()
+                        val reader = ExternalPayloadAuthorityRead(targetDb, scope.plan, ready.manifestVersion, ready.manifestDigest,
+                            scope.targetTenant, sourceBatches::retirement, { key, bytes, lease ->
+                                lease.checkLive()
+                                readTarget(key, bytes).also { lease.checkLive() }
+                            }, { Sha256.hex(it) })
+                        when (val lookup = reader.lookupOwned(req.batch, req.slot, req.token, req.owner) { true }) {
+                            is AuthorityLookup.Found -> lookup.value.decodeToString(throwOnInvalidSequence = true)
+                            AuthorityLookup.NotFound -> "NOT_FOUND"
+                            AuthorityLookup.Unknown -> "UNKNOWN"
+                        }
+                    }
+                }
+                ctx.response.text(result)
+            } catch (_: MigrationBatchConflict) {
+                ctx.response.status = HttpStatus.CONFLICT
+                ctx.response.text("REFUSED")
+            } catch (_: MigrationPayloadCopyRejected) {
+                ctx.response.status = HttpStatus.CONFLICT
+                ctx.response.text("REFUSED")
+            } catch (_: StorageException) {
+                ctx.response.status = HttpStatus.CONFLICT
+                ctx.response.text("REFUSED")
+            }
+        }
+    }
+}

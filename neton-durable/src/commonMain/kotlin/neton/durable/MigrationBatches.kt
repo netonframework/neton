@@ -121,13 +121,21 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
         apply: suspend DbContext.(List<MigrationRecordMapping>) -> Unit): MigrationBatchReceipt =
         commit(authority, batch, listOf(binding), records, retainUntilEpochMillis, targetOwner, apply)
 
+    internal suspend fun commitFrozenVersionCopy(authority: MigrationAuthority, batch: MigrationBatch,
+        binding: FrozenVersionCopyBinding, owner: PendingMigrationOwner, records: List<MigrationSourceRecord>,
+        admit: suspend DbContext.() -> Unit, apply: suspend DbContext.(List<MigrationRecordMapping>) -> Unit): MigrationBatchReceipt =
+        commit(authority, batch, listOf(binding.target), records, binding.source.retainUntilEpochMillis, owner, apply,
+            binding, admit)
+
     private suspend fun commit(authority: MigrationAuthority, batch: MigrationBatch, attempt: List<MigrationPayloadBinding>,
         records: List<MigrationSourceRecord>, retainUntilEpochMillis: Long?, targetOwner: PendingMigrationOwner?,
-        apply: suspend DbContext.(List<MigrationRecordMapping>) -> Unit): MigrationBatchReceipt {
+        apply: suspend DbContext.(List<MigrationRecordMapping>) -> Unit, frozen: FrozenVersionCopyBinding? = null,
+        admitFrozen: (suspend DbContext.() -> Unit)? = null): MigrationBatchReceipt {
         require(batch.id.length in 1..128 && hash(batch.requestDigest))
         require(batch.cursor >= 0 && batch.nextCursor > batch.cursor && batch.expectedVersion in 0..<Long.MAX_VALUE)
-        return controlled(authority) { control ->
-            if (control.boolean("cutover_source")) throw MigrationBatchConflict()
+        return controlled(authority, terminalPhase = if (frozen != null) "ACTIVATED" else null) { control ->
+            if (control.boolean("cutover_source") || control.boolean("frozen_version_target") != (frozen != null) ||
+                (frozen != null && control.string("controller_token") != authority.controllerToken)) throw MigrationBatchConflict()
             val query = scope(authority) + ("batch" to batch.id)
             val previous = fetchAll("""
                 SELECT request_digest,cursor_before,cursor_after,manifest_version,receipt_id::text AS receipt
@@ -147,8 +155,10 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
                 return@controlled MigrationBatchReceipt(batch.id, previous.string("receipt"), previous.long("cursor_after"),
                     previous.long("manifest_version"), bindings)
             }
-            if (control.long("cursor_pos") != batch.cursor || control.long("manifest_version") != batch.expectedVersion)
+            if (control.string("phase") != "FROZEN" || control.long("cursor_pos") != batch.cursor ||
+                control.long("manifest_version") != batch.expectedVersion)
                 throw MigrationBatchConflict()
+            if (admitFrozen != null) admitFrozen()
             require(attempt.size <= 100 && attempt.distinctBy { it.slot }.size == attempt.size &&
                 attempt.distinctBy { it.objectKey }.size == attempt.size)
             require(records.size <= 1000 && records.distinctBy { it.identity }.size == records.size)
@@ -160,7 +170,7 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
                 "version" to version)).single().string("receipt")
             // Catalog collectors also lock the payload row; acquire multiple keys in a stable order.
             val bindings = attempt.sortedBy { it.objectKey }
-                .map { bindPayload(query, receipt, it, retainUntilEpochMillis, targetOwner) }.sortedBy { it.slot }
+                .map { bindPayload(query, receipt, it, retainUntilEpochMillis, targetOwner, frozen) }.sortedBy { it.slot }
             val mappings = records.map { mapSource(query, it) }
             apply(mappings)
             check(execute("""
@@ -172,7 +182,8 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
     }
 
     private suspend fun DbContext.bindPayload(query: Map<String, String>, receipt: String,
-        binding: MigrationPayloadBinding, retainUntilEpochMillis: Long?, targetOwner: PendingMigrationOwner?): MigrationPayloadBinding {
+        binding: MigrationPayloadBinding, retainUntilEpochMillis: Long?, targetOwner: PendingMigrationOwner?,
+        frozen: FrozenVersionCopyBinding?): MigrationPayloadBinding {
         require(binding.slot.length in 1..128 && binding.tenant.length in 1..128 &&
             uuid.matches(binding.objectKey) && hash(binding.digest) && binding.sizeBytes >= 0)
         val key = mapOf("tenant" to binding.tenant, "key" to binding.objectKey)
@@ -189,6 +200,8 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
             ",source_object_key,source_owner,source_profile,source_retain_until_ms,source_multipart_store"
         val externalValues = if (external == null) "" else
             ",CAST(:source_key AS uuid),:source_owner,:source_profile,:source_retention,NULLIF(:source_store,'')"
+        val frozenColumns = if (frozen == null) "" else ",frozen_inventory_digest,frozen_source_version,frozen_source_store"
+        val frozenValues = if (frozen == null) "" else ",:inventory,:provider_version,:frozen_store"
         val args = query + key + mapOf("slot" to binding.slot, "digest" to binding.digest, "size" to binding.sizeBytes)
         val ownerArgs = targetOwner?.let {
             mapOf("owner" to it.owner, "owner_source" to it.sourceResource, "owner_tenant" to it.sourceTenant)
@@ -198,11 +211,15 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
             mapOf("source_key" to it.objectKey, "source_owner" to it.owner, "source_profile" to it.profile.name,
                 "source_retention" to it.retainUntilEpochMillis, "source_store" to it.multipartStore.orEmpty())
         }.orEmpty()
+        val frozenArgs = frozen?.let {
+            mapOf("inventory" to it.input.inventoryDigest, "provider_version" to it.source.providerVersion,
+                "frozen_store" to it.source.store)
+        }.orEmpty()
         if (execute("""
-            INSERT INTO nd_migration_batch_payload(resource_id,migration_id,batch_id,slot,tenant,object_key,digest,size_bytes$ownerColumn$externalColumns)
-            VALUES (:resource,:migration,:batch,:slot,:tenant,CAST(:key AS uuid),:digest,:size$ownerValue$externalValues)
+            INSERT INTO nd_migration_batch_payload(resource_id,migration_id,batch_id,slot,tenant,object_key,digest,size_bytes$ownerColumn$externalColumns$frozenColumns)
+            VALUES (:resource,:migration,:batch,:slot,:tenant,CAST(:key AS uuid),:digest,:size$ownerValue$externalValues$frozenValues)
             ON CONFLICT (object_key) DO NOTHING
-        """.trimIndent(), args + ownerArgs + externalArgs) != 1L)
+        """.trimIndent(), args + ownerArgs + externalArgs + frozenArgs) != 1L)
             throw MigrationBatchConflict()
         val pin = "neton-migration:$receipt"
         if (targetOwner == null) {
@@ -305,10 +322,13 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
         publishOwners(targetTenant, owners)
     }
 
-    private suspend fun DbContext.publishOwners(tenant: String, owners: List<PendingOwner>) {
-        for (pending in owners.sortedBy { it.payload.binding.objectKey }) {
-            val key = mapOf("tenant" to tenant, "key" to pending.payload.binding.objectKey,
-                "pin" to "neton-migration:${pending.receipt}", "owner" to pending.payload.owner)
+    private suspend fun DbContext.publishOwners(tenant: String, owners: List<PendingOwner>) =
+        publishFrozenVersionOwners(tenant, owners.map { it.payload to it.receipt })
+
+    internal suspend fun DbContext.publishFrozenVersionOwners(tenant: String, owners: List<Pair<MigrationOwnedPayload, String>>) {
+        for ((payload, receipt) in owners.sortedBy { it.first.binding.objectKey }) {
+            val key = mapOf("tenant" to tenant, "key" to payload.binding.objectKey,
+                "pin" to "neton-migration:$receipt", "owner" to payload.owner)
             if (execute("""
                 UPDATE nd_payload SET state='LIVE',migration_owner_pending=false
                 WHERE tenant=:tenant AND object_key=CAST(:key AS uuid)
@@ -437,7 +457,7 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
     suspend fun recordVerified(authority: MigrationAuthority, version: Long, digest: String): Boolean {
         require(hash(digest))
         return controlled(authority) { row ->
-            if (row.long("manifest_version") != version) return@controlled false
+            if (row.boolean("frozen_version_target") || row.long("manifest_version") != version) return@controlled false
             execute("UPDATE nd_migration_control SET verified_version=:version,verified_digest=:digest WHERE resource_id=:resource AND migration_id=:migration",
                 scope(authority) + mapOf("version" to version, "digest" to digest)) == 1L
         }
@@ -458,7 +478,8 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
         requirePlan(plan, resource == plan.targetResource)
         return db.cutover(plan).takeIf {
             it.string("phase") == "FROZEN" &&
-                (it.stringOrNull("closed_external_profile_digest") == null || it.stringOrNull("activation_group") != null)
+                (it.stringOrNull("closed_external_profile_digest") == null || it.stringOrNull("activation_group") != null) &&
+                (it.stringOrNull("frozen_version_profile_digest") == null || frozenVersionReady(plan))
         }?.let { plan }
     }
 
@@ -490,10 +511,13 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
         readTrustedReservation: suspend (MigrationCutoverPlan) -> MigrationCutoverPlan?,
     ): MigrationRetirementReceipt {
         requireAuthorityPlan(authority, plan)
-        retirement(plan)?.let { return it }
+        val prior = retirement(plan)
+        if (!plan.outboxManaged && db.requiresFrozenVersionRetirement(plan)) throw MigrationBatchConflict()
+        if (prior != null) return prior
         if (readTrustedReservation(plan) != plan) throw MigrationBatchConflict()
         return controlled(authority, exclusive = true, terminalPhase = "RETIRED") { control ->
             val row = cutover(plan)
+            if (!plan.outboxManaged && requiresFrozenVersionRetirement(plan)) throw MigrationBatchConflict()
             retirementReceipt(plan, row)?.let { return@controlled it }
             if (!verified(control, control.long("manifest_version"), plan.sourceSnapshotDigest))
                 throw MigrationBatchConflict()
@@ -592,14 +616,25 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
         }
     }
 
+    internal suspend fun activateFrozenVersionTarget(authority: MigrationAuthority, plan: MigrationCutoverPlan,
+        profile: String, version: Long, digest: String, readTrustedRetirement: suspend (MigrationCutoverPlan) -> MigrationRetirementReceipt?,
+        admit: suspend DbContext.() -> Unit): MigrationActivationReceipt =
+        activatePlan(authority, plan, version, digest, readTrustedRetirement, null, frozenProfile = profile, admit = admit)
+
     private suspend fun activatePlan(authority: MigrationAuthority, plan: MigrationCutoverPlan, version: Long, digest: String,
         readTrustedRetirement: suspend (MigrationCutoverPlan) -> MigrationRetirementReceipt?,
         barrier: MigrationActivationBarrier?,
         payloadProfile: String? = null,
+        frozenProfile: String? = null,
         admit: suspend DbContext.() -> Unit,
     ): MigrationActivationReceipt {
         requireAuthorityPlan(authority, plan)
-        activation(plan, version, digest)?.let { return it }
+        check(!db.inTransaction())
+        requirePlan(plan, resource == plan.targetResource)
+        require(version >= 0 && hash(digest))
+        val initial = db.cutover(plan)
+        if (initial.stringOrNull("frozen_version_profile_digest") != frozenProfile) throw MigrationBatchConflict()
+        activationReceipt(plan, version, digest, initial)?.let { return it }
         val proof = readTrustedRetirement(plan) ?: throw MigrationBatchConflict()
         if (proof.plan != plan || !uuid.matches(proof.receiptId)) throw MigrationBatchConflict()
         return controlled(authority, exclusive = true, terminalPhase = "ACTIVATED") { control ->
@@ -612,7 +647,11 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
             if (!verified(control, version, digest)) throw MigrationBatchConflict()
             val expectedGroup = row.stringOrNull("activation_group")
             val closedProfile = row.stringOrNull("closed_external_profile_digest")
-            if (closedProfile != null) {
+            if (row.stringOrNull("frozen_version_profile_digest") != frozenProfile) throw MigrationBatchConflict()
+            if (frozenProfile != null) {
+                if (closedProfile != null || expectedGroup != null || barrier != null || payloadProfile != null)
+                    throw MigrationBatchConflict()
+            } else if (closedProfile != null) {
                 if (closedProfile != payloadProfile || expectedGroup == null ||
                     barrier?.matches(expectedGroup, MigrationGroupMember(plan, version, digest), proof) != true)
                     throw MigrationBatchConflict()
@@ -623,14 +662,19 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
                     throw MigrationBatchConflict()
             } else if (barrier != null) throw MigrationBatchConflict()
             admit()
-            val profileColumn = if (closedProfile == null) "" else ",closed_external_profile_digest"
-            val profileValue = if (closedProfile == null) "" else ",:profile"
+            val profileColumn = when {
+                frozenProfile != null -> ",frozen_version_profile_digest"
+                closedProfile != null -> ",closed_external_profile_digest"
+                else -> ""
+            }
+            val profile = frozenProfile ?: closedProfile
+            val profileValue = if (profile == null) "" else ",:profile"
             val receipt = fetchAll("""
                 INSERT INTO nd_migration_activation(resource_id,migration_id,retirement_id,manifest_version,manifest_digest$profileColumn)
                 VALUES (:resource,:migration,CAST(:retirement AS uuid),:version,:digest$profileValue)
                 RETURNING receipt_id::text AS receipt
             """.trimIndent(), scope(authority) + mapOf("retirement" to proof.receiptId, "version" to version, "digest" to digest) +
-                (closedProfile?.let { mapOf("profile" to it) } ?: emptyMap()))
+                (profile?.let { mapOf("profile" to it) } ?: emptyMap()))
                 .single().string("receipt")
             setCutoverPhase(authority, "ACTIVATED")
             MigrationActivationReceipt(plan, proof.receiptId, receipt, version, digest)
@@ -648,6 +692,7 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
                 p.target_incarnation::text AS target_incarnation,p.source_snapshot_digest,p.outbox_managed,p.activation_group,
                 to_jsonb(p)->>'closed_external_profile_digest' AS closed_external_profile_digest,
                 to_jsonb(p)->>'closed_external_group_roster_digest' AS closed_external_group_roster_digest,
+                to_jsonb(p)->>'frozen_version_profile_digest' AS frozen_version_profile_digest,
                 r.receipt_id::text AS retirement,r.outbox_manifest,a.receipt_id::text AS activation,a.retirement_id::text AS activation_proof,
                 a.manifest_version AS activation_version,a.manifest_digest AS activation_digest$groupedEvidence
             FROM nd_migration_control c JOIN nd_migration_cutover p USING (resource_id,migration_id)
@@ -663,6 +708,23 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
             row.string("source_snapshot_digest") != plan.sourceSnapshotDigest || row.boolean("outbox_managed") != plan.outboxManaged)
             throw MigrationBatchConflict()
         return row
+    }
+
+    private suspend fun frozenVersionReady(plan: MigrationCutoverPlan): Boolean = db.fetchAll("""
+        SELECT 1 FROM nd_frozen_version_target_seal s JOIN nd_migration_control c USING (resource_id,migration_id)
+        WHERE s.resource_id=:resource AND s.migration_id=:migration AND s.manifest_version=c.manifest_version
+          AND s.manifest_version=c.verified_version AND s.manifest_digest=c.verified_digest AND $migrationRestoreOpen
+    """.trimIndent(), mapOf("resource" to resource, "migration" to plan.migration)).isNotEmpty()
+
+    internal suspend fun <T> withFrozenVersionTarget(authority: MigrationAuthority, plan: MigrationCutoverPlan,
+        profile: String, allowActivated: Boolean = false, work: suspend DbContext.(Row) -> T): T {
+        requireAuthorityPlan(authority, plan)
+        requirePlan(plan, resource == plan.targetResource && !plan.outboxManaged)
+        return controlled(authority, exclusive = true, terminalPhase = if (allowActivated) "ACTIVATED" else null) { control ->
+            if (cutover(plan).stringOrNull("frozen_version_profile_digest") != profile ||
+                control.string("controller_token") != authority.controllerToken) throw MigrationBatchConflict()
+            work(control)
+        }
     }
 
     private fun retirementReceipt(plan: MigrationCutoverPlan, row: Row): MigrationRetirementReceipt? =
@@ -744,6 +806,7 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
             val row = fetchAll("""
                 SELECT c.plan_digest,c.controller_token,c.phase,c.cursor_pos,c.manifest_version,c.verified_digest,
                     c.verified_version IS NOT NULL AS verified,p.resource_id IS NOT NULL AS cutover,
+                    (to_jsonb(p)->>'frozen_version_profile_digest' IS NOT NULL) AS frozen_version_target,
                     COALESCE(p.source_resource=c.resource_id,false) AS cutover_source
                 FROM nd_migration_control c LEFT JOIN nd_migration_cutover p USING (resource_id,migration_id)
                 WHERE c.resource_id=:resource AND c.migration_id=:migration
