@@ -451,7 +451,10 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
     suspend fun reservation(plan: MigrationCutoverPlan): MigrationCutoverPlan? {
         check(!db.inTransaction())
         requirePlan(plan, resource == plan.targetResource)
-        return db.cutover(plan).takeIf { it.string("phase") == "FROZEN" }?.let { plan }
+        return db.cutover(plan).takeIf {
+            it.string("phase") == "FROZEN" &&
+                (it.stringOrNull("closed_external_profile_digest") == null || it.stringOrNull("activation_group") != null)
+        }?.let { plan }
     }
 
     /** Authoritative source lookup. A null means the matching source plan is still frozen, not redirected. */
@@ -530,11 +533,41 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
 
     internal suspend fun activatePayload(authority: MigrationAuthority, member: MigrationGroupMember,
         profile: String, readTrustedRetirement: suspend (MigrationCutoverPlan) -> MigrationRetirementReceipt?,
+        barrier: MigrationActivationBarrier? = null,
         admit: suspend DbContext.() -> Unit): MigrationActivationReceipt {
-        if (member.plan.outboxManaged || db.cutover(member.plan).stringOrNull("activation_group") != profile)
+        val row = db.cutover(member.plan)
+        val profileColumn = if (barrier == null) "activation_group" else "closed_external_profile_digest"
+        if (member.plan.outboxManaged || row.stringOrNull(profileColumn) != profile ||
+            (barrier == null && row.stringOrNull("closed_external_profile_digest") != null))
             throw MigrationBatchConflict()
         return activatePlan(authority, member.plan, member.manifestVersion, member.manifestDigest,
-            readTrustedRetirement, null, payloadProfile = profile, admit = admit)
+            readTrustedRetirement, barrier, payloadProfile = profile, admit = admit)
+    }
+
+    internal suspend fun pinGroupedClosedExternal(authority: MigrationAuthority, member: MigrationGroupMember,
+        profile: String, roster: String, group: String, sourceTenant: String, targetTenant: String) {
+        val plan = member.plan
+        requireAuthorityPlan(authority, plan)
+        requirePlan(plan, resource == plan.targetResource && !plan.outboxManaged)
+        controlled(authority, exclusive = true) { control ->
+            val row = cutover(plan)
+            if (!verified(control, member.manifestVersion, member.manifestDigest) ||
+                row.stringOrNull("closed_external_profile_digest") != profile ||
+                row.stringOrNull("closed_external_group_roster_digest") != roster) throw MigrationBatchConflict()
+            if (closedExternalDigest(closedExternalOwners(authority, plan.sourceResource, sourceTenant, targetTenant))
+                != member.manifestDigest) throw MigrationBatchConflict()
+            val pinned = row.stringOrNull("activation_group")
+            if (pinned != null) {
+                if (pinned != group) throw MigrationBatchConflict()
+                return@controlled
+            }
+            if (execute("""
+                UPDATE nd_migration_cutover SET activation_group=:group_digest,grouped_manifest_version=:version,
+                    grouped_manifest_digest=:digest
+                WHERE resource_id=:resource AND migration_id=:migration AND activation_group IS NULL
+            """.trimIndent(), scope(authority) + mapOf("group_digest" to group, "version" to member.manifestVersion,
+                "digest" to member.manifestDigest)) != 1L) throw MigrationBatchConflict()
+        }
     }
 
     private suspend fun activatePlan(authority: MigrationAuthority, plan: MigrationCutoverPlan, version: Long, digest: String,
@@ -556,18 +589,26 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
             }
             if (!verified(control, version, digest)) throw MigrationBatchConflict()
             val expectedGroup = row.stringOrNull("activation_group")
-            if (payloadProfile != null) {
+            val closedProfile = row.stringOrNull("closed_external_profile_digest")
+            if (closedProfile != null) {
+                if (closedProfile != payloadProfile || expectedGroup == null ||
+                    barrier?.matches(expectedGroup, MigrationGroupMember(plan, version, digest), proof) != true)
+                    throw MigrationBatchConflict()
+            } else if (payloadProfile != null) {
                 if (expectedGroup != payloadProfile || barrier != null) throw MigrationBatchConflict()
             } else if (expectedGroup != null) {
                 if (barrier?.matches(expectedGroup, MigrationGroupMember(plan, version, digest), proof) != true)
                     throw MigrationBatchConflict()
             } else if (barrier != null) throw MigrationBatchConflict()
             admit()
+            val profileColumn = if (closedProfile == null) "" else ",closed_external_profile_digest"
+            val profileValue = if (closedProfile == null) "" else ",:profile"
             val receipt = fetchAll("""
-                INSERT INTO nd_migration_activation(resource_id,migration_id,retirement_id,manifest_version,manifest_digest)
-                VALUES (:resource,:migration,CAST(:retirement AS uuid),:version,:digest)
+                INSERT INTO nd_migration_activation(resource_id,migration_id,retirement_id,manifest_version,manifest_digest$profileColumn)
+                VALUES (:resource,:migration,CAST(:retirement AS uuid),:version,:digest$profileValue)
                 RETURNING receipt_id::text AS receipt
-            """.trimIndent(), scope(authority) + mapOf("retirement" to proof.receiptId, "version" to version, "digest" to digest))
+            """.trimIndent(), scope(authority) + mapOf("retirement" to proof.receiptId, "version" to version, "digest" to digest) +
+                (closedProfile?.let { mapOf("profile" to it) } ?: emptyMap()))
                 .single().string("receipt")
             setCutoverPhase(authority, "ACTIVATED")
             MigrationActivationReceipt(plan, proof.receiptId, receipt, version, digest)
@@ -578,6 +619,8 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
         val row = fetchAll("""
             SELECT c.plan_digest,c.phase,p.source_resource,p.source_epoch,p.target_resource,p.target_epoch,
                 p.target_incarnation::text AS target_incarnation,p.source_snapshot_digest,p.outbox_managed,p.activation_group,
+                to_jsonb(p)->>'closed_external_profile_digest' AS closed_external_profile_digest,
+                to_jsonb(p)->>'closed_external_group_roster_digest' AS closed_external_group_roster_digest,
                 r.receipt_id::text AS retirement,r.outbox_manifest,a.receipt_id::text AS activation,a.retirement_id::text AS activation_proof,
                 a.manifest_version AS activation_version,a.manifest_digest AS activation_digest
             FROM nd_migration_control c JOIN nd_migration_cutover p USING (resource_id,migration_id)

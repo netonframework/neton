@@ -82,6 +82,25 @@ class PayloadMigrationCutover(
      * A committed replay returns the original receipt without consulting source or either object store.
      */
     suspend fun activateClosedExternalOwned(authority: MigrationAuthority, targetTenant: String,
+        install: suspend DbContext.(List<MigrationOwnedPayload>) -> Unit): MigrationActivationReceipt =
+        activateClosedExternalOwned(authority, targetTenant, null, install)
+
+    /** Provision the profile and the group roster first; pin the actual group once copying is verified. */
+    suspend fun pinGroupedClosedExternal(authority: MigrationAuthority, targetTenant: String,
+        group: MultiResourceMigration) {
+        val (roster, digest) = group.digestsFor(member)
+        target.pinGroupedClosedExternal(authority, member, closedExternalOwnerProfileDigest(targetTenant),
+            roster, digest, sourceTenant, targetTenant)
+    }
+
+    /** The ordinary group barrier and independent closed-external proof are both mandatory. */
+    suspend fun activateGroupedClosedExternalOwned(authority: MigrationAuthority, targetTenant: String,
+        barrier: MigrationActivationBarrier,
+        install: suspend DbContext.(List<MigrationOwnedPayload>) -> Unit): MigrationActivationReceipt =
+        activateClosedExternalOwned(authority, targetTenant, barrier, install)
+
+    private suspend fun activateClosedExternalOwned(authority: MigrationAuthority, targetTenant: String,
+        barrier: MigrationActivationBarrier?,
         install: suspend DbContext.(List<MigrationOwnedPayload>) -> Unit): MigrationActivationReceipt {
         check(!sourceDb.inTransaction() && !targetDb.inTransaction())
         val closedDrain = PayloadIoDrain(sourceDb, sourceTenant, closedExternal = true)
@@ -89,10 +108,11 @@ class PayloadMigrationCutover(
             withTimeoutOrNull(10_000) {
                 val inventory = target.closedExternalSources(authority, plan, sourceTenant, targetTenant, member.manifestDigest)
                 val retirement = source.retirement(plan) ?: return@withTimeoutOrNull null
+                if (barrier != null && barrier.retirement(member) != retirement) return@withTimeoutOrNull null
                 if (!closedDrain.matchesFrozenExternal(retirement, inventory)) return@withTimeoutOrNull null
                 retirement.takeIf { verifyExternalWriteIsolation(member, sourceTenant) }
             }
-        }) {
+        }, barrier) {
             with(target) {
                 publishClosedExternalPayloadOwners(authority, member.plan.sourceResource, sourceTenant,
                     targetTenant, member.manifestDigest, install)
@@ -109,6 +129,6 @@ class PayloadMigrationCutover(
                 if (!drain.seal(retirement)) return@withTimeoutOrNull null
                 retirement.takeIf { verifyExternalWriteIsolation(member, sourceTenant) }
             }
-        }, admit)
+        }, admit = admit)
     }
 }

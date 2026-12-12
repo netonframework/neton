@@ -178,7 +178,9 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
                     }
                 }
                 val jointOps = if (drainEnabled) listOf("joint-profile", "joint-retire", "joint-activate",
-                    "joint-activate-rollback", "joint-generic", "joint-activation") else emptyList()
+                    "joint-activate-rollback", "joint-generic", "joint-activation", "joint-roster",
+                    "joint-pin", "joint-pin-wrong", "joint-retire-peer", "joint-group-activate",
+                    "joint-group-generic") else emptyList()
                 if (migration != null && drainEnabled) post("/external-payload/joint-lookup") { ctx ->
                     if (ctx.request.headers["Authorization"] != auth) {
                         ctx.response.status = HttpStatus.UNAUTHORIZED

@@ -51,6 +51,11 @@ class MultiResourceMigration(db: DbContext, members: List<MigrationGroupMember>)
             mapOf("input" to canonical)).single().string("digest")
     }
 
+    internal suspend fun digestsFor(member: MigrationGroupMember): Pair<String, String> {
+        require(member in members)
+        return rosterDigest(db, members.map { it.plan }) to groupDigest()
+    }
+
     /** Read committed evidence from authenticated, pinned source authorities. Missing or ambiguous is not permission. */
     suspend fun authorize(readRetirement: suspend (MigrationCutoverPlan) -> MigrationRetirementReceipt?): MigrationActivationBarrier? {
         check(!db.inTransaction()) { "Group evidence must not join a caller transaction" }
@@ -75,8 +80,17 @@ class MultiResourceMigration(db: DbContext, members: List<MigrationGroupMember>)
         }
     }
 
-    private companion object {
-        val hash = Regex("[0-9a-f]{64}")
-        val id = Regex("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+    companion object {
+        private val hash = Regex("[0-9a-f]{64}")
+        private val id = Regex("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+
+        /** Provision before copying, when the immutable plans are known but target manifests are not. */
+        suspend fun rosterDigest(db: DbContext, plans: List<MigrationCutoverPlan>): String {
+            check(!db.inTransaction())
+            val group = MultiResourceMigration(db, plans.map { MigrationGroupMember(it, 0, it.sourceSnapshotDigest) })
+            val wire = "neton-cutover-roster-v1:" + Json.encodeToString(group.members.map { it.plan })
+            return db.fetchAll("SELECT encode(sha256(convert_to(:input,'UTF8')),'hex') AS digest",
+                mapOf("input" to wire)).single().string("digest")
+        }
     }
 }

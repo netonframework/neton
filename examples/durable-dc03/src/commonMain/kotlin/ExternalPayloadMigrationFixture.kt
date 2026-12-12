@@ -13,6 +13,7 @@ import neton.durable.MigrationGroupMember
 import neton.durable.MigrationPayloadCopyRejected
 import neton.durable.MigrationPayloadSource
 import neton.durable.MigrationOwnedPayload
+import neton.durable.MultiResourceMigration
 import neton.durable.PayloadCatalog
 import neton.durable.PayloadMigrationCutover
 import neton.durable.PayloadUpload
@@ -34,6 +35,10 @@ internal class ExternalPayloadMigrationFixture(private val db: DbContext, privat
     private val target = PayloadCatalog(db, "migration-target")
     private val batches = MigrationBatches(db, "target")
     private val origin = MigrationBatches(sourceDb, "origin")
+    private val peerPlan = MigrationCutoverPlan("peer", "1".repeat(64), "peer-origin", 1, "peer-target",
+        "75aca00b-36bc-4628-9a35-e828d889bebf", 2, "2".repeat(64))
+    private val peerOrigin = MigrationBatches(sourceDb, peerPlan.sourceResource)
+    private val peerTarget = MigrationBatches(db, peerPlan.targetResource)
     private val member = MigrationGroupMember(MigrationCutoverPlan("plan", "a".repeat(64), "origin", 1,
         "target", "8ccaab66-2096-4d8b-9e70-e4116257b588", 2, "c".repeat(64)), manifestVersion, "d".repeat(64))
     private fun cutover(member: MigrationGroupMember) =
@@ -184,7 +189,21 @@ internal class ExternalPayloadMigrationFixture(private val db: DbContext, privat
         val authority = MigrationAuthority("plan", member.plan.planDigest, fields[1])
         val actual = member.copy(manifestDigest = fields[2])
         val owned = cutover(actual)
+        fun group(other: MigrationCutoverPlan = peerPlan) = MultiResourceMigration(db,
+            listOf(actual, MigrationGroupMember(other, 0, other.sourceSnapshotDigest)))
+        suspend fun groupBarrier() = group().authorize {
+            if (it == peerPlan) peerOrigin.retirement(it) else origin.retirement(it)
+        } ?: throw MigrationPayloadCopyRejectedForFixture()
         return when (operation) {
+            "joint-roster" -> MultiResourceMigration.rosterDigest(db, listOf(peerPlan, actual.plan))
+            "joint-pin", "joint-pin-wrong" -> {
+                val other = if (operation == "joint-pin-wrong") peerPlan.copy(planDigest = "3".repeat(64)) else peerPlan
+                val actualGroup = group(other)
+                owned.pinGroupedClosedExternal(authority, "migration-target", actualGroup)
+                actualGroup.groupDigest()
+            }
+            "joint-retire-peer" -> peerOrigin.retire(
+                MigrationAuthority(peerPlan.migration, peerPlan.planDigest, fields[1]), peerPlan, peerTarget::reservation).receiptId
             "joint-profile" -> when {
                 fields[1] == "profile" && closedActivation -> owned.closedExternalOwnerProfileDigest("migration-target")
                 fields[1] == "profile" -> owned.ownerProfileDigest("migration-target")
@@ -195,7 +214,10 @@ internal class ExternalPayloadMigrationFixture(private val db: DbContext, privat
                 ?: throw MigrationPayloadCopyRejectedForFixture())
             "joint-generic" -> batches.activate(authority, actual.plan, actual.manifestVersion, actual.manifestDigest,
                 origin::retirement) { error("Generic activation bypassed the owned payload profile") }.receiptId
-            "joint-activate", "joint-activate-rollback" -> {
+            "joint-group-generic" -> batches.activateGrouped(authority, actual, groupBarrier()) {
+                error("Generic grouped activation bypassed the closed payload profile")
+            }.receiptId
+            "joint-activate", "joint-activate-rollback", "joint-group-activate" -> {
                 val install: suspend DbContext.(List<MigrationOwnedPayload>) -> Unit = { copies ->
                     check(copies.size.toLong() == actual.manifestVersion)
                     for ((binding, owner) in copies) {
@@ -206,7 +228,9 @@ internal class ExternalPayloadMigrationFixture(private val db: DbContext, privat
                     fetchAll("SELECT nextval('fixture_owned_install_attempt') AS witness")
                     if (operation == "joint-activate-rollback") throw MigrationPayloadCopyRejectedForFixture()
                 }
-                if (closedActivation) owned.activateClosedExternalOwned(authority, "migration-target", install).receiptId
+                if (operation == "joint-group-activate")
+                    owned.activateGroupedClosedExternalOwned(authority, "migration-target", groupBarrier(), install).receiptId
+                else if (closedActivation) owned.activateClosedExternalOwned(authority, "migration-target", install).receiptId
                 else owned.activateOwned(authority, "migration-target", install).receiptId
             }
             else -> error("Unknown owned payload operation")
