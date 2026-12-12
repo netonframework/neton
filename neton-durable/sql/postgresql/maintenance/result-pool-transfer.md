@@ -30,6 +30,15 @@ retirements. Missing evidence blocks opening. A committed retry reads local
 evidence before contacting peers. Never retry as a standalone move. Keep the
 Saga coordinator closed until every member has supplied its activation receipt.
 
+For a mixed payload, event Outbox and RESULT pool move, assign the same Saga
+migration ID before freezing any member. Pin all three plans in the payload
+roster before sealing. Once the three final manifest versions and digests are
+known, compare the group digest on each target before retiring any source.
+Pin each source's authenticated retirement reader independently. A partial
+activation is not a rollback point: resume the original group, never a
+smaller roster. Exercise this path with `durable_result_pool_group.py
+<native-fixture> --mixed` against isolated PostgreSQL and MinIO instances.
+
 Keep the source retired. Confirmed RESULT history and invocation aliases do
 not consume a slot; a canonical RECEIVED row or outstanding RESULT retains its original
 permit. The target resumes that original wire, not a recreated delivery.

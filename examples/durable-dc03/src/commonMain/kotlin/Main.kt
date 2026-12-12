@@ -339,6 +339,10 @@ fun main(args: Array<String>) {
                 }
                 if (resultQueue != null && resultTransport != null) {
                     returnWorker = CoroutineScope(Dispatchers.Default).launch {
+                        // Keep the first RESULT scan out of deterministic admission tests.
+                        getEnv("DC03_RESULT_SCAN_GATE")?.toInt()?.let { gate ->
+                            db.fetchAll("SELECT id FROM receipt_gate WHERE id=:gate FOR UPDATE", mapOf("gate" to gate))
+                        }
                         resultQueue.run(resultTransport,
                             onStoragePaused = { println("ASYNC_RESULT_STORAGE_PAUSED reason=DISK_FULL") },
                             onWorkerFailure = { println("ASYNC_RESULT_WORKER_ATTENTION") })

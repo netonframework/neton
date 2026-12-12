@@ -19,7 +19,9 @@ from durable_payload_external_closure import Minio
 from saga_forward_cutover import kill, unread_post
 
 
-def run(binary, grouped_outbox=None, *, mixed=False):
+def run(binary, grouped_outbox=None, *, mixed=False, grouped_pool=None):
+    if grouped_pool is not None and grouped_outbox is None:
+        raise ValueError("the pool contract requires a grouped Outbox")
     with ExitStack() as stack:
         work = Path(stack.enter_context(TemporaryDirectory()))
         source_dir, target_dir = work / "source", work / "target"
@@ -138,6 +140,9 @@ def run(binary, grouped_outbox=None, *, mixed=False):
                 **({"FROZEN_PEER_MEMBER": json.dumps(grouped_outbox[0]),
                     "FROZEN_PEER_RETIREMENT": "http://127.0.0.1:1" if peer_unreachable else grouped_outbox[1]}
                    if grouped_outbox is not None else {}),
+                **({"FROZEN_POOL_MEMBER": json.dumps(grouped_pool[0]),
+                    "FROZEN_POOL_RETIREMENT": "http://127.0.0.1:1" if peer_unreachable else grouped_pool[1]}
+                   if grouped_pool is not None else {}),
             })
 
         proc, port = boot()
@@ -364,7 +369,8 @@ def run(binary, grouped_outbox=None, *, mixed=False):
             expect(command("plain-activate", target_controller), refused)
         else:
             member, peer = checkpoint, grouped_outbox[0]
-            actual = [member, peer]
+            extra = [grouped_pool[0]] if grouped_pool is not None else []
+            actual = [member, peer, *extra]
             expected_group = ok("frozen-versions/group-digest", json.dumps(actual))
             group_request = dict(authority=target_controller, member=member, members=actual, expectedGroup=expected_group)
             retirement_request = dict(authority=source_controller, expectedGroup=expected_group)
@@ -372,7 +378,11 @@ def run(binary, grouped_outbox=None, *, mixed=False):
             expect(command("retire-grouped", retirement_request), refused)
             expect(command("seal", target_controller), refused)
             wrong_peer = dict(peer, plan=dict(peer["plan"], targetIncarnation=str(uuid.uuid4())))
-            bad_roster = [member, wrong_peer]
+            bad_roster = [member, wrong_peer, *extra]
+            if extra:
+                reduced = [member, peer]
+                reduced_group = ok("frozen-versions/group-digest", json.dumps(reduced))
+                expect(command("pin-grouped", dict(group_request, members=reduced, expectedGroup=reduced_group)), refused)
             wrong_group = ok("frozen-versions/group-digest", json.dumps(bad_roster))
             expect(command("pin-grouped", dict(group_request, members=bad_roster, expectedGroup=wrong_group)), refused)
             expect(dest("SELECT count(*) FROM nd_migration_cutover WHERE activation_group IS NOT NULL;"), "0")
@@ -382,8 +392,9 @@ def run(binary, grouped_outbox=None, *, mixed=False):
             expect(command("retire-grouped", dict(retirement_request, expectedGroup=wrong_group)), refused)
             expect(command("activate-grouped", group_request), refused)
             _, origin_control = start(stack, binary, "migration", uri, auth, cutover={"RESOURCE": "origin"})
-            retire_outbox, read_outbox, activate_outbox = grouped_outbox[3](
+            retire_outbox, read_outbox, activate_outbox, *other_dependencies = grouped_outbox[3](
                 expected_group, member, f"http://127.0.0.1:{origin_control}")
+            expect([dep[0] for dep in other_dependencies], extra)
             ok("frozen-versions/retire-grouped", json.dumps(retirement_request))
             expect(command("activate-grouped", group_request), refused)
             retire_outbox()
@@ -435,6 +446,7 @@ def run(binary, grouped_outbox=None, *, mixed=False):
             serial_saga(binary, migrate=True, dependency_group=expected_group, first_dependency_status=404, dependencies=(
                 (member, lambda _: command("activation-grouped", group_request), activate_payload),
                 (peer, read_outbox, activate_outbox),
+                *other_dependencies,
             ))
             expect(dest("SELECT frozen_version_activation_group_digest FROM nd_migration_activation;"), expected_group)
         else:

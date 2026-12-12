@@ -69,8 +69,7 @@ private data class FrozenFxRetirementLookup(val plan: MigrationCutoverPlan)
 internal class FrozenVersionFixture(private val source: DbContext, private val targetDb: DbContext, private val scope: FrozenVersionScope,
     sourceStore: S3VersionedMultipartStorage, private val targetStore: StorageOperator,
     private val client: HttpClient, private val auth: String, isolationUrl: String,
-    private val peerOrigin: String?, private val peerMember: MigrationGroupMember?) {
-    init { require((peerOrigin == null) == (peerMember == null)) }
+    private val peers: Map<MigrationGroupMember, String>) {
 
     private val inventory = FrozenVersionInventory(source, scope, FrozenVersionIsolationVerifier { proposal ->
         try {
@@ -135,7 +134,7 @@ internal class FrozenVersionFixture(private val source: DbContext, private val t
 
     private suspend fun readGroupRetirement(plan: MigrationCutoverPlan): MigrationRetirementReceipt? {
         if (plan == scope.plan) return sourceBatches.retirement(plan)
-        if (plan != peerMember?.plan || peerOrigin == null) return null
+        val peerOrigin = peers.entries.singleOrNull { it.key.plan == plan }?.value ?: return null
         val response = client.request(HttpClientRequest(HttpClientMethod.Post, "$peerOrigin/migration/cutover/retirement",
             HttpHeaders.of("Authorization" to auth), HttpClientBody.Json(Json.encodeToString(FrozenFxRetirementLookup(plan)))))
         return if (response.statusCode == 200) Json.decodeFromString<MigrationRetirementReceipt>(response.body) else null
@@ -177,7 +176,7 @@ internal class FrozenVersionFixture(private val source: DbContext, private val t
                         })
                     }
                     "seal" -> Json.encodeToString(target.verifyAndSeal(authority()))
-                    "roster" -> MultiResourceMigration.rosterDigest(targetDb, listOf(scope.plan, checkNotNull(peerMember).plan))
+                    "roster" -> MultiResourceMigration.rosterDigest(targetDb, listOf(scope.plan) + peers.keys.map { it.plan })
                     "seal-grouped" -> Json.encodeToString(target.sealGrouped(authority()))
                     "group-digest" -> MultiResourceMigration(targetDb, Json.decodeFromString<List<MigrationGroupMember>>(body)).groupDigest()
                     "pin-grouped", "activate-grouped", "activation-grouped" -> {

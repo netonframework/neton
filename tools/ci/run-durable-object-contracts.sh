@@ -22,6 +22,7 @@ test -x "$binary"
     python3 -B -u tools/ci/durable_outbox_continuation_move.py "$binary" --with-saga-group
     python3 -B -u tools/ci/durable_outbox_continuation_move.py "$binary" --with-frozen-saga-group
     python3 -B -u tools/ci/durable_outbox_continuation_move.py "$binary" --with-mixed-frozen-saga-group
+    python3 -B -u tools/ci/durable_result_pool_group.py "$binary" --mixed
 } 2>&1 | tee "$log"
 
 grep -Fq 'DC-41 external profile exclusion PASS:' "$log"
@@ -38,6 +39,7 @@ grep -Fq 'DC-39/DC-41/DC-51 Saga, external payload and Outbox continuation group
 grep -Fq 'DC-39/DC-41/DC-51 Saga, frozen-version payload and Outbox continuation group PASS:' "$log"
 grep -Fq 'DC-39/DC-41/DC-51 Saga, mixed payload and Outbox continuation group PASS:' "$log"
 grep -Fq 'DC-41/DC-51 mixed inventory PASS:' "$log"
+grep -Fq 'DC-18/DC-41/DC-51 RESULT pool, Outbox and mixed payload Saga PASS:' "$log"
 grep -Fq 'DC-21/DC-41 frozen version grouped restore PASS:' "$log"
 grep -Fq 'DC-51 owned payload handoff PASS:' "$log"
 grep -Fq 'DC-38 direct HTTP PASS:' "$log"

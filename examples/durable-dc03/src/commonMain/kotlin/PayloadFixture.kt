@@ -220,8 +220,10 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
                 region = "us-east-1", bucket = env("TARGET_BUCKET"), accessKey = env("TARGET_ACCESS"),
                 secretKey = env("TARGET_SECRET"), pathStyle = true), client)
             FrozenVersionFixture(db, migrationDb, it, storage as S3VersionedMultipartStorage, target, client, auth,
-                env("FROZEN_ISOLATION_VERIFIER"), getEnv("DC03_PAYLOAD_FROZEN_PEER_RETIREMENT"),
-                getEnv("DC03_PAYLOAD_FROZEN_PEER_MEMBER")?.let { member -> Json.decodeFromString<MigrationGroupMember>(member) })
+                env("FROZEN_ISOLATION_VERIFIER"), listOf("FROZEN_PEER", "FROZEN_POOL").mapNotNull { key ->
+                    val member = getEnv("DC03_PAYLOAD_${key}_MEMBER") ?: return@mapNotNull null
+                    Json.decodeFromString<MigrationGroupMember>(member) to env("${key}_RETIREMENT")
+                }.toMap())
         }
         Neton.run(args) {
             http { this.port = port }

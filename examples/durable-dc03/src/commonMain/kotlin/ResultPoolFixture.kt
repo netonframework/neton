@@ -38,20 +38,23 @@ private data class PoolFixtureRequest(val plan: ResultPoolMigrationPlan, val ver
 internal fun resultPoolFixture(args: Array<String>, port: Int, auth: String, source: DbContext, target: DbContext) {
     val from = ResultPoolMigration(source, "result-pool-source", 1)
     val to = ResultPoolMigration(target, "result-pool-target", 2, "8ccaab66-2096-4d8b-9e70-e4116257b588")
-    val peer = getEnv("DC03_POOL_PEER_PLAN")?.let { Json.decodeFromString<MigrationCutoverPlan>(it) }
-    val peerOrigin = getEnv("DC03_POOL_PEER_ORIGIN")
-    require((peer == null) == (peerOrigin == null))
-    val client = peer?.let { HttpClient.create {} }
+    val peers = listOf("PEER", "PAYLOAD").mapNotNull { key ->
+        val plan = getEnv("DC03_POOL_${key}_PLAN")
+        val origin = getEnv("DC03_POOL_${key}_ORIGIN")
+        require((plan == null) == (origin == null))
+        plan?.let { Json.decodeFromString<MigrationCutoverPlan>(it) to checkNotNull(origin) }
+    }.toMap()
+    val client = if (peers.isEmpty()) null else HttpClient.create {}
     fun group(input: PoolFixtureRequest): MultiResourceMigration {
         val plan = input.plan.cutover
-        if (peer == null || input.members.size != 2 || input.members.map { it.plan }.toSet() != setOf(peer, plan) ||
+        if (peers.isEmpty() || input.members.size != peers.size + 1 || input.members.map { it.plan }.toSet() != peers.keys + plan ||
             MigrationGroupMember(plan, input.version, plan.sourceSnapshotDigest) !in input.members)
             throw MigrationBatchConflict()
         return MultiResourceMigration(target, input.members)
     }
     suspend fun readRetirement(input: PoolFixtureRequest, plan: MigrationCutoverPlan): MigrationRetirementReceipt? {
         if (plan == input.plan.cutover) return from.retirement(input.plan)
-        if (plan != peer || peerOrigin == null) return null
+        val peerOrigin = peers[plan] ?: return null
         val response = checkNotNull(client).request(HttpClientRequest(HttpClientMethod.Post,
             "$peerOrigin/migration/cutover/retirement", HttpHeaders.of("Authorization" to auth),
             HttpClientBody.Json(Json.encodeToString(CutoverRequest(plan)))))
@@ -61,7 +64,7 @@ internal fun resultPoolFixture(args: Array<String>, port: Int, auth: String, sou
         http { this.port = port }
         routing {
             get("/ready") { it.response.text("control") }
-            val groupOps = if (peer != null) listOf("group-digest", "open-grouped", "retirement") else emptyList()
+            val groupOps = if (peers.isNotEmpty()) listOf("group-digest", "open-grouped", "retirement") else emptyList()
             for (op in listOf("reserve", "freeze", "copy", "retire", "open", "activation", "lookup") + groupOps) {
                 post("/pool/$op") { ctx ->
                     if (ctx.request.headers["Authorization"] != auth) {
@@ -81,7 +84,7 @@ internal fun resultPoolFixture(args: Array<String>, port: Int, auth: String, sou
                                 val targetOwner = sourceOwner.copy(controllerToken = "target-controller")
                                 when (op) {
                                     "copy" -> {
-                                        if ((peer == null) != (input.group == null)) throw MigrationBatchConflict()
+                                        if (peers.isEmpty() != (input.group == null)) throw MigrationBatchConflict()
                                         if (input.group == null) to.bindTarget(plan, "target-controller", 120_000, from::frozen)
                                         else {
                                             if (group(input).groupDigest() != input.group) throw MigrationBatchConflict()
