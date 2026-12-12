@@ -99,7 +99,22 @@ an upload ID. Abort recovery requires a provider-confirmed absence for the exact
 upload ID on the existing ABORTING fence; a bare 404 does not count. The broker
 commits the evidence and state transition together and never replays Create or
 Abort. A crash during proof collection may leave a drain witness requiring
-independent reconciliation. An unresolved part remains fail-closed.
+independent reconciliation. Without V068 an unresolved part remains fail-closed.
 
 The object contract suite runs `tools/ci/durable_multipart_lifecycle.py`
 against real Neton HTTP, PostgreSQL and MinIO.
+
+## Disposing of an expired unresolved part
+
+Apply V068 and opt in for new reservations with
+`PayloadCatalog.recoverableMultipartParts`. Keep the V065 verifier configured,
+and supply a separate `PayloadMultipartPartQuiescenceVerifier`. It must attest
+the exact part attempt ID, part number, tenant, key, nonce, store and upload ID.
+Expiry or assuming a killed client stopped the provider is not evidence.
+
+After expiry and independent proof, the janitor persists the proof and claims
+Abort in one transaction. It discards the whole upload rather than synthesizing
+a part receipt or overwriting an uncertain part. A late response from the old
+attempt cannot reopen the upload. If Abort loses its response, V065 may reconcile
+the original upload ID after independently verifying Abort quiescence. Old
+reservations without a part attempt are not eligible for this procedure.

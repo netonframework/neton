@@ -30,6 +30,7 @@ import neton.durable.PayloadIntegrityFailure
 import neton.durable.PayloadIntegrityProblem
 import neton.durable.PayloadLeaseExpired
 import neton.durable.PayloadMultipartMutation
+import neton.durable.PayloadMultipartPartQuiescenceVerifier
 import neton.durable.PayloadMultipartQuiescenceVerifier
 import neton.durable.PayloadReferencePaused
 import neton.durable.PayloadUpload
@@ -70,6 +71,7 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
     val versionedMultipart = getEnv("DC03_PAYLOAD_VERSIONED_MULTIPART") == "1"
     val deleteRecovery = getEnv("DC03_PAYLOAD_VERSION_DELETE_RECOVERY") == "1"
     val multipartLifecycle = getEnv("DC03_PAYLOAD_MULTIPART_LIFECYCLE_RECOVERY") == "1"
+    val multipartPartRecovery = getEnv("DC03_PAYLOAD_MULTIPART_PART_RECOVERY") == "1"
     val closedActivation = getEnv("DC03_PAYLOAD_CLOSED_ACTIVATION") == "1"
     val frozenScope = getEnv("DC03_PAYLOAD_FROZEN_SCOPE")?.let { Json.decodeFromString<FrozenVersionScope>(it) }
     val targetEndpoint = getEnv("DC03_PAYLOAD_TARGET_ENDPOINT")
@@ -106,6 +108,7 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
         verifier = closureVerifier.takeIf { directEnabled }) else PayloadCatalog(db, "local", drainEnabled)
     require(!deleteRecovery || (versionedDirect || versionedMultipart))
     require(!multipartLifecycle || versionedMultipart)
+    require(!multipartPartRecovery || multipartLifecycle)
     val deleteQuiescence = PayloadDeleteQuiescenceVerifier { attempt ->
         db.fetchAll("""
             SELECT 1 FROM fixture_delete_quiescence WHERE tenant=:tenant AND object_key=CAST(:key AS uuid)
@@ -132,7 +135,22 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
             "store" to attempt.storageId, "op" to attempt.mutation.name, "id" to attempt.uploadId.orEmpty()))
             .singleOrNull()?.string("evidence_id")
     }
+    val multipartPartQuiescence = PayloadMultipartPartQuiescenceVerifier { attempt ->
+        db.fetchAll("""
+            SELECT evidence_id FROM fixture_payload_part_quiescence
+            WHERE tenant=:tenant AND object_key=CAST(:key AS uuid) AND nonce=CAST(:nonce AS uuid) AND storage_id=:store
+              AND upload_id=:id AND attempt_id=CAST(:attempt AS uuid) AND part_number=CAST(:part AS integer)
+        """.trimIndent(), mapOf("tenant" to attempt.tenant, "key" to attempt.objectKey, "nonce" to attempt.nonce,
+            "store" to attempt.storageId, "id" to attempt.uploadId, "attempt" to attempt.attemptId, "part" to attempt.partNumber))
+            .singleOrNull()?.string("evidence_id")
+    }
     val multipart = when {
+        multipartPartRecovery && deleteRecovery -> (storage as S3VersionedMultipartStorage).let {
+            catalog.recoverableMultipartParts(it, multipartQuiescence, multipartPartQuiescence,
+                collectionStorage(it.multipartNamespace), deleteQuiescence)
+        }
+        multipartPartRecovery -> catalog.recoverableMultipartParts(storage as S3VersionedMultipartStorage,
+            multipartQuiescence, multipartPartQuiescence)
         multipartLifecycle && deleteRecovery -> (storage as S3VersionedMultipartStorage).let {
             catalog.recoverableMultipartLifecycle(it, multipartQuiescence, collectionStorage(it.multipartNamespace), deleteQuiescence)
         }
@@ -340,12 +358,13 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
                     if (versionedMultipart) add("multipart-recover-delete")
                 }
                 val lifecycleOps = if (multipartLifecycle) listOf("multipart-recover-init", "multipart-recover-abort") else emptyList()
+                val partRecoveryOps = if (multipartPartRecovery) listOf("multipart-abort-expired-part") else emptyList()
                 for (op in listOf("begin", "put", "managed-put", "stage", "attach", "detach", "read", "renew-read",
                     "reference-bridge-check", "read-in-transaction", "prepare-read", "prepare-read-short", "read-prepared", "collect", "sweep",
                     "multipart-begin", "multipart-part", "multipart-complete", "multipart-abort",
                     "multipart-abort-expired", "multipart-collect",
                     "direct-begin", "direct-claim", "direct-close", "direct-stage", "direct-attach", "direct-collect",
-                    "direct-reconcile") + closedOps + versionedOps + multipartVersionOps + recoveryOps + lifecycleOps) post("/payload/$op") { ctx ->
+                    "direct-reconcile") + closedOps + versionedOps + multipartVersionOps + recoveryOps + lifecycleOps + partRecoveryOps) post("/payload/$op") { ctx ->
                     if (ctx.request.headers["Authorization"] != auth) {
                         ctx.response.status = HttpStatus.UNAUTHORIZED
                         ctx.response.text("unauthorized")
@@ -376,6 +395,8 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
                             }
                             "multipart-abort" -> if (multipart?.abort("owner", PayloadUpload(key, fields[1])) == true) "ABORTED" else null
                             "multipart-abort-expired" -> multipart?.abortExpiredBatch(10)?.toString()
+                            "multipart-abort-expired-part" -> if (multipart?.abortExpiredPart("owner", PayloadUpload(key, fields[1])) == true)
+                                "ABORTED" else null
                             "multipart-collect" -> if (multipart?.collect(key) == true) "COLLECTED" else null
                             "multipart-recover-delete" -> if (checkNotNull(multipart).recoverCollection(key)) "COLLECTED" else null
                             "direct-recover-delete" -> if (checkNotNull(directCollection).recover(key)) "COLLECTED" else null

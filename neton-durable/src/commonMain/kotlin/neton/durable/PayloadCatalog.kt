@@ -118,6 +118,21 @@ class PayloadCatalog private constructor(
             PayloadVersionCollection(this, storage.multipartNamespace, collection, deleteQuiescence), quiescence)
     }
 
+    /** V068; never resume an expired upload with an unproved part outcome. */
+    fun recoverableMultipartParts(storage: S3VersionedMultipartStorage, lifecycle: PayloadMultipartQuiescenceVerifier,
+        parts: PayloadMultipartPartQuiescenceVerifier): ExternalMultipartPayloads {
+        check(closedExternal) { "Multipart part recovery requires the closed external drain profile" }
+        return ExternalMultipartPayloads(this, storage, storage, lifecycleQuiescence = lifecycle, partQuiescence = parts)
+    }
+
+    fun recoverableMultipartParts(storage: S3VersionedMultipartStorage, lifecycle: PayloadMultipartQuiescenceVerifier,
+        parts: PayloadMultipartPartQuiescenceVerifier, collection: PayloadVersionCollectionStorage,
+        deleteQuiescence: PayloadDeleteQuiescenceVerifier): ExternalMultipartPayloads {
+        check(closedExternal) { "Multipart part recovery requires the closed external drain profile" }
+        return ExternalMultipartPayloads(this, storage, storage,
+            PayloadVersionCollection(this, storage.multipartNamespace, collection, deleteQuiescence), lifecycle, parts)
+    }
+
     /** Requires V027 for managed catalogs, or V052 for the explicit closed external profile.
      * Reference changes are fenced in the owner transaction. Unknown managed PUTs and DELETEs
      * prevent quiescence. Legacy delete workers must be stopped before opting in.
@@ -479,13 +494,14 @@ class PayloadCatalog private constructor(
     }
 
     internal suspend fun reserveMultipart(owner: String, store: String, uploadMillis: Long, retainMillis: Long,
-        versioned: Boolean, recoverableLifecycle: Boolean): MultipartReservation =
-        externalAdmission { reserveMultipartRow(owner, store, uploadMillis, retainMillis, versioned, recoverableLifecycle) }
+        versioned: Boolean, recoverableLifecycle: Boolean, recoverablePart: Boolean): MultipartReservation =
+        externalAdmission { reserveMultipartRow(owner, store, uploadMillis, retainMillis, versioned, recoverableLifecycle, recoverablePart) }
 
     private suspend fun reserveMultipartRow(owner: String, store: String, uploadMillis: Long, retainMillis: Long,
-        versioned: Boolean, recoverableLifecycle: Boolean): MultipartReservation {
+        versioned: Boolean, recoverableLifecycle: Boolean, recoverablePart: Boolean): MultipartReservation {
         outsideTransaction()
         require(!recoverableLifecycle || versioned && closedExternal)
+        require(!recoverablePart || recoverableLifecycle)
         require(uploadMillis in 1..86_400_000 && retainMillis in uploadMillis..2_592_000_000)
         return storageTransaction {
             execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
@@ -494,10 +510,12 @@ class PayloadCatalog private constructor(
             if (!reserveCleanupCapacity()) return@storageTransaction null
             fetchAll("""
                 INSERT INTO nd_payload(tenant,upload_until,retain_until,upload_phase,multipart_owner,multipart_store,multipart_step
-                    ${if (versioned) ",multipart_nonce" else ""}${if (recoverableLifecycle) ",multipart_lifecycle_recovery" else ""})
+                    ${if (versioned) ",multipart_nonce" else ""}${if (recoverableLifecycle) ",multipart_lifecycle_recovery" else ""}
+                    ${if (recoverablePart) ",multipart_part_recovery" else ""})
                 VALUES (:tenant,clock_timestamp()+CAST(:upload AS bigint)*interval '1 millisecond',
                     clock_timestamp()+CAST(:retain AS bigint)*interval '1 millisecond','EXTERNAL_CLAIMED',:owner,:store,'CREATING'
-                    ${if (versioned) ",gen_random_uuid()" else ""}${if (recoverableLifecycle) ",true" else ""})
+                    ${if (versioned) ",gen_random_uuid()" else ""}${if (recoverableLifecycle) ",true" else ""}
+                    ${if (recoverablePart) ",true" else ""})
                 RETURNING object_key::text AS key,upload_token::text AS token,
                     ${if (versioned) "multipart_nonce::text" else "NULL::text"} AS nonce
             """.trimIndent(), mapOf("tenant" to tenant, "upload" to uploadMillis, "retain" to retainMillis,
@@ -512,9 +530,10 @@ class PayloadCatalog private constructor(
     private fun multipartMode(versioned: Boolean) = "(to_jsonb(nd_payload)->>'multipart_nonce') IS ${if (versioned) "NOT " else ""}NULL"
 
     internal suspend fun admitMultipart(params: Map<String, String>, operation: MultipartOperation,
-        manifest: List<S3CompletedPart> = emptyList(), versioned: Boolean = false): String? {
+        manifest: List<S3CompletedPart> = emptyList(), versioned: Boolean = false, trackedPartNumber: Int? = null): MultipartAdmission? {
         outsideTransaction()
         check((operation == MultipartOperation.COMPLETING) == manifest.isNotEmpty())
+        check(trackedPartNumber == null || (operation == MultipartOperation.PART && versioned && trackedPartNumber in 1..4))
         return storageTransaction {
             execute("SET LOCAL statement_timeout='5s'")
             if (closedExternal) {
@@ -534,12 +553,19 @@ class PayloadCatalog private constructor(
             val pin = if (versioned && operation == MultipartOperation.COMPLETING) manifest.indices.joinToString(",") {
                 "jsonb_build_object('number',${manifest[it].number},'etag',CAST(:etag$it AS text))"
             } else null
+            val tracking = if (trackedPartNumber == null) "" else """
+                ,multipart_part_attempt=CASE WHEN multipart_part_recovery THEN gen_random_uuid() END,
+                 multipart_part_number=CASE WHEN multipart_part_recovery THEN CAST(:part AS integer) END
+            """.trimIndent()
             fetchAll("""
-                UPDATE nd_payload SET multipart_step=:operation
+                UPDATE nd_payload SET multipart_step=:operation $tracking
                   ${if (pin == null) "" else ",multipart_completion_manifest=jsonb_build_array($pin)"} WHERE $scope
                   AND multipart_step='OPEN' AND state='UPLOADING' $live $manifestConditions
-                RETURNING multipart_id
-            """.trimIndent(), params + ("operation" to operation.name) + etags).singleOrNull()?.string("multipart_id")
+                RETURNING multipart_id,${if (trackedPartNumber != null) "multipart_part_attempt::text" else "NULL::text"} AS part_attempt
+            """.trimIndent(), params + ("operation" to operation.name) + etags +
+                (trackedPartNumber?.let { mapOf("part" to it) } ?: emptyMap())).singleOrNull()?.let {
+                MultipartAdmission(it.string("multipart_id"), it.stringOrNull("part_attempt"))
+            }
         }
     }
 
@@ -580,9 +606,10 @@ class PayloadCatalog private constructor(
         }
 
     internal suspend fun recordMultipartReceipt(params: Map<String, String>, uploadId: String, operation: MultipartOperation,
-        part: S3CompletedPart? = null, byteCount: Int = 0, versioned: Boolean = false) {
+        part: S3CompletedPart? = null, byteCount: Int = 0, versioned: Boolean = false, partAttempt: String? = null): Boolean {
         check((operation == MultipartOperation.PART) == (part != null))
         check(!versioned || operation != MultipartOperation.COMPLETING)
+        check(partAttempt == null || (versioned && part != null))
         val next = when (operation) {
             MultipartOperation.PART -> "OPEN"
             MultipartOperation.COMPLETING -> "COMPLETE"
@@ -595,18 +622,26 @@ class PayloadCatalog private constructor(
         val receiptParams = part?.let {
             mapOf("number" to it.number.toString(), "etag" to it.etag, "bytes" to byteCount.toString())
         }.orEmpty()
-        durableStorageBoundary {
+        return durableStorageBoundary {
             val scope = versionedMultipartScope(versioned)
+            val clearAttempt = if (partAttempt == null) "" else "multipart_part_attempt=NULL,multipart_part_number=NULL,"
+            val tracked = if (partAttempt == null) "" else
+                "AND multipart_part_attempt=CAST(:attempt AS uuid) AND multipart_part_number=CAST(:number AS integer) AND $migrationRestoreOpen"
+            val attemptParams = partAttempt?.let { mapOf("attempt" to it) }.orEmpty()
             val changed = db.execute("""
                 UPDATE nd_payload SET multipart_step=:next,
                   upload_phase=CASE WHEN :next='OPEN' THEN 'EXTERNAL_CLAIMED' ELSE 'EXTERNAL_CLOSED' END,
                   multipart_receipts=$receipts,
+                  $clearAttempt
                   next_cleanup_at=clock_timestamp()
-                WHERE $scope AND multipart_id=:id AND multipart_step=:operation
-            """.trimIndent(), params + receiptParams + mapOf("id" to uploadId, "operation" to operation.name, "next" to next))
+                WHERE $scope AND multipart_id=:id AND multipart_step=:operation $tracked
+            """.trimIndent(), params + receiptParams + attemptParams +
+                mapOf("id" to uploadId, "operation" to operation.name, "next" to next))
+            if (partAttempt != null) return@durableStorageBoundary changed == 1L
             check(changed == 1L || (versioned && operation == MultipartOperation.ABORTING && db.fetchAll("""
                 SELECT 1 FROM nd_payload WHERE $scope AND multipart_id=:id AND multipart_step='ABORTED' AND $migrationRestoreOpen
             """.trimIndent(), params + ("id" to uploadId)).isNotEmpty()))
+            true
         }
     }
 
@@ -647,15 +682,18 @@ class PayloadCatalog private constructor(
     }
 
     internal suspend fun claimMultipartVersionLookup(store: String, retryMillis: Long): MultipartRecovery? =
-        claimMultipartRecovery(store, retryMillis, false)
+        claimMultipartRecovery(store, retryMillis, "multipart_nonce IS NOT NULL AND multipart_step='COMPLETING'")
 
     internal suspend fun claimMultipartLifecycleLookup(store: String, retryMillis: Long): MultipartRecovery? =
-        claimMultipartRecovery(store, retryMillis, true)
+        claimMultipartRecovery(store, retryMillis, "multipart_lifecycle_recovery AND multipart_step IN ('CREATING','ABORTING')")
 
-    private suspend fun claimMultipartRecovery(store: String, retryMillis: Long, lifecycle: Boolean): MultipartRecovery? =
+    internal suspend fun claimExpiredMultipartPartLookup(store: String, retryMillis: Long): MultipartRecovery? =
+        claimMultipartRecovery(store, retryMillis, expiredPart)
+
+    private val expiredPart get() = "multipart_part_recovery AND multipart_step='PART' AND upload_until<=clock_timestamp()"
+
+    private suspend fun claimMultipartRecovery(store: String, retryMillis: Long, eligible: String): MultipartRecovery? =
         sweepWhenOpen {
-            val eligible = if (lifecycle) "multipart_lifecycle_recovery AND multipart_step IN ('CREATING','ABORTING')"
-                else "multipart_nonce IS NOT NULL AND multipart_step='COMPLETING'"
             fetchAll("""
                 WITH due AS (
                     SELECT object_key FROM nd_payload WHERE tenant=:tenant AND multipart_store=:store
@@ -671,6 +709,43 @@ class PayloadCatalog private constructor(
         }?.singleOrNull()?.let {
             MultipartRecovery(it.string("multipart_owner"), PayloadUpload(it.string("key"), it.string("token")), it.string("multipart_step"))
         }
+
+    /** Advance only the original expired PART after independent proof; no part receipt is inferred. */
+    internal suspend fun beginExpiredMultipartPartAbort(params: Map<String, String>,
+        verifier: PayloadMultipartPartQuiescenceVerifier): String? {
+        outsideTransaction()
+        val scope = "${versionedMultipartScope(true)} AND $expiredPart"
+        val row = db.fetchAll("""
+            SELECT multipart_nonce::text AS nonce,multipart_id,multipart_part_attempt::text AS attempt,multipart_part_number
+            FROM nd_payload WHERE $scope AND $migrationRestoreOpen
+        """.trimIndent(), params).singleOrNull() ?: return null
+        val attempt = PayloadMultipartPartAttempt(tenant, params.getValue("key"), params.getValue("store"),
+            row.string("nonce"), row.string("multipart_id"), row.string("attempt"), row.int("multipart_part_number"))
+        val active = "$scope AND multipart_part_attempt=CAST(:attempt AS uuid)"
+        val exact = params + ("attempt" to attempt.attemptId)
+        return externalProbe("MULTIPART_EXPIRED_PART", exact, active) {
+            val evidence = withTimeoutOrNull(EXTERNAL_PROOF_TIMEOUT_MILLIS) { verifier.verify(attempt) }
+            if (evidence == null || evidence.length !in 1..128 || evidence.any { it !in '!'..'~' }) return@externalProbe false
+            storageTransaction {
+                execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+                execute("SET LOCAL statement_timeout='5s'")
+                if (!checkNotNull(ioDrain).admit(this)) return@storageTransaction false
+                if (fetchAll("SELECT 1 FROM nd_payload WHERE $active AND $migrationRestoreOpen FOR UPDATE",
+                        exact).isEmpty()) return@storageTransaction false
+                check(execute("""
+                    INSERT INTO nd_payload_multipart_part_proof(tenant,object_key,multipart_nonce,multipart_store,upload_id,attempt_id,part_number,evidence_id)
+                    VALUES (:tenant,CAST(:key AS uuid),CAST(:nonce AS uuid),:store,:id,CAST(:attempt AS uuid),:part,:evidence)
+                """.trimIndent(), key(attempt.objectKey) + mapOf("nonce" to attempt.nonce, "store" to attempt.storageId,
+                    "id" to attempt.uploadId, "attempt" to attempt.attemptId, "part" to attempt.partNumber, "evidence" to evidence)) == 1L)
+                check(execute("""
+                    UPDATE nd_payload SET multipart_step='ABORTING',multipart_part_attempt=NULL,multipart_part_number=NULL,
+                        next_cleanup_at=clock_timestamp()
+                    WHERE $active
+                """.trimIndent(), exact) == 1L)
+                true
+            }
+        }.takeIf { it == true }?.let { attempt.uploadId }
+    }
 
     internal suspend fun recoverMultipartLifecycle(params: Map<String, String>, mutation: PayloadMultipartMutation,
         quiescence: PayloadMultipartQuiescenceVerifier,

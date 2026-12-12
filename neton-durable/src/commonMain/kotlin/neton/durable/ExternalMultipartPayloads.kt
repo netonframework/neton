@@ -13,6 +13,7 @@ import neton.storage.s3.S3MultipartVersionLookup
 import neton.storage.s3.S3VersionedMultipartStorage
 
 internal enum class MultipartOperation { PART, COMPLETING, ABORTING }
+internal data class MultipartAdmission(val id: String, val partAttempt: String?)
 internal data class ExpiredMultipartAbort(val owner: String, val upload: PayloadUpload, val id: String)
 internal data class MultipartReservation(val upload: PayloadUpload, val nonce: String?)
 internal data class MultipartRecovery(val owner: String, val upload: PayloadUpload, val step: String)
@@ -35,6 +36,7 @@ class ExternalMultipartPayloads internal constructor(
     private val versionedStorage: S3VersionedMultipartStorage? = null,
     private val collection: PayloadVersionCollection? = null,
     private val lifecycleQuiescence: PayloadMultipartQuiescenceVerifier? = null,
+    private val partQuiescence: PayloadMultipartPartQuiescenceVerifier? = null,
 ) {
     private val namespace = storage.multipartNamespace.also { require(it.length in 1..1024) }
     private val references = catalog.multipartReferenceBridge()
@@ -42,7 +44,7 @@ class ExternalMultipartPayloads internal constructor(
     suspend fun begin(owner: String, uploadMillis: Long, retainMillis: Long): PayloadUpload {
         require(owner.isNotBlank() && owner.length <= 512)
         val (upload, nonce) = catalog.reserveMultipart(owner, namespace, uploadMillis, retainMillis,
-            versionedStorage != null, lifecycleQuiescence != null)
+            versionedStorage != null, lifecycleQuiescence != null, partQuiescence != null)
         val id = if (versionedStorage == null) storage.createMultipart(upload.key)
             else versionedStorage.createMultipartVersioned(upload.key, checkNotNull(nonce))
         catalog.recordMultipartCreated(scope(owner, upload), id, versionedStorage != null)
@@ -53,11 +55,13 @@ class ExternalMultipartPayloads internal constructor(
         require(number in 1..4 && bytes.size in 1..8 * 1024 * 1024)
         val params = scope(owner, upload)
         val operation = MultipartOperation.PART
-        val id = catalog.admitMultipart(params, operation, versioned = versionedStorage != null) ?: return null
-        val receipt = storage.putMultipartPart(upload.key, id, number, bytes)
+        val attempt = catalog.admitMultipart(params, operation, versioned = versionedStorage != null,
+            trackedPartNumber = number.takeIf { partQuiescence != null }) ?: return null
+        val receipt = storage.putMultipartPart(upload.key, attempt.id, number, bytes)
         check(receipt.number == number) { "Multipart storage returned a receipt for a different part" }
-        catalog.recordMultipartReceipt(params, id, operation, receipt, bytes.size, versionedStorage != null)
-        return receipt
+        val recorded = catalog.recordMultipartReceipt(params, attempt.id, operation, receipt, bytes.size,
+            versionedStorage != null, attempt.partAttempt)
+        return receipt.takeIf { recorded }
     }
 
     /** Finalize storage only. Staging checks the SHA-256 separately, before owner binding. */
@@ -66,7 +70,7 @@ class ExternalMultipartPayloads internal constructor(
         require(manifest.size in 1..4 && manifest.zipWithNext().all { (left, right) -> left.number < right.number })
         val params = scope(owner, upload)
         val operation = MultipartOperation.COMPLETING
-        val id = catalog.admitMultipart(params, operation, manifest, versionedStorage != null) ?: return false
+        val id = catalog.admitMultipart(params, operation, manifest, versionedStorage != null)?.id ?: return false
         if (versionedStorage != null) {
             val receipt = versionedStorage.completeMultipartVersioned(upload.key, id, manifest)
             return catalog.recordMultipartVersion(params, id, receipt.id)
@@ -130,9 +134,29 @@ class ExternalMultipartPayloads internal constructor(
     /** Abort can proceed after expiry, but only when no earlier mutation is unresolved. */
     suspend fun abort(owner: String, upload: PayloadUpload): Boolean {
         val params = scope(owner, upload)
-        val id = catalog.admitMultipart(params, MultipartOperation.ABORTING, versioned = versionedStorage != null) ?: return false
+        val id = catalog.admitMultipart(params, MultipartOperation.ABORTING, versioned = versionedStorage != null)?.id ?: return false
         abortClaimed(upload.key, params, id)
         return true
+    }
+
+    /** Recover an expired unresolved PART by closing the entire session, never by inventing a part receipt. */
+    suspend fun abortExpiredPart(owner: String, upload: PayloadUpload): Boolean {
+        val params = scope(owner, upload)
+        val id = catalog.beginExpiredMultipartPartAbort(params, checkNotNull(partQuiescence)) ?: return false
+        abortClaimed(upload.key, params, id)
+        return true
+    }
+
+    suspend fun reconcileExpiredParts(limit: Int, retryMillis: Long): Int {
+        catalog.outsideTransaction()
+        checkNotNull(partQuiescence)
+        require(limit in 1..100 && retryMillis in 100..60_000)
+        var closed = 0
+        repeat(limit) {
+            val candidate = catalog.claimExpiredMultipartPartLookup(namespace, retryMillis) ?: return closed
+            if (abortExpiredPart(candidate.owner, candidate.upload)) closed++
+        }
+        return closed
     }
 
     /**
@@ -227,12 +251,16 @@ class ExternalMultipartPayloads internal constructor(
             val lifecycleRecovered = cleanupPhase(onWorkerFailure) {
                 if (lifecycleQuiescence != null) reconcileLifecycle(limit, retryMillis)
             }
+            val expiredParts = cleanupPhase(onWorkerFailure) {
+                if (partQuiescence != null) reconcileExpiredParts(limit, retryMillis)
+            }
             val aborted = cleanupPhase(onWorkerFailure) { abortExpiredBatch(limit) }
             val deleted = cleanupPhase(onWorkerFailure) { cleanupBatch(limit, retryMillis) }
             val collected = cleanupPhase(onWorkerFailure) { collection?.reconcile(limit, retryMillis) }
-            if (recovered && lifecycleRecovered && aborted && deleted && collected) pause = pollMillis
+            if (recovered && lifecycleRecovered && expiredParts && aborted && deleted && collected) pause = pollMillis
             delay(pause)
-            if (!recovered || !lifecycleRecovered || !aborted || !deleted || !collected) pause = (pause * 2).coerceAtMost(60_000L)
+            if (!recovered || !lifecycleRecovered || !expiredParts || !aborted || !deleted || !collected)
+                pause = (pause * 2).coerceAtMost(60_000L)
         }
     }
 
