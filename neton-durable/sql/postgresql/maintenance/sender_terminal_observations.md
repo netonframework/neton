@@ -171,6 +171,17 @@ never an address or credential. After provisioning the receiver binding, use
 registered plan. Repeats must match exactly. The V035 dispatcher sends the
 commands; it only polls targets that have a configured lookup endpoint.
 
+For a prepared local writer use `db.transaction(sender) { commands -> ... }`;
+for cutover use `db.transaction(read, scope) { outbox -> ... }` with
+`outbox.commands`. Both support `register(key, targets, retentionUntil)`.
+Its operation ID is provisional until outer commit. After an uncertain commit
+retry the original key and identical plan. Registration does not run or
+deduplicate arbitrary host SQL. For a once-only local effect use the V049
+`enqueueCallback` effect on the same capability. Only attach in that same
+transaction if the receiver binding is independently guaranteed before
+dispatch; otherwise commit registration first, provision outside the database
+transaction and attach in a second transaction. Never send from inside JOIN.
+
 Apply V034 before using `SenderTargetResults.enqueueQueryCommands`. It saves
 the original wires and result plan in one transaction, including for multiple
 fixed targets, but does not start a delivery worker. It cannot turn a prior

@@ -52,6 +52,12 @@ fun interface SenderResultPushAccess {
 /** A COMMAND enqueue capability for the owning prepared DbContext transaction only. */
 class EnlistedSenderCommands internal constructor(private val sender: SenderTargetResults,
     private val checkLifetime: suspend () -> Unit) {
+    /** Reserve trusted identities only. Do not send externally until the outer commit is confirmed. */
+    suspend fun register(key: String, targets: List<InboxResultTarget>, retentionUntil: Long): EnlistedMessage {
+        checkLifetime()
+        return sender.registerPrepared(key, targets, retentionUntil)
+    }
+
     /** Effect runs only for the first acceptance. The reference does not imply commit. */
     suspend fun enqueue(key: String, commands: List<DurableQueryCommand>, retentionUntil: Long,
         effect: (suspend DbContext.(operationId: String) -> Unit)? = null): EnlistedMessage {
@@ -87,6 +93,9 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
     /** Trusted application configuration only; never reserve targets from an untrusted callback. */
     suspend fun register(key: String, targets: List<InboxResultTarget>, retentionUntil: Long): SubmissionReceipt =
         reserve(key, targets, retentionUntil, emptyMap())
+
+    internal suspend fun registerPrepared(key: String, targets: List<InboxResultTarget>, retentionUntil: Long) =
+        EnlistedMessage(reserve(key, targets, retentionUntil, emptyMap(), enlisted = true).operationId)
 
     /**
      * Queue all CALLBACK wires for an existing plan after the host provisions the receiver binding.

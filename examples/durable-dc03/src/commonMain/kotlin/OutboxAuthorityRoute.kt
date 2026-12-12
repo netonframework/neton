@@ -6,6 +6,7 @@ import neton.core.http.HttpStatus
 import neton.core.interfaces.RequestEngine
 import neton.database.api.DbContext
 import neton.durable.EnlistedSenderCommands
+import neton.durable.DurableCommand
 import neton.durable.DurableQueryCommand
 import neton.durable.OutboxAuthorityRead
 import neton.durable.OutboxAdmissionRejected
@@ -35,6 +36,10 @@ private data class AuthoritySubmission(val key: String, val payload: String, val
 
 @Serializable
 private data class AuthoritySubmissionKey(val key: String)
+
+@Serializable
+private data class PreparedRegistration(val plan: FixtureResultRegistration,
+    val commands: List<DurableCommand> = emptyList(), val rollBack: Boolean = false)
 
 @Serializable
 private data class AuthorityFanOutInput(val key: String, val payload: String, val deadline: Long,
@@ -90,7 +95,7 @@ internal fun RequestEngine.outboxAuthorityStatusRoute(db: DbContext, read: Outbo
         ctx.response.status = status
         ctx.response.text(body)
     }
-    for (kind in listOf("register", "callback", "query", "query-transaction")) post("/outbox/authority-command/$kind") { ctx ->
+    for (kind in listOf("register", "register-transaction", "callback", "query", "query-transaction")) post("/outbox/authority-command/$kind") { ctx ->
         ctx.response.header("Cache-Control", "no-store")
         if (ctx.request.headers["Authorization"] != auth) {
             ctx.response.status = HttpStatus.UNAUTHORIZED
@@ -102,6 +107,32 @@ internal fun RequestEngine.outboxAuthorityStatusRoute(db: DbContext, read: Outbo
             val receipt = when (kind) {
                 "register" -> Json.decodeFromString<FixtureResultRegistration>(raw).let {
                     read.registerCommandResults(scope, it.key, it.targets, it.retentionUntil)
+                }
+                "register-transaction" -> {
+                    val (plan, commands, rollBack) = Json.decodeFromString<PreparedRegistration>(raw)
+                    suspend fun reserve(sender: EnlistedSenderCommands) =
+                        sender.register(plan.key, plan.targets, plan.retentionUntil).operationId
+                    var escaped: EnlistedSenderCommands? = null
+                    val id = db.transaction(read, scope) { outbox ->
+                        val sender = outbox.commands
+                        escaped = sender
+                        coroutineScope {
+                            check(async { runCatching { reserve(sender) }.exceptionOrNull() is IllegalStateException }.await())
+                        }
+                        transaction {
+                            val operation = reserve(sender)
+                            if (commands.isNotEmpty()) {
+                                val bound = commands.map { it.copy(callbackOperationId = operation) }
+                                sender.enqueueCallback(operation, bound) { key ->
+                                    check(execute("INSERT INTO fixture_callback_effect VALUES (CAST(:id AS uuid))",
+                                        mapOf("id" to key)) == 1L)
+                                }
+                            }
+                            operation
+                        }.also { if (rollBack) throw AuthorityQueryRollback() }
+                    }
+                    check(runCatching { reserve(checkNotNull(escaped)) }.exceptionOrNull() is IllegalStateException)
+                    SubmissionReceipt(id)
                 }
                 "callback" -> Json.decodeFromString<CallbackCommandInput>(raw).let { input ->
                     if (!input.localEffect) read.enqueueCallbackCommands(scope, input.operationId, input.commands)

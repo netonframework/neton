@@ -215,6 +215,7 @@ def run(binary):
             expect(request(port, status_path, "", auth)[0], 503)
             expect(request(port, key_path, key_wire, auth), (503, b"UNKNOWN"))
             for kind, wire in (("register", prior_registration), ("callback", request_body),
+                               ("register-transaction", json.dumps(dict(plan=json.loads(prior_registration)))),
                                ("query", json.dumps(query_payload)), ("query-transaction", json.dumps(query_payload))):
                 expect(request(port, command_path + kind, wire, auth), (503, b"UNKNOWN"))
 
@@ -241,6 +242,9 @@ def run(binary):
         print("DC-29/DC-35 COMMAND authority PASS: same key, both original results, no stale or unproven reads")
 
         expect(request(port, command_path + "register", prior_registration, auth), (200, op))
+        prepared = command_path + "register-transaction"
+        expect(request(port, prepared, json.dumps(dict(plan=json.loads(prior_registration), commands=commands)), auth),
+               (200, op))
         expect(request(port, command_path + "callback", request_body, auth), (200, op))
         expect(request(port, command_path + "callback", json.dumps(dict(json.loads(request_body), localEffect=False)),
                        auth), (409, b"CONFLICT"))
@@ -284,7 +288,7 @@ def run(binary):
             wait_for(lambda: target_sql("SELECT operation_id FROM fixture_callback_effect;"),
                      lambda id: id == callback_op.decode(), "first CALLBACK attachment and effect commit together")
         stop(authority_process)
-        _, port = start(stack, binary, "migration", target_db, auth, cutover=config)
+        authority_process, port = start(stack, binary, "migration", target_db, auth, cutover=config)
         expect(request(port, command_path + "callback", callback_wire, auth), (200, callback_op))
         expect(request(port, key_path, json.dumps(dict(key=callback_key)), auth), (200, callback_op))
         expect(target_sql("SELECT count(*) FROM nd_result_target WHERE operation_id=:'id' AND query_wire IS NOT NULL;",
@@ -292,11 +296,40 @@ def run(binary):
         expect(sender_sql("SELECT count(*) FROM nd_submission;"), "1")
         expect(sender_sql("SELECT count(*) FROM fixture_query_effect;"), "0")
         expect(target_sql("SELECT count(*) FROM nd_submission;"), "3")
+        expect(target_sql("SELECT operation_id FROM fixture_callback_effect;"), callback_op.decode())
+        joined = "joined-registration"
+        bound = [dict(cmd, identity=dict(cmd["identity"], invocationId=joined,
+                                        messageId=joined + "-" + cmd["identity"]["target"])) for cmd in commands]
+        plan = dict(key=joined, retentionUntil=expiry + 600,
+                    targets=[dict(identity=cmd["identity"], acceptUntil=expiry) for cmd in bound])
+        payload = dict(plan=plan, commands=bound)
+        lookup = json.dumps(dict(key=joined))
+        expect(request(port, prepared, json.dumps(dict(payload, rollBack=True)), auth), (409, b"ROLLED_BACK"))
+        expect(request(port, key_path, lookup, auth), (404, b"NOT_FOUND"))
+        expect(target_sql("SELECT count(*) FROM nd_result_target;"), "6")
+        expect(target_sql("SELECT operation_id FROM fixture_callback_effect;"), callback_op.decode())
+        with unread_post(port, prepared, json.dumps(payload), auth):
+            wait_for(lambda: target_sql("SELECT count(*) FROM fixture_callback_effect;"),
+                     lambda n: n == "2", "registration, both wires and effect committed")
+        stop(authority_process)
+        _, port = start(stack, binary, "migration", target_db, auth, cutover=config)
+        status, joined_op = request(port, key_path, lookup, auth)
+        expect(status, 200)
+        expect(request(port, prepared, json.dumps(payload), auth), (200, joined_op))
+        expect(request(port, command_path + "register", json.dumps(plan), auth), (200, joined_op))
+        changed = dict(payload, plan=dict(plan, retentionUntil=expiry + 599))
+        expect(request(port, prepared, json.dumps(changed), auth), (409, b"CONFLICT"))
+        expect(target_sql("""SELECT count(*) FROM nd_result_target JOIN fixture_callback_effect USING(operation_id)
+                             WHERE operation_id=:'id' AND query_wire::jsonb->>'callbackOperationId'=:'id';""",
+                          id=joined_op.decode()), "2")
+        expect(sender_sql("SELECT count(*) FROM nd_submission;"), "1")
+        print("DC-54 registration PASS: nested JOIN, outer rollback, lost ACK, replay and original authority")
         target_sql("UPDATE nd_outbox_writer SET writable=false;")
         standby(port)
-        expect(target_sql("SELECT count(*) FROM nd_submission;"), "3")
+        expect(target_sql("SELECT count(*) FROM nd_submission;"), "4")
         expect(target_sql("SELECT operation_id FROM fixture_query_effect;"), query_id)
-        expect(target_sql("SELECT operation_id FROM fixture_callback_effect;"), callback_op.decode())
+        expect(target_sql("SELECT operation_id FROM fixture_callback_effect ORDER BY operation_id;").splitlines(),
+               sorted([callback_op.decode(), joined_op.decode()]))
         print("DC-29/DC-50/DC-54 CALLBACK local intent PASS: rollback, migration profile, lost ACK and no repeated effect")
         print("DC-29/DC-54 COMMAND write authority PASS: caught failure rolls back; original key survives lost ACK and JOIN")
 
