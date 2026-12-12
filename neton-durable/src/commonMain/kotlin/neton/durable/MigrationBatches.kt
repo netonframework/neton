@@ -537,7 +537,8 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
         check(!db.inTransaction())
         requirePlan(plan, resource == plan.targetResource)
         require(version >= 0 && hash(digest))
-        return activationReceipt(plan, version, digest, db.cutover(plan))
+        val row = db.cutover(plan, includeGroupedEvidence = true)
+        return activationReceipt(plan, version, digest, row)?.takeIf { matchesFrozenGroupReceipt(row, it) }
     }
 
     /** Read committed group evidence from the pinned target. [expectedActivationGroup] is the canonical group digest. */
@@ -554,8 +555,16 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
         if (row.stringOrNull("activation_payload_profile") != profile || (profile != null && (
                 row.longOrNull("grouped_manifest_version") != version ||
                     row.stringOrNull("grouped_manifest_digest") != digest))) return null
+        if (!matchesFrozenGroupReceipt(row, receipt)) return null
         return receipt.copy(activationGroup = group)
     }
+
+    private fun matchesFrozenGroupReceipt(row: Row, receipt: MigrationActivationReceipt): Boolean =
+        row.stringOrNull("frozen_version_group_roster_digest") == null ||
+            (receipt.activationGroup != null && receipt.activationGroup == row.stringOrNull("activation_group") &&
+                row.stringOrNull("activation_frozen_profile") == row.stringOrNull("frozen_version_profile_digest") &&
+                row.longOrNull("grouped_manifest_version") == receipt.manifestVersion &&
+                row.stringOrNull("grouped_manifest_digest") == receipt.manifestDigest)
 
     /**
      * Activate only from the preconfigured trusted source's committed retirement lookup. The first activation
@@ -616,30 +625,72 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
         }
     }
 
-    internal suspend fun activateFrozenVersionTarget(authority: MigrationAuthority, plan: MigrationCutoverPlan,
-        profile: String, version: Long, digest: String, readTrustedRetirement: suspend (MigrationCutoverPlan) -> MigrationRetirementReceipt?,
+    internal suspend fun DbContext.pinFrozenVersionGroup(authority: MigrationAuthority, member: MigrationGroupMember,
+        profile: String, roster: String, group: String, inventory: String, activated: Boolean) {
+        val row = cutover(member.plan, includeGroupedEvidence = true)
+        if (row.stringOrNull("frozen_version_group_roster_digest") != roster) throw MigrationBatchConflict()
+        if (activated || row.stringOrNull("activation_group") != null) {
+            if (row.stringOrNull("activation_group") != group ||
+                row.longOrNull("grouped_manifest_version") != member.manifestVersion ||
+                row.stringOrNull("grouped_manifest_digest") != member.manifestDigest) throw MigrationBatchConflict()
+            return
+        }
+        val pinned = fetchAll("""
+            SELECT public.nd_pin_grouped_frozen_version_target(:resource,:migration,:plan,:controller,:profile,:roster,
+                :group_digest,:inventory,:version,:digest) AS pinned
+        """.trimIndent(), scope(authority) + mapOf("plan" to authority.planDigest, "controller" to authority.controllerToken,
+            "profile" to profile, "roster" to roster, "group_digest" to group, "inventory" to inventory,
+            "version" to member.manifestVersion, "digest" to member.manifestDigest)).single().boolean("pinned")
+        if (!pinned) throw MigrationBatchConflict()
+    }
+
+    internal suspend fun activateFrozenVersionTarget(authority: MigrationAuthority, member: MigrationGroupMember,
+        profile: String, expectedGroup: String?, acquireBarrier: (suspend () -> MigrationActivationBarrier?)?,
+        readTrustedRetirement: suspend (MigrationCutoverPlan) -> MigrationRetirementReceipt?,
         admit: suspend DbContext.() -> Unit): MigrationActivationReceipt =
-        activatePlan(authority, plan, version, digest, readTrustedRetirement, null, frozenProfile = profile, admit = admit)
+        activatePlan(authority, member.plan, member.manifestVersion, member.manifestDigest, readTrustedRetirement, null,
+            frozenProfile = profile, frozenGroup = expectedGroup, acquireFrozenBarrier = acquireBarrier, admit = admit)
 
     private suspend fun activatePlan(authority: MigrationAuthority, plan: MigrationCutoverPlan, version: Long, digest: String,
         readTrustedRetirement: suspend (MigrationCutoverPlan) -> MigrationRetirementReceipt?,
         barrier: MigrationActivationBarrier?,
         payloadProfile: String? = null,
         frozenProfile: String? = null,
+        frozenGroup: String? = null,
+        acquireFrozenBarrier: (suspend () -> MigrationActivationBarrier?)? = null,
         admit: suspend DbContext.() -> Unit,
     ): MigrationActivationReceipt {
         requireAuthorityPlan(authority, plan)
         check(!db.inTransaction())
         requirePlan(plan, resource == plan.targetResource)
         require(version >= 0 && hash(digest))
-        val initial = db.cutover(plan)
-        if (initial.stringOrNull("frozen_version_profile_digest") != frozenProfile) throw MigrationBatchConflict()
-        activationReceipt(plan, version, digest, initial)?.let { return it }
+        val member = MigrationGroupMember(plan, version, digest)
+        fun checkFrozen(row: Row) {
+            if (row.stringOrNull("frozen_version_profile_digest") != frozenProfile) throw MigrationBatchConflict()
+            if (frozenProfile == null) return
+            if ((row.stringOrNull("frozen_version_group_roster_digest") != null) != (frozenGroup != null) ||
+                row.stringOrNull("activation_group") != frozenGroup || (acquireFrozenBarrier != null) != (frozenGroup != null) ||
+                (frozenGroup != null && (row.longOrNull("grouped_manifest_version") != version ||
+                    row.stringOrNull("grouped_manifest_digest") != digest))) throw MigrationBatchConflict()
+        }
+        val initial = db.cutover(plan, includeGroupedEvidence = frozenGroup != null)
+        checkFrozen(initial)
+        fun replay(row: Row): MigrationActivationReceipt? = activationReceipt(plan, version, digest, row)?.also {
+            if (frozenGroup != null && !matchesFrozenGroupReceipt(row, it)) throw MigrationBatchConflict()
+        }
+        replay(initial)?.let { return it }
+        val barrierProof = if (frozenGroup == null) null else {
+            val trusted = acquireFrozenBarrier?.invoke() ?: throw MigrationBatchConflict()
+            trusted.retirement(member)?.takeIf { trusted.matches(frozenGroup, member, it) }
+                ?: throw MigrationBatchConflict()
+        }
         val proof = readTrustedRetirement(plan) ?: throw MigrationBatchConflict()
-        if (proof.plan != plan || !uuid.matches(proof.receiptId)) throw MigrationBatchConflict()
+        if (proof.plan != plan || !uuid.matches(proof.receiptId) || (barrierProof != null && proof != barrierProof))
+            throw MigrationBatchConflict()
         return controlled(authority, exclusive = true, terminalPhase = "ACTIVATED") { control ->
-            val row = cutover(plan)
-            val prior = activationReceipt(plan, version, digest, row)
+            val row = cutover(plan, includeGroupedEvidence = frozenGroup != null)
+            checkFrozen(row)
+            val prior = replay(row)
             if (prior != null) {
                 if (prior.retirementId != proof.receiptId) throw MigrationBatchConflict()
                 return@controlled prior
@@ -647,10 +698,8 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
             if (!verified(control, version, digest)) throw MigrationBatchConflict()
             val expectedGroup = row.stringOrNull("activation_group")
             val closedProfile = row.stringOrNull("closed_external_profile_digest")
-            if (row.stringOrNull("frozen_version_profile_digest") != frozenProfile) throw MigrationBatchConflict()
             if (frozenProfile != null) {
-                if (closedProfile != null || expectedGroup != null || barrier != null || payloadProfile != null)
-                    throw MigrationBatchConflict()
+                if (closedProfile != null || payloadProfile != null) throw MigrationBatchConflict()
             } else if (closedProfile != null) {
                 if (closedProfile != payloadProfile || expectedGroup == null ||
                     barrier?.matches(expectedGroup, MigrationGroupMember(plan, version, digest), proof) != true)
@@ -669,15 +718,18 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
             }
             val profile = frozenProfile ?: closedProfile
             val profileValue = if (profile == null) "" else ",:profile"
+            val groupColumn = if (frozenGroup == null) "" else ",frozen_version_activation_group_digest"
+            val groupValue = if (frozenGroup == null) "" else ",:frozen_group"
             val receipt = fetchAll("""
-                INSERT INTO nd_migration_activation(resource_id,migration_id,retirement_id,manifest_version,manifest_digest$profileColumn)
-                VALUES (:resource,:migration,CAST(:retirement AS uuid),:version,:digest$profileValue)
+                INSERT INTO nd_migration_activation(resource_id,migration_id,retirement_id,manifest_version,manifest_digest$profileColumn$groupColumn)
+                VALUES (:resource,:migration,CAST(:retirement AS uuid),:version,:digest$profileValue$groupValue)
                 RETURNING receipt_id::text AS receipt
             """.trimIndent(), scope(authority) + mapOf("retirement" to proof.receiptId, "version" to version, "digest" to digest) +
-                (profile?.let { mapOf("profile" to it) } ?: emptyMap()))
+                (profile?.let { mapOf("profile" to it) } ?: emptyMap()) +
+                (frozenGroup?.let { mapOf("frozen_group" to it) } ?: emptyMap()))
                 .single().string("receipt")
             setCutoverPhase(authority, "ACTIVATED")
-            MigrationActivationReceipt(plan, proof.receiptId, receipt, version, digest)
+            MigrationActivationReceipt(plan, proof.receiptId, receipt, version, digest, frozenGroup)
         }
     }
 
@@ -685,7 +737,8 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
         val groupedEvidence = if (includeGroupedEvidence) """
             ,to_jsonb(p)->>'grouped_manifest_version' AS grouped_manifest_version,
             to_jsonb(p)->>'grouped_manifest_digest' AS grouped_manifest_digest,
-            to_jsonb(a)->>'closed_external_profile_digest' AS activation_payload_profile
+            to_jsonb(a)->>'closed_external_profile_digest' AS activation_payload_profile,
+            to_jsonb(a)->>'frozen_version_profile_digest' AS activation_frozen_profile
         """.trimIndent() else ""
         val row = fetchAll("""
             SELECT c.plan_digest,c.phase,p.source_resource,p.source_epoch,p.target_resource,p.target_epoch,
@@ -693,6 +746,8 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
                 to_jsonb(p)->>'closed_external_profile_digest' AS closed_external_profile_digest,
                 to_jsonb(p)->>'closed_external_group_roster_digest' AS closed_external_group_roster_digest,
                 to_jsonb(p)->>'frozen_version_profile_digest' AS frozen_version_profile_digest,
+                to_jsonb(p)->>'frozen_version_group_roster_digest' AS frozen_version_group_roster_digest,
+                to_jsonb(a)->>'frozen_version_activation_group_digest' AS frozen_version_activation_group_digest,
                 r.receipt_id::text AS retirement,r.outbox_manifest,a.receipt_id::text AS activation,a.retirement_id::text AS activation_proof,
                 a.manifest_version AS activation_version,a.manifest_digest AS activation_digest$groupedEvidence
             FROM nd_migration_control c JOIN nd_migration_cutover p USING (resource_id,migration_id)
@@ -717,11 +772,13 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
     """.trimIndent(), mapOf("resource" to resource, "migration" to plan.migration)).isNotEmpty()
 
     internal suspend fun <T> withFrozenVersionTarget(authority: MigrationAuthority, plan: MigrationCutoverPlan,
-        profile: String, allowActivated: Boolean = false, work: suspend DbContext.(Row) -> T): T {
+        profile: String, allowActivated: Boolean = false, grouped: Boolean? = null, work: suspend DbContext.(Row) -> T): T {
         requireAuthorityPlan(authority, plan)
         requirePlan(plan, resource == plan.targetResource && !plan.outboxManaged)
         return controlled(authority, exclusive = true, terminalPhase = if (allowActivated) "ACTIVATED" else null) { control ->
-            if (cutover(plan).stringOrNull("frozen_version_profile_digest") != profile ||
+            val row = cutover(plan)
+            if (row.stringOrNull("frozen_version_profile_digest") != profile ||
+                (grouped != null && (row.stringOrNull("frozen_version_group_roster_digest") != null) != grouped) ||
                 control.string("controller_token") != authority.controllerToken) throw MigrationBatchConflict()
             work(control)
         }
@@ -739,7 +796,8 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
             "ACTIVATED" -> {
                 if (row.long("activation_version") != version || row.string("activation_digest") != digest)
                     throw MigrationBatchConflict()
-                MigrationActivationReceipt(plan, row.string("activation_proof"), row.string("activation"), version, digest)
+                MigrationActivationReceipt(plan, row.string("activation_proof"), row.string("activation"), version, digest,
+                    row.stringOrNull("frozen_version_activation_group_digest"))
             }
             "FROZEN" -> null
             else -> throw MigrationBatchConflict()

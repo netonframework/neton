@@ -13,13 +13,13 @@ from threading import Event, Thread
 from urllib.parse import parse_qs, urlsplit
 
 from durable_dc03 import ROOT, database, expect, request, start, stop
-from durable_external_payload_migration import object_relay
+from durable_external_payload_migration import archive_target, object_relay, restore_quarantined_target
 from durable_outbox_copy import wait_for
 from durable_payload_external_closure import Minio
 from saga_forward_cutover import kill, unread_post
 
 
-def run(binary):
+def run(binary, grouped_outbox=None):
     with ExitStack() as stack:
         work = Path(stack.enter_context(TemporaryDirectory()))
         source_dir, target_dir = work / "source", work / "target"
@@ -41,11 +41,11 @@ def run(binary):
         for number in (27, 31, 38, 40, 41, 42, 43, 52, 58, 60, 62):
             file, = migrations.glob(f"V{number:03d}__*.sql")
             source(file.read_text())
-        for number in (27, 31, 38, 40, 41, 42, 43, 51, 52, 53, 54, 58, 60, 62, 63):
+        for number in (27, 31, 38, 40, 41, 42, 43, 51, 52, 53, 54, 58, 60, 62, 63, 64):
             file, = migrations.glob(f"V{number:03d}__*.sql")
             dest(file.read_text())
         tenant = "payload-external-proof"
-        auth = secrets.token_hex(32)
+        auth = secrets.token_hex(32) if grouped_outbox is None else grouped_outbox[2]
         plan = dict(migration="frozen-versions", planDigest="a" * 64, sourceResource="origin", sourceEpoch=1,
                     targetResource="target", targetEpoch=2, sourceSnapshotDigest="c" * 64,
                     targetIncarnation="8ccaab66-2096-4d8b-9e70-e4116257b588")
@@ -102,8 +102,9 @@ def run(binary):
         stack.callback(thread.join, 5)
         stack.callback(verifier.shutdown)
         stack.callback(release_proof.set)
+        peer_unreachable = False
 
-        def boot():
+        def boot(destination=target_uri):
             access, secret = store.credentials
             target_access, target_secret = target.credentials
             return start(stack, binary, "payload", uri, auth, payload={
@@ -111,8 +112,11 @@ def run(binary):
                 "DIRECT": "1", "CLOSED_EXTERNAL_DRAIN": "1", "VERSIONED_DIRECT": "1", "VERSIONED_MULTIPART": "1",
                 "AUTO": "0", "FROZEN_SCOPE": json.dumps(scope),
                 "FROZEN_ISOLATION_VERIFIER": f"http://127.0.0.1:{verifier.server_port}/proof",
-                "TARGET_DB": target_uri, "TARGET_ENDPOINT": target_endpoint, "TARGET_BUCKET": "neton-payload-proof",
+                "TARGET_DB": destination, "TARGET_ENDPOINT": target_endpoint, "TARGET_BUCKET": "neton-payload-proof",
                 "TARGET_ACCESS": target_access, "TARGET_SECRET": target_secret,
+                **({"FROZEN_PEER_MEMBER": json.dumps(grouped_outbox[0]),
+                    "FROZEN_PEER_RETIREMENT": "http://127.0.0.1:1" if peer_unreachable else grouped_outbox[1]}
+                   if grouped_outbox is not None else {}),
             })
 
         proc, port = boot()
@@ -132,11 +136,13 @@ def run(binary):
             return json.loads(ok("frozen-versions/publish", json.dumps(controller)))
 
         profile = ok("frozen-versions/profile")
+        roster = ok("frozen-versions/roster") if grouped_outbox is not None else ""
         dest("""
             INSERT INTO nd_migration_cutover(resource_id,migration_id,source_resource,source_epoch,target_resource,
-                target_incarnation,target_epoch,source_snapshot_digest,frozen_version_profile_digest)
-            VALUES ('target','frozen-versions','origin',1,'target','8ccaab66-2096-4d8b-9e70-e4116257b588',2,repeat('c',64),:'profile');
-        """, profile=profile)
+                target_incarnation,target_epoch,source_snapshot_digest,frozen_version_profile_digest,frozen_version_group_roster_digest)
+            VALUES ('target','frozen-versions','origin',1,'target','8ccaab66-2096-4d8b-9e70-e4116257b588',2,repeat('c',64),:'profile',
+                NULLIF(:'roster',''));
+        """, profile=profile, roster=roster)
 
         direct_text, multipart_text = "original direct bytes", "original multipart bytes"
         direct, broker = ok("payload/direct-begin"), ok("payload/multipart-begin")
@@ -242,7 +248,8 @@ def run(binary):
         """), "0|0|0|0|0")
         dest("DROP TRIGGER fixture_refuse_frozen_copy ON fixture_frozen_copy;")
         r1 = json.loads(ok("frozen-versions/copy", json.dumps(first)))
-        expect(command("seal", target_controller), refused)
+        seal_op = "seal" if grouped_outbox is None else "seal-grouped"
+        expect(command(seal_op, target_controller), refused)
         expect(command("retire", source_controller), refused)
         r2 = json.loads(ok("frozen-versions/copy", json.dumps(second)))
         known_gets = [(urlsplit(path).path.rsplit("/", 1)[1], parse_qs(urlsplit(path).query).get("versionId"))
@@ -250,34 +257,95 @@ def run(binary):
         expect(known_gets, [(direct_key, [direct_version])] * 3 + [(broker_key, [broker_version])])
         expect(dest("SELECT frozen_source_version FROM nd_migration_batch_payload ORDER BY batch_id;").splitlines(),
                [direct_version, broker_version])
-        ready = json.loads(ok("frozen-versions/seal", json.dumps(target_controller)))
-        expect(ready["manifestVersion"], 2)
-        expect(ready["inventoryDigest"], proof["inventory"]["inventoryDigest"])
+        checkpoint = json.loads(ok(f"frozen-versions/{seal_op}", json.dumps(target_controller)))
+        expect(checkpoint["manifestVersion"], 2)
         before = (len(source_wire), len(target_wire))
         expect(call("frozen-versions/copy", json.dumps(dict(second, batch=dict(second["batch"], id="extra", expectedVersion=2,
                                                                            cursor=2, nextCursor=3)))), refused)
         expect(command("activate", target_controller), refused)
         expect(len(source_wire), before[0])
         expect(len(target_wire), before[1])
-        ok("frozen-versions/retire", json.dumps(source_controller))
-        expect(command("plain-activate", target_controller), refused)
+        group_request = None
+        if grouped_outbox is None:
+            ready = checkpoint
+            ok("frozen-versions/retire", json.dumps(source_controller))
+            expect(command("plain-activate", target_controller), refused)
+        else:
+            member, peer = checkpoint, grouped_outbox[0]
+            actual = [member, peer]
+            expected_group = ok("frozen-versions/group-digest", json.dumps(actual))
+            group_request = dict(authority=target_controller, member=member, members=actual, expectedGroup=expected_group)
+            retirement_request = dict(authority=source_controller, expectedGroup=expected_group)
+            # Local seal is insufficient even after both copy and verification have completed.
+            expect(command("retire-grouped", retirement_request), refused)
+            expect(command("seal", target_controller), refused)
+            wrong_peer = dict(peer, plan=dict(peer["plan"], targetIncarnation=str(uuid.uuid4())))
+            bad_roster = [member, wrong_peer]
+            wrong_group = ok("frozen-versions/group-digest", json.dumps(bad_roster))
+            expect(command("pin-grouped", dict(group_request, members=bad_roster, expectedGroup=wrong_group)), refused)
+            expect(dest("SELECT count(*) FROM nd_migration_cutover WHERE activation_group IS NOT NULL;"), "0")
+            ready = json.loads(ok("frozen-versions/pin-grouped", json.dumps(group_request)))
+            expect(json.loads(ok("frozen-versions/pin-grouped", json.dumps(group_request))), ready)
+            expect(command("retire", source_controller), refused)
+            expect(command("retire-grouped", dict(retirement_request, expectedGroup=wrong_group)), refused)
+            expect(command("activate-grouped", group_request), refused)
+            _, origin_control = start(stack, binary, "migration", uri, auth, cutover={"RESOURCE": "origin"})
+            retire_outbox, read_outbox, activate_outbox = grouped_outbox[3](
+                expected_group, member, f"http://127.0.0.1:{origin_control}")
+            ok("frozen-versions/retire-grouped", json.dumps(retirement_request))
+            expect(command("activate-grouped", group_request), refused)
+            retire_outbox()
+            expect(command("plain-activate-grouped", group_request), refused)
+            expect(command("activate", target_controller), refused)
+            expect(command("activate-grouped", dict(group_request, expectedGroup=wrong_group)), refused)
+            expect(command("activate-grouped", dict(group_request, members=bad_roster, expectedGroup=wrong_group)), refused)
+            archive = work / "grouped-ready.pgdump"
+            archive_target(target_uri, dest, archive, profile="payload")
+            restored_uri, restored = restore_quarantined_target(stack, archive, profile="payload")
+            restored_proc, restored_port = boot(restored_uri)
+            expect(request(restored_port, "/frozen-versions/activate-grouped", json.dumps(group_request), auth), refused)
+            expect(request(restored_port, "/frozen-versions/activation-grouped", json.dumps(group_request), auth), refused)
+            expect(restored("SELECT phase,(SELECT count(*) FROM nd_migration_activation) FROM nd_migration_control;"), "FROZEN|0")
+            expect(restored("""
+                SELECT count(*) FROM pg_trigger WHERE tgrelid IN ('nd_frozen_version_target_pin'::regclass,
+                    'nd_frozen_version_target_seal'::regclass,'nd_frozen_version_group_pin_work'::regclass)
+                AND tgname IN ('nd_restored_payload_seal','nd_restored_payload_truncate_seal') AND tgenabled='A';
+            """), "6")
+            stop(restored_proc)
+        expect(ready["inventoryDigest"], proof["inventory"]["inventoryDigest"])
+        activation_op = "activate" if group_request is None else "activate-grouped"
+        activation_request = target_controller if group_request is None else group_request
         dest("""
             CREATE TRIGGER fixture_refuse_frozen_owner BEFORE INSERT ON fixture_installed_payload_owner
                 FOR EACH ROW WHEN (NEW.owner='target-multipart-owner') EXECUTE FUNCTION fixture_refuse_frozen_write();
         """)
-        expect(command("activate", target_controller)[0], 500)
+        expect(command(activation_op, activation_request)[0], 500)
         expect(dest("""
             SELECT phase,(SELECT count(*) FROM nd_migration_activation),(SELECT count(*) FROM fixture_installed_payload_owner),
                 (SELECT count(*) FROM nd_payload_ref WHERE owner IN ('target-direct-owner','target-multipart-owner'))
             FROM nd_migration_control;
         """), "FROZEN|0|0|0")
         dest("DROP TRIGGER fixture_refuse_frozen_owner ON fixture_installed_payload_owner;")
-        with unread_post(port, "/frozen-versions/activate", json.dumps(target_controller), auth):
-            wait_for(lambda: dest("SELECT phase FROM nd_migration_control;"), lambda phase: phase == "ACTIVATED",
-                     "original frozen-version target activation commits")
-            kill(proc)
-        _, port = boot()
-        activation = json.loads(ok("frozen-versions/activate", json.dumps(target_controller)))
+        def activate_payload():
+            nonlocal proc, port, peer_unreachable
+            with unread_post(port, f"/frozen-versions/{activation_op}", json.dumps(activation_request), auth):
+                receipt = wait_for(lambda: dest("SELECT receipt_id FROM nd_migration_activation;"), bool,
+                                   "original frozen-version target commits without its reply")
+                kill(proc)
+            peer_unreachable = group_request is not None
+            proc, port = boot()
+            return receipt
+
+        if group_request is not None:
+            from serial_saga_runtime import run as serial_saga
+            serial_saga(binary, migrate=True, dependency_group=expected_group, first_dependency_status=404, dependencies=(
+                (member, lambda _: command("activation-grouped", group_request), activate_payload),
+                (peer, read_outbox, activate_outbox),
+            ))
+            expect(dest("SELECT frozen_version_activation_group_digest FROM nd_migration_activation;"), expected_group)
+        else:
+            activate_payload()
+        activation = json.loads(ok(f"frozen-versions/{activation_op}", json.dumps(activation_request)))
         expect(activation["manifestDigest"], ready["manifestDigest"])
         expect(json.loads(ok("frozen-versions/copy", json.dumps(first))), r1)
         expect(json.loads(ok("frozen-versions/copy", json.dumps(second))), r2)
@@ -286,7 +354,24 @@ def run(binary):
         expect(dest("SELECT count(*) FROM fixture_installed_payload_owner;"), "2")
         for entry, contents in ((first, direct_text), (second, multipart_text)):
             expect(ok("frozen-versions/lookup", json.dumps(dict(batch=entry["batch"]["id"], slot="body",
-                                                            token=str(uuid.uuid4()), owner=entry["targetOwner"]))), contents)
+                                                            token=str(uuid.uuid4()), owner=entry["targetOwner"],
+                                                            expectedGroup=None if group_request is None else expected_group))), contents)
+        if group_request is not None:
+            archive = work / "grouped-activated.pgdump"
+            archive_target(target_uri, dest, archive, profile="payload")
+            restored_uri, restored = restore_quarantined_target(stack, archive, profile="payload")
+            restored_proc, restored_port = boot(restored_uri)
+            original_receipt = dest("SELECT receipt_id FROM nd_migration_activation;")
+            expect(restored("SELECT receipt_id FROM nd_migration_activation;"), original_receipt)
+            expect(restored("SELECT count(*) FROM fixture_installed_payload_owner;"), "2")
+            before_restore_request = (len(source_wire), len(target_wire))
+            for op, data in (("activation-grouped", group_request), ("activate-grouped", group_request),
+                             ("lookup", dict(batch=first["batch"]["id"], slot="body", token=str(uuid.uuid4()),
+                                             owner=first["targetOwner"], expectedGroup=expected_group))):
+                expect(request(restored_port, f"/frozen-versions/{op}", json.dumps(data), auth), refused)
+            expect((len(source_wire), len(target_wire)), before_restore_request)
+            stop(restored_proc)
+            print("DC-21/DC-41 frozen version grouped restore PASS: ready and active backups preserve evidence without authority")
         print("DC-44/DC-51 frozen version cross-store PASS: exact GET after seal, stale controller fenced, original activation and owners recover")
 
 

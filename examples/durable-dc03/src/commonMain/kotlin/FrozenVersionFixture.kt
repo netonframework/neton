@@ -17,7 +17,12 @@ import neton.durable.MigrationAuthority
 import neton.durable.MigrationBatch
 import neton.durable.MigrationBatchConflict
 import neton.durable.MigrationBatches
+import neton.durable.MigrationCutoverPlan
+import neton.durable.MigrationGroupMember
+import neton.durable.MigrationOwnedPayload
 import neton.durable.MigrationPayloadCopyRejected
+import neton.durable.MigrationRetirementReceipt
+import neton.durable.MultiResourceMigration
 import neton.http.client.HttpClient
 import neton.http.client.HttpClientBody
 import neton.http.client.HttpClientException
@@ -48,11 +53,25 @@ private data class FrozenFxCopy(val authority: FrozenFixtureAuthority, val batch
     val inventoryDigest: String, val sourceKey: String, val slot: String, val sizeBytes: Long, val targetOwner: String)
 
 @Serializable
-private data class FrozenFxLookup(val batch: String, val slot: String, val token: String, val owner: String)
+private data class FrozenFxLookup(val batch: String, val slot: String, val token: String, val owner: String,
+    val expectedGroup: String? = null)
+
+@Serializable
+private data class FrozenFxGroup(val authority: FrozenFixtureAuthority, val member: MigrationGroupMember,
+    val members: List<MigrationGroupMember>, val expectedGroup: String)
+
+@Serializable
+private data class FrozenFxRetire(val authority: FrozenFixtureAuthority, val expectedGroup: String)
+
+@Serializable
+private data class FrozenFxRetirementLookup(val plan: MigrationCutoverPlan)
 
 internal class FrozenVersionFixture(private val source: DbContext, private val targetDb: DbContext, private val scope: FrozenVersionScope,
     sourceStore: S3VersionedMultipartStorage, private val targetStore: StorageOperator,
-    private val client: HttpClient, auth: String, isolationUrl: String) {
+    private val client: HttpClient, private val auth: String, isolationUrl: String,
+    private val peerOrigin: String?, private val peerMember: MigrationGroupMember?) {
+    init { require((peerOrigin == null) == (peerMember == null)) }
+
     private val inventory = FrozenVersionInventory(source, scope, FrozenVersionIsolationVerifier { proposal ->
         try {
             val response = client.request(HttpClientRequest(HttpClientMethod.Post, isolationUrl,
@@ -98,9 +117,32 @@ internal class FrozenVersionFixture(private val source: DbContext, private val t
         return bytes.copyOf(size)
     }
 
+    private suspend fun readRetiredProof(expected: FrozenVersionScope): FrozenVersionRetiredProof? {
+        check(expected == scope)
+        val receipt = sourceBatches.retirement(scope.plan) ?: return null
+        val proof = inventory.retiredProof(receipt) ?: return null
+        val ready = inventory.retirementReadiness(receipt) ?: return null
+        return FrozenVersionRetiredProof(receipt, proof, ready)
+    }
+
+    private suspend fun readGroupRetirement(plan: MigrationCutoverPlan): MigrationRetirementReceipt? {
+        if (plan == scope.plan) return sourceBatches.retirement(plan)
+        if (plan != peerMember?.plan || peerOrigin == null) return null
+        val response = client.request(HttpClientRequest(HttpClientMethod.Post, "$peerOrigin/migration/cutover/retirement",
+            HttpHeaders.of("Authorization" to auth), HttpClientBody.Json(Json.encodeToString(FrozenFxRetirementLookup(plan)))))
+        return if (response.statusCode == 200) Json.decodeFromString<MigrationRetirementReceipt>(response.body) else null
+    }
+
+    private suspend fun install(db: DbContext, owners: List<MigrationOwnedPayload>) {
+        for (owner in owners) check(db.execute("INSERT INTO fixture_installed_payload_owner VALUES (:owner,CAST(:key AS uuid))",
+            mapOf("owner" to owner.owner, "key" to owner.binding.objectKey)) == 1L)
+    }
+
     fun routes(router: RequestEngine, auth: String) = with(router) {
         for (op in listOf("profile", "pin-source", "publish", "proof", "source-takeover", "target-takeover",
-            "target-pin", "copy", "seal", "retire", "plain-retire", "activate", "plain-activate", "lookup")) post("/frozen-versions/$op") { ctx ->
+            "target-pin", "copy", "seal", "retire", "plain-retire", "activate", "plain-activate", "lookup", "roster",
+            "seal-grouped", "group-digest", "pin-grouped", "retire-grouped", "activate-grouped", "activation-grouped",
+            "plain-activate-grouped")) post("/frozen-versions/$op") { ctx ->
             if (ctx.request.headers["Authorization"] != auth) {
                 ctx.response.status = HttpStatus.UNAUTHORIZED
                 return@post ctx.response.text("unauthorized")
@@ -127,28 +169,54 @@ internal class FrozenVersionFixture(private val source: DbContext, private val t
                         })
                     }
                     "seal" -> Json.encodeToString(target.verifyAndSeal(authority()))
+                    "roster" -> MultiResourceMigration.rosterDigest(targetDb, listOf(scope.plan, checkNotNull(peerMember).plan))
+                    "seal-grouped" -> Json.encodeToString(target.sealGrouped(authority()))
+                    "group-digest" -> MultiResourceMigration(targetDb, Json.decodeFromString<List<MigrationGroupMember>>(body)).groupDigest()
+                    "pin-grouped", "activate-grouped", "activation-grouped" -> {
+                        val req = Json.decodeFromString<FrozenFxGroup>(body)
+                        val group = MultiResourceMigration(targetDb, req.members)
+                        if (group.groupDigest() != req.expectedGroup) throw MigrationBatchConflict()
+                        if (req.member.plan != scope.plan) throw MigrationBatchConflict()
+                        if (op == "pin-grouped") {
+                            Json.encodeToString(target.pinGrouped(req.authority.authority(), req.member, group))
+                        } else if (op == "activation-grouped") {
+                            val receipt = targetBatches.activation(scope.plan, req.member.manifestVersion, req.member.manifestDigest, req.expectedGroup)
+                            if (receipt != null) Json.encodeToString(receipt)
+                            else {
+                                ctx.response.status = HttpStatus.NOT_FOUND
+                                "UNKNOWN"
+                            }
+                        } else {
+                            Json.encodeToString(target.activateGrouped(req.authority.authority(), req.member, req.expectedGroup,
+                                { group.authorize(::readGroupRetirement) }, ::readRetiredProof) { owners -> install(this, owners) })
+                        }
+                    }
                     "retire" -> Json.encodeToString(inventory.retire(authority()) { plan ->
                         target.ready()?.takeIf { it.plan == plan }
                     })
+                    "retire-grouped" -> {
+                        val req = Json.decodeFromString<FrozenFxRetire>(body)
+                        Json.encodeToString(inventory.retire(req.authority.authority()) { plan ->
+                            target.groupedReady(req.expectedGroup)?.takeIf { it.plan == plan }
+                        })
+                    }
                     "plain-retire" -> Json.encodeToString(sourceBatches.retire(authority(), scope.plan) { it })
                     "plain-activate" -> {
                         val ready = target.ready() ?: throw MigrationBatchConflict()
                         Json.encodeToString(targetBatches.activate(authority(), scope.plan, ready.manifestVersion,
                             ready.manifestDigest, sourceBatches::retirement) {})
                     }
-                    "activate" -> Json.encodeToString(target.activate(authority(), { expected ->
-                        check(expected == scope)
-                        val receipt = sourceBatches.retirement(scope.plan) ?: return@activate null
-                        val proof = inventory.retiredProof(receipt) ?: return@activate null
-                        val ready = inventory.retirementReadiness(receipt) ?: return@activate null
-                        FrozenVersionRetiredProof(receipt, proof, ready)
-                    }) { owners ->
-                        for (owner in owners) check(execute("INSERT INTO fixture_installed_payload_owner VALUES (:owner,CAST(:key AS uuid))",
-                            mapOf("owner" to owner.owner, "key" to owner.binding.objectKey)) == 1L)
-                    })
+                    "plain-activate-grouped" -> {
+                        val req = Json.decodeFromString<FrozenFxGroup>(body)
+                        val ready = target.groupedReady(req.expectedGroup) ?: throw MigrationBatchConflict()
+                        Json.encodeToString(targetBatches.activate(req.authority.authority(), scope.plan, ready.manifestVersion,
+                            ready.manifestDigest, sourceBatches::retirement) {})
+                    }
+                    "activate" -> Json.encodeToString(target.activate(authority(), ::readRetiredProof) { owners -> install(this, owners) })
                     else -> {
                         val req = Json.decodeFromString<FrozenFxLookup>(body)
-                        val ready = target.ready() ?: throw MigrationBatchConflict()
+                        val ready = (if (req.expectedGroup == null) target.ready() else target.groupedReady(req.expectedGroup))
+                            ?: throw MigrationBatchConflict()
                         val reader = ExternalPayloadAuthorityRead(targetDb, scope.plan, ready.manifestVersion, ready.manifestDigest,
                             scope.targetTenant, sourceBatches::retirement, { key, bytes, lease ->
                                 lease.checkLive()

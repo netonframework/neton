@@ -34,5 +34,21 @@ route, never through a latest-source-key fallback.
 
 This profile supports 1 to 100 fully versioned live external entries, including
 owner-bound direct and verified broker multipart objects, up to 1 MiB per copy.
-It is not the older unversioned V053/V054 path, a mixed managed/versioned catalog
-transfer, or a new member of a Saga activation group.
+It is not the older unversioned V053/V054 path or a mixed managed/versioned catalog
+transfer.
+
+## Grouped Versioned Targets
+
+Apply V064 to opt in when provisioning the frozen-version target. Persist the
+immutable roster digest before copying; a standalone target is not implicitly
+converted. `sealGrouped` reports the local checkpoint without publishing
+retirement readiness. `pinGrouped` accepts only the exact sealed member and
+original roster. Publish `groupedReady` only against its committed group digest.
+
+`activateGrouped` requires the original frozen-version retirement proof and the
+`MultiResourceMigration` barrier for the same group. Before any first activation,
+every group source must be retired. Each target opens in its own database
+transaction. A dependent Saga can open only after checking both committed
+dependency activations. This is not a cross-database atomic open. Retry at the
+original target with the same member and group; an already committed activation
+does not need to acquire peer evidence again.

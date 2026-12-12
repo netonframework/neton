@@ -106,10 +106,17 @@ class FrozenVersionTarget(
         apply: suspend DbContext.(MigrationPayloadBinding, List<MigrationRecordMapping>) -> Unit): MigrationBatchReceipt =
         copy.copyOrRecover(authority, batch, FrozenVersionCopyInput(inventoryDigest, sourceKey, slot, sizeBytes, targetOwner), records, apply)
 
-    /** Verify the exact full inventory and atomically freeze the batch and verification checkpoints. */
+    /** Verify and publish readiness for a standalone target. Grouped targets must use [sealGrouped]. */
     suspend fun verifyAndSeal(authority: MigrationAuthority): FrozenVersionTargetReady =
-        batches.withFrozenVersionTarget(authority, plan, profile, allowActivated = true) { control ->
-            readReady()?.let { return@withFrozenVersionTarget it }
+        seal(authority, grouped = false)
+
+    /** Seal the local inventory, but do not authorize source retirement until [pinGrouped]. */
+    suspend fun sealGrouped(authority: MigrationAuthority): MigrationGroupMember =
+        seal(authority, grouped = true).member()
+
+    private suspend fun seal(authority: MigrationAuthority, grouped: Boolean): FrozenVersionTargetReady =
+        batches.withFrozenVersionTarget(authority, plan, profile, allowActivated = true, grouped = grouped) { control ->
+            readCheckpoint(grouped, verified = !grouped)?.let { return@withFrozenVersionTarget it }
             if (control.string("phase") != "FROZEN" || readSeal() != null) throw MigrationBatchConflict()
             val pin = readPin() ?: throw MigrationBatchConflict()
             lockPayloads()
@@ -124,31 +131,81 @@ class FrozenVersionTarget(
                 INSERT INTO nd_frozen_version_target_seal(resource_id,migration_id,manifest_version,manifest_digest,cursor_pos)
                 VALUES (:resource,:migration,:version,:digest,:cursor)
             """.trimIndent(), args) == 1L)
-            check(execute("""
-                UPDATE nd_migration_control SET verified_version=:version,verified_digest=:digest
-                WHERE resource_id=:resource AND migration_id=:migration AND cursor_pos=:cursor AND manifest_version=:version
-            """.trimIndent(), args) == 1L)
+            if (!grouped) {
+                check(execute("""
+                    UPDATE nd_migration_control SET verified_version=:version,verified_digest=:digest
+                    WHERE resource_id=:resource AND migration_id=:migration AND cursor_pos=:cursor AND manifest_version=:version
+                """.trimIndent(), args) == 1L)
+            }
             ready
         }
 
-    /** Committed readiness observation. It remains available after activation. */
+    /** Pin the canonical roster and final group at the exact locally sealed member checkpoint. */
+    suspend fun pinGrouped(authority: MigrationAuthority, member: MigrationGroupMember,
+        group: MultiResourceMigration): FrozenVersionTargetReady {
+        check(!targetDb.inTransaction())
+        if (member.plan != plan) throw MigrationBatchConflict()
+        val (roster, groupDigest) = try {
+            group.digestsFor(member)
+        } catch (_: IllegalArgumentException) {
+            throw MigrationBatchConflict()
+        }
+        return batches.withFrozenVersionTarget(authority, plan, profile, allowActivated = true, grouped = true) { control ->
+            val local = readCheckpoint(grouped = true, verified = false) ?: throw MigrationBatchConflict()
+            if (local.member() != member) throw MigrationBatchConflict()
+            with(batches) { pinFrozenVersionGroup(authority, member, profile, roster, groupDigest, local.inventoryDigest,
+                activated = control.string("phase") == "ACTIVATED") }
+            readReady(groupDigest) ?: throw MigrationBatchConflict()
+        }
+    }
+
+    /** Committed standalone readiness. Grouped targets require an explicit expected digest. */
     suspend fun ready(): FrozenVersionTargetReady? {
         check(!targetDb.inTransaction())
         return targetDb.readReady()
     }
 
-    /** Open from the authoritative original retired proof; replay is target-only and never runs [install] again. */
+    /** Committed grouped readiness, including after activation. A local seal alone is not readiness. */
+    suspend fun groupedReady(expectedGroup: String): FrozenVersionTargetReady? {
+        check(!targetDb.inTransaction())
+        require(inboxHash(expectedGroup))
+        return targetDb.readReady(expectedGroup)
+    }
+
+    /** Open from the original retired proof; committed replay is target-only. */
     suspend fun activate(authority: MigrationAuthority,
         readTrustedRetiredProof: suspend (FrozenVersionScope) -> FrozenVersionRetiredProof?,
+        install: suspend DbContext.(List<MigrationOwnedPayload>) -> Unit): MigrationActivationReceipt =
+        activate(authority, ready() ?: throw MigrationBatchConflict(), null, null, readTrustedRetiredProof, install)
+
+    /** Both the existing multi-resource barrier and the original frozen-version retirement proof are mandatory. */
+    suspend fun activateGrouped(authority: MigrationAuthority, member: MigrationGroupMember, expectedGroup: String,
+        barrier: MigrationActivationBarrier,
+        readTrustedRetiredProof: suspend (FrozenVersionScope) -> FrozenVersionRetiredProof?,
+        install: suspend DbContext.(List<MigrationOwnedPayload>) -> Unit): MigrationActivationReceipt =
+        activateGrouped(authority, member, expectedGroup, { barrier }, readTrustedRetiredProof, install)
+
+    /** Acquire peer evidence only for a first activation. A committed replay uses the pinned target alone. */
+    suspend fun activateGrouped(authority: MigrationAuthority, member: MigrationGroupMember, expectedGroup: String,
+        acquireBarrier: suspend () -> MigrationActivationBarrier?,
+        readTrustedRetiredProof: suspend (FrozenVersionScope) -> FrozenVersionRetiredProof?,
         install: suspend DbContext.(List<MigrationOwnedPayload>) -> Unit): MigrationActivationReceipt {
-        val checkpoint = ready() ?: throw MigrationBatchConflict()
-        return batches.activateFrozenVersionTarget(authority, plan, profile, checkpoint.manifestVersion, checkpoint.manifestDigest, {
+        val checkpoint = groupedReady(expectedGroup) ?: throw MigrationBatchConflict()
+        if (checkpoint.member() != member) throw MigrationBatchConflict()
+        return activate(authority, checkpoint, expectedGroup, acquireBarrier, readTrustedRetiredProof, install)
+    }
+
+    private suspend fun activate(authority: MigrationAuthority, checkpoint: FrozenVersionTargetReady,
+        expectedGroup: String?, acquireBarrier: (suspend () -> MigrationActivationBarrier?)?,
+        readTrustedRetiredProof: suspend (FrozenVersionScope) -> FrozenVersionRetiredProof?,
+        install: suspend DbContext.(List<MigrationOwnedPayload>) -> Unit): MigrationActivationReceipt =
+        batches.activateFrozenVersionTarget(authority, checkpoint.member(), profile, expectedGroup, acquireBarrier, {
             val pinned = targetDb.readPin() ?: throw MigrationBatchConflict()
             val retired = withTimeoutOrNull(8_000) { readTrustedRetiredProof(scope) }
             retired?.retirement?.takeIf { retired.proof == pinned && retired.readiness == checkpoint &&
                 it.plan == plan && it.outboxManifest == null }
         }) {
-            if (readReady() != checkpoint) throw MigrationBatchConflict()
+            if (readReady(expectedGroup) != checkpoint) throw MigrationBatchConflict()
             val pin = readPin() ?: throw MigrationBatchConflict()
             val copied = readManifest(pin)
             if (manifestDigest(pin, copied) != checkpoint.manifestDigest) throw MigrationBatchConflict()
@@ -157,7 +214,8 @@ class FrozenVersionTarget(
             if (readManifest(pin) != copied) throw MigrationBatchConflict()
             with(batches) { publishFrozenVersionOwners(scope.targetTenant, copied.map { it.payload to it.receipt }) }
         }
-    }
+
+    private fun FrozenVersionTargetReady.member() = MigrationGroupMember(plan, manifestVersion, manifestDigest)
 
     private suspend fun DbContext.readPin(): FrozenVersionProof? = fetchAll("""
         SELECT i.document::text AS document,i.inventory_digest,i.isolation_evidence_id
@@ -181,15 +239,25 @@ class FrozenVersionTarget(
         SELECT 1 FROM nd_frozen_version_target_seal WHERE resource_id=:resource AND migration_id=:migration
     """.trimIndent(), keys).singleOrNull()
 
-    private suspend fun DbContext.readReady(): FrozenVersionTargetReady? = fetchAll("""
+    private suspend fun DbContext.readReady(expectedGroup: String? = null): FrozenVersionTargetReady? =
+        readCheckpoint(grouped = expectedGroup != null, verified = true, expectedGroup = expectedGroup)
+
+    private suspend fun DbContext.readCheckpoint(grouped: Boolean, verified: Boolean,
+        expectedGroup: String? = null): FrozenVersionTargetReady? = fetchAll("""
         SELECT s.manifest_version,s.manifest_digest,i.inventory_digest FROM nd_frozen_version_target_seal s
         JOIN nd_frozen_version_target_pin i USING (resource_id,migration_id)
         JOIN nd_migration_cutover p USING (resource_id,migration_id)
         JOIN nd_migration_control c USING (resource_id,migration_id)
         WHERE s.resource_id=:resource AND s.migration_id=:migration AND p.frozen_version_profile_digest=:profile
           AND c.phase IN ('FROZEN','ACTIVATED') AND c.cursor_pos=s.cursor_pos AND c.manifest_version=s.manifest_version
-          AND c.verified_version=s.manifest_version AND c.verified_digest=s.manifest_digest AND $migrationRestoreOpen
-    """.trimIndent(), keys + ("profile" to profile)).singleOrNull()?.let {
+          AND (to_jsonb(p)->>'frozen_version_group_roster_digest' IS NOT NULL)=:grouped
+          AND (NOT :verified OR (c.verified_version=s.manifest_version AND c.verified_digest=s.manifest_digest))
+          AND (NOT :match_group OR (p.activation_group=:expected_group
+            AND to_jsonb(p)->>'grouped_manifest_version'=s.manifest_version::text
+            AND to_jsonb(p)->>'grouped_manifest_digest'=s.manifest_digest))
+          AND $migrationRestoreOpen
+    """.trimIndent(), keys + mapOf("profile" to profile, "grouped" to grouped, "verified" to verified,
+        "match_group" to (expectedGroup != null), "expected_group" to (expectedGroup ?: ""))).singleOrNull()?.let {
         FrozenVersionTargetReady(plan, it.string("inventory_digest"), it.long("manifest_version"), it.string("manifest_digest"))
     }
 

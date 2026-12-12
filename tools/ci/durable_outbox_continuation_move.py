@@ -100,7 +100,8 @@ def assert_restore_isolated(stack, binary, restore_uri, restore, resource, gener
     print("DC-21 Outbox continuation restore PASS: original reservation retained; restored generations cannot redeem or dispatch")
 
 
-def run(binary, with_restore=False, with_saga_group=False):
+def run(binary, with_restore=False, with_saga_group=False, with_frozen_saga_group=False):
+    assert not (with_frozen_saga_group and (with_restore or with_saga_group))
     assert not (with_restore and with_saga_group)
     with ExitStack() as stack:
         source_uri, source = stack.enter_context(database("outbox_migration"))
@@ -182,7 +183,8 @@ def run(binary, with_restore=False, with_saga_group=False):
                    namespace=namespace, parent=parent, child=key + ":next", deadline=deadline)
         target("INSERT INTO fixture_continuation_effect VALUES (:'id');", id=spent_child)
 
-        move = dict(migration="plan" if with_saga_group else "outbox-continuation-move",
+        migration = "frozen-versions" if with_frozen_saga_group else "plan" if with_saga_group else "outbox-continuation-move"
+        move = dict(migration=migration,
                     sourceResource=source_binding[0], sourceEpoch=source_binding[1],
                     targetResource=target_binding[0], targetEpoch=target_binding[1], targetIncarnation=str(uuid.uuid4()))
         _, offer_port = start(stack, binary, "outbox", target_uri, auth, outbox_drain=True,
@@ -301,7 +303,10 @@ def run(binary, with_restore=False, with_saga_group=False):
             expect(receipt["manifestVersion"], index + 1)
             return importer_proc, importer
 
-        if with_saga_group:
+        if with_frozen_saga_group:
+            from durable_frozen_version_copy import run as frozen_versions
+            frozen_versions(binary, grouped_outbox=(member, f"http://127.0.0.1:{origin}", auth, prepare))
+        elif with_saga_group:
             from durable_external_payload_migration import run_closed_external_activation
             run_closed_external_activation(binary, stale=False, grouped=True, live_saga=True,
                 grouped_outbox=(member, f"http://127.0.0.1:{origin}", auth, prepare))
@@ -328,6 +333,8 @@ def run(binary, with_restore=False, with_saga_group=False):
         print("DC-18/DC-50 Outbox continuation move PASS: spent and unspent identities retain one writer and original replies")
         if with_saga_group:
             print("DC-39/DC-41/DC-51 Saga, external payload and Outbox continuation group PASS: original group opens Saga last; reservation redeemed once")
+        if with_frozen_saga_group:
+            print("DC-39/DC-41/DC-51 Saga, frozen-version payload and Outbox continuation group PASS: Saga opens last; original reservation redeemed once")
 
 
 if __name__ == "__main__":
@@ -336,5 +343,7 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--with-restore", action="store_true")
     mode.add_argument("--with-saga-group", action="store_true")
+    mode.add_argument("--with-frozen-saga-group", action="store_true")
     args = parser.parse_args()
-    run(args.binary.resolve(strict=True), with_restore=args.with_restore, with_saga_group=args.with_saga_group)
+    run(args.binary.resolve(strict=True), with_restore=args.with_restore, with_saga_group=args.with_saga_group,
+        with_frozen_saga_group=args.with_frozen_saga_group)
