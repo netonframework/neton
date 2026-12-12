@@ -17,7 +17,8 @@ from durable_outbox_copy import wait_for
 from saga_forward_cutover import kill, unread_post
 
 
-def run(binary, successor=False):
+def run(binary, successor=False, audited=False):
+    assert not audited or successor
     with ExitStack() as stack:
         source_uri, source = stack.enter_context(database("receiver"))
         target_uri, target = stack.enter_context(database("receiver"))
@@ -33,6 +34,8 @@ def run(binary, successor=False):
                 sql((migrations / file).read_text())
             if successor:
                 sql((migrations / "V069__result_pool_successor.sql").read_text())
+            if audited:
+                sql((migrations / "V047__async_result_recovery_audit.sql").read_text())
             sql("CREATE TABLE receipt_gate(id integer PRIMARY KEY); INSERT INTO receipt_gate VALUES (1);")
         a, b, empty = "dc03", "dc03-alt", "dc03-empty"
         source("""
@@ -44,7 +47,7 @@ def run(binary, successor=False):
         expiry = int(source("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint+600;"))
         scopes = {ns: dict(namespace=ns, tenant="local", source="orders", target="ledger") for ns in (a, b, empty)}
         senders, operations, envelopes = {}, {}, {}
-        for ns in (a, b):
+        for ns in ((a, b, empty) if audited else (a, b)):
             with patch.dict(os.environ, DC03_RESULT_NAMESPACE=ns,
                             DC03_RESULT_PEER_LEDGER="http://127.0.0.1:1", DC03_RESULT_PEER_AUDIT="http://127.0.0.1:1",
                             DC03_RESULT_PUSH_TOKEN_LEDGER=push_auth):
@@ -60,6 +63,7 @@ def run(binary, successor=False):
         observed = Queue()
         release_lost = threading.Event()
         allow_ack = threading.Event()
+        release_audit = threading.Event()
         first = True
         relay_lock = threading.Lock()
 
@@ -69,14 +73,26 @@ def run(binary, successor=False):
 
             def do_POST(self):
                 nonlocal first
-                expect(self.path, "/result")
                 expect(self.headers["Authorization"], "Bearer " + push_auth)
                 raw = self.rfile.read(int(self.headers["Content-Length"]))
+                if self.path == "/proof":
+                    status, body = request(senders[empty], "/outbox/results/proof", raw, push_auth)
+                    self.send_response(status)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                expect(self.path, "/result")
                 wire = json.loads(raw)
                 ns = wire["receipt"]["identity"]["namespace"]
                 status, ack = request(senders[ns], "/outbox/results/observe", raw, push_auth)
                 expect(status, 200)
                 expect(json.loads(ack), dict(protocolVersion=1, result=wire))
+                if ns == empty and not release_audit.is_set():
+                    observed.put((ns, raw))
+                    assert release_audit.wait(45)
+                    return
                 with relay_lock:
                     loses_ack, first = first, False
                 observed.put((ns, raw))
@@ -96,9 +112,13 @@ def run(binary, successor=False):
         stack.callback(relay.shutdown)
         stack.callback(release_lost.set)
         stack.callback(allow_ack.set)
+        stack.callback(release_audit.set)
 
         def boot(db, ns):
+            proof = dict(DC03_ASYNC_RESULT_STATUS_TOKEN=auth,
+                         DC03_ASYNC_RESULT_PROOF_URL=f"http://127.0.0.1:{relay.server_port}/proof") if ns == empty else {}
             with patch.dict(os.environ, DC03_RESULT_NAMESPACE=ns, DC03_RESULT_HTTP_TIMEOUT_MS="45000",
+                            **proof,
                             DC03_RESULT_SCAN_GATE="1",
                             DC03_ASYNC_RESULT_URL=f"http://127.0.0.1:{relay.server_port}/result",
                             DC03_ASYNC_RESULT_TOKEN=push_auth, DC03_ASYNC_RESULT_OPERATION=operations[ns],
@@ -129,6 +149,33 @@ def run(binary, successor=False):
                     migration="pooled-result-http", sourceResource="result-pool-source", sourceEpoch=1,
                     targetResource="result-pool-target", targetEpoch=2, targetIncarnation="8ccaab66-2096-4d8b-9e70-e4116257b588")
         gate = "SELECT pg_backend_pid() FROM receipt_gate WHERE id=1 FOR UPDATE;"
+        source_ledger = "14|2" if audited else "7|1"
+        if audited:
+            with _hold_fixture_lock(source, gate, "admit audited receipt before both scans") as waiting:
+                process, receiver = boot(source_uri, empty)
+                waiting(2)
+                status, body = accept(receiver, empty)
+                expect(status, 202)
+                original = json.loads(body)["receiptId"]
+            ns, sent = observed.get(timeout=12)
+            expect(ns, empty)
+            expect(json.loads(sent)["receipt"]["receiptId"], original)
+            kill(process)
+            release_audit.set()
+            # Inject an exhausted local lease only after the sender committed its actual observation.
+            expect(source("""
+                UPDATE nd_async_result_outbox SET state='NEEDS_ATTENTION',lease_token=NULL,lease_until=NULL
+                WHERE receipt_id=:'id' AND state='LEASED' RETURNING attempts;
+            """, id=original), "1")
+            expect(charges(source), [original])
+            process, receiver = boot(source_uri, empty)
+            command = dict(receiptId=original, commandId="pool-proof", expectedAttempts=1, reasonCode="LOST_ACK")
+            status, decision = request(receiver, "/async/delivery-reconcile", json.dumps(command), auth)
+            expect(status, 200)
+            expect(json.loads(decision)["command"], command)
+            expect(json.loads(decision)["operationId"], operations[empty])
+            expect(charges(source), [])
+            kill(process)
         with _hold_fixture_lock(source, gate, "first admission before either worker scans") as waiting:
             old_a, old_a_port = boot(source_uri, a)
             waiting(2)
@@ -138,7 +185,7 @@ def run(binary, successor=False):
         ns, first_wire = observed.get(timeout=12)
         expect(ns, a)
         expect(json.loads(first_wire)["receipt"]["receiptId"], receipt_a)
-        expect(source("SELECT balance,applies FROM ledger;"), "7|1")
+        expect(source("SELECT balance,applies FROM ledger;"), source_ledger)
         with _hold_fixture_lock(source, gate, "stop B after admission and before business SQL") as waiting:
             old_b, old_b_port = boot(source_uri, b)
             waiting(2)
@@ -165,13 +212,16 @@ def run(binary, successor=False):
         source("UPDATE nd_async_result_outbox SET lease_until=clock_timestamp()-interval '1 second' WHERE receipt_id=:'id';", id=receipt_a)
         plan = json.loads(ok("freeze", move))
         expect(plan["snapshot"]["chargeIds"], original_charges)
-        expect([x["rows"] for x in plan["snapshot"]["scopes"]], [1, 1, 0])
+        expect([x["rows"] for x in plan["snapshot"]["scopes"]], [1, 1, int(audited)])
         expect(json.loads(ok("freeze", move)), plan)
         version = int(ok("copy", dict(plan=plan)))
-        expect(version, 2)
+        expect(version, 2 + int(audited))
         expect(int(ok("copy", dict(plan=plan))), version)
         bindings = dict(plan=plan, version=version)
         lookup = dict(bindings, scope=scopes[a], receipt=receipt_a)
+        if audited:
+            history = dict(bindings, scope=scopes[empty], receipt=original)
+            expect(ok("audit", history), b"UNKNOWN")
         expect(ok("lookup", lookup), b"UNKNOWN")
         expect(call("open", bindings), (409, b"REFUSED"))
         def refused_retirement(db, operation="retire"):
@@ -226,6 +276,10 @@ def run(binary, successor=False):
         print("DC-18/DC-40 RESULT retirement PASS: both snapshots, verification, gate and typed reservation required")
         expect(ok("lookup", lookup), b"PENDING")
         expect(ok("lookup", dict(lookup, group="0" * 64)), b"UNKNOWN")
+        if audited:
+            expect(ok("audit", history), decision)
+            expect(ok("audit", dict(history, group="0" * 64)), b"UNKNOWN")
+            expect(ok("audit", dict(history, scope=scopes[a])), b"NOT_FOUND")
         expect(charges(target), original_charges)
         expect(target("SELECT outstanding_limit FROM nd_async_result_pool;"), "2")
         expect(target("SELECT count(*) FROM nd_async_result_pool_member;"), "3")
@@ -234,7 +288,7 @@ def run(binary, successor=False):
         expect(target("SELECT balance,applies FROM ledger;"), "0|0")
         _, old_port = boot(source_uri, b)
         expect(accept(old_port, b), (503, b"UNKNOWN"))
-        expect(source("SELECT balance,applies FROM ledger;"), "7|1")
+        expect(source("SELECT balance,applies FROM ledger;"), source_ledger)
         if successor:
             middle, middle_uri, first_port = target, target_uri, port
             previous = json.loads(committed)
@@ -271,11 +325,13 @@ def run(binary, successor=False):
             expect(json.loads(ok("freeze", next_move)), next_plan)
             expect(call("freeze", dict(next_move, offerId=str(uuid.uuid4()))), (409, b"REFUSED"))
             expect(request(first_port, "/pool/lookup", json.dumps(lookup), auth), (200, b"UNKNOWN"))
+            if audited:
+                expect(request(first_port, "/pool/audit", json.dumps(history), auth), (200, b"UNKNOWN"))
             expect(middle("SELECT receipt_id FROM nd_migration_activation;"), previous["receiptId"])
             _, closed = boot(middle_uri, b)
             expect(accept(closed, b), (503, b"UNKNOWN"))
             next_version = int(ok("copy", dict(plan=next_plan)))
-            expect(next_version, 2)
+            expect(next_version, 2 + int(audited))
             bindings = dict(plan=next_plan, version=next_version)
             lookup = dict(bindings, scope=scopes[a], receipt=receipt_a)
             expect(call("open", bindings), (409, b"REFUSED"))
@@ -285,6 +341,9 @@ def run(binary, successor=False):
             expect(ok("activation", bindings), active)
             expect(ok("lookup", lookup), b"PENDING")
             expect(charges(third), original_charges)
+            if audited:
+                history = dict(bindings, scope=scopes[empty], receipt=original)
+                expect(ok("audit", history), decision)
             expect(middle("SELECT balance,applies FROM ledger;"), "0|0")
             target_uri, target = third_uri, third
         with _hold_fixture_lock(target, gate, "check transferred reservations before any claims") as waiting:
@@ -304,9 +363,9 @@ def run(binary, successor=False):
         expect(ok("lookup", lookup), b"CONFIRMED")
         expect(accept(new_a, a, "result")[0], 200)
         expect(accept(new_b, b, "result")[0], 200)
-        expect(source("SELECT balance,applies FROM ledger;"), "7|1")
+        expect(source("SELECT balance,applies FROM ledger;"), source_ledger)
         expect(target("SELECT balance,applies FROM ledger;"), "7|1")
-        expect(sender("SELECT count(*) FROM nd_remote_result;"), "2")
+        expect(sender("SELECT count(*) FROM nd_remote_result;"), str(2 + int(audited)))
         if successor:
             expect(charges(middle), original_charges)
             expect(middle("SELECT balance,applies FROM ledger;"), "0|0")
@@ -317,6 +376,35 @@ def run(binary, successor=False):
             expect(accept(offline, b), (503, b"UNKNOWN"))
             expect(archived("SELECT count(*) FROM nd_migration_retirement;"), "1")
             expect(archived("SELECT balance,applies FROM ledger;"), "0|0")
+            if audited:
+                _, isolated = boot(archived_uri, empty)
+                expect(request(isolated, "/async/delivery-audit", original, auth), (503, b"UNKNOWN"))
+                # A new accepted operation proves the same worker actually scanned and sent from this scope.
+                identity = dict(envelopes[empty]["identity"], messageId="after-move", invocationId="after-move")
+                status, operation = request(senders[empty], "/outbox/results/register", json.dumps(dict(
+                    key="after-move", retentionUntil=expiry + 600, targets=[dict(identity=identity, acceptUntil=expiry)])), auth)
+                expect(status, 200)
+                operations[empty] = operation.decode()
+                with _hold_fixture_lock(target, gate, "admission after two cutovers") as waiting:
+                    _, live = boot(target_uri, empty)
+                    waiting(2)
+                    expect(request(live, "/async/delivery-audit", original, auth), (200, decision))
+                    status, body = accept(live, empty, envelope=dict(envelopes[empty], identity=identity))
+                    expect(status, 202)
+                    fresh = json.loads(body)["receiptId"]
+                    assert fresh != original
+                    expect(charges(target), [fresh])
+                ns, sent = observed.get(timeout=12)
+                expect(ns, empty)
+                expect(json.loads(sent)["receipt"]["receiptId"], fresh)
+                wait_for(lambda: charges(target), lambda value: value == [], "new operation releases its own permit")
+                expect(target("SELECT state,attempts FROM nd_async_result_outbox WHERE receipt_id=:'id';", id=original),
+                       "CONFIRMED|1")
+                expect(target("SELECT balance,applies FROM ledger;"), "14|2")
+                expect(sender("SELECT count(*) FROM nd_remote_result;"), "4")
+                expect(ok("audit", history), decision)
+                expect(observed.empty(), True)
+                print("DC-18/DC-39 RESULT pool audit PASS: two moves, original decision, no extra charge or restored authority")
             print("DC-41 RESULT successor PASS: three writers, atomic refreeze, activation history and no stale lookup")
         print("DC-18/DC-40 pooled RESULT transfer PASS: original full roster and charges activate together; both original effects execute once")
 
@@ -324,3 +412,4 @@ def run(binary, successor=False):
 if __name__ == "__main__":
     run(Path(sys.argv[1]).resolve(strict=True))
     run(Path(sys.argv[1]).resolve(strict=True), successor=True)
+    run(Path(sys.argv[1]).resolve(strict=True), successor=True, audited=True)

@@ -72,7 +72,8 @@ internal fun resultPoolFixture(args: Array<String>, port: Int, auth: String, sou
         routing {
             get("/ready") { it.response.text("control") }
             val groupOps = if (peers.isNotEmpty()) listOf("group-digest", "open-grouped", "retirement") else emptyList()
-            for (op in listOf("reserve", "freeze", "copy", "retire", "retire-plan-only", "open", "activation", "lookup") + groupOps) {
+            for (op in listOf("reserve", "freeze", "copy", "retire", "retire-plan-only", "open", "activation",
+                "lookup", "audit") + groupOps) {
                 post("/pool/$op") { ctx ->
                     if (ctx.request.headers["Authorization"] != auth) {
                         ctx.response.status = HttpStatus.UNAUTHORIZED
@@ -138,7 +139,14 @@ internal fun resultPoolFixture(args: Array<String>, port: Int, auth: String, sou
                                         val lookup = InboxAuthorityRead(target, plan.inbox(scope), input.version, input.group) {
                                             from.retirement(plan)
                                         }
-                                        when (val row = lookup.lookupResultDelivery(checkNotNull(input.receipt))) {
+                                        val receipt = checkNotNull(input.receipt)
+                                        if (op == "audit") when (val row = lookup.lookupResultAudit(receipt) {
+                                            ctx.request.headers["Authorization"] == auth
+                                        }) {
+                                            is AuthorityLookup.Found -> Json.encodeToString(row.value)
+                                            AuthorityLookup.NotFound -> "NOT_FOUND"
+                                            AuthorityLookup.Unknown -> "UNKNOWN"
+                                        } else when (val row = lookup.lookupResultDelivery(receipt)) {
                                             is AuthorityLookup.Found -> row.value.state.name
                                             AuthorityLookup.NotFound -> "NOT_FOUND"
                                             AuthorityLookup.Unknown -> "UNKNOWN"

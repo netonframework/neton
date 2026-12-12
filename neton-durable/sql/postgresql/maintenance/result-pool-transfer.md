@@ -72,3 +72,10 @@ The intermediate database retains the inbound activation and immutable
 outbound snapshot. Once frozen it is no longer a read or write authority.
 Use the new plan for routed reads. A grouped inbound activation alone cannot
 prove that every dependency opened; it is not eligible for standalone refreeze.
+
+If the pool carries RESULT recovery decisions, install V047 on every target
+before copying. Construct `InboxAuthorityRead` from the latest plan's
+`inbox(scope)`, verified version and trusted retirement reader. Call
+`lookupResultAudit` with the original receipt ID and a scope-specific audit
+authorization check. Never fall back to an earlier activation or a restored
+archive. The decision does not reserve another slot or require a resend.
