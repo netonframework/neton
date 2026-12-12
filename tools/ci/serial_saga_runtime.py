@@ -278,10 +278,11 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
         stock_url, stock = peer("stock")
         payment_url, payment = peer("payment")
 
-        def boot(database_uri=uri, endpoint=source_endpoint, auto=False, versions=None):
+        def boot(database_uri=uri, endpoint=source_endpoint, auto=False, versions=None, capacity_pool=None):
             proc, started_port = start(stack, binary, "coordinator", database_uri, token, operator=operator, trace={
                 "SERIAL_SAGA": "1", "STOCK": stock_url, "PAYMENT": payment_url,
                 **({"SERIAL_VERSIONS": versions} if versions else {}),
+                **({"SERIAL_CAPACITY_POOL": capacity_pool} if capacity_pool else {}),
                 **({"SERIAL_AUTO": "1"} if auto else {}),
                 **({"SERIAL_PROPAGATE": "1", "SERIAL_ATTEMPTS": "1"} if migrate or interruption else {}),
                 **({"SERIAL_LEASE_MS": "2000" if interruption == "TIMEOUT" else "30000",
@@ -292,7 +293,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                    if compensation_query_reserve else {}),
                 **(dict(control, MIGRATION_ENDPOINT=json.dumps(endpoint)) if migrate or manual or backup else {}),
             })
-            if migrate or manual:
+            if (migrate or manual) and capacity_pool is None:
                 ports["target" if endpoint == target_endpoint else "source"] = started_port
                 attempt_logs.append(process_log_path(proc.pid))
             return proc, started_port
@@ -1332,6 +1333,27 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             expect(status, 200)
             expect(len(dependency_reads), proof_count)
             expect(json.loads(receipt)["receiptId"], activation)
+            if not late_drain and not settlement_lock:
+                before = traffic.copy()
+                profiles = "SELECT scope FROM ns_serial_saga_capacity_profile ORDER BY scope;"
+                original_profiles = target(profiles)
+                for wrong in ("disabled", "another-pool"):
+                    rogue, other = boot(target_uri, target_endpoint, capacity_pool=wrong)
+                    expect(request(other, "/serial/start-status", "original", token), first)
+                    expect(request(other, "/serial/start", start_wire.replace("original", wrong), token),
+                           (409, b"FENCED"))
+                    expect(request(other, "/serial/tick", "", token), (409, b"FENCED"))
+                    expect(request(other, "/serial/result", conflicting_reserve, token), (503, b"RETRY_AUTHORITY"))
+                    for route, wire in (("cancel", cancel_wire), ("recover", recovery_wire)):
+                        command = wire.replace("stale-", wrong + "-")
+                        expect(request(other, "/serial/" + route, command, operator), (409, b"FENCED"))
+                        expect(call(route + "-status", command, operator)[0], 404)
+                    kill(rogue)
+                    expect(call("start-status", wrong), (404, b"UNKNOWN"))
+                    expect(target(profiles), original_profiles)
+                    expect(target(pending), source_pending)
+                    expect(traffic, before)
+                print("DC-18/DC-39 PASS: correct epoch without the pinned pool cannot write or dispatch")
             if members:
                 saved = json.loads(target("SELECT dependency_evidence FROM ns_serial_saga_cutover;"))
                 expect(saved, json.loads(receipt)["dependencyEvidence"])

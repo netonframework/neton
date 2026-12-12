@@ -101,7 +101,10 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
     val endpoint = getEnv("DC03_TRACE_MIGRATION_ENDPOINT")?.let { json.decodeFromString<SerialSagaMigrationEndpoint>(it) }
     val epoch = endpoint?.epoch ?: 0L
     val limits = SerialSagaCapacityLimits(3, 1, 1)
-    val capacity = SerialSagaCapacity("serial-fixture", limits, limits)
+    val capacity = when (val pool = getEnv("DC03_TRACE_SERIAL_CAPACITY_POOL")) {
+        "disabled" -> null
+        else -> SerialSagaCapacity(pool ?: "serial-fixture", limits, limits)
+    }
     val saga = client?.let {
         val versions = getEnv("DC03_TRACE_SERIAL_VERSIONS") ?: "1"
         val v1 = SerialSagaDefinition("checkout", 1, schema, steps)

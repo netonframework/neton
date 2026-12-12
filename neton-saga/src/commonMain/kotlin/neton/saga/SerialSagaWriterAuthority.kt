@@ -48,16 +48,17 @@ internal suspend fun DbContext.requireSerialSagaLiveRestoreBoundary() {
 }
 
 internal suspend fun DbContext.serialSagaCutover(scope: SagaStartScope) = fetchAll("""
-    SELECT plan,phase,writer_epoch,retention_enabled,receipt_id::text AS receipt,source_receipt_id::text AS source_receipt,
+    SELECT plan,plan::jsonb->>'capacityPool' AS capacity_pool,phase,writer_epoch,retention_enabled,
+           receipt_id::text AS receipt,source_receipt_id::text AS source_receipt,
            digest,coalesce(drain_deadline>clock_timestamp(),false) AS drain_live
     FROM ns_serial_saga_cutover WHERE $SERIAL_SCOPE
 """.trimIndent(), scope.serialArgs).singleOrNull()
 
 /** Archive and runtime writers must take this lock before acquiring any checkpoint or intent locks. */
 internal suspend fun DbContext.serialSagaWriterAuthorized(scope: SagaStartScope, writerEpoch: Long,
-    settling: Boolean = false): Boolean {
+    settling: Boolean = false, runtime: SerialSagaCapacityDb? = null): Boolean {
     val installed = serialSagaScopeLock(scope, exclusive = false)
-    return serialSagaWriterAuthorizedUnderLock(scope, writerEpoch, installed, settling)
+    return serialSagaWriterAuthorizedUnderLock(scope, writerEpoch, installed, settling, runtime)
 }
 
 internal suspend fun DbContext.requireSerialSagaLocalRead(scope: SagaStartScope, epoch: Long) {
@@ -80,12 +81,14 @@ internal suspend fun DbContext.limitSerialSagaWaits(lockMillis: Int = 1000, stat
 internal enum class SerialSagaResultAdmission { ACTIVE, EVIDENCE_ONLY, FENCED }
 
 /** The shared lock orders evidence commit against the exclusive retirement snapshot. */
-internal suspend fun DbContext.serialSagaResultAdmission(scope: SagaStartScope, writerEpoch: Long): SerialSagaResultAdmission {
+internal suspend fun DbContext.serialSagaResultAdmission(scope: SagaStartScope, writerEpoch: Long,
+    runtime: SerialSagaCapacityDb): SerialSagaResultAdmission {
     val installed = try { serialSagaScopeLock(scope, exclusive = false, tryShared = true) }
     catch (_: SerialSagaMaintenanceBusy) { return SerialSagaResultAdmission.FENCED }
     val cutover = if (installed) serialSagaCutover(scope) else null
     if (cutover == null) return if (writerEpoch == 0L) SerialSagaResultAdmission.ACTIVE else SerialSagaResultAdmission.FENCED
-    if (cutover.long("writer_epoch") != writerEpoch) return SerialSagaResultAdmission.FENCED
+    if (cutover.long("writer_epoch") != writerEpoch || cutover.stringOrNull("capacity_pool") != runtime.poolKey)
+        return SerialSagaResultAdmission.FENCED
     return when (cutover.string("phase")) {
         "SOURCE", "ACTIVE" -> SerialSagaResultAdmission.ACTIVE
         "DRAINING" -> if (cutover.boolean("drain_live")) SerialSagaResultAdmission.FENCED else SerialSagaResultAdmission.EVIDENCE_ONLY
@@ -95,10 +98,13 @@ internal suspend fun DbContext.serialSagaResultAdmission(scope: SagaStartScope, 
 
 private suspend fun DbContext.serialSagaWriterAuthorizedUnderLock(
     scope: SagaStartScope, writerEpoch: Long, installed: Boolean, settling: Boolean = false,
+    runtime: SerialSagaCapacityDb? = null,
 ): Boolean {
     val authority = if (installed) serialSagaCutover(scope) else null
     if (authority == null) return writerEpoch == 0L
     if (authority.long("writer_epoch") != writerEpoch) return false
+    // Archive and receipt lookups do not schedule work. A runtime without a pool is still a binding.
+    if (runtime != null && authority.stringOrNull("capacity_pool") != runtime.poolKey) throw SerialSagaWriterFenced()
     return when (authority.string("phase")) {
         "SOURCE", "ACTIVE" -> true
         "DRAINING" -> settling && authority.boolean("drain_live")
@@ -136,7 +142,8 @@ internal class SerialSagaWriterDb(
         } catch (_: SerialSagaMaintenanceBusy) {
             throw SerialSagaWriterFenced()
         }
-        if (!serialSagaWriterAuthorizedUnderLock(scope, epoch, installed)) throw SerialSagaWriterFenced()
+        if (!serialSagaWriterAuthorizedUnderLock(scope, epoch, installed, runtime = db as? SerialSagaCapacityDb))
+            throw SerialSagaWriterFenced()
         if (commandScope != null && installed) execute("""
             INSERT INTO ns_serial_saga_command_scope(namespace,tenant,caller_scope,command_scope)
             VALUES (:ns,:tenant,:caller,:command) ON CONFLICT (namespace,tenant,caller_scope,command_scope) DO NOTHING

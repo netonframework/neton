@@ -130,7 +130,7 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
             // A shrinking drain needs neither a worker permit nor a continuation reservation.
             // Do not retain the capacity gate while holding the shared evidence fence.
             val settled = writeDb.evidenceTransaction {
-                when (serialSagaResultAdmission(scope, writerEpoch)) {
+                when (serialSagaResultAdmission(scope, writerEpoch, runtime = writeDb)) {
                     SerialSagaResultAdmission.EVIDENCE_ONLY -> settleDrainResult(ref, result)
                     SerialSagaResultAdmission.FENCED -> SagaResultDisposition.RETRY_AUTHORITY
                     SerialSagaResultAdmission.ACTIVE -> null
@@ -139,7 +139,7 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
             if (settled != null) return settled
         }
         return writeDb.transaction {
-            val admission = serialSagaResultAdmission(scope, writerEpoch)
+            val admission = serialSagaResultAdmission(scope, writerEpoch, runtime = writeDb)
             if (admission == SerialSagaResultAdmission.FENCED) return@transaction SagaResultDisposition.RETRY_AUTHORITY
             if (admission == SerialSagaResultAdmission.EVIDENCE_ONLY) return@transaction (
                 if (capacityEnabled) SagaResultDisposition.RETRY_AUTHORITY else settleDrainResult(ref, result))
@@ -219,7 +219,7 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
                 else withContext(SagaDeliveryTrace(traceId, state.string("start_span_id"))) { exchange() }
             }
             val discarded = writeDb.transaction {
-                if (serialSagaWriterAuthorized(scope, writerEpoch, settling = true)) finish(work, result)
+                if (serialSagaWriterAuthorized(scope, writerEpoch, runtime = writeDb, settling = true)) finish(work, result)
                 else {
                     work.permit?.let { checkNotNull(serialCapacityGate).releaseWorker(it) }
                     SagaDiscardedReplyReason.FENCED_WRITER.takeIf { result != null }
@@ -233,12 +233,12 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
     }
 
     private suspend fun claimNext(recoverCapacity: Boolean = false): Work? = writeDb.transaction {
-        if (serialSagaWriterAuthorized(scope, writerEpoch)) claim(recoverCapacity) else null
+        if (serialSagaWriterAuthorized(scope, writerEpoch, runtime = writeDb)) claim(recoverCapacity) else null
     }
 
     private suspend fun transportState(call: Work.Call): Row? = db.transaction {
         limitSerialSagaWaits()
-        if (!serialSagaWriterAuthorized(scope, writerEpoch)) return@transaction null
+        if (!serialSagaWriterAuthorized(scope, writerEpoch, runtime = writeDb)) return@transaction null
         fetchAll("""
             SELECT LEAST(i.lease_until_ms,i.deadline_ms)-floor(extract(epoch FROM clock_timestamp())*1000)::bigint AS millis,
                 s.trace_id,s.start_span_id
@@ -445,7 +445,7 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
         val current = checkNotNull(findInvocation(saga, ref.invocationId, forUpdate = true))
         // The writer fence stabilizes the phase, not the clock. Either row lock may
         // have waited past the drain cutoff even though the worker lease is live.
-        if (!serialSagaWriterAuthorized(scope, writerEpoch, settling = true))
+        if (!serialSagaWriterAuthorized(scope, writerEpoch, runtime = writeDb, settling = true))
             return SagaDiscardedReplyReason.FENCED_WRITER.takeIf { result != null }
         val time = now()
         if (saga.current != ref.invocationId || current.attempt != call.invocation.attempt ||
