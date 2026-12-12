@@ -36,7 +36,7 @@ import neton.routing.post
 import neton.routing.routing
 
 @Serializable
-private data class CutoverRequest(
+internal data class CutoverRequest(
     val plan: MigrationCutoverPlan, val token: String = "",
     val version: Long = 0, val digest: String = "", val expectedGroup: String? = null,
 )

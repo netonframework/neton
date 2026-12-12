@@ -21,6 +21,15 @@ original capacity, all members and receipt-keyed charges, opens all Inbox
 fences and commits the activation receipt. Recover a lost activation response
 with `activation` or the same `activate` request on the original target.
 
+For a coordinated move, include the entire pool as one group member with
+the final manifest version and source snapshot digest. Pin the complete
+group digest before `bindGroupedTarget` and pass it unchanged to `copy`,
+`verify`, `reservation` and `activation`. Use `activateGrouped` with a lazy
+`MultiResourceMigration.authorize` callback reading all pinned source
+retirements. Missing evidence blocks opening. A committed retry reads local
+evidence before contacting peers. Never retry as a standalone move. Keep the
+Saga coordinator closed until every member has supplied its activation receipt.
+
 Keep the source retired. Confirmed RESULT history and invocation aliases do
 not consume a slot; a canonical RECEIVED row or outstanding RESULT retains its original
 permit. The target resumes that original wire, not a recreated delivery.

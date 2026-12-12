@@ -1,5 +1,6 @@
 package neton.durable
 
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import neton.database.api.DbContext
@@ -118,6 +119,16 @@ class ResultPoolMigration(
     }
 
     suspend fun bindTarget(plan: ResultPoolMigrationPlan, controller: String, leaseMillis: Long,
+        readTrustedFrozen: suspend (ResultPoolMove) -> ResultPoolMigrationPlan?) =
+        bindTargetWithGroup(plan, controller, leaseMillis, null, readTrustedFrozen)
+
+    /** The group digest must come from verified deployment configuration, not a control request. */
+    suspend fun bindGroupedTarget(plan: ResultPoolMigrationPlan, controller: String, leaseMillis: Long,
+        expectedActivationGroup: String, readTrustedFrozen: suspend (ResultPoolMove) -> ResultPoolMigrationPlan?) =
+        bindTargetWithGroup(plan, controller, leaseMillis, requireGroup(expectedActivationGroup), readTrustedFrozen)
+
+    private suspend fun bindTargetWithGroup(plan: ResultPoolMigrationPlan, controller: String, leaseMillis: Long,
+        activationGroup: String?,
         readTrustedFrozen: suspend (ResultPoolMove) -> ResultPoolMigrationPlan?) {
         check(!db.inTransaction())
         db.validate(plan, standby = true)
@@ -125,7 +136,7 @@ class ResultPoolMigration(
         val initial = db.moveRow() ?: throw MigrationBatchConflict()
         requireOffer(initial, offer, standby = true)
         if (initial.stringOrNull("snapshot") != null) {
-            db.requireBound(plan, standby = true, opened = null)
+            db.requireBound(plan, standby = true, opened = null, activationGroup = activationGroup)
             return
         }
         if (readTrustedFrozen(offer.move) != plan) throw MigrationBatchConflict()
@@ -135,11 +146,11 @@ class ResultPoolMigration(
             requireOffer(row, offer, standby = true)
             requireRoster(offer.move)
             if (row.stringOrNull("snapshot") != null) {
-                requireBound(plan, standby = true, opened = null)
+                requireBound(plan, standby = true, opened = null, activationGroup = activationGroup)
             } else {
                 // Provisional fences have blocked new writes since reserveTarget.
                 offer.move.scopes.forEach { InboxSnapshot.requireEmpty(this, offer.move.inbox(it)) }
-                register(plan, controller, leaseMillis, standby = true)
+                register(plan, controller, leaseMillis, standby = true, activationGroup = activationGroup)
             }
         }
     }
@@ -157,7 +168,14 @@ class ResultPoolMigration(
     }
 
     suspend fun copy(authority: MigrationAuthority, plan: ResultPoolMigrationPlan, batch: MigrationBatch,
-        page: ResultPoolCopyPage): MigrationBatchReceipt {
+        page: ResultPoolCopyPage): MigrationBatchReceipt = copyWithGroup(authority, plan, batch, page, null)
+
+    suspend fun copy(authority: MigrationAuthority, plan: ResultPoolMigrationPlan, batch: MigrationBatch,
+        page: ResultPoolCopyPage, expectedActivationGroup: String): MigrationBatchReceipt =
+        copyWithGroup(authority, plan, batch, page, requireGroup(expectedActivationGroup))
+
+    private suspend fun copyWithGroup(authority: MigrationAuthority, plan: ResultPoolMigrationPlan, batch: MigrationBatch,
+        page: ResultPoolCopyPage, activationGroup: String?): MigrationBatchReceipt {
         check(!db.inTransaction())
         db.validate(plan, standby = true)
         requireAuthority(authority, plan)
@@ -170,29 +188,42 @@ class ResultPoolMigration(
         val move = plan.snapshot.offer.move.inbox(page.scope)
         InboxSnapshot.validate(db, move, batch.copy(requestDigest = page.page.digest, cursor = page.page.cursor,
             nextCursor = page.page.cursor + page.page.rowCount), page.page)
-        db.requireBound(plan, standby = true)
+        // A committed batch replay skips the callback; validate the immutable group before calling it.
+        db.requireBound(plan, standby = true, activationGroup = activationGroup)
         return batches.commit(authority, batch) {
             inboxLock(page.scope)
-            requireBound(plan, standby = true)
+            requireBound(plan, standby = true, activationGroup = activationGroup)
             work("COPY")
             InboxSnapshot.applyPage(this, move, page.page)
             check(execute("DELETE FROM nd_result_pool_move_work WHERE resource_id=:resource", key) == 1L)
         }
     }
 
-    suspend fun verify(authority: MigrationAuthority, plan: ResultPoolMigrationPlan, version: Long): Boolean {
+    suspend fun verify(authority: MigrationAuthority, plan: ResultPoolMigrationPlan, version: Long): Boolean =
+        verifyWithGroup(authority, plan, version, null)
+
+    suspend fun verify(authority: MigrationAuthority, plan: ResultPoolMigrationPlan, version: Long,
+        expectedActivationGroup: String): Boolean = verifyWithGroup(authority, plan, version, requireGroup(expectedActivationGroup))
+
+    private suspend fun verifyWithGroup(authority: MigrationAuthority, plan: ResultPoolMigrationPlan, version: Long,
+        activationGroup: String?): Boolean {
         requireAuthority(authority, plan)
         maintenance {
             validate(plan, standby = true)
-            ready(plan, version)
+            ready(plan, version, activationGroup)
         }
         return batches.recordVerified(authority, version, plan.cutover.sourceSnapshotDigest)
     }
 
-    suspend fun reservation(plan: ResultPoolMigrationPlan): ResultPoolMigrationPlan? {
+    suspend fun reservation(plan: ResultPoolMigrationPlan): ResultPoolMigrationPlan? = reservationWithGroup(plan, null)
+
+    suspend fun reservation(plan: ResultPoolMigrationPlan, expectedActivationGroup: String): ResultPoolMigrationPlan? =
+        reservationWithGroup(plan, requireGroup(expectedActivationGroup))
+
+    private suspend fun reservationWithGroup(plan: ResultPoolMigrationPlan, activationGroup: String?): ResultPoolMigrationPlan? {
         check(!db.inTransaction())
         db.validate(plan, standby = true)
-        db.requireBound(plan, standby = true, opened = null)
+        db.requireBound(plan, standby = true, opened = null, activationGroup = activationGroup)
         return batches.reservation(plan.cutover)?.let { plan }
     }
 
@@ -210,12 +241,22 @@ class ResultPoolMigration(
         return batches.retire(authority, plan.cutover) { readTrustedReservation(plan)?.takeIf { it == plan }?.cutover }
     }
 
-    suspend fun activation(plan: ResultPoolMigrationPlan, version: Long): MigrationActivationReceipt? {
+    suspend fun activation(plan: ResultPoolMigrationPlan, version: Long): MigrationActivationReceipt? =
+        activationWithGroup(plan, version, null)
+
+    suspend fun activation(plan: ResultPoolMigrationPlan, version: Long,
+        expectedActivationGroup: String): MigrationActivationReceipt? =
+        activationWithGroup(plan, version, requireGroup(expectedActivationGroup))
+
+    private suspend fun activationWithGroup(plan: ResultPoolMigrationPlan, version: Long,
+        activationGroup: String?): MigrationActivationReceipt? {
         check(!db.inTransaction())
         db.validate(plan, standby = true)
-        db.requireBound(plan, standby = true, opened = null)
-        val receipt = batches.activation(plan.cutover, version, plan.cutover.sourceSnapshotDigest) ?: return null
-        db.requireBound(plan, standby = true, opened = true)
+        db.requireBound(plan, standby = true, opened = null, activationGroup = activationGroup)
+        val cutover = plan.cutover
+        val receipt = (if (activationGroup == null) batches.activation(cutover, version, cutover.sourceSnapshotDigest)
+            else batches.activation(cutover, version, cutover.sourceSnapshotDigest, activationGroup)) ?: return null
+        db.requireBound(plan, standby = true, opened = true, activationGroup = activationGroup)
         return receipt
     }
 
@@ -223,29 +264,56 @@ class ResultPoolMigration(
         readTrustedRetirement: suspend (ResultPoolMigrationPlan) -> MigrationRetirementReceipt?): MigrationActivationReceipt {
         requireAuthority(authority, plan)
         activation(plan, version)?.let { return it }
-        val move = plan.snapshot.offer.move
         val receipt = batches.activate(authority, plan.cutover, version, plan.cutover.sourceSnapshotDigest, {
             readTrustedRetirement(plan)
         }) {
-            lockRoster(move)
-            ready(plan, version)
-            work("ACTIVATE")
-            check(execute("INSERT INTO nd_async_result_pool(pool_id,outstanding_limit) VALUES (:pool,:bound)",
-                pool(move) + ("bound" to move.outstandingLimit)) == 1L)
-            check(execute("""
-                INSERT INTO nd_async_result_pool_member(namespace,tenant,source_id,target_id,pool_id)
-                SELECT namespace,tenant,source_id,target_id,:pool FROM nd_result_pool_move_scope WHERE resource_id=:resource
-            """.trimIndent(), key + pool(move)) == move.scopes.size.toLong())
-            check(execute("""
-                INSERT INTO nd_async_result_pool_charge(receipt_id,pool_id)
-                SELECT receipt_id,:pool FROM nd_result_pool_move_required_charge WHERE resource_id=:resource
-            """.trimIndent(), key + pool(move)) == plan.snapshot.chargeIds.size.toLong())
-            check(execute("UPDATE nd_inbox_cutover SET opened=true WHERE resource_id=:resource AND result_pool_managed",
-                key) == move.scopes.size.toLong())
-            // The DB phase guard checks every fence and charge, then removes the transaction marker.
+            installPool(plan, version, null)
         }
         db.requireBound(plan, standby = true, opened = true)
         return receipt
+    }
+
+    /** A committed replay is found locally before acquiring retirement evidence from peers. */
+    suspend fun activateGrouped(authority: MigrationAuthority, plan: ResultPoolMigrationPlan, version: Long,
+        expectedActivationGroup: String, acquireBarrier: suspend () -> MigrationActivationBarrier?): MigrationActivationReceipt {
+        requireAuthority(authority, plan)
+        val group = requireGroup(expectedActivationGroup)
+        activationWithGroup(plan, version, group)?.let { return it }
+        val cutover = plan.cutover
+        val member = MigrationGroupMember(cutover, version, cutover.sourceSnapshotDigest)
+        val barrier = withTimeoutOrNull(10_000) { acquireBarrier() }
+        if (barrier == null) return activationWithGroup(plan, version, group) ?: throw MigrationBatchConflict()
+        val proof = barrier.retirement(member) ?: throw MigrationBatchConflict()
+        if (proof.outboxManifest != null || !barrier.matches(group, member, proof)) throw MigrationBatchConflict()
+        val committed = batches.activateGrouped(authority, member, barrier) {
+            installPool(plan, version, group)
+        }
+        // Generic activation does not attach the group for this profile. Re-read the committed
+        // group evidence and check that replay didn't return a different retirement.
+        val observed = activationWithGroup(plan, version, group) ?: throw MigrationBatchConflict()
+        if (observed != committed.copy(activationGroup = group) || observed.retirementId != proof.receiptId)
+            throw MigrationBatchConflict()
+        return observed
+    }
+
+    private suspend fun DbContext.installPool(plan: ResultPoolMigrationPlan, version: Long, activationGroup: String?) {
+        val move = plan.snapshot.offer.move
+        lockRoster(move)
+        ready(plan, version, activationGroup)
+        work("ACTIVATE")
+        check(execute("INSERT INTO nd_async_result_pool(pool_id,outstanding_limit) VALUES (:pool,:bound)",
+            pool(move) + ("bound" to move.outstandingLimit)) == 1L)
+        check(execute("""
+            INSERT INTO nd_async_result_pool_member(namespace,tenant,source_id,target_id,pool_id)
+            SELECT namespace,tenant,source_id,target_id,:pool FROM nd_result_pool_move_scope WHERE resource_id=:resource
+        """.trimIndent(), key + pool(move)) == move.scopes.size.toLong())
+        check(execute("""
+            INSERT INTO nd_async_result_pool_charge(receipt_id,pool_id)
+            SELECT receipt_id,:pool FROM nd_result_pool_move_required_charge WHERE resource_id=:resource
+        """.trimIndent(), key + pool(move)) == plan.snapshot.chargeIds.size.toLong())
+        check(execute("UPDATE nd_inbox_cutover SET opened=true WHERE resource_id=:resource AND result_pool_managed",
+            key) == move.scopes.size.toLong())
+        // The DB phase guard checks every fence and charge, then removes the transaction marker.
     }
 
     suspend fun takeover(previous: MigrationAuthority, leaseMillis: Long): MigrationAuthority =
@@ -254,8 +322,8 @@ class ResultPoolMigration(
     suspend fun renewController(authority: MigrationAuthority, leaseMillis: Long) =
         batches.renewController(authority, leaseMillis)
 
-    private suspend fun DbContext.ready(plan: ResultPoolMigrationPlan, version: Long) {
-        requireBound(plan, standby = true)
+    private suspend fun DbContext.ready(plan: ResultPoolMigrationPlan, version: Long, activationGroup: String?) {
+        requireBound(plan, standby = true, activationGroup = activationGroup)
         val checkpoint = fetchAll("""
             SELECT cursor_pos,manifest_version FROM nd_migration_control WHERE resource_id=:resource
         """.trimIndent(), key).single()
@@ -331,7 +399,8 @@ class ResultPoolMigration(
         return value
     }
 
-    private suspend fun DbContext.requireBound(plan: ResultPoolMigrationPlan, standby: Boolean, opened: Boolean? = false) {
+    private suspend fun DbContext.requireBound(plan: ResultPoolMigrationPlan, standby: Boolean, opened: Boolean? = false,
+        activationGroup: String? = null) {
         val row = moveRow() ?: throw MigrationBatchConflict()
         requireOffer(row, plan.snapshot.offer, standby)
         if (Json.decodeFromString<ResultPoolSnapshot>(row.stringOrNull("snapshot") ?: throw MigrationBatchConflict()) != plan.snapshot)
@@ -342,10 +411,12 @@ class ResultPoolMigration(
             JOIN nd_migration_cutover p USING(resource_id) JOIN nd_migration_control c USING(resource_id,migration_id)
             WHERE f.resource_id=:resource AND f.result_pool_managed AND f.standby=:standby
               AND f.profile='ASYNC' AND c.migration_id=:migration AND c.plan_digest=:plan
-              AND p.source_snapshot_digest=:snapshot AND p.activation_group IS NULL AND NOT p.outbox_managed
+              AND p.source_snapshot_digest=:snapshot AND p.activation_group IS NOT DISTINCT FROM NULLIF(:group_digest,'')
+              AND NOT p.outbox_managed
             LIMIT 17
         """.trimIndent(), key + mapOf("standby" to standby, "migration" to plan.cutover.migration,
-            "plan" to plan.cutover.planDigest, "snapshot" to plan.cutover.sourceSnapshotDigest))
+            "plan" to plan.cutover.planDigest, "snapshot" to plan.cutover.sourceSnapshotDigest,
+            "group_digest" to activationGroup.orEmpty()))
         if (fences.map(::scope).sortedWith(scopeOrder) != plan.snapshot.offer.move.scopes ||
             fences.map { it.boolean("opened") }.distinct().size != 1 ||
             (opened != null && fences.any { it.boolean("opened") != opened })) throw MigrationBatchConflict()
@@ -365,7 +436,7 @@ class ResultPoolMigration(
     }
 
     private suspend fun DbContext.register(plan: ResultPoolMigrationPlan, controller: String, leaseMillis: Long,
-        standby: Boolean) {
+        standby: Boolean, activationGroup: String? = null) {
         require(controller.length in 1..128 && '\u0000' !in controller && leaseMillis in 1..120_000)
         val p = plan.cutover
         val args = key + mapOf("migration" to p.migration, "plan" to p.planDigest, "snapshot" to p.sourceSnapshotDigest)
@@ -379,10 +450,11 @@ class ResultPoolMigration(
             throw MigrationBatchConflict()
         check(execute("""
             INSERT INTO nd_migration_cutover(resource_id,migration_id,source_resource,source_epoch,target_resource,
-                target_incarnation,target_epoch,source_snapshot_digest)
-            VALUES (:resource,:migration,:src,:src_epoch,:dst,CAST(:incarnation AS uuid),:dst_epoch,:snapshot)
+                target_incarnation,target_epoch,source_snapshot_digest,activation_group)
+            VALUES (:resource,:migration,:src,:src_epoch,:dst,CAST(:incarnation AS uuid),:dst_epoch,:snapshot,NULLIF(:group_digest,''))
         """.trimIndent(), args - "plan" + mapOf("src" to p.sourceResource, "src_epoch" to p.sourceEpoch,
-            "dst" to p.targetResource, "dst_epoch" to p.targetEpoch, "incarnation" to p.targetIncarnation)) == 1L)
+            "dst" to p.targetResource, "dst_epoch" to p.targetEpoch, "incarnation" to p.targetIncarnation,
+            "group_digest" to activationGroup.orEmpty())) == 1L)
         check(execute("""
             UPDATE nd_result_pool_move SET snapshot=CAST(:snapshot AS jsonb)
             WHERE resource_id=:resource AND snapshot IS NULL
@@ -446,6 +518,11 @@ class ResultPoolMigration(
     private fun requireAuthority(authority: MigrationAuthority, plan: ResultPoolMigrationPlan) {
         if (authority.migration != plan.cutover.migration || authority.planDigest != plan.cutover.planDigest)
             throw MigrationBatchConflict()
+    }
+
+    private fun requireGroup(group: String): String {
+        if (!inboxHash(group)) throw MigrationBatchConflict()
+        return group
     }
 
     private fun segment(plan: ResultPoolMigrationPlan, cursor: Long): Pair<ResultPoolScopeSnapshot, Long> {

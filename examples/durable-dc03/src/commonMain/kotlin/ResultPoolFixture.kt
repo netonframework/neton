@@ -1,6 +1,9 @@
+import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import neton.core.Neton
+import neton.core.config.getEnv
+import neton.core.http.HttpHeaders
 import neton.core.http.HttpStatus
 import neton.database.api.DbContext
 import neton.durable.AuthorityLookup
@@ -10,9 +13,18 @@ import neton.durable.InboxUnavailable
 import neton.durable.MigrationAuthority
 import neton.durable.MigrationBatch
 import neton.durable.MigrationBatchConflict
+import neton.durable.MigrationCutoverPlan
+import neton.durable.MigrationGroupMember
+import neton.durable.MigrationRetirementReceipt
+import neton.durable.MultiResourceMigration
 import neton.durable.ResultPoolMigration
 import neton.durable.ResultPoolMigrationPlan
 import neton.durable.ResultPoolMove
+import neton.http.client.HttpClient
+import neton.http.client.HttpClientBody
+import neton.http.client.HttpClientMethod
+import neton.http.client.HttpClientRequest
+import neton.http.client.create
 import neton.http.http
 import neton.routing.get
 import neton.routing.post
@@ -20,16 +32,37 @@ import neton.routing.routing
 
 @Serializable
 private data class PoolFixtureRequest(val plan: ResultPoolMigrationPlan, val version: Long = 0,
-    val scope: InboxScope? = null, val receipt: String? = null)
+    val scope: InboxScope? = null, val receipt: String? = null,
+    val group: String? = null, val members: List<MigrationGroupMember> = emptyList())
 
 internal fun resultPoolFixture(args: Array<String>, port: Int, auth: String, source: DbContext, target: DbContext) {
     val from = ResultPoolMigration(source, "result-pool-source", 1)
     val to = ResultPoolMigration(target, "result-pool-target", 2, "8ccaab66-2096-4d8b-9e70-e4116257b588")
-    Neton.run(args) {
+    val peer = getEnv("DC03_POOL_PEER_PLAN")?.let { Json.decodeFromString<MigrationCutoverPlan>(it) }
+    val peerOrigin = getEnv("DC03_POOL_PEER_ORIGIN")
+    require((peer == null) == (peerOrigin == null))
+    val client = peer?.let { HttpClient.create {} }
+    fun group(input: PoolFixtureRequest): MultiResourceMigration {
+        val plan = input.plan.cutover
+        if (peer == null || input.members.size != 2 || input.members.map { it.plan }.toSet() != setOf(peer, plan) ||
+            MigrationGroupMember(plan, input.version, plan.sourceSnapshotDigest) !in input.members)
+            throw MigrationBatchConflict()
+        return MultiResourceMigration(target, input.members)
+    }
+    suspend fun readRetirement(input: PoolFixtureRequest, plan: MigrationCutoverPlan): MigrationRetirementReceipt? {
+        if (plan == input.plan.cutover) return from.retirement(input.plan)
+        if (plan != peer || peerOrigin == null) return null
+        val response = checkNotNull(client).request(HttpClientRequest(HttpClientMethod.Post,
+            "$peerOrigin/migration/cutover/retirement", HttpHeaders.of("Authorization" to auth),
+            HttpClientBody.Json(Json.encodeToString(CutoverRequest(plan)))))
+        return if (response.statusCode == 200) Json.decodeFromString<MigrationRetirementReceipt>(response.body) else null
+    }
+    fun runFixture() = Neton.run(args) {
         http { this.port = port }
         routing {
             get("/ready") { it.response.text("control") }
-            for (op in listOf("reserve", "freeze", "copy", "retire", "open", "activation", "lookup")) {
+            val groupOps = if (peer != null) listOf("group-digest", "open-grouped", "retirement") else emptyList()
+            for (op in listOf("reserve", "freeze", "copy", "retire", "open", "activation", "lookup") + groupOps) {
                 post("/pool/$op") { ctx ->
                     if (ctx.request.headers["Authorization"] != auth) {
                         ctx.response.status = HttpStatus.UNAUTHORIZED
@@ -48,24 +81,45 @@ internal fun resultPoolFixture(args: Array<String>, port: Int, auth: String, sou
                                 val targetOwner = sourceOwner.copy(controllerToken = "target-controller")
                                 when (op) {
                                     "copy" -> {
-                                        to.bindTarget(plan, "target-controller", 120_000, from::frozen)
+                                        if ((peer == null) != (input.group == null)) throw MigrationBatchConflict()
+                                        if (input.group == null) to.bindTarget(plan, "target-controller", 120_000, from::frozen)
+                                        else {
+                                            if (group(input).groupDigest() != input.group) throw MigrationBatchConflict()
+                                            to.bindGroupedTarget(plan, "target-controller", 120_000, input.group, from::frozen)
+                                        }
                                         var cursor = 0L
                                         var version = 0L
                                         while (true) {
                                             val page = from.exportPage(plan, cursor, 1) ?: break
                                             val batch = MigrationBatch("pool-page-$cursor", page.digest, version, cursor,
                                                 cursor + page.page.rowCount)
-                                            val accepted = to.copy(targetOwner, plan, batch, page)
+                                            val accepted = if (input.group == null) to.copy(targetOwner, plan, batch, page)
+                                                else to.copy(targetOwner, plan, batch, page, input.group)
                                             check(accepted.cursor == batch.nextCursor && accepted.manifestVersion == version + 1)
                                             cursor = accepted.cursor
                                             version = accepted.manifestVersion
                                         }
-                                        check(to.verify(targetOwner, plan, version))
+                                        check(if (input.group == null) to.verify(targetOwner, plan, version)
+                                            else to.verify(targetOwner, plan, version, input.group))
+                                        if (input.group != null && input.version != version) throw MigrationBatchConflict()
                                         version.toString()
                                     }
-                                    "retire" -> Json.encodeToString(from.retire(sourceOwner, plan, to::reservation))
+                                    "group-digest" -> group(input).groupDigest()
+                                    "retire" -> Json.encodeToString(from.retire(sourceOwner, plan) {
+                                        if (input.group == null) to.reservation(it) else to.reservation(it, input.group)
+                                    })
+                                    "retirement" -> from.retirement(plan)?.let { Json.encodeToString(it) } ?: "UNKNOWN"
                                     "open" -> Json.encodeToString(to.activate(targetOwner, plan, input.version, from::retirement))
-                                    "activation" -> to.activation(plan, input.version)?.let { Json.encodeToString(it) } ?: "UNKNOWN"
+                                    "open-grouped" -> {
+                                        val expected = input.group ?: throw MigrationBatchConflict()
+                                        val barrier = group(input)
+                                        if (barrier.groupDigest() != expected) throw MigrationBatchConflict()
+                                        Json.encodeToString(to.activateGrouped(targetOwner, plan, input.version, expected) {
+                                            barrier.authorize { readRetirement(input, it) }
+                                        })
+                                    }
+                                    "activation" -> (if (input.group == null) to.activation(plan, input.version)
+                                        else to.activation(plan, input.version, input.group))?.let { Json.encodeToString(it) } ?: "UNKNOWN"
                                     else -> {
                                         val scope = checkNotNull(input.scope)
                                         val lookup = InboxAuthorityRead(target, plan.inbox(scope), input.version) { from.retirement(plan) }
@@ -89,5 +143,10 @@ internal fun resultPoolFixture(args: Array<String>, port: Int, auth: String, sou
                 }
             }
         }
+    }
+    try {
+        runFixture()
+    } finally {
+        if (client != null) runBlocking { client.close() }
     }
 }

@@ -1,0 +1,317 @@
+"""Move one real shared RESULT pool and an Outbox peer before a live Saga opens."""
+import hashlib
+import json
+import os
+import secrets
+import sys
+import threading
+import uuid
+from contextlib import ExitStack
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from queue import Queue
+from unittest.mock import patch
+
+from durable_dc03 import ROOT, _hold_fixture_lock, database, expect, request, start
+from durable_outbox_copy import wait_for
+from saga_forward_cutover import kill, unread_post
+from serial_saga_runtime import run as serial_saga
+
+
+def post(port, path, auth, body=""):
+    return request(port, path, json.dumps(body) if isinstance(body, dict) else body, auth)
+
+
+def checked(result, action):
+    status, body = result
+    assert status == 200, (action, status, body)
+    return body
+
+
+def prepare_outbox(stack, binary, auth, deadline):
+    source_uri, source = stack.enter_context(database("outbox_migration"))
+    target_uri, target = stack.enter_context(database("outbox_migration"))
+    src, dst, token = ("group-outbox-source", 7), ("group-outbox-target", 8), "group-outbox-controller"
+    for sql, (resource, epoch), writable in ((source, src, "true"), (target, dst, "false")):
+        sql("UPDATE nd_outbox_writer SET resource_id=:'resource',generation=:'epoch',writable=:'writable';",
+            resource=resource, epoch=epoch, writable=writable)
+    _, writer = start(stack, binary, "outbox", source_uri, auth, outbox_binding=src, outbox_drain=True)
+    checked(post(writer, "/outbox/submit", auth, dict(key="group-peer-event", payload="7", deadline=deadline)), "submit")
+    checked(post(writer, "/outbox/drain", auth, "60000"), "drain")
+    source("UPDATE nd_outbox_writer SET drain_deadline=clock_timestamp()-interval '1 millisecond';")
+    expect(post(writer, "/outbox/freeze", auth), (200, b"true"))
+    digest = checked(post(writer, "/outbox/manifest", auth), "manifest").decode()
+    page = json.loads(checked(post(writer, "/outbox/export", auth, dict(limit=1)), "export"))
+    expect(post(writer, "/outbox/export", auth, dict(after=page["last"], limit=1)), (404, b"NOT_FOUND"))
+    plan = dict(migration="result-pool-saga-group", sourceResource=src[0], sourceEpoch=src[1],
+                targetResource=dst[0], targetEpoch=dst[1], targetIncarnation=str(uuid.uuid4()),
+                sourceSnapshotDigest=digest, outboxManaged=True)
+    plan["planDigest"] = hashlib.sha256(json.dumps(plan, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    member = dict(plan=plan, manifestVersion=1, manifestDigest=digest)
+    _, reserve = start(stack, binary, "migration", target_uri, auth, cutover={"RESOURCE": dst[0]})
+    _, origin = start(stack, binary, "migration", source_uri, auth,
+                      cutover={"RESOURCE": src[0], "PEER": f"http://127.0.0.1:{reserve}"})
+
+    def cut(port, action, version, **extra):
+        return post(port, f"/migration/cutover/{action}", auth,
+                    dict(plan=plan, token=token, version=version, digest=digest, **extra))
+
+    def bind(group, members, pool_retirement_origin):
+        for sql, resource, pinned in ((source, src[0], ""), (target, dst[0], group)):
+            sql("""
+                INSERT INTO nd_migration_control(resource_id,migration_id,plan_digest,controller_token,controller_until,phase)
+                VALUES (:'resource',:'migration',:'planDigest',:'token',clock_timestamp()+interval '10 min','FROZEN');
+                INSERT INTO nd_migration_cutover(resource_id,migration_id,source_resource,source_epoch,target_resource,
+                    target_incarnation,target_epoch,source_snapshot_digest,outbox_managed,activation_group)
+                VALUES (:'resource',:'migration',:'sourceResource',:'sourceEpoch',:'targetResource',
+                    :'targetIncarnation',:'targetEpoch',:'sourceSnapshotDigest',true,NULLIF(:'pinned',''));
+            """, resource=resource, token=token, pinned=pinned, **plan)
+        peer_urls = {src[0]: f"http://127.0.0.1:{origin}", "result-pool-source": pool_retirement_origin}
+        with patch.dict(os.environ, DC03_MIGRATION_GROUP_RETIREMENT_PEERS=json.dumps(peer_urls)):
+            _, importer = start(stack, binary, "migration", target_uri, auth, cutover={"RESOURCE": dst[0]})
+        checked(post(importer, "/migration/cutover/copy-outbox", auth,
+                     dict(plan=plan, token=token, id="peer-page", expectedVersion=0, cursor=0, nextCursor=1,
+                          page=page)), "peer copy")
+        expect(cut(origin, "verify", 0), (200, b"VERIFIED"))
+        expect(cut(importer, "verify", 1), (200, b"VERIFIED"))
+
+        def retire():
+            return json.loads(checked(cut(origin, "retire-outbox", 0), "peer retire"))
+
+        def lookup(_):
+            return cut(importer, "grouped-activation", 1, expectedGroup=group)
+
+        def activate():
+            receipt = json.loads(checked(post(importer, "/migration/cutover/activate-grouped-outbox", auth,
+                dict(member=member, members=members, token=token, expectedGroup=group)), "peer open"))
+            expect(receipt, json.loads(checked(lookup(None), "peer activation lookup")))
+            expect(receipt["activationGroup"], group)
+            expect(target("SELECT writable FROM nd_outbox_writer;"), "t")
+
+        return retire, lookup, activate
+
+    return member, origin, bind
+
+
+def run(binary):
+    with ExitStack() as stack:
+        source_uri, source = stack.enter_context(database("receiver"))
+        target_uri, target = stack.enter_context(database("receiver"))
+        sender_uri, sender = stack.enter_context(database("outbox"))
+        migrations = ROOT / "neton-durable/sql/postgresql"
+        for sql in (source, target):
+            for number in (32, 33, 37, 44, 45, 48, 57, 59):
+                file, = migrations.glob(f"V{number:03d}__*.sql")
+                sql(file.read_text())
+            sql("CREATE TABLE receipt_gate(id integer PRIMARY KEY); INSERT INTO receipt_gate VALUES (1);")
+        a, b, empty = "dc03", "dc03-alt", "dc03-empty"
+        scopes = {ns: dict(namespace=ns, tenant="local", source="orders", target="ledger") for ns in (a, b, empty)}
+        source("""
+            INSERT INTO nd_async_result_pool VALUES ('outcomes',2);
+            INSERT INTO nd_async_result_pool_member VALUES ('dc03','local','orders','ledger','outcomes'),
+              ('dc03-alt','local','orders','ledger','outcomes'),('dc03-empty','local','orders','ledger','outcomes');
+        """)
+        auth, push_auth = secrets.token_hex(32), secrets.token_hex(32)
+        expiry = int(source("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint+600;"))
+        peer, peer_port, bind_peer = prepare_outbox(stack, binary, auth, expiry)
+        senders, operations, envelopes = {}, {}, {}
+        for namespace in (a, b):
+            with patch.dict(os.environ, DC03_RESULT_NAMESPACE=namespace,
+                            DC03_RESULT_PEER_LEDGER="http://127.0.0.1:1", DC03_RESULT_PEER_AUDIT="http://127.0.0.1:1",
+                            DC03_RESULT_PUSH_TOKEN_LEDGER=push_auth):
+                _, senders[namespace] = start(stack, binary, "outbox", sender_uri, auth)
+            identity = dict(scopes[namespace], protocolVersion=1, messageId=f"{namespace}-message",
+                            invocationId=f"{namespace}-call", requestDigest=hashlib.sha256(b"credit:v1:7").hexdigest())
+            envelopes[namespace] = dict(identity=identity, amount=7, expiresAt=expiry)
+            registered = post(senders[namespace], "/outbox/results/register", auth,
+                dict(key="group-pool-transfer", retentionUntil=expiry + 600, targets=[dict(identity=identity, acceptUntil=expiry)]))
+            operations[namespace] = checked(registered, "register original RESULT target").decode()
+
+        observed = Queue()
+        dropped, allow_ack = threading.Event(), threading.Event()
+        first = True
+        lock = threading.Lock()
+
+        class ResultRelay(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_POST(self):
+                nonlocal first
+                expect(self.path, "/result")
+                expect(self.headers["Authorization"], "Bearer " + push_auth)
+                raw = self.rfile.read(int(self.headers["Content-Length"]))
+                wire = json.loads(raw)
+                namespace = wire["receipt"]["identity"]["namespace"]
+                ack = checked(post(senders[namespace], "/outbox/results/observe", push_auth, raw), "record RESULT")
+                expect(json.loads(ack), dict(protocolVersion=1, result=wire))
+                with lock:
+                    loses_ack, first = first, False
+                observed.put((namespace, raw))
+                if loses_ack:
+                    assert dropped.wait(45)
+                    return
+                assert allow_ack.wait(45)
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(ack)))
+                self.end_headers()
+                self.wfile.write(ack)
+
+        relay = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), ResultRelay))
+        thread = threading.Thread(target=relay.serve_forever, daemon=True)
+        thread.start()
+        stack.callback(thread.join, 5)
+        stack.callback(relay.shutdown)
+        stack.callback(dropped.set)
+        stack.callback(allow_ack.set)
+
+        def boot(db, namespace):
+            with patch.dict(os.environ, DC03_RESULT_NAMESPACE=namespace, DC03_RESULT_HTTP_TIMEOUT_MS="45000",
+                            DC03_ASYNC_RESULT_URL=f"http://127.0.0.1:{relay.server_port}/result",
+                            DC03_ASYNC_RESULT_TOKEN=push_auth, DC03_ASYNC_RESULT_OPERATION=operations[namespace],
+                            DC03_ASYNC_RESULT_DEADLINE=str(expiry + 600), DC03_ASYNC_RESULT_POOL="outcomes"):
+                return start(stack, binary, "receiver", db, auth, async_inbox=True)
+
+        def control(*, unreachable=False):
+            with patch.dict(os.environ, DC03_RESULT_POOL_TARGET_DB=target_uri, DC03_POOL_PEER_PLAN=json.dumps(peer["plan"]),
+                            DC03_POOL_PEER_ORIGIN=f"http://127.0.0.1:{1 if unreachable else peer_port}"):
+                return start(stack, binary, "control", source_uri, auth)
+
+        proc, port = control()
+
+        def pool(op, body):
+            return post(port, f"/pool/{op}", auth, body)
+
+        def accept(receiver, namespace, op="accept", envelope=None):
+            return post(receiver, f"/async/{op}", auth, envelope or envelopes[namespace])
+
+        def charges(sql):
+            return sql("SELECT receipt_id FROM nd_async_result_pool_charge ORDER BY receipt_id;").splitlines()
+
+        move = dict(poolId="outcomes", outstandingLimit=2, scopes=list(scopes.values()), offerId=str(uuid.uuid4()),
+                    migration="result-pool-saga-group", sourceResource="result-pool-source", sourceEpoch=1,
+                    targetResource="result-pool-target", targetEpoch=2, targetIncarnation="8ccaab66-2096-4d8b-9e70-e4116257b588")
+        old_a, port_a = boot(source_uri, a)
+        status, body = accept(port_a, a)
+        expect(status, 202)
+        receipt_a = json.loads(body)["receiptId"]
+        namespace, original_wire = observed.get(timeout=12)
+        expect(namespace, a)
+        expect(json.loads(original_wire)["receipt"]["receiptId"], receipt_a)
+        old_b, port_b = boot(source_uri, b)
+        with _hold_fixture_lock(source, "SELECT pg_backend_pid() FROM ledger FOR UPDATE;", "hold second pooled effect"):
+            status, body = accept(port_b, b)
+            expect(status, 202)
+            receipt_b = json.loads(body)["receiptId"]
+            kill(old_b)
+        original_charges = sorted((receipt_a, receipt_b))
+        expect(charges(source), original_charges)
+        expect(source("SELECT balance,applies FROM ledger;"), "7|1")
+        checked(pool("reserve", move), "reserve original pool")
+        expect(pool("reserve", dict(move, scopes=[scopes[a], scopes[b]])), (409, b"REFUSED"))
+        kill(old_a)
+        dropped.set()
+        source("UPDATE nd_async_result_outbox SET lease_until=clock_timestamp()-interval '1 second' WHERE receipt_id=:'id';", id=receipt_a)
+
+        plan = json.loads(checked(pool("freeze", move), "freeze pool"))
+        expect(plan["snapshot"]["chargeIds"], original_charges)
+        expect([x["rows"] for x in plan["snapshot"]["scopes"]], [1, 1, 0])
+        expect(plan["snapshot"]["offer"]["move"]["scopes"], list(scopes.values()))
+        version = 2
+        member = dict(plan=plan["cutover"], manifestVersion=version, manifestDigest=plan["cutover"]["sourceSnapshotDigest"])
+        members = [member, peer]
+        binding = dict(plan=plan, version=version, members=members)
+        group = checked(pool("group-digest", binding), "derive original group").decode()
+        wrong_group = ("1" if group[0] == "0" else "0") + group[1:]
+        bindings = dict(binding, group=group)
+        refused = (409, b"REFUSED")
+        expect(pool("copy", dict(bindings, group=wrong_group)), refused)
+        expect(target("SELECT count(*) FROM nd_inbox_cutover;"), "0")
+        expect(int(checked(pool("copy", bindings), "copy and verify grouped pool")), version)
+        expect(int(checked(pool("copy", bindings), "recover original grouped copy")), version)
+        expect(pool("open", bindings), refused)
+        expect(pool("open-grouped", dict(bindings, group=wrong_group)), refused)
+        expect(pool("activation", bindings), (200, b"UNKNOWN"))
+        lookup = dict(bindings, scope=scopes[a], receipt=receipt_a)
+        expect(pool("lookup", lookup), (200, b"UNKNOWN"))
+
+        # Adapt the pinned Outbox reader to the actual pool retirement endpoint, never fabricate proof.
+        class PoolRetirementRelay(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_POST(self):
+                expect(self.path, "/migration/cutover/retirement")
+                expect(self.headers["Authorization"], "Bearer " + auth)
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                expect(body["plan"], member["plan"])
+                status, raw = pool("retirement", bindings)
+                if (status, raw) == (200, b"UNKNOWN"):
+                    status = 404
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        evidence = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), PoolRetirementRelay))
+        thread = threading.Thread(target=evidence.serve_forever, daemon=True)
+        thread.start()
+        stack.callback(thread.join, 5)
+        stack.callback(evidence.shutdown)
+        retire_peer, lookup_peer, open_peer = bind_peer(group, members, f"http://127.0.0.1:{evidence.server_port}")
+        retirement = json.loads(checked(pool("retire", bindings), "retire original pool"))
+        expect(json.loads(checked(pool("retirement", bindings), "read original retirement")), retirement)
+        expect(post(peer_port, "/migration/cutover/retirement", auth, dict(plan=peer["plan"])), (404, b"NOT_FOUND"))
+        expect(pool("open-grouped", bindings), refused)
+        expect(target("SELECT count(*) FROM nd_inbox_cutover WHERE opened;"), "0")
+        expect(charges(target), [])
+        retire_peer()
+        expect(pool("lookup", lookup), (200, b"UNKNOWN"))
+
+        def lookup_pool(_):
+            result = pool("activation", bindings)
+            return (404, b"UNKNOWN") if result == (200, b"UNKNOWN") else result
+
+        def open_pool():
+            nonlocal proc, port
+            with unread_post(port, "/pool/open-grouped", json.dumps(bindings), auth):
+                receipt = wait_for(lambda: target("SELECT receipt_id FROM nd_migration_activation;"),
+                                   bool, "whole pool commits activation before its lost reply")
+                kill(proc)
+            proc, port = control(unreachable=True)
+            wire = checked(pool("open-grouped", bindings), "replay with the pinned peer unreachable")
+            expect(pool("activation", bindings), (200, wire))
+            expect(pool("open", bindings), refused)
+            expect(pool("activation", dict(bindings, group=wrong_group)), refused)
+            expect(pool("lookup", lookup), (200, b"PENDING"))
+            expect(json.loads(wire), dict(plan=member["plan"], retirementId=retirement["receiptId"], receiptId=receipt,
+                                          manifestVersion=version, manifestDigest=member["manifestDigest"], activationGroup=group))
+            expect(target("SELECT count(*) FROM nd_inbox_cutover WHERE opened;"), "3")
+            expect(target("SELECT outstanding_limit FROM nd_async_result_pool WHERE pool_id='outcomes';"), "2")
+            expect(charges(target), original_charges)
+
+        serial_saga(binary, migrate=True, dependencies=((peer, lookup_peer, open_peer), (member, lookup_pool, open_pool)),
+                    dependency_group=group, first_dependency_status=404)
+        _, former = boot(source_uri, b)
+        expect(accept(former, b), (503, b"UNKNOWN"))
+        expect(target("SELECT balance,applies FROM ledger;"), "0|0")
+        _, new_a = boot(target_uri, a)
+        _, new_b = boot(target_uri, b)
+        extra = dict(envelopes[a], identity=dict(envelopes[a]["identity"], messageId="new", invocationId="new"))
+        expect(accept(new_a, a, envelope=extra), (503, b"RESULT_CAPACITY"))
+        expect(json.loads(accept(new_b, b)[1])["receiptId"], receipt_b)
+        returned = dict(observed.get(timeout=12) for _ in range(2))
+        expect(returned[a], original_wire)
+        expect(json.loads(returned[b])["receipt"]["receiptId"], receipt_b)
+        expect(charges(target), original_charges)
+        allow_ack.set()
+        wait_for(lambda: charges(target), lambda value: value == [], "original ACKs release transferred pool charges")
+        expect(pool("lookup", lookup), (200, b"CONFIRMED"))
+        expect(source("SELECT balance,applies FROM ledger;"), "7|1")
+        expect(target("SELECT balance,applies FROM ledger;"), "7|1")
+        expect(sender("SELECT count(*) FROM nd_remote_result;"), "2")
+        print("DC-18/DC-40 grouped RESULT pool Saga PASS: original roster, charges and activation receipt survive cutover")
+
+
+if __name__ == "__main__":
+    run(Path(sys.argv[1]).resolve(strict=True))
