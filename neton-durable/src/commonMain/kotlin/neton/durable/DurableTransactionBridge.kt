@@ -32,6 +32,13 @@ internal suspend fun <R> DbContext.joinedMutation(block: suspend DbContext.() ->
     throw failure
 }
 
+/** A later transaction can have the same writer and coroutine, but must not revive an old capability. */
+@OptIn(DbTransactionBridgeApi::class)
+internal suspend fun DbContext.outboxLifetime(): suspend () -> Unit {
+    val identity = checkNotNull(transactionIdentity())
+    return { check(transactionIdentity() === identity) { "Outbox enlistment has expired" } }
+}
+
 /** A local PostgreSQL writer gate. DbContext alone owns commit and rollback. */
 @OptIn(DbTransactionBridgeApi::class)
 internal class DurableTransactionBridge(private val db: DbContext, private val writer: OutboxWriter) {

@@ -105,7 +105,9 @@ class OutboxAuthorityRead(
         val commands = SenderTargetResults(targetDb, scope, writer)
         val fanOut = OutboxFanOut(targetDb, scope, writer)
         return context.transaction(events) {
-            block(EnlistedRoutedOutbox(events, EnlistedSenderCommands(commands), OutboxFanOutEnlistment(fanOut)))
+            val lifetime = outboxLifetime()
+            block(EnlistedRoutedOutbox(events, EnlistedSenderCommands(commands, lifetime),
+                OutboxFanOutEnlistment(fanOut, lifetime), lifetime))
         }
     }
 
@@ -135,8 +137,25 @@ class OutboxAuthorityRead(
 
 /** Scoped enqueue capabilities, usable only by the owner of the prepared target transaction. */
 class EnlistedRoutedOutbox internal constructor(private val events: DurableClient,
-    val commands: EnlistedSenderCommands, val fanOut: OutboxFanOutEnlistment) {
-    suspend fun enqueueEvent(submission: Submission): EnlistedMessage = events.enqueueComposed(submission)
+    val commands: EnlistedSenderCommands, val fanOut: OutboxFanOutEnlistment,
+    private val checkLifetime: suspend () -> Unit) {
+    suspend fun enqueueEvent(submission: Submission): EnlistedMessage {
+        checkLifetime()
+        return events.enqueueComposed(submission)
+    }
+
+    /** Reserve the exact trusted recovery envelope with its parent under the proven V055 writer. */
+    suspend fun enqueueWithContinuation(parent: Submission, continuation: Submission): EnlistedMessage {
+        checkLifetime()
+        return events.enqueueWithContinuation(parent, continuation)
+    }
+
+    /** The host authorizes the transition. The local effect runs only on first redemption. */
+    suspend fun enqueueContinuation(parentOperationId: String, submission: Submission,
+        apply: suspend DbContext.(EnlistedMessage) -> Unit = {}): EnlistedMessage {
+        checkLifetime()
+        return events.enqueueContinuation(parentOperationId, submission, apply)
+    }
 }
 
 /** Prove the routed target before opening the application transaction. No peer call is made inside it. */

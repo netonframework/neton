@@ -50,16 +50,21 @@ fun interface SenderResultPushAccess {
 }
 
 /** A COMMAND enqueue capability for the owning prepared DbContext transaction only. */
-class EnlistedSenderCommands internal constructor(private val sender: SenderTargetResults) {
+class EnlistedSenderCommands internal constructor(private val sender: SenderTargetResults,
+    private val checkLifetime: suspend () -> Unit) {
     /** Effect runs only for the first acceptance. The reference does not imply commit. */
     suspend fun enqueue(key: String, commands: List<DurableQueryCommand>, retentionUntil: Long,
-        effect: (suspend DbContext.(operationId: String) -> Unit)? = null): EnlistedMessage =
-        sender.enqueuePrepared(key, commands, retentionUntil, effect)
+        effect: (suspend DbContext.(operationId: String) -> Unit)? = null): EnlistedMessage {
+        checkLifetime()
+        return sender.enqueuePrepared(key, commands, retentionUntil, effect)
+    }
 
     /** Attach to the registered operation. Apply V049 before using a local effect. */
     suspend fun enqueueCallback(operationId: String, commands: List<DurableCommand>,
-        effect: (suspend DbContext.(operationId: String) -> Unit)? = null): EnlistedMessage =
-        sender.enqueueCallbackPrepared(operationId, commands, effect)
+        effect: (suspend DbContext.(operationId: String) -> Unit)? = null): EnlistedMessage {
+        checkLifetime()
+        return sender.enqueueCallbackPrepared(operationId, commands, effect)
+    }
 }
 
 /** Prepare the local writer before any business SQL; nested calls can only join that prepared writer. */
@@ -168,7 +173,7 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
 
     internal suspend fun <R> prepareCommands(context: DbContext,
         block: suspend DbContext.(EnlistedSenderCommands) -> R): R =
-        bridge.transaction(context) { block(EnlistedSenderCommands(this@SenderTargetResults)) }
+        bridge.transaction(context) { block(EnlistedSenderCommands(this@SenderTargetResults, outboxLifetime())) }
 
     private suspend fun reserve(key: String, targets: List<InboxResultTarget>, retentionUntil: Long,
         commands: Map<String, DurableQueryCommand>, effect: (suspend DbContext.(String) -> Unit)? = null,

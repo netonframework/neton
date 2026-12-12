@@ -3,11 +3,13 @@ import kotlinx.serialization.json.Json
 import neton.core.Neton
 import neton.core.config.getEnv
 import neton.core.http.HttpStatus
+import neton.core.interfaces.RequestEngine
 import neton.database.api.DbContext
 import neton.durable.DurableClient
 import neton.durable.DeliveryIdentity
 import neton.durable.InboxResultTarget
 import neton.durable.OutboxAdmissionRejected
+import neton.durable.OutboxAuthorityRead
 import neton.durable.OutboxFanOut
 import neton.durable.OutboxFanOutTarget
 import neton.durable.OutboxScope
@@ -31,6 +33,74 @@ private class ContinuationFixtureRollback : IllegalStateException()
 
 private fun event(key: String, payload: String, deadline: Long, type: String) =
     Submission(key, "ledger", "ledger", 1, type, 1, payload, deadline, deadline, deadline + 600)
+
+private suspend fun DbContext.workflowChild(namespace: String, parent: String, changed: Boolean = false): Submission {
+    val workflow = fetchAll("""
+        SELECT child_key,body,deadline FROM fixture_continuation_workflow
+        WHERE namespace=:namespace AND parent=CAST(CAST(:parent AS text) AS uuid)
+    """.trimIndent(), mapOf("namespace" to namespace, "parent" to parent))
+        .singleOrNull() ?: throw OutboxAdmissionRejected()
+    val body = workflow.string("body") + if (changed) "-changed" else ""
+    return event(workflow.string("child_key"), body, workflow.long("deadline"), "workflow-recovery")
+}
+
+internal fun RequestEngine.routedContinuationFixture(db: DbContext, authority: OutboxAuthorityRead, auth: String) {
+    val scope = OutboxScope("beta", "local", "orders")
+    for (op in listOf("begin", "redeem", "caught", "escape", "find")) {
+        post("/continuation/beta/$op") { ctx ->
+            if (ctx.request.headers["Authorization"] != auth) {
+                ctx.response.status = HttpStatus.UNAUTHORIZED
+                return@post ctx.response.text("unauthorized")
+            }
+            val input = Json.decodeFromString<ContinuationInput>(ctx.request.text())
+            try {
+                if (op == "find") {
+                    val result = authority.findSubmission(scope, input.key)
+                    return@post ctx.response.text(when (result) {
+                        is SubmissionLookup.Found -> result.receipt.operationId
+                        is SubmissionLookup.NotFound -> "NOT_FOUND"
+                        else -> "UNAVAILABLE"
+                    })
+                }
+                val stale = if (op == "escape") db.transaction(authority, scope) { it } else null
+                val result = db.transaction(authority, scope) { routed ->
+                    if (op == "begin") return@transaction routed.enqueueWithContinuation(
+                        event(input.key, input.payload, input.deadline, "workflow"),
+                        event(input.key + ":next", input.payload, input.deadline, "workflow-recovery")).operationId
+                    val parent = requireNotNull(input.parent)
+                    val child = workflowChild("beta", parent)
+                    if (stale != null) {
+                        try {
+                            stale.enqueueContinuation(parent, child)
+                        } catch (_: IllegalStateException) {
+                            return@transaction "EXPIRED"
+                        }
+                        error("Expired transaction admitted a continuation")
+                    }
+                    try {
+                        routed.enqueueContinuation(parent, child) {
+                            check(execute("INSERT INTO fixture_continuation_effect VALUES (CAST(CAST(:id AS text) AS uuid))",
+                                mapOf("id" to it.operationId)) == 1L)
+                            if (op == "caught") throw ContinuationFixtureRollback()
+                        }.operationId
+                    } catch (_: ContinuationFixtureRollback) {
+                        "UNEXPECTED_COMMIT"
+                    }
+                }
+                ctx.response.text(result)
+            } catch (_: OutboxWriterUnavailable) {
+                ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                ctx.response.text("WRITER_UNAVAILABLE")
+            } catch (_: OutboxAdmissionRejected) {
+                ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                ctx.response.text("ADMISSION_REJECTED")
+            } catch (_: ContinuationFixtureRollback) {
+                ctx.response.status = HttpStatus.CONFLICT
+                ctx.response.text("ROLLED_BACK")
+            }
+        }
+    }
+}
 
 internal fun outboxContinuationFixture(args: Array<String>, port: Int, auth: String, db: DbContext) {
     val writer = OutboxWriter(getEnv("DC03_OUTBOX_RESOURCE") ?: "outbox-fixture",
@@ -80,14 +150,7 @@ internal fun outboxContinuationFixture(args: Array<String>, port: Int, auth: Str
                                 }
                                 else -> db.transaction(outbox) {
                                     val parent = requireNotNull(input.parent)
-                                    val workflow = fetchAll("""
-                                        SELECT child_key,body,deadline FROM fixture_continuation_workflow
-                                        WHERE namespace=:namespace AND parent=CAST(CAST(:parent AS text) AS uuid)
-                                    """.trimIndent(), mapOf("namespace" to namespace, "parent" to parent))
-                                        .singleOrNull() ?: throw OutboxAdmissionRejected()
-                                    val body = workflow.string("body") + if (op == "wrong-body") "-changed" else ""
-                                    val child = outbox.enqueueContinuation(parent,
-                                        event(workflow.string("child_key"), body, workflow.long("deadline"), "workflow-recovery")) {
+                                    val child = outbox.enqueueContinuation(parent, workflowChild(namespace, parent, op == "wrong-body")) {
                                         check(execute("INSERT INTO fixture_continuation_effect VALUES (CAST(CAST(:id AS text) AS uuid))",
                                             mapOf("id" to it.operationId)) == 1L)
                                     }

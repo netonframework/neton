@@ -228,8 +228,18 @@ def run(binary, with_restore=False, with_saga_group=False, with_frozen_saga_grou
         expect(sum("continuation" in record for record in seen), 2)
         expect(sum("profile" in record for record in seen), 1)
         member = dict(plan=plan, manifestVersion=len(pages), manifestDigest=digest)
+        pinned_group = None
+
+        def routed(pin, uri=target_uri):
+            config = dict(RESOURCE=target_binding[0], PEER=f"http://127.0.0.1:{origin}",
+                          AUTHORITY_PLAN=json.dumps(plan), AUTHORITY_VERSION=str(len(pages)), CONTINUATIONS="1")
+            if pin is not None:
+                config["AUTHORITY_GROUP"] = pin
+            return start(stack, binary, "migration", uri, auth, cutover=config)
 
         def prepare(group=None, payload_member=None, payload_origin=None):
+            nonlocal pinned_group
+            pinned_group = group
             peers = (None if group is None else {source_binding[0]: f"http://127.0.0.1:{origin}",
                         payload_member["plan"]["sourceResource"]: payload_origin})
             for sql, binding in ((source, source_binding), (target, target_binding)):
@@ -330,6 +340,26 @@ def run(binary, with_restore=False, with_saga_group=False, with_frozen_saga_grou
         expect(target("SELECT count(*) FROM fixture_continuation_effect;"), "1")
         expect(target("SELECT count(*) FROM nd_submission WHERE operation_id=:'id';", id=unspent_child), "0")
         target("INSERT INTO nd_outbox SELECT * FROM saved_parent; DROP TABLE saved_parent;")
+        unavailable = (503, b"WRITER_UNAVAILABLE")
+        for pin in ([None, "0" * 64] if pinned_group is not None else ["0" * 64]):
+            process, route = routed(pin)
+            expect(workflow(route, "beta", "redeem", parent=unspent_parent), unavailable)
+            expect(workflow(route, "beta", "find", key="not-yet-spent"), (200, b"UNAVAILABLE"))
+            kill(process)
+        process, route = routed(pinned_group)
+        expect(workflow(route, "beta", "begin", key="not-yet-spent"), (200, unspent_parent.encode()))
+        expect(workflow(route, "beta", "begin", key="new-parent"), (503, b"ADMISSION_REJECTED"))
+        expect(workflow(route, "beta", "escape", parent=unspent_parent), (200, b"EXPIRED"))
+        expect(workflow(route, "beta", "caught", parent=unspent_parent), (409, b"ROLLED_BACK"))
+        expect(target("SELECT count(*) FROM fixture_continuation_effect;"), "1")
+        expect(workflow(route, "beta", "find", key="not-yet-spent:next"), (200, b"NOT_FOUND"))
+        with unread_post(route, "/continuation/beta/redeem", json.dumps(dict(parent=unspent_parent)), auth):
+            wait_for(lambda: target("SELECT count(*) FROM fixture_continuation_effect WHERE id=:'id';",
+                                    id=unspent_child), lambda count: count == "1", "routed redemption committed")
+            kill(process)
+        _, route = routed(pinned_group)
+        expect(workflow(route, "beta", "find", key="not-yet-spent:next"), (200, unspent_child.encode()))
+        expect(workflow(route, "beta", "redeem", parent=unspent_parent), (200, unspent_child.encode()))
         expect(workflow(target_app, "beta", "redeem", parent=unspent_parent), (200, unspent_child.encode()))
         expect(workflow(target_app, "beta", "redeem", parent=unspent_parent), (200, unspent_child.encode()))
         expect(workflow(target_app, "beta", "normal", key="still-capped"), (503, b"ADMISSION_REJECTED"))
@@ -338,8 +368,12 @@ def run(binary, with_restore=False, with_saga_group=False, with_frozen_saga_grou
         if archive:
             restore_uri, restored, archived_child = archive
             expect(archived_child, unspent_child)
+            _, sealed = routed(pinned_group, restore_uri)
+            expect(workflow(sealed, "beta", "redeem", parent=unspent_parent), unavailable)
+            expect(workflow(sealed, "beta", "find", key="not-yet-spent"), (200, b"UNAVAILABLE"))
             assert_restore_isolated(stack, binary, restore_uri, restored, target_binding[0], target_binding[1] + 1,
                                     unspent_parent, archived_child, deadline, auth)
+        print("DC-18/DC-40/DC-54 routed continuation PASS: pinned group, expired capability, rollback and lost reply")
         print("DC-18/DC-50 Outbox continuation move PASS: spent and unspent identities retain one writer and original replies")
         if with_saga_group:
             print("DC-39/DC-41/DC-51 Saga, external payload and Outbox continuation group PASS: original group opens Saga last; reservation redeemed once")

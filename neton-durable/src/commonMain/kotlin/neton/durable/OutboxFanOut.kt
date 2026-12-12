@@ -20,12 +20,15 @@ data class OutboxFanOutReceipt(val invocationId: String, val members: List<Outbo
 class EnlistedFanOut internal constructor(val invocationId: String, val members: List<OutboxFanOutMember>)
 
 /** Only the owning prepared transaction can use this capability. */
-class OutboxFanOutEnlistment internal constructor(private val fanOut: OutboxFanOut) {
+class OutboxFanOutEnlistment internal constructor(private val fanOut: OutboxFanOut,
+    private val checkLifetime: suspend () -> Unit) {
     suspend fun enqueue(key: String, targets: List<OutboxFanOutTarget>, operationType: String, schemaVersion: Int,
         payload: String, acceptUntil: Long, executeUntil: Long, retentionUntil: Long,
-        effect: (suspend DbContext.(invocationId: String) -> Unit)? = null): EnlistedFanOut =
-        fanOut.enqueuePrepared(key, targets, operationType, schemaVersion, payload, acceptUntil, executeUntil,
+        effect: (suspend DbContext.(invocationId: String) -> Unit)? = null): EnlistedFanOut {
+        checkLifetime()
+        return fanOut.enqueuePrepared(key, targets, operationType, schemaVersion, payload, acceptUntil, executeUntil,
             retentionUntil, effect)
+    }
 }
 
 /** Prepare the writer before business SQL; a nested call can only join an already prepared writer. */
@@ -70,7 +73,7 @@ class OutboxFanOut(private val db: DbContext, private val scope: OutboxScope, wr
         append(key, targets, operationType, schemaVersion, payload, acceptUntil, executeUntil, retentionUntil, null, false)
 
     internal suspend fun <R> prepare(context: DbContext, block: suspend DbContext.(OutboxFanOutEnlistment) -> R): R =
-        bridge.transaction(context) { block(OutboxFanOutEnlistment(this@OutboxFanOut)) }
+        bridge.transaction(context) { block(OutboxFanOutEnlistment(this@OutboxFanOut, outboxLifetime())) }
 
     internal suspend fun enqueuePrepared(key: String, targets: List<OutboxFanOutTarget>, operationType: String, schemaVersion: Int,
         payload: String, acceptUntil: Long, executeUntil: Long, retentionUntil: Long,

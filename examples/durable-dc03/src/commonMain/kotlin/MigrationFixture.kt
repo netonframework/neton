@@ -122,6 +122,8 @@ internal fun migrationFixture(args: Array<String>, port: Int, auth: String, db: 
             get("/ready") { it.response.text("migration") }
             business?.routes(this, auth, ::trustedRetirement)
             if (authorityRead != null) outboxAuthorityStatusRoute(db, authorityRead, OutboxScope("dc03", "local", "orders"), auth)
+            if (authorityRead != null && getEnv("DC03_MIGRATION_CONTINUATIONS") == "1")
+                routedContinuationFixture(db, authorityRead, auth)
             post("/migration/cutover/copy-outbox") { ctx ->
                 if (ctx.request.headers["Authorization"] != auth) {
                     ctx.response.status = HttpStatus.UNAUTHORIZED
