@@ -18,7 +18,7 @@ from durable_outbox_copy import wait_for
 from saga_forward_cutover import kill
 
 
-def run(binary):
+def run(binary, cancel_effect=False):
     with ExitStack() as stack:
         sender_uri, sender = stack.enter_context(database("outbox"))
         receiver_uri, receiver = stack.enter_context(database("receiver"))
@@ -36,6 +36,7 @@ def run(binary):
               ('dc03-alt','local','orders','ledger','outcomes');
         """)
         auth, push_auth = secrets.token_hex(32), secrets.token_hex(32)
+        stop_auth = secrets.token_hex(32)
         expiry = int(receiver("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint+600;"))
         senders, operations, envelopes = {}, {}, {}
         for namespace in ("dc03", "dc03-alt"):
@@ -91,10 +92,12 @@ def run(binary):
         stack.callback(relay.shutdown)
         stack.callback(release_lost_ack.set)
 
-        def boot(namespace, reserved=True):
+        def boot(namespace, reserved=True, pause=False):
             with patch.dict(os.environ, DC03_RESULT_NAMESPACE=namespace,
                             DC03_ASYNC_RESULT_URL=f"http://127.0.0.1:{relay.server_port}/result",
                             DC03_ASYNC_RESULT_TOKEN=push_auth,
+                            DC03_ASYNC_RESULT_STATUS_TOKEN=stop_auth,
+                            DC03_INBOX_CANCEL_FIXTURE="1" if pause else "0",
                             DC03_ASYNC_RESULT_OPERATION=operations[namespace],
                             DC03_ASYNC_RESULT_DEADLINE=str(expiry + 600),
                             DC03_ASYNC_RESERVE_RESULT="1" if reserved else "0",
@@ -117,7 +120,7 @@ def run(binary):
         no_acceptance("dc03")
         expect(charges(), "")
         kill(legacy)
-        workers = {namespace: boot(namespace) for namespace in operations}
+        workers = {namespace: boot(namespace, pause=cancel_effect) for namespace in operations}
         barrier = threading.Barrier(2, timeout=5)
         with _hold_fixture_lock(receiver, "SELECT pg_backend_pid() FROM ledger FOR UPDATE;",
                                 "hold both business workers until the winning alias is inspected"):
@@ -146,6 +149,21 @@ def run(binary):
             expect(accept(winner, workers[winner][1]), replies[winner])
             expect(charges(), winner_receipt)
             expect(receiver("SELECT balance,applies FROM ledger;"), "0|0")
+
+        if cancel_effect:
+            expect(request(workers[winner][1], "/fixture/inbox-worker/stop", "{}", stop_auth), (200, b"stopped"))
+            expect(receiver("SELECT balance,applies FROM ledger;"), "0|0")
+            expect(receiver("SELECT count(*) FROM nd_async_result_outbox;"), "0")
+            expect(sender("SELECT count(*) FROM nd_remote_result;"), "0")
+            expect(accept(winner, workers[winner][1]), replies[winner])
+            expect(accept(winner, workers[winner][1], alias), (status, accepted))
+            expect(accept(loser, workers[loser][1]), paused)
+            no_acceptance(loser)
+            expect(charges(), winner_receipt)
+            for process, _ in workers.values():
+                kill(process)
+            expect(charges(), winner_receipt)
+            workers = {namespace: boot(namespace) for namespace in operations}
 
         first = received.get(timeout=10)
         expect(json.loads(first)["receipt"]["receiptId"], winner_receipt)
@@ -181,10 +199,15 @@ def run(binary):
         expect(receiver("SELECT balance,applies FROM ledger;"), "14|2")
         expect(sender("SELECT count(*) FROM nd_remote_result;"), "2")
         expect(receiver("SELECT count(*) FROM nd_async_result_outbox WHERE state='CONFIRMED';"), "2")
+        expect(wire_count, 3)
+        if cancel_effect:
+            print("DC-05/DC-18 PASS: shutdown preserves the shared charge through alias replay and lost ACK")
         print("DC-18 shared RESULT pool PASS: two scopes, legacy refusal, one charge through restart and original-key recovery")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
-    run(parser.parse_args().binary.resolve(strict=True))
+    binary = parser.parse_args().binary.resolve(strict=True)
+    run(binary)
+    run(binary, cancel_effect=True)

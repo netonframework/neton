@@ -1,7 +1,9 @@
 package neton.durable
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.serialization.Serializable
 import neton.database.api.DbContext
 import neton.database.api.Row
@@ -166,6 +168,7 @@ class AsyncInbox(private val db: DbContext, private val scope: InboxScope,
             """.trimIndent(), scope.params()).singleOrNull() ?: return@inboxTransaction false
             val identity = identity(row)
             val result = effect(identity, row.string("payload"))
+            currentCoroutineContext().ensureActive()
             requireInline(result)
             val receiptId = row.string("rid")
             // Do not extend the terminal index-update window in which alias inserts may wait.
@@ -204,8 +207,10 @@ class AsyncInbox(private val db: DbContext, private val scope: InboxScope,
                 val result = try {
                     effect(identity, row.string("payload"))
                 } catch (rejected: AsyncInboxRejected) {
+                    currentCoroutineContext().ensureActive()
                     throw HandlerRejection(rejected)
                 }
+                currentCoroutineContext().ensureActive()
                 requireInline(result)
                 if (terminalSink != null) publishInboxTerminal(scope,
                     AsyncInboxReceipt(identity, claim.string("rid"), AsyncInboxState.SUCCEEDED, result), terminalSink)

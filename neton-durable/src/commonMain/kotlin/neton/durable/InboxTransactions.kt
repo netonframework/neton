@@ -33,7 +33,11 @@ internal suspend fun <R> DbContext.inboxTransaction(
             val identity = checkNotNull(transactionIdentity()) { "Inbox requires an active database transaction" }
             inInboxTransaction(identity, scope, profile) {
                 if (proof == null) inboxAdmission(scope, profile) else inboxAuthorityAdmission(scope, profile, proof)
-                block()
+                currentCoroutineContext().ensureActive()
+                val result = block()
+                // A handler or sink may consume cancellation and return normally.
+                currentCoroutineContext().ensureActive()
+                result
             }
         }
     }
@@ -62,6 +66,7 @@ internal suspend fun DbContext.publishInboxTerminal(scope: InboxScope, receipt: 
     boundary.terminal = receipt
     try {
         sink.enqueue(this, receipt)
+        currentCoroutineContext().ensureActive()
     } finally {
         boundary.terminal = null
     }

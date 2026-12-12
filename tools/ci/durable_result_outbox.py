@@ -22,7 +22,8 @@ from saga_recovery_capacity import process_log
 
 def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callback=False, cancel=False, gate_timeout=False,
         settle_wait=False, pending_reserve=False, send_cutoff=False, client_timeout=False, reserved_sink=False,
-        compete=False, corrupt=None, proof_mode=False, mixed=False, preflight=False):
+        compete=False, corrupt=None, proof_mode=False, mixed=False, preflight=False, inbox_stop=None):
+    assert inbox_stop is None or (inbox_stop in ("success", "reject") and cancel and reserved_sink and not callback)
     assert not compete or (reserved_sink and not callback and capacity == 256 and not pending_reserve)
     assert not mixed or (reserved_sink and not callback and capacity in (256, 4096))
     trace = (callback or reserved_sink) and (migrate or cancel) and not proof_mode
@@ -183,7 +184,8 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
         stack.callback(second_ack.set)
         stack.callback(forward_push.set)
 
-        def boot(uri=receiver_db, changed_binding=False, legacy_sink=False, operation_pin=None, pause_claim=False):
+        def boot(uri=receiver_db, changed_binding=False, legacy_sink=False, operation_pin=None, pause_claim=False,
+                 pause_effect=False):
             with patch.dict("os.environ", {
                 "DC03_ASYNC_RESULT_URL": f"http://127.0.0.1:{relay.server_port}/result",
                 "DC03_ASYNC_RESULT_TOKEN": push_token,
@@ -194,12 +196,14 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                 "DC03_RESULT_ATTEMPT_DIAGNOSTICS": "1" if trace or exhaust else "0",
                 "DC03_RESULT_CANCEL_FIXTURE": "1" if cancel or proof_mode or pause_claim else "0",
                 "DC03_RESULT_PREFLIGHT_GATE": "1" if pause_claim else "0",
+                "DC03_INBOX_CANCEL_FIXTURE": "1" if pause_effect else "0",
                 "DC03_ASYNC_RESERVE_RESULT": "1" if reserved_sink and not legacy_sink else "0",
             } | ({"DC03_RESULT_HTTP_TIMEOUT_MS": "1000"} if client_timeout else {}) |
                 ({"DC03_ASYNC_RESULT_PROOF_URL": f"http://127.0.0.1:{relay.server_port}/proof",
                   "DC03_RESULT_POLICY_TOKEN": policy_token} if proof_mode else {}) |
                 ({"DC03_CALLBACK_COMMAND": "1", "DC03_CALLBACK_COMMAND_INVOCATION": identity["invocationId"]} if callback else {})):
-                return start(stack, binary, "receiver", uri, token, async_inbox=not callback)
+                return start(stack, binary, "receiver", uri, token, async_inbox=not callback,
+                             async_reject=inbox_stop == "reject")
 
         def cutover(stage, schema_conflict=False):
             result = subprocess.run([binary, f"--{stage}-result-cutover"], check=not schema_conflict, timeout=30,
@@ -375,7 +379,7 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
             expect(len(wires), 1)
             print("DC-05/DC-47 RESULT PASS: migration after claim fences I/O; restart sends the original receipt once")
             return
-        receiver, port = boot()
+        receiver, port = boot(pause_effect=bool(inbox_stop))
         if compete:
             other_id = dict(identity, messageId="result-competitor", invocationId="result-competitor")
             second_status, second_operation = request(sender, "/outbox/results/register", json.dumps(dict(
@@ -564,6 +568,31 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                 status, body = request(port, accept_path, json.dumps(wire), token, traceparent=original_trace)
             expect(status, 202)
         receipt = json.loads(body)["receiptId"]
+
+        if inbox_stop:
+            path = "/fixture/inbox-worker/stop"
+            expect(request(port, path, "{}", token)[0], 401)
+            expect(request(port, path, "{}", status_token), (200, b"stopped"))
+            expect(request(port, accept_path, json.dumps(wire), token, traceparent=other_trace), (202, body))
+            expect(receiver_sql("SELECT balance,applies FROM ledger;"), "0|0")
+            expect(receiver_sql("SELECT count(*) FROM nd_async_result_outbox;"), "0")
+            expect(sender_sql("SELECT count(*) FROM nd_remote_result;"), "0")
+            expect(len(wires), 0)
+            binding = receiver_sql("""
+                SELECT receipt_id,result_operation_id,result_send_until,receiver_trace_id,
+                    result IS NULL,rejection IS NULL,owner_token IS NOT NULL,owner_until>clock_timestamp()
+                FROM nd_async_inbox;
+            """)
+            suffix = "t|t" if inbox_stop == "reject" else "f|"
+            expect(binding, f"{receipt}|{operation}|{expiry + 600}|{original_trace_id}|t|t|{suffix}")
+            stop(receiver)
+            receiver, port = boot()
+            if inbox_stop == "reject":
+                expect(request(port, accept_path, json.dumps(wire), token), (202, body))
+                expect(receiver_sql("SELECT count(*) FROM nd_async_result_outbox;"), "0")
+                receiver_sql("UPDATE nd_async_inbox SET owner_until=clock_timestamp() WHERE receipt_id=:'id';",
+                             id=receipt)
+            print(f"DC-05/DC-14 Inbox stop {inbox_stop} PASS: cancelled effect rolled back, original reservation retained")
 
         def delivery_status(port, auth=status_token):
             return request(port, "/async/delivery-status", json.dumps(receipt), auth)
@@ -1027,7 +1056,8 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
             expect([(row[0], row[2], row[3]) for row in ends], [("MATCHED", root, spans[1])])
             if cancel:
                 expect([(row[0], row[2], row[3]) for row in cancelled_ends], [("CANCELLED", root, spans[0])])
-                print("CALLBACK RESULT cancellation PASS: worker join leaves original lease and exact replay recovers once")
+                lane = "CALLBACK" if callback else "ASYNC"
+                print(f"{lane} RESULT cancellation PASS: worker join leaves original lease and exact replay recovers once")
             exports = wait_for(exported_result_spans, lambda rows: len(rows) >= 2, "second RESULT route export")
             expect(len(exports), 2)
             expect([row[0] for row in exports], [root, root])
@@ -1087,6 +1117,8 @@ if __name__ == "__main__":
     run(binary, send_cutoff=True)
     run(binary, callback=True)
     run(binary, callback=True, cancel=True)
+    for outcome in ("success", "reject"):
+        run(binary, reserved_sink=True, cancel=True, inbox_stop=outcome)
     run(binary, migrate=True, callback=True)
     run(binary, migrate=True, reserved_sink=True)
     run(binary, reserved_sink=True, corrupt="malformed")

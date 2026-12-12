@@ -1,6 +1,7 @@
 package neton.durable
 
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
@@ -157,6 +158,35 @@ class InboxTransactionPostgresTest {
         }
         assertEquals(accepted, read.lookup(id, deadline))
         assertEquals(before, observer.applies())
+        coroutineScope {
+            val staged = CompletableDeferred<Unit>()
+            val interrupted = AsyncInbox(db, scope) { owner, receipt ->
+                resultQueue.enqueue(owner, SenderResultPush(operation, receipt), deadline)
+                owner.execute("UPDATE ledger SET balance=balance+1 WHERE id=1")
+                staged.complete(Unit)
+                try {
+                    awaitCancellation()
+                } catch (_: CancellationException) {
+                    // A sink that returns normally after shutdown cannot authorize commit.
+                }
+            }
+            val worker = async {
+                interrupted.processNext { _, _ ->
+                    execute("UPDATE ledger SET applies=applies+1 WHERE id=1")
+                    "result"
+                }
+            }
+            try {
+                withTimeout(5_000) { staged.await() }
+                assertEquals(accepted, read.lookup(id, deadline))
+            } finally {
+                withTimeout(5_000) { worker.cancelAndJoin() }
+            }
+        }
+        assertNull(resultQueue.status(accepted.receiptId))
+        assertEquals(accepted, read.lookup(id, deadline))
+        assertEquals(before, observer.applies())
+        assertEquals(balance, observer.balance())
         coroutineScope {
             val processed = async {
                 inbox.processNext { identity, payload ->

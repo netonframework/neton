@@ -1,5 +1,7 @@
 import neton.durable.*
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -303,6 +305,8 @@ fun main(args: Array<String>) {
         CheckoutSamePlanMigration(checkNotNull(client), config, checkNotNull(groupAuth))
     }
     var worker: Job? = null
+    val cancelInbox = getEnv("DC03_INBOX_CANCEL_FIXTURE") == "1"
+    val effectWritten = if (cancelInbox) CompletableDeferred<Unit>() else null
     var returnWorker: Job? = null
     val saga = if (role in setOf("coordinator", "stock", "payment")) {
         val handlerVersions = (getEnv("DC03_SAGA_HANDLER_VERSIONS") ?: "1").split(',')
@@ -331,6 +335,15 @@ fun main(args: Array<String>) {
                         val amount = payload.removePrefix(CREDIT_PREFIX).toInt()
                         check(amount in 1..1000)
                         applyCredit(amount)
+                        if (effectWritten != null) {
+                            effectWritten.complete(Unit)
+                            try {
+                                awaitCancellation()
+                            } catch (_: CancellationException) {
+                                // Simulate a handler that converts shutdown into a business decision.
+                                if (rejectFixture) throw AsyncInboxRejected("CREDIT_POLICY")
+                            }
+                        }
                         if (rejectFixture && amount == 13) throw AsyncInboxRejected("CREDIT_POLICY")
                         "credited:$amount"
                     }
@@ -396,6 +409,17 @@ fun main(args: Array<String>) {
             }
             routing {
                 get("/ready") { ctx -> ctx.response.text(role) }
+                if (async != null && effectWritten != null && resultStatusAuth != null)
+                    post("/fixture/inbox-worker/stop") { ctx ->
+                        if (ctx.request.headers["Authorization"] != resultStatusAuth) {
+                            ctx.response.status = HttpStatus.UNAUTHORIZED
+                            ctx.response.text("unauthorized")
+                        } else {
+                            effectWritten.await()
+                            checkNotNull(worker).cancelAndJoin()
+                            ctx.response.text("stopped")
+                        }
+                    }
                 if (role == "receiver" && resultTransport != null && resultStatusAuth != null &&
                     getEnv("DC03_RESULT_CANCEL_FIXTURE") == "1") post("/fixture/result-worker/stop") { ctx ->
                     if (ctx.request.headers["Authorization"] != resultStatusAuth) {
