@@ -3,6 +3,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import secrets
 import threading
 import uuid
@@ -14,7 +15,9 @@ from unittest.mock import patch
 
 from durable_dc03 import ROOT, _hold_fixture_lock, database, expect, request, start
 from durable_outbox_copy import wait_for
+from result_pool_restore import restore_pool
 from saga_forward_cutover import kill, unread_post
+from saga_recovery_capacity import process_log
 from serial_saga_runtime import run as serial_saga
 
 
@@ -130,6 +133,9 @@ def run(binary, *, mixed=False):
             operations[namespace] = checked(registered, "register original RESULT target").decode()
 
         observed = Queue()
+        roots = {a: "1" * 32, b: "2" * 32}
+        attempts = {a: [], b: []}
+        trace_sql = "SELECT namespace,receiver_trace_id,receiver_parent_span_id FROM nd_async_inbox ORDER BY namespace;"
         dropped, allow_ack = threading.Event(), threading.Event()
         first = True
         lock = threading.Lock()
@@ -145,9 +151,14 @@ def run(binary, *, mixed=False):
                 raw = self.rfile.read(int(self.headers["Content-Length"]))
                 wire = json.loads(raw)
                 namespace = wire["receipt"]["identity"]["namespace"]
+                match = re.fullmatch(rf"00-{roots[namespace]}-([0-9a-f]{{16}})-00", self.headers["traceparent"] or "")
+                assert match and int(match[1], 16), "missing original trace or invalid RESULT attempt span"
+                expect(self.headers["tracestate"], None)
+                expect(self.headers["baggage"], None)
                 ack = checked(post(senders[namespace], "/outbox/results/observe", push_auth, raw), "record RESULT")
                 expect(json.loads(ack), dict(protocolVersion=1, result=wire))
                 with lock:
+                    attempts[namespace].append(match[1])
                     loses_ack, first = first, False
                 observed.put((namespace, raw))
                 if loses_ack:
@@ -170,6 +181,7 @@ def run(binary, *, mixed=False):
         def boot(db, namespace):
             with patch.dict(os.environ, DC03_RESULT_NAMESPACE=namespace, DC03_RESULT_HTTP_TIMEOUT_MS="45000",
                             DC03_RESULT_SCAN_GATE="1",
+                            DC03_RECEIVER_RESULT_TRACE="1", DC03_RESULT_ATTEMPT_DIAGNOSTICS="1",
                             DC03_ASYNC_RESULT_URL=f"http://127.0.0.1:{relay.server_port}/result",
                             DC03_ASYNC_RESULT_TOKEN=push_auth, DC03_ASYNC_RESULT_OPERATION=operations[namespace],
                             DC03_ASYNC_RESULT_DEADLINE=str(expiry + 600), DC03_ASYNC_RESULT_POOL="outcomes"):
@@ -177,11 +189,11 @@ def run(binary, *, mixed=False):
 
         payload_env = {}
 
-        def control(*, unreachable=False):
+        def control(*, unreachable=False, destination=target_uri):
             endpoints = dict(payload_env)
             if unreachable and endpoints:
                 endpoints["DC03_POOL_PAYLOAD_ORIGIN"] = "http://127.0.0.1:1"
-            with patch.dict(os.environ, DC03_RESULT_POOL_TARGET_DB=target_uri, DC03_POOL_PEER_PLAN=json.dumps(peer["plan"]),
+            with patch.dict(os.environ, DC03_RESULT_POOL_TARGET_DB=destination, DC03_POOL_PEER_PLAN=json.dumps(peer["plan"]),
                             DC03_POOL_PEER_ORIGIN=f"http://127.0.0.1:{1 if unreachable else peer_port}", **endpoints):
                 return start(stack, binary, "control", source_uri, auth)
 
@@ -190,11 +202,36 @@ def run(binary, *, mixed=False):
         def pool(op, body):
             return post(port, f"/pool/{op}", auth, body)
 
-        def accept(receiver, namespace, op="accept", envelope=None):
-            return post(receiver, f"/async/{op}", auth, envelope or envelopes[namespace])
+        def accept(receiver, namespace, op="accept", envelope=None, *, original=False):
+            root = roots[namespace] if original else "f" * 32
+            return request(receiver, f"/async/{op}", json.dumps(envelope or envelopes[namespace]), auth,
+                           traceparent=f"00-{root}-{'3' * 16}-00")
 
         def charges(sql):
             return sql("SELECT receipt_id FROM nd_async_result_pool_charge ORDER BY receipt_id;").splitlines()
+
+        def verify_restore(activated):
+            restored_uri, restored = restore_pool(stack, target_uri, target, original_charges, activated)
+            expect(restored(trace_sql), original_traces)
+            controller, channel = control(destination=restored_uri)
+            for op in ("activation", "open-grouped", "copy"):
+                expect(post(channel, f"/pool/{op}", auth, bindings), (409, b"REFUSED"))
+            lookup = dict(bindings, scope=scopes[a], receipt=receipt_a)
+            expect(post(channel, "/pool/lookup", auth, lookup), (200, b"UNKNOWN"))
+            kill(controller)
+            # The restored A has a pending RESULT; B has not yet executed its effect.
+            with _hold_fixture_lock(restored, gate, "start both restored worker pairs") as waiting:
+                receivers = {ns: boot(restored_uri, ns) for ns in (a, b)}
+                waiting(4)
+            for ns, (_, channel) in receivers.items():
+                for op in ("accept", "result"):
+                    expect(accept(channel, ns, op), (503, b"UNKNOWN"))
+            for worker, _ in receivers.values():
+                kill(worker)
+            expect(restored("SELECT balance,applies FROM ledger;"), "0|0")
+            expect(charges(restored), original_charges if activated else [])
+            expect(restored("SELECT state FROM nd_async_result_outbox;"), "PENDING")
+            expect([len(attempts[a]), len(attempts[b])], [1, 0])
 
         move = dict(poolId="outcomes", outstandingLimit=2, scopes=list(scopes.values()), offerId=str(uuid.uuid4()),
                     migration=migration, sourceResource="result-pool-source", sourceEpoch=1,
@@ -203,7 +240,7 @@ def run(binary, *, mixed=False):
         with _hold_fixture_lock(source, gate, "accept A before the first worker scan") as waiting:
             old_a, port_a = boot(source_uri, a)
             waiting(2)
-            status, body = accept(port_a, a)
+            status, body = accept(port_a, a, original=True)
             expect(status, 202)
             receipt_a = json.loads(body)["receiptId"]
         namespace, original_wire = observed.get(timeout=12)
@@ -212,11 +249,18 @@ def run(binary, *, mixed=False):
         with _hold_fixture_lock(source, gate, "stop B after durable acceptance before any business work") as waiting:
             old_b, port_b = boot(source_uri, b)
             waiting(2)
-            status, body = accept(port_b, b)
+            status, body = accept(port_b, b, original=True)
             expect(status, 202)
             receipt_b = json.loads(body)["receiptId"]
             kill(old_b)
         original_charges = sorted((receipt_a, receipt_b))
+        original_traces = source(trace_sql)
+        parents = {}
+        for scope, root, parent in (row.split("|") for row in original_traces.splitlines()):
+            expect(root, roots[scope])
+            assert re.fullmatch(r"[0-9a-f]{16}", parent) and int(parent, 16)
+            parents[scope] = parent
+        expect(set(parents), {a, b})
         expect(charges(source), original_charges)
         expect(source("SELECT result IS NULL FROM nd_async_inbox WHERE receipt_id=:'id';", id=receipt_b), "t")
         expect(source("SELECT count(*) FROM nd_async_result_outbox WHERE receipt_id=:'id';", id=receipt_b), "0")
@@ -301,6 +345,7 @@ def run(binary, *, mixed=False):
 
             def open_pool():
                 nonlocal proc, port
+                verify_restore(activated=False)
                 with unread_post(port, "/pool/open-grouped", json.dumps(bindings), auth):
                     receipt = wait_for(lambda: target("SELECT receipt_id FROM nd_migration_activation;"),
                                        bool, "whole pool commits activation before its lost reply")
@@ -328,13 +373,15 @@ def run(binary, *, mixed=False):
             expect(pool("lookup", dict(bindings, scope=scopes[a], receipt=receipt_a)), (200, b"UNKNOWN"))
             serial_saga(binary, migrate=True, dependencies=((peer, lookup_peer, open_peer), pool_dependency),
                         dependency_group=bindings["group"], first_dependency_status=404)
+        verify_restore(activated=True)
+        print("DC-21 RESULT pool restore PASS: standby and active archives preserve evidence without authority")
         lookup = dict(bindings, scope=scopes[a], receipt=receipt_a)
         _, former = boot(source_uri, b)
         expect(accept(former, b), (503, b"UNKNOWN"))
         expect(target("SELECT balance,applies FROM ledger;"), "0|0")
         with _hold_fixture_lock(target, gate, "verify full pool before any target scans") as waiting:
-            _, new_a = boot(target_uri, a)
-            _, new_b = boot(target_uri, b)
+            worker_a, new_a = boot(target_uri, a)
+            worker_b, new_b = boot(target_uri, b)
             waiting(4)
             extra = dict(envelopes[a], identity=dict(envelopes[a]["identity"], messageId="new", invocationId="new"))
             expect(accept(new_a, a, envelope=extra), (503, b"RESULT_CAPACITY"))
@@ -351,6 +398,18 @@ def run(binary, *, mixed=False):
         expect(source("SELECT balance,applies FROM ledger;"), "7|1")
         expect(target("SELECT balance,applies FROM ledger;"), "7|1")
         expect(sender("SELECT count(*) FROM nd_remote_result;"), "2")
+        expect(target(trace_sql), original_traces)
+        expect([len(attempts[a]), len(attempts[b])], [2, 1])
+        spans = attempts[a] + attempts[b]
+        assert len(set(spans)) == 3 and set(spans).isdisjoint(parents.values())
+        for scope, worker in ((a, worker_a), (b, worker_b)):
+            logs = process_log(worker.pid)
+            expect(re.findall(r"^RESULT_ATTEMPT_LOG (.+)$", logs, re.MULTILINE),
+                   [f"{roots[scope]} {attempts[scope][-1]}"])
+            expect(re.findall(r"^RESULT_ATTEMPT_END (\w+) \d+ (\S+) (\S+)$", logs, re.MULTILINE),
+                   [("MATCHED", roots[scope], attempts[scope][-1])])
+            assert push_auth not in logs and auth not in logs
+        print("N12-05 grouped RESULT trace PASS: two original trace roots, three fresh wire spans and matching logs")
         print("DC-18/DC-40 grouped RESULT pool Saga PASS: original roster, charges and activation receipt survive cutover")
         if mixed:
             print("DC-18/DC-41/DC-51 RESULT pool, Outbox and mixed payload Saga PASS: one group and original receipts")

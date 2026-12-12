@@ -109,6 +109,8 @@ def database(role, *, payload_quarantine=True, fixed_name=None):
             sql((ROOT / "neton-durable/sql/postgresql/V006__timers_and_commands.sql").read_text())
             sql((ROOT / "neton-durable/sql/postgresql/V021__timer_cutover.sql").read_text())
         fixtures = ("migration", "outbox") if role == "outbox_migration" else ("saga" if saga else role,)
+        if role == "empty_restore":
+            fixtures = ()
         for fixture in fixtures:
             sql((ROOT / f"examples/durable-dc03/sql/{fixture}.sql").read_text())
         password = quote(env.get("PGPASSWORD") or "local-fixture", safe="")

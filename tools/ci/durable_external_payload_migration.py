@@ -31,9 +31,9 @@ def archive_target(original, sql, archive, profile="inbox"):
     subprocess.run(["pg_dump", "-h", "127.0.0.1", "--format=custom", "--file", archive, original], check=True)
 
 
-def restore_quarantined_target(stack, archive, profile="inbox"):
+def restore_quarantined_target(stack, archive, profile="inbox", *, empty=False):
     migrations = ROOT / "neton-durable/sql/postgresql"
-    restored, restored_sql = stack.enter_context(database("migration"))
+    restored, restored_sql = stack.enter_context(database("empty_restore" if empty else "migration"))
     with TemporaryDirectory() as work:
         statements = Path(work) / "restore.sql"
         subprocess.run(["pg_restore", "--clean", "--if-exists", "--no-owner", "--no-privileges",

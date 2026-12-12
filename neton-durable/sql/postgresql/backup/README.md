@@ -111,7 +111,12 @@ known keys. The generic cutover API also rejects proof reads and control writes
 on the sealed database, including successful receipt replays from the archive.
 Pending Inbox and RESULT work cannot run or acknowledge; the
 archive's original receipt and RESULT rows remain available for maintenance
-inspection. Older applications may still return stale reads; do not expose
+inspection. For V057/V059 the same seal covers pool limits, membership,
+receipt charges, transfer plans, scope rosters and transaction work markers.
+Restore the complete pool together. Verify the archived manifest and charges
+against independent evidence; neither an activation receipt nor a free slot
+in the restored database authorizes dispatch or a new acceptance.
+Older applications may still return stale reads; do not expose
 them on a restored database. The database seal blocks writes to the internal
 Inbox, cutover and RESULT tables even from old writers; use a non-owner
 runtime role that cannot alter the schema, bypass triggers or assume the

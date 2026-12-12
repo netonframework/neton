@@ -215,7 +215,8 @@ fun main(args: Array<String>) {
     val callbackCommand = getEnv("DC03_CALLBACK_COMMAND") == "1"
     val reserveAsyncResult = getEnv("DC03_ASYNC_RESERVE_RESULT") == "1"
     val asyncResultPool = getEnv("DC03_ASYNC_RESULT_POOL")
-    val traceResult = (callbackCommand || reserveAsyncResult) && getEnv("DC03_RECEIVER_RESULT_TRACE") == "1"
+    val traceResult = (callbackCommand || reserveAsyncResult || asyncResultPool != null) &&
+        getEnv("DC03_RECEIVER_RESULT_TRACE") == "1"
     val client = if (role != "receiver" || resultUrl != null) HttpClient.create {
         if (resultUrl != null) getEnv("DC03_RESULT_HTTP_TIMEOUT_MS")?.toLong()?.let { requestMillis = it }
     } else null

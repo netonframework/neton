@@ -1,0 +1,115 @@
+"""Restore a copied RESULT pool target into an isolated, sealed fixture."""
+import json
+import subprocess
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from durable_dc03 import expect
+from durable_external_payload_migration import restore_quarantined_target
+
+
+POOL_TABLES = (
+    "nd_async_result_pool", "nd_async_result_pool_member", "nd_async_result_pool_charge",
+    "nd_result_pool_move", "nd_result_pool_move_scope", "nd_result_pool_move_work",
+)
+EVIDENCE = POOL_TABLES + (
+    "nd_inbox_cutover", "nd_async_inbox", "nd_async_result_outbox",
+    "nd_migration_control", "nd_migration_cutover", "nd_migration_batch", "nd_migration_activation",
+)
+
+
+def _evidence(sql):
+    # Compare whole rows, including original batch receipts, group binding and RESULT wire.
+    return sql(" UNION ALL ".join(
+        f"SELECT '{table}' AS relation, to_jsonb(t) AS evidence FROM public.{table} t"
+        for table in EVIDENCE
+    ) + " ORDER BY relation, evidence;")
+
+
+def _check_target(sql, expected_charges, activated):
+    expect(sql("SELECT generation FROM nd_inbox_restore_quarantine;"), "1")
+    expect(sql("SELECT count(*) FROM nd_result_pool_move_work;"), "0")
+    expect(sql("""
+        SELECT c.phase FROM nd_result_pool_move m
+        JOIN nd_migration_control c USING (resource_id)
+        JOIN nd_migration_cutover p USING (resource_id,migration_id)
+        WHERE m.standby AND m.resource_id=p.target_resource AND m.snapshot->'offer'=m.offer
+          AND c.manifest_version>0 AND c.verified_version=c.manifest_version
+          AND c.verified_digest=p.source_snapshot_digest
+          AND EXISTS (SELECT FROM nd_migration_batch b WHERE b.resource_id=c.resource_id
+                      AND b.manifest_version=c.manifest_version AND b.cursor_after=c.cursor_pos);
+    """), "ACTIVATED" if activated else "FROZEN")
+    snapshot = json.loads(sql("SELECT snapshot FROM nd_result_pool_move;"))
+    expect(snapshot["chargeIds"], expected_charges)
+    expect(sql("SELECT receipt_id FROM nd_result_pool_move_required_charge ORDER BY receipt_id;").splitlines(),
+           expected_charges)
+    expect(sql("SELECT receipt_id FROM nd_async_result_pool_charge ORDER BY receipt_id;").splitlines(),
+           expected_charges if activated else [])
+
+    move = snapshot["offer"]["move"]
+    roster = sorted((s["namespace"], s["tenant"], s["source"], s["target"]) for s in move["scopes"])
+    for table in ("nd_result_pool_move_scope", "nd_inbox_cutover", "nd_async_result_pool_member"):
+        rows = sql(f"SELECT json_build_array(namespace,tenant,source_id,target_id) FROM {table};")
+        expect(sorted(tuple(json.loads(row)) for row in rows.splitlines()),
+               [] if table == "nd_async_result_pool_member" and not activated else roster)
+    expect(sql("SELECT bool_and(standby AND result_pool_managed AND opened=:'opened') FROM nd_inbox_cutover;",
+               opened=activated), "t")
+    expect(sql("SELECT pool_id,outstanding_limit FROM nd_async_result_pool;"),
+           f"{move['poolId']}|{move['outstandingLimit']}" if activated else "")
+    expect(sql("""
+        SELECT a.manifest_version=c.manifest_version AND a.manifest_digest=c.verified_digest
+        FROM nd_migration_activation a JOIN nd_migration_control c USING (resource_id,migration_id);
+    """), "t" if activated else "")
+
+
+def _check_seals(sql):
+    for table in POOL_TABLES:
+        key = "pool_id" if table.startswith("nd_async") else "resource_id"
+        # BEFORE (2) + INSERT (4) + DELETE (8) + UPDATE (16) + TRUNCATE (32), no ROW bit.
+        expect(sql(f"""
+            SELECT tgenabled FROM pg_trigger WHERE tgrelid='public.{table}'::regclass
+              AND tgname='nd_restored_inbox_seal' AND NOT tgisinternal AND tgtype=62;
+        """), "A")
+        # Ordinary immutability triggers can fire first. Isolate the seal without
+        # requiring superuser privileges, and roll back even the trigger changes.
+        sql(f"""
+            BEGIN;
+            SET LOCAL lock_timeout='5s';
+            DO $$
+            DECLARE guard text; probe text;
+            BEGIN
+                FOR guard IN SELECT tgname FROM pg_trigger WHERE tgrelid='public.{table}'::regclass
+                    AND NOT tgisinternal AND tgname<>'nd_restored_inbox_seal'
+                LOOP
+                    EXECUTE format('ALTER TABLE public.{table} DISABLE TRIGGER %I',guard);
+                END LOOP;
+                FOREACH probe IN ARRAY ARRAY[
+                    'INSERT INTO public.{table} SELECT * FROM public.{table} WHERE false',
+                    'UPDATE public.{table} SET {key}={key} WHERE false',
+                    'DELETE FROM public.{table} WHERE false',
+                    'TRUNCATE public.{table} CASCADE'
+                ] LOOP
+                    BEGIN
+                        EXECUTE probe;
+                        RAISE EXCEPTION 'Unsealed restored pool: %',probe;
+                    EXCEPTION WHEN SQLSTATE '55000' THEN
+                        IF SQLERRM <> 'Restored Inbox is quarantined' THEN RAISE; END IF;
+                    END;
+                END LOOP;
+            END $$;
+            ROLLBACK;
+        """)
+
+
+def restore_pool(stack, uri, sql, expected_charges, activated):
+    """Return (restored_uri, restored_sql) owned by stack; only read the original target."""
+    original = _evidence(sql)
+    with TemporaryDirectory() as work:
+        archive = Path(work) / "pool.dump"
+        subprocess.run(["pg_dump", "-h", "127.0.0.1", "--format=custom", "--file", archive, uri], check=True)
+        restored_uri, restored_sql = restore_quarantined_target(stack, archive, empty=True)
+    if _evidence(restored_sql) != original:
+        raise AssertionError("Restored RESULT pool evidence differs from the archived target")
+    _check_target(restored_sql, expected_charges, activated)
+    _check_seals(restored_sql)
+    return restored_uri, restored_sql
