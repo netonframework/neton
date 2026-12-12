@@ -107,6 +107,11 @@ internal object OutboxCopy {
             HAVING count(*)<>1 OR bool_or(t.accept_until>s.retention_until OR s.details_compacted)
             LIMIT 1
         """.trimIndent()).isNotEmpty()) throw MigrationBatchConflict()
+        if (plans > 0) {
+            for (plan in db.fetchAll("SELECT operation_id::text AS id FROM nd_result_plan")) {
+                if (!db.hasCompleteSenderPlan(plan.string("id"))) throw MigrationBatchConflict()
+            }
+        }
         val continuation = OutboxContinuationTransfer.view(db) ?: return row.string("digest")
         OutboxContinuationTransfer.validate(db, continuation)
         return db.fetchAll("""

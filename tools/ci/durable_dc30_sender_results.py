@@ -96,14 +96,20 @@ def run(binary):
         status, raw = result(origin, "register", register)
         expect(status, 200)
         operation = raw.decode()
+        q = dict(operationId=operation)
         expect(call(origin, "/outbox/find", dict(key="original")), (200, raw))
         src("""
             CREATE TABLE saved_target AS SELECT * FROM nd_result_target WHERE target_id='audit';
             DELETE FROM nd_result_target WHERE target_id='audit';
         """)
         expect(result(origin, "register", register), (503, b"UNKNOWN"))
+        expect(call(origin, "/outbox/find", dict(key="original")), (200, b"UNKNOWN"))
+        view(origin, "Unknown")
+        src("UPDATE nd_result_target SET message_id='substitute' WHERE target_id='ledger';")
         src("INSERT INTO nd_result_target SELECT * FROM saved_target; DROP TABLE saved_target;")
-        q = dict(operationId=operation)
+        expect(call(origin, "/outbox/find", dict(key="original")), (200, b"UNKNOWN"))
+        view(origin, "Unknown")
+        src("UPDATE nd_result_target SET message_id='externally-dispatched' WHERE target_id='ledger';")
         expect(result(origin, "register", dict(register, targets=register["targets"][::-1])), (200, raw))
         expect(result(origin, "register", dict(register, targets=register["targets"][:1]))[0], 409)
         expect(src("SELECT count(*) FROM nd_outbox;"), "0")
@@ -236,6 +242,13 @@ def run(binary):
         result_code, frozen = request(origin, "/outbox/manifest", "", token)
         expect(result_code, 200)
         digest = frozen.decode()
+        src("""
+            CREATE TABLE saved_intent AS SELECT * FROM nd_result_target WHERE message_id='migrate-audit';
+            DELETE FROM nd_result_target WHERE message_id='migrate-audit';
+        """)
+        expect(request(origin, "/outbox/manifest", "", token), (409, b"CONFLICT"))
+        src("INSERT INTO nd_result_target SELECT * FROM saved_intent; DROP TABLE saved_intent;")
+        expect(request(origin, "/outbox/manifest", "", token), (200, frozen))
         plan = dict(migration="sender-results-copy", sourceResource=bindings[0][0], sourceEpoch=bindings[0][1],
                     targetResource=bindings[1][0], targetIncarnation=str(uuid.uuid4()), targetEpoch=bindings[1][1],
                     sourceSnapshotDigest=digest, outboxManaged=True)

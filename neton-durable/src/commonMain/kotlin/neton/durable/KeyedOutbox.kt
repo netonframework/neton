@@ -145,11 +145,7 @@ class DurableClient(
     // V030 query plans share the key space but deliberately have no event envelope.
     private suspend fun hasResultPlan(id: String): Boolean {
         if (db.fetchAll("SELECT 1 WHERE to_regclass('nd_result_plan') IS NOT NULL").isEmpty()) return false
-        return db.fetchAll("""
-            SELECT 1 FROM nd_result_plan p JOIN nd_result_target t USING (operation_id)
-            WHERE p.operation_id=CAST(CAST(:id AS text) AS uuid)
-            GROUP BY p.operation_id HAVING count(*) BETWEEN 1 AND 16
-        """.trimIndent(), mapOf("id" to id)).isNotEmpty()
+        return db.hasCompleteSenderPlan(id)
     }
 
     suspend fun enqueue(submission: Submission): EnlistedMessage {

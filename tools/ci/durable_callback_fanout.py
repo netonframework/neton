@@ -175,6 +175,21 @@ def run(binary):
         expect(sender_sql("SELECT target_id,state,coalesce(rejection,result) FROM nd_remote_result ORDER BY target_id;"),
                "audit|FAILED|CREDIT_POLICY\nledger|SUCCEEDED|credited:7")
         expect(sender_sql("SELECT count(DISTINCT receipt_id) FROM nd_remote_result;"), "2")
+        lookup = json.dumps(dict(key=invocation))
+        expect(request(sender, "/outbox/find", lookup, auth), (200, op))
+        sender_sql("""
+            CREATE TABLE saved_callback AS SELECT operation_id,target_id,query_wire FROM nd_result_target
+                WHERE target_id='ledger';
+            UPDATE nd_result_target SET query_wire=jsonb_set(query_wire::jsonb,'{payload}','"8"')::text
+                WHERE target_id='ledger';
+        """)
+        expect(request(sender, "/outbox/find", lookup, auth), (200, b"UNKNOWN"))
+        sender_sql("""
+            UPDATE nd_result_target t SET query_wire=b.query_wire FROM saved_callback b
+                WHERE (t.operation_id,t.target_id)=(b.operation_id,b.target_id);
+            DROP TABLE saved_callback;
+        """)
+        expect(request(sender, "/outbox/find", lookup, auth), (200, op))
         expect(audit_sql("SELECT balance,applies FROM ledger;"), "0|0")
         expect(receivers["ledger"][1]("SELECT balance,applies FROM ledger;"), "7|1")
         print("DC-30 CALLBACK fanout PASS: independent targets, ordered settlement and rejected effect rollback")

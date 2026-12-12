@@ -188,11 +188,7 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
             effect != null -> "neton-query-intent-local-v1"
             else -> "neton-query-intent-v1"
         }
-        val input = JsonArray(listOf(JsonPrimitive(profile), JsonPrimitive(invocation),
-            JsonPrimitive(retentionUntil)) + fixed.map { (id, deadline) ->
-            JsonArray(listOf(JsonPrimitive(id.target), JsonPrimitive(id.messageId), JsonPrimitive(id.requestDigest),
-                JsonPrimitive(deadline)) + listOfNotNull(wires[id.target]?.let(::JsonPrimitive)))
-        }).toString()
+        val input = senderPlanInput(profile, invocation, retentionUntil, fixed, wires)
         val persist: suspend DbContext.() -> SubmissionReceipt = persist@{
             val keyArgs = args + mapOf("key" to key, "input" to input)
             val existing = fetchAll("""
@@ -434,20 +430,20 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
 
     private suspend fun DbContext.readPlan(id: String): SenderResultPlanStatus {
         val rows = fetchAll("""
-            SELECT p.invocation_id,t.target_id,t.message_id,t.request_digest,t.accept_until,
+            SELECT $PLAN_FIELDS,
               (s.details_compacted OR s.retention_until<=extract(epoch FROM statement_timestamp())) AS expired,
               r.receipt_id::text AS receipt_id,r.state,r.result,r.rejection,
               (extract(epoch FROM r.observed_at)*1000)::bigint AS observed,
               to_jsonb(t)->>'terminal_conflict_digest' AS conflict_digest,
               CAST(to_jsonb(t)->>'terminal_conflict_at_ms' AS bigint) AS conflict_at
-            FROM nd_submission s JOIN nd_result_plan p USING (operation_id,namespace,tenant,caller_scope)
-            JOIN nd_result_target t USING (operation_id)
+            $PLAN_FROM
             LEFT JOIN nd_remote_result r USING (operation_id,target_id)
             WHERE s.namespace=:ns AND s.tenant=:tenant AND s.caller_scope=:caller AND s.operation_id=$OP
             ORDER BY t.target_id
         """.trimIndent(), args + ("id" to id))
         if (rows.isEmpty()) return SenderResultPlanStatus.NotFound
         if (rows.first().boolean("expired")) return SenderResultPlanStatus.Expired
+        if (!validSenderPlan(rows)) return SenderResultPlanStatus.Unknown
         return SenderResultPlanStatus.Found(rows.map { it.observation() })
     }
 
@@ -484,6 +480,67 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
         const val SCOPE = "namespace=:ns AND tenant=:tenant AND caller_scope=:caller"
         const val OP = "CAST(CAST(:id AS text) AS uuid)"
         const val DIGEST = "'v1:sha256:' || encode(sha256(convert_to(:input,'UTF8')),'hex')"
+    }
+}
+
+private fun senderPlanInput(profile: String, invocation: String, retention: Long,
+    targets: List<InboxResultTarget>, wires: Map<String, String>): String =
+    JsonArray(listOf(JsonPrimitive(profile), JsonPrimitive(invocation), JsonPrimitive(retention)) +
+        targets.map { (id, deadline) ->
+            JsonArray(listOf(JsonPrimitive(id.target), JsonPrimitive(id.messageId), JsonPrimitive(id.requestDigest),
+                JsonPrimitive(deadline)) + listOfNotNull(wires[id.target]?.let(::JsonPrimitive)))
+        }).toString()
+
+private const val PLAN_FIELDS = """
+    p.operation_id::text AS plan_id,p.namespace,p.tenant,p.caller_scope,p.invocation_id,
+    s.retention_until,s.request_digest AS plan_digest,t.target_id,t.message_id,t.request_digest,t.accept_until,
+    to_jsonb(t)->>'query_wire' AS stored_wire
+"""
+private const val PLAN_FROM = """
+    FROM nd_submission s JOIN nd_result_plan p USING (operation_id,namespace,tenant,caller_scope)
+    LEFT JOIN nd_result_target t USING (operation_id)
+"""
+
+internal suspend fun DbContext.hasCompleteSenderPlan(id: String): Boolean =
+    validSenderPlan(fetchAll("""
+        SELECT $PLAN_FIELDS $PLAN_FROM WHERE p.operation_id=CAST(CAST(:id AS text) AS uuid) LIMIT 17
+    """.trimIndent(), mapOf("id" to id)))
+
+// Hash only values from the original snapshot. CALLBACK wires are attached after registration.
+private suspend fun DbContext.validSenderPlan(rows: List<Row>): Boolean {
+    if (rows.size !in 1..16 || rows.first().stringOrNull("target_id") == null) return false
+    val plan = rows.first()
+    val invocation = plan.string("invocation_id")
+    val retention = plan.long("retention_until")
+    val wires = mutableMapOf<String, String>()
+    var mode: String? = null
+    val targets = rows.map { row ->
+        val identity = DeliveryIdentity(1, plan.string("namespace"), plan.string("tenant"), plan.string("caller_scope"),
+            row.string("target_id"), row.string("message_id"), invocation, row.string("request_digest"))
+        val deadline = row.long("accept_until")
+        val wire = row.stringOrNull("stored_wire")
+        val command = if (wire == null) null else try {
+            Json.decodeFromString<DurableCommand>(wire)
+        } catch (_: IllegalArgumentException) {
+            return false
+        }
+        val current = command?.replyMode ?: "UNATTACHED"
+        if (mode != null && mode != current) return false
+        mode = current
+        if (command != null) {
+            if (command.identity != identity || command.acceptUntil != deadline) return false
+            if (command.replyMode == "QUERY") wires[identity.target] = checkNotNull(wire)
+            else if (command.callbackOperationId != plan.string("plan_id") ||
+                callbackCommandDigest(command) != identity.requestDigest) return false
+        }
+        InboxResultTarget(identity, deadline)
+    }.sortedBy { it.identity.target }
+    val profiles = if (wires.isEmpty()) listOf("neton-sender-query-v1")
+        else listOf("neton-query-intent-v1", "neton-query-intent-local-v1")
+    return profiles.any { profile ->
+        val input = senderPlanInput(profile, invocation, retention, targets, wires)
+        fetchAll("SELECT 1 WHERE $OUTBOX_SUBMISSION_DIGEST = :expected",
+            mapOf("input" to input, "expected" to plan.string("plan_digest"))).isNotEmpty()
     }
 }
 
