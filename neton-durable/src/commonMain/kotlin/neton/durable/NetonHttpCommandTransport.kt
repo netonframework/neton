@@ -42,9 +42,16 @@ data class DurableCommand(val identity: DeliveryIdentity, val operationType: Str
 typealias DurableQueryCommand = DurableCommand
 
 /** A dedicated authenticated scope, with no terminal callback sink for this query-only profile. */
-class PostgresQueryCommandInbox(private val db: DbContext, private val scope: InboxScope,
-    private val operationType: String, private val schemaVersion: Int, private val validatePayload: (String) -> Boolean) {
-    private val inbox = AsyncInbox(db, scope)
+class PostgresQueryCommandInbox private constructor(private val db: DbContext, private val scope: InboxScope,
+    private val operationType: String, private val schemaVersion: Int, private val validatePayload: (String) -> Boolean,
+    private val inbox: AsyncInbox) {
+    constructor(db: DbContext, scope: InboxScope, operationType: String, schemaVersion: Int,
+        validatePayload: (String) -> Boolean) :
+        this(db, scope, operationType, schemaVersion, validatePayload, AsyncInbox(db, scope))
+
+    /** Use the returned instance for both admission and processing. Requires V037. */
+    fun withEffectTracing() = PostgresQueryCommandInbox(db, scope, operationType, schemaVersion,
+        validatePayload, inbox.withEffectTracing())
 
     suspend fun accept(command: DurableQueryCommand): AsyncInboxReceipt {
         verify(command)
@@ -95,7 +102,16 @@ class PostgresCallbackCommandInbox(private val db: DbContext, private val scope:
     }
 
     suspend fun run(rejectionLeaseMillis: Long? = null, effect: suspend DbContext.(DeliveryIdentity, String) -> String) =
-        inbox.runWorker(rejectionLeaseMillis = rejectionLeaseMillis) { identity, payload ->
+        runEffects(inbox, rejectionLeaseMillis, effect)
+
+    /** Requires V037, including on a replacement worker after cutover. */
+    suspend fun runWithEffectTracing(rejectionLeaseMillis: Long? = null,
+        effect: suspend DbContext.(DeliveryIdentity, String) -> String) =
+        runEffects(inbox.withEffectTracing(), rejectionLeaseMillis, effect)
+
+    private suspend fun runEffects(worker: AsyncInbox, rejectionLeaseMillis: Long?,
+        effect: suspend DbContext.(DeliveryIdentity, String) -> String) =
+        worker.runWorker(rejectionLeaseMillis = rejectionLeaseMillis) { identity, payload ->
             check(payload.startsWith(payloadPrefix)) { "Callback operation no longer matches the accepted command" }
             effect(identity, payload.removePrefix(payloadPrefix))
         }

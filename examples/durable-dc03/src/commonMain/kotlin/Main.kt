@@ -235,8 +235,10 @@ fun main(args: Array<String>) {
             env("ASYNC_RESULT_OPERATION"), env("ASYNC_RESULT_DEADLINE").toLong()) {
             it.toIntOrNull()?.let { amount -> amount in 1..1000 } == true
         } else null
+    val traceQuery = role == "receiver" && getEnv("DC03_QUERY_EFFECT_TRACE") == "1"
     val queryCommandInbox = if (role == "receiver" && !callbackCommand && getEnv("DC03_QUERY_COMMAND") == "1")
         PostgresQueryCommandInbox(db, commandScope, "credit", 1) { it.toIntOrNull()?.let { amount -> amount in 1..1000 } == true }
+            .let { if (traceQuery) it.withEffectTracing() else it }
     else null
     val queryCommandTransport = getEnv("DC03_QUERY_COMMAND_URL")?.let {
         NetonHttpQueryCommandTransport(checkNotNull(client), mapOf(commandScope to OutboxHttpPeer(
@@ -285,6 +287,7 @@ fun main(args: Array<String>) {
             """.trimIndent(), mapOf("id" to receipt.receiptId, "receipt" to Json.encodeToString(receipt))) == 1L)
         } else null
         AsyncInbox(db, InboxScope(asyncNamespace, "local", "orders", env("TARGET")), sink)
+            .let { if (traceResult) it.withEffectTracing() else it }
     } else null
     require(resultQueue == null || async != null)
     val receiptTenant = getEnv("DC03_RECEIPT_TENANT")
@@ -305,6 +308,11 @@ fun main(args: Array<String>) {
         CheckoutSamePlanMigration(checkNotNull(client), config, checkNotNull(groupAuth))
     }
     var worker: Job? = null
+    suspend fun observeEffect() {
+        val log = currentCoroutineContext()[LogContext] ?: return
+        check((traceResult || traceQuery) && log.requestId == null && log.userId == null)
+        println("INBOX_EFFECT_LOG ${log.traceId} ${log.spanId}")
+    }
     val cancelInbox = getEnv("DC03_INBOX_CANCEL_FIXTURE") == "1"
     val effectWritten = if (cancelInbox) CompletableDeferred<Unit>() else null
     var returnWorker: Job? = null
@@ -321,7 +329,7 @@ fun main(args: Array<String>) {
     try {
         Neton.run(args) {
             http { port = env("PORT").toInt() }
-            if (traceResult) httpTraceContext { it == "127.0.0.1" }
+            if (traceResult || traceQuery) httpTraceContext { it == "127.0.0.1" }
             if (saga != null && auto) onStart {
                 worker = CoroutineScope(Dispatchers.Default).launch { saga.runDispatcher() }
             }
@@ -331,6 +339,7 @@ fun main(args: Array<String>) {
                     val gate = getEnv("DC03_ASYNC_RECEIPT_GATE")?.toInt() ?: 1
                     db.fetchAll("SELECT id FROM receipt_gate WHERE id=:gate FOR UPDATE", mapOf("gate" to gate))
                     val handler: suspend DbContext.(DeliveryIdentity, String) -> String = { _, payload ->
+                        observeEffect()
                         check(payload.startsWith(CREDIT_PREFIX))
                         val amount = payload.removePrefix(CREDIT_PREFIX).toInt()
                         check(amount in 1..1000)
@@ -386,6 +395,7 @@ fun main(args: Array<String>) {
                 check(worker == null)
                 worker = CoroutineScope(Dispatchers.Default).launch {
                     queryCommandInbox.run { _, payload ->
+                        observeEffect()
                         val amount = payload.toInt()
                         check(amount in 1..1000)
                         applyCredit(amount)
@@ -396,12 +406,16 @@ fun main(args: Array<String>) {
             if (callbackInbox != null) onStart {
                 check(worker == null)
                 worker = CoroutineScope(Dispatchers.Default).launch {
-                    callbackInbox.run(rejectionLeaseMillis = if (rejectFixture) 30_000 else null) { _, payload ->
+                    val handler: suspend DbContext.(DeliveryIdentity, String) -> String = { _, payload ->
+                        observeEffect()
                         val amount = payload.toInt()
                         applyCredit(amount)
                         if (rejectFixture && amount == 13) throw AsyncInboxRejected("CREDIT_POLICY")
                         "credited:$amount"
                     }
+                    val lease = if (rejectFixture) 30_000L else null
+                    if (traceResult) callbackInbox.runWithEffectTracing(lease, handler)
+                    else callbackInbox.run(lease, handler)
                 }
                 returnWorker = CoroutineScope(Dispatchers.Default).launch {
                     callbackInbox.dispatchResults(checkNotNull(resultTransport))

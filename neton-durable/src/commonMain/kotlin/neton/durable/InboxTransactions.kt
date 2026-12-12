@@ -7,6 +7,7 @@ import kotlinx.coroutines.withContext
 import neton.database.api.DbContext
 import neton.database.api.DbTransactionBridgeApi
 import neton.database.api.transactionIdentity
+import neton.logging.LogContext
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
 
@@ -88,10 +89,19 @@ private suspend fun DbContext.asyncInboxOwner(scope: InboxScope): InboxTransacti
     return boundary
 }
 
+/** withContext creates a new Job. Rebind only the checked local effect, never the terminal sink. */
+internal suspend fun <R> DbContext.tracedInboxEffect(scope: InboxScope, log: LogContext,
+    block: suspend DbContext.() -> R): R {
+    val parent = asyncInboxOwner(scope)
+    check(parent.terminal == null)
+    return inInboxTransaction(parent.identity, scope, InboxProfile.ASYNC, log, block)
+}
+
 private suspend fun <R> DbContext.inInboxTransaction(identity: Any, scope: InboxScope, profile: InboxProfile,
+    log: LogContext? = null,
     block: suspend DbContext.() -> R): R {
     val boundary = InboxTransaction(this, identity, scope, profile)
-    return withContext(boundary) {
+    return withContext(if (log == null) boundary else boundary + log) {
         boundary.owner = checkNotNull(currentCoroutineContext()[Job])
         try {
             block()

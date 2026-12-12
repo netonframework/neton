@@ -9,6 +9,9 @@ import neton.database.api.DbContext
 import neton.database.api.Row
 import neton.database.sql.PostgresDialect
 import neton.http.diagnostics.currentHttpTrace
+import neton.logging.LogContext
+import kotlin.uuid.ExperimentalUuidApi
+import kotlin.uuid.Uuid
 
 @Serializable
 data class InboxScope(val namespace: String, val tenant: String, val source: String, val target: String) {
@@ -42,8 +45,26 @@ class AsyncInboxRejected(val code: String) : Exception("Async Inbox effect rejec
  * Inline-payload, local database effects only. Authenticate scope and verify the canonical payload digest before entry.
  * A consumer must select one inbox profile for a scope; this is not a second entry point for a synchronous consumer.
  */
-class AsyncInbox(private val db: DbContext, private val scope: InboxScope,
-    private val terminalSink: AsyncInboxTerminalSink? = null) {
+class AsyncInbox private constructor(private val db: DbContext, private val scope: InboxScope,
+    private val terminalSink: AsyncInboxTerminalSink?, private val traceEffects: Boolean) {
+    constructor(db: DbContext, scope: InboxScope, terminalSink: AsyncInboxTerminalSink? = null) :
+        this(db, scope, terminalSink, false)
+
+    /** V037 required. Correlate local effect logs with the first committed ingress, not later retries. */
+    fun withEffectTracing(): AsyncInbox = AsyncInbox(db, scope, terminalSink, true)
+
+    private val effectColumns = if (traceEffects) ",receiver_trace_id" else ""
+
+    @OptIn(ExperimentalUuidApi::class)
+    private suspend fun DbContext.runEffect(row: Row, id: DeliveryIdentity,
+        effect: suspend DbContext.(DeliveryIdentity, String) -> String): String {
+        val trace = if (traceEffects) row.stringOrNull("receiver_trace_id") else null
+        val payload = row.string("payload")
+        if (trace == null) return effect(id, payload)
+        return tracedInboxEffect(scope, LogContext(trace, Uuid.random().toHexString().take(16))) {
+            effect(id, payload)
+        }
+    }
     private val reservedSink = terminalSink as? PostgresResultOutbox.ReservedTerminalSink
 
     init {
@@ -71,7 +92,7 @@ class AsyncInbox(private val db: DbContext, private val scope: InboxScope,
         onWorkerFailure: () -> Unit = {}, effect: suspend DbContext.(DeliveryIdentity, String) -> String) {
         db.requireStandaloneInbox()
         require(pollMillis in 10..5_000 && (rejectionLeaseMillis == null || rejectionLeaseMillis in 1..60_000))
-        db.fetchAll("SELECT result,rejection,owner_token FROM nd_async_inbox LIMIT 0")
+        db.fetchAll("SELECT result,rejection,owner_token$effectColumns FROM nd_async_inbox LIMIT 0")
         var backoff = pollMillis
         while (true) {
             try {
@@ -93,7 +114,7 @@ class AsyncInbox(private val db: DbContext, private val scope: InboxScope,
     }
 
     suspend fun accept(id: DeliveryIdentity, acceptUntil: Long, canonicalPayload: String): AsyncInboxReceipt {
-        val trace = if (reservedSink == null) null else currentHttpTrace()?.let { OutboxDeliveryTrace(it.traceId, it.spanId) }
+        val trace = if (reservedSink == null && !traceEffects) null else currentHttpTrace()?.let { OutboxDeliveryTrace(it.traceId, it.spanId) }
         return acceptAt(id, acceptUntil, canonicalPayload, trace)
     }
 
@@ -161,13 +182,13 @@ class AsyncInbox(private val db: DbContext, private val scope: InboxScope,
     suspend fun processNext(effect: suspend DbContext.(DeliveryIdentity, String) -> String): Boolean {
         return db.inboxTransaction(scope, InboxProfile.ASYNC) {
             val row = fetchAll("""
-                SELECT message_id,invocation_id,digest,receipt_id::text AS rid,payload
+                SELECT message_id,invocation_id,digest,receipt_id::text AS rid,payload$effectColumns
                 FROM nd_async_inbox WHERE $where AND canonical_message_id IS NULL AND result IS NULL AND rejection IS NULL
                     AND (owner_until IS NULL OR owner_until<=clock_timestamp())
                 ORDER BY received_at,message_id LIMIT 1 FOR NO KEY UPDATE SKIP LOCKED
             """.trimIndent(), scope.params()).singleOrNull() ?: return@inboxTransaction false
             val identity = identity(row)
-            val result = effect(identity, row.string("payload"))
+            val result = runEffect(row, identity, effect)
             currentCoroutineContext().ensureActive()
             requireInline(result)
             val receiptId = row.string("rid")
@@ -201,11 +222,11 @@ class AsyncInbox(private val db: DbContext, private val scope: InboxScope,
         return try {
             db.inboxTransaction(scope, InboxProfile.ASYNC) {
                 if (fetchAll("SELECT 1 FROM nd_async_inbox WHERE $owns FOR NO KEY UPDATE", key).isEmpty()) return@inboxTransaction false
-                val row = fetchAll("SELECT message_id,invocation_id,digest,payload FROM nd_async_inbox WHERE $live",
+                val row = fetchAll("SELECT message_id,invocation_id,digest,payload$effectColumns FROM nd_async_inbox WHERE $live",
                     key).singleOrNull() ?: return@inboxTransaction false
                 val identity = identity(row)
                 val result = try {
-                    effect(identity, row.string("payload"))
+                    runEffect(row, identity, effect)
                 } catch (rejected: AsyncInboxRejected) {
                     currentCoroutineContext().ensureActive()
                     throw HandlerRejection(rejected)

@@ -81,6 +81,15 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
             expect(exported_result_spans(), [])
         def completed_attempts(process):
             return re.findall(r"^RESULT_ATTEMPT_END (\w+) (\d+) (\S+) (\S+)$", process_log(process.pid), re.MULTILINE)
+        def effect_spans(process):
+            rows = re.findall(r"^INBOX_EFFECT_LOG (.+)$", process_log(process.pid), re.MULTILINE)
+            spans = []
+            for row in rows:
+                match = re.fullmatch(rf"{original_trace_id} ([0-9a-f]{{16}})", row)
+                assert match and int(match[1], 16), row
+                spans.append(match[1])
+            return spans
+        interrupted = []
         expiry = int(receiver_sql("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint+600;"))
         canonical = b'["neton-command-callback-v1", "credit", 1, "7"]' if callback else b"credit:v1:7"
         identity = dict(protocolVersion=1, namespace="dc03", tenant="local", source="orders", target="ledger",
@@ -545,6 +554,8 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                     expect(receiver_sql("SELECT result_operation_id,result_send_until,result IS NULL FROM nd_async_inbox;"),
                            f"{operation}|{expiry + 600}|t")
                     expect(receiver_sql("SELECT count(*) FROM nd_async_result_outbox;"), "0")
+                    interrupted = effect_spans(receiver)
+                    expect(len(interrupted), 1)
                     stop(receiver)
                     receiver, port = boot(changed_binding=True, legacy_sink=True)
                     expect(request(port, accept_path, json.dumps(wire), token, traceparent=other_trace), (status, body))
@@ -585,6 +596,8 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
             """)
             suffix = "t|t" if inbox_stop == "reject" else "f|"
             expect(binding, f"{receipt}|{operation}|{expiry + 600}|{original_trace_id}|t|t|{suffix}")
+            interrupted = effect_spans(receiver)
+            expect(len(interrupted), 1)
             stop(receiver)
             receiver, port = boot()
             if inbox_stop == "reject":
@@ -898,6 +911,11 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
             if callback:
                 expect(root, sender_sql("SELECT command_trace_id FROM nd_result_target;"))
             expect(root, original_trace_id)
+            completed = effect_spans(receiver)
+            expect(len(completed), 1)
+            effects = interrupted + completed
+            expect(len(set(effects)), len(effects))
+            assert parent not in effects
             expect(len(wait_for(exported_result_spans, bool, "first RESULT route export")), 1)
             first_log = re.findall(r"^RESULT_ATTEMPT_LOG (.+)$", process_log(receiver.pid), re.MULTILINE)
         if cancel:
@@ -1049,6 +1067,9 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                 assert match, f"RESULT attempt did not propagate its persisted trace: {header!r}"
                 spans.append(match[1])
             assert len(set(spans)) == 2 and parent not in spans and all(int(span, 16) for span in spans)
+            assert set(effects).isdisjoint(spans)
+            expect(effect_spans(restarted_process), [])
+            print("N12-05 Inbox PASS: original trace, fresh local effect spans, RESULT replay without another effect")
             second_log = re.findall(r"^RESULT_ATTEMPT_LOG (.+)$", process_log(restarted_process.pid), re.MULTILINE)
             expect(first_log, [f"{root} {spans[0]}"])
             expect(second_log, [f"{root} {spans[1]}"])

@@ -19,15 +19,18 @@ from durable_outbox_copy import wait_for
 from saga_recovery_capacity import process_log
 
 
-def run(binary):
+def run(binary, trace=False):
     with ExitStack() as stack:
         sender_db, _ = stack.enter_context(database("sender"))
         receiver_db, sql = stack.enter_context(database("receiver"))
         send_token, receive_token = secrets.token_hex(32), secrets.token_hex(32)
         readback = []
+        if trace:
+            sql((ROOT / "neton-durable/sql/postgresql/V037__callback_inbox_trace.sql").read_text())
 
-        def receiver(worker):
-            with patch.dict("os.environ", {"DC03_QUERY_COMMAND": "1", "DC03_QUERY_COMMAND_WORKER": str(int(worker))}):
+        def receiver(worker, traced=trace):
+            with patch.dict("os.environ", {"DC03_QUERY_COMMAND": "1", "DC03_QUERY_COMMAND_WORKER": str(int(worker)),
+                                           "DC03_QUERY_EFFECT_TRACE": str(int(traced))}):
                 return start(stack, binary, "receiver", receiver_db, receive_token)
 
         process, target = receiver(worker=False)
@@ -87,10 +90,20 @@ def run(binary):
         expect(received["state"], "RECEIVED")
         expect(sql("SELECT count(*) FROM nd_async_inbox;"), "1")
         expect(sql("SELECT balance,applies FROM ledger;"), "0|0")
+        if trace:
+            lineage = "SELECT receiver_trace_id,receiver_parent_span_id FROM nd_async_inbox;"
+            original = sql(lineage)
+            root, parent = original.split("|")
+            assert re.fullmatch("[0-9a-f]{32}", root) and re.fullmatch("[0-9a-f]{16}", parent)
+            other = "a" * 32 if root != "a" * 32 else "b" * 32
+            duplicate = request(target, "/command/accept", raw, receive_token,
+                                traceparent=f"00-{other}-{'c' * 16}-01")
+            expect(duplicate, (202, value))
+            expect(sql(lineage), original)
 
         process.kill()
         process.wait(timeout=5)
-        _, target = receiver(worker=True)
+        worker, target = receiver(worker=True)
         wait_for(lambda: sql("SELECT balance,applies FROM ledger;"), lambda value: value == "7|1", "one command effect")
         status, value = request(sender, "/command/query", raw, send_token)
         expect(status, 200)
@@ -99,6 +112,24 @@ def run(binary):
         expect(request(sender, "/command/accept", raw, send_token), (200, value))
         expect(readback, [readback[0]] * 3)
         expect(sql("SELECT balance,applies FROM ledger;"), "7|1")
+        logs = re.findall(r"^INBOX_EFFECT_LOG (.+)$", process_log(worker.pid), re.MULTILINE)
+        if trace:
+            expect(sql(lineage), original)
+            expect(len(logs), 1)
+            span = re.fullmatch(rf"{root} ([0-9a-f]{{16}})", logs[0])
+            assert span and span[1] != parent and int(span[1], 16)
+            # An old producer can still commit an untraced receipt to the same worker.
+            _, legacy = receiver(worker=False, traced=False)
+            older = dict(command, identity=dict(identity, messageId="legacy", invocationId="legacy"))
+            expect(request(legacy, "/command/accept", json.dumps(older), receive_token)[0], 202)
+            wait_for(lambda: sql("SELECT balance,applies FROM ledger;"), lambda value: value == "14|2",
+                     "untraced work on the same worker")
+            expect(sql("SELECT receiver_trace_id IS NULL AND receiver_parent_span_id IS NULL "
+                       "FROM nd_async_inbox WHERE message_id='legacy';"), "t")
+            expect(re.findall(r"^INBOX_EFFECT_LOG (.+)$", process_log(worker.pid), re.MULTILINE), logs)
+            print("N12-05 QUERY effect PASS: first receiver trace survives duplicate admission and worker replacement")
+        else:
+            expect(logs, [])
         print("DC-30 QUERY COMMAND PASS: durable 202, lost/mismatched receipt stays unknown, original result after restart")
 
 
@@ -679,6 +710,7 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
 if __name__ == "__main__":
     executable = Path(sys.argv[1]).resolve(strict=True)
     run(executable)
+    run(executable, trace=True)
     verify_intent(executable)
     verify_dispatch(executable)
     verify_dispatch(executable, migrate=True)

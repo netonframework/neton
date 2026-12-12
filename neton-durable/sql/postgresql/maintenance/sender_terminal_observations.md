@@ -92,6 +92,16 @@ migrating a traced Inbox. Only explicitly configured result peers receive a new
 attempt span under that trace; no baggage or tracestate is stored or forwarded.
 An old or untraced receipt remains untraced, including after retry or migration.
 
+For local effect logs, opt in with `AsyncInbox.withEffectTracing()` or
+`PostgresQueryCommandInbox.withEffectTracing()` and use the returned instance
+for both acceptance and processing. For CALLBACK, use
+`PostgresCallbackCommandInbox.runWithEffectTracing()`. These workers require
+V037. Enable Neton HTTP trace context at ingress. Inside the transactional
+effect, `logger.withCurrentContext()` binds the canonical trace ID and a fresh
+span per execution, including attempts that roll back. The effect context ends
+before terminal publication. It does not enable propagation to a peer, copy
+request or user IDs, or authorize network I/O inside the transaction.
+
 The default RESULT transport does not emit attempt logs. To opt in, pass a
 nonblocking Neton `Logger` as `attemptLogger` to `NetonHttpResultTransport`.
 Debug events contain elapsed milliseconds and a response outcome, plus the
