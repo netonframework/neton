@@ -99,6 +99,9 @@ call the explicit persisted-trace overload of `requestWithTraceToTrustedPeer`
 to generate a fresh attempt span. There is no automatic header propagation
 or trace-derived authorization. Metadata is not part of the immutable
 invocation or result, and pre-V017 rows with no trace remain untraced.
+If a transport runs another Saga worker inline, the inner exchange uses only
+its own persisted trace, even when that means no trace. Returning to the outer
+transport restores the original correlation.
 
 V013 supports moving a dedicated scope once between fenced writer epochs.
 Install the same retention schema on both databases, reserve the pinned

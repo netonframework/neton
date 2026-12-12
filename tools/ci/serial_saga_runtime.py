@@ -63,7 +63,7 @@ def verify_restore_seals(sql):
 def run(binary, manual=False, migrate=False, takeover=False, automatic=False, claim_expiry=False, capacity_pressure=False,
         capacity_expiry=False, result_race=None, backup=False, interruption=None, dependencies=(), timer_dependency=None,
         late_drain=None, version_rollout=False, compensation_query_reserve=False, dependency_group=None,
-        first_dependency_status=409, settlement_lock=None, sustained=False, pool_race=False):
+        first_dependency_status=409, settlement_lock=None, sustained=False, pool_race=False, nested_trace=False):
     assert not settlement_lock or (migrate and settlement_lock in ("checkpoint", "intent", "live"))
     assert not dependencies or migrate
     assert not timer_dependency or dependencies
@@ -190,11 +190,11 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                     if capacity_pressure and operation == "capture":
                         capture_lanes.append(coordinator("SELECT lane FROM ns_serial_saga_worker_capacity ORDER BY lane;"))
                     with lock:
-                        if migrate or interruption:
+                        if migrate or interruption or nested_trace:
                             delivery_traces.append((self.path, operation, dict(self.headers)))
                         key = (self.path, operation)
                         traffic[key] += 1
-                        identity = intent["ref"]["invocationId"] if capacity_expiry or compensation_query_reserve or sustained else operation
+                        identity = intent["ref"]["invocationId"] if capacity_expiry or compensation_query_reserve or sustained or nested_trace else operation
                         expect(wires.setdefault(identity, raw), raw)
                         if status == 200:
                             evidence[operation] = {"ref": intent["ref"], "result": json.loads(result)["result"]}
@@ -283,6 +283,8 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             proc, started_port = start(stack, binary, "coordinator", database_uri, token, operator=operator, trace={
                 "SERIAL_SAGA": "1", "STOCK": stock_url, "PAYMENT": payment_url,
                 **({"SERIAL_VERSIONS": versions} if versions else {}),
+                **({"SERIAL_PROPAGATE": "1", "SERIAL_ATTEMPTS": "1", "SERIAL_STOP_CONTROL": "1"}
+                   if nested_trace and versions else {}),
                 **({"SERIAL_CAPACITY_POOL": capacity_pool} if capacity_pool else {}),
                 **({"SERIAL_AUTO": "1"} if auto else {}),
                 **({"SERIAL_PROPAGATE": "1", "SERIAL_ATTEMPTS": "1"} if migrate or interruption else {}),
@@ -312,6 +314,36 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 UPDATE ns_serial_saga_intent i SET due_ms=0 FROM ns_serial_saga s
                 WHERE s.current_invocation=i.invocation_id;
             """)
+
+        if nested_trace:
+            old = json.dumps(dict(key="without-trace", version=1, input="order-7"))
+            status, original = call("start", old)
+            expect(status, 200)
+            progress()
+            expect(coordinator("SELECT trace_id IS NULL FROM ns_serial_saga;"), "t")
+            stop(proc)
+            proc, port = boot(versions="1,2")
+            for i, method in enumerate(("dispatch", "query")):
+                parent = str(i + 1) * 32
+                wire = json.dumps(dict(key=f"outer-{i}", version=2, input="other-order"))
+                expect(call("start", wire, traceparent=f"00-{parent}-{'b' * 16}-01")[0], 200)
+                coordinator("""UPDATE ns_serial_saga_intent SET due_ms=CASE WHEN operation='capture-v2' THEN 0 ELSE 1 END
+                               WHERE result_json IS NULL;""")
+                expect(call("nested-tick", "", operator), (200, b"PROGRESSED"))
+                inner, outer = delivery_traces[-2:]
+                expect(inner[:2], ("/serial/" + method, "capture"))
+                expect(outer[:2], ("/serial/dispatch", "capture-v2"))
+                expect("traceparent" in {k.lower() for k in inner[2]}, False)
+                headers = {k.lower(): v for k, v in outer[2].items()}
+                expect(headers["traceparent"].split("-")[1], parent)
+                logs = [line.split() for line in process_log(proc.pid).splitlines() if line.startswith("SERIAL_HTTP_END ")]
+                expect(logs[-2][-2:], ["null", "null"])
+                expect(logs[-1][-2:], [parent, headers["traceparent"].split("-")[2]])
+            expect(call("start", old), (200, original))
+            expect(payment("SELECT count(*) FROM serial_fixture_effect WHERE operation='capture';"), "1")
+            expect(coordinator("SELECT attempt,succeeded FROM ns_serial_saga_intent WHERE operation='capture';"), "2|t")
+            print("N12-05 nested Saga PASS: untraced dispatch and query isolated; outer trace restored")
+            return
 
         if pool_race:
             binding = "SELECT coalesce(pool,'disabled') FROM ns_serial_saga_scope_capacity;"
@@ -1957,5 +1989,6 @@ if __name__ == "__main__":
     run(binary, interruption="TIMEOUT")
     run(binary, interruption="CLIENT_TIMEOUT")
     run(binary, interruption="CANCELLED")
+    run(binary, nested_trace=True)
     if args.native_tests:
         native(args.native_tests.resolve(strict=True))

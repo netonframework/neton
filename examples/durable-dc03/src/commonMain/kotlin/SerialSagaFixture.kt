@@ -42,6 +42,8 @@ import neton.saga.SagaStartScope
 import neton.saga.SagaStepIntent
 import neton.saga.SagaStepPolicy
 import neton.saga.SagaStepResult
+import neton.saga.SagaStepTransport
+import neton.saga.SagaWorkerOutcome
 import neton.saga.SerialSagaAction
 import neton.saga.SerialSagaArchive
 import neton.saga.SerialSagaArchiveCommand
@@ -174,7 +176,7 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
                 "move-retirement", "move-activate", "move-activation") else emptyList()
             val auditRoutes = if (migration != null) listOf("management-audit") else emptyList()
             val workerRoutes = if (saga != null && getEnv("DC03_TRACE_SERIAL_STOP_CONTROL") == "1")
-                listOf("worker-stop") else emptyList()
+                listOf("worker-stop", "nested-tick") else emptyList()
             for (operation in routes + cutoverRoutes + auditRoutes + workerRoutes) post("/serial/$operation") { ctx ->
                 val managing = operation.startsWith("cancel") || operation.startsWith("recover") || operation.startsWith("archive") ||
                     operation.startsWith("move-") || operation in workerRoutes
@@ -220,6 +222,16 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
                     "worker-stop" -> {
                         worker?.cancelAndJoin()
                         "STOPPED"
+                    }
+                    "nested-tick" -> {
+                        val runtime = checkNotNull(saga)
+                        val http = checkNotNull(transport)
+                        runtime.runOne(object : SagaStepTransport by http {
+                            override suspend fun dispatch(intent: SagaStepIntent): SagaStepResult? {
+                                check(runtime.runOne(http) == SagaWorkerOutcome.PROGRESSED)
+                                return http.dispatch(intent)
+                            }
+                        }).name
                     }
                     "tick" -> checkNotNull(saga).runOne(checkNotNull(transport)) {
                         println("SERIAL_SAGA_REPLY_DISCARDED reason=${it.name}")

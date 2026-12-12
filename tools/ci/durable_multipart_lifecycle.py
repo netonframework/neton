@@ -24,6 +24,7 @@ def run(binary):
         held_kind = "INITIATE"
         committed, release, drained = Event(), Event(), Event()
         fake_404, suppress_init = Event(), Event()
+        failed_abort = None
 
         def operation(method, path):
             query = parse_qs(urlsplit(path).query, keep_blank_values=True)
@@ -45,6 +46,8 @@ def run(binary):
             return True
 
         def inject(method, path):
+            if operation(method, path) == "ABORT" and urlsplit(path).path.endswith(f"/{failed_abort}"):
+                return 503
             if fake_404.is_set() and operation(method, path) == "LOOKUP":
                 return 404
             if suppress_init.is_set() and operation(method, path) == "INITIATE":
@@ -174,6 +177,63 @@ def run(binary):
         expect(sql("SELECT (multipart_id IS NULL),state,cleanup_final FROM nd_payload WHERE object_key=:'key';", key=absent_key), "t|DELETED|t")
         expect([x for x, _ in activities].count("INITIATE"), 3)  # Includes the request stopped at the proxy.
         print("DC-33/DC-38 multipart lifecycle recovery PASS: original Create and Abort settle once; no blind replay")
+
+        kill(proc)
+        proc, port = boot()
+        failed_upload = ok("multipart-begin")
+        failed_abort, _ = failed_upload.split("|")
+        failed_id = sql("SELECT multipart_id FROM nd_payload WHERE object_key=:'key';", key=failed_abort)
+        healthy = [ok("multipart-begin").split("|")[0] for _ in range(10)]
+        live = ok("multipart-begin").split("|")[0]
+        kill(proc)
+        # The first Abort fails before MinIO. Keep its recovery phase failing across
+        # polls; sequence advances survive rollback of the failed scheduling UPDATE.
+        sql("""
+            UPDATE nd_payload SET upload_until=now()-CASE WHEN object_key=:'failed'
+                THEN interval '2 seconds' ELSE interval '1 second' END,
+                retain_until=now(),next_cleanup_at=now()
+            WHERE object_key=:'failed' OR object_key=ANY(:'healthy'::uuid[]);
+            CREATE SEQUENCE fixture_lookup_failures;
+            CREATE FUNCTION fixture_fail_lookup() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                PERFORM nextval('fixture_lookup_failures');
+                RAISE EXCEPTION 'injected multipart lookup failure';
+            END $$;
+            CREATE TRIGGER fixture_fail_lookup BEFORE UPDATE OF next_cleanup_at ON nd_payload
+                FOR EACH ROW WHEN (OLD.multipart_step='ABORTING' AND OLD.object_key=:'failed')
+                EXECUTE FUNCTION fixture_fail_lookup();
+        """, failed=failed_abort, healthy="{" + ",".join(healthy) + "}")
+        before = len(activities)
+        proc, port = boot(auto=True)
+
+        def collected():
+            return sql("""
+                SELECT count(*) FROM nd_payload WHERE object_key=ANY(:'healthy'::uuid[])
+                  AND multipart_step='ABORTED' AND state='DELETED' AND cleanup_final;
+            """, healthy="{" + ",".join(healthy) + "}")
+
+        wait_for(collected, lambda count: count == str(len(healthy)), "healthy uploads reclaimed during lookup failures")
+        assert int(sql("SELECT last_value FROM fixture_lookup_failures;")) >= 2
+        kill(proc)
+        sql("DROP TRIGGER fixture_fail_lookup ON nd_payload;")
+        failed_abort_key = failed_abort
+        failed_abort = None
+        proc, port = boot(auto=True)
+        wait_for(lambda: sql("""
+            SELECT multipart_step,upload_phase,cleanup_final,next_cleanup_at>now()
+            FROM nd_payload WHERE object_key=:'key';
+        """, key=failed_abort_key), lambda row: row == "ABORTING|EXTERNAL_CLAIMED|f|t",
+                 "restart retries lookup without closing an unproved Abort")
+        expect(call("multipart-abort", failed_upload), refused)
+        expect(call("multipart-collect", failed_abort_key), refused)
+        expect(step(live), "OPEN")
+        aborted = [urlsplit(path).path.rsplit("/", 1)[-1] for op, path in activities[before:] if op == "ABORT"]
+        expect(aborted[0], failed_abort_key)
+        expect(sorted(aborted[1:]), sorted(healthy))
+        remaining = json.loads(store.aws("list-multipart-uploads", check=True).stdout)["Uploads"]
+        expect(sorted(x["Key"] for x in remaining), sorted([failed_abort_key, live]))
+        expect([x["UploadId"] for x in remaining if x["Key"] == failed_abort_key], [failed_id])
+        print("DC-38 multipart cleanup PASS: restart isolates failed Abort and recurring lookup faults without replay")
 
 
 if __name__ == "__main__":

@@ -30,6 +30,10 @@ Launch `runCleanup` in a trusted, host-owned coroutine for each broker tenant
 and namespace, including after restart. Cancel and join it before closing its
 database or storage. Custom schedulers can call `abortExpiredBatch` and
 `cleanupBatch` directly. Do not expose these methods to upload clients.
+The hosted loop runs phases sequentially. A failed phase backs off independently
+up to 60 seconds, so repeated lookup failures do not delay every other phase
+by the same backoff. Restart resets scheduling delays, not the durable claims:
+an uncertain Abort still needs proof, not another Abort.
 The abort pass claims expired `OPEN` sessions with
 no unresolved mutations, one at a time, then sends MinIO Abort for the recorded
 upload ID. It does not need the original owner or broker process to return.

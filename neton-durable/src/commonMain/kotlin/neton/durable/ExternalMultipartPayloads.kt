@@ -11,6 +11,8 @@ import neton.storage.s3.S3MultipartUploadAbsence
 import neton.storage.s3.S3MultipartUploadLookup
 import neton.storage.s3.S3MultipartVersionLookup
 import neton.storage.s3.S3VersionedMultipartStorage
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.TimeSource
 
 internal enum class MultipartOperation { PART, COMPLETING, ABORTING }
 internal data class MultipartAdmission(val id: String, val partAttempt: String?)
@@ -243,35 +245,38 @@ class ExternalMultipartPayloads internal constructor(
         onWorkerFailure: () -> Unit = {}) {
         catalog.outsideTransaction()
         require(limit in 1..100 && pollMillis in 10..60_000 && retryMillis in 100..60_000)
-        var pause = pollMillis
+        // Back off only the failing phase. Keep claims and storage I/O sequential.
+        val phases = buildList {
+            if (versionedStorage != null) add(CleanupPhase { reconcileCompletions(limit, retryMillis) })
+            if (lifecycleQuiescence != null) add(CleanupPhase { reconcileLifecycle(limit, retryMillis) })
+            if (partQuiescence != null) add(CleanupPhase { reconcileExpiredParts(limit, retryMillis) })
+            add(CleanupPhase { abortExpiredBatch(limit) })
+            add(CleanupPhase { cleanupBatch(limit, retryMillis) })
+            collection?.let { collector -> add(CleanupPhase { collector.reconcile(limit, retryMillis) }) }
+        }
         while (true) {
-            val recovered = cleanupPhase(onWorkerFailure) {
-                if (versionedStorage != null) reconcileCompletions(limit, retryMillis)
-            }
-            val lifecycleRecovered = cleanupPhase(onWorkerFailure) {
-                if (lifecycleQuiescence != null) reconcileLifecycle(limit, retryMillis)
-            }
-            val expiredParts = cleanupPhase(onWorkerFailure) {
-                if (partQuiescence != null) reconcileExpiredParts(limit, retryMillis)
-            }
-            val aborted = cleanupPhase(onWorkerFailure) { abortExpiredBatch(limit) }
-            val deleted = cleanupPhase(onWorkerFailure) { cleanupBatch(limit, retryMillis) }
-            val collected = cleanupPhase(onWorkerFailure) { collection?.reconcile(limit, retryMillis) }
-            if (recovered && lifecycleRecovered && expiredParts && aborted && deleted && collected) pause = pollMillis
-            delay(pause)
-            if (!recovered || !lifecycleRecovered || !expiredParts || !aborted || !deleted || !collected)
-                pause = (pause * 2).coerceAtMost(60_000L)
+            for (phase in phases) phase.runIfDue(pollMillis, onWorkerFailure)
+            delay(pollMillis)
         }
     }
 
-    private suspend fun cleanupPhase(onWorkerFailure: () -> Unit, work: suspend () -> Unit): Boolean = try {
-        work()
-        true
-    } catch (cancelled: CancellationException) {
-        throw cancelled
-    } catch (_: Exception) {
-        reportWorkerFailure(onWorkerFailure)
-        false
+    private class CleanupPhase(private val work: suspend () -> Unit) {
+        private var retryAt = TimeSource.Monotonic.markNow()
+        private var pause = 0L
+
+        suspend fun runIfDue(pollMillis: Long, onWorkerFailure: () -> Unit) {
+            if (retryAt.hasNotPassedNow()) return
+            try {
+                work()
+                pause = 0L
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                reportWorkerFailure(onWorkerFailure)
+                pause = if (pause == 0L) pollMillis else (pause * 2).coerceAtMost(60_000L)
+                retryAt = TimeSource.Monotonic.markNow() + pause.milliseconds
+            }
+        }
     }
 
     private fun scope(owner: String, upload: PayloadUpload): Map<String, String> {

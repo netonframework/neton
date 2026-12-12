@@ -27,7 +27,11 @@ class SagaDeliveryTrace internal constructor(val traceId: String, val startSpanI
     internal companion object Key : CoroutineContext.Key<SagaDeliveryTrace>
 }
 
-suspend fun currentSagaDeliveryTrace(): SagaDeliveryTrace? = currentCoroutineContext()[SagaDeliveryTrace]
+// withContext merges keys: omitting the trace would inherit a nested dispatch's caller.
+private val noDeliveryTrace = SagaDeliveryTrace("", "")
+
+suspend fun currentSagaDeliveryTrace(): SagaDeliveryTrace? =
+    currentCoroutineContext()[SagaDeliveryTrace]?.takeUnless { it === noDeliveryTrace }
 
 /**
  * PostgreSQL serial runtime. Bind to an authoritative writer and a trusted scope; authorize public
@@ -215,8 +219,11 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
                 suspend fun exchange() = if (work.invocation.attempt == 1) transport.dispatch(intent) else transport.query(intent)
                 val state = checkNotNull(transportState)
                 val traceId = state.stringOrNull("trace_id")
-                if (traceId == null) exchange()
-                else withContext(SagaDeliveryTrace(traceId, state.string("start_span_id"))) { exchange() }
+                when {
+                    traceId != null -> withContext(SagaDeliveryTrace(traceId, state.string("start_span_id"))) { exchange() }
+                    currentSagaDeliveryTrace() != null -> withContext(noDeliveryTrace) { exchange() }
+                    else -> exchange()
+                }
             }
             val discarded = writeDb.transaction {
                 if (serialSagaWriterAuthorized(scope, writerEpoch, runtime = writeDb, settling = true)) finish(work, result)
