@@ -125,9 +125,11 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
                 ordered.associate { it.identity.target to InboxResultTarget(it.identity, it.acceptUntil) })
                 throw SubmissionConflict()
             val id = mapOf("id" to operationId)
-            val current = fetchAll("""
-                SELECT target_id,query_wire FROM nd_result_target WHERE operation_id=$OP ORDER BY target_id COLLATE "C"
-            """.trimIndent(), id).associate { it.string("target_id") to it.stringOrNull("query_wire") }
+            val snapshot = fetchAll("""
+                SELECT target_id,query_wire,submission_key,retention_until FROM nd_result_target
+                JOIN nd_submission USING(operation_id) WHERE operation_id=$OP ORDER BY target_id COLLATE "C"
+            """.trimIndent(), id)
+            val current = snapshot.associate { it.string("target_id") to it.stringOrNull("query_wire") }
             if (current.values.any { it != null }) {
                 if (ordered.indices.any { current[ordered[it].identity.target] != wires[it] }) throw SubmissionConflict()
                 val local = fetchAll("""
@@ -152,6 +154,14 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
                 check(execute("UPDATE nd_result_plan SET callback_local_effect=true WHERE operation_id=$OP", id) == 1L)
                 effect(operationId)
             }
+            val fixed = ordered.map { InboxResultTarget(it.identity, it.acceptUntil) }
+            val retention = snapshot.first().long("retention_until")
+            val input = senderPlanInput("neton-sender-query-v1", fixed.first().identity.invocationId,
+                retention, fixed, emptyMap())
+            val attached = fixed.mapIndexed { i, target -> target.identity.target to wires[i] }.toMap()
+            if (enlisted) bridge.recordCallbackAttachment(operationId)
+            verifySubmission(operationId, snapshot.first().string("submission_key"), input, retention, fixed,
+                attached, trace?.traceId, trace?.spanId, effect != null, enlisted)
             SubmissionReceipt(operationId)
         }
         return if (enlisted) bridge.enlistedMutation(attach) else bridge.standalone(write = true, attach)
@@ -263,9 +273,48 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
                     if (wire == null) emptyMap() else mapOf("wire" to wire)) == 1L)
             }
             effect?.invoke(this, id)
+            verifySubmission(id, key, input, retentionUntil, fixed, wires, trace?.traceId, trace?.spanId, false, enlisted)
             SubmissionReceipt(id)
         }
         return if (enlisted) bridge.enlistedMutation(persist) else bridge.standalone(write = true, persist)
+    }
+
+    private suspend fun verifySubmission(id: String, key: String, input: String, retention: Long,
+        fixed: List<InboxResultTarget>, wires: Map<String, String>, trace: String?, span: String?,
+        localCallback: Boolean, enlisted: Boolean) {
+        val expected = fixed.associateBy { it.identity.target }
+        val binding = args + mapOf("id" to id, "key" to key, "input" to input, "retain" to retention,
+            "inv" to fixed.first().identity.invocationId)
+        suspend fun verify() {
+            // A registration can acquire wires only via a checked attachment in this same transaction.
+            val attached = wires.isEmpty() && bridge.callbackAttached(id)
+            val saved = db.fetchAll("""
+                SELECT t.target_id,t.message_id,t.request_digest,t.accept_until,
+                    to_jsonb(t)->>'query_wire' AS wire,to_jsonb(t)->>'command_trace_id' AS trace,
+                    to_jsonb(t)->>'command_parent_span_id' AS parent,
+                    coalesce((to_jsonb(p)->>'callback_local_effect')::boolean,false) AS local,
+                    (t.accept_until>extract(epoch FROM clock_timestamp())
+                     AND (to_jsonb(t)->>'query_dispatch') IS NULL) AS fresh
+                FROM nd_submission s JOIN nd_result_plan p USING(operation_id,namespace,tenant,caller_scope)
+                JOIN nd_result_target t USING(operation_id)
+                WHERE p.operation_id=$OP AND p.namespace=:ns AND p.tenant=:tenant AND p.caller_scope=:caller
+                  AND s.submission_key=:key AND s.request_digest=$DIGEST AND s.retention_until=:retain
+                  AND NOT s.details_compacted AND p.invocation_id=:inv
+                LIMIT 17
+            """.trimIndent(), binding)
+            if (saved.size != fixed.size) throw OutboxAdmissionRejected()
+            for (row in saved) {
+                val target = row.string("target_id")
+                val item = expected[target] ?: throw OutboxAdmissionRejected()
+                if (!row.boolean("fresh") || item.identity.messageId != row.string("message_id") ||
+                    item.identity.requestDigest != row.string("request_digest") ||
+                    item.acceptUntil != row.long("accept_until")) throw OutboxAdmissionRejected()
+                if (!attached && (row.stringOrNull("wire") != wires[target] ||
+                    row.stringOrNull("trace") != trace || row.stringOrNull("parent") != span ||
+                    row.boolean("local") != localCallback)) throw OutboxAdmissionRejected()
+            }
+        }
+        if (enlisted) bridge.verifyAtOwnerExit { verify() } else verify()
     }
 
     /** One SQL snapshot of the fixed local plan and all previously recorded terminals. */

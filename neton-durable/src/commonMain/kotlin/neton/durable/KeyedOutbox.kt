@@ -261,7 +261,7 @@ class DurableClient(
                        :operation, :schema, 'EVENT', 'NONE', :payload, :accept, :execute,
                        CAST(:trace AS text), CAST(:parent AS text)
                 FROM admitted WHERE matches
-                RETURNING operation_id, namespace, tenant, caller_scope,
+                RETURNING operation_id, namespace, tenant, caller_scope, message_id,
                     destination=:destination AND target_id=:target AND subscription_version=:subscription
                     AND operation_type=:operation AND schema_version=:schema AND payload=:payload
                     AND accept_until=:accept AND execute_until=:execute AND delivery_state='READY'
@@ -269,7 +269,7 @@ class DurableClient(
                     AND delivery_trace_id IS NOT DISTINCT FROM CAST(:trace AS text)
                     AND delivery_parent_span_id IS NOT DISTINCT FROM CAST(:parent AS text) AS matches
             )
-            SELECT a.operation_id::text AS id, coalesce(p.matches,false) AS published
+            SELECT a.operation_id::text AS id, p.message_id::text AS message, coalesce(p.matches,false) AS published
             FROM admitted a LEFT JOIN published p USING (operation_id, namespace, tenant, caller_scope)
         """.trimIndent(), keyArgs(submission.key) + mapOf(
             "input" to submission.digestInput(), "reserved" to reservedId,
@@ -288,15 +288,22 @@ class DurableClient(
         return db.joinedMutation {
             if (!row.boolean("published")) throw OutboxAdmissionRejected()
             val id = row.string("id")
+            val message = row.string("message")
+            val traceId = inheritedTrace?.traceId ?: trace?.traceId
+            val parentSpan = inheritedTrace?.parentSpanId ?: trace?.spanId
+            bridge.verifyAtOwnerExit {
+                verifyEvent(id, submission, traceId, parentSpan, fresh = true, message = message)
+            }
             // Continuations verify after the reservation or enlisted effect instead.
             if (!continuationParent && reservedId == null)
-                verifyEvent(id, submission, trace?.traceId, trace?.spanId, fresh = true)
+                verifyEvent(id, submission, traceId, parentSpan, fresh = true, message = message)
             id
         }
     }
 
     // RETURNING precedes AFTER triggers and the enlisted effect. Replays may already be delivered.
-    private suspend fun verifyEvent(id: String, event: Submission, trace: String?, span: String?, fresh: Boolean) {
+    private suspend fun verifyEvent(id: String, event: Submission, trace: String?, span: String?, fresh: Boolean,
+        message: String? = null) {
         val envelope = if (fresh) """
             AND o.delivery_state='READY' AND o.destination=:destination AND o.target_id=:target
             AND o.subscription_version=:subscription AND o.operation_type=:operation AND o.schema_version=:schema
@@ -317,8 +324,10 @@ class DurableClient(
               AND (to_jsonb(o)->>'fanout_invocation_id') IS NULL AND o.kind='EVENT' AND o.reply_mode='NONE'
               AND o.delivery_trace_id IS NOT DISTINCT FROM CAST(:trace AS text)
               AND o.delivery_parent_span_id IS NOT DISTINCT FROM CAST(:span AS text)
+              AND (CAST(:message AS text) IS NULL OR o.message_id::text=CAST(:message AS text))
               $envelope
-        """.trimIndent(), keyArgs(event.key) + mapOf("id" to id, "input" to event.digestInput()) + fields + mapOf("trace" to trace, "span" to span))
+        """.trimIndent(), keyArgs(event.key) + mapOf("id" to id, "input" to event.digestInput()) + fields +
+            mapOf("trace" to trace, "span" to span, "message" to message))
         if (saved.size != 1) throw OutboxAdmissionRejected()
     }
 

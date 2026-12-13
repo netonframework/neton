@@ -104,7 +104,7 @@ private data class ContinuationDrainRequest(val move: OutboxContinuationMove, va
 
 @Serializable
 internal data class FanOutInput(val key: String, val payload: String, val deadline: Long,
-    val prepared: Boolean = false, val rollBack: Boolean = false)
+    val prepared: Boolean = false, val rollBack: Boolean = false, val lateMutation: Boolean = false)
 
 @Serializable
 private data class OutboxStatusRequest(
@@ -390,6 +390,9 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
                             queryCommands.enqueueQueryCommands(input.key, input.commands, input.retentionUntil, effect).operationId
                         } else queryCommands.enqueueQueryCommands(input.key, input.commands, input.retentionUntil).operationId
                         ctx.response.text(operationId)
+                    } catch (_: OutboxAdmissionRejected) {
+                        ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                        ctx.response.text("ADMISSION_REJECTED")
                     } catch (_: FixtureOutboxRollback) {
                         ctx.response.status = HttpStatus.CONFLICT
                         ctx.response.text("ROLLED_BACK")
@@ -418,7 +421,7 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
                     val input = Json.decodeFromString<FanOutInput>(ctx.request.text())
                     val receipt = if (input.prepared) {
                         val result = db.transaction(fanOut) {
-                            transaction(fanOut) { enlisted ->
+                            val group = transaction(fanOut) { enlisted ->
                                 enlisted.enqueue(input.key, targets, "order-created", 1, input.payload,
                                     input.deadline, input.deadline, input.deadline) { id ->
                                     check(execute("INSERT INTO fixture_fanout_effect VALUES (CAST(:id AS uuid))",
@@ -426,6 +429,11 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
                                     if (input.rollBack) throw FixtureOutboxRollback()
                                 }
                             }
+                            if (input.lateMutation) check(execute("""
+                                UPDATE nd_outbox SET replay_limit=1
+                                WHERE fanout_invocation_id=CAST(:id AS uuid) AND target_id='ledger'
+                            """.trimIndent(), mapOf("id" to group.invocationId)) == 1L)
+                            group
                         }
                         OutboxFanOutReceipt(result.invocationId, result.members)
                     } else fanOut.submit(input.key, targets, "order-created", 1, input.payload,
@@ -657,7 +665,7 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
                 }
             }
             for (op in listOf("plain", "batch", "batch-join", "submit", "submit-other", "find", "find-other", "find-tenant", "find-next",
-                "join", "rollback", "caught-join", "caught-admission", "misuse")) post("/outbox/$op") { ctx ->
+                "join", "late-id", "rollback", "caught-join", "caught-admission", "misuse")) post("/outbox/$op") { ctx ->
                 if (ctx.request.headers["Authorization"] != auth) {
                     ctx.response.status = HttpStatus.UNAUTHORIZED
                     ctx.response.text("unauthorized")
@@ -717,10 +725,13 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
                             }
                             "UNEXPECTED_COMMIT"
                         }
-                        "join", "rollback" -> db.transaction(outbox) {
+                        "join", "late-id", "rollback" -> db.transaction(outbox) {
                             execute("INSERT INTO outbox_fixture_business(submission_key) VALUES (:key)",
                                 mapOf("key" to input.key))
                             val enlisted = transaction(outbox) { transaction { outbox.enqueue(input.submission()) } }
+                            if (op == "late-id") check(execute("""
+                                UPDATE nd_outbox SET message_id=gen_random_uuid() WHERE operation_id=CAST(:id AS uuid)
+                            """.trimIndent(), mapOf("id" to enlisted.operationId)) == 1L)
                             if (op == "rollback") throw FixtureOutboxRollback()
                             enlisted.operationId
                         }

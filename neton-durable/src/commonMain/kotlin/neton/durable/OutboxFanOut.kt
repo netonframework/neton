@@ -198,6 +198,12 @@ class OutboxFanOut(private val db: DbContext, private val scope: OutboxScope, wr
                 return saved
             }
             val members = readMembers()
+            if (prior == null && enlisted) {
+                val expected = members.toList()
+                bridge.verifyAtOwnerExit {
+                    if (readMembers() != expected) throw OutboxAdmissionRejected()
+                }
+            }
             if (prior == null && effect != null) {
                 effect.invoke(this, invocation)
                 if (readMembers() != members) throw OutboxAdmissionRejected()

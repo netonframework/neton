@@ -308,6 +308,22 @@ def run(binary):
                     targets=[dict(identity=cmd["identity"], acceptUntil=expiry) for cmd in bound])
         payload = dict(plan=plan, commands=bound)
         lookup = json.dumps(dict(key=joined))
+        target_sql("""
+            CREATE FUNCTION drift_callback() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                UPDATE nd_result_target SET command_trace_id=repeat('c',32),command_parent_span_id=repeat('d',16)
+                WHERE operation_id=NEW.operation_id;
+                IF NOT FOUND THEN RAISE EXCEPTION 'missing callback targets'; END IF;
+                RETURN NEW;
+            END $$;
+            CREATE TRIGGER drift_callback AFTER INSERT ON fixture_callback_effect
+                FOR EACH ROW EXECUTE FUNCTION drift_callback();
+        """)
+        expect(request(port, prepared, json.dumps(payload), auth), (429, b"REJECTED"))
+        expect(request(port, key_path, lookup, auth), (404, b"NOT_FOUND"))
+        expect(target_sql("SELECT count(*) FROM nd_result_target;"), "6")
+        expect(target_sql("SELECT operation_id FROM fixture_callback_effect;"), callback_op.decode())
+        target_sql("DROP TRIGGER drift_callback ON fixture_callback_effect; DROP FUNCTION drift_callback();")
         expect(request(port, prepared, json.dumps(dict(payload, rollBack=True)), auth), (409, b"ROLLED_BACK"))
         expect(request(port, key_path, lookup, auth), (404, b"NOT_FOUND"))
         expect(target_sql("SELECT count(*) FROM nd_result_target;"), "6")

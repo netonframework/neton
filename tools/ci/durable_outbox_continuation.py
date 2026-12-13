@@ -100,6 +100,13 @@ def run(binary, *, slots=False):
         expect(sql("SELECT last_value,is_called FROM drift_witness;"), "1|t")
         expect(counts(), "0|0|0|0|0")
         sql("DROP TRIGGER drift_parent ON nd_outbox_continuation;")
+        # This business INSERT is after enqueueWithContinuation returned, inside the outer transaction.
+        sql("""CREATE TRIGGER drift_after_enqueue AFTER INSERT ON fixture_continuation_workflow
+               FOR EACH ROW EXECUTE FUNCTION drift_lineage('parent');""")
+        expect(call(first, "beta", "begin", key="parent"), paused)
+        expect(sql("SELECT last_value FROM drift_witness;"), "2")
+        expect(counts(), "0|0|0|0|0")
+        sql("DROP TRIGGER drift_after_enqueue ON fixture_continuation_workflow;")
         parent = accepted(first, "beta", "begin", key="parent")
         expect(accepted(second, "beta", "begin", key="parent"), parent)
         expect(call(second, "beta", "child-rollback", parent=parent), rolled_back)
@@ -179,7 +186,7 @@ def run(binary, *, slots=False):
         sql("""CREATE TRIGGER drift_child AFTER INSERT ON fixture_continuation_effect
                FOR EACH ROW EXECUTE FUNCTION drift_lineage('id');""")
         expect(call(second, "beta", "redeem", parent=parent), paused)
-        expect(sql("SELECT last_value FROM drift_witness;"), "2")
+        expect(sql("SELECT last_value FROM drift_witness;"), "3")
         expect(counts(), "3|3|2|2|0")
         sql("DROP TRIGGER drift_child ON fixture_continuation_effect; DROP FUNCTION drift_lineage();")
         with unread_post(first, route("beta", "redeem"), wire(parent=parent), auth) as pending:

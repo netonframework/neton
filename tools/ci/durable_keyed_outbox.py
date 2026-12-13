@@ -51,6 +51,11 @@ def verify_persisted_event(binary):
             if slots:
                 expect(sql("SELECT count(operation_id) FROM nd_submission_slot;"), "6")
             sql("DROP TRIGGER fixture_change ON nd_outbox;")
+            expect(request(port, "/outbox/late-id", wires[0], auth), (409, b"ADMISSION_REJECTED"))
+            expect(request(port, "/outbox/find", wires[0], auth), (200, b"NOT_FOUND"))
+            expect(sql("SELECT count(*) FROM outbox_fixture_business;"), "0")
+            if slots:
+                expect(sql("SELECT count(operation_id) FROM nd_submission_slot;"), "6")
             # Make the INSERT start in time but complete after admission closes.
             sql("""
                 CREATE FUNCTION fixture_cross_cutoff() RETURNS trigger LANGUAGE plpgsql AS $$

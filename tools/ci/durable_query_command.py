@@ -204,6 +204,22 @@ def verify_intent(binary):
         for table in ("nd_submission", "nd_result_plan", "nd_result_target"):
             expect(sql(f"SELECT count(*) FROM {table};"), "0")
         sql("DROP TRIGGER fail_other ON nd_result_target;")
+        sql("""
+            CREATE FUNCTION drift_query() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                UPDATE nd_result_target SET query_wire='{}'
+                WHERE operation_id=NEW.operation_id AND target_id='other';
+                IF NOT FOUND THEN RAISE EXCEPTION 'missing second target'; END IF;
+                RETURN NEW;
+            END $$;
+            CREATE TRIGGER drift_query AFTER INSERT ON fixture_query_effect
+                FOR EACH ROW EXECUTE FUNCTION drift_query();
+        """)
+        for prepared in (False, True):
+            expect(enqueue(port, prepared=prepared), (503, b"ADMISSION_REJECTED"))
+            for table in ("fixture_query_effect", "nd_submission", "nd_result_plan", "nd_result_target"):
+                expect(sql(f"SELECT count(*) FROM {table};"), "0")
+        sql("DROP TRIGGER drift_query ON fixture_query_effect; DROP FUNCTION drift_query();")
         expect(enqueue(port, roll_back=True, prepared=True), (409, b"ROLLED_BACK"))
         for table in ("fixture_query_effect", "nd_submission", "nd_result_plan", "nd_result_target"):
             expect(sql(f"SELECT count(*) FROM {table};"), "0")

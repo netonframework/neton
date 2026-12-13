@@ -457,6 +457,10 @@ def verify_prepared_cutover(binary):
                 expect(src(f"SELECT count(*) FROM {relation};"), "0")
             src(f"DROP TRIGGER fixture_drift ON {table};")
         src("DROP FUNCTION fixture_change_member(); DROP SEQUENCE fixture_fanout_drift;")
+        expect(request(origin, initial_path, json.dumps(dict(request_data, lateMutation=True)), token),
+               (503, b"ADMISSION_REJECTED"))
+        for table in ("fixture_fanout_effect", "nd_submission", "nd_outbox"):
+            expect(src(f"SELECT count(*) FROM {table};"), "0")
         expect(request(origin, initial_path, json.dumps(dict(request_data, rollBack=True)), token),
                (409, b"ROLLED_BACK"))
         for table in ("fixture_fanout_effect", "nd_submission", "nd_outbox"):

@@ -49,7 +49,7 @@ internal class DurableTransactionBridge(private val db: DbContext, private val w
             requireEnlisted()
             return db.joinedMutation(block)
         }
-        return open(write = true, block)
+        return open(write = true, block, prepared = true)
     }
 
     suspend fun <R> standalone(write: Boolean, block: suspend DbContext.() -> R): R {
@@ -133,6 +133,20 @@ internal class DurableTransactionBridge(private val db: DbContext, private val w
 
     suspend fun hasSharedAdmission(): Boolean = currentCoroutineContext()[Enlistment]?.shared == true
 
+    // Nested JOINs must wait for the outer business block, including any subsequent SQL.
+    suspend fun verifyAtOwnerExit(check: suspend () -> Unit) {
+        requireEnlisted()
+        checkNotNull(currentCoroutineContext()[Enlistment]).checks?.add(check)
+    }
+
+    suspend fun recordCallbackAttachment(operation: String) {
+        requireEnlisted()
+        checkNotNull(currentCoroutineContext()[Enlistment]).attachments.add(operation)
+    }
+
+    suspend fun callbackAttached(operation: String) =
+        currentCoroutineContext()[Enlistment]?.attachments?.contains(operation) == true
+
     /** A multi-statement enlistment must not leave partial writes when its caller catches a failure. */
     suspend fun <R> enlistedMutation(block: suspend DbContext.() -> R): R {
         requireEnlisted()
@@ -146,8 +160,10 @@ internal class DurableTransactionBridge(private val db: DbContext, private val w
         }
     }
 
-    private suspend fun <R> open(write: Boolean, block: suspend DbContext.() -> R, rejectDrain: Boolean = write): R =
+    private suspend fun <R> open(write: Boolean, block: suspend DbContext.() -> R, rejectDrain: Boolean = write,
+        prepared: Boolean = false): R =
         enlisted(write) {
+            if (prepared) checkNotNull(currentCoroutineContext()[Enlistment]).checks = mutableListOf()
             val shared = lockWriter(write, rejectDrain)
             if (shared) checkNotNull(currentCoroutineContext()[Enlistment]).shared = true
             if (write) outboxContinuationAdmission { block() } else block()
@@ -165,8 +181,12 @@ internal class DurableTransactionBridge(private val db: DbContext, private val w
                     try {
                         val value = block(db)
                         proof.failure?.let { throw it }
+                        proof.checks?.forEach { it() }
+                        currentCoroutineContext().ensureActive()
                         value
                     } finally {
+                        proof.checks = null
+                        proof.attachments.clear()
                         proof.owner = null
                     }
                 }
@@ -194,6 +214,8 @@ internal class DurableTransactionBridge(private val db: DbContext, private val w
         AbstractCoroutineContextElement(Enlistment) {
         var owner: Job? = null
         var shared = false
+        var checks: MutableList<suspend () -> Unit>? = null
+        val attachments = mutableSetOf<String>()
         var failure: Throwable? = null
         companion object Key : CoroutineContext.Key<Enlistment>
     }
