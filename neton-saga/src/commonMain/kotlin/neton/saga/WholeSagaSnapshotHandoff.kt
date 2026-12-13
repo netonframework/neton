@@ -84,6 +84,12 @@ class WholeSagaSnapshotHandoff<T : Any>(
             require(bounded(payload)) { "Whole-Saga snapshot exceeds the transfer budget" }
             check(execute("UPDATE ns_saga_snapshot SET phase='RETIRED',payload=:payload WHERE saga_id=:id",
                 mapOf("id" to plan.id, "payload" to payload)) == 1L)
+            execute("SET CONSTRAINTS ALL IMMEDIATE")
+            check(fetchAll("""
+                SELECT 1 FROM ns_saga_snapshot WHERE saga_id=:id AND phase='RETIRED' AND plan=:plan
+                  AND source=:source AND target=:target AND payload=:payload
+            """.trimIndent(), args + ("payload" to payload)).size == 1)
+            verifyMembers(plan.id, members, retired = true)
             plan.proof(payload)
         }
     }
@@ -98,7 +104,13 @@ class WholeSagaSnapshotHandoff<T : Any>(
 
     /** Verify the schema and application/member binding before opening the destination transaction. */
     suspend fun activate(plan: SagaHandoffPlan, trustedRetirement: suspend (SagaHandoffPlan) -> SagaSnapshotTransfer?,
-        verify: suspend (T, List<String>) -> Boolean, apply: suspend DbContext.(T) -> Unit): String? {
+        verify: suspend (T, List<String>) -> Boolean, apply: suspend DbContext.(T) -> Unit): String? =
+        activateVerified(plan, trustedRetirement, verify, {}, apply)
+
+    /** [verifyInstalled] checks local application evidence after deferred writes. No remote I/O or mutations. */
+    suspend fun activateVerified(plan: SagaHandoffPlan, trustedRetirement: suspend (SagaHandoffPlan) -> SagaSnapshotTransfer?,
+        verify: suspend (T, List<String>) -> Boolean, verifyInstalled: suspend DbContext.(T) -> Unit,
+        apply: suspend DbContext.(T) -> Unit): String? {
         check(!db.inTransaction() && validId(plan.id))
         db.activation(plan)?.let { return it }
         val proof = withTimeoutOrNull(8_000) { trustedRetirement(plan) } ?: return null
@@ -111,17 +123,26 @@ class WholeSagaSnapshotHandoff<T : Any>(
         val ids = members.map { it.id }
         if (!validMembers(ids) || ids != ids.sorted() || !members.all { it.valid() } || !verify(snapshot, ids)) return null
         return db.transaction {
+            execute("SAVEPOINT ns_snapshot_activation")
             val inserted = fetchAll("""
                 INSERT INTO ns_saga_snapshot(saga_id,phase,plan,source,target,payload,activation_id)
                 VALUES(:id,'ACTIVE',:plan,:source,:target,:payload,gen_random_uuid())
                 ON CONFLICT DO NOTHING RETURNING activation_id::text AS activation
             """.trimIndent(), plan.args() + ("payload" to proof.payload)).singleOrNull()
-            if (inserted == null) return@transaction activation(plan, proof.payload)
+            if (inserted == null) {
+                // A losing INSERT can still run BEFORE triggers; never commit their effects.
+                execute("ROLLBACK TO SAVEPOINT ns_snapshot_activation")
+                return@transaction activation(plan, proof.payload)
+            }
             for (member in members) {
                 store.importMember(member)
                 link(plan.id, member.id)
             }
             apply(snapshot)
+            execute("SET CONSTRAINTS ALL IMMEDIATE")
+            verifyInstalled(snapshot)
+            verifyMembers(plan.id, members, retired = false)
+            check(activation(plan, proof.payload) == inserted.string("activation"))
             inserted.string("activation")
         }
     }
@@ -132,6 +153,13 @@ class WholeSagaSnapshotHandoff<T : Any>(
             WHERE saga_id=:id AND plan=:plan AND source=:source AND target=:target AND phase='ACTIVE'
         """.trimIndent(), plan.args()).singleOrNull()?.takeIf { payload == null || it.string("payload") == payload }
             ?.string("activation")
+
+    private suspend fun DbContext.verifyMembers(sagaId: String, members: List<FrozenCompensation>, retired: Boolean) {
+        val ids = fetchAll("SELECT command_id FROM ns_saga_compensation_member WHERE saga_id=:id",
+            mapOf("id" to sagaId)).map { it.string("command_id") }.sorted()
+        check(ids == members.map { it.id })
+        for (member in members) store.verifyMember(member, retired)
+    }
 
     private suspend fun DbContext.link(sagaId: String, commandId: String) {
         check(execute("INSERT INTO ns_saga_compensation_member(saga_id,command_id) VALUES(:saga,:command)",

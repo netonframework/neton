@@ -513,7 +513,8 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
         require(serialKey(commandScope))
         val binding = db.serialSagaCommandScope(scope, "cancel", commandScope)
         return SagaCancellation(if (write) SerialSagaWriterDb(writeDb, scope, writerEpoch, binding, SerialCommandKind.CANCEL)
-            else SerialSagaWriterDb(db, scope, writerEpoch, receiptRead = true, runtime = writeDb), binding)
+            else SerialSagaWriterDb(db, scope, writerEpoch, kind = SerialCommandKind.CANCEL,
+                receiptRead = true, runtime = writeDb), binding)
     }
 
     private suspend fun DbContext.claim(recoverCapacity: Boolean): Work? {

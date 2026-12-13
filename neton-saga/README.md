@@ -2,9 +2,12 @@
 
 ## Versioned serial runtime
 
-Apply Saga `V007__saga_start_keys.sql` and `V011__serial_saga_runtime.sql`
-before constructing `SerialSagaRuntime`; cancellation also uses Durable
-`V006__timers_and_commands.sql`. This is a separate PostgreSQL profile, not a
+Apply Saga V007 and V011 through V021 in order before constructing
+`SerialSagaRuntime` (including the V021 scope binding even without a pool).
+Only local flows with typed command domains (V023), no historical untyped
+commands, no audited recovery and no migration may omit V012.
+Cancellation also uses Durable `V006__timers_and_commands.sql`.
+This is a separate PostgreSQL profile, not a
 migration of legacy Checkout state or an extension of its snapshot handoff.
 Use a trusted `SagaStartScope`, an authoritative writer, and READ COMMITTED.
 

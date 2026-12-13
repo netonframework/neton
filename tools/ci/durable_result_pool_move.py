@@ -245,6 +245,18 @@ def run(binary, successor=False, audited=False, active_lease=False):
         kill(old_a)
         release_lost.set()
         source("UPDATE nd_async_result_outbox SET lease_until=clock_timestamp()-interval '1 second' WHERE receipt_id=:'id';", id=receipt_a)
+        if audited and not active_lease:
+            # V047 accepts any JSON object. A self-inconsistent decision must not
+            # become the first trusted snapshot just because it can be copied.
+            source("""
+                UPDATE nd_async_result_outbox SET recovery_audit=jsonb_set(recovery_audit,
+                    '{command,expectedAttempts}', '2'::jsonb) WHERE receipt_id=:'id';
+            """, id=original)
+            expect(call("freeze", move), (409, b"REFUSED"))
+            expect(source("SELECT count(*) FROM nd_result_pool_move;"), "0")
+            expect(source("SELECT count(*) FROM nd_inbox_cutover;"), "0")
+            source("UPDATE nd_async_result_outbox SET recovery_audit=:'audit'::jsonb WHERE receipt_id=:'id';",
+                   audit=decision.decode(), id=original)
         plan = json.loads(ok("freeze", move))
         expect(plan["snapshot"]["chargeIds"], original_charges)
         expect([x["rows"] for x in plan["snapshot"]["scopes"]], [1, 1, int(audited)])
@@ -256,6 +268,8 @@ def run(binary, successor=False, audited=False, active_lease=False):
         lookup = dict(bindings, scope=scopes[a], receipt=receipt_a)
         if audited:
             history = dict(bindings, scope=scopes[empty], receipt=original)
+            by_id = dict(history, commandId=command["commandId"])
+            expect(ok("decision-key", by_id), b"UNKNOWN")
             expect(ok("audit", history), b"UNKNOWN")
             decision_key = dict(bindings, scope=scopes[empty], command=command)
             expect(ok("decision", decision_key), b"UNKNOWN")
@@ -315,6 +329,8 @@ def run(binary, successor=False, audited=False, active_lease=False):
         expect(ok("lookup", dict(lookup, group="0" * 64)), b"UNKNOWN")
         if audited:
             expect(ok("audit", history), decision)
+            expect(ok("decision-key", by_id), decision)
+            expect(ok("decision-key", dict(by_id, commandId="other")), b"NOT_FOUND")
             expect(ok("audit", dict(history, group="0" * 64)), b"UNKNOWN")
             expect(ok("audit", dict(history, scope=scopes[a])), b"NOT_FOUND")
             expect(ok("decision", decision_key), decision)
@@ -347,6 +363,27 @@ def run(binary, successor=False, audited=False, active_lease=False):
 
             controller, port = next_control()
             ok("reserve", next_move)
+            if audited and not active_lease:
+                def first_read(op, data):
+                    return request(first_port, "/pool/" + op, json.dumps(data), auth)
+
+                for replacement in (None, dict(json.loads(decision), actor="different-operator"),
+                                    dict(json.loads(decision), command=dict(command, commandId="substituted"))):
+                    middle("""
+                        UPDATE nd_async_result_outbox SET recovery_audit=NULLIF(:'audit','')::jsonb
+                        WHERE receipt_id=:'id';
+                    """, id=original, audit=json.dumps(replacement) if replacement else "")
+                    for op, data in (("audit", history), ("decision", decision_key), ("decision-key", by_id),
+                                     ("decision-key", dict(by_id, commandId="substituted")), ("lookup", history)):
+                        expect(first_read(op, data), (200, b"UNKNOWN"))
+                    expect(call("freeze", next_move), (409, b"REFUSED"))
+                    expect(middle("SELECT count(*) FROM nd_result_pool_successor;"), "0")
+                    expect(middle("SELECT count(*) FROM nd_inbox_cutover WHERE opened;"), "3")
+                    expect(charges(middle), original_charges)
+                    middle("UPDATE nd_async_result_outbox SET recovery_audit=:'audit'::jsonb WHERE receipt_id=:'id';",
+                           audit=decision.decode(), id=original)
+                    expect(first_read("decision-key", by_id), (200, decision))
+                print("DC-31/DC-39 PASS: missing or replaced decision cannot become an authoritative miss or successor")
             middle("""
                 CREATE FUNCTION skip_close() RETURNS trigger LANGUAGE plpgsql AS $$
                 BEGIN IF OLD.namespace='dc03-alt' THEN RETURN NULL; END IF; RETURN NEW; END $$;
@@ -370,6 +407,7 @@ def run(binary, successor=False, audited=False, active_lease=False):
             expect(request(first_port, "/pool/lookup", json.dumps(lookup), auth), (200, b"UNKNOWN"))
             if audited:
                 expect(request(first_port, "/pool/audit", json.dumps(history), auth), (200, b"UNKNOWN"))
+                expect(request(first_port, "/pool/decision-key", json.dumps(by_id), auth), (200, b"UNKNOWN"))
                 expect(request(first_port, "/pool/decision", json.dumps(decision_key), auth), (200, b"UNKNOWN"))
             expect(middle("SELECT receipt_id FROM nd_migration_activation;"), previous["receiptId"])
             with _hold_fixture_lock(middle, gate, "park both old scans during successor retirement") as waiting:
@@ -389,6 +427,8 @@ def run(binary, successor=False, audited=False, active_lease=False):
             expect(charges(third), original_charges)
             if audited:
                 history = dict(bindings, scope=scopes[empty], receipt=original)
+                expect(ok("decision-key", dict(history, commandId=command["commandId"])), decision)
+                expect(ok("decision-key", dict(history, commandId="substituted")), b"NOT_FOUND")
                 expect(ok("audit", history), decision)
                 decision_key = dict(bindings, scope=scopes[empty], command=command)
                 expect(ok("decision", decision_key), decision)

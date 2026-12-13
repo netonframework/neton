@@ -19,7 +19,10 @@ data class ResultPoolMove(
 data class ResultPoolOffer(val move: ResultPoolMove)
 
 @Serializable
-data class ResultPoolScopeSnapshot(val scope: InboxScope, val rows: Long, val digest: String)
+data class ResultPoolScopeSnapshot(
+    val scope: InboxScope, val rows: Long, val digest: String,
+    val auditDigests: Map<String, String> = emptyMap(),
+)
 
 @Serializable
 data class ResultPoolSnapshot(
@@ -404,7 +407,8 @@ class ResultPoolMigration private constructor(
             FROM (${resultScopeCapacity(pooled = true)}) capacity
         """.trimIndent(), scope.params()).single()
         if (!capacity.boolean("fits") || !capacity.boolean("all_bound")) throw MigrationBatchConflict()
-        ResultPoolScopeSnapshot(scope, capacity.long("n"), digest)
+        val audits = PostgresResultOutbox(this, scope).snapshotAudits()
+        ResultPoolScopeSnapshot(scope, capacity.long("n"), digest, audits)
     }
 
     // After opening, receipts may settle or be replaced. Compare live obligations and
@@ -648,7 +652,11 @@ class ResultPoolMigration private constructor(
         val value = plan.snapshot
         val move = canonical(value.offer.move, standby)
         if (move != value.offer.move || value.scopes.map { it.scope } != move.scopes ||
-            value.scopes.any { it.rows !in 0..512 || !inboxHash(it.digest) } ||
+            value.scopes.any { scope ->
+                scope.rows !in 0..512 || !inboxHash(scope.digest) || scope.auditDigests.size > scope.rows ||
+                    scope.auditDigests.any { (id, digest) -> !outboxUuid.matches(id) || !inboxHash(digest) } ||
+                    scope.auditDigests.keys.zipWithNext().any { (a, b) -> a >= b }
+            } ||
             value.chargeIds.size > move.outstandingLimit || value.chargeIds.size.toLong() > plan.totalRows() ||
             value.chargeIds.any { !outboxUuid.matches(it) } ||
             value.chargeIds.zipWithNext().any { (a, b) -> a >= b } || digestPlan(value) != plan) throw MigrationBatchConflict()

@@ -24,14 +24,15 @@ from saga_recovery_capacity import process_log, process_log_path
 from saga_forward_cutover import kill, unread_post
 
 
-def install(sql, typed_commands=False):
+def install(sql, typed_commands=False, *, recovery=True):
     for migration in ("V011__serial_saga_runtime.sql", "V012__serial_saga_evidence_recovery.sql",
                       "V013__serial_saga_migration.sql", "V014__serial_saga_retention.sql",
                       "V015__serial_saga_capacity.sql", "V016__serial_saga_result_conflict.sql",
                       "V017__serial_saga_trace.sql", "V018__serial_saga_dependency_evidence.sql",
                       "V019__serial_saga_timer_dependency_evidence.sql", "V020__serial_saga_drain_result.sql",
                       "V021__serial_saga_scope_capacity.sql"):
-        sql((ROOT / "neton-saga/sql/postgresql" / migration).read_text())
+        if recovery or migration != "V012__serial_saga_evidence_recovery.sql":
+            sql((ROOT / "neton-saga/sql/postgresql" / migration).read_text())
     if typed_commands:
         sql((ROOT / "neton-saga/sql/postgresql/V023__serial_saga_command_kind.sql").read_text())
 
@@ -3054,13 +3055,45 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             """
             before = coordinator(audit_sql), coordinator(archived_sql)
             seen = traffic.copy()
+            # A valid refund proof cannot also belong to a cancel or archive receipt.
+            cancel_wire = json.dumps(dict(sagaId=saga, commandId="cancel-archived", expectedVersion=revision,
+                                          reason="late cancellation"))
+            extra_archive = json.dumps(dict(json.loads(archive_wire), commandId="archive-cross-kind"))
+            coordinator("""
+                CREATE SEQUENCE crossed_receipt_seen;
+                CREATE FUNCTION cross_receipt() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    INSERT INTO ns_serial_saga_recovery_evidence
+                        (receipt_id,saga_id,invocation_id,expected_revision,evidence_id)
+                    SELECT NEW.receipt_id,saga_id,invocation_id,expected_revision,evidence_id
+                    FROM ns_serial_saga_recovery_evidence WHERE evidence_id='proof-01';
+                    IF FOUND THEN PERFORM nextval('crossed_receipt_seen'); END IF;
+                    RETURN NEW;
+                END $$;
+                CREATE CONSTRAINT TRIGGER cross_receipt AFTER INSERT ON nd_management_audit
+                DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION cross_receipt();
+            """)
+            try:
+                for count, (route, payload) in enumerate((("cancel", cancel_wire), ("archive", extra_archive)), 1):
+                    expect(call(route, payload, operator), (503, b"UNKNOWN"))
+                    expect(coordinator("SELECT last_value,is_called FROM crossed_receipt_seen;"), f"{count}|t")
+                    expect(call(route + "-status", payload, operator), (404, b"UNKNOWN"))
+                    expect((coordinator(audit_sql), coordinator(archived_sql)), before)
+                    expect(coordinator("SELECT receipt_id FROM ns_serial_saga_recovery_evidence;"), receipt)
+            finally:
+                coordinator("DROP TRIGGER cross_receipt ON nd_management_audit; DROP FUNCTION cross_receipt();")
+            cancel_reply = call("cancel", cancel_wire, operator)
+            expect(cancel_reply[0], 200)
+            expect(json.loads(cancel_reply[1])["decision"], "CONFLICT")
+            expect(call("cancel-status", cancel_wire, operator), cancel_reply)
+            before = coordinator(audit_sql), coordinator(archived_sql)
             standby, destination = boot(target_uri, target_endpoint)
             expect(call("move-prepare", plan, operator), (200, b"PREPARED"))
             expect(request(destination, "/serial/move-reserve", plan, operator), (200, b"RESERVED"))
             if dynamic_commands:
                 kinds = """SELECT string_agg(command_kind,',' ORDER BY command_kind)
                            FROM ns_serial_saga_command_scope;"""
-                expect(coordinator(kinds), "ARCHIVE,RECOVERY")
+                expect(coordinator(kinds), "ARCHIVE,CANCEL,RECOVERY")
                 expect(call("move-freeze", plan, operator), (409, b"FENCED"))
                 expect(coordinator("SELECT phase,drain_deadline IS NULL FROM ns_serial_saga_cutover;"), "SOURCE|t")
                 target((ROOT / "neton-saga/sql/postgresql/V023__serial_saga_command_kind.sql").read_text())
@@ -3081,6 +3114,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             expect(retired[0], 200)
             expect(call("recover", wire, operator), (409, b"FENCED"))
             expect(call("archive", archive_wire, operator), (409, b"FENCED"))
+            expect(call("cancel-status", cancel_wire, operator), (409, b"FENCED"))
             with _hold_fixture_lock(target, """
                 LOCK TABLE nd_management_audit IN EXCLUSIVE MODE; SELECT pg_backend_pid();
             """.strip(), "archived target audit import") as waiting:
@@ -3104,6 +3138,14 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             expect(call("archive", archive_wire, operator), (200, archived_receipt))
             expect(call("archive-status", racing_archive, operator), refused)
             expect(call("archive-status", changed, operator), decision)
+            target("ALTER TABLE ns_serial_saga_recovery_evidence RENAME TO fixture_missing_evidence;")
+            try:
+                for operation in ("cancel-status", "cancel"):
+                    expect(call(operation, cancel_wire, operator), (503, b"UNKNOWN"))
+            finally:
+                target("ALTER TABLE fixture_missing_evidence RENAME TO ns_serial_saga_recovery_evidence;")
+            expect(call("cancel-status", cancel_wire, operator), cancel_reply)
+            expect(call("cancel", cancel_wire, operator), cancel_reply)
             expect(call("result", json.dumps(capture)), (200, b"DUPLICATE"))
             expect(call("tick"), (200, b"IDLE"))
             recovery_key = json.dumps(dict(plan=json.loads(plan), kind="recover", commandId="refund-recovery"))
@@ -3156,6 +3198,33 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             expect((target(audit_sql), target(archived_sql)), before)
             expect(traffic, seen)
             # Damage only the isolated destination after verifying the intact restore.
+            cancel_key = json.dumps(dict(plan=json.loads(plan), kind="cancel", commandId="cancel-archived"))
+            for route, payload, reply, key in (("cancel", cancel_wire, cancel_reply, cancel_key),
+                                               ("archive", archive_wire, (200, archived_receipt), archive_key)):
+                decision_row = json.loads(reply[1])
+                rid = decision_row["receiptId"]
+                by_id = json.dumps(dict(plan=json.loads(plan), receiptId=rid))
+                audit_reply = (200, f"{rid}|{json.loads(payload)['commandId']}|{decision_row['decision']}".encode())
+                for query in (key, by_id):
+                    expect(call("management-audit", query, operator), audit_reply)
+                target("""
+                    INSERT INTO ns_serial_saga_recovery_evidence
+                        (receipt_id,saga_id,invocation_id,expected_revision,evidence_id)
+                    SELECT CAST(:'rid' AS uuid),saga_id,invocation_id,expected_revision,evidence_id
+                    FROM ns_serial_saga_recovery_evidence WHERE receipt_id=:'original';
+                """, rid=rid, original=receipt)
+                for action in (route + "-status", route):
+                    expect(call(action, payload, operator), (503, b"UNKNOWN"))
+                for query in (key, by_id):
+                    expect(call("management-audit", query, operator), (503, b"UNKNOWN"))
+                expect(call("recover-status", wire, operator), (200, body))
+                expect((target(audit_sql), target(archived_sql)), before)
+                target("DELETE FROM ns_serial_saga_recovery_evidence WHERE receipt_id=:'rid';", rid=rid)
+                for action in (route + "-status", route):
+                    expect(call(action, payload, operator), reply)
+                for query in (key, by_id):
+                    expect(call("management-audit", query, operator), audit_reply)
+            print("DC-31/DC-39 PASS: crossed recovery evidence rejected on audit, migration replay and original-key lookup")
             recovery_lookup = json.dumps(dict(plan=json.loads(plan), receiptId=receipt))
             target("""
                 CREATE TABLE saved_registry AS SELECT * FROM ns_serial_saga_command_scope
@@ -3203,6 +3272,17 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
 
 
 def native(binary):
+    with database("coordinator", fixed_name="neton_serial_saga_test") as (uri, sql):
+        install(sql, typed_commands=True, recovery=False)
+        expect(sql("SELECT to_regclass('ns_serial_saga_recovery_evidence') IS NULL;"), "t")
+        case = "cancellationAndLateResultFenceWorkerAndReverseOnlyAfterProof"
+        legacy = subprocess.run([str(binary), "--ktest_filter=*SerialSagaPostgresTest." + case, "--ktest_logger=GTEST"],
+                                env=dict(os.environ, NETON_SERIAL_SAGA_TEST_DB=uri), capture_output=True, text=True)
+        print(legacy.stdout, end="")
+        if legacy.returncode:
+            print(legacy.stderr, file=sys.stderr, end="")
+        legacy.check_returncode()
+        expect("[  PASSED  ] 1 tests." in legacy.stdout.splitlines(), True)
     with ExitStack() as stack:
         uri, source = stack.enter_context(database("coordinator", fixed_name="neton_serial_saga_test"))
         _, target = stack.enter_context(database("coordinator", fixed_name="neton_serial_saga_test_target"))

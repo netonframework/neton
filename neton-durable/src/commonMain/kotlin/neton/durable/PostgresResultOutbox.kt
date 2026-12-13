@@ -454,10 +454,60 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
         return result
     }
 
-    // Only lock the canonical receipt during settlement, never across the external proof read.
-    private suspend fun DbContext.recoveryRow(receiptId: String, lock: Boolean, optionalAudit: Boolean = false): Row? = fetchAll("""
+    // The immutable inbound scope snapshot pins only decisions already made before
+    // cutover. New decisions on this writer remain legal and join the next snapshot.
+    private val inboundScope = """
+        FROM nd_result_pool_move_scope s JOIN nd_result_pool_move m USING (resource_id)
+        CROSS JOIN LATERAL jsonb_array_elements(m.snapshot->'scopes') AS x(doc)
+        WHERE $inboxWhere AND m.standby AND doc->'scope'->>'namespace'=s.namespace
+          AND doc->'scope'->>'tenant'=s.tenant AND doc->'scope'->>'source'=s.source_id
+          AND doc->'scope'->>'target'=s.target_id
+    """
+
+    internal suspend fun snapshotAudits(): Map<String, String> {
+        check(db.inTransaction())
+        val current = linkedMapOf<String, String>()
+        val installed = db.fetchAll("""
+            SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('public.nd_async_result_outbox')
+                AND attname='recovery_audit' AND NOT attisdropped
+        """.trimIndent()).isNotEmpty()
+        if (installed) {
+            var after = ""
+            while (true) {
+                val rows = db.fetchAll("""
+                    ${recoveryProjection(lock = false, optionalAudit = false)}
+                      AND q.recovery_audit IS NOT NULL AND (:after='' OR q.receipt_id>CAST(NULLIF(:after,'') AS uuid))
+                    ORDER BY q.receipt_id LIMIT 8
+                """.trimIndent(), args + ("after" to after))
+                for (row in rows) {
+                    try {
+                        if (row.stringOrNull("message_id") == null || row.checkedAudit() == null) throw MigrationBatchConflict()
+                    } catch (_: InboxUnavailable) {
+                        throw MigrationBatchConflict()
+                    }
+                    after = row.string("id")
+                    current[after] = row.string("audit_digest")
+                }
+                if (current.size > 512) throw MigrationBatchConflict()
+                if (rows.size < 8) break
+            }
+        }
+        val inherited = db.fetchAll("""
+            SELECT d.key AS id,d.value AS digest
+            FROM (SELECT doc->'auditDigests' AS pins $inboundScope) original
+            CROSS JOIN LATERAL jsonb_each_text(original.pins) d
+        """.trimIndent(), args)
+        if (inherited.any { current[it.string("id")] != it.string("digest") }) throw MigrationBatchConflict()
+        return current
+    }
+
+    private fun recoveryProjection(lock: Boolean, optionalAudit: Boolean) = """
         SELECT q.receipt_id::text AS id,q.state,q.attempts,q.last_failure,q.wire,q.send_until,
             ${if (optionalAudit) "to_jsonb(q)->>'recovery_audit'" else "q.recovery_audit::text"} AS recovery_audit,
+            CASE WHEN to_jsonb(q)->>'recovery_audit' IS NOT NULL THEN
+                encode(sha256(convert_to(jsonb_build_array('neton-result-audit-v1',q.receipt_id,q.wire,
+                    q.send_until,q.attempts,to_jsonb(q)->'recovery_audit')::text,'UTF8')),'hex')
+            END AS audit_digest,
             q.next_attempt_at::text AS scheduled,i.message_id,i.invocation_id,i.digest,i.result,i.rejection,
             to_jsonb(i)->>'receiver_trace_id' AS receiver_trace_id,
             to_jsonb(i)->>'receiver_parent_span_id' AS receiver_parent_span_id,
@@ -470,9 +520,20 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
             ${if (lock) "FOR SHARE OF r" else ""}
         ) i ON true
         WHERE q.namespace=:ns AND q.tenant=:tenant AND q.source_id=:src AND q.target_id=:dst
+    """.trimIndent()
+
+    // Only lock the canonical receipt during settlement, never across the external proof read.
+    private suspend fun DbContext.recoveryRow(receiptId: String, lock: Boolean, optionalAudit: Boolean = false): Row? = fetchAll("""
+        ${recoveryProjection(lock, optionalAudit)}
           AND q.receipt_id=CAST(:id AS uuid)
         ${if (lock) "FOR UPDATE OF q" else ""}
     """.trimIndent(), args + ("id" to receiptId)).singleOrNull().also { row ->
+        if (fetchAll("SELECT 1 WHERE to_regclass('public.nd_result_pool_move') IS NOT NULL").isNotEmpty()) {
+            val pin = fetchAll("""
+                SELECT doc->'auditDigests'->>CAST(:id AS text) AS digest $inboundScope
+            """.trimIndent(), args + ("id" to receiptId)).singleOrNull()?.stringOrNull("digest")
+            if (pin != null && pin != row?.stringOrNull("audit_digest")) throw InboxUnavailable()
+        }
         if (row != null) {
             if (row.stringOrNull("message_id") == null) throw InboxUnavailable()
         } else if (fetchAll("""

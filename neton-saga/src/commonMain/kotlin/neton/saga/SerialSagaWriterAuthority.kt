@@ -5,6 +5,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonPrimitive
 import neton.database.api.DbContext
+import neton.durable.CommandEvidenceUnavailable
 import neton.durable.CommandReceipt
 import neton.durable.limitDurableMaintenanceWaits
 
@@ -257,6 +258,17 @@ internal class SerialSagaWriterDb(
         val typed = registered && hasCommandKind()
         if (registered) registerSerialCommand(scope, checkNotNull(commandScope), checkNotNull(kind), typed)
         val result = block()
+        // A receipt can own recovery evidence only in the recovery domain. Check
+        // after deferred audits, including exact-key replays and read-only lookups.
+        if (result is CommandReceipt && (kind == SerialCommandKind.CANCEL || kind == SerialCommandKind.ARCHIVE)) {
+            // A local cancellation need not enable V012. A migrated history must prove its evidence.
+            val evidence = fetchAll("SELECT to_regclass('ns_serial_saga_recovery_evidence') IS NOT NULL AS present")
+                .single().boolean("present")
+            if (!evidence && (!installed || !localWithoutRecovery(scope))) throw CommandEvidenceUnavailable()
+            if (evidence && fetchAll("""
+                SELECT 1 FROM ns_serial_saga_recovery_evidence WHERE receipt_id=CAST(:receipt AS uuid)
+            """.trimIndent(), mapOf("receipt" to result.receiptId)).isNotEmpty()) throw CommandEvidenceUnavailable()
+        }
         verifyBeforeCommit?.invoke(this, result as CommandReceipt?)
         if (registered) {
             // Audit triggers run in this transaction and can invalidate the migration index.

@@ -386,6 +386,24 @@ class CompensationStore(private val db: DbContext) {
         } else {
             execute("INSERT INTO $table SELECT * FROM $rows", mapOf("payload" to payload))
         }
+        verifyHistory(table, id, payload)
+    }
+
+    internal suspend fun verifyMember(member: FrozenCompensation, retired: Boolean) {
+        check(db.inTransaction())
+        check(db.fetchAll("""
+            SELECT 1 FROM ns_compensation WHERE id=:id AND max_attempts=:budget AND generation=:gen
+              AND state=:state AND retired=:retired AND lease_until IS NULL
+              AND next_attempt_at=CAST(:due AS timestamptz)
+        """.trimIndent(), mapOf("id" to member.id, "budget" to member.budget, "gen" to member.generation,
+            "state" to member.state, "retired" to retired, "due" to member.dueAt)).size == 1)
+        db.verifyHistory("ns_compensation_audit", member.id, member.audit)
+        db.verifyHistory("ns_compensation_recovery", member.id, member.recovery)
+    }
+
+    private suspend fun DbContext.verifyHistory(table: String, id: String, payload: String) {
+        val key = mapOf("id" to id, "payload" to payload)
+        val rows = "jsonb_populate_recordset(NULL::$table, CAST(:payload AS jsonb))"
         // Normalize timestamps using the destination's column types. Pre-V009 rows have no outcome.
         val expected = if (table == "ns_compensation_recovery")
             "to_jsonb(r) || jsonb_build_object('outcome',coalesce(r.outcome,'RESUMED'))" else "to_jsonb(r)"

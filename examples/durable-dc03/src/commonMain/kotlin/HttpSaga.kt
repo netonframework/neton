@@ -438,7 +438,7 @@ internal class HttpSaga(private val db: DbContext, private val role: String, pri
     suspend fun activate(saga: String, plan: String, local: String, source: String, sourceUrl: String, control: String): String? {
         val pinned = SagaHandoffPlan(saga, plan, source, local)
         if (group?.accepts(pinned) == false) return null
-        return handoff.activate(pinned, trustedRetirement = {
+        return handoff.activateVerified(pinned, trustedRetirement = {
             val response = try {
                 client.request(HttpClientRequest(HttpClientMethod.Post, "$sourceUrl/saga/retirement",
                     HttpHeaders.of("Authorization" to control), HttpClientBody.Json(saga)))
@@ -451,6 +451,23 @@ internal class HttpSaga(private val db: DbContext, private val role: String, pri
                 (snapshot.start?.flowVersion ?: 1) in handlerVersions &&
                 (snapshot.start?.let { starts.accepts(it, saga, "checkout") } ?: true) &&
                 snapshot.group == group?.config && (group?.activateParticipants(pinned) ?: true)
+        }, verifyInstalled = { snapshot ->
+            val advanced = fetchAll("""
+                SELECT 1 FROM jsonb_populate_recordset(NULL::saga_late_result, CAST(:data AS jsonb)) WHERE NOT consumed
+            """.trimIndent(), mapOf("data" to snapshot.lateResults)).isNotEmpty()
+            val row = fetchAll("SELECT version,state,cancel_requested FROM saga_state WHERE id=:id",
+                mapOf("id" to saga)).single()
+            check(row.int("version") == snapshot.version + (if (advanced) 1 else 0))
+            check(row.string("state") == (if (advanced) "COMPENSATED" else snapshot.state))
+            check(row.boolean("cancel_requested") == snapshot.cancelRequested)
+            check(starts.snapshotBinding(saga) == snapshot.start)
+            CheckoutSnapshotRows.OUTBOX.verify(this, saga, snapshot.outbox)
+            CheckoutSnapshotRows.INBOX.verify(this, saga, snapshot.inbox)
+            CheckoutSnapshotRows.TIMER_OWNERS.verify(this, saga, snapshot.timerOwners)
+            CheckoutSnapshotRows.TIMERS.verify(this, saga, snapshot.timers)
+            CheckoutSnapshotRows.PROBES.verify(this, saga, snapshot.probes)
+            CheckoutSnapshotRows.LATE_RESULTS.verify(this, saga, snapshot.lateResults)
+            CheckoutCancellationSnapshot.verify(this, saga, snapshot.cancellationAudit)
         }) { snapshot ->
             val key = mapOf("id" to saga)
             check(execute("INSERT INTO saga_state(id,state,version,cancel_requested) VALUES(:id,:state,:version,:cancel)",

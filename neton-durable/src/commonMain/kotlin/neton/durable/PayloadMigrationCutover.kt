@@ -71,9 +71,7 @@ class PayloadMigrationCutover(
     suspend fun activateOwned(authority: MigrationAuthority, targetTenant: String,
         install: suspend DbContext.(List<MigrationOwnedPayload>) -> Unit): MigrationActivationReceipt =
         activate(authority, ownerProfileDigest(targetTenant)) {
-            with(target) {
-                publishPayloadOwners(authority, member.plan.sourceResource, sourceTenant, targetTenant, member.manifestDigest, install)
-            }
+            publishVerifiedOwners(authority, targetTenant, false, install)
         }
 
     /**
@@ -113,11 +111,50 @@ class PayloadMigrationCutover(
                 retirement.takeIf { verifyExternalWriteIsolation(member, sourceTenant) }
             }
         }, barrier) {
-            with(target) {
-                publishClosedExternalPayloadOwners(authority, member.plan.sourceResource, sourceTenant,
-                    targetTenant, member.manifestDigest, install)
-            }
+            publishVerifiedOwners(authority, targetTenant, true, install)
         }
+    }
+
+    private suspend fun DbContext.publishVerifiedOwners(authority: MigrationAuthority, tenant: String, external: Boolean,
+        install: suspend DbContext.(List<MigrationOwnedPayload>) -> Unit) {
+        var locked = emptyList<String>()
+        val installAndLock: suspend DbContext.(List<MigrationOwnedPayload>) -> Unit = { owners ->
+            // Keep application owner -> payload lock order. MigrationBatches rechecks its
+            // canonical pending manifest after this callback, with these locks still held.
+            install(owners)
+            locked = ownerSnapshot(tenant, published = false)
+            if (locked.size != owners.size) throw MigrationBatchConflict()
+        }
+        with(target) {
+            if (external) publishClosedExternalPayloadOwners(authority, member.plan.sourceResource, sourceTenant,
+                tenant, member.manifestDigest, installAndLock)
+            else publishPayloadOwners(authority, member.plan.sourceResource, sourceTenant,
+                tenant, member.manifestDigest, installAndLock)
+        }
+        // Promotion, owner insertion and pin removal can themselves fire deferred writes.
+        execute("SET CONSTRAINTS ALL IMMEDIATE")
+        if (ownerSnapshot(tenant, published = true) != locked) throw MigrationBatchConflict()
+    }
+
+    private suspend fun DbContext.ownerSnapshot(tenant: String, published: Boolean): List<String> {
+        val expectedOwner = if (published) "p.target_owner" else "'neton-migration:'||b.receipt_id::text"
+        val rows = fetchAll("""
+            SELECT jsonb_build_array(to_jsonb(b),to_jsonb(p),extract(epoch FROM o.retain_until))::text AS binding,
+                (p.tenant=:tenant AND o.state=:state AND o.migration_owner_pending=:pending
+                 AND o.migration_bound_owner=p.target_owner AND o.digest=p.digest AND o.upload_phase='SETTLED'
+                 AND NOT o.cleanup_final AND to_jsonb(o)->>'integrity_problem' IS NULL
+                 AND EXISTS (SELECT FROM nd_payload_ref r WHERE (r.tenant,r.object_key)=(o.tenant,o.object_key)
+                     AND r.owner=$expectedOwner)
+                 AND NOT EXISTS (SELECT FROM nd_payload_ref r WHERE (r.tenant,r.object_key)=(o.tenant,o.object_key)
+                     AND r.owner<>$expectedOwner)) IS TRUE AS valid
+            FROM nd_migration_batch b JOIN nd_migration_batch_payload p USING (resource_id,migration_id,batch_id)
+            JOIN nd_payload o USING (tenant,object_key)
+            WHERE b.resource_id=:resource AND b.migration_id=:migration
+            ORDER BY o.object_key LIMIT 101 FOR UPDATE OF b,p,o
+        """.trimIndent(), mapOf("resource" to member.plan.targetResource, "migration" to member.plan.migration,
+            "tenant" to tenant, "state" to if (published) "LIVE" else "STAGED", "pending" to !published))
+        if (rows.size !in 1..100 || rows.any { !it.boolean("valid") }) throw MigrationBatchConflict()
+        return rows.map { it.string("binding") }
     }
 
     private suspend fun activate(authority: MigrationAuthority, profile: String,

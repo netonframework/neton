@@ -578,14 +578,57 @@ def run_owned(binary):
         expect(target_exists(target_key), True)
         expect(lookup("owner-a"), (503, b"UNKNOWN"))
 
+        # Both faults run after the last pending-manifest check. The sequence is
+        # nontransactional so a refused request alone cannot satisfy the regression.
+        target_sql("""
+            CREATE SEQUENCE fixture_publication_fault;
+            CREATE FUNCTION fixture_drift_on_publish() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                IF nextval('fixture_publication_fault')=1 THEN
+                    UPDATE nd_payload SET retain_until=retain_until+interval '1 second'
+                    WHERE (tenant,object_key)=(NEW.tenant,NEW.object_key);
+                ELSE
+                    INSERT INTO nd_payload_ref(tenant,object_key,owner)
+                    SELECT NEW.tenant,NEW.object_key,'neton-migration:'||b.receipt_id::text
+                    FROM nd_migration_batch b JOIN nd_migration_batch_payload p USING(resource_id,migration_id,batch_id)
+                    WHERE (p.tenant,p.object_key)=(NEW.tenant,NEW.object_key);
+                END IF;
+                IF NOT FOUND THEN RAISE EXCEPTION 'missing owner publication'; END IF;
+                RETURN NULL;
+            END $$;
+            CREATE CONSTRAINT TRIGGER fixture_drift_on_publish AFTER INSERT ON nd_payload_ref
+                DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.owner='owner-a')
+                EXECUTE FUNCTION fixture_drift_on_publish();
+        """)
+        for fault in (1, 2):
+            expect(call(endpoint("activate"), wire), (409, b"REFUSED"))
+            expect(target_sql("SELECT last_value,is_called FROM fixture_publication_fault;"), f"{fault}|t")
+            expect(witness(), f"{fault + 1}|t")
+            pending()
+            expect(target_sql("""
+                SELECT manifest_version,verified_version,verified_digest,cursor_pos FROM nd_migration_control;
+            """), f"1|1|{manifest}|1")
+            expect(target_sql("SELECT extract(epoch FROM retain_until)::text FROM nd_payload WHERE object_key=:'key';",
+                              key=target_key), retention)
+            expect(call("external-payload/collect-key", target_key), (409, b"REFUSED"))
+            expect(target_exists(target_key), True)
+        target_sql("DROP TRIGGER fixture_drift_on_publish ON nd_payload_ref; "
+                   "DROP FUNCTION fixture_drift_on_publish(); DROP SEQUENCE fixture_publication_fault;")
+        kill(proc)
+        proc, port = service()
+        pending()
+        expect(json.loads(ok("external-payload/copy", f"owned-copy|owner-a|{copy}")), copied)
+        expect(ok(endpoint("profile"), wire), manifest)
+        expect(decisions, [False, True, True, True])
+
         with unread_post(port, "/" + endpoint("activate"), wire, token):
             committed = wait_for(lambda: target_sql("SELECT receipt_id FROM nd_migration_activation;"),
                                  bool, "owned activation committed before HTTP response is discarded")
             expect(target_state(), "LIVE|SETTLED|f|owner-a|owner-a")
             expect(target_sql("SELECT owner,object_key FROM fixture_installed_payload_owner;"), f"owner-a|{target_key}")
-            expect(witness(), "2|t")
+            expect(witness(), "4|t")
             kill(proc)
-        expect(decisions, [False, True, True])
+        expect(decisions, [False, True, True, True, True])
 
         verify_original = verify_store
         verify_store = None
@@ -599,10 +642,12 @@ def run_owned(binary):
             stop(proc)
         config["AUTHORITY_GROUP"] = profile
         proc, port = service()
+        expect(call(endpoint("activate"), "owned|controller|" + placeholder), (409, b"REFUSED"))
         expect(ok(endpoint("activate"), wire), committed)
         expect(ok(endpoint("activate-rollback"), wire), committed)  # would fail if install ran again
-        expect(witness(), "2|t")
-        expect(decisions, [False, True, True])
+        expect(witness(), "4|t")
+        expect(decisions, [False, True, True, True, True])
+        print("DC-47/DC-51 owner publication PASS: deferred retention and pin drift roll back; original plan recovers")
         receipt = json.loads(ok(endpoint("activation"), wire))
         expect(receipt["receiptId"], committed)
         expect(receipt["retirementId"], retirement)

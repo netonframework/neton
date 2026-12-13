@@ -253,6 +253,40 @@ def run(binary, mode):
         target_proc, target = coordinator(target_uri, target_control)
         expect(call("cancel", cancellation, operator, target), (409, b"ID_CONFLICT"))
         expect(call("cancel-status", cancellation, operator, target), (404, b"UNKNOWN"))
+        # The sequence survives rollback and proves the deferred mutation actually ran.
+        target_sql("CREATE SEQUENCE activation_fault;")
+        for ordinal, mutation in enumerate((
+            "UPDATE ns_saga_snapshot SET activation_id=gen_random_uuid()",
+            "DELETE FROM ns_saga_compensation_member",
+            "UPDATE ns_compensation SET max_attempts=max_attempts+1",
+            "DELETE FROM saga_cancel_receipt",
+            "UPDATE saga_late_result SET consumed=false",
+            "UPDATE saga_state SET version=version+1",
+            "DELETE FROM nd_timer",
+            "DELETE FROM saga_queue",
+        ), 1):
+            target_sql(f"""
+                CREATE FUNCTION corrupt_activation() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    {mutation};
+                    IF NOT FOUND THEN RAISE EXCEPTION 'missing activation row'; END IF;
+                    PERFORM nextval('activation_fault');
+                    RETURN NULL;
+                END $$;
+                CREATE CONSTRAINT TRIGGER corrupt_activation AFTER INSERT ON ns_saga_snapshot
+                DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION corrupt_activation();
+            """)
+            try:
+                expect(call("activate", f"{saga}|plan-001", operator, target)[0], 500)
+                expect(target_sql("SELECT last_value FROM activation_fault WHERE is_called;"), str(ordinal))
+                for table in ("ns_saga_snapshot", "ns_saga_compensation_member", "ns_compensation",
+                              "saga_state", "saga_cancel_receipt", "nd_management_command", "nd_management_audit",
+                              "saga_queue", "saga_late_result", "ns_saga_start", "nd_timer", "nd_dc03_inbox"):
+                    expect(target_sql(f"SELECT count(*) FROM {table};"), "0")
+                expect(call("cancel-status", cancellation, operator), (200, cancel_receipt))
+            finally:
+                target_sql("DROP TRIGGER corrupt_activation ON ns_saga_snapshot; DROP FUNCTION corrupt_activation();")
+        print("Whole Saga deferred activation PASS: receipt, members, checkpoint, audit and late RESULT rollback")
         status, activation = call("activate", f"{saga}|plan-001", operator, target)
         expect(status, 200)
         expect(call("activate", f"{saga}|plan-001", operator, target), (200, activation))

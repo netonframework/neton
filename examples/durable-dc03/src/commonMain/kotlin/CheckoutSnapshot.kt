@@ -18,12 +18,26 @@ internal enum class CheckoutSnapshotRows(private val table: String, private val 
         AND message_id=invocation_id||':result'
     """.trimIndent()),
     TIMER_OWNERS("nd_timer_owner", "scope='checkout-reconcile' AND slot IN (:id||':reserve',:id||':charge')"),
+    TIMERS("nd_timer", "scope='checkout-reconcile' AND slot IN (:id||':reserve',:id||':charge')"),
     PROBES("saga_probe", "saga_id=:id"),
     LATE_RESULTS("saga_late_result", "saga_id=:id");
 
     suspend fun read(db: DbContext, id: String): String =
         db.fetchAll("SELECT COALESCE(jsonb_agg(to_jsonb(t) ORDER BY to_jsonb(t)), '[]')::text AS data FROM $table t WHERE $scope",
             mapOf("id" to id)).single().string("data")
+
+    suspend fun verify(db: DbContext, id: String, data: String) {
+        // Compare typed rows, not source timestamp formatting or row order.
+        val expected = if (this == LATE_RESULTS) "to_jsonb(r)||jsonb_build_object('consumed',true)" else "to_jsonb(r)"
+        check(db.fetchAll("""
+            WITH expected AS (
+                SELECT $expected FROM jsonb_populate_recordset(NULL::$table,CAST(:data AS jsonb)) r
+            ), actual AS (SELECT to_jsonb(t) FROM $table t WHERE $scope)
+            (SELECT * FROM expected EXCEPT ALL SELECT * FROM actual)
+            UNION ALL (SELECT * FROM actual EXCEPT ALL SELECT * FROM expected)
+            LIMIT 1
+        """.trimIndent(), mapOf("id" to id, "data" to data)).isEmpty()) { "Checkout relation changed during activation: $table" }
+    }
 
     suspend fun restore(db: DbContext, id: String, data: String) {
         val rows = "jsonb_populate_recordset(NULL::$table,CAST(:data AS jsonb))"

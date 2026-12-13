@@ -167,7 +167,8 @@ class SerialSagaArchive internal constructor(private val db: DbContext, private 
     suspend fun findArchive(command: SerialSagaArchiveCommand, actor: String,
         authorize: suspend () -> Boolean): CommandReceipt? {
         val (domain, fingerprint) = binding(command, actor, authorize)
-        return DurableCommands(SerialSagaWriterDb(db, scope, writerEpoch, receiptRead = true, runtime = runtime), domain)
+        return DurableCommands(SerialSagaWriterDb(db, scope, writerEpoch, kind = SerialCommandKind.ARCHIVE,
+            receiptRead = true, runtime = runtime), domain)
             .lookup(actor, command.commandId, fingerprint, authorize)
     }
 

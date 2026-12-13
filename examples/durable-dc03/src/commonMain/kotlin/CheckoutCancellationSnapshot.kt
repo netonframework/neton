@@ -21,7 +21,7 @@ internal object CheckoutCancellationSnapshot {
                    COALESCE(bool_and(t.valid IS TRUE),true) AS complete
             FROM (
                 SELECT c.command_id,c.digest,c.receipt_id,c.outcome,a.decided_at,
-                       c.scope=:scope AND c.actor=:actor AND a.outcome=c.outcome AS valid
+                       c.scope=:scope AND c.actor=:actor AND a.outcome=c.outcome AND isfinite(a.decided_at) AS valid
                 FROM saga_cancel_receipt b JOIN nd_management_command c USING(receipt_id)
                 LEFT JOIN nd_management_audit a USING(receipt_id)
                 WHERE b.saga_id=:saga
@@ -58,6 +58,19 @@ internal object CheckoutCancellationSnapshot {
             SELECT (SELECT count(*) FROM rows)=(SELECT count(*) FROM linked) AS complete
         """.trimIndent(), params).single()
         check(result.boolean("complete"))
+    }
+
+    suspend fun verify(db: DbContext, saga: String, data: String) {
+        val actual = read(db, saga)
+        check(db.fetchAll("""
+            WITH expected AS (SELECT * FROM jsonb_to_recordset(CAST(:data AS jsonb)) AS r(
+                command_id text,digest text,receipt_id uuid,outcome text,decided_at timestamptz)),
+            installed AS (SELECT * FROM jsonb_to_recordset(CAST(:actual AS jsonb)) AS r(
+                command_id text,digest text,receipt_id uuid,outcome text,decided_at timestamptz))
+            (SELECT * FROM expected EXCEPT ALL SELECT * FROM installed)
+            UNION ALL (SELECT * FROM installed EXCEPT ALL SELECT * FROM expected)
+            LIMIT 1
+        """.trimIndent(), mapOf("data" to data, "actual" to actual)).isEmpty())
     }
 
     private val identity = mapOf("scope" to SCOPE, "actor" to ACTOR)
