@@ -10,7 +10,7 @@ kotlin {
         val platform = target.name.replaceFirstChar { it.uppercaseChar() }
         // Compile the entry and its generated facade in the same target compilation.
         target.compilations.getByName("main").defaultSourceSet.kotlin.srcDir("src/nativeApp/kotlin")
-        project.dependencies.add("ksp$platform", project(":neton-ksp"))
+        project.dependencies { add("ksp$platform", project(":neton-ksp")) }
         target.binaries.executable {
             entryPoint = "sample.main"
             val lib = project(":neton-core").file("build/nativeInterop/${target.name}")
