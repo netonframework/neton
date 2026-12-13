@@ -23,7 +23,8 @@ from saga_recovery_capacity import process_log
 def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callback=False, cancel=False, gate_timeout=False,
         settle_wait=False, pending_reserve=False, send_cutoff=False, client_timeout=False, reserved_sink=False,
         compete=False, corrupt=None, proof_mode=False, mixed=False, preflight=False, inbox_stop=None, catch_full=False,
-        late_proof=None, inbox_fault=None):
+        late_proof=None, inbox_fault=None, pooled_sweep=False):
+    assert not pooled_sweep or (reserved_sink and not expired and not exhaust and not migrate)
     assert inbox_fault is None or (reserved_sink and inbox_fault in ("claim", "success", "reject"))
     assert late_proof is None or (late_proof in ("pending", "leased") and proof_mode and reserved_sink)
     assert not catch_full or (capacity in (256, 4096) and not callback and not reserved_sink)
@@ -63,14 +64,15 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
             receiver_sql(invalid_schema)
         if proof_mode:
             receiver_sql(audit_schema)
-        if late_proof:
+        if late_proof or pooled_sweep:
             for migration in ("V057__async_result_outstanding_pool.sql", "V075__result_pool_checked_release.sql"):
                 receiver_sql((ROOT / "neton-durable/sql/postgresql" / migration).read_text())
             receiver_sql("""
                 INSERT INTO nd_async_result_pool VALUES ('outcomes',1);
                 INSERT INTO nd_async_result_pool_member VALUES ('dc03','local','orders','ledger','outcomes');
             """)
-            receiver_sql("INSERT INTO receipt_gate VALUES (3);")
+            if late_proof:
+                receiver_sql("INSERT INTO receipt_gate VALUES (3);")
         token, push_token, status_token = (secrets.token_hex(32) for _ in range(3))
         def boot_sender():
             with patch.dict("os.environ", {
@@ -233,7 +235,7 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                 "DC03_RESULT_RETRY_GATE": "1" if late_proof else "0",
                 "DC03_INBOX_CANCEL_FIXTURE": "1" if pause_effect else "0",
                 "DC03_ASYNC_RESERVE_RESULT": "1" if reserved_sink and not legacy_sink else "0",
-            } | ({"DC03_ASYNC_RESULT_POOL": "outcomes"} if late_proof else {}) |
+            } | ({"DC03_ASYNC_RESULT_POOL": "outcomes"} if late_proof or pooled_sweep else {}) |
                 ({"DC03_RESULT_HTTP_TIMEOUT_MS": "1000"} if client_timeout else {}) |
                 ({"DC03_ASYNC_RESULT_PROOF_URL": f"http://127.0.0.1:{relay.server_port}/proof",
                   "DC03_RESULT_POLICY_TOKEN": policy_token} if proof_mode else {}) |
@@ -1362,8 +1364,49 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
         receiver.wait(timeout=5)
         wake.set()
         receiver_sql("UPDATE nd_async_result_outbox SET lease_until=clock_timestamp()-interval '1 second';")
-        if expired:
-            receiver_sql("UPDATE nd_async_result_outbox SET send_until=1;")
+        if expired or pooled_sweep:
+            if pooled_sweep:
+                charges = "SELECT receipt_id,pool_id FROM nd_async_result_pool_charge;"
+                expect(receiver_sql(charges), f"{receipt}|outcomes")
+                receiver_sql("UPDATE nd_async_result_outbox SET attempts=8;")
+            else:
+                receiver_sql("UPDATE nd_async_result_outbox SET send_until=1;")
+            snapshot = "SELECT to_jsonb(o) FROM nd_async_result_outbox o FOR UPDATE;"
+            before = receiver_sql(snapshot)
+            receiver_sql("""
+                CREATE SEQUENCE sweep_witness;
+                CREATE FUNCTION damage_sweep() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    PERFORM nextval('sweep_witness');
+                    IF TG_ARGV[0]='skip' THEN RETURN NULL;
+                    ELSIF TG_ARGV[0]='confirm' THEN
+                        NEW.state := 'CONFIRMED';
+                        NEW.last_failure := NULL;
+                    ELSE
+                        NEW.wire := NEW.wire || ' ';
+                    END IF;
+                    RETURN NEW;
+                END $$;
+            """)
+            for fault in ("skip", "confirm", "wire"):
+                receiver_sql("""
+                    ALTER SEQUENCE sweep_witness RESTART;
+                    CREATE TRIGGER damaged_sweep BEFORE UPDATE ON nd_async_result_outbox
+                    FOR EACH ROW WHEN (NEW.state='NEEDS_ATTENTION')
+                    EXECUTE FUNCTION damage_sweep(:'fault');
+                """, fault=fault)
+                broken, _ = boot()
+                wait_for(lambda: receiver_sql("SELECT is_called FROM sweep_witness;"),
+                         lambda value: value == "t", f"expired RESULT reached {fault} trigger")
+                wait_for(lambda: "ASYNC_RESULT_WORKER_ATTENTION" in process_log(broken.pid), bool,
+                         f"expired RESULT {fault} alarm")
+                stop(broken)
+                expect(receiver_sql(snapshot), before)
+                if pooled_sweep:
+                    expect(receiver_sql(charges), f"{receipt}|outcomes")
+                expect(len(wires), 1)
+                receiver_sql("DROP TRIGGER damaged_sweep ON nd_async_result_outbox;")
+            print("DC-05/DC-23 RESULT sweep PASS: skipped update, false confirmation and wire drift rolled back")
         if migrate:
             receiver_sql("UPDATE nd_async_result_outbox SET last_failure='UNCONFIRMED';")
             if reserved_sink:
@@ -1436,11 +1479,12 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
             restarted_process, restarted = boot(target_db)
         else:
             restarted_process, restarted = boot()
-        if not expired:
+        if not expired and not pooled_sweep:
             expect(next_wire(), original)
-        if exhaust or expired:
+        if exhaust or expired or pooled_sweep:
             attempts = 1 if expired else 8
-            for _ in range(3, attempts + 1):
+            wire_count = 1 if pooled_sweep else attempts
+            for _ in range(3, wire_count + 1):
                 expect(next_wire(), original)
             wait_for(lambda: receiver_sql("SELECT state,attempts,lease_token IS NULL,lease_until IS NULL "
                                           "FROM nd_async_result_outbox;"),
@@ -1469,9 +1513,12 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
             expect_summary(restarted, attention=1)
             expect(receiver_sql("SELECT balance,applies FROM ledger;"), "7|1")
             expect(sender_sql("SELECT receipt_id,state FROM nd_remote_result;"), f"{receipt}|SUCCEEDED")
-            expect(len(wires), attempts)
+            expect(len(wires), wire_count)
             expect(process_log(after_restart.pid).count(alarm), 0)
-            if expired:
+            if pooled_sweep:
+                expect(receiver_sql(charges), f"{receipt}|outcomes")
+                print("DC-18 RESULT sweep PASS: exhausted receipt retains its exact pool charge across restart")
+            elif expired:
                 print("Automatic RESULT deadline PASS: expired lease is reported once without sending again")
             else:
                 print("Automatic RESULT retry bound PASS: mismatched HTTP ACKs never confirm, exact replay exhausts durably")
@@ -1562,6 +1609,7 @@ if __name__ == "__main__":
     run(binary, exhaust=True)
     run(binary, exhaust=True, client_timeout=True)
     run(binary, expired=True)
+    run(binary, reserved_sink=True, pooled_sweep=True)
     run(binary, capacity=256)
     run(binary, capacity=4096)
     run(binary, capacity=256, catch_full=True)

@@ -458,6 +458,42 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
 
     private class SettlementExpired : RuntimeException()
 
+    private suspend fun DbContext.sweepExhausted(): Int {
+        // Keep the locked projection independent of UPDATE triggers. A false confirmation
+        // would release a pooled reservation without evidence from the sender.
+        val fingerprint = """encode(sha256(convert_to((to_jsonb(o) - 'state' - 'lease_token'
+            - 'lease_until' - 'last_failure')::text,'UTF8')),'hex')"""
+        val selected = fetchAll("""
+            WITH exhausted AS MATERIALIZED (
+                SELECT receipt_id,$fingerprint AS fingerprint,
+                    CASE WHEN send_until<=extract(epoch FROM statement_timestamp()) THEN 'DEADLINE_ELAPSED'
+                         ELSE 'ATTEMPTS_EXHAUSTED' END AS failure
+                FROM nd_async_result_outbox o WHERE $inboxWhere
+                  AND (state='PENDING' OR (state='LEASED' AND lease_until<=statement_timestamp()))
+                  AND (attempts>=8 OR send_until<=extract(epoch FROM statement_timestamp()))
+                ORDER BY next_attempt_at,receipt_id LIMIT 32 FOR UPDATE SKIP LOCKED
+            ), changed AS (
+                UPDATE nd_async_result_outbox o SET state='NEEDS_ATTENTION',lease_token=NULL,
+                    lease_until=NULL,last_failure=e.failure
+                FROM exhausted e WHERE o.receipt_id=e.receipt_id RETURNING o.receipt_id
+            )
+            SELECT e.receipt_id::text AS id,e.fingerprint,e.failure,c.receipt_id IS NOT NULL AS updated
+            FROM exhausted e LEFT JOIN changed c USING (receipt_id)
+        """.trimIndent(), args)
+        if (selected.isEmpty()) return 0
+        check(selected.all { it.boolean("updated") })
+        val ids = selected.joinToString(",") { it.string("id") }
+        val stored = fetchAll("""
+            SELECT receipt_id::text AS id,$fingerprint AS fingerprint,last_failure AS failure
+            FROM nd_async_result_outbox o WHERE $inboxWhere AND state='NEEDS_ATTENTION'
+              AND lease_token IS NULL AND lease_until IS NULL
+              AND receipt_id=ANY(string_to_array(:ids,',')::uuid[])
+        """.trimIndent(), args + ("ids" to ids))
+        fun List<Row>.decisions() = associate { it.string("id") to (it.string("fingerprint") to it.string("failure")) }
+        check(stored.size == selected.size && stored.decisions() == selected.decisions())
+        return selected.size
+    }
+
     private suspend fun <R> settle(block: suspend DbContext.() -> R): R? = try {
         dispatchTransaction(block)
     } catch (_: SettlementExpired) {
@@ -467,7 +503,7 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
 
     private suspend fun dispatch(transport: NetonHttpResultTransport, onAttention: () -> Unit, bound: Boolean,
         invalidFailure: String?): Boolean {
-        var swept = 0L
+        var swept = 0
         val binding = if (bound) ",i.result_operation_id::text AS bound_operation,i.result_send_until AS bound_deadline" else ""
         val reservation = if (bound) ",i.result_operation_id,i.result_send_until" else ""
         // Pin the canonical decision, not just the serialized push: the Inbox owns its identity and trace.
@@ -503,17 +539,7 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
                 )
             """.trimIndent(), args).singleOrNull()?.boolean("acquired")
             if (admitted != true) return@dispatchTransaction null
-            swept = execute("""
-                WITH exhausted AS (
-                    SELECT receipt_id FROM nd_async_result_outbox WHERE $inboxWhere
-                      AND (state='PENDING' OR (state='LEASED' AND lease_until<=clock_timestamp()))
-                      AND (attempts>=8 OR send_until<=extract(epoch FROM clock_timestamp()))
-                    ORDER BY next_attempt_at,receipt_id LIMIT 32 FOR UPDATE SKIP LOCKED
-                ) UPDATE nd_async_result_outbox SET state='NEEDS_ATTENTION',lease_token=NULL,lease_until=NULL,
-                    last_failure=CASE WHEN send_until<=extract(epoch FROM clock_timestamp()) THEN 'DEADLINE_ELAPSED'
-                                      ELSE 'ATTEMPTS_EXHAUSTED' END
-                FROM exhausted WHERE nd_async_result_outbox.receipt_id=exhausted.receipt_id
-            """.trimIndent(), args)
+            swept = sweepExhausted()
             if (fetchAll("""
                 SELECT 1 FROM nd_async_result_outbox WHERE $inboxWhere AND state='LEASED'
                   AND lease_until>clock_timestamp() LIMIT 1
