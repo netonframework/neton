@@ -467,6 +467,12 @@ def run(binary):
         def step(stage, timeout=20):
             subprocess.run(entry, env=dict(env, DC03_TIMER_STEP=stage), check=True, timeout=timeout)
 
+        step("caught-owner-input")
+        expect(origin("""
+            SELECT (SELECT count(*) FROM fixture_timer_effect),
+                   (SELECT count(*) FROM nd_timer_owner), (SELECT count(*) FROM nd_timer);
+        """), "0|0|0")
+        print("DC-42/54 PASS: caught direct owner validation in nested JOIN rolled back business and timer writes")
         reject_drift(destination, step, "reserve", "BEFORE INSERT", "NEW.plan := 'other'")
         reject_drift(destination, step, "reserve", "AFTER INSERT", EXTRA_DECISION, deferred=True)
         reject_late_quarantine(destination, step, "reserve")

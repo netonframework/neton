@@ -15,6 +15,11 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import neton.core.Neton
+import neton.core.event.DeliveryMode
+import neton.core.event.DomainEvent
+import neton.core.event.DomainEventBus
+import neton.core.event.DomainEventCodec
+import neton.core.event.DomainEventListener
 import neton.core.event.PendingEventRecord
 import neton.core.config.getEnv
 import neton.core.http.HttpStatus
@@ -126,6 +131,43 @@ private class OutboxStatusCheckpoint(val revoked: Boolean) {
 }
 
 private class FixtureOutboxRollback : RuntimeException()
+
+private class InvoiceCreated(val amount: String) : DomainEvent
+
+private fun invoiceListener(id: String) = object : DomainEventListener<InvoiceCreated> {
+    override val eventType = InvoiceCreated::class
+    override val listenerId = id
+    override val mode = DeliveryMode.RETRYABLE
+    override suspend fun onEvent(event: InvoiceCreated) = error("Retryable listener ran inline")
+}
+
+private fun invoiceBus(events: LegacyEventBridge, input: OutboxInput, mode: String): DomainEventBus {
+    val retained: suspend DbContext.(PendingEventRecord) -> Unit = { record ->
+        check(record.listenerId == "audit" && record.eventType == InvoiceCreated::class.qualifiedName)
+        check(execute("""
+            INSERT INTO fixture_retained_event(event_id,payload) VALUES (:id,:payload)
+            ON CONFLICT(event_id) DO UPDATE SET payload=excluded.payload
+            WHERE fixture_retained_event.payload=excluded.payload
+        """.trimIndent(), mapOf("id" to input.key, "payload" to record.payload)) == 1L)
+        if (mode == "legacy-bus-caught") throw FixtureOutboxRollback()
+    }
+    val routes = mutableMapOf("audit" to retained)
+    if (mode == "legacy-bus-duplicate") routes["orders"] = retained
+    val store = events.publisherStore(InvoiceCreated::class, "order-created", routes) { record ->
+        check(record.eventType == InvoiceCreated::class.qualifiedName && record.listenerId == "orders")
+        neton.durable.LegacyEventIdentity(input.key, input.deadline, input.deadline,
+            input.retentionDeadline ?: input.deadline)
+    }
+    routes.clear()
+    val listeners = listOf(invoiceListener("orders"), invoiceListener("audit"))
+    return DomainEventBus(if (mode == "legacy-bus-reverse") listeners.reversed() else listeners).apply {
+        attachStore(store, object : DomainEventCodec {
+            override fun encode(event: DomainEvent) = (event as InvoiceCreated).amount
+            override fun decode(eventType: String, payload: String) = InvoiceCreated(payload)
+        })
+        seal()
+    }
+}
 
 private class OutboxRelayWitness(private val db: DbContext) : DbContext by db {
     val firstTurn = CompletableDeferred<Boolean>()
@@ -682,7 +724,8 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
                 }
             }
             val legacyRoutes = if (legacy == null) emptyList() else listOf("legacy", "legacy-find", "legacy-rollback",
-                "legacy-store", "legacy-store-other", "legacy-store-caught", "legacy-store-rollback")
+                "legacy-store", "legacy-store-other", "legacy-store-caught", "legacy-store-rollback",
+                "legacy-bus", "legacy-bus-caught", "legacy-bus-reverse", "legacy-bus-duplicate")
             for (op in legacyRoutes + listOf("plain", "batch", "batch-join", "submit", "submit-other", "find", "find-other", "find-tenant", "find-next",
                 "join", "late-id", "rollback", "caught-join", "caught-admission", "misuse")) post("/outbox/$op") { ctx ->
                 if (ctx.request.headers["Authorization"] != auth) {
@@ -696,6 +739,20 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
                             is SubmissionLookup.NotFound -> "NOT_FOUND"
                             SubmissionLookup.Expired -> "EXPIRED"
                             SubmissionLookup.Unknown -> "UNKNOWN"
+                        }
+                        "legacy-bus", "legacy-bus-caught", "legacy-bus-reverse", "legacy-bus-duplicate" -> {
+                            val events = checkNotNull(legacy)
+                            val bus = invoiceBus(events, input, op)
+                            db.transaction(events) {
+                                try {
+                                    bus.publish(InvoiceCreated(input.payload))
+                                } catch (_: FixtureOutboxRollback) {
+                                    check(op == "legacy-bus-caught")
+                                    execute("INSERT INTO outbox_fixture_business(submission_key) VALUES (:key)",
+                                        mapOf("key" to input.key))
+                                }
+                            }
+                            "PUBLISHED"
                         }
                         "legacy-store", "legacy-store-other", "legacy-store-caught", "legacy-store-rollback" -> {
                             val events = checkNotNull(legacy)

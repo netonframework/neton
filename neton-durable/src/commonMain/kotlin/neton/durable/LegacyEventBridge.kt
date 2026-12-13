@@ -2,11 +2,13 @@ package neton.durable
 
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import neton.core.event.DomainEvent
 import neton.core.event.DomainEventStore
 import neton.core.event.PendingEventRecord
 import neton.core.event.StoredEventRecord
 import neton.database.api.DbContext
 import kotlin.coroutines.cancellation.CancellationException
+import kotlin.reflect.KClass
 
 /** Stable application identity and absolute deadlines, unchanged across retries. */
 data class LegacyEventIdentity(
@@ -43,18 +45,49 @@ class LegacyEventBridge(
      */
     fun publisherStore(
         identify: suspend DbContext.(PendingEventRecord) -> LegacyEventIdentity,
+    ): DomainEventStore = publisherPort { record ->
+        if (record.listenerId != scope.caller) throw SubmissionConflict()
+        val key = identify(record)
+        enqueue(key.eventId, record, key.acceptUntil, key.executeUntil, key.retentionUntil)
+    }
+
+    private fun publisherPort(
+        write: suspend DbContext.(PendingEventRecord) -> Unit,
     ): DomainEventStore = object : DomainEventStore {
         override suspend fun append(record: PendingEventRecord) {
-            gate.enlistedMutation {
-                if (record.listenerId != scope.caller) throw SubmissionConflict()
-                val key = identify(record)
-                enqueue(key.eventId, record, key.acceptUntil, key.executeUntil, key.retentionUntil)
-            }
+            gate.enlistedMutation { write(record) }
         }
 
         override suspend fun claimDue(now: Long, limit: Int, staleBefore: Long): List<StoredEventRecord> = emptyList()
         override suspend fun markDelivered(id: Long, claimToken: String, now: Long) = false
         override suspend fun markFailed(id: Long, claimToken: String, now: Long, nextAttemptAt: Long?, error: String) = false
+    }
+
+    /**
+     * Explicit bus binding when the sealed wire type differs from the Kotlin event name.
+     * Other RETRYABLE listeners keep their own application appenders and workers. No
+     * failure on the migrated route can be redirected to an application appender.
+     */
+    fun publisherStore(
+        eventType: KClass<out DomainEvent>,
+        operationType: String,
+        retained: Map<String, suspend DbContext.(PendingEventRecord) -> Unit>,
+        identify: suspend DbContext.(PendingEventRecord) -> LegacyEventIdentity,
+    ): DomainEventStore {
+        val type = requireNotNull(eventType.qualifiedName)
+        val appenders = retained.toMap()
+        require(operationType.isNotBlank() && appenders.keys.none { it.isBlank() || it == scope.caller })
+        return publisherPort { record ->
+            if (record.listenerId == scope.caller) {
+                if (record.eventType != type) throw SubmissionConflict()
+                val key = identify(record)
+                enqueue(key.eventId, record.copy(eventType = operationType), key.acceptUntil,
+                    key.executeUntil, key.retentionUntil)
+            } else {
+                val append = appenders[record.listenerId] ?: throw SubmissionConflict()
+                append(this, record)
+            }
+        }
     }
 
     suspend fun enqueue(eventId: String, record: PendingEventRecord, acceptUntil: Long,

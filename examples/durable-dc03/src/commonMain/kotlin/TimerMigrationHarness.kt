@@ -89,6 +89,7 @@ internal suspend fun verifyTimerMigration(source: DbContext, target: DbContext) 
     when (checkNotNull(getEnv("DC03_TIMER_STEP"))) {
         "routed-proof-http" -> routedTimerProofHttp(plan, from)
         "routed-write-http" -> routedTimerWriteHttp(target, plan)
+        "caught-owner-input" -> verifyCaughtOwnerInput(source, sourceTimers)
         "reject-reserve" -> {
             val failure = runCatching { to.reserve(plan) }.exceptionOrNull()
             check(failure is IllegalStateException && failure.message == "Timer reservation evidence changed")
@@ -539,6 +540,37 @@ private suspend fun routedTimerWriteHttp(target: DbContext, plan: TimerMove) {
         }
     } finally {
         client.close()
+    }
+}
+
+private suspend fun verifyCaughtOwnerInput(source: DbContext, timers: DurableTimers) {
+    for (operation in listOf("schedule", "cancel", "recreate", "retire")) {
+        var caught: IllegalArgumentException? = null
+        val failure = runCatching {
+            source.transaction(timers) { outer ->
+                val slot = "invalid-$operation"
+                check(execute("INSERT INTO fixture_timer_effect(slot,token,outcome) VALUES(:slot,gen_random_uuid(),'TEST')",
+                    mapOf("slot" to slot)) == 1L)
+                val owner = outer.recreate(slot)
+                transaction(timers) { joined ->
+                    check(joined === outer)
+                    val scheduled = joined.schedule(owner, 0)
+                    // Catch inside the JOIN so neither transaction block sees an escaping exception.
+                    try {
+                        when (operation) {
+                            "schedule" -> timers.schedule(scheduled, -1)
+                            "cancel" -> timers.cancel(scheduled.copy(generation = Long.MAX_VALUE))
+                            "recreate" -> timers.recreate("")
+                            "retire" -> timers.retire(scheduled.copy(slot = ""), { true }) { }
+                        }
+                    } catch (invalid: IllegalArgumentException) {
+                        caught = invalid
+                    }
+                    Unit
+                }
+            }
+        }.exceptionOrNull()
+        check(caught != null && failure === caught) { "Caught $operation validation did not abort the outer transaction: $failure" }
     }
 }
 

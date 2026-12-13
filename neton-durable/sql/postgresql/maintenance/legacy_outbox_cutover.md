@@ -93,6 +93,16 @@ fail the transaction; there is no fallback to the retired table. The port
 returns no claims and rejects legacy acknowledgements. Drain and revoke
 old workers before activation and run the Durable relay instead.
 
+On a mixed bus use `events.publisherStore(InvoiceCreated::class, "order-created",
+mapOf("audit" to appendAudit)) { record -> ... }`. The exact Kotlin type is
+bound to the activated wire type for the migrated listener only. The identity
+resolver and retained appenders see original records. Each retained appender
+must use the supplied transaction for its own idempotent local SQL, never an
+independent connection or a remote side effect. Run its worker on its own
+store, not this publisher port. Do not reuse the frozen migration source.
+The binding snapshots the map and rejects overlap with the migrated listener.
+Do not catch codec or listener errors inside the publishing transaction.
+
 Focused acceptance:
 
 ```sh

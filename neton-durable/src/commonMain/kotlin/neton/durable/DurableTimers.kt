@@ -31,7 +31,6 @@ class DurableTimers internal constructor(
 
     /** Apply the local application change before locking the timer owner, in the same transaction. No external I/O. */
     suspend fun recreate(slot: String, updateOwner: suspend DbContext.() -> Unit = {}): TimerOwner {
-        validate(slot)
         return ownerMutation(slot, { error("Timer scope is not writable") }, { false }) {
             updateOwner()
             val args = args(slot)
@@ -50,7 +49,6 @@ class DurableTimers internal constructor(
      */
     suspend fun retire(expected: TimerOwner, canArchive: suspend DbContext.() -> Boolean,
         archive: suspend DbContext.() -> Unit): Boolean {
-        validate(expected.slot)
         return ownerMutation(expected.slot, { false }, { !it }) {
             if (!canArchive() || owner(expected.slot) != expected) return@ownerMutation false
             cancelTimer(expected)
@@ -72,10 +70,7 @@ class DurableTimers internal constructor(
         return next
     }
 
-    suspend fun schedule(expected: TimerOwner, dueMs: Long): TimerOwner? {
-        require(dueMs >= 0)
-        return change(expected) { next -> insertTimer(next, dueMs) }
-    }
+    suspend fun schedule(expected: TimerOwner, dueMs: Long): TimerOwner? = change(expected, dueMs)
 
     private suspend fun DbContext.insertTimer(next: TimerOwner, dueMs: Long) {
         check(execute("""
@@ -85,16 +80,17 @@ class DurableTimers internal constructor(
         verifyTimer(next, "SCHEDULED", 0, dueMs)
     }
 
-    suspend fun cancel(expected: TimerOwner): TimerOwner? = change(expected) { }
+    suspend fun cancel(expected: TimerOwner): TimerOwner? = change(expected, null)
 
-    private suspend fun change(expected: TimerOwner, nextWork: suspend DbContext.(TimerOwner) -> Unit): TimerOwner? {
-        validate(expected.slot)
-        require(expected.generation in 0..<Long.MAX_VALUE)
-        return ownerMutation(expected.slot, { null }, { it == null }) {
+    private suspend fun change(expected: TimerOwner, dueMs: Long?): TimerOwner? {
+        return ownerMutation(expected.slot, { null }, { it == null }, validateChange = {
+            require(dueMs == null || dueMs >= 0)
+            require(expected.generation in 0..<Long.MAX_VALUE)
+        }) {
             if (owner(expected.slot) != expected) return@ownerMutation null
             cancelTimer(expected)
             val next = advanceOwner(expected)
-            nextWork(next)
+            if (dueMs != null) insertTimer(next, dueMs)
             next
         }
     }
@@ -286,9 +282,16 @@ class DurableTimers internal constructor(
     }
 
     private suspend fun <R> ownerMutation(slot: String, unavailable: () -> R, stale: (R) -> Boolean,
-        work: suspend DbContext.() -> R): R {
+        validateChange: () -> Unit = {}, work: suspend DbContext.() -> R): R {
         val prepared = currentCoroutineContext()[TimerTransaction]
-        if (prepared != null) return prepared.mutate(this, slot, work, stale)
+        // Direct JOIN calls bypass EnlistedTimers.use; caught validation failures must poison the JOIN too.
+        if (prepared != null) return prepared.mutate(this, slot, {
+            validate(slot)
+            validateChange()
+            work()
+        }, stale)
+        validate(slot)
+        validateChange()
         // A plain JOIN would acquire the migration gate after arbitrary application locks.
         check(!db.inTransaction()) { "Timer owner writes require db.transaction(timers) or a standalone call" }
         return try {
