@@ -631,11 +631,14 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
     private suspend fun DbContext.sweepExhausted(): Int {
         // Keep the locked projection independent of UPDATE triggers. A false confirmation
         // would release a pooled reservation without evidence from the sender.
-        val fingerprint = """encode(sha256(convert_to((to_jsonb(o) - 'state' - 'lease_token'
-            - 'lease_until' - 'last_failure')::text,'UTF8')),'hex')"""
+        // The canonical Inbox decision must survive quarantine for later evidence reconciliation.
+        fun fingerprint(lock: Boolean) = """encode(sha256(convert_to(jsonb_build_array(
+            to_jsonb(o) - 'state' - 'lease_token' - 'lease_until' - 'last_failure',
+            (SELECT to_jsonb(i) FROM nd_async_inbox i WHERE i.receipt_id=o.receipt_id
+                ${if (lock) "FOR SHARE" else ""}))::text,'UTF8')),'hex')"""
         val selected = fetchAll("""
             WITH exhausted AS MATERIALIZED (
-                SELECT receipt_id,$fingerprint AS fingerprint,
+                SELECT receipt_id,${fingerprint(false)} AS fingerprint,
                     CASE WHEN send_until<=extract(epoch FROM statement_timestamp()) THEN 'DEADLINE_ELAPSED'
                          ELSE 'ATTEMPTS_EXHAUSTED' END AS failure
                 FROM nd_async_result_outbox o WHERE $inboxWhere
@@ -656,7 +659,7 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
         check(selected.all { it.boolean("updated") })
         val ids = selected.joinToString(",") { it.string("id") }
         val stored = fetchAll("""
-            SELECT receipt_id::text AS id,$fingerprint AS fingerprint,last_failure AS failure
+            SELECT receipt_id::text AS id,${fingerprint(true)} AS fingerprint,last_failure AS failure
             FROM nd_async_result_outbox o WHERE $inboxWhere AND state='NEEDS_ATTENTION'
               AND lease_token IS NULL AND lease_until IS NULL
               AND receipt_id=ANY(string_to_array(:ids,',')::uuid[])
@@ -748,9 +751,12 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
                 // Flush deferred writes before comparing the stored decision with the locked selection.
                 requireDurableCommit()
                 execute("SET CONSTRAINTS ALL IMMEDIATE")
-                check(fetchAll("SELECT 1 FROM nd_async_result_outbox WHERE $intact", claim.claimArgs()).size == 1)
                 check(resultChargesMatch(scope, claim.string("id"), released = false))
                 inboxAdmission(scope, InboxProfile.ASYNC)
+                // A claim already expired at exit must not spend an attempt without a send.
+                check(fetchAll("""
+                    SELECT 1 FROM nd_async_result_outbox WHERE $intact AND lease_until>clock_timestamp()
+                """.trimIndent(), claim.claimArgs()).size == 1)
             }
         }
         if (swept > 0) reportWorkerFailure(onAttention)

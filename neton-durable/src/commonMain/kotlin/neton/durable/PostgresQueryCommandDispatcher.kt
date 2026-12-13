@@ -69,6 +69,7 @@ class PostgresQueryCommandDispatcher(private val db: DbContext, private val scop
         val claimed = bridge.standalone(write = true) {
             currentCoroutineContext().ensureActive()
             val row = acquire() ?: return@standalone null
+            check(row.boolean("installed")) { "QUERY claim skipped a locked target" }
             execute("SET CONSTRAINTS ALL IMMEDIATE")
             val id = row.string("id")
             check(fetchAll("SELECT 1 FROM nd_result_target t WHERE $intact", row.claimKey()).size == 1)
@@ -116,8 +117,7 @@ class PostgresQueryCommandDispatcher(private val db: DbContext, private val scop
                 UPDATE nd_result_target t SET query_dispatch=t.query_dispatch || CAST(:patch AS jsonb)
                 WHERE $intact AND (t.query_dispatch->>'leaseUntil')::bigint>$now
                 RETURNING (CAST(:dispatch AS jsonb) || CAST(:patch AS jsonb))::text AS expected
-            """.trimIndent(), key + ("patch" to patch)).singleOrNull()?.string("expected")
-                ?: return@settleEvidence null
+            """.trimIndent(), key + ("patch" to patch)).single().string("expected")
             val renewed = key + ("dispatch" to expected)
             execute("SET CONSTRAINTS ALL IMMEDIATE")
             check(fetchAll("""
@@ -128,8 +128,8 @@ class PostgresQueryCommandDispatcher(private val db: DbContext, private val scop
 
     private suspend fun dispatch(onWorkerFailure: () -> Unit): Boolean {
         val row = claim(onWorkerFailure) {
-            execute("""
-                WITH exhausted AS (
+            val isolation = fetchAll("""
+                WITH exhausted AS MATERIALIZED (
                     SELECT t.operation_id,t.target_id FROM nd_result_target t JOIN nd_result_plan p USING (operation_id)
                     WHERE $scopeSql AND t.query_wire IS NOT NULL
                       AND coalesce(t.query_dispatch->>'state','RETRY') IN ('RETRY','LEASED')
@@ -137,14 +137,18 @@ class PostgresQueryCommandDispatcher(private val db: DbContext, private val scop
                       AND (t.accept_until*1000<=$now OR coalesce((t.query_dispatch->>'attempts')::integer,0)>=8)
                     ORDER BY t.accept_until,t.operation_id,t.target_id
                     LIMIT 32 FOR UPDATE OF t SKIP LOCKED
-                )
+                ), isolated AS (
                 UPDATE nd_result_target t SET query_dispatch=jsonb_build_object('state','NEEDS_ATTENTION',
                     'attempts',coalesce((t.query_dispatch->>'attempts')::integer,0),
                     'lastFailure',CASE WHEN t.accept_until*1000<=$now THEN 'DEADLINE_ELAPSED' ELSE 'ATTEMPTS_EXHAUSTED' END)
                 FROM exhausted WHERE t.operation_id=exhausted.operation_id AND t.target_id=exhausted.target_id
-            """.trimIndent(), args)
+                RETURNING t.operation_id,t.target_id
+                )
+                SELECT NOT EXISTS (SELECT * FROM exhausted EXCEPT SELECT * FROM isolated) AS intact
+            """.trimIndent(), args).single()
+            check(isolation.boolean("intact")) { "QUERY isolation skipped a locked target" }
             fetchAll("""
-                WITH due AS (
+                WITH due AS MATERIALIZED (
                     SELECT t.operation_id,t.target_id,t.message_id,t.request_digest,p.invocation_id,$envelope AS envelope,
                         t.query_wire,t.accept_until,t.command_trace_id,t.command_parent_span_id,
                         jsonb_build_object('state','LEASED',
@@ -162,13 +166,17 @@ class PostgresQueryCommandDispatcher(private val db: DbContext, private val scop
                           WHERE $scopeSql AND (live.query_dispatch->>'leaseUntil')::bigint>$now)
                     ORDER BY coalesce((t.query_dispatch->>'nextAt')::bigint,0),t.operation_id,t.target_id
                     LIMIT 1 FOR UPDATE OF t SKIP LOCKED
-                ) UPDATE nd_result_target t SET query_dispatch=due.claim
+                ), claimed AS (
+                UPDATE nd_result_target t SET query_dispatch=due.claim
                 FROM due WHERE t.operation_id=due.operation_id AND t.target_id=due.target_id
                 RETURNING due.operation_id::text AS id,due.target_id,due.query_wire,due.accept_until,
                     due.command_trace_id,due.command_parent_span_id,
                     due.claim::text AS expected,due.envelope,due.claim->>'token' AS token,
                     (due.claim->>'attempts')::integer AS attempts,
                     due.message_id,due.request_digest,due.invocation_id
+                )
+                SELECT claimed.*,claimed.id IS NOT NULL AS installed
+                FROM due LEFT JOIN claimed ON claimed.id=due.operation_id::text AND claimed.target_id=due.target_id
             """.trimIndent(), args).singleOrNull()
         } ?: return false
         val command = Json.decodeFromString<DurableQueryCommand>(row.string("query_wire"))
@@ -210,7 +218,7 @@ class PostgresQueryCommandDispatcher(private val db: DbContext, private val scop
         val lookups = lookupTargets ?: return false
         val row = claim(onWorkerFailure) {
             fetchAll("""
-                WITH due AS (
+                WITH due AS MATERIALIZED (
                     SELECT t.operation_id,t.target_id,t.message_id,t.request_digest,p.invocation_id,$envelope AS envelope,
                         t.query_wire,t.accept_until,t.command_trace_id,t.command_parent_span_id,
                         t.query_dispatch||jsonb_build_object(
@@ -226,12 +234,16 @@ class PostgresQueryCommandDispatcher(private val db: DbContext, private val scop
                         WHERE $scopeSql AND (live.query_dispatch->>'leaseUntil')::bigint>$now)
                     ORDER BY coalesce((t.query_dispatch->>'nextPollAt')::bigint,0),t.operation_id,t.target_id
                     LIMIT 1 FOR UPDATE OF t SKIP LOCKED
-                ) UPDATE nd_result_target t SET query_dispatch=due.claim
+                ), claimed AS (
+                UPDATE nd_result_target t SET query_dispatch=due.claim
                 FROM due WHERE t.operation_id=due.operation_id AND t.target_id=due.target_id
                 RETURNING due.operation_id::text AS id,due.target_id,due.query_wire,due.accept_until,
                     due.command_trace_id,due.command_parent_span_id,
                     due.claim::text AS expected,due.envelope,due.claim->>'token' AS token,due.claim->>'receiptId' AS receipt_id,
                     due.message_id,due.request_digest,due.invocation_id
+                )
+                SELECT claimed.*,claimed.id IS NOT NULL AS installed
+                FROM due LEFT JOIN claimed ON claimed.id=due.operation_id::text AND claimed.target_id=due.target_id
             """.trimIndent(), args + ("lookups" to lookups)).singleOrNull()
         } ?: return false
         val command = Json.decodeFromString<DurableQueryCommand>(row.string("query_wire"))
@@ -278,13 +290,13 @@ class PostgresQueryCommandDispatcher(private val db: DbContext, private val scop
                 CROSS JOIN nd_outbox_writer w WHERE w.singleton AND $owned AND $phase AND $QUERY_SETTLEMENT FOR UPDATE OF t
             """.trimIndent(), key + values).singleOrNull() ?: return@settleEvidence
             val args = key + mapOf("cutoff" to decision.long("cutoff"), "expected" to decision.string("expected"))
-            if (execute("""
+            check(execute("""
                 UPDATE nd_result_target t SET query_dispatch=CAST(:expected AS jsonb)
                 FROM nd_submission s, nd_outbox_writer w
                 WHERE w.singleton AND s.operation_id=t.operation_id AND $owned AND $phase AND $QUERY_SETTLEMENT
                   AND $now<CAST(:cutoff AS bigint) AND $now<$window * 1000
                   AND (w.drain_deadline IS NULL OR w.drain_deadline>clock_timestamp())
-            """.trimIndent(), args) != 1L) return@settleEvidence
+            """.trimIndent(), args) == 1L) { "QUERY settlement lost the locked lease" }
             execute("SET CONSTRAINTS ALL IMMEDIATE")
             check(fetchAll("""
                 SELECT 1 FROM nd_result_target t WHERE t.operation_id=CAST(:id AS uuid)

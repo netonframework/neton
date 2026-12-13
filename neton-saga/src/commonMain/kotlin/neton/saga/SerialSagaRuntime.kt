@@ -317,7 +317,13 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
 
     /** Notify only after the settlement transaction exits. Do not block in this observer. */
     suspend fun runOne(transport: SagaStepTransport,
-        onDiscardedReply: (SagaDiscardedReplyReason) -> Unit): SagaWorkerOutcome {
+        onDiscardedReply: (SagaDiscardedReplyReason) -> Unit): SagaWorkerOutcome =
+        poll(transport, onDiscardedReply) ?: SagaWorkerOutcome.IDLE
+
+    // A full worker pool is still IDLE to a manual tick. The lifecycle worker must
+    // distinguish it from an empty queue, after the gate transaction has exited.
+    private suspend fun poll(transport: SagaStepTransport,
+        onDiscardedReply: (SagaDiscardedReplyReason) -> Unit): SagaWorkerOutcome? {
         currentCoroutineContext().ensureActive()
         boundary()
         val work = try {
@@ -327,6 +333,7 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
             // or an already dispatched operation whose query can finish the Saga.
             claimNext(recoverCapacity = true) ?: throw paused
         } ?: return SagaWorkerOutcome.IDLE
+        if (work === Work.Paused) return null
         if (work is Work.Call) try {
             val intent = work.invocation.intent
             // The claim can wait in COMMIT. The persisted lease, not its original duration,
@@ -431,14 +438,18 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
         require(pollMillis in 10..5_000)
         var backoff = pollMillis
         while (true) {
+            var storagePaused = false
             val outcome = try {
-                runOne(transport, onDiscardedReply)
+                poll(transport, onDiscardedReply)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
-                reportWorkerObservation {
-                    if (failure is DurableStoragePaused) onStoragePaused() else onWorkerFailure()
-                }
+                storagePaused = failure is DurableStoragePaused
+                null
+            }
+            if (outcome == null) {
+                currentCoroutineContext().ensureActive()
+                reportWorkerObservation { if (storagePaused) onStoragePaused() else onWorkerFailure() }
                 delay(backoff)
                 backoff = (backoff * 2).coerceAtMost(5_000L)
                 continue
@@ -564,18 +575,34 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
             "resultLane" to (RecoveryQueueLane.RESULT in lanes), "normalLane" to (RecoveryQueueLane.NORMAL in lanes),
             "compensationLane" to (RecoveryQueueLane.COMPENSATION in lanes),
         )
-        val saga = fetchAll("""
-            $checkpointSql
+        val due = """
             JOIN ns_serial_saga_intent i ON i.invocation_id=s.current_invocation
             WHERE $SCOPE AND (s.state IN ('WAITING','COMPENSATING') $attentionEligible)
               AND i.result_json IS NULL AND NOT i.abandoned
               AND i.due_ms <= floor(extract(epoch FROM statement_timestamp())*1000)::bigint
               AND (i.lease_until_ms IS NULL OR i.lease_until_ms <= floor(extract(epoch FROM statement_timestamp())*1000)::bigint)
-              $eligibility
               $recoveryFilter
+        """.trimIndent()
+        val saga = fetchAll("""
+            $checkpointSql
+            $due
+              $eligibility
             ORDER BY $pendingFirst i.due_ms,i.invocation_id
             LIMIT 1 FOR UPDATE OF s SKIP LOCKED
-        """.trimIndent(), args).singleOrNull()?.checkpoint() ?: return null
+        """.trimIndent(), args).singleOrNull()?.checkpoint()
+        if (saga == null) {
+            // Expiry and staged evidence above need no worker. Only report actual
+            // due transport work, not a protected lane, a leased row or an empty scope.
+            if (!recoverCapacity && lanes?.isEmpty() == true && fetchAll("""
+                SELECT 1 FROM ns_serial_saga s JOIN ns_saga_start b USING(saga_id)
+                $due
+                  AND i.attempt<i.attempt_limit
+                  AND i.deadline_ms>floor(extract(epoch FROM statement_timestamp())*1000)::bigint
+                  AND NOT ($recordedEvidence)
+                LIMIT 1
+            """.trimIndent(), scopeArgs).isNotEmpty()) return Work.Paused
+            return null
+        }
         val pending = invocation(saga, checkNotNull(saga.current))
         val time = now()
         if (time < pending.due || (pending.leaseUntil ?: 0) > time) return null
@@ -963,6 +990,7 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
     }
 
     private sealed interface Work {
+        data object Paused : Work
         data object Advanced : Work
         data class Call(val saga: Checkpoint, val invocation: Invocation, val permit: SerialSagaWorkerPermit?) : Work {
             // A scheduler can move due time or shorten a lease, never extend the original grant.

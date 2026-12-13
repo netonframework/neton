@@ -345,7 +345,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                         receipt = json.loads(result)
                         receipt["result"]["succeeded"] = False
                         result = json.dumps(receipt).encode()
-                    elif automatic and self.path == "/serial/dispatch" and operation == "refund":
+                    elif (automatic or late_after_stop) and self.path == "/serial/dispatch" and operation == "refund":
                         refund_committed.set()
                         expect(release_old_reply.wait(timeout=8), True)
                         return
@@ -613,6 +613,81 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                                ("/serial/query", "capture")])
                 expect(payment("SELECT operation,count(*) FROM serial_fixture_effect GROUP BY operation;"), "capture|1")
                 print("DC-05/DC-17 PASS: stopped worker released slot; query miss reconciled by one late capture")
+                # Other owners hold all physical slots. The refund is due but must not
+                # consume its pending reservation or attempt until a slot is available.
+                coordinator("""
+                    INSERT INTO ns_serial_saga_worker_capacity(scope,invocation_id,lane,attempt,lease_until_ms)
+                    SELECT 'serial-fixture','other-'||lane,lane,1,253402300799000
+                    FROM unnest(ARRAY['NORMAL','RESULT','COMPENSATION']) AS lanes(lane);
+                """)
+                owners = """SELECT invocation_id,token,lease_until_ms FROM ns_serial_saga_worker_capacity
+                            WHERE invocation_id IN ('other-NORMAL','other-RESULT') ORDER BY invocation_id;"""
+                foreign = coordinator(owners)
+                expect(len(foreign.splitlines()), 2)
+                refund_pending = """
+                    SELECT i.invocation_id,i.attempt,i.lease_until_ms IS NULL,p.lane
+                    FROM ns_serial_saga_intent i JOIN ns_serial_saga_pending_capacity p USING(invocation_id)
+                    WHERE i.operation='refund';
+                """
+                pending = coordinator(refund_pending)
+                expect(pending.split("|")[1:], ["0", "t", "COMPENSATION"])
+                expect(call("tick"), (200, b"IDLE"))
+                before_pause = traffic.copy()
+                for restart in range(2):
+                    stop(proc)
+                    proc, port = boot(auto=True)
+                    log = process_log_path(proc.pid)
+                    wait_for(lambda: log.read_text().splitlines(), lambda lines: "SERIAL_SAGA_WORKER_PAUSED" in lines,
+                             "due refund reports physical worker exhaustion")
+                    expect("SERIAL_SAGA_STORAGE_PAUSED" in log.read_text(), False)
+                    expect(call("result", late), (200, b"DUPLICATE"))
+                    expect(coordinator(refund_pending), pending)
+                    expect(coordinator(owners), foreign)
+                    expect(traffic, before_pause)
+                    if restart == 0:
+                        expect(call("worker-stop", auth=operator), (200, b"STOPPED"))
+                try:
+                    expect(coordinator("""DELETE FROM ns_serial_saga_worker_capacity
+                                          WHERE invocation_id='other-COMPENSATION' RETURNING lane;"""), "COMPENSATION")
+                    expect(refund_committed.wait(timeout=6), True)
+                    expect(coordinator("""SELECT lane,attempt FROM ns_serial_saga_worker_capacity
+                                          WHERE invocation_id=:'id';""", id=pending.split("|")[0]), "COMPENSATION|1")
+                    # The callback settles the original invocation while its HTTP reply is still held.
+                    refund = json.dumps(evidence["refund"])
+                    expect(call("result", refund), (200, b"APPLIED"))
+                    expect(call("result", refund), (200, b"DUPLICATE"))
+                    refund_sql = """SELECT invocation_id,attempt,succeeded,result_json FROM ns_serial_saga_intent
+                                    WHERE operation='refund';"""
+                    settled = coordinator(refund_sql)
+                    expect(settled.split("|", 3)[:3], [pending.split("|")[0], "1", "t"])
+                    expect(call("worker-stop", auth=operator), (200, b"STOPPED"))
+                    wait_for(lambda: diagnostics(proc.pid, "dispatch", "CANCELLED"), bool,
+                             "refund HTTP cancelled after callback settlement")
+                    expect(coordinator(owners), foreign)
+                    expect(coordinator("SELECT count(*) FROM ns_serial_saga_worker_capacity;"), "2")
+                finally:
+                    release_old_reply.set()
+                stop(proc)
+                proc, port = boot()
+                expect(call("status", saga), (200, b"COMPENSATING|1|release"))
+                contrary = json.loads(refund)
+                contrary["result"]["succeeded"] = False
+                expect(call("result", json.dumps(contrary)), (409, b"CONFLICT"))
+                expect(call("result", refund), (200, b"DUPLICATE"))
+                expect(coordinator(refund_sql), settled)
+                progress()
+                expect(call("status", saga), (200, b"COMPENSATED|1|"))
+                expect(call("result", late), (200, b"DUPLICATE"))
+                expect(call("tick"), (200, b"IDLE"))
+                expect(coordinator(owners), foreign)
+                expect(coordinator(refund_sql), settled)
+                expect(coordinator("SELECT count(*) FROM ns_serial_saga_worker_capacity;"), "2")
+                expect(coordinator("SELECT count(*) FROM ns_serial_saga_pending_capacity;"), "0")
+                expect(traffic, before_pause + Counter({("/serial/dispatch", "refund"): 1,
+                                                        ("/serial/dispatch", "release"): 1}))
+                expect(payment("SELECT count(*) FROM serial_fixture_effect WHERE operation='refund';"), "1")
+                expect(stock("SELECT count(*) FROM serial_fixture_effect WHERE operation='release';"), "1")
+                print("DC-18/DC-05/DC-39 PASS: saturated worker alerted, late refund survived cancellation and restart")
                 return
             after = diagnostics(proc.pid, "query", "MATCHED")
             assert after is not None

@@ -428,7 +428,7 @@ def run(binary, cancel_effect=False, fault=None, migrate=False):
         no_acceptance(loser)
         expect(charges(), winner_receipt)
         if not fault and not cancel_effect:
-            for timing, damage in (("BEFORE", "suppressed"), ("BEFORE", "attempts"), ("AFTER", "trace"),
+            for timing, damage in (("AFTER", "expired"), ("BEFORE", "suppressed"), ("BEFORE", "attempts"), ("AFTER", "trace"),
                                    ("BEFORE", "schedule"), ("BEFORE", "failure"), ("AFTER", "charge")):
                 if damage == "charge":
                     receiver("ALTER TABLE nd_async_result_pool_charge DISABLE TRIGGER nd_guard_async_result_pool_charge;")
@@ -445,6 +445,10 @@ def run(binary, cancel_effect=False, fault=None, migrate=False):
                             END IF;
                             PERFORM nextval('result_claim_witness');
                             RETURN NULL;
+                        ELSIF TG_ARGV[0]='expired' THEN
+                            UPDATE nd_async_result_outbox SET lease_until=clock_timestamp()-interval '1 second'
+                            WHERE receipt_id=NEW.receipt_id AND lease_token=NEW.lease_token;
+                            IF NOT FOUND THEN RAISE EXCEPTION 'missing installed claim'; END IF;
                         ELSIF TG_ARGV[0]='schedule' THEN
                             NEW.next_attempt_at := OLD.next_attempt_at + interval '1 day';
                         ELSIF TG_ARGV[0]='failure' THEN

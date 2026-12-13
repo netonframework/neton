@@ -175,18 +175,22 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
         val limit = admission.int("dispatch_limit")
         currentCoroutineContext().ensureActive()
         val limits = mapOf("attempts" to maxAttempts, "lease" to leaseMillis)
-        execute("""
-            WITH expired AS (
+        val quarantine = fetchAll("""
+            WITH expired AS MATERIALIZED (
                 SELECT message_id FROM nd_outbox WHERE
                 ((delivery_state IN ('READY','RETRY_WAIT')) OR (delivery_state='LEASED'
                   AND LEAST(lease_until,to_timestamp(accept_until))<=clock_timestamp()))
                 AND (attempts >= CASE WHEN replay_limit>0 THEN replay_limit ELSE :attempts END
                     OR accept_until <= extract(epoch FROM clock_timestamp()))
                 ORDER BY next_attempt_at,message_id LIMIT 64 FOR UPDATE SKIP LOCKED
-            ) UPDATE nd_outbox o SET delivery_state='QUARANTINED', lease_token=NULL, lease_until=NULL,
+            ), fenced AS (
+                UPDATE nd_outbox o SET delivery_state='QUARANTINED', lease_token=NULL, lease_until=NULL,
                 last_outcome=CASE WHEN o.attempts=0 THEN 'EXPIRED_UNSENT' ELSE 'UNCONFIRMED' END
-            FROM expired WHERE o.message_id=expired.message_id
-        """.trimIndent(), mapOf("attempts" to maxAttempts))
+                FROM expired WHERE o.message_id=expired.message_id RETURNING o.message_id
+            )
+            SELECT NOT EXISTS (SELECT message_id FROM expired EXCEPT SELECT message_id FROM fenced) AS intact
+        """.trimIndent(), mapOf("attempts" to maxAttempts)).single()
+        check(quarantine.boolean("intact")) { "EVENT quarantine skipped a locked delivery" }
         if (fetchAll("""
             SELECT count(*) AS n FROM nd_outbox WHERE delivery_state='LEASED'
               AND LEAST(lease_until,to_timestamp(accept_until))>clock_timestamp()
@@ -196,7 +200,7 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
             return@dispatchTransaction null
         }
         val row = fetchAll("""
-            WITH dispatcher AS MATERIALIZED (SELECT set_config('neton.outbox_fanout_dispatch','1',true)), due AS (
+            WITH dispatcher AS MATERIALIZED (SELECT set_config('neton.outbox_fanout_dispatch','1',true)), due AS MATERIALIZED (
                 SELECT o.message_id,$nextFingerprint AS expected,o.next_attempt_at,gen_random_uuid() AS token,
                     LEAST(clock_timestamp()+CAST(:lease AS bigint)*interval '1 millisecond',
                         to_timestamp(o.accept_until)) AS granted FROM nd_outbox o
@@ -206,7 +210,8 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
                   AND ((delivery_state IN ('READY','RETRY_WAIT') AND next_attempt_at <= clock_timestamp())
                     OR (delivery_state='LEASED' AND lease_until <= clock_timestamp()))
                 ORDER BY next_attempt_at,message_id LIMIT 1 FOR UPDATE SKIP LOCKED
-            ) UPDATE nd_outbox o SET delivery_state='LEASED', lease_token=due.token,
+            ), claimed AS (
+            UPDATE nd_outbox o SET delivery_state='LEASED', lease_token=due.token,
                 lease_until=due.granted, attempts=o.attempts+1
             FROM due CROSS JOIN dispatcher WHERE o.message_id=due.message_id RETURNING o.namespace,o.tenant,o.caller_scope,o.target_id,
               o.message_id::text AS message_id,coalesce(o.fanout_invocation_id,o.operation_id)::text AS wire_invocation_id,
@@ -215,12 +220,15 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
               due.granted::text AS granted,due.next_attempt_at::text AS scheduled,
               o.delivery_trace_id,o.delivery_parent_span_id,due.expected AS fingerprint,
               ($claimFingerprint=due.expected) AS intact
+            )
+            SELECT claimed.*,claimed.message_id IS NOT NULL AS installed
+            FROM due LEFT JOIN claimed ON claimed.message_id=due.message_id::text
         """.trimIndent(), limits).singleOrNull()
         if (row == null) {
-            // Even a suppressed UPDATE can run triggers that replace the writer.
             verifyAdmission(admission)
             return@dispatchTransaction null
         }
+        check(row.boolean("installed")) { "EVENT claim skipped a locked delivery" }
         check(row.boolean("intact")) { "EVENT claim changed the selected delivery" }
         val event = row.unsignedEvent()
         val key = mapOf("message" to event.identity.messageId, "token" to row.string("lease_token"),
@@ -261,7 +269,7 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
               AND o.lease_until>clock_timestamp() AND o.lease_until<CAST(CAST(:proposed AS text) AS timestamptz)
         """.trimIndent(), key + ("proposed" to proposed))
         verifyAdmission(admission)
-        if (updated != 1L) return@dispatchTransaction null
+        check(updated == 1L) { "EVENT renewal lost the locked lease" }
         val renewed = key + ("granted" to proposed)
         // A trigger may have blocked past the old grant, or rewritten the new one.
         check(fetchAll("""
@@ -331,7 +339,7 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
                 .singleOrNull()?.string("scheduled")
             // The update clears the lease. Recheck its original deadline after any trigger waits.
             verifyAdmission(admission)
-            if (scheduled == null) return@dispatchTransaction
+            checkNotNull(scheduled) { "EVENT settlement lost the locked lease" }
             check(fetchAll("""
                 SELECT 1 FROM nd_outbox o WHERE message_id=CAST(:message AS uuid)
                   AND lease_token IS NULL AND lease_until IS NULL

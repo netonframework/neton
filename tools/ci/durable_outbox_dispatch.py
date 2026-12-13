@@ -237,6 +237,57 @@ def run(binary, *, deferred=False):
         print(f"DC-05 EVENT PASS: {phase} lease expiry rolls back; original receipt confirmed on replay")
 
 
+def recover_suppressed_write(binary):
+    with ExitStack() as stack:
+        sender_uri, sql = stack.enter_context(database("outbox"))
+        receiver_uri, received = stack.enter_context(database("receiver"))
+        token = secrets.token_hex(32)
+        _, receiver = start(stack, binary, "receiver", receiver_uri, token)
+        sql("""
+            CREATE TABLE leaked_turn(state text);
+            CREATE SEQUENCE attempted_turn;
+            CREATE FUNCTION suppress_turn() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                IF NEW.delivery_state=TG_ARGV[0] THEN
+                    PERFORM nextval('attempted_turn');
+                    INSERT INTO leaked_turn VALUES (NEW.delivery_state);
+                    RETURN NULL;
+                END IF;
+                RETURN NEW;
+            END $$;
+        """)
+        for state in ("LEASED", "HANDED_OFF"):
+            sql("""
+                ALTER SEQUENCE attempted_turn RESTART;
+                CREATE TRIGGER skip_turn BEFORE UPDATE OF delivery_state ON nd_outbox
+                    FOR EACH ROW EXECUTE FUNCTION suppress_turn(:'state');
+            """, state=state)
+            worker, port = start(stack, binary, "outbox", sender_uri, token, receiver, outbox_drain=True)
+            if state == "LEASED":
+                expiry = int(sql("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint+600;"))
+                body = json.dumps({"key": "skip-turn", "payload": "17", "deadline": expiry})
+                status, original = request(port, "/outbox/join", body, token)
+                expect(status, 200)
+            wait_for(lambda: sql("SELECT is_called FROM attempted_turn;"), lambda v: v == "t", state)
+            outcome = request(port, "/outbox/await-relay", "", token)
+            stop(worker)
+            # Sequence survives rollback, but transactional side effects must not.
+            expect(sql("SELECT count(*) FROM leaked_turn;"), "0")
+            expect(outcome, (200, b"WORKER_FAILED"))
+            expect(sql("SELECT delivery_state,attempts,receipt_id IS NULL FROM nd_outbox;"),
+                   "READY|0|t" if state == "LEASED" else "LEASED|1|t")
+            expect(received("SELECT count(*) FROM nd_dc03_inbox;"), "0" if state == "LEASED" else "1")
+            sql("DROP TRIGGER skip_turn ON nd_outbox;")
+        sql("UPDATE nd_outbox SET lease_until=clock_timestamp();")
+        _, port = start(stack, binary, "outbox", sender_uri, token, receiver, outbox_drain=True)
+        expect(request(port, "/outbox/submit", body, token), (200, original))
+        expect(sql("SELECT count(*) FROM outbox_fixture_business;"), "1")
+        wait_for(lambda: sql("SELECT delivery_state,attempts,receipt_id IS NOT NULL FROM nd_outbox;"),
+                 lambda v: v == "HANDED_OFF|2|t", "original delivery did not settle")
+        expect(received("SELECT balance,applies FROM ledger;"), "17|1")
+        print("DC-05 PASS: suppressed claim and ACK roll back, original key recovers once")
+
+
 def recover_saturated_outage(binary, *, skew=False):
     with ExitStack() as stack:
         sender_uri, sql = stack.enter_context(database("outbox"))
@@ -570,6 +621,7 @@ if __name__ == "__main__":
         recover_saturated_outage(binary, skew=True)
         raise SystemExit(0)
     if not args.mixed_expiry_only:
+        recover_suppressed_write(binary)
         run(binary)
         run(binary, deferred=True)
         recover_saturated_outage(binary)

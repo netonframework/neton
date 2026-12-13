@@ -19,7 +19,7 @@ from durable_dc03 import ROOT, _hold_fixture_lock, database, expect, request, st
 from durable_outbox_copy import wait_for
 from saga_recovery_capacity import process_log
 
-SETTLEMENT_EXIT_FAULTS = ("closed-ack", "closed-retry", "forged-audit", "changed-input", "skipped-ack")
+SETTLEMENT_EXIT_FAULTS = ("closed-ack", "closed-retry", "forged-audit", "changed-input", "skipped-ack", "disk-ack")
 
 
 def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callback=False, cancel=False, gate_timeout=False,
@@ -1430,7 +1430,10 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                     IF (NEW.state='CONFIRMED') = EXISTS (
                         SELECT FROM nd_async_result_pool_charge WHERE receipt_id=NEW.receipt_id
                     ) THEN RAISE EXCEPTION 'unexpected charge before deferred fault'; END IF;
-                    IF TG_ARGV[0]='forged-audit' THEN
+                    IF TG_ARGV[0]='disk-ack' THEN
+                        PERFORM nextval('fixture_settlement_witness');
+                        RAISE EXCEPTION 'fixture disk full after charge release' USING ERRCODE='53100';
+                    ELSIF TG_ARGV[0]='forged-audit' THEN
                         UPDATE nd_async_result_outbox SET recovery_audit=jsonb_build_object(
                             'auditId',gen_random_uuid(),'operationId',NEW.wire::jsonb->>'operationId',
                             'actor','fixture-result-operator','decidedAtEpochMillis',1,
@@ -1495,7 +1498,7 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                     WHERE state='LEASED' AND attempts=1 AND lease_until>clock_timestamp()
                     RETURNING attempts;
                 """), "1")
-            else:
+            elif settle_wait != "disk-ack":
                 # Expire before lock timeout so a timeout cannot stand in for post-lock fencing.
                 expect(receiver_sql("""
                     UPDATE nd_async_result_outbox SET lease_until=clock_timestamp()+interval '2 seconds'
@@ -1519,16 +1522,34 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
             elif settle_wait == "changed-wire" or decision_fault:
                 snapshot = "SELECT to_jsonb(o) FROM nd_async_result_outbox o FOR UPDATE;"
                 leased = receiver_sql(snapshot)
-                wake.set()
+                if settle_wait == "disk-ack":
+                    with _hold_fixture_lock(receiver_sql, "SELECT pg_backend_pid() FROM nd_async_result_pool_charge FOR UPDATE;",
+                                            "RESULT charge before deferred disk pause") as blocked:
+                        wake.set()
+                        blocked(1)
+                        expect(receiver_sql("SELECT is_called FROM fixture_settlement_witness;"), "f")
+                        expect(receiver_sql("SELECT receipt_id FROM nd_async_result_pool_charge;"), receipt)
+                        expect(receiver_sql("SELECT state,attempts FROM nd_async_result_outbox;"), "LEASED|1")
+                else:
+                    wake.set()
                 wait_for(lambda: receiver_sql("SELECT is_called FROM fixture_settlement_witness;"),
                          lambda called: called == "t", f"RESULT settlement fault reached: {settle_wait}")
                 expect(receiver_sql(snapshot), leased)
+                if settle_wait == "disk-ack":
+                    wait_for(lambda: process_log(receiver.pid).count("ASYNC_RESULT_STORAGE_PAUSED reason=DISK_FULL"),
+                             lambda count: count == 1, "deferred RESULT disk pause after matching ACK")
+                    expect(process_log(receiver.pid).count("ASYNC_RESULT_WORKER_ATTENTION"), 0)
                 if exit_fault:
                     expect(receiver_sql("SELECT to_jsonb(i) FROM nd_async_inbox i;"), original_inbox)
                     expect(receiver_sql("SELECT receipt_id FROM nd_async_result_pool_charge;"), receipt)
                     expect(receiver_sql("SELECT to_regclass('public.nd_inbox_restore_quarantine') IS NULL;"), "t")
                 expect(receiver_sql("SELECT result FROM nd_async_inbox;"), "credited:7")
                 expect(receiver_sql("SELECT lease_until>clock_timestamp() FROM nd_async_result_outbox;"), "t")
+                if settle_wait == "disk-ack":
+                    expect(receiver_sql("""
+                        UPDATE nd_async_result_outbox SET lease_until=clock_timestamp()-interval '1 second'
+                        WHERE state='LEASED' AND attempts=1 RETURNING receipt_id;
+                    """), receipt)
             elif settle_wait == "after-update":
                 wake.set()
                 wait_for(lambda: receiver_sql("SELECT is_called FROM fixture_settlement_witness;"),
@@ -1610,28 +1631,36 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                 receiver_sql("UPDATE nd_async_result_outbox SET send_until=1;")
             snapshot = "SELECT to_jsonb(o) FROM nd_async_result_outbox o FOR UPDATE;"
             before = receiver_sql(snapshot)
+            inbox_before = receiver_sql("SELECT to_jsonb(i) FROM nd_async_inbox i;")
             receiver_sql("""
                 CREATE SEQUENCE sweep_witness;
                 CREATE FUNCTION damage_sweep() RETURNS trigger LANGUAGE plpgsql AS $$
                 BEGIN
-                    PERFORM nextval('sweep_witness');
-                    IF TG_ARGV[0]='skip' THEN RETURN NULL;
+                    IF TG_ARGV[0]='skip' THEN
+                        PERFORM nextval('sweep_witness');
+                        RETURN NULL;
+                    ELSIF TG_ARGV[0]='canonical' THEN
+                        UPDATE nd_async_inbox SET payload=payload||'-drift' WHERE receipt_id=NEW.receipt_id;
+                        IF NOT FOUND THEN RAISE EXCEPTION 'missing canonical receipt'; END IF;
                     ELSIF TG_ARGV[0]='confirm' THEN
                         NEW.state := 'CONFIRMED';
                         NEW.last_failure := NULL;
                     ELSE
                         NEW.wire := NEW.wire || ' ';
                     END IF;
+                    PERFORM nextval('sweep_witness');
                     RETURN NEW;
                 END $$;
             """)
-            for fault in ("skip", "confirm", "wire"):
+            for fault in ("skip", "confirm", "wire", "canonical"):
                 receiver_sql("""
                     ALTER SEQUENCE sweep_witness RESTART;
-                    CREATE TRIGGER damaged_sweep BEFORE UPDATE ON nd_async_result_outbox
+                    CREATE :kind TRIGGER damaged_sweep :phase UPDATE ON nd_async_result_outbox :timing
                     FOR EACH ROW WHEN (NEW.state='NEEDS_ATTENTION')
                     EXECUTE FUNCTION damage_sweep(:'fault');
-                """, fault=fault)
+                """, fault=fault, kind="CONSTRAINT" if fault == "canonical" else "",
+                    phase="AFTER" if fault == "canonical" else "BEFORE",
+                    timing="DEFERRABLE INITIALLY DEFERRED" if fault == "canonical" else "")
                 broken, _ = boot()
                 wait_for(lambda: receiver_sql("SELECT is_called FROM sweep_witness;"),
                          lambda value: value == "t", f"expired RESULT reached {fault} trigger")
@@ -1639,11 +1668,12 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                          f"expired RESULT {fault} alarm")
                 stop(broken)
                 expect(receiver_sql(snapshot), before)
+                expect(receiver_sql("SELECT to_jsonb(i) FROM nd_async_inbox i;"), inbox_before)
                 if pooled_sweep:
                     expect(receiver_sql(charges), f"{receipt}|outcomes")
                 expect(len(wires), 1)
                 receiver_sql("DROP TRIGGER damaged_sweep ON nd_async_result_outbox;")
-            print("DC-05/DC-23 RESULT sweep PASS: skipped update, false confirmation and wire drift rolled back")
+            print("DC-05/DC-23 RESULT sweep PASS: skipped update, false confirmation, wire and Inbox drift rolled back")
         if migrate:
             receiver_sql("UPDATE nd_async_result_outbox SET last_failure='UNCONFIRMED';")
             if reserved_sink:

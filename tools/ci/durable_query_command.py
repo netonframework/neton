@@ -447,11 +447,17 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
 
         if claim_fault:
             src("""
+                CREATE TABLE leaked_claim(state text);
                 CREATE SEQUENCE query_claim_witness;
                 CREATE SEQUENCE query_poll_witness;
                 CREATE FUNCTION damage_query_claim() RETURNS trigger LANGUAGE plpgsql AS $$
                 BEGIN
-                    IF TG_WHEN='BEFORE' THEN
+                    IF TG_ARGV[0]='skip' THEN
+                        PERFORM nextval(CASE WHEN NEW.query_dispatch->>'state'='LEASED'
+                            THEN 'query_claim_witness' ELSE 'query_poll_witness' END::regclass);
+                        INSERT INTO leaked_claim VALUES (NEW.query_dispatch->>'state');
+                        RETURN NULL;
+                    ELSIF TG_WHEN='BEFORE' THEN
                         NEW.command_trace_id := NULL;
                         NEW.command_parent_span_id := NULL;
                         PERFORM nextval('query_claim_witness');
@@ -464,12 +470,12 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
                     RETURN NEW;
                 END $$;
                 CREATE TRIGGER damage_send BEFORE UPDATE OF query_dispatch ON nd_result_target
-                    FOR EACH ROW WHEN (NEW.query_dispatch->>'state'='LEASED') EXECUTE FUNCTION damage_query_claim();
-                CREATE TRIGGER damage_poll AFTER UPDATE OF query_dispatch ON nd_result_target
+                    FOR EACH ROW WHEN (NEW.query_dispatch->>'state'='LEASED') EXECUTE FUNCTION damage_query_claim(:'fault');
+                CREATE TRIGGER damage_poll :timing UPDATE OF query_dispatch ON nd_result_target
                     FOR EACH ROW WHEN (OLD.query_dispatch->>'state'='HANDED_OFF'
                         AND OLD.query_dispatch->>'token' IS NULL AND NEW.query_dispatch->>'token' IS NOT NULL)
-                    EXECUTE FUNCTION damage_query_claim();
-            """)
+                    EXECUTE FUNCTION damage_query_claim(:'fault');
+            """, fault=str(claim_fault), timing="BEFORE" if claim_fault == "skip" else "AFTER")
             snapshot = "SELECT query_dispatch,command_trace_id,command_parent_span_id FROM nd_result_target FOR UPDATE;"
             original = src(snapshot)
             expect(original.split("|")[1], trace_id)
@@ -478,6 +484,7 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
                      "QUERY send claim trace changed")
             expect(src(snapshot), original)
             stop(damaged)
+            expect(src("SELECT count(*) FROM leaked_claim;"), "0")
             expect((wires, lookups), ([], []))
             src("DROP TRIGGER damage_send ON nd_result_target;")
             release.set()
@@ -488,6 +495,7 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
                        "query_dispatch->>'token' IS NULL,command_trace_id FROM nd_result_target FOR UPDATE;"),
                    f"HANDED_OFF|{receipts[0]}|t|{trace_id}")
             stop(worker)
+            expect(src("SELECT count(*) FROM leaked_claim;"), "0")
             expect(lookups, [])
             expect(len(wires), 1)
             src("DROP TRIGGER damage_poll ON nd_result_target;")
@@ -715,7 +723,7 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
                 UPDATE nd_result_target SET query_dispatch=jsonb_set(query_dispatch,'{leaseUntil}',
                     to_jsonb(floor(extract(epoch FROM clock_timestamp())*1000)::bigint+3000));
             """)
-            corrupt = settle_wait in ("changed-receipt", "changed-trace", "changed-writer")
+            corrupt = settle_wait in ("changed-receipt", "changed-trace", "changed-writer", "skip")
             writer_sql = "SELECT to_jsonb(w) FROM nd_outbox_writer w FOR SHARE;"
             original_writer = src(writer_sql)
             if settle_wait == "in-flight":
@@ -735,10 +743,15 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
                 release.set()
             elif corrupt:
                 src("""
+                    CREATE TABLE leaked_settlement(state text);
                     CREATE SEQUENCE query_ack_witness;
                     CREATE FUNCTION change_query_ack() RETURNS trigger LANGUAGE plpgsql AS $$
                     BEGIN
                         PERFORM nextval('query_ack_witness');
+                        IF TG_ARGV[0]='skip' THEN
+                            INSERT INTO leaked_settlement VALUES ('ACK');
+                            RETURN NULL;
+                        END IF;
                         IF TG_ARGV[0]='changed-writer' THEN
                             UPDATE nd_outbox_writer SET generation=generation+1;
                         ELSIF TG_ARGV[0]='changed-trace' THEN
@@ -757,6 +770,10 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
                     CREATE FUNCTION change_query_poll() RETURNS trigger LANGUAGE plpgsql AS $$
                     BEGIN
                         PERFORM nextval('query_poll_witness');
+                        IF TG_ARGV[0]='skip' THEN
+                            INSERT INTO leaked_settlement VALUES ('POLL');
+                            RETURN NULL;
+                        END IF;
                         IF TG_ARGV[0]='changed-writer' THEN
                             UPDATE nd_outbox_writer SET drain_deadline=clock_timestamp();
                         ELSE
@@ -775,6 +792,7 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
                 wait_for(lambda: src("SELECT is_called FROM query_ack_witness;"),
                          lambda called: called == "t", "first handoff reached the receipt trigger")
                 expect(src(snapshot), original)
+                expect(src("SELECT count(*) FROM leaked_settlement;"), "0")
                 expect(src(writer_sql), original_writer)
                 expect(lookups, [])
             elif settle_wait in ("after-update", "deferred"):
@@ -825,6 +843,7 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
                 """), f"{receipts[0]}|2|t|{trace_id}")
                 expect(src(writer_sql), original_writer)
                 stop(sender)
+                expect(src("SELECT count(*) FROM leaked_settlement;"), "0")
                 expect(src("SELECT count(*) FROM nd_remote_result;"), "0")
                 src("""
                     DROP TRIGGER change_query_poll ON nd_result_target;
@@ -1041,6 +1060,8 @@ if __name__ == "__main__":
     verify_intent(executable)
     verify_dispatch(executable)
     verify_dispatch(executable, claim_fault=True)
+    verify_dispatch(executable, claim_fault="skip")
+    verify_dispatch(executable, settle_wait="skip")
     verify_dispatch(executable, migrate=True)
     verify_dispatch(executable, migrate=True, routed=True)
     verify_dispatch(executable, settle_wait=True)
