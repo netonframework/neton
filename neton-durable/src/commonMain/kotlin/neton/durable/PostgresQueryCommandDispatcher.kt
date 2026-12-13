@@ -131,22 +131,16 @@ class PostgresQueryCommandDispatcher(private val db: DbContext, private val scop
         val receipt = if (remaining > 0) withTimeoutOrNull(remaining) { row.withTrace { transport.deliver(command) } } else null
         val attempts = row.int("attempts")
         val cap = (250L shl (attempts - 1)).coerceAtMost(5_000)
-        settleOwned(key) {
-            execute("""
-                UPDATE nd_result_target t SET query_dispatch=jsonb_strip_nulls(jsonb_build_object(
-                    'state',CASE WHEN CAST(:receipt AS text) IS NOT NULL THEN 'HANDED_OFF'
-                          WHEN :attempts>=8 OR t.accept_until*1000<=$now THEN 'NEEDS_ATTENTION' ELSE 'RETRY' END,
-                    'attempts',CAST(:attempts AS integer),'receiptId',CAST(:receipt AS text),
-                    'lastFailure',CASE WHEN CAST(:receipt AS text) IS NOT NULL THEN NULL
-                          WHEN t.accept_until*1000<=$now THEN 'DEADLINE_ELAPSED'
-                          WHEN :attempts>=8 THEN 'ATTEMPTS_EXHAUSTED' ELSE 'UNCONFIRMED' END,
-                    'nextAt',CASE WHEN CAST(:receipt AS text) IS NULL THEN $now+CAST(:delay AS bigint) END))
-                FROM nd_outbox_writer w WHERE w.singleton AND $owned
-                    AND LEAST((t.query_dispatch->>'leaseUntil')::bigint,t.accept_until*1000)>$now
-                    AND (w.drain_deadline IS NULL OR w.drain_deadline>clock_timestamp())
-            """.trimIndent(), key + mapOf("receipt" to receipt?.receiptId, "attempts" to attempts,
-                "delay" to Random.nextLong(cap / 2, cap + 1)))
-        }
+        settleOwned(key, poll = false, next = """
+            jsonb_strip_nulls(jsonb_build_object(
+                'state',CASE WHEN CAST(:receipt AS text) IS NOT NULL THEN 'HANDED_OFF'
+                      WHEN :attempts>=8 THEN 'NEEDS_ATTENTION' ELSE 'RETRY' END,
+                'attempts',CAST(:attempts AS integer),'receiptId',CAST(:receipt AS text),
+                'lastFailure',CASE WHEN CAST(:receipt AS text) IS NOT NULL THEN NULL
+                      WHEN :attempts>=8 THEN 'ATTEMPTS_EXHAUSTED' ELSE 'UNCONFIRMED' END,
+                'nextAt',CASE WHEN CAST(:receipt AS text) IS NULL THEN $now+CAST(:delay AS bigint) END))
+        """.trimIndent(), values = mapOf("receipt" to receipt?.receiptId, "attempts" to attempts,
+            "delay" to Random.nextLong(cap / 2, cap + 1)))
         return true
     }
 
@@ -195,35 +189,42 @@ class PostgresQueryCommandDispatcher(private val db: DbContext, private val scop
         if (receipt != null && receipt.receiptId == row.string("receipt_id") && receipt.state != AsyncInboxState.RECEIVED) {
             results.settlePolled(row.string("id"), InboxResultTarget(command.identity, command.acceptUntil), receipt, row.string("token"))
         }
-        settleOwned(key) {
-            execute("""
-                UPDATE nd_result_target t SET query_dispatch=(t.query_dispatch-'token'-'leaseUntil')||jsonb_build_object(
-                    'nextPollAt',LEAST($now+CAST(:delay AS bigint),s.retention_until*1000))
-                FROM nd_outbox_writer w, nd_submission s WHERE w.singleton AND $owned
-                  AND s.operation_id=t.operation_id AND NOT s.details_compacted
-                  AND LEAST((t.query_dispatch->>'leaseUntil')::bigint,s.retention_until*1000)>$now
-                  AND (w.drain_deadline IS NULL OR w.drain_deadline>clock_timestamp())
-            """.trimIndent(), key + ("delay" to Random.nextLong(500, 1001)))
-        }
+        settleOwned(key, poll = true, next = """
+            (t.query_dispatch-'token'-'leaseUntil')||jsonb_build_object(
+                'nextPollAt',LEAST($now+CAST(:delay AS bigint),s.retention_until*1000))
+        """.trimIndent(), values = mapOf("delay" to Random.nextLong(500, 1001)))
         return true
     }
 
-    private suspend fun settleOwned(key: Map<String, Any>, write: suspend DbContext.() -> Long) {
+    private suspend fun settleOwned(key: Map<String, Any>, poll: Boolean, next: String, values: Map<String, Any?>) {
         bridge.settleEvidence {
-            // Handoff uses the acceptance window; a poll may continue through retention.
-            // Keep the original fence because both writes remove the token and lease.
-            val cutoff = fetchAll("""
-                SELECT LEAST((t.query_dispatch->>'leaseUntil')::bigint,
-                    CASE WHEN t.query_dispatch->>'state'='LEASED' THEN t.accept_until ELSE s.retention_until END * 1000,
-                    floor(extract(epoch FROM w.drain_deadline)*1000)::bigint) AS cutoff
+            // Pin the exact decision before any trigger can change the receipt, attempts or next deadline.
+            val window = if (poll) "s.retention_until" else "t.accept_until"
+            val phase = if (poll) "t.query_dispatch->>'state'='HANDED_OFF' AND NOT s.details_compacted"
+                else "t.query_dispatch->>'state'='LEASED'"
+            val decision = fetchAll("""
+                SELECT LEAST((t.query_dispatch->>'leaseUntil')::bigint, $window * 1000,
+                    floor(extract(epoch FROM w.drain_deadline)*1000)::bigint) AS cutoff,
+                    ($next)::text AS expected,t.command_trace_id,t.command_parent_span_id
                 FROM nd_result_target t JOIN nd_submission s USING(operation_id)
-                CROSS JOIN nd_outbox_writer w WHERE w.singleton AND $owned FOR UPDATE OF t
-            """.trimIndent(), key).singleOrNull()?.long("cutoff") ?: return@settleEvidence
-            if (write() == 1L) check(fetchAll("""
+                CROSS JOIN nd_outbox_writer w WHERE w.singleton AND $owned AND $phase FOR UPDATE OF t
+            """.trimIndent(), key + values).singleOrNull() ?: return@settleEvidence
+            val args = key + mapOf("cutoff" to decision.long("cutoff"), "expected" to decision.string("expected"))
+            if (execute("""
+                UPDATE nd_result_target t SET query_dispatch=CAST(:expected AS jsonb)
+                FROM nd_submission s, nd_outbox_writer w
+                WHERE w.singleton AND s.operation_id=t.operation_id AND $owned AND $phase
+                  AND $now<CAST(:cutoff AS bigint) AND $now<$window * 1000
+                  AND (w.drain_deadline IS NULL OR w.drain_deadline>clock_timestamp())
+            """.trimIndent(), args) == 1L) check(fetchAll("""
                 SELECT 1 FROM nd_result_target t WHERE t.operation_id=CAST(:id AS uuid)
-                  AND t.target_id=:target AND t.query_dispatch->>'token' IS NULL
-                  AND t.query_dispatch->>'leaseUntil' IS NULL AND $now<CAST(:cutoff AS bigint)
-            """.trimIndent(), (key - "token") + ("cutoff" to cutoff)).size == 1)
+                  AND t.target_id=:target AND t.query_dispatch=CAST(:expected AS jsonb)
+                  AND t.command_trace_id IS NOT DISTINCT FROM CAST(:trace AS text)
+                  AND t.command_parent_span_id IS NOT DISTINCT FROM CAST(:parent AS text)
+                  AND t.query_dispatch->>'token' IS NULL AND t.query_dispatch->>'leaseUntil' IS NULL
+                  AND $now<CAST(:cutoff AS bigint)
+            """.trimIndent(), (args - "token") + mapOf("trace" to decision.stringOrNull("command_trace_id"),
+                "parent" to decision.stringOrNull("command_parent_span_id"))).size == 1)
         }
     }
 

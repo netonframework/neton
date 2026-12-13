@@ -585,7 +585,45 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
                 UPDATE nd_result_target SET query_dispatch=jsonb_set(query_dispatch,'{leaseUntil}',
                     to_jsonb(floor(extract(epoch FROM clock_timestamp())*1000)::bigint+3000));
             """)
-            if settle_wait == "after-update":
+            corrupt = settle_wait in ("changed-receipt", "changed-trace")
+            if corrupt:
+                src("""
+                    CREATE SEQUENCE query_ack_witness;
+                    CREATE FUNCTION change_query_ack() RETURNS trigger LANGUAGE plpgsql AS $$
+                    BEGIN
+                        PERFORM nextval('query_ack_witness');
+                        IF TG_ARGV[0]='changed-trace' THEN
+                            NEW.command_trace_id := NULL;
+                            NEW.command_parent_span_id := NULL;
+                        ELSE
+                            NEW.query_dispatch := jsonb_set(NEW.query_dispatch,'{receiptId}',to_jsonb(gen_random_uuid()));
+                        END IF;
+                        RETURN NEW;
+                    END $$;
+                    CREATE TRIGGER change_query_ack BEFORE UPDATE ON nd_result_target
+                        FOR EACH ROW WHEN (OLD.query_dispatch->>'state'='LEASED'
+                            AND OLD.query_dispatch->>'attempts'='1' AND NEW.query_dispatch->>'state'='HANDED_OFF')
+                        EXECUTE FUNCTION change_query_ack(:'fault');
+                    CREATE SEQUENCE query_poll_witness;
+                    CREATE FUNCTION change_query_poll() RETURNS trigger LANGUAGE plpgsql AS $$
+                    BEGIN
+                        PERFORM nextval('query_poll_witness');
+                        NEW.query_dispatch := jsonb_set(NEW.query_dispatch,'{attempts}','99'::jsonb);
+                        RETURN NEW;
+                    END $$;
+                    CREATE TRIGGER change_query_poll BEFORE UPDATE ON nd_result_target
+                        FOR EACH ROW WHEN (OLD.query_dispatch->>'state'='HANDED_OFF'
+                            AND OLD.query_dispatch->>'token' IS NOT NULL AND NEW.query_dispatch->>'token' IS NULL)
+                        EXECUTE FUNCTION change_query_poll();
+                """, fault=settle_wait)
+                snapshot = "SELECT query_dispatch,command_trace_id,command_parent_span_id FROM nd_result_target FOR UPDATE;"
+                original = src(snapshot)
+                release.set()
+                wait_for(lambda: src("SELECT is_called FROM query_ack_witness;"),
+                         lambda called: called == "t", "first handoff reached the receipt trigger")
+                expect(src(snapshot), original)
+                expect(lookups, [])
+            elif settle_wait == "after-update":
                 src("""
                     CREATE SEQUENCE query_ack_witness;
                     CREATE FUNCTION stall_query_ack() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -619,11 +657,35 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
             expect(wires, [wires[0], wires[0]])
             expect(receipts, [receipts[0], receipts[0]])
             release_second.set()
-            wait_for(lambda: src("SELECT query_dispatch->>'state',query_dispatch->>'attempts' FROM nd_result_target;"),
-                     lambda value: value == "HANDED_OFF|2", "only the fresh QUERY claim confirms handoff")
+            wait_for(lambda: src("SELECT query_dispatch->>'state',query_dispatch->>'attempts',query_dispatch->>'receiptId' "
+                                 "FROM nd_result_target;"),
+                     lambda value: value == f"HANDED_OFF|2|{receipts[0]}", "only the fresh QUERY claim confirms handoff")
+            if corrupt:
+                wait_for(lambda: src("SELECT is_called FROM query_poll_witness;"),
+                         lambda called: called == "t", "poll reached the settlement trigger")
+                expect(src("""
+                    SELECT query_dispatch->>'receiptId',query_dispatch->>'attempts',
+                           query_dispatch->>'token' IS NOT NULL,command_trace_id
+                    FROM nd_result_target FOR UPDATE;
+                """), f"{receipts[0]}|2|t|{trace_id}")
+                stop(sender)
+                expect(src("SELECT count(*) FROM nd_remote_result;"), "0")
+                src("""
+                    DROP TRIGGER change_query_poll ON nd_result_target;
+                    UPDATE nd_result_target SET query_dispatch=query_dispatch||'{"leaseUntil":0,"nextPollAt":0}'::jsonb;
+                """)
             _, receiver_port = boot_receiver(worker=True)
             wait_for(lambda: dst("SELECT balance,applies FROM ledger;"), lambda value: value == "7|1",
                      "QUERY replay has one business effect")
+            if corrupt:
+                allow_terminal.set()
+                boot_sender()
+                wait_for(lambda: src("SELECT state FROM nd_remote_result;"), lambda state: state == "SUCCEEDED",
+                         "restart resumed the original poll without resending the command")
+                expect(dst("SELECT balance,applies FROM ledger;"), "7|1")
+                expect(len(wires), 2)
+                print(f"DC-05/DC-30 QUERY {settle_wait} PASS: handoff and poll roll back; restart only queries the original")
+                return
             phase = "after update" if settle_wait == "after-update" else "waiting for the row"
             print(f"DC-05/DC-30 QUERY settlement PASS: expired {phase}; fresh original replay confirms once")
             return
@@ -770,6 +832,8 @@ if __name__ == "__main__":
     verify_dispatch(executable, migrate=True)
     verify_dispatch(executable, settle_wait=True)
     verify_dispatch(executable, settle_wait="after-update")
+    verify_dispatch(executable, settle_wait="changed-receipt")
+    verify_dispatch(executable, settle_wait="changed-trace")
     verify_dispatch(executable, accept_cutoff=True)
     verify_dispatch(executable, migrate=True, retention_cutoff=True)
     verify_dispatch(executable, locked_expired=True)
