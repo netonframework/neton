@@ -2595,6 +2595,8 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 "UPDATE ns_saga_start SET input_digest=repeat('0',64)",
                 "UPDATE ns_serial_saga_recovery_evidence SET evidence_id='substituted'",
                 "DELETE FROM ns_serial_saga_recovery_evidence",
+                "DELETE FROM ns_serial_saga_command_scope WHERE command_scope=(SELECT scope FROM nd_management_command WHERE command_id='refund-recovery')",
+                "DELETE FROM ns_serial_saga_command_scope WHERE command_scope=(SELECT scope FROM nd_management_command WHERE command_id='archive-first')",
                 "UPDATE ns_serial_saga SET input_json='{}'",
                 "UPDATE ns_serial_saga_intent SET payload_json='{}'",
                 "UPDATE ns_serial_saga_retention SET input_sha256=repeat('0',64)",
@@ -2652,6 +2654,32 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             """
             prior_refund = coordinator(refund_sql)
             expect(prior_refund.split("|")[:2], ["f", "t"])
+            registry_sql = "SELECT to_jsonb(m) FROM ns_serial_saga_command_scope m ORDER BY command_scope;"
+            registry = coordinator(registry_sql)
+            coordinator("""
+                CREATE SEQUENCE late_registry_seen;
+                CREATE FUNCTION lose_registry() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    DELETE FROM ns_serial_saga_command_scope WHERE command_scope=(
+                        SELECT scope FROM nd_management_command WHERE command_id=TG_ARGV[0]);
+                    IF FOUND THEN PERFORM nextval('late_registry_seen'); END IF;
+                    RETURN NEW;
+                END $$;
+            """)
+            for count, domain_command in enumerate(("refund-recovery", "archive-first"), 1):
+                coordinator("""
+                    CREATE CONSTRAINT TRIGGER lose_registry AFTER UPDATE OF conflicting_result_seen ON ns_serial_saga_intent
+                    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION lose_registry(:'command');
+                """, command=domain_command)
+                try:
+                    expect(call("result", late), (409, b"FENCED"))
+                    expect(coordinator("SELECT last_value,is_called FROM late_registry_seen;"), f"{count}|t")
+                finally:
+                    coordinator("DROP TRIGGER lose_registry ON ns_serial_saga_intent;")
+                expect(coordinator(registry_sql), registry)
+                expect(coordinator(refund_sql), prior_refund)
+                expect(coordinator(identity_sql), original_identity)
+            coordinator("DROP FUNCTION lose_registry();")
             coordinator("""
                 CREATE SEQUENCE late_drift_seen;
                 CREATE FUNCTION late_drift() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -2968,6 +2996,16 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             expect(traffic, seen)
             # Damage only the isolated destination after verifying the intact restore.
             recovery_lookup = json.dumps(dict(plan=json.loads(plan), receiptId=receipt))
+            target("""
+                CREATE TABLE saved_registry AS SELECT * FROM ns_serial_saga_command_scope
+                    WHERE command_scope=(SELECT scope FROM nd_management_command WHERE receipt_id=:'receipt');
+                DELETE FROM ns_serial_saga_command_scope WHERE command_scope IN (SELECT command_scope FROM saved_registry);
+            """, receipt=receipt)
+            for query in (recovery_key, recovery_lookup):
+                expect(call("management-audit", query, operator), (503, b"UNKNOWN"))
+            target("INSERT INTO ns_serial_saga_command_scope SELECT * FROM saved_registry; DROP TABLE saved_registry;")
+            for query in (recovery_key, recovery_lookup):
+                expect(call("management-audit", query, operator), (200, f"{receipt}|refund-recovery|APPLIED".encode()))
             for damage in ("UPDATE ns_serial_saga_recovery_evidence SET evidence_id='substituted';",
                            "DELETE FROM ns_serial_saga_recovery_evidence;"):
                 target(damage)
@@ -2991,7 +3029,9 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             target("""DELETE FROM ns_serial_saga_command_scope WHERE command_scope=(
                         SELECT scope FROM nd_management_command WHERE receipt_id=:'receipt');""",
                    receipt=json.loads(archived_receipt)["receiptId"])
-            expect(call("management-audit", archive_key, operator), (503, b"UNKNOWN"))
+            archive_lookup = json.dumps(dict(plan=json.loads(plan), receiptId=json.loads(archived_receipt)["receiptId"]))
+            for query in (archive_key, archive_lookup):
+                expect(call("management-audit", query, operator), (503, b"UNKNOWN"))
             expect(traffic, seen)
             print("DC-31/DC-39 audit key PASS: original decisions after restore; missing audit or registry stays unknown")
             print("DC-21 archived restore PASS: evidence, capacity and audit sealed; only live target serves original keys")

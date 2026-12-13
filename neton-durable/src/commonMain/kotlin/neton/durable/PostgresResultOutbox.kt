@@ -278,10 +278,7 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
 
     internal suspend fun statusAt(receiptId: String, proof: MigrationActivationReceipt?): ResultDeliveryStatus? {
         require(outboxUuid.matches(receiptId))
-        check(!db.inTransaction()) { "RESULT status requires a fresh reader transaction" }
-        return db.transaction {
-            if (proof == null) inboxAdmission(scope, InboxProfile.ASYNC)
-            else inboxAuthorityAdmission(scope, InboxProfile.ASYNC, proof)
+        return db.inboxTransaction(scope, InboxProfile.ASYNC, proof) {
             recoveryRow(receiptId, lock = false, optionalAudit = true)?.let {
                 val state = ResultDeliveryState.valueOf(it.string("state"))
                 // Damaged work remains visible for diagnosis, but cannot prove confirmation.
@@ -297,7 +294,7 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
     /** V047. Read only; no sender contact, settlement, or replay. Authorize audit access for this scope. */
     suspend fun lookupEvidenceAudit(receiptId: String, authorize: suspend () -> Boolean): AuthorityLookup<ResultEvidenceAudit> {
         require(outboxUuid.matches(receiptId))
-        check(!db.inTransaction())
+        db.requireStandaloneInbox()
         return authorizedAuditRead(authorize) {
             evidenceAuditAt(receiptId, null)?.let { AuthorityLookup.Found(it) } ?: AuthorityLookup.NotFound
         }
@@ -316,9 +313,7 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
         }
 
     internal suspend fun evidenceAuditAt(receiptId: String, proof: MigrationActivationReceipt?): ResultEvidenceAudit? =
-        db.transaction {
-            if (proof == null) inboxAdmission(scope, InboxProfile.ASYNC)
-            else inboxAuthorityAdmission(scope, InboxProfile.ASYNC, proof)
+        db.inboxTransaction(scope, InboxProfile.ASYNC, proof) {
             recoveryRow(receiptId, lock = false)?.checkedAudit()
         }
 
@@ -342,10 +337,7 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
     suspend fun summary(): ResultDeliverySummary = summaryAt(null)
 
     internal suspend fun summaryAt(proof: MigrationActivationReceipt?): ResultDeliverySummary {
-        check(!db.inTransaction()) { "RESULT summary requires a fresh reader transaction" }
-        return db.transaction {
-            if (proof == null) inboxAdmission(scope, InboxProfile.ASYNC)
-            else inboxAuthorityAdmission(scope, InboxProfile.ASYNC, proof)
+        return db.inboxTransaction(scope, InboxProfile.ASYNC, proof) {
             val row = fetchAll("""
                 SELECT count(*) FILTER (WHERE state='PENDING') AS pending,
                        count(*) FILTER (WHERE state='LEASED') AS leased,
@@ -355,7 +347,11 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
                            greatest(0,floor(extract(epoch FROM statement_timestamp()-min(input.received_at))*1000))::bigint
                        END AS oldest_unconfirmed_age,
                        (SELECT count(*) FROM nd_async_inbox WHERE $inboxWhere AND $awaitingResultPredicate)
-                         AS awaiting_result
+                         AS awaiting_result,
+                       EXISTS (SELECT FROM nd_async_inbox i WHERE $inboxWhere AND $boundTerminal
+                           AND NOT EXISTS (SELECT FROM nd_async_result_outbox d WHERE d.receipt_id=i.receipt_id
+                               AND d.namespace=i.namespace AND d.tenant=i.tenant
+                               AND d.source_id=i.source_id AND d.target_id=i.target_id)) AS missing_result
                 FROM nd_async_result_outbox q
                 LEFT JOIN LATERAL (
                     SELECT i.received_at FROM nd_async_inbox i
@@ -363,6 +359,7 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
                 ) input ON true
                 WHERE $inboxWhere
             """.trimIndent(), args).single()
+            if (row.boolean("missing_result")) throw InboxUnavailable()
             ResultDeliverySummary(row.long("pending"), row.long("leased"), row.long("confirmed"), row.long("attention"),
                 row.longOrNull("oldest_unconfirmed_age"), row.long("awaiting_result"))
         }
@@ -377,6 +374,7 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
     suspend fun reconcileEvidence(command: ResultEvidenceCommand, actor: String, authorize: suspend () -> Boolean,
         readTrusted: suspend (SenderResultProofRequest) -> SenderResultPushAck?): ResultEvidenceAudit? {
         require(validEvidenceFields(command, actor))
+        db.requireStandaloneInbox()
         suspend fun requireAccess() { if (!authorize()) throw CommandDenied() }
         fun Row.replay(): ResultEvidenceAudit? {
             val audit = checkedAudit()
@@ -412,13 +410,15 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
         val proof = SenderResultProofRequest(original.operationId, original.receipt.identity, command.receiptId)
         val evidence = withTimeoutOrNull(5_000) { readTrusted(proof) }
         requireAccess()
-        if (evidence != SenderResultPushAck(1, original)) return null
+        val matched = evidence == SenderResultPushAck(1, original)
         val result = db.inboxTransaction(scope, InboxProfile.ASYNC) {
-            val row = recoveryRow(command.receiptId, lock = true)
+            // Even an unavailable proof may have raced a committed command or a cutover.
+            // Re-admit before answering, but only take write locks for valid evidence.
+            val row = recoveryRow(command.receiptId, lock = matched)
             requireAccess()
             if (row == null) return@inboxTransaction null
             if (row.stringOrNull("recovery_audit") != null) return@inboxTransaction row.replay()
-            if (!row.candidate() || !row.sameDelivery()) return@inboxTransaction null
+            if (!matched || !row.candidate() || !row.sameDelivery()) return@inboxTransaction null
             if (!resultChargesMatch(scope, command.receiptId, released = false)) throw InboxUnavailable()
             val clock = fetchAll("""
                 SELECT gen_random_uuid()::text AS id,
@@ -436,7 +436,8 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
             execute("SET CONSTRAINTS ALL IMMEDIATE")
             // Audit and pool release must describe the same decision even after trigger execution.
             val saved = recoveryRow(command.receiptId, lock = false) ?: throw InboxUnavailable()
-            if (saved.checkedAudit() != audit || !saved.sameDelivery()) throw InboxUnavailable()
+            if (saved.checkedAudit() != audit || !saved.sameDelivery() ||
+                saved.string("scheduled") != row.string("scheduled")) throw InboxUnavailable()
             if (!resultChargesMatch(scope, command.receiptId, released = true)) throw InboxUnavailable()
             requireAccess()
             audit
@@ -449,7 +450,7 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
     private suspend fun DbContext.recoveryRow(receiptId: String, lock: Boolean, optionalAudit: Boolean = false): Row? = fetchAll("""
         SELECT q.receipt_id::text AS id,q.state,q.attempts,q.last_failure,q.wire,q.send_until,
             ${if (optionalAudit) "to_jsonb(q)->>'recovery_audit'" else "q.recovery_audit::text"} AS recovery_audit,
-            i.message_id,i.invocation_id,i.digest,i.result,i.rejection,
+            q.next_attempt_at::text AS scheduled,i.message_id,i.invocation_id,i.digest,i.result,i.rejection,
             to_jsonb(i)->>'receiver_trace_id' AS receiver_trace_id,
             to_jsonb(i)->>'receiver_parent_span_id' AS receiver_parent_span_id,
             to_jsonb(i)->>'result_operation_id' AS bound_operation,
@@ -463,8 +464,12 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
         WHERE q.namespace=:ns AND q.tenant=:tenant AND q.source_id=:src AND q.target_id=:dst
           AND q.receipt_id=CAST(:id AS uuid)
         ${if (lock) "FOR UPDATE OF q" else ""}
-    """.trimIndent(), args + ("id" to receiptId)).singleOrNull()?.also {
-        if (it.stringOrNull("message_id") == null) throw InboxUnavailable()
+    """.trimIndent(), args + ("id" to receiptId)).singleOrNull().also { row ->
+        if (row != null) {
+            if (row.stringOrNull("message_id") == null) throw InboxUnavailable()
+        } else if (fetchAll("""
+            SELECT 1 FROM nd_async_inbox i WHERE $inboxWhere AND i.receipt_id=CAST(:id AS uuid) AND $boundTerminal
+        """.trimIndent(), args + ("id" to receiptId)).isNotEmpty()) throw InboxUnavailable()
     }
 
     /**
@@ -785,6 +790,9 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
 private const val resultQueueLimit = 4096L
 private const val resultOutstandingLimit = 256L
 private const val awaitingResultPredicate = "canonical_message_id IS NULL AND result IS NULL AND rejection IS NULL"
+// V045 requires a co-committed delivery. Older, unbound Inbox rows have no such obligation.
+private const val boundTerminal = """i.canonical_message_id IS NULL AND to_jsonb(i)->>'result_operation_id' IS NOT NULL
+    AND (i.result IS NOT NULL OR i.rejection IS NOT NULL)"""
 
 // Count a reservation or its materialized delivery, never an alias. Pool migration must
 // preserve these per-scope limits even if the shared pool has more free permits.

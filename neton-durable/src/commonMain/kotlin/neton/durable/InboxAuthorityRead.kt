@@ -60,21 +60,19 @@ class InboxAuthorityRead(
     }
 
     /** Look up delivery separately from the business receipt; absence requires proven target authority. */
-    suspend fun lookupResultDelivery(receiptId: String): AuthorityLookup<ResultDeliveryStatus> {
+    suspend fun lookupResultDelivery(receiptId: String): AuthorityLookup<ResultDeliveryStatus> =
+        lookupResultDelivery(receiptId) { true }
+
+    suspend fun lookupResultDelivery(receiptId: String,
+        authorize: suspend () -> Boolean): AuthorityLookup<ResultDeliveryStatus> {
         require(plan.move.profile == InboxProfile.ASYNC && outboxUuid.matches(receiptId))
-        check(!targetDb.inTransaction()) { "An authority lookup must not join a caller transaction" }
-        return lookup { PostgresResultOutbox(targetDb, plan.move.scope).statusAt(receiptId, it) }
+        return lookup(authorize) { PostgresResultOutbox(targetDb, plan.move.scope).statusAt(receiptId, it) }
     }
 
     /** Resolve the original V047 decision without resubmitting the command or consulting the sender. */
     suspend fun lookupResultAudit(receiptId: String, authorize: suspend () -> Boolean): AuthorityLookup<ResultEvidenceAudit> {
         require(plan.move.profile == InboxProfile.ASYNC && outboxUuid.matches(receiptId))
-        check(!targetDb.inTransaction())
-        return authorizedAuditRead(authorize) {
-            val proof = resolver.resolve() ?: return@authorizedAuditRead AuthorityLookup.Unknown
-            PostgresResultOutbox(targetDb, plan.move.scope).evidenceAuditAt(receiptId, proof)
-                ?.let { AuthorityLookup.Found(it) } ?: AuthorityLookup.NotFound
-        }
+        return lookup(authorize) { PostgresResultOutbox(targetDb, plan.move.scope).evidenceAuditAt(receiptId, it) }
     }
 
     /** Only a proven target can establish that the original command key is absent. */
@@ -90,26 +88,29 @@ class InboxAuthorityRead(
         }
 
     /** Missing authority is UNKNOWN, not an empty backlog. A proven scoped summary is always FOUND. */
-    suspend fun lookupResultSummary(): AuthorityLookup<ResultDeliverySummary> {
+    suspend fun lookupResultSummary(): AuthorityLookup<ResultDeliverySummary> = lookupResultSummary { true }
+
+    suspend fun lookupResultSummary(authorize: suspend () -> Boolean): AuthorityLookup<ResultDeliverySummary> {
         require(plan.move.profile == InboxProfile.ASYNC)
-        check(!targetDb.inTransaction()) { "An authority lookup must not join a caller transaction" }
-        return lookup { PostgresResultOutbox(targetDb, plan.move.scope).summaryAt(it) }
+        return lookup(authorize) { PostgresResultOutbox(targetDb, plan.move.scope).summaryAt(it) }
     }
 
-    private suspend fun validateLookup(id: DeliveryIdentity, profile: InboxProfile) {
+    private fun validateLookup(id: DeliveryIdentity, profile: InboxProfile) {
         val scope = plan.move.scope
         require(profile == plan.move.profile && id.protocolVersion == 1 &&
             id.namespace == scope.namespace && id.tenant == scope.tenant &&
             id.source == scope.source && id.target == scope.target)
         require(listOf(id.messageId, id.invocationId).all { it.length in 1..128 && '\u0000' !in it } &&
             inboxHash(id.requestDigest))
-        check(!targetDb.inTransaction()) { "An authority lookup must not join a caller transaction" }
     }
 
-    private suspend fun <T : Any> lookup(authorize: suspend () -> Boolean = { true },
-        read: suspend (MigrationActivationReceipt) -> T?): AuthorityLookup<T> = authorizedAuthorityRead(authorize) {
-        val proof = resolver.resolve() ?: return@authorizedAuthorityRead AuthorityLookup.Unknown
-        read(proof)?.let { AuthorityLookup.Found(it) } ?: AuthorityLookup.NotFound
+    private suspend fun <T : Any> lookup(authorize: suspend () -> Boolean,
+        read: suspend (MigrationActivationReceipt) -> T?): AuthorityLookup<T> {
+        targetDb.requireStandaloneInbox("An authority lookup must not join a caller transaction")
+        return authorizedAuthorityRead(authorize) {
+            val proof = resolver.resolve() ?: return@authorizedAuthorityRead AuthorityLookup.Unknown
+            read(proof)?.let { AuthorityLookup.Found(it) } ?: AuthorityLookup.NotFound
+        }
     }
 }
 

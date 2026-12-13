@@ -34,7 +34,28 @@ def verify_attach_atomicity(sql, call, operation, body):
             expect(response, (409, b"REFUSED"))
         finally:
             sql(f"DROP TRIGGER fixture_skip_attachment ON {table}; DROP FUNCTION fixture_skip_attachment();")
-    print(f"DC-33/DC-54 {operation} PASS: suppressed reference or LIVE transition rolls back")
+    sql("""
+        CREATE SEQUENCE fixture_attachment_witness;
+        CREATE FUNCTION fixture_remove_attachment() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            DELETE FROM nd_payload_ref WHERE tenant=NEW.tenant AND object_key=NEW.object_key AND owner=NEW.owner;
+            IF FOUND THEN PERFORM nextval('fixture_attachment_witness'); END IF;
+            RETURN NULL;
+        END $$;
+        CREATE CONSTRAINT TRIGGER fixture_remove_attachment AFTER INSERT ON nd_payload_ref
+            DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION fixture_remove_attachment();
+    """)
+    try:
+        expect(call(operation, body), (409, b"REFUSED"))
+        expect(sql("SELECT is_called FROM fixture_attachment_witness;"), "t")
+        expect(sql("""
+            SELECT state,(SELECT count(*) FROM nd_payload_ref WHERE object_key=:'key')
+            FROM nd_payload WHERE object_key=:'key';
+        """, key=key), "STAGED|0")
+    finally:
+        sql("DROP TRIGGER fixture_remove_attachment ON nd_payload_ref; DROP FUNCTION fixture_remove_attachment(); "
+            "DROP SEQUENCE fixture_attachment_witness;")
+    print(f"DC-33/DC-54 {operation} PASS: suppressed write and deferred reference loss roll back")
 
 
 def minio(stack, fault_writer=False, credential_rotation=False):

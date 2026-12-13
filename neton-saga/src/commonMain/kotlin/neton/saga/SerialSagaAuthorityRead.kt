@@ -99,7 +99,7 @@ class SerialSagaAuthorityRead(private val target: DbContext, private val plan: S
         require(actor.length in 1..128 && '\u0000' !in actor)
         return atTarget({ throw CommandDenied() }, AuthorityLookup.Unknown, authorize) {
             // A receipt UUID alone cannot identify the scope. Hide unrelated domains.
-            readAudit(actor, "c.receipt_id=CAST(:receipt AS uuid) AND m.command_scope IS NOT NULL",
+            readAudit(actor, "c.receipt_id=CAST(:receipt AS uuid)",
                 mapOf("receipt" to receiptId))
         }
     }
@@ -139,11 +139,19 @@ class SerialSagaAuthorityRead(private val target: DbContext, private val plan: S
             WHERE $predicate AND c.actor=:actor
         """.trimIndent(), plan.scope.serialArgs + args + ("actor" to actor)).singleOrNull()
             ?: return AuthorityLookup.NotFound
-        if (!row.boolean("registered")) return AuthorityLookup.Unknown
+        val domain = row.string("scope")
+        val declared = legacyKinds(plan)[domain]?.name
+        if (!row.boolean("registered")) {
+            // A scoped key, pinned domain or scoped recovery proof establishes ownership
+            // even when the registry was lost. Never disclose an unrelated UUID.
+            return if (recovery != null || declared != null || row.stringOrNull("recovery_saga") != null)
+                AuthorityLookup.Unknown else AuthorityLookup.NotFound
+        }
         val outcome = row.string("outcome")
         check(row.stringOrNull("audit_outcome") == outcome) { "Incomplete Saga management audit" }
         val receipt = CommandReceipt(row.string("receipt"), CommandDecision.valueOf(outcome))
-        val kind = row.stringOrNull("kind") ?: legacyKinds(plan)[row.string("scope")]?.name
+        val kind = row.stringOrNull("kind") ?: declared
+        if (declared != null && declared != kind) return AuthorityLookup.Unknown
         val requiresProof = kind?.let { it == SerialCommandKind.RECOVERY.name }
         if (recovery != null && requiresProof != null && recovery != requiresProof) return AuthorityLookup.Unknown
         if (row.stringOrNull("evidence_id") != null) {

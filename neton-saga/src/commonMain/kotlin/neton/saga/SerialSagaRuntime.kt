@@ -240,13 +240,14 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
             // Authenticated ingress on the active writer may leave one bounded
             // diagnostic. A stale worker never enters this path.
             if (disposition == SagaResultDisposition.CONFLICT && !invocation.conflictSeen) {
-                val expected = serialDecisionProof(saga.id, mark = ref.invocationId)
+                val archiveDomain = serialSagaArchiveScope(scope)
+                val expected = serialDecisionProof(saga.id, mark = ref.invocationId, archiveDomain = archiveDomain)
                 if (execute("""
                     UPDATE ns_serial_saga_intent SET conflicting_result_seen=true
                     WHERE saga_id=CAST(:id AS uuid) AND invocation_id=:inv AND NOT conflicting_result_seen
                 """.trimIndent(), saga.args + ("inv" to ref.invocationId)) != 1L) throw SerialSagaWriterFenced()
                 execute("SET CONSTRAINTS ALL IMMEDIATE")
-                if (serialDecisionProof(saga.id) != expected) throw SerialSagaWriterFenced()
+                if (serialDecisionProof(saga.id, archiveDomain = archiveDomain) != expected) throw SerialSagaWriterFenced()
             }
             disposition
         }

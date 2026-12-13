@@ -13,7 +13,7 @@ from durable_dc03 import ROOT, _hold_fixture_lock, database, expect, hold_table,
 from management_decision_integrity import verify as verify_decisions
 
 
-def timer_integrity(binary, exhaust=None):
+def timer_integrity(binary, exhaust=None, *, deferred=False):
     with ExitStack() as stack:
         uri, sql = stack.enter_context(database("control"))
         auth = secrets.token_hex(32)
@@ -28,6 +28,8 @@ def timer_integrity(binary, exhaust=None):
                 PERFORM nextval('fixture_timer_intercept');
                 IF TG_ARGV[0]='disk' THEN
                     INSERT INTO fixture_timer_log VALUES (NEW.slot);
+                ELSIF TG_TABLE_NAME='nd_timer_owner' AND TG_WHEN='AFTER' THEN
+                    UPDATE nd_timer_owner SET generation=generation+1 WHERE scope=NEW.scope AND slot=NEW.slot;
                 ELSIF TG_TABLE_NAME='nd_timer_owner' THEN
                     NEW.generation := NEW.generation+1;
                 ELSIF TG_WHEN='AFTER' THEN
@@ -59,10 +61,12 @@ def timer_integrity(binary, exhaust=None):
         def checked(op, body="", *, owner=False, insert=False, after=False):
             table = "nd_timer_owner" if owner else "nd_timer"
             event = "INSERT" if insert else "UPDATE"
-            timing = "AFTER" if after else "BEFORE"
+            timing = "AFTER" if after or deferred else "BEFORE"
+            kind = "CONSTRAINT TRIGGER" if deferred else "TRIGGER"
+            delay = "DEFERRABLE INITIALLY DEFERRED" if deferred else ""
             sql(f"""
                 ALTER SEQUENCE fixture_timer_intercept RESTART;
-                CREATE TRIGGER fixture_corrupt_timer {timing} {event} ON {table}
+                CREATE {kind} fixture_corrupt_timer {timing} {event} ON {table} {delay}
                     FOR EACH ROW WHEN (pg_trigger_depth()=0)
                     EXECUTE FUNCTION fixture_timer_fault(:'fault');
             """, fault="disk" if exhaust else "drift")
@@ -102,7 +106,7 @@ def timer_integrity(binary, exhaust=None):
         expect(sql("SELECT count(*) FROM nd_management_audit;"), "1")
         expect(sql("SELECT generation,state FROM nd_timer WHERE slot='cycle' ORDER BY generation;"),
                "1|FIRED\n2|CANCELLED")
-        kind = "disk full" if exhaust else "write drift"
+        kind = "disk full" if exhaust else "deferred drift" if deferred else "write drift"
         print(f"DC-18/DC-32/DC-37 timer {kind} PASS: original owner, lease, effect and audit recover once")
 
 
@@ -786,6 +790,7 @@ if __name__ == "__main__":
     binary = args.binary.resolve(strict=True)
     if not args.prepared_timer_only:
         timer_integrity(binary)
+        timer_integrity(binary, deferred=True)
         run(binary)
     if not (args.prepared_timer_only or args.timer_command_only):
         archive_owner(binary)

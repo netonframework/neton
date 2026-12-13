@@ -38,8 +38,9 @@ class DurableCommands(private val db: DbContext, private val scope: String) {
     suspend fun execute(actor: String, commandId: String, digest: String, timers: DurableTimers,
         authorize: suspend () -> Boolean, decide: suspend DbContext.(EnlistedTimers) -> CommandDecision): CommandReceipt {
         check(timers.database === db) { "Command and timer scope require the same bound DbContext" }
-        return executeGuarded(actor, commandId, digest, authorize, {}) {
-            TimerTransaction.enlistCommand(this, timers, decide)
+        val evidence = TimerExitEvidence()
+        return executeGuarded(actor, commandId, digest, authorize, {}, { evidence.verify() }) {
+            TimerTransaction.enlistCommand(this, timers, evidence, decide)
         }
     }
 
@@ -108,7 +109,7 @@ class DurableCommands(private val db: DbContext, private val scope: String) {
     }
 
     suspend fun lookup(actor: String, commandId: String, digest: String, authorize: suspend () -> Boolean): CommandReceipt? =
-        lookupGuarded(actor, commandId, digest, authorize) {}
+        readReceipt(actor, commandId, digest.also(::validateDigest), authorize, {}, localHistory = true)
 
     /** Only the command decision, not proof of remote completion. Authorize the actor's
      * entire command scope. Migrated callers must use the pinned authority instead. */
@@ -129,15 +130,16 @@ class DurableCommands(private val db: DbContext, private val scope: String) {
 
     @OptIn(InternalNetonApi::class)
     private suspend fun readReceipt(actor: String, commandId: String, digest: String?, authorize: suspend () -> Boolean,
-        fence: suspend DbContext.() -> Unit): CommandReceipt? {
+        fence: suspend DbContext.() -> Unit, localHistory: Boolean = false): CommandReceipt? {
         val key = preflight(actor, commandId, authorize)
         return deliverAuthorized(authorize) {
             try {
                 db.transaction {
-                    limitDurableWaits(lockMillis = 1_000)
+                    limitDurableWaits(lockMillis = 1_000, requireReadCommitted = true)
                     fence()
                     if (!timerRestoreAvailable()) throw CommandEvidenceUnavailable()
-                    find(key, digest)
+                    if (localHistory) requireLocalCommandHistory(scope)
+                    find(key, digest).also { if (localHistory) requireLocalCommandHistory(scope) }
                 }
             } catch (failure: Exception) {
                 if (failure.isPostgresLockUnavailable()) throw CommandEvidenceUnavailable()

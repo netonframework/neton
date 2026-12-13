@@ -12,6 +12,7 @@ import neton.database.api.DbContext
 import neton.durable.AuthorityLookup
 import neton.durable.CommandDecision
 import neton.durable.CommandDenied
+import neton.durable.CommandEvidenceUnavailable
 import neton.durable.DurableCommands
 import neton.durable.DurableTimers
 import neton.durable.TimerAuthority
@@ -166,6 +167,11 @@ internal suspend fun verifyTimerMigration(source: DbContext, target: DbContext) 
         "standby" -> {
             if (plan.includeCommands) {
                 for (database in listOf(source, target)) {
+                    val commands = DurableCommands(database, plan.scope)
+                    for (id in listOf("applied", "new")) {
+                        check(runCatching { commands.lookup("timer-operator", id, "a".repeat(64)) { true } }
+                            .exceptionOrNull() is CommandEvidenceUnavailable)
+                    }
                     val failure = runCatching {
                         DurableCommands(database, plan.scope).execute("timer-operator", "new", "d".repeat(64), { true }) {
                             error("Non-authoritative decision admitted")
@@ -235,7 +241,7 @@ internal suspend fun verifyTimerMigration(source: DbContext, target: DbContext) 
             check(sourceTimers.claim(30_000) == null)
         }
         "busy" -> assertClosed(routed, claimFromEnv("pending").owner)
-        "command-blocked", "command-rollback", "command-without-ack" -> {
+        "command-blocked", "command-rollback", "command-without-ack", "reject-command" -> {
             val stage = getEnv("DC03_TIMER_STEP")
             var reads = 0
             val authority = TimerAuthority(target, plan) {
@@ -268,10 +274,14 @@ internal suspend fun verifyTimerMigration(source: DbContext, target: DbContext) 
             when (stage) {
                 "command-blocked" -> check(failure?.isPostgresLockUnavailable() == true)
                 "command-rollback" -> check(failure is TimerOwnerChanged)
+                "reject-command" -> check(failure is TimerTransactionPaused)
                 else -> if (failure != null) throw failure
             }
         }
         "command-after-restart" -> {
+            val retired = DurableCommands(source, plan.scope)
+            check(runCatching { retired.lookup("timer-operator", "new", "d".repeat(64)) { true } }
+                .exceptionOrNull() is CommandEvidenceUnavailable)
             val receipt = checkNotNull(routed.lookupCommand("timer-operator", "new") { true })
             check(routed.lookupCommand("timer-operator", "new", "d".repeat(64)) { true } == receipt)
             check(routed.lookupCommand("another-operator", "new") { true } == null)

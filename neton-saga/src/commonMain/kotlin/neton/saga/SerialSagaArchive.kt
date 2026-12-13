@@ -100,10 +100,11 @@ class SerialSagaArchive internal constructor(private val db: DbContext, private 
     // Keep the pre-wait identity: locking only surviving rows would miss a concurrent deletion.
     private val identityProof = """
         encode(sha256(convert_to(jsonb_build_array(to_jsonb(b),(
-            SELECT jsonb_agg(jsonb_build_array(e,c,a) ORDER BY e.receipt_id)
+            SELECT jsonb_agg(jsonb_build_array(e,c,a,m) ORDER BY e.receipt_id)
             FROM ns_serial_saga_recovery_evidence e
             JOIN nd_management_command c USING(receipt_id)
             LEFT JOIN nd_management_audit a USING(receipt_id)
+            LEFT JOIN ns_serial_saga_command_scope m ON m.command_scope=c.scope
             WHERE e.saga_id=b.saga_id
         ))::text,'UTF8')),'hex')
     """

@@ -39,7 +39,12 @@ internal class PayloadReferenceTransaction(private val db: DbContext, private va
                 withContext(proof) {
                     proof.owner = checkNotNull(currentCoroutineContext()[Job])
                     try {
-                        block(db)
+                        val result = block(db)
+                        if (proof.checks.isNotEmpty()) {
+                            db.execute("SET CONSTRAINTS ALL IMMEDIATE")
+                            proof.checks.values.forEach { it() }
+                        }
+                        result
                     } finally {
                         proof.owner = null
                     }
@@ -56,7 +61,14 @@ internal class PayloadReferenceTransaction(private val db: DbContext, private va
             proof.identity === db.transactionIdentity()) { "Payload references require their prepared owner transaction" }
     }
 
+    // A JOIN may detach and reattach the same reference. Verify the last intent per owner.
+    suspend fun onExit(key: String, owner: String, verify: suspend () -> Unit) {
+        requireEnlisted()
+        checkNotNull(currentCoroutineContext()[Proof]).checks[key to owner] = verify
+    }
+
     private class Proof(val bridge: PayloadReferenceTransaction, val identity: Any) : AbstractCoroutineContextElement(Key) {
+        val checks = mutableMapOf<Pair<String, String>, suspend () -> Unit>()
         var owner: Job? = null
         companion object Key : CoroutineContext.Key<Proof>
     }

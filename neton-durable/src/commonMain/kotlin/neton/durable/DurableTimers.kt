@@ -68,6 +68,7 @@ class DurableTimers internal constructor(
             RETURNING slot,rotation.fresh::text AS incarnation,0::bigint AS generation
         """.trimIndent(), args(slot)).single())
         if (owner(slot) != next) throw TimerTransactionPaused()
+        rememberOwner(next)
         return next
     }
 
@@ -103,7 +104,14 @@ class DurableTimers internal constructor(
         check(execute("UPDATE nd_timer_owner SET generation=:next WHERE $where",
             identity(expected) + ("next" to next.generation)) == 1L)
         if (owner(expected.slot) != next) throw TimerTransactionPaused()
+        rememberOwner(next)
         return next
+    }
+
+    private suspend fun DbContext.rememberOwner(next: TimerOwner) {
+        checkNotNull(currentCoroutineContext()[TimerTransaction]).evidence.owners[next.slot] = {
+            if (owner(next.slot) != next) throw TimerTransactionPaused()
+        }
     }
 
     /** Claim only timer rows; never attempt to acquire an owner lock from this transaction. */
@@ -193,6 +201,7 @@ class DurableTimers internal constructor(
                 authority ?: this@DurableTimers, claim.owner.slot) {
                 // The checkpoint callback may already have written local state. Reject by rollback.
                 if (!before() || owner(claim.owner.slot) != claim.owner) throw TimerClaimExpired()
+                rememberOwner(claim.owner)
                 val id = identity(claim.owner)
                 if (fetchAll("SELECT 1 FROM nd_timer WHERE $where FOR UPDATE", id).isEmpty()) throw TimerClaimExpired()
                 val original = fetchAll("""
@@ -258,6 +267,7 @@ class DurableTimers internal constructor(
         c.next_version AS version,c.due_ms,c.cutoff::text AS cutoff"""
 
     private suspend fun DbContext.verifiedClaim(row: Row): TimerClaim {
+        execute("SET CONSTRAINTS ALL IMMEDIATE")
         val claim = readClaim(row)
         val stored = fetchAll("""
             SELECT lease_until>clock_timestamp() AS live FROM nd_timer WHERE $where AND state='LEASED'
@@ -270,6 +280,13 @@ class DurableTimers internal constructor(
     }
 
     private suspend fun DbContext.verifyTimer(timer: TimerOwner, state: String, version: Long, due: Long) {
+        checkTimer(timer, state, version, due)
+        checkNotNull(currentCoroutineContext()[TimerTransaction]).evidence.generations[timer] = {
+            checkTimer(timer, state, version, due)
+        }
+    }
+
+    private suspend fun DbContext.checkTimer(timer: TimerOwner, state: String, version: Long, due: Long) {
         if (fetchAll("""
             SELECT 1 FROM nd_timer WHERE $where AND state=:state AND version=:version AND due_ms=:due
               AND token IS NULL AND lease_until IS NULL

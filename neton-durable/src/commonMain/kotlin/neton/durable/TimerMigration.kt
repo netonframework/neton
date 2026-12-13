@@ -307,6 +307,19 @@ internal suspend fun DbContext.timerAuthority(scope: String): Boolean {
     return timerWriterPhaseOpen(scope)
 }
 
+// A read of the immutable command history can linearize while maintenance holds
+// the write gate. Check both sides of the read so a retired source cannot deny a new key.
+internal suspend fun DbContext.requireLocalCommandHistory(scope: String) {
+    if (!fetchAll("SELECT to_regclass('nd_timer_cutover') IS NOT NULL AS installed").single().boolean("installed")) return
+    if (!timerCommandHistoryLocal(scope)) throw CommandEvidenceUnavailable()
+}
+
+private suspend fun DbContext.timerCommandHistoryLocal(scope: String): Boolean {
+    val row = fetchAll("SELECT plan,phase FROM nd_timer_cutover WHERE scope=:scope",
+        mapOf("scope" to scope)).singleOrNull() ?: return true
+    return row.string("phase") == "ACTIVE" || !Json.decodeFromString<TimerMove>(row.string("plan")).includeCommands
+}
+
 internal suspend fun DbContext.tryTimerCommandWrite(scope: String): Boolean {
     check(inTransaction())
     // V006 can also be installed without timer migration. Acquire before reading the
@@ -315,8 +328,7 @@ internal suspend fun DbContext.tryTimerCommandWrite(scope: String): Boolean {
         return true
     if (!fetchAll("SELECT pg_try_advisory_xact_lock_shared($TIMER_LOCK_KEY) AS held",
             mapOf("scope" to scope)).single().boolean("held")) return false
-    val row = timerFence(scope) ?: return true
-    return row.string("phase") == "ACTIVE" || !Json.decodeFromString<TimerMove>(row.string("plan")).includeCommands
+    return timerCommandHistoryLocal(scope)
 }
 
 internal suspend fun DbContext.tryTimerOwnerWrite(scope: String): Boolean {

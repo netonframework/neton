@@ -480,6 +480,11 @@ def run(binary):
                 destination('ALTER DATABASE :"DBNAME" RESET lock_timeout; ALTER DATABASE :"DBNAME" RESET statement_timeout;')
         step("command-rollback")
         unchanged_command()
+        for mutation in ("UPDATE nd_timer SET due_ms=0", "UPDATE nd_timer_owner SET generation=generation+1"):
+            reject_drift(destination, step, "command", "AFTER INSERT",
+                         mutation + " WHERE scope='transfer' AND slot='command-after-move'",
+                         "nd_management_audit", deferred=True)
+            unchanged_command()
         step("command-without-ack")
         history = command_evidence(destination)
         step("command-after-restart")

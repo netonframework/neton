@@ -79,9 +79,10 @@ class TimerAuthority(
     suspend fun executeCommand(actor: String, commandId: String, digest: String, authorize: suspend () -> Boolean,
         decide: suspend DbContext.(EnlistedTimers) -> CommandDecision): CommandReceipt {
         val timers = commandTimers(authorize)
+        val evidence = TimerExitEvidence()
         return DurableCommands(targetDb, move.scope).executeGuarded(actor, commandId, digest, authorize,
-            fence = { timers.prepareOwnerWrites() }) {
-            TimerTransaction.admitted(this, timers, this@TimerAuthority, block = decide)
+            fence = { timers.prepareOwnerWrites() }, verifyEvidence = { evidence.verify() }) {
+            TimerTransaction.admitted(this, timers, this@TimerAuthority, commandEvidence = evidence, block = decide)
         }
     }
 

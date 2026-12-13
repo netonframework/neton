@@ -42,6 +42,17 @@ suspend fun <R> DbContext.transaction(timers: DurableTimers, block: suspend DbCo
 suspend fun <R> DbContext.transaction(authority: TimerAuthority, block: suspend DbContext.(EnlistedTimers) -> R): R =
     authority.prepare(this, block)
 
+// A slot may advance repeatedly in a JOIN. Keep the last owner but every generation's final state.
+internal class TimerExitEvidence {
+    val owners = mutableMapOf<String, suspend () -> Unit>()
+    val generations = mutableMapOf<TimerOwner, suspend () -> Unit>()
+
+    suspend fun verify() {
+        owners.values.forEach { it() }
+        generations.values.forEach { it() }
+    }
+}
+
 @OptIn(DbTransactionBridgeApi::class)
 internal class TimerTransaction(
     private val db: DbContext,
@@ -49,6 +60,7 @@ internal class TimerTransaction(
     private val identity: Any,
     private val timers: DurableTimers,
     private val settlingSlot: String?,
+    val evidence: TimerExitEvidence,
 ) : AbstractCoroutineContextElement(Key) {
     private val capability = EnlistedTimers(this)
     private var owner: Job? = null
@@ -107,22 +119,29 @@ internal class TimerTransaction(
 
         /** For a command's first decision, after reserving its key but before it takes business locks. */
         suspend fun <R> enlistCommand(context: DbContext, timers: DurableTimers,
+            evidence: TimerExitEvidence,
             block: suspend DbContext.(EnlistedTimers) -> R): R {
             timers.prepareOwnerWrites()
-            return admitted(context, timers, timers, block = block)
+            return admitted(context, timers, timers, commandEvidence = evidence, block = block)
         }
 
         /** The caller already holds the timer fence in this transaction. Never resolve remote evidence here. */
         suspend fun <R> admitted(db: DbContext, timers: DurableTimers, binding: Any, settlingSlot: String? = null,
+            commandEvidence: TimerExitEvidence? = null,
             block: suspend DbContext.(EnlistedTimers) -> R): R {
             check(db === timers.database && currentCoroutineContext()[Key] == null)
             val active = checkNotNull(db.transactionIdentity())
-            val scope = TimerTransaction(db, binding, active, timers, settlingSlot)
+            val scope = TimerTransaction(db, binding, active, timers, settlingSlot, commandEvidence ?: TimerExitEvidence())
             return withContext(scope) {
                 scope.owner = checkNotNull(currentCoroutineContext()[Job])
                 try {
                     val value = block(db, scope.capability)
                     scope.failure?.let { throw it }
+                    // Command owners flush after inserting the audit, not before it.
+                    if (commandEvidence == null) {
+                        db.execute("SET CONSTRAINTS ALL IMMEDIATE")
+                        scope.evidence.verify()
+                    }
                     value
                 } finally {
                     scope.owner = null

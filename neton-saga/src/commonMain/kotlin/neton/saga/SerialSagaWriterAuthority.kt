@@ -240,9 +240,19 @@ internal class SerialSagaWriterDb(
                 serialSagaPoolMatches(scope, plan.stringOrNull("capacity_pool")) != true)
                 throw SerialSagaWriterFenced()
         }
-        if (commandScope != null && installed) registerSerialCommand(scope, commandScope, checkNotNull(kind), hasCommandKind())
+        val registered = commandScope != null && installed
+        val typed = registered && hasCommandKind()
+        if (registered) registerSerialCommand(scope, checkNotNull(commandScope), checkNotNull(kind), typed)
         val result = block()
         verifyBeforeCommit?.invoke(this, result as CommandReceipt?)
+        if (registered) {
+            // Audit triggers run in this transaction and can invalidate the migration index.
+            val row = fetchAll("""
+                SELECT to_jsonb(m)->>'command_kind' AS kind FROM ns_serial_saga_command_scope m
+                WHERE $SERIAL_SCOPE AND command_scope=:hash FOR SHARE
+            """.trimIndent(), scope.serialArgs + ("hash" to commandScope)).singleOrNull()
+            if (row == null || (typed && row.stringOrNull("kind") != kind?.name)) throw SerialSagaWriterFenced()
+        }
         result
     }
 }

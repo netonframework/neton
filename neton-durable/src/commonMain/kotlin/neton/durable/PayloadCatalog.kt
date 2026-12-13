@@ -467,7 +467,29 @@ class PayloadCatalog private constructor(
     suspend fun attach(objectKey: String, owner: String): Boolean {
         references.requireEnlisted()
         if (!owner.isPayloadOwner()) return false
-        return attachUnbound(objectKey, owner)
+        if (!attachUnbound(objectKey, owner)) return false
+        return trackManagedReference(objectKey, owner, true, null)
+    }
+
+    private suspend fun trackManagedReference(objectKey: String, owner: String, attached: Boolean, bound: String?): Boolean {
+        val binding = if (bound == null) "IS NULL" else "=:owner"
+        references.onExit(objectKey, owner) {
+            verifyReference("""$predicate AND $unboundUpload AND $directOwner IS NULL
+                AND (to_jsonb(nd_payload)->>'migration_bound_owner') $binding
+                AND NOT coalesce((to_jsonb(nd_payload)->>'migration_owner_pending')::boolean,false)""",
+                key(objectKey) + ("owner" to owner), attached)
+        }
+        return true
+    }
+
+    internal suspend fun verifyMultipartReference(params: Map<String, String>, versioned: Boolean, attached: Boolean) =
+        verifyReference("${versionedMultipartScope(versioned)} AND multipart_step='VERIFIED'", params, attached)
+
+    private suspend fun verifyReference(profile: String, params: Map<String, String>, attached: Boolean) {
+        if (db.fetchAll("""
+            SELECT 1 FROM nd_payload WHERE $profile AND state='LIVE' AND NOT cleanup_final AND $migrationRestoreOpen
+              AND EXISTS (SELECT FROM nd_payload_ref WHERE $predicate AND owner=:owner)=:attached
+        """.trimIndent(), params + ("attached" to attached)).isEmpty()) throw PayloadReferencePaused()
     }
 
     // MigrationBatches already owns the transfer gate and the staged payload row.
@@ -507,13 +529,22 @@ class PayloadCatalog private constructor(
     suspend fun attachExternal(owner: String, upload: PayloadUpload): Boolean {
         val row = lockDirectReference(owner, upload) ?: return false
         if (row.integrityProblem() != null) return false
-        return attachLocked(upload.key, owner)
+        if (!attachLocked(upload.key, owner)) return false
+        return trackDirectReference(owner, upload, true)
     }
 
     /** The same owner, handle and transaction requirements apply to detaching. */
     suspend fun detachExternal(owner: String, upload: PayloadUpload): Boolean {
         lockDirectReference(owner, upload) ?: return false
-        return detachLocked(upload.key, owner)
+        if (!detachLocked(upload.key, owner)) return false
+        return trackDirectReference(owner, upload, false)
+    }
+
+    private suspend fun trackDirectReference(owner: String, upload: PayloadUpload, attached: Boolean): Boolean {
+        references.onExit(upload.key, owner) {
+            verifyReference("${directScope(owner)} AND upload_phase='EXTERNAL_CLOSED'", directParams(owner, upload), attached)
+        }
+        return true
     }
 
     private suspend fun lockDirectReference(owner: String, upload: PayloadUpload): Row? {
@@ -990,7 +1021,8 @@ class PayloadCatalog private constructor(
         row.stringOrNull("migration_bound_owner")?.let {
             if (it != owner || row.boolean("migration_owner_pending")) return false
         }
-        return detachLocked(objectKey, owner)
+        if (!detachLocked(objectKey, owner)) return false
+        return trackManagedReference(objectKey, owner, false, row.stringOrNull("migration_bound_owner"))
     }
 
     private suspend fun detachLocked(objectKey: String, owner: String): Boolean {

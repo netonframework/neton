@@ -907,19 +907,29 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
             expect(len(wires), 1)
             receiver_sql(f"ALTER TABLE nd_async_result_outbox ENABLE TRIGGER {release_trigger};")
             receiver_sql("""
+                CREATE SEQUENCE result_audit_fault;
                 CREATE FUNCTION damage_result_audit() RETURNS trigger LANGUAGE plpgsql AS $$
                 BEGIN
+                    PERFORM nextval('result_audit_fault');
+                    IF TG_ARGV[0]='schedule' THEN
+                        NEW.next_attempt_at := OLD.next_attempt_at + interval '1 day';
+                        RETURN NEW;
+                    END IF;
                     NEW.recovery_audit := CASE WHEN TG_ARGV[0]='drop' THEN NULL
                         ELSE jsonb_set(NEW.recovery_audit,'{auditId}',to_jsonb(gen_random_uuid())) END;
                     RETURN NEW;
                 END $$;
             """)
-            for fault in ("drop", "replace"):
+            for fault in ("drop", "replace", "schedule"):
+                schedule = receiver_sql("SELECT next_attempt_at FROM nd_async_result_outbox;")
                 receiver_sql("""
+                    ALTER SEQUENCE result_audit_fault RESTART;
                     CREATE TRIGGER zz_damage_result_audit BEFORE UPDATE OF recovery_audit ON nd_async_result_outbox
                         FOR EACH ROW EXECUTE FUNCTION damage_result_audit(:'fault');
                 """, fault=fault)
                 expect(reconcile(), (503, b"UNKNOWN"))
+                expect(receiver_sql("SELECT is_called FROM result_audit_fault;"), "t")
+                expect(receiver_sql("SELECT next_attempt_at FROM nd_async_result_outbox;"), schedule)
                 expect(receiver_sql(snapshot), "PENDING|1|t|t|t")
                 expect(receiver_sql(charges), receipt)
                 expect(receiver_sql("SELECT recovery_audit IS NULL FROM nd_async_result_outbox;"), "t")
@@ -1105,9 +1115,29 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                 expect(len(wires), 1)
                 expect(request(active_port, policy, "allow", policy_token), (200, b"allow"))
             print("DC-39 RESULT authorization PASS: revocation during proof or PostgreSQL lock wait prevents settlement")
-            with ThreadPoolExecutor(max_workers=2) as pool:
-                jobs = [pool.submit(request, active_port, reconcile, json.dumps(command), status_token) for _ in range(2)]
-                one, two = [job.result(timeout=8) for job in jobs]
+            # Park a third request outside SQL. A failed proof must not mask the
+            # same command committed by the other two requests in the meantime.
+            observer, observer_port = boot()
+            for endpoint in (active_port, observer_port):
+                expect(request(endpoint, "/fixture/result-worker/stop", "", status_token), (200, b"stopped"))
+            proof_waiting.clear()
+            release_proof.clear()
+            hold_proof.set()
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                delayed = pool.submit(request, observer_port, reconcile, json.dumps(command), status_token)
+                try:
+                    expect(proof_waiting.wait(4), True)
+                    hold_proof.clear()
+                    receiver_sql("BEGIN; LOCK TABLE nd_async_result_outbox IN ACCESS EXCLUSIVE MODE NOWAIT; ROLLBACK;")
+                    jobs = [pool.submit(request, active_port, reconcile, json.dumps(command), status_token) for _ in range(2)]
+                    one, two = [job.result(timeout=4) for job in jobs]
+                    corrupt_proof.set()
+                finally:
+                    hold_proof.clear()
+                    release_proof.set()
+                expect(delayed.result(timeout=6), one)
+                corrupt_proof.clear()
+            stop(observer)
             expect(one[0], 200)
             expect(one, two)
             audit = json.loads(one[1])
@@ -1124,7 +1154,6 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
             def decision_at(endpoint, body):
                 return request(endpoint, decision_path, json.dumps(body), status_token)
 
-            expect(request(active_port, "/fixture/result-worker/stop", "", status_token), (200, b"stopped"))
             # The reader passed initial authorization but cannot inspect the audit yet.
             with ThreadPoolExecutor(max_workers=1) as pool:
                 for body in (command, changed, other_key):
@@ -1172,6 +1201,21 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
             confirmed = delivery_status(active_port)
             expect(confirmed[0], 200)
             expect(json.loads(confirmed[1])["state"], "CONFIRMED")
+            # Preserve the canonical terminal while its co-committed RESULT is absent from this scope.
+            target_sql("UPDATE nd_async_result_outbox SET namespace='misplaced' WHERE receipt_id=:'id';", id=receipt)
+            expect(delivery_status(active_port), (503, b"UNKNOWN"))
+            expect(summary(active_port), (503, b"UNKNOWN"))
+            expect(request(active_port, audit_path, receipt, status_token), (503, b"UNKNOWN"))
+            for body in (command, changed, other_key):
+                expect(decision_at(active_port, body), (503, b"UNKNOWN"))
+            expect(decision_at(active_port, other_receipt), (404, b"NOT_FOUND"))
+            expect(request(active_port, reconcile, json.dumps(command), status_token), (503, b"UNKNOWN"))
+            target_sql("UPDATE nd_async_result_outbox SET namespace=:'ns' WHERE receipt_id=:'id';",
+                       ns=identity["namespace"], id=receipt)
+            expect_summary(active_port, confirmed=1)
+            expect(delivery_status(active_port), confirmed)
+            expect(decision_at(active_port, command), one)
+            print("DC-31/DC-39 RESULT PASS: missing migrated delivery is unknown, not a missing command or empty queue")
             target_sql("CREATE TABLE fixture_wire AS SELECT wire FROM nd_async_result_outbox;")
             target_sql("UPDATE nd_async_result_outbox SET wire='{';")
             expect(delivery_status(active_port), (503, b"UNKNOWN"))
