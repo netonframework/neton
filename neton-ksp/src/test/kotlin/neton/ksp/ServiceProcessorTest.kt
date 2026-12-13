@@ -9,10 +9,13 @@ import kotlin.test.*
 
 @OptIn(ExperimentalCompilerApi::class)
 class ServiceProcessorTest {
-    private fun compilation(source: String, module: String? = null) = KotlinCompilation().apply {
+    private fun compilation(
+        source: String, module: String? = null, web: Boolean = false, selected: Boolean = false,
+    ) = KotlinCompilation().apply {
         sources = listOf(
             SourceFile.kotlin("Service.kt", """
                 package neton.core.annotations
+                annotation class Controller
                 annotation class Handler
                 annotation class Dispatcher
                 annotation class Logic
@@ -45,7 +48,10 @@ class ServiceProcessorTest {
             SourceFile.kotlin("Core.kt", """
                 package neton.core
                 object Neton {
-                    class LaunchBuilder { fun modules(vararg modules: neton.core.module.ModuleInitializer) {} }
+                    class LaunchBuilder {
+                        fun modules(vararg modules: neton.core.module.ModuleInitializer) {}
+                        fun installDefault(type: kotlin.reflect.KClass<*>, component: Any) {}
+                    }
                     fun run(args: Array<String>, block: LaunchBuilder.() -> Unit) {}
                 }
             """.trimIndent()),
@@ -64,15 +70,59 @@ class ServiceProcessorTest {
                 import neton.core.service.NetonService
                 $source
             """.trimIndent()),
+        ) + if (!web) emptyList() else listOf(
+            SourceFile.kotlin("Http.kt", "package neton.http\nclass HttpComponent"),
+            SourceFile.kotlin("Adapter.kt", "package neton.core.http.adapter\ninterface HttpAdapter"),
+            SourceFile.kotlin("Routing.kt", "package neton.routing\nobject RoutingComponent"),
+            SourceFile.kotlin("Engine.kt", "package neton.core.interfaces\ninterface RequestEngine"),
+            SourceFile.kotlin("Initializer.kt", """
+                package neton.core.generated
+                object GeneratedInitializer : neton.core.module.ModuleInitializer {
+                    override val moduleId = "application"
+                    override fun initialize(ctx: neton.core.component.NetonContext) {}
+                }
+            """.trimIndent()),
+            SourceFile.kotlin("Selection.kt", """
+                package neton.application.generated
+                object GeneratedApplicationModules {
+                    val modules = emptyList<neton.core.module.ModuleInitializer>()
+                }
+            """.trimIndent()),
         )
         inheritClassPath = true
         configureKsp {
             symbolProcessorProviders += LogicProcessorProvider()
             symbolProcessorProviders += ServiceProcessorProvider()
             symbolProcessorProviders += ModuleInitializerProcessorProvider()
+            if (selected) processorOptions["neton.modules"] = "billing"
             if (module != null) processorOptions["neton.moduleId"] = module
             withCompilation = false
         }
+    }
+
+    private fun entry(source: String, selected: Boolean = false): String {
+        val compilation = compilation(source, web = true, selected = selected)
+        val result = compilation.compile()
+        assertEquals(KotlinCompilation.ExitCode.OK, result.exitCode, result.messages)
+        return compilation.kspSourcesDir.walk().single { it.name == "Neton.kt" }.readText()
+    }
+
+    @Test fun controllerDefaultsAndNoArgEntry() {
+        val generated = entry("@Controller class Api")
+        assertContains(generated, "args: Array<String> = emptyArray()")
+        assertContains(generated, "installDefault(neton.core.http.adapter.HttpAdapter::class")
+        assertContains(generated, "installDefault(neton.core.interfaces.RequestEngine::class")
+        assertContains(generated, "modules(neton.core.generated.GeneratedInitializer)")
+    }
+
+    @Test fun serviceWithWebLibrariesDoesNotOpenHttp() {
+        assertFalse(entry("@Service class Demo : NetonService").contains("installDefault"))
+    }
+
+    @Test fun selectedModulesUseOnlyDeclaredRoutes() {
+        val generated = entry("class App", selected = true)
+        assertContains(generated, "if (selected.any { (it.stats[\"routes\"] ?: 0) > 0 })")
+        assertContains(generated, "installDefault(")
     }
 
     @Test fun assemblesSharedGraphBeforeContextualService() {

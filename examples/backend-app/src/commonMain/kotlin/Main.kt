@@ -1,14 +1,13 @@
 import config.buildExampleJwtAuthenticator
 import model.*
 import table.*
-import neton.core.Neton
+import neton.application.Neton
 import neton.core.component.NetonContext
 import neton.core.generated.GeneratedNetonConfigRegistry
 import neton.database.database
 import neton.database.dsl.eq
 import neton.http.http
 import neton.logging.LoggerFactory
-import neton.routing.routing
 import neton.security.security
 import neton.security.password.PasswordHasher
 import logic.AuthLogic
@@ -25,12 +24,6 @@ fun main(args: Array<String>) {
         database { }
 
         security { }
-
-        routing { }
-
-        // KSP 为本应用的 @Controller 生成的注册器，必须显式传入
-
-        modules(neton.core.generated.GeneratedInitializer)
 
         onStart {
             val ctx = get(NetonContext::class)

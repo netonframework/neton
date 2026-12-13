@@ -1,9 +1,8 @@
 import kotlin.time.Duration.Companion.minutes
 import neton.cache.cache
-import neton.core.Neton
+import neton.application.Neton
 import neton.http.http
 import neton.redis.redis
-import neton.routing.routing
 
 /**
  * `@Cacheable` / `@CachePut` / `@CacheEvict` 的最小可运行示例。
@@ -41,11 +40,5 @@ fun main(args: Array<String>) {
                 maxSize = 1_000
             }
         }
-
-        routing { }
-
-        // KSP 为本应用的 @Controller 生成的注册器，必须显式传入
-
-        modules(neton.core.generated.GeneratedInitializer)
     }
 }

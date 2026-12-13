@@ -74,7 +74,7 @@ class Neton private constructor() {
          * }
          * ```
          */
-        fun run(args: Array<String>, block: LaunchBuilder.() -> Unit) {
+        fun run(args: Array<String> = emptyArray(), block: LaunchBuilder.() -> Unit) {
             try {
                 val builder = LaunchBuilder()
                 builder.block()
@@ -189,6 +189,13 @@ class Neton private constructor() {
         @Suppress("UNCHECKED_CAST")
         private val installs = mutableListOf<Pair<NetonComponent<*>, (Any).() -> Unit>>()
 
+        private val defaults = mutableListOf<Pair<KClass<*>, NetonComponent<*>>>()
+
+        /** Generated entry defaults run after explicit init and only for unbound contracts. */
+        fun installDefault(contract: KClass<*>, component: NetonComponent<*>) {
+            defaults += contract to component
+        }
+
         internal fun getApp(): Neton = app
 
         /**
@@ -293,7 +300,7 @@ class Neton private constructor() {
          */
         fun startSync(args: Array<String>) {
             try {
-                if (installs.isEmpty() && moduleInitializers.isEmpty()) {
+                if (installs.isEmpty() && defaults.isEmpty() && moduleInitializers.isEmpty()) {
                     error("No application entry. Install HTTP or a service module.")
                 }
                 kotlinx.coroutines.runBlocking { startSyncWithInstalls(args) }
@@ -346,13 +353,17 @@ class Neton private constructor() {
                 log = ctx.getOrNull(LoggerFactory::class)?.get("neton.core")
                 CoreLog.log = log
 
-                for ((rawComponent, block) in installs) {
+                suspend fun initialize(rawComponent: NetonComponent<*>, block: (Any).() -> Unit) {
                     val config = rawComponent.defaultConfig()
                     block(config)
                     @Suppress("UNCHECKED_CAST")
                     val component = rawComponent as NetonComponent<Any>
                     component.init(ctx, config)
                     initialized += component
+                }
+                for ((component, block) in installs) initialize(component, block)
+                for ((contract, component) in defaults) {
+                    if (ctx.getOrNull(contract) == null) initialize(component) {}
                 }
                 for (component in initialized) component.configure(ctx)
 

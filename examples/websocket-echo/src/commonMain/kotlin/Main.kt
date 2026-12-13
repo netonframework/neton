@@ -3,7 +3,7 @@
 package example.websocket
 
 import kotlinx.coroutines.flow.collect
-import neton.core.Neton
+import neton.application.Neton
 import neton.core.annotations.Controller
 import neton.http.http
 import neton.routing.routing
@@ -17,7 +17,6 @@ fun main(args: Array<String>) {
         routing {
             webSocket("/echo") { session -> session.incoming.collect { session.send(it) } }
         }
-        modules(neton.core.generated.GeneratedInitializer)
     }
 }
 

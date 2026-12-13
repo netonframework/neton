@@ -279,7 +279,7 @@ ${
 """ else ""}
 
     /**
-     * 由应用入口显式传入：`Neton.run(args) { modules(GeneratedInitializer) }`。
+     * 由 neton.application.Neton 自动装配。仅使用手动入口时显式传入 modules(GeneratedInitializer)。
      *
      * 框架不再自动调用它。之前靠「应用里生成一个与 neton-core 内 stub 同名的对象、
      * 链接时覆盖」来做到零配置，但那只对源码依赖成立——用发布到 Maven 的 klib 时，

@@ -83,14 +83,35 @@ class ServiceProcessor(private val env: SymbolProcessorEnvironment) : SymbolProc
         }
 
         val logic = sharedAnnotations.any { resolver.getSymbolsWithAnnotation(it).any() }
+        // Resolve optional types only in application builds. Pure services need no HTTP artifacts.
+        fun available(name: String) = resolver.getClassDeclarationByName(resolver.getKSNameFromString(name)) != null
+        val defaults = buildList {
+            if (controllers || selected) {
+                if (available("neton.http.HttpComponent")) {
+                    add("installDefault(neton.core.http.adapter.HttpAdapter::class, neton.http.HttpComponent())")
+                }
+                if (available("neton.routing.RoutingComponent")) {
+                    add("installDefault(neton.core.interfaces.RequestEngine::class, neton.routing.RoutingComponent)")
+                }
+            }
+        }
         val inputs = Dependencies(true, *resolver.getAllFiles().toList().toTypedArray())
         env.codeGenerator.createNewFile(inputs, "neton.application", "Neton").bufferedWriter().use { out ->
             out.appendLine("package neton.application")
             out.appendLine("object Neton {")
-            out.appendLine("    fun run(args: Array<String>, block: neton.core.Neton.LaunchBuilder.() -> Unit = {}) {")
+            out.appendLine("    fun run(args: Array<String> = emptyArray(), block: neton.core.Neton.LaunchBuilder.() -> Unit = {}) {")
             out.appendLine("        neton.core.Neton.run(args) {")
             out.appendLine("            block()")
-            if (selected) out.appendLine("            modules(*neton.application.generated.GeneratedApplicationModules.modules.toTypedArray())")
+            if (selected) {
+                out.appendLine("            val selected = neton.application.generated.GeneratedApplicationModules.modules")
+                out.appendLine("            modules(*selected.toTypedArray())")
+            }
+            if (defaults.isNotEmpty()) {
+                if (!controllers) out.appendLine("            if (selected.any { (it.stats[\"routes\"] ?: 0) > 0 }) {")
+                val indent = if (controllers) "            " else "                "
+                defaults.forEach { out.appendLine(indent + it) }
+                if (!controllers) out.appendLine("            }")
+            }
             if (logic || registrations.isNotEmpty()) out.appendLine("            modules(LocalServices)")
             if (controllers) out.appendLine("            modules(neton.core.generated.GeneratedInitializer)")
             out.appendLine("        }")

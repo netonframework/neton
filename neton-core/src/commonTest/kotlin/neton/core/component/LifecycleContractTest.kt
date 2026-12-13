@@ -271,6 +271,33 @@ class LifecycleContractTest {
         )
     }
 
+    @Test
+    fun explicitHttpAndRoutingTakePrecedenceRegardlessOfDefaultOrder() {
+        val events = mutableListOf<String>()
+        val unused = mutableListOf<String>()
+        Neton.run {
+            installDefault(HttpAdapter::class, RecordingComponent(unused))
+            install(RecordingComponent(events)) {}
+            installDefault(RequestEngine::class, RecordingComponent(unused))
+            onReady { assertTrue(get<NetonContext>().args.isEmpty()) }
+        }
+        assertTrue(unused.isEmpty())
+        assertEquals(1, events.count { it == "http.start" })
+        assertEquals(1, events.count { it == "component.stop" })
+    }
+
+    @Test
+    fun defaultComponentParticipatesInNormalLifecycleOnlyOnce() {
+        val events = mutableListOf<String>()
+        Neton.run(arrayOf("demo")) {
+            installDefault(HttpAdapter::class, RecordingComponent(events))
+            installDefault(RequestEngine::class, RecordingComponent(events))
+            onReady { assertEquals("demo", get<NetonContext>().args.single()) }
+        }
+        assertEquals(1, events.count { it == "component.init" })
+        assertEquals(1, events.count { it == "component.stop" })
+    }
+
     private class RecordingComponent(
         private val events: MutableList<String>,
     ) : NetonComponent<Unit> {

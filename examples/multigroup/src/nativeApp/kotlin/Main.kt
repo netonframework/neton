@@ -1,4 +1,4 @@
-import neton.core.Neton
+import neton.application.Neton
 import neton.core.generated.GeneratedNetonConfigRegistry
 import neton.http.http
 import neton.redis.redis
@@ -26,9 +26,6 @@ fun main(args: Array<String>) {
         routing {
             println("🛣️ Routing configured - KSP will auto-generate controller routes")
         }
-
-        // KSP 为本应用的 @Controller 生成的注册器，必须显式传入
-        modules(neton.core.generated.GeneratedInitializer)
 
         redis {
             // keyPrefix 默认 "neton"，锁 key = neton:lock:xxx

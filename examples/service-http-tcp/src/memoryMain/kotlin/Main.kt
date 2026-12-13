@@ -4,13 +4,8 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import neton.application.Neton
 import neton.core.annotations.*
-import neton.http.http
-import neton.routing.routing
 
-fun main(args: Array<String>) = Neton.run(args) {
-    http { port = 18080 }
-    routing { }
-}
+fun main(args: Array<String>) = Neton.run(args)
 
 /** Single-entry cache shared across both transports. */
 @Logic

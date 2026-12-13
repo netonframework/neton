@@ -30,4 +30,4 @@ class ProducerService(private val state: SharedState, private val context: Servi
     }
 }
 
-fun main(args: Array<String>) = Neton.run(args)
+fun main() = Neton.run()

@@ -2693,6 +2693,7 @@ final class neton.core/Neton { // neton.core/Neton|null[0]
         final fun <#A2: kotlin/Any> install(neton.core.component/NetonComponent<#A2>, kotlin/Function1<#A2, kotlin/Unit>) // neton.core/Neton.LaunchBuilder.install|install(neton.core.component.NetonComponent<0:0>;kotlin.Function1<0:0,kotlin.Unit>){0§<kotlin.Any>}[0]
         final fun configRegistry(neton.core.config/NetonConfigRegistry) // neton.core/Neton.LaunchBuilder.configRegistry|configRegistry(neton.core.config.NetonConfigRegistry){}[0]
         final fun externalConfig(neton.core.config/ExternalConfigSource, kotlin.collections/Set<kotlin/String> = ..., kotlin/Long = ..., kotlin/Long = ..., kotlin/Function1<neton.core.config/ExternalConfigSnapshot, kotlin/Unit>) // neton.core/Neton.LaunchBuilder.externalConfig|externalConfig(neton.core.config.ExternalConfigSource;kotlin.collections.Set<kotlin.String>;kotlin.Long;kotlin.Long;kotlin.Function1<neton.core.config.ExternalConfigSnapshot,kotlin.Unit>){}[0]
+        final fun installDefault(kotlin.reflect/KClass<*>, neton.core.component/NetonComponent<*>) // neton.core/Neton.LaunchBuilder.installDefault|installDefault(kotlin.reflect.KClass<*>;neton.core.component.NetonComponent<*>){}[0]
         final fun modules(kotlin/Array<out neton.core.module/ModuleInitializer>...) // neton.core/Neton.LaunchBuilder.modules|modules(kotlin.Array<out|neton.core.module.ModuleInitializer>...){}[0]
         final fun onReady(kotlin.coroutines/SuspendFunction1<neton.core/KotlinApplication, kotlin/Unit>) // neton.core/Neton.LaunchBuilder.onReady|onReady(kotlin.coroutines.SuspendFunction1<neton.core.KotlinApplication,kotlin.Unit>){}[0]
         final fun onStart(kotlin.coroutines/SuspendFunction1<neton.core/KotlinApplication, kotlin/Unit>) // neton.core/Neton.LaunchBuilder.onStart|onStart(kotlin.coroutines.SuspendFunction1<neton.core.KotlinApplication,kotlin.Unit>){}[0]
@@ -2705,7 +2706,7 @@ final class neton.core/Neton { // neton.core/Neton|null[0]
             final fun <get-VERSION>(): kotlin/String // neton.core/Neton.Companion.VERSION.<get-VERSION>|<get-VERSION>(){}[0]
 
         final fun launch(kotlin/Array<kotlin/String>, kotlin/Function1<neton.core/Neton.LaunchBuilder, kotlin/Unit>) // neton.core/Neton.Companion.launch|launch(kotlin.Array<kotlin.String>;kotlin.Function1<neton.core.Neton.LaunchBuilder,kotlin.Unit>){}[0]
-        final fun run(kotlin/Array<kotlin/String>, kotlin/Function1<neton.core/Neton.LaunchBuilder, kotlin/Unit>) // neton.core/Neton.Companion.run|run(kotlin.Array<kotlin.String>;kotlin.Function1<neton.core.Neton.LaunchBuilder,kotlin.Unit>){}[0]
+        final fun run(kotlin/Array<kotlin/String> = ..., kotlin/Function1<neton.core/Neton.LaunchBuilder, kotlin/Unit>) // neton.core/Neton.Companion.run|run(kotlin.Array<kotlin.String>;kotlin.Function1<neton.core.Neton.LaunchBuilder,kotlin.Unit>){}[0]
     }
 }
 
