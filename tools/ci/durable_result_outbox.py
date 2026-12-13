@@ -984,6 +984,14 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
             migrated, active_port = boot(target_db)
             expect(target_sql(trace_select), original_context)
             expect(request(active_port, audit_path, receipt, status_token), one)
+            confirmed = delivery_status(active_port)
+            expect(confirmed[0], 200)
+            expect(json.loads(confirmed[1])["state"], "CONFIRMED")
+            target_sql("CREATE TABLE fixture_wire AS SELECT wire FROM nd_async_result_outbox;")
+            target_sql("UPDATE nd_async_result_outbox SET wire='{';")
+            expect(delivery_status(active_port), (503, b"UNKNOWN"))
+            target_sql("UPDATE nd_async_result_outbox SET wire=(SELECT wire FROM fixture_wire);")
+            expect(delivery_status(active_port), confirmed)
             target_sql("CREATE TABLE fixture_audit AS SELECT recovery_audit FROM nd_async_result_outbox;")
             target_sql("""UPDATE nd_async_result_outbox SET recovery_audit=recovery_audit ||
                           '{"actor":"other-operator"}'::jsonb;""")
@@ -995,10 +1003,12 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                 """'{"auditId":"invalid"}'::jsonb""",
             ):
                 target_sql(f"UPDATE nd_async_result_outbox SET recovery_audit=recovery_audit || {change};")
+                expect(delivery_status(active_port), (503, b"UNKNOWN"))
                 expect(request(active_port, decision_path, json.dumps(command), status_token), (503, b"UNKNOWN"))
                 expect(request(active_port, audit_path, receipt, status_token), (503, b"UNKNOWN"))
                 expect(request(active_port, reconcile, json.dumps(command), status_token), (503, b"UNKNOWN"))
                 target_sql("UPDATE nd_async_result_outbox SET recovery_audit=(SELECT recovery_audit FROM fixture_audit);")
+                expect(delivery_status(active_port), confirmed)
             expect(request(active_port, audit_path, receipt, status_token), one)
             print("DC-39 RESULT audit lookup PASS: authorized original receipt, retired writer and inconsistent evidence fenced")
             expect(request(active_port, decision_path, json.dumps(command), status_token), one)
@@ -1367,6 +1377,14 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
             expect(status, 200)
             expect(json.loads(view), dict(state="CONFIRMED", attempts=2, sendUntil=expiry + 600))
             expect_summary(restarted, confirmed=1)
+            saved_wire = target_sql("SELECT wire FROM nd_async_result_outbox;")
+            target_sql("""
+                UPDATE nd_async_result_outbox SET wire=jsonb_set(wire::jsonb,
+                    '{receipt,identity,messageId}',to_jsonb('different-message'::text))::text;
+            """)
+            expect(delivery_status(restarted), (503, b"UNKNOWN"))
+            target_sql("UPDATE nd_async_result_outbox SET wire=:'wire';", wire=saved_wire)
+            expect(delivery_status(restarted), (200, view))
         status, replay = request(restarted, accept_path, json.dumps(wire), token, traceparent=other_trace)
         expect(status, 200)
         expect(json.loads(replay)["receiptId"], receipt)

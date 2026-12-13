@@ -206,11 +206,13 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
         return db.transaction {
             if (proof == null) inboxAdmission(scope, InboxProfile.ASYNC)
             else inboxAuthorityAdmission(scope, InboxProfile.ASYNC, proof)
-            fetchAll("""
-                SELECT state,attempts,send_until,last_failure FROM nd_async_result_outbox
-                WHERE $inboxWhere AND receipt_id=CAST(:receipt AS uuid)
-            """.trimIndent(), args + ("receipt" to receiptId)).singleOrNull()?.let {
-                ResultDeliveryStatus(ResultDeliveryState.valueOf(it.string("state")), it.int("attempts"), it.long("send_until"),
+            recoveryRow(receiptId, lock = false, optionalAudit = true)?.let {
+                val state = ResultDeliveryState.valueOf(it.string("state"))
+                // Damaged work remains visible for diagnosis, but cannot prove confirmation.
+                if (state == ResultDeliveryState.CONFIRMED && it.checkedAudit() == null &&
+                    (it.stringOrNull("last_failure") != null || it.readStoredResult(bound = true) == null))
+                    throw InboxUnavailable()
+                ResultDeliveryStatus(state, it.int("attempts"), it.long("send_until"),
                     it.stringOrNull("last_failure")?.let(ResultDeliveryFailure::valueOf))
             }
         }
@@ -358,8 +360,9 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
     }
 
     // Only lock the canonical receipt during settlement, never across the external proof read.
-    private suspend fun DbContext.recoveryRow(receiptId: String, lock: Boolean): Row? = fetchAll("""
-        SELECT q.receipt_id::text AS id,q.state,q.attempts,q.last_failure,q.wire,q.send_until,q.recovery_audit::text AS recovery_audit,
+    private suspend fun DbContext.recoveryRow(receiptId: String, lock: Boolean, optionalAudit: Boolean = false): Row? = fetchAll("""
+        SELECT q.receipt_id::text AS id,q.state,q.attempts,q.last_failure,q.wire,q.send_until,
+            ${if (optionalAudit) "to_jsonb(q)->>'recovery_audit'" else "q.recovery_audit::text"} AS recovery_audit,
             i.message_id,i.invocation_id,i.digest,i.result,i.rejection,
             to_jsonb(i)->>'receiver_trace_id' AS receiver_trace_id,
             to_jsonb(i)->>'receiver_parent_span_id' AS receiver_parent_span_id,
