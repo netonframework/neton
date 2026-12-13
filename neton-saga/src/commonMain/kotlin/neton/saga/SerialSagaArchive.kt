@@ -30,9 +30,13 @@ class SerialSagaArchive internal constructor(private val db: DbContext, private 
     suspend fun archive(command: SerialSagaArchiveCommand, actor: String,
         authorize: suspend () -> Boolean): CommandReceipt {
         val (domain, fingerprint) = binding(command, actor, authorize)
-        return DurableCommands(SerialSagaWriterDb(db, scope, writerEpoch, domain, runtime = runtime), domain)
+        val key = mapOf("id" to command.sagaId)
+        var expected: String? = null
+        val writer = SerialSagaWriterDb(db, scope, writerEpoch, domain, runtime = runtime, verifyBeforeCommit = {
+            if (expected != null && archiveProof(key, true) != expected) throw SerialSagaWriterFenced()
+        })
+        return DurableCommands(writer, domain)
             .execute(actor, command.commandId, fingerprint, authorize) decide@{
-            val key = mapOf("id" to command.sagaId)
             val saga = fetchAll("""
                 SELECT s.revision,s.state FROM ns_serial_saga s JOIN ns_saga_start b USING(saga_id)
                 WHERE s.saga_id=CAST(:id AS uuid) AND b.namespace=:ns AND b.tenant=:tenant AND b.caller_scope=:caller
@@ -56,6 +60,7 @@ class SerialSagaArchive internal constructor(private val db: DbContext, private 
             """.trimIndent(), key)
             if (!authorize()) throw CommandDenied()
             if (intents.isEmpty()) return@decide CommandDecision.CONFLICT
+            val proof = archiveProof(key, false)
             val archived = execute("""
                 UPDATE ns_serial_saga_retention r SET archived_at=clock_timestamp(),
                     input_sha256=encode(sha256(convert_to(s.input_json,'UTF8')),'hex'),
@@ -69,6 +74,7 @@ class SerialSagaArchive internal constructor(private val db: DbContext, private 
                       i.lease_until_ms IS NOT NULL OR (i.result_json IS NULL AND NOT i.abandoned)))
             """.trimIndent(), key + ("millis" to minimumRetentionMillis))
             if (archived != 1L) return@decide CommandDecision.CONFLICT
+            expected = proof ?: throw SerialSagaWriterFenced()
             check(execute("""
                 UPDATE ns_serial_saga SET input_json='null',revision=revision+1
                 WHERE saga_id=CAST(:id AS uuid) AND revision=:revision
@@ -77,6 +83,26 @@ class SerialSagaArchive internal constructor(private val db: DbContext, private 
                 == intents.size.toLong()) { "Serial Saga archive intent set changed" }
             CommandDecision.APPLIED
         }
+    }
+
+    // Compare the locked originals with the committed shape after audit triggers have run.
+    // Only the revision, redacted text and retention evidence may change.
+    private suspend fun DbContext.archiveProof(key: Map<String, String>, redacted: Boolean): String? {
+        val input = if (redacted) "r.input_sha256" else "encode(sha256(convert_to(s.input_json,'UTF8')),'hex')"
+        val payloads = if (redacted) "r.intent_payload_digests" else
+            "jsonb_object_agg(i.invocation_id,encode(sha256(convert_to(i.payload_json,'UTF8')),'hex'))"
+        return fetchAll("""
+            SELECT encode(sha256(convert_to(jsonb_build_array(
+                to_jsonb(s)-'input_json'-'revision',s.revision+${if (redacted) 0 else 1},
+                r.terminal_at,$input,$payloads,
+                jsonb_object_agg(i.invocation_id,to_jsonb(i)-'payload_json')
+            )::text,'UTF8')),'hex') AS proof
+            FROM ns_serial_saga s JOIN ns_serial_saga_retention r USING(saga_id)
+            JOIN ns_serial_saga_intent i USING(saga_id)
+            WHERE s.saga_id=CAST(:id AS uuid)
+            GROUP BY s.saga_id,r.saga_id
+            ${if (redacted) "HAVING r.archived_at IS NOT NULL AND s.input_json='null' AND bool_and(i.payload_json='null')" else ""}
+        """.trimIndent(), key).singleOrNull()?.string("proof")
     }
 
     suspend fun findArchive(command: SerialSagaArchiveCommand, actor: String,

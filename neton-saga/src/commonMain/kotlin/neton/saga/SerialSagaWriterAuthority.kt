@@ -172,6 +172,7 @@ internal class SerialSagaWriterDb(
     private val receiptRead: Boolean = false,
     // Read-only receipts and archive commands need the binding, not a capacity reservation.
     private val runtime: SerialSagaCapacityDb? = db as? SerialSagaCapacityDb,
+    private val verifyBeforeCommit: (suspend DbContext.() -> Unit)? = null,
 ) : DbContext by db {
     override suspend fun <R> transaction(block: suspend DbContext.() -> R): R = db.transaction {
         if (receiptRead) {
@@ -202,6 +203,8 @@ internal class SerialSagaWriterDb(
             INSERT INTO ns_serial_saga_command_scope(namespace,tenant,caller_scope,command_scope)
             VALUES (:ns,:tenant,:caller,:command) ON CONFLICT (namespace,tenant,caller_scope,command_scope) DO NOTHING
         """.trimIndent(), scope.serialArgs + ("command" to commandScope))
-        block()
+        val result = block()
+        verifyBeforeCommit?.invoke(this)
+        result
     }
 }

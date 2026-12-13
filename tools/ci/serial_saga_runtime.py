@@ -2409,6 +2409,29 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
         """
         original_digests = coordinator(digest_sql)
         if manual:
+            audit_count = coordinator("SELECT count(*) FROM nd_management_audit;")
+            for mutation in (
+                "UPDATE ns_serial_saga SET input_json='{}'",
+                "UPDATE ns_serial_saga_intent SET payload_json='{}'",
+                "UPDATE ns_serial_saga_retention SET input_sha256=repeat('0',64)",
+                "UPDATE ns_serial_saga_retention SET intent_payload_digests='{}'",
+                "UPDATE ns_serial_saga_intent SET result_json='{}' WHERE result_json IS NOT NULL",
+            ):
+                coordinator(f"""
+                    CREATE FUNCTION alter_archive() RETURNS trigger LANGUAGE plpgsql AS $$
+                    BEGIN {mutation}; RETURN NEW; END $$;
+                    CREATE TRIGGER alter_archive AFTER INSERT ON nd_management_audit
+                    FOR EACH ROW EXECUTE FUNCTION alter_archive();
+                """)
+                try:
+                    expect(call("archive", archive_wire, operator), (409, b"FENCED"))
+                finally:
+                    coordinator("DROP TRIGGER alter_archive ON nd_management_audit; DROP FUNCTION alter_archive();")
+                expect(coordinator(digest_sql), original_digests)
+                expect(coordinator("SELECT archived_at IS NULL FROM ns_serial_saga_retention;"), "t")
+                expect(coordinator("SELECT count(*) FROM nd_management_audit;"), audit_count)
+                expect(call("archive-status", archive_wire, operator), (404, b"UNKNOWN"))
+            print("DC-28/DC-39 archive audit drift PASS: redaction, digests and results fenced")
             # The archive has already redacted the payloads in its own transaction, but
             # cannot commit until the audit INSERT succeeds. Kill before releasing it.
             with _hold_fixture_lock(coordinator, """
