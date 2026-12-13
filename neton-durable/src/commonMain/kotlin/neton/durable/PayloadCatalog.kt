@@ -2,6 +2,10 @@ package neton.durable
 
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 import neton.core.annotations.InternalNetonApi
 import neton.database.adapter.sqlx.isPostgresLockUnavailable
 import neton.database.api.DbContext
@@ -1065,7 +1069,7 @@ class PayloadCatalog private constructor(
         require(leaseMillis in 1..30_000 && hardMillis in leaseMillis..120_000)
         val started = TimeSource.Monotonic.markNow()
         val params = key(objectKey) + ("token" to readerToken)
-        val digest = storageTransaction {
+        val admitted = storageTransaction {
             execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
             if (ioDrain?.admit(this) == false) return@storageTransaction null
             val row = lock(objectKey, migrationSource != null, ownershipChange = true) ?: return@storageTransaction null
@@ -1074,10 +1078,10 @@ class PayloadCatalog private constructor(
             if (migrationSource != null && !row.matchesMigrationSource(migrationSource)) return@storageTransaction null
             if (!hasReference(objectKey, owner)) return@storageTransaction null
             row.requireHealthy()
-            if (!reserveReader(params, leaseMillis, hardMillis, null)) return@storageTransaction null
-            row.string("digest")
+            val reader = reserveReader(params, leaseMillis, hardMillis, null) ?: return@storageTransaction null
+            row.string("digest") to reader
         } ?: return null
-        return readWithLease(objectKey, params, digest, leaseMillis, started, leaseMillis, 0, getVerified)
+        return readWithLease(objectKey, params, admitted.first, leaseMillis, started, admitted.second, getVerified)
     }
 
     /** Reserve once with a fresh token. If the commit is unknown, use [readPrepared], not a new reservation. */
@@ -1091,14 +1095,29 @@ class PayloadCatalog private constructor(
             if (!row.canReadAs(owner) || row.stringOrNull("provider_version") != null ||
                 !hasReference(objectKey, owner)) return@storageTransaction false
             row.requireHealthy()
-            reserveReader(key(objectKey) + ("token" to readerToken), leaseMillis, hardMillis, owner)
+            reserveReader(key(objectKey) + ("token" to readerToken), leaseMillis, hardMillis, owner) != null
         }
     }
 
+    private data class ReaderGrant(val version: Long, val deadline: String, val remaining: Long)
+
+    // RETURNING precedes deferred triggers. The tuple location is only compared inside this
+    // transaction; the immutable hard deadline fences token reuse across transactions.
+    private suspend fun DbContext.installedReader(params: Map<String, String>, written: Row): ReaderGrant {
+        execute("SET CONSTRAINTS ALL IMMEDIATE")
+        val row = fetchAll("""
+            SELECT version,extract(epoch FROM hard_until)::text AS deadline,
+                floor(extract(epoch FROM expires_at-clock_timestamp())*1000)::bigint AS remaining
+            FROM nd_payload_reader WHERE $predicate AND token=CAST(:token AS uuid)
+              AND ctid::text=:witness AND expires_at<=hard_until AND expires_at>clock_timestamp()
+        """.trimIndent(), params + ("witness" to written.string("witness"))).singleOrNull() ?: throw PayloadLeaseExpired()
+        return ReaderGrant(row.long("version"), row.string("deadline"), row.long("remaining"))
+    }
+
     private suspend fun DbContext.reserveReader(params: Map<String, String>, leaseMillis: Long, hardMillis: Long,
-        reservedOwner: String?): Boolean {
-        if (!readerBudgetGate()) return false
-        return execute("""
+        reservedOwner: String?): ReaderGrant? {
+        if (!readerBudgetGate()) return null
+        val written = fetchAll("""
             WITH now AS (SELECT clock_timestamp() AS ts)
             INSERT INTO nd_payload_reader(tenant,object_key,token,expires_at,hard_until,reserved_owner,available)
             SELECT :tenant,CAST(:key AS uuid),CAST(:token AS uuid),ts+CAST(:lease AS bigint)*interval '1 millisecond',
@@ -1106,8 +1125,10 @@ class PayloadCatalog private constructor(
             WHERE NOT EXISTS (SELECT 1 FROM nd_payload_reader WHERE $predicate AND expires_at>ts OFFSET 15 LIMIT 1)
               AND NOT EXISTS (SELECT 1 FROM nd_payload_reader WHERE tenant=:tenant AND expires_at>ts OFFSET 63 LIMIT 1)
               AND NOT EXISTS (SELECT 1 FROM nd_payload_reader WHERE expires_at>ts OFFSET 255 LIMIT 1)
-            ON CONFLICT DO NOTHING
-        """.trimIndent(), params + mapOf("lease" to leaseMillis, "hard" to hardMillis, "owner" to reservedOwner)) == 1L
+            ON CONFLICT DO NOTHING RETURNING ctid::text AS witness
+        """.trimIndent(), params + mapOf("lease" to leaseMillis, "hard" to hardMillis, "owner" to reservedOwner))
+            .singleOrNull() ?: return null
+        return installedReader(params, written)
     }
 
     // Admission and renewal both fence the active count: an uncommitted renewal could otherwise
@@ -1137,11 +1158,11 @@ class PayloadCatalog private constructor(
                 WITH now AS (SELECT clock_timestamp() AS ts)
                 UPDATE nd_payload_reader SET available=false,version=version+1 FROM now
                 WHERE $predicate AND token=CAST(:token AS uuid) AND reserved_owner=:owner AND available AND expires_at>ts
-                RETURNING version,floor(extract(epoch FROM expires_at-ts)*1000)::bigint AS remaining
+                RETURNING ctid::text AS witness
             """.trimIndent(), params + ("owner" to owner)).singleOrNull() ?: return@storageTransaction null
-            Triple(row.string("digest"), claimed.long("version"), claimed.long("remaining"))
+            row.string("digest") to installedReader(params, claimed)
         } ?: return null
-        return readWithLease(objectKey, params, proven.first, leaseMillis, started, proven.third, proven.second, getVerified)
+        return readWithLease(objectKey, params, proven.first, leaseMillis, started, proven.second, getVerified)
     }
 
     // A stale reference cannot override the locked object's owner or an unpublished handoff.
@@ -1216,11 +1237,13 @@ class PayloadCatalog private constructor(
     }
 
     private suspend fun <T : Any> readWithLease(objectKey: String, params: Map<String, String>, digest: String,
-        leaseMillis: Long, start: TimeMark, initialBudget: Long, initialVersion: Long,
+        leaseMillis: Long, start: TimeMark, initial: ReaderGrant,
         getVerified: suspend (key: String, digest: String, lease: PayloadReadLease) -> T): T {
         var started = start
-        var budget = initialBudget
-        var version = initialVersion
+        var budget = initial.remaining
+        var version = initial.version
+        val identity = params + ("deadline" to initial.deadline)
+        val caller = currentCoroutineContext()
         var callbackActive = true
         var callbackStarted = false
         var callbackSettled = false
@@ -1230,6 +1253,7 @@ class PayloadCatalog private constructor(
         var deliveryClosed = false
         fun requireTime() { if (started.elapsedNow() >= budget.milliseconds) throw PayloadLeaseExpired() }
         fun requireLive() {
+            caller.ensureActive()
             if (!callbackActive) throw PayloadLeaseExpired()
             requireTime()
         }
@@ -1249,14 +1273,18 @@ class PayloadCatalog private constructor(
                     (lock(objectKey) ?: throw PayloadLeaseExpired()).requireHealthy()
                     if (!lockReader(params)) throw PayloadLeaseExpired()
                     if (!readerBudgetGate()) throw PayloadLeaseExpired()
-                    fetchAll("""
+                    val written = fetchAll("""
                         WITH now AS (SELECT clock_timestamp() AS ts)
                         UPDATE nd_payload_reader SET version=version+1,
                           expires_at=LEAST(hard_until,GREATEST(expires_at,ts+CAST(:lease AS bigint)*interval '1 millisecond'))
                         FROM now WHERE $predicate AND token=CAST(:token AS uuid) AND version=:version AND expires_at>ts
-                        RETURNING floor(extract(epoch FROM expires_at-ts)*1000)::bigint AS remaining
-                    """.trimIndent(), params + mapOf("lease" to leaseMillis, "version" to version))
-                        .singleOrNull()?.long("remaining") ?: throw PayloadLeaseExpired()
+                          AND NOT available AND extract(epoch FROM hard_until)::text=:deadline
+                        RETURNING ctid::text AS witness
+                    """.trimIndent(), identity + mapOf("lease" to leaseMillis, "version" to version))
+                        .singleOrNull() ?: throw PayloadLeaseExpired()
+                    val renewed = installedReader(params, written)
+                    if (renewed.version != version + 1 || renewed.deadline != initial.deadline) throw PayloadLeaseExpired()
+                    renewed.remaining
                 }
                 version++
                 requireLive()
@@ -1268,23 +1296,31 @@ class PayloadCatalog private constructor(
         } finally {
             callbackActive = false
             // The external profile never treats the fixed expiry as evidence that storage I/O stopped.
-            quarantined = storageTransaction {
+            quarantined = readerCleanup {
                 if (ioDrain != null) execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+                limitDurableWaits()
                 // A late failure still rejects the read, but cannot change the catalog after the cut.
                 // Acquire the write admission before the payload/reader locks only on the failure path.
                 val recordIntegrity = observed != null && ioDrain?.admit(this) != false
                 val row = lock(objectKey)
                 if (row == null) {
                     deliveryClosed = true
-                    return@storageTransaction null
+                    return@readerCleanup null
                 }
                 observed?.takeIf { recordIntegrity }?.let { failure ->
                     execute("UPDATE nd_payload SET integrity_problem=:problem WHERE $predicate AND state='LIVE' AND digest=:digest AND integrity_problem IS NULL",
                         key(objectKey) + mapOf("problem" to failure.problem.name, "digest" to digest))
                 }
-                if (!closedExternal || !callbackStarted || callbackSettled) execute(
-                    "DELETE FROM nd_payload_reader WHERE $predicate AND token=CAST(:token AS uuid) AND version=:version",
-                    params + ("version" to version))
+                if (!closedExternal || !callbackStarted || callbackSettled) {
+                    val released = execute("""
+                        DELETE FROM nd_payload_reader WHERE $predicate AND token=CAST(:token AS uuid)
+                          AND version=:version AND NOT available AND extract(epoch FROM hard_until)::text=:deadline
+                    """.trimIndent(), identity + ("version" to version))
+                    execute("SET CONSTRAINTS ALL IMMEDIATE")
+                    // Delivery still has its original monotonic cutoff, independent of sweep eligibility.
+                    if (released != 1L) deliveryClosed = true
+                    else if (lockReader(params)) throw PayloadLeaseExpired()
+                }
                 if (ioDrain != null) {
                     // Start before reading the DB clock so query and commit latency cannot extend the cutoff.
                     val checked = TimeSource.Monotonic.markNow()
@@ -1293,11 +1329,16 @@ class PayloadCatalog private constructor(
                 row.integrityProblem()
             }
         }
+        caller.ensureActive()
         quarantined?.let { throw PayloadIntegrityFailure(it) }
         if (deliveryClosed || drainDeliveryDeadline?.hasPassedNow() == true) throw PayloadLeaseExpired()
         requireTime()
         return result
     }
+
+    // Cancellation must not interrupt the bounded database cleanup of a settled reader.
+    private suspend fun <T> readerCleanup(block: suspend DbContext.() -> T): T =
+        withContext(NonCancellable) { storageTransaction(block) }
 
     /** Mark before external I/O. In the drain profile an unresolved DELETE must not be retried. */
     suspend fun collect(objectKey: String, delete: suspend (String) -> Unit): Boolean =
@@ -1342,14 +1383,16 @@ class PayloadCatalog private constructor(
             val state = row.string("state")
             if (ioDrain != null && state == "RETIRING") return@storageTransaction null
             val params = key(objectKey)
-            // A retry must recheck restored references and leases, not just trust the old mark.
-            if (execute("""
-                UPDATE nd_payload SET state=CASE WHEN state='DELETED' THEN state ELSE 'RETIRING' END WHERE $predicate
+            val collectible = """
+                  $predicate
                   AND retain_until<=clock_timestamp() AND upload_until<=clock_timestamp()
                   AND NOT EXISTS (SELECT 1 FROM nd_payload_ref WHERE $predicate)
                   AND NOT EXISTS (SELECT 1 FROM nd_payload_reader WHERE $predicate AND
                       (expires_at>clock_timestamp() ${if (closedExternal) "OR NOT available" else ""}))
                   ${if (closedExternal) "AND NOT EXISTS (SELECT 1 FROM nd_payload_external_probe WHERE $predicate)" else ""}
+            """.trimIndent()
+            if (execute("""
+                UPDATE nd_payload SET state=CASE WHEN state='DELETED' THEN state ELSE 'RETIRING' END WHERE $collectible
             """.trimIndent(), params) != 1L) return@storageTransaction null
             val attempt = if (recoveryStore == null || version == null) null else fetchAll("""
                 INSERT INTO nd_payload_version_delete(tenant,object_key,storage_id,version_id)
@@ -1357,6 +1400,13 @@ class PayloadCatalog private constructor(
             """.trimIndent(), params + ("storage" to recoveryStore) + ("version" to version)).single().let {
                 PayloadVersionDeleteAttempt(tenant, objectKey, recoveryStore, version, it.string("attempt"))
             }
+            // A deferred write may have restored a reference or reader after the mark.
+            execute("SET CONSTRAINTS ALL IMMEDIATE")
+            if (fetchAll("""
+                SELECT 1 FROM nd_payload WHERE $collectible AND state=:marked AND upload_phase=:phase
+                  AND NOT cleanup_final AND integrity_problem IS NULL
+            """.trimIndent(), params + mapOf("marked" to if (state == "DELETED") "DELETED" else "RETIRING",
+                "phase" to row.string("upload_phase"))).isEmpty()) throw PayloadReferencePaused()
             CollectionClaim(row.string("upload_phase"), version, attempt)
         }
 
@@ -1379,6 +1429,7 @@ class PayloadCatalog private constructor(
         outsideTransaction()
         val proof = claimCollection(objectKey, store, versioned, recovery?.storageId) ?: return false
         if (proof.phase == "FINAL") return true
+        currentCoroutineContext().ensureActive()
         proof.attempt?.let {
             val storage = checkNotNull(recovery).storage
             storage.deleteOnce(it)

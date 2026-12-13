@@ -246,6 +246,101 @@ def run(binary):
         print("Payload subset PASS: active references and read lease protect bytes; attach loses to RETIRING; deletion crash and late PUT recovered")
 
 
+def reader_fences(sql, call, pool, key, exists):
+    refused = (409, b"REFUSED")
+
+    def gets():
+        return sql("SELECT count(*) FROM fixture_verified_get WHERE object_key=:'key';", key=key)
+
+    # Recycle an expired token while its original callback is still suspended. Both
+    # generations start at version zero; neither renewal nor release may steal the new one.
+    for operation, gate in (("renew-read", "payload_renew_gate"), ("read", "payload_read_gate")):
+        token = str(uuid.uuid4())
+        envelope = f"{key}|owner|{token}"
+        before = gets()
+        with hold_table(sql, gate) as blocked:
+            old = pool.submit(call, operation, envelope)
+            blocked(1)
+            sql("UPDATE nd_payload_reader SET expires_at=now()-interval '1 second' WHERE token=:'token';", token=token)
+            expect(call("sweep"), (200, b"0"))
+            expect(call("prepare-read", envelope), (200, b"PREPARED"))
+        expect(old.result(timeout=8), refused)
+        expect(gets(), before)
+        expect(sql("SELECT available,version,reserved_owner FROM nd_payload_reader WHERE token=:'token';",
+                   token=token), "t|0|owner")
+        expect(call("read-prepared", envelope), (200, b"renewed"))
+
+    # Cancel the exact blocked renewal, not the fixture locker or a guessed backend.
+    token = str(uuid.uuid4())
+    before = gets()
+    with ExitStack() as locks:
+        with hold_table(sql, "payload_renew_gate") as blocked:
+            pending = pool.submit(call, "renew-read", f"{key}|owner|{token}")
+            blocked(1)
+            waiting = locks.enter_context(hold_payload_reader(sql, key, token))
+        waiting(1)
+        waiter = """
+            FROM pg_stat_activity
+            WHERE datname=current_database() AND wait_event_type='Lock'
+              AND query ILIKE '%nd_payload_reader%' AND query ILIKE '%FOR UPDATE%';
+        """
+        expect(sql("SELECT pg_cancel_backend(pid) " + waiter), "t")
+        # The cleanup DELETE can already be waiting on the same row lock.
+        deadline = time.monotonic() + 4
+        while sql("SELECT count(*) " + waiter) != "0":
+            assert time.monotonic() < deadline, "renewal did not observe cancellation"
+            time.sleep(.02)
+    expect(pending.result(timeout=8)[0], 500)
+    expect(gets(), before)
+    expect(sql("SELECT count(*) FROM nd_payload_reader WHERE token=:'token';", token=token), "0")
+
+    sql("""
+        CREATE SEQUENCE fixture_lease_fault;
+        CREATE FUNCTION fixture_lose_reader() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            DELETE FROM nd_payload_reader WHERE tenant=NEW.tenant AND object_key=NEW.object_key AND token=NEW.token;
+            IF FOUND THEN PERFORM nextval('fixture_lease_fault'); END IF;
+            RETURN NULL;
+        END $$;
+        CREATE CONSTRAINT TRIGGER fixture_lose_reader AFTER UPDATE ON nd_payload_reader
+            DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION fixture_lose_reader();
+    """)
+    token = str(uuid.uuid4())
+    envelope = f"{key}|owner|{token}"
+    expect(call("renew-read", envelope), refused)
+    expect(sql("SELECT count(*) FROM nd_payload_reader WHERE token=:'token';", token=token), "0")
+    expect(call("prepare-read", envelope), (200, b"PREPARED"))
+    expect(call("read-prepared", envelope), refused)
+    expect(sql("SELECT last_value FROM fixture_lease_fault;"), "2")
+    expect(gets(), before)
+    expect(sql("SELECT available,version FROM nd_payload_reader WHERE token=:'token';", token=token), "t|0")
+    sql("DROP TRIGGER fixture_lose_reader ON nd_payload_reader; DROP FUNCTION fixture_lose_reader();")
+    expect(call("read-prepared", envelope), (200, b"renewed"))
+    expect(call("detach", f"{key}|owner"), (200, b"DETACHED"))
+    sql("""
+        CREATE FUNCTION fixture_restore_reader() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            INSERT INTO nd_payload_reader(tenant,object_key,token,expires_at,hard_until)
+            VALUES (NEW.tenant,NEW.object_key,gen_random_uuid(),now()+interval '8 seconds',now()+interval '30 seconds');
+            PERFORM nextval('fixture_lease_fault');
+            RETURN NULL;
+        END $$;
+        CREATE CONSTRAINT TRIGGER fixture_restore_reader AFTER UPDATE ON nd_payload
+            DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.state='RETIRING')
+            EXECUTE FUNCTION fixture_restore_reader();
+    """)
+    expect(call("collect", key), refused)
+    expect(sql("SELECT last_value FROM fixture_lease_fault;"), "3")
+    expect(sql("SELECT state,cleanup_final FROM nd_payload WHERE object_key=:'key';", key=key), "LIVE|f")
+    expect(sql("SELECT count(*) FROM nd_payload_reader WHERE object_key=:'key';", key=key), "0")
+    expect(exists(key), True)
+    sql("DROP TRIGGER fixture_restore_reader ON nd_payload; DROP FUNCTION fixture_restore_reader(); "
+        "DROP SEQUENCE fixture_lease_fault;")
+    expect(call("attach", f"{key}|owner"), (200, b"ATTACHED"))
+    expect(call("read", f"{key}|owner|{uuid.uuid4()}"), (200, b"renewed"))
+    print("DC-05/DC-28 payload fences PASS: cancelled renewal, token reuse, deferred lease loss and GC rollback")
+
+
 def recovery(binary):
     with ExitStack() as stack:
         config, exists = minio(stack)
@@ -331,6 +426,7 @@ def recovery(binary):
                 blocked(1)
                 wait_reader_deadline(sql, token)
             expect(renewing.result(), (409, b"REFUSED"))
+            reader_fences(sql, call, pool, key, exists)
             expect(call("detach", f"{key}|owner"), (200, b"DETACHED"))
 
             late, permit = begin()

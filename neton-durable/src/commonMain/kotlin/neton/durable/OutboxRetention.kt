@@ -45,16 +45,20 @@ class OutboxRetention(private val db: DbContext, writer: OutboxWriter) {
                 val invocation = "$alias.fanout_invocation_id"
                 return "($invocation IS NULL OR ${outboxGroupIntact(invocation)})"
             }
-            // Match reconciliation's Outbox-first lock order and recheck from a fresh statement.
-            val ids = fetchAll("""
-                SELECT o.operation_id::text AS id FROM nd_submission s JOIN nd_outbox o USING (operation_id)
+            // Only these two fields may change. Keep compact fingerprints, not retained bodies, in memory.
+            val fingerprint = """encode(sha256(convert_to(jsonb_build_array(
+                to_jsonb(s)-'details_compacted',to_jsonb(o)-'payload')::text,'UTF8')),'hex')"""
+            val selected = fetchAll("""
+                SELECT o.operation_id::text AS id,$fingerprint AS witness
+                FROM nd_submission s JOIN nd_outbox o USING (namespace,tenant,caller_scope,operation_id)
                 WHERE NOT s.details_compacted AND s.retention_until<=extract(epoch FROM clock_timestamp())
                   AND o.delivery_state='HANDED_OFF' AND o.receipt_id IS NOT NULL AND o.evidence_conflict IS NULL
                   AND ${intact("o")}
-                ORDER BY s.retention_until,s.operation_id LIMIT :limit FOR UPDATE OF o SKIP LOCKED
-            """.trimIndent(), mapOf("limit" to limit)).joinToString(",") { it.string("id") }
-            if (ids.isEmpty()) return@retain 0
-            execute("""
+                ORDER BY s.retention_until,s.operation_id LIMIT :limit FOR UPDATE OF o,s SKIP LOCKED
+            """.trimIndent(), mapOf("limit" to limit)).associate { it.string("id") to it.string("witness") }
+            if (selected.isEmpty()) return@retain 0
+            val args = mapOf("ids" to selected.keys.joinToString(","))
+            val changed = execute("""
                 WITH guarded AS (
                     UPDATE nd_submission s SET details_compacted=true
                     FROM nd_outbox current WHERE s.operation_id=current.operation_id
@@ -64,7 +68,19 @@ class OutboxRetention(private val db: DbContext, writer: OutboxWriter) {
                       AND ${intact("current")}
                     RETURNING s.operation_id
                 ) UPDATE nd_outbox o SET payload='' FROM guarded WHERE o.operation_id=guarded.operation_id
-            """.trimIndent(), mapOf("ids" to ids)).toInt()
+            """.trimIndent(), args).toInt()
+            if (changed != selected.size) throw OutboxCompactionRejected()
+            execute("SET CONSTRAINTS ALL IMMEDIATE")
+            val installed = fetchAll("""
+                SELECT o.operation_id::text AS id,$fingerprint AS witness
+                FROM nd_submission s JOIN nd_outbox o USING (namespace,tenant,caller_scope,operation_id)
+                WHERE o.operation_id=ANY(string_to_array(CAST(:ids AS text), ',')::uuid[])
+                  AND s.details_compacted AND o.payload='' AND ${intact("o")}
+            """.trimIndent(), args).associate { it.string("id") to it.string("witness") }
+            if (installed != selected) throw OutboxCompactionRejected()
+            changed
         }
     }
 }
+
+class OutboxCompactionRejected : IllegalStateException("Outbox retention could not prove the original delivery")

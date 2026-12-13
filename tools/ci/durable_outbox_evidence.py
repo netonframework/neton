@@ -798,6 +798,15 @@ def expired_delivery_window(binary):
                           FROM nd_submission s JOIN nd_outbox o USING(operation_id) WHERE s.operation_id=:'id';""", id=ids["7"])
 
         intact = detail()
+        sql("""
+            CREATE FUNCTION skip_redaction() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN RETURN NULL; END $$;
+            CREATE TRIGGER skip_redaction BEFORE UPDATE OF payload ON nd_outbox
+                FOR EACH ROW EXECUTE FUNCTION skip_redaction();
+        """)
+        expect(compact(restarted), (503, b"UNKNOWN"))
+        expect(detail(), intact)
+        sql("DROP TRIGGER skip_redaction ON nd_outbox; DROP FUNCTION skip_redaction();")
         old, compactor = boot(False)
         with ThreadPoolExecutor(1) as workers:
             with hold_table(sql, "command_commit_gate") as blocked:

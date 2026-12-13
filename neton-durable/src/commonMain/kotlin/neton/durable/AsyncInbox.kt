@@ -9,6 +9,7 @@ import neton.database.api.DbContext
 import neton.database.api.Row
 import neton.database.sql.PostgresDialect
 import neton.http.diagnostics.currentHttpTrace
+import kotlin.time.TimeSource
 import kotlin.uuid.ExperimentalUuidApi
 import kotlin.uuid.Uuid
 
@@ -56,14 +57,14 @@ class AsyncInbox private constructor(private val db: DbContext, private val scop
 
     @OptIn(ExperimentalUuidApi::class)
     private suspend fun DbContext.runEffect(row: Row, id: DeliveryIdentity,
-        effect: suspend DbContext.(DeliveryIdentity, String) -> String): String {
+        effect: suspend DbContext.(DeliveryIdentity, String) -> String, budgetMillis: Long? = null): String {
         val trace = if (traceEffects) row.stringOrNull("receiver_trace_id") else null
         val payload = row.string("payload")
         val correlation = durableCorrelation(trace, trace?.let { Uuid.random().toHexString().take(16) },
-            trace?.let { row.string("receiver_parent_span_id") }) ?: return effect(id, payload)
-        return tracedInboxEffect(scope, correlation) {
+            trace?.let { row.string("receiver_parent_span_id") })
+        return localInboxEffect(scope, correlation, budgetMillis) {
             effect(id, payload)
-        }
+        } ?: throw DecisionClaimExpired()
     }
     private val reservedSink = terminalSink as? PostgresResultOutbox.ReservedTerminalSink
 
@@ -79,7 +80,7 @@ class AsyncInbox private constructor(private val db: DbContext, private val scop
     private val inputDigest = """encode(sha256(convert_to(jsonb_build_array(
         message_id,invocation_id,digest,accept_until,payload$effectColumns$bindingColumns)::text,'UTF8')),'hex')"""
     private val original = "$where AND canonical_message_id IS NULL AND receipt_id=CAST(:rid AS uuid) AND $inputDigest=:input"
-    private class HandlerRejection(val rejection: AsyncInboxRejected) : Exception()
+    private class HandlerRejection(val rejection: AsyncInboxRejected, val cutoff: String) : Exception()
     private class DecisionClaimExpired : Exception()
 
     internal suspend fun <R> transaction(context: DbContext, block: suspend DbContext.(EnlistedAsyncInbox) -> R): R {
@@ -346,21 +347,30 @@ class AsyncInbox private constructor(private val db: DbContext, private val scop
         return try {
             db.inboxTransaction(scope, InboxProfile.ASYNC) {
                 val deadline = lockDeadline() ?: return@inboxTransaction false
-                val row = fetchAll("SELECT message_id,invocation_id,digest,payload$effectColumns FROM nd_async_inbox WHERE $live",
-                    key).singleOrNull() ?: return@inboxTransaction false
+                // Only the locked grant is authoritative: drain may have shortened it since claim.
+                val started = TimeSource.Monotonic.markNow()
+                val row = fetchAll("""
+                    SELECT message_id,invocation_id,digest,payload$effectColumns,
+                        floor(extract(epoch FROM owner_until-clock_timestamp())*1000)::bigint AS remaining
+                    FROM nd_async_inbox WHERE $live
+                """.trimIndent(), key).singleOrNull() ?: return@inboxTransaction false
+                val budget = minOf(leaseMillis, row.long("remaining")) - started.elapsedNow().inWholeMilliseconds
+                if (budget <= 0) return@inboxTransaction false
                 val identity = identity(row)
                 val result = try {
-                    runEffect(row, identity, effect)
+                    runEffect(row, identity, effect, budget)
                 } catch (rejected: AsyncInboxRejected) {
                     currentCoroutineContext().ensureActive()
-                    throw HandlerRejection(rejected)
+                    throw HandlerRejection(rejected, deadline)
                 }
                 currentCoroutineContext().ensureActive()
                 requireInline(result)
                 if (terminalSink != null) publishInboxTerminal(scope,
                     AsyncInboxReceipt(identity, claim.string("rid"), AsyncInboxState.SUCCEEDED, result), terminalSink)
-                val updated = execute("UPDATE nd_async_inbox SET result=:result,owner_token=NULL,owner_until=NULL WHERE $live",
-                    key + ("result" to result))
+                val updated = execute("""
+                    UPDATE nd_async_inbox SET result=:result,owner_token=NULL,owner_until=NULL
+                    WHERE $live AND extract(epoch FROM owner_until)=CAST(:locked AS numeric)
+                """.trimIndent(), key + mapOf("result" to result, "locked" to deadline))
                 verifyDecision(updated, result, null, deadline)
                 true
             }
@@ -370,14 +380,19 @@ class AsyncInbox private constructor(private val db: DbContext, private val scop
             // The effect transaction has unwound; never persist FAILED in that transaction.
             try { db.inboxTransaction(scope, InboxProfile.ASYNC) {
                 val deadline = lockDeadline() ?: return@inboxTransaction false
+                if (!withinOriginalLease(failed.cutoff)) return@inboxTransaction false
                 if (terminalSink != null) {
                     val row = fetchAll("SELECT message_id,invocation_id,digest FROM nd_async_inbox WHERE $live", key)
                         .singleOrNull() ?: return@inboxTransaction false
                     publishInboxTerminal(scope,
                         AsyncInboxReceipt(identity(row), claim.string("rid"), AsyncInboxState.FAILED, null, failed.rejection.code), terminalSink)
                 }
-                val updated = execute("UPDATE nd_async_inbox SET rejection=:code,owner_token=NULL,owner_until=NULL WHERE $live",
-                    key + ("code" to failed.rejection.code))
+                val updated = execute("""
+                    UPDATE nd_async_inbox SET rejection=:code,owner_token=NULL,owner_until=NULL
+                    WHERE $live AND extract(epoch FROM owner_until)=CAST(:locked AS numeric)
+                      AND extract(epoch FROM owner_until)<=CAST(:effect_cutoff AS numeric)
+                """.trimIndent(), key + mapOf("code" to failed.rejection.code, "locked" to deadline,
+                    "effect_cutoff" to failed.cutoff))
                 verifyDecision(updated, null, failed.rejection.code, deadline)
                 true
             } } catch (_: DecisionClaimExpired) { false }

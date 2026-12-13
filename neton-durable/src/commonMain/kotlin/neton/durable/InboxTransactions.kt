@@ -4,6 +4,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import neton.database.api.DbContext
 import neton.database.api.DbTransactionBridgeApi
 import neton.database.api.transactionIdentity
@@ -176,12 +177,23 @@ private suspend fun DbContext.inboxOwner(scope: InboxScope, profile: InboxProfil
     return boundary
 }
 
-/** withContext creates a new Job. Rebind only the checked local effect, never the terminal sink. */
-internal suspend fun <R> DbContext.tracedInboxEffect(scope: InboxScope, correlation: CoroutineContext,
-    block: suspend DbContext.() -> R): R {
+/** Rebind the checked effect to the trace/timeout Job, never the terminal sink. */
+internal suspend fun DbContext.localInboxEffect(scope: InboxScope, correlation: CoroutineContext?,
+    budgetMillis: Long?, block: suspend DbContext.() -> String): String? {
     val parent = asyncInboxOwner(scope)
     check(parent.terminal == null)
-    return inInboxTransaction(parent.identity, scope, InboxProfile.ASYNC, correlation, block)
+    if (budgetMillis == null) return if (correlation == null) block()
+        else inInboxTransaction(parent.identity, scope, InboxProfile.ASYNC, correlation, block)
+    return withTimeoutOrNull(budgetMillis) {
+        inInboxTransaction(parent.identity, scope, InboxProfile.ASYNC, correlation) {
+            try {
+                block()
+            } finally {
+                // A handler can translate cancellation into a return value or a domain rejection.
+                currentCoroutineContext().ensureActive()
+            }
+        }
+    }
 }
 
 private suspend fun <R> DbContext.inInboxTransaction(identity: Any, scope: InboxScope, profile: InboxProfile,

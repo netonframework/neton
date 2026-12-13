@@ -123,12 +123,14 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
         late_drain=None, version_rollout=False, compensation_query_reserve=False, dependency_group=None,
         first_dependency_status=409, settlement_lock=None, sustained=False, pool_race=False, nested_trace=False,
         terminal_wait=False, next_hop=False, prepare_successor=None, worker_fencing=False, enlisted_start=False,
-        business_start=False, transition_integrity=False, retry_integrity=False, dynamic_commands=False):
+        business_start=False, transition_integrity=False, retry_integrity=False, dynamic_commands=False,
+        late_after_stop=False):
+    assert not late_after_stop or interruption == "CANCELLED"
     assert not dynamic_commands or manual
     assert not business_start or (migrate and (dependencies or next_hop))
     assert not terminal_wait or migrate
     assert not next_hop or migrate
-    assert not settlement_lock or (migrate and settlement_lock in ("checkpoint", "intent", "live", "write", "lease"))
+    assert not settlement_lock or (migrate and settlement_lock in ("checkpoint", "intent", "live", "write", "lease", "deferred-lease"))
     assert not dependencies or migrate
     assert not timer_dependency or dependencies
     assert not dependency_group or len(dependencies) >= 2
@@ -313,6 +315,12 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                             entered, release = reserve_holds[hold]
                             entered.set()
                             expect(release.wait(timeout=8), True)
+                    if late_after_stop and key == ("/serial/query", "capture"):
+                        # The payment committed, but the participant's read path temporarily misses it.
+                        self.send_response(404)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
                     if interruption and operation == "capture" and self.path == "/serial/dispatch":
                         capture_committed.set()
                         expect(release_capture.wait(timeout=8), True)
@@ -552,8 +560,10 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                     expect(before.split("|")[-1], "t")
                     expect(payment("SELECT count(*) FROM serial_fixture_effect WHERE operation='capture';"), "1")
                     if interruption == "CANCELLED":
+                        expect(coordinator("SELECT count(*) FROM ns_serial_saga_worker_capacity;"), "1")
                         expect(call("worker-stop"), (401, b"UNAUTHORIZED"))
                         expect(call("worker-stop", auth=operator), (200, b"STOPPED"))
+                        expect(coordinator("SELECT count(*) FROM ns_serial_saga_worker_capacity;"), "0")
                     expected = "TIMEOUT" if interruption == "CLIENT_TIMEOUT" else interruption
                     event = wait_for(lambda: diagnostics(proc.pid, "dispatch", expected), bool,
                                      f"Saga HTTP reports {interruption}")
@@ -581,6 +591,26 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             coordinator("""UPDATE ns_serial_saga_intent SET due_ms=1,lease_until_ms=1 WHERE operation='capture';
                            UPDATE ns_serial_saga_worker_capacity SET lease_until_ms=1;""")
             progress()
+            if late_after_stop:
+                expect(call("status", saga), (200, b"WAITING|1|capture"))
+                expect(coordinator(invocation).split("|")[:2], [before.split("|")[0], "2"])
+                coordinator("UPDATE ns_serial_saga_intent SET due_ms=0,deadline_ms=1 WHERE operation='capture';")
+                progress()
+                expect(call("status", saga), (200, b"NEEDS_ATTENTION|1|capture"))
+                expect(call("tick"), (200, b"IDLE"))
+                expect(coordinator("SELECT count(*) FROM ns_serial_saga_intent WHERE direction='COMPENSATION';"), "0")
+                late = json.dumps(evidence["capture"])
+                expect(call("result", late), (200, b"APPLIED"))
+                expect(call("result", late), (200, b"DUPLICATE"))
+                expect(call("status", saga), (200, b"COMPENSATING|1|refund"))
+                expect(coordinator("SELECT count(*) FROM ns_serial_saga_intent WHERE operation='refund';"), "1")
+                expect(coordinator("SELECT lane FROM ns_serial_saga_pending_capacity;"), "COMPENSATION")
+                expect(coordinator("SELECT count(*) FROM ns_serial_saga_worker_capacity;"), "0")
+                expect(order, [("/serial/dispatch", "reserve"), ("/serial/dispatch", "capture"),
+                               ("/serial/query", "capture")])
+                expect(payment("SELECT operation,count(*) FROM serial_fixture_effect GROUP BY operation;"), "capture|1")
+                print("DC-05/DC-17 PASS: stopped worker released slot; query miss reconciled by one late capture")
+                return
             after = diagnostics(proc.pid, "query", "MATCHED")
             assert after is not None
             expect(after[-2], trace_id)
@@ -1461,7 +1491,8 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 tick = pool.submit(progress)
                 expect(normal_committed.wait(5), True)
                 expect(call("move-freeze", plan, operator), (409, b"FENCED"))
-                if settlement_lock in ("write", "lease"):
+                lease_cutoff = settlement_lock in ("lease", "deferred-lease")
+                if settlement_lock in ("write", "lease", "deferred-lease"):
                     coordinator("""
                         CREATE SEQUENCE settlement_witness;
                         CREATE FUNCTION stall_transition() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -1475,10 +1506,18 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                             END IF;
                             RETURN NULL;
                         END $$;
-                        CREATE TRIGGER stall_transition AFTER UPDATE OF result_json ON ns_serial_saga_intent
-                            FOR EACH ROW EXECUTE FUNCTION stall_transition();
                     """)
-                    if settlement_lock == "lease":
+                    if settlement_lock == "deferred-lease":
+                        coordinator("""
+                            CREATE CONSTRAINT TRIGGER stall_transition AFTER UPDATE OF result_json ON ns_serial_saga_intent
+                            DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION stall_transition();
+                        """)
+                    else:
+                        coordinator("""
+                            CREATE TRIGGER stall_transition AFTER UPDATE OF result_json ON ns_serial_saga_intent
+                            FOR EACH ROW EXECUTE FUNCTION stall_transition();
+                        """)
+                    if lease_cutoff:
                         coordinator("""
                             UPDATE ns_serial_saga_intent SET lease_until_ms=
                                 floor(extract(epoch FROM clock_timestamp())*1000)::bigint+500;
@@ -1516,11 +1555,11 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 expect(coordinator("""
                     SELECT attempt,result_json IS NULL,lease_until_ms>extract(epoch FROM clock_timestamp())*1000,
                         (SELECT count(*) FROM ns_serial_saga_worker_capacity) FROM ns_serial_saga_intent;
-                """), "1|t|f|0" if settlement_lock == "lease" else "1|t|t|0")
+                """), "1|t|f|0" if lease_cutoff else "1|t|t|0")
                 expect(coordinator("SELECT count(*) FROM ns_serial_saga_pending_capacity;"), "0")
-                reason = "STALE_CLAIM" if settlement_lock == "lease" else "FENCED_WRITER"
+                reason = "STALE_CLAIM" if lease_cutoff else "FENCED_WRITER"
                 expect(discarded, [f"SERIAL_SAGA_REPLY_DISCARDED reason={reason}"])
-                if settlement_lock == "lease":
+                if lease_cutoff:
                     coordinator("UPDATE ns_serial_saga_cutover SET drain_deadline=clock_timestamp()-interval '1 second';")
                 expect(call("result", original), (200, b"RECORDED"))
                 coordinator("UPDATE ns_serial_saga_intent SET lease_until_ms=1;")
@@ -3084,6 +3123,8 @@ if __name__ == "__main__":
     if args.worker_fencing_only:
         run(binary, worker_fencing=True)
         run(binary, retry_integrity=True)
+        run(binary, interruption="CANCELLED", late_after_stop=True)
+        run(binary, migrate=True, settlement_lock="deferred-lease")
         raise SystemExit(0)
     if args.next_hop_only:
         run(binary, migrate=True, next_hop=True)
@@ -3113,7 +3154,7 @@ if __name__ == "__main__":
     run(binary, migrate=True, terminal_wait=True)
     run(binary, migrate=True, next_hop=True)
     run(binary, migrate=True, next_hop=True, business_start=True)
-    for relation in ("checkpoint", "intent", "live", "write", "lease"):
+    for relation in ("checkpoint", "intent", "live", "write", "lease", "deferred-lease"):
         run(binary, migrate=True, settlement_lock=relation)
     run(binary, takeover=True)
     run(binary, automatic=True)
@@ -3130,6 +3171,7 @@ if __name__ == "__main__":
     run(binary, interruption="TIMEOUT")
     run(binary, interruption="CLIENT_TIMEOUT")
     run(binary, interruption="CANCELLED")
+    run(binary, interruption="CANCELLED", late_after_stop=True)
     run(binary, nested_trace=True)
     if args.native_tests:
         native(args.native_tests.resolve(strict=True))

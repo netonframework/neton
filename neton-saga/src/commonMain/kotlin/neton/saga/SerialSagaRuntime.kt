@@ -1,5 +1,6 @@
 package neton.saga
 
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -291,6 +292,7 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
     /** Notify only after the settlement transaction exits. Do not block in this observer. */
     suspend fun runOne(transport: SagaStepTransport,
         onDiscardedReply: (SagaDiscardedReplyReason) -> Unit): SagaWorkerOutcome {
+        currentCoroutineContext().ensureActive()
         boundary()
         val work = try {
             claimNext()
@@ -299,7 +301,7 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
             // or an already dispatched operation whose query can finish the Saga.
             claimNext(recoverCapacity = true) ?: throw paused
         } ?: return SagaWorkerOutcome.IDLE
-        if (work is Work.Call) {
+        if (work is Work.Call) try {
             val intent = work.invocation.intent
             // The claim can wait in COMMIT. The persisted lease, not its original duration,
             // authorizes the transport; no database transaction is held during the call.
@@ -307,7 +309,10 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
             val transportState = transportState(work)
             val budget = (transportState?.long("millis") ?: 0L) - started.elapsedNow().inWholeMilliseconds
             val result = if (budget <= 0) null else withTimeoutOrNull(budget) {
-                suspend fun exchange() = if (work.invocation.attempt == 1) transport.dispatch(intent) else transport.query(intent)
+                suspend fun exchange(): SagaStepResult? {
+                    currentCoroutineContext().ensureActive()
+                    return if (work.invocation.attempt == 1) transport.dispatch(intent) else transport.query(intent)
+                }
                 val state = checkNotNull(transportState)
                 val traceId = state.stringOrNull("trace_id")
                 when {
@@ -316,6 +321,7 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
                     else -> exchange()
                 }
             }
+            currentCoroutineContext().ensureActive()
             val discarded = try {
                 writeDb.transaction {
                     if (serialSagaWriterAuthorized(scope, writerEpoch, runtime = writeDb, settling = true)) finish(work, result)
@@ -334,8 +340,26 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
             if (discarded != null) {
                 reportWorkerObservation { onDiscardedReply(discarded) }
             }
+        } catch (cancelled: CancellationException) {
+            work.permit?.let { releaseCancelledWorker(it) }
+            throw cancelled
         }
         return SagaWorkerOutcome.PROGRESSED
+    }
+
+    // The transport has unwound. Return only its physical slot, never shorten the
+    // durable query-only lease or release a replacement worker's token.
+    private suspend fun releaseCancelledWorker(permit: SerialSagaWorkerPermit) = withContext(NonCancellable) {
+        try {
+            withTimeoutOrNull(1_000) {
+                writeDb.transaction {
+                    requireSerialSagaLiveRestoreBoundary()
+                    checkNotNull(serialCapacityGate).releaseWorker(permit)
+                }
+            }
+        } catch (_: Exception) {
+            // Storage or the gate may already be unavailable. Lease expiry remains the fallback.
+        }
     }
 
     private suspend fun claimNext(recoverCapacity: Boolean = false): Work? = writeDb.transaction {
@@ -619,7 +643,9 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
             """.trimIndent(), current.args + ("due" to due)) == 1L)
             verifyDelivery(saga, current.copy(leaseUntil = null, due = due))
         }
-        // A transition can block on successor capacity or checkpoint writes after both row locks.
+        // Deferred writes can also wait past the grant after both row locks were acquired.
+        execute("SET CONSTRAINTS ALL IMMEDIATE")
+        currentCoroutineContext().ensureActive()
         if (!serialSagaWriterAuthorized(scope, writerEpoch, runtime = writeDb, settling = true))
             throw LateSettlement(SagaDiscardedReplyReason.FENCED_WRITER)
         if (now() >= checkNotNull(current.leaseUntil)) throw LateSettlement(SagaDiscardedReplyReason.STALE_CLAIM)

@@ -306,7 +306,102 @@ def worker_recovers_in_place(binary):
         print("DC-14 Inbox PASS: same worker recovered from transaction failure; canonical effect committed once")
 
 
-def decision_deadline(binary, shortened=False):
+def interrupted_effect(binary, mode):
+    with ExitStack() as stack:
+        uri, sql = stack.enter_context(database("receiver"))
+        token, control = secrets.token_hex(32), secrets.token_hex(32)
+        deciding = mode != "row-lock"
+        sql("""
+            CREATE TABLE receipt_gate(id integer PRIMARY KEY);
+            INSERT INTO receipt_gate VALUES (1);
+            CREATE TABLE fixture_result_intent(receipt_id uuid PRIMARY KEY,receipt jsonb NOT NULL);
+            CREATE SEQUENCE effect_seen;
+            CREATE FUNCTION mark_effect() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN PERFORM nextval('effect_seen'); RETURN NEW; END $$;
+            CREATE TRIGGER mark_effect AFTER UPDATE ON ledger FOR EACH ROW EXECUTE FUNCTION mark_effect();
+        """)
+        if mode == "drain":
+            sql("""
+                CREATE SEQUENCE retry_seen;
+                CREATE FUNCTION drain_grant() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    UPDATE nd_async_inbox SET owner_until=clock_timestamp()+interval '1 second'
+                    WHERE receipt_id=NEW.receipt_id AND owner_until>clock_timestamp()+interval '20 seconds';
+                    IF NOT FOUND THEN RAISE EXCEPTION 'expected original long grant'; END IF;
+                    RETURN NULL;
+                END $$;
+                CREATE CONSTRAINT TRIGGER drain_grant AFTER UPDATE ON nd_async_inbox
+                    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+                    WHEN (OLD.owner_token IS NULL AND NEW.owner_token IS NOT NULL) EXECUTE FUNCTION drain_grant();
+                CREATE FUNCTION park_retry() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN PERFORM nextval('retry_seen'); RETURN NULL; END $$;
+                CREATE TRIGGER park_retry BEFORE UPDATE OF owner_token ON nd_async_inbox FOR EACH ROW
+                    WHEN (OLD.owner_token IS NOT NULL AND NEW.owner_token IS NOT NULL) EXECUTE FUNCTION park_retry();
+            """)
+
+        def boot():
+            return start(stack, binary, "receiver", uri, token, async_inbox=True,
+                         async_reject=deciding, async_terminal_intent=True)
+
+        with patch.dict(os.environ, DC03_INBOX_CANCEL_FIXTURE="1", DC03_ASYNC_RESULT_STATUS_TOKEN=control,
+                        DC03_SHORT_DECISION_LEASE="0"):
+            _, port = boot()
+        expiry = int(sql("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint+3;"))
+        identity = dict(protocolVersion=1, namespace="dc03", tenant="local", source="orders", target="ledger",
+                        messageId="interrupted", invocationId="original-credit",
+                        requestDigest=hashlib.sha256(b"credit:v1:7").hexdigest())
+
+        def wire(**change):
+            return json.dumps(dict(identity=dict(identity, **change), amount=7, expiresAt=expiry))
+
+        status, pending = request(port, "/async/accept", wire(), token)
+        expect(status, 202)
+        receipt = json.loads(pending)["receiptId"]
+        if mode == "drain":
+            # The handler awaits cancellation after UPDATE ledger. Require a new claim
+            # attempt before sending stop, well before the original grant or idle timeout.
+            end = time.monotonic() + 7
+            while sql("SELECT is_called FROM retry_seen;") != "t":
+                assert time.monotonic() < end, "shortened lease did not release the suspended handler"
+                time.sleep(.025)
+            expect(sql("SET lock_timeout='1s'; SELECT owner_until<=clock_timestamp() FROM nd_async_inbox FOR UPDATE;"), "t")
+        expect(request(port, "/fixture/inbox-worker/stop", "{}", control), (200, b"stopped"))
+        expect(sql("SELECT last_value,is_called FROM effect_seen;"), "1|t")
+        expect(sql("SELECT balance,applies FROM ledger FOR UPDATE NOWAIT;"), "0|0")
+        expect(sql("SELECT count(*) FROM fixture_result_intent;"), "0")
+        expect(sql("SELECT receipt_id,result IS NULL,rejection IS NULL,owner_token IS NOT NULL "
+                   "FROM nd_async_inbox FOR UPDATE NOWAIT;"), f"{receipt}|t|t|{'t' if deciding else 'f'}")
+        if mode == "drain":
+            sql("DROP TRIGGER park_retry ON nd_async_inbox; DROP TRIGGER drain_grant ON nd_async_inbox;")
+        sql("SELECT pg_sleep_until(to_timestamp(:expiry));", expiry=expiry)
+        expect(request(port, "/async/accept", wire(), token), (202, pending))
+        for expired in (wire(messageId="late-alias"), wire(messageId="late", invocationId="late-credit")):
+            expect(request(port, "/async/accept", expired, token), (410, b"EXPIRED"))
+            expect(request(port, "/async/result", expired, token), (404, b"UNKNOWN"))
+        _, successor = boot()
+        if mode == "shutdown":
+            expect(sql("SELECT owner_until>clock_timestamp() FROM nd_async_inbox;"), "t")
+            expect(request(successor, "/async/result", wire(), token), (202, pending))
+            sql("UPDATE nd_async_inbox SET owner_until=clock_timestamp()-interval '1 second';")
+        end = time.monotonic() + 7
+        while True:
+            status, body = request(successor, "/async/result", wire(), token)
+            if status == 200:
+                break
+            expect((status, body), (202, pending))
+            assert time.monotonic() < end, "replacement did not complete the accepted invocation"
+            time.sleep(.025)
+        terminal = dict(json.loads(pending), state="SUCCEEDED", result="credited:7")
+        expect(json.loads(body), terminal)
+        expect(request(port, "/async/accept", wire(), token), (200, body))
+        expect(sql("SELECT receipt_id,owner_token IS NULL,owner_until IS NULL FROM nd_async_inbox;"), f"{receipt}|t|t")
+        expect(sql("SELECT last_value FROM effect_seen;"), "2")
+        expect(sql("SELECT balance,applies FROM ledger;"), "7|1")
+        expect(json.loads(sql("SELECT receipt FROM fixture_result_intent;")), terminal)
+        print(f"DC-05/DC-17 {mode} PASS: interrupted effect rolled back; original receipt alone settled after expiry")
+
+
+def decision_deadline(binary, shortened=False, during_sink=False):
     for amount in (7, 13):
         with ExitStack() as stack:
             uri, sql = stack.enter_context(database("receiver"))
@@ -328,6 +423,22 @@ def decision_deadline(binary, shortened=False):
                 CREATE TRIGGER hold_decision BEFORE UPDATE OF owner_token ON nd_async_inbox
                     FOR EACH ROW EXECUTE FUNCTION hold_decision();
             """)
+            if during_sink:
+                # The sink runs after the worker has locked the deadline. The old
+                # terminal predicate accepted any shorter live deadline and then
+                # checked the original, longer one after hold_decision returned.
+                sql("""
+                    CREATE FUNCTION shorten_in_sink() RETURNS trigger LANGUAGE plpgsql AS $$
+                    BEGIN
+                        UPDATE nd_async_inbox SET owner_until=clock_timestamp()+interval '1 second'
+                        WHERE receipt_id=NEW.receipt_id AND owner_until>clock_timestamp()+interval '20 seconds';
+                        IF NOT FOUND THEN RAISE EXCEPTION 'expected live grant'; END IF;
+                        PERFORM nextval('crossed');
+                        RETURN NEW;
+                    END $$;
+                    CREATE TRIGGER shorten_in_sink AFTER INSERT ON fixture_result_intent
+                        FOR EACH ROW EXECUTE FUNCTION shorten_in_sink();
+                """)
             if shortened:
                 # Shorten at claim commit, after the worker has verified its original grant.
                 sql("""
@@ -355,7 +466,7 @@ def decision_deadline(binary, shortened=False):
                 return start(stack, binary, "receiver", uri, token, async_inbox=True,
                              async_reject=True, async_terminal_intent=True)
 
-            with patch.dict(os.environ, DC03_SHORT_DECISION_LEASE="0" if shortened else "1"):
+            with patch.dict(os.environ, DC03_SHORT_DECISION_LEASE="0" if shortened or during_sink else "1"):
                 worker, port = boot()
             status, pending = request(port, "/async/accept", wire, token)
             expect(status, 202)
@@ -366,12 +477,17 @@ def decision_deadline(binary, shortened=False):
                 assert time.monotonic() < end, "terminal update never crossed the lease"
                 time.sleep(.025)
             expect(sql("SELECT receipt_id,owner_until<=clock_timestamp(),result IS NULL,rejection IS NULL "
-                       "FROM nd_async_inbox FOR UPDATE;"), f"{receipt}|t|t|t")
+                       "FROM nd_async_inbox FOR UPDATE;"), f"{receipt}|{'f' if during_sink else 't'}|t|t")
             expect(request(port, "/async/result", wire, token), (202, pending))
             expect(sql("SELECT balance,applies FROM ledger;"), "0|0")
             expect(sql("SELECT count(*) FROM fixture_result_intent;"), "0")
             stop(worker)
             sql("DROP TRIGGER hold_decision ON nd_async_inbox;")
+            if during_sink:
+                sql("""
+                    DROP TRIGGER shorten_in_sink ON fixture_result_intent;
+                    UPDATE nd_async_inbox SET owner_until=clock_timestamp()-interval '1 second';
+                """)
             if shortened:
                 sql("DROP TRIGGER shorten_decision ON nd_async_inbox;")
             _, port = boot()
@@ -394,7 +510,7 @@ def decision_deadline(binary, shortened=False):
             expect(sql("SELECT balance,applies FROM ledger;"), "0|0" if amount == 13 else "7|1")
             expect(sql("SELECT receipt_id FROM fixture_result_intent;"), receipt)
             expect(json.loads(sql("SELECT receipt FROM fixture_result_intent;")), terminal)
-            print("DC-14/DC-26 Inbox decision lease PASS:", "shortened" if shortened else "original",
+            print("DC-14/DC-26 Inbox decision lease PASS:", "sink" if during_sink else "shortened" if shortened else "original",
                   terminal["state"], "one original receipt")
 
 
@@ -520,8 +636,11 @@ if __name__ == "__main__":
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
     worker_recovers_in_place(binary)
+    for mode in ("row-lock", "shutdown", "drain"):
+        interrupted_effect(binary, mode)
     decision_deadline(binary)
     decision_deadline(binary, shortened=True)
+    decision_deadline(binary, during_sink=True)
     fan_out_targets(binary)
     run(binary)
     for async_profile in (False, True):

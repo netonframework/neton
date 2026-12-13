@@ -32,6 +32,7 @@ import neton.durable.OutboxDispatcher
 import neton.durable.OutboxFanOut
 import neton.durable.OutboxFanOutReceipt
 import neton.durable.OutboxFanOutTarget
+import neton.durable.OutboxCompactionRejected
 import neton.durable.OutboxHttpPeer
 import neton.http.diagnostics.httpRouteDiagnostics
 import neton.http.diagnostics.httpTraceContext
@@ -486,6 +487,9 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
                     ctx.response.text("unauthorized")
                 } else try {
                     ctx.response.text(retention.compactAcknowledged(ctx.request.text().toInt()).toString())
+                } catch (_: OutboxCompactionRejected) {
+                    ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                    ctx.response.text("UNKNOWN")
                 } catch (_: OutboxWriterUnavailable) {
                     ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
                     ctx.response.text("UNKNOWN")

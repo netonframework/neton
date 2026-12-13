@@ -14,7 +14,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
-from durable_dc03 import ROOT, database, expect, request, start, stop
+from durable_dc03 import ROOT, _hold_fixture_lock, database, expect, request, start, stop
 from durable_outbox_copy import wait_for as wait_until
 from durable_outbox_trace import OTHER, PARENT, TRACE, WIRE, post
 from durable_query_command import cutover_single_plan
@@ -411,6 +411,62 @@ def run(binary):
         expect(expired["type"].rsplit(".", 1)[-1], "Expired")
         expect(status_of(initial["invocationId"], "-wait"), expired)
         expect(set(expired), {"type"})
+        sender_sql("UPDATE nd_submission SET details_compacted=false WHERE operation_id=:'id';", id=members["audit"]["operationId"])
+        expect_group({target: ("HANDED_OFF", receipt) for target, receipt in receipt_ids.items()})
+
+        # Advance only the dedicated retention process, preserving the original digest and deadlines.
+        sender_sql("""
+            CREATE SCHEMA retention_time;
+            CREATE FUNCTION retention_time.clock_timestamp() RETURNS timestamptz LANGUAGE sql VOLATILE AS $$
+                SELECT pg_catalog.clock_timestamp()+interval '1 hour'
+            $$;
+            ALTER DATABASE :"DBNAME" SET search_path TO retention_time,pg_catalog,public;
+        """)
+        _, sweeper = start(stack, binary, "outbox", source, token, outbox_fanout=True)
+
+        def compact():
+            return request(sweeper, "/outbox/compact", "2", token)
+
+        def snapshot():
+            return sender_sql("""SELECT to_jsonb(s),to_jsonb(o) FROM nd_outbox o
+                                 JOIN nd_submission s USING(operation_id) ORDER BY target_id;""")
+
+        before = snapshot()
+        sender_sql("""
+            CREATE SEQUENCE retention_fault;
+            CREATE FUNCTION corrupt_retention() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                IF NEW.target_id='ledger' THEN
+                    PERFORM nextval('retention_fault');
+                    IF TG_WHEN='BEFORE' THEN RETURN NULL; END IF;
+                    UPDATE nd_outbox SET receipt_id='substituted' WHERE operation_id=NEW.operation_id;
+                END IF;
+                RETURN NEW;
+            END $$;
+        """)
+        for timing in ("TRIGGER reject_retention BEFORE UPDATE OF payload ON nd_outbox",
+                       "CONSTRAINT TRIGGER reject_retention AFTER UPDATE OF payload ON nd_outbox DEFERRABLE INITIALLY DEFERRED"):
+            sender_sql(f"ALTER SEQUENCE retention_fault RESTART; CREATE {timing} FOR EACH ROW EXECUTE FUNCTION corrupt_retention();")
+            expect(compact(), (503, b"UNKNOWN"))
+            expect(sender_sql("SELECT is_called FROM retention_fault;"), "t")
+            expect(snapshot(), before)
+            sender_sql("DROP TRIGGER reject_retention ON nd_outbox;")
+        with _hold_fixture_lock(sender_sql, "SELECT pg_backend_pid() FROM nd_outbox WHERE target_id='ledger' FOR UPDATE;",
+                                "active ledger delivery"):
+            expect(compact(), (200, b"1"))
+            expect(sender_sql("""SELECT target_id,details_compacted,payload FROM nd_outbox
+                                 JOIN nd_submission USING(operation_id) ORDER BY target_id;"""), "audit|t|\nledger|f|7")
+        expect(compact(), (200, b"1"))
+        expect(compact(), (200, b"0"))
+        expect(sender_sql("""SELECT count(*) FROM nd_outbox JOIN nd_submission USING(operation_id)
+                             WHERE details_compacted AND payload='';"""), "2")
+        expect(deliveries(), acknowledged)
+        expect(stored_trace(), lineage)
+        expect(request(sweeper, "/outbox/find", '{"key":"fanout-through-http"}', token), (200, b"EXPIRED"))
+        expect(attempts, {"ledger": 1, "audit": 2})
+        print("DC-28 fan-out retention PASS: drift and suppressed writes roll back; busy peer skipped; receipts retained")
+        expect(status_of(initial["invocationId"]), expired)
+        expect(status_of(initial["invocationId"], "-wait"), expired)
         sender_sql("UPDATE nd_outbox_writer SET writable=false;")
         expect(status_of(initial["invocationId"])["type"].rsplit(".", 1)[-1], "Unknown")
         print("DC-30 HTTP PASS: distinct targets committed once; killed sender retried only the missing receipt")
