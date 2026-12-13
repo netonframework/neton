@@ -260,10 +260,10 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
             if (admission == SerialSagaResultAdmission.EVIDENCE_ONLY) return@transaction (
                 if (capacityEnabled) SagaResultDisposition.RETRY_AUTHORITY else settleDrainResult(ref, result))
             val saga = lock(ref.sagaId) ?: return@transaction SagaResultDisposition.NOT_MATCHED
-            val invocation = findInvocation(saga, ref.invocationId)
+            val invocation = findInvocation(saga, ref.invocationId, forUpdate = true)
                 ?: return@transaction SagaResultDisposition.NOT_MATCHED
             if (invocation.intent.ref != ref) return@transaction SagaResultDisposition.NOT_MATCHED
-            val disposition = applyResult(saga, invocation, result, now())
+            val disposition = applyResult(saga, invocation, result)
             // Authenticated ingress on the active writer may leave one bounded
             // diagnostic. A stale worker never enters this path.
             if (disposition == SagaResultDisposition.CONFLICT && !invocation.conflictSeen) {
@@ -519,7 +519,7 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
                 saga.current != command.ref.invocationId) return@decide CommandDecision.CONFLICT
             val row = invocation(saga, command.ref.invocationId)
             if (row.intent.ref != command.ref || action(definition(saga), row) == null) return@decide CommandDecision.CONFLICT
-            if (applyResult(saga, row, command.result, now()) != SagaResultDisposition.APPLIED)
+            if (applyResult(saga, row, command.result, managed = true) != SagaResultDisposition.APPLIED)
                 return@decide CommandDecision.CONFLICT
             expected = serialDecisionProof(saga.id)
             check(execute("""
@@ -622,7 +622,7 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
         if (time < pending.due || (pending.leaseUntil ?: 0) > time) return null
         if (recoverCapacity && time >= pending.intent.deadlineEpochMillis) return null
         pending.drainResult?.let {
-            val applied = applyResult(saga, pending, it, time)
+            val applied = applyResult(saga, pending, it)
             check(applied == SagaResultDisposition.APPLIED || applied == SagaResultDisposition.DEFINITION_UNAVAILABLE)
             return Work.Advanced
         }
@@ -707,7 +707,7 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
             saga.traceId != call.saga.traceId || saga.startSpanId != call.saga.startSpanId ||
             (current.leaseUntil ?: 0) <= time || saga.state == SerialSagaState.NEEDS_ATTENTION)
             return stale
-        val applied = result?.let { applyResult(saga, current, it, time) }
+        val applied = result?.let { applyResult(saga, current, it) }
         if (applied != SagaResultDisposition.APPLIED && applied != SagaResultDisposition.DEFINITION_UNAVAILABLE) {
             val due = minOf(time + current.retryMillis, current.intent.deadlineEpochMillis)
             check(execute("""
@@ -726,7 +726,7 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
     }
 
     private suspend fun DbContext.applyResult(saga: Checkpoint, row: Invocation, result: SagaStepResult,
-        time: Long): SagaResultDisposition {
+        managed: Boolean = false): SagaResultDisposition {
         val body = boundedJson(SagaStepResult.serializer(), result) ?: return SagaResultDisposition.INVALID
         if (row.result != null) return if (row.result == result) SagaResultDisposition.DUPLICATE else SagaResultDisposition.CONFLICT
         if (saga.current != row.intent.ref.invocationId || row.attempt == 0 || row.abandoned)
@@ -751,6 +751,12 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
             WHERE invocation_id=:inv AND attempt=:attempt AND result_json IS NULL
         """.trimIndent(), row.args + mapOf("result" to body, "success" to result.succeeded)) == 1L)
 
+        // A result write can block across the replay deadline. Flush before choosing
+        // the next step so later triggers also run before checkpoint and grant checks.
+        // Managed recovery must first complete its V077 command/audit pair; its
+        // transaction owner flushes and verifies the whole decision instead.
+        if (!managed) execute("SET CONSTRAINTS ALL IMMEDIATE")
+        val time = now()
         val stop = saga.stop ?: when {
             !forward -> null
             time >= row.intent.deadlineEpochMillis -> "DEADLINE"

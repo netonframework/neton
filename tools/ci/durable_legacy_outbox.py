@@ -200,6 +200,7 @@ def run(binary):
         _, interrupted = publisher(interrupted_receipt)
         expect(publish(interrupted, "invoice/49", route="legacy-find"), (200, b"UNKNOWN"))
         expect(publish(interrupted, "invoice/53"), (503, b"UNKNOWN"))
+        expect(publish(interrupted, "invoice/53", route="legacy-store"), (503, b"UNKNOWN"))
         expect(sql("SELECT (SELECT count(*) FROM nd_submission),count(*) FROM nd_outbox;"), "0|0")
 
         sql("""
@@ -302,6 +303,11 @@ def run(binary):
             expect(publish(live, old, route="legacy-find"), (200, b"UNKNOWN"))
             expect(publish(live, old), (503, b"UNKNOWN"))
         expect(publish(live, "invoice/53", route="legacy-rollback"), (409, b"ROLLED_BACK"))
+        expect(publish(live, "invoice/49", route="legacy-store"), (200, b"APPENDED"))
+        expect(publish(live, "invoice/49", "8", "legacy-store"), (409, b"CONFLICT"))
+        expect(publish(live, "invoice/53", route="legacy-store-other"), (409, b"CONFLICT"))
+        expect(publish(live, "invoice/53", route="legacy-store-caught"), (409, b"ROLLED_BACK"))
+        expect(publish(live, "invoice/53", route="legacy-store-rollback"), (409, b"ROLLED_BACK"))
         expect(sql("SELECT count(*) FROM outbox_fixture_business;"), "0")
         expect(publish(live, "invoice/53", route="legacy-find"), (200, b"NOT_FOUND"))
         _, peer = publisher(receipt)
@@ -320,6 +326,18 @@ def run(binary):
         expect(sql("SELECT count(*) FROM nd_outbox;"), "2")
         expect(sql("SELECT count(*) FROM nd_legacy_outbox.source_event;"), "4")
         expect(sql("SELECT count(*) FROM nd_submission WHERE submission_key LIKE 'event-v1:%';"), "1")
+        expect(publish(restarted, "invoice/54", route="legacy-store"), (200, b"APPENDED"))
+        appended = publish(restarted, "invoice/54", route="legacy-find")
+        expect(appended[0], 200)
+        if appended[1] in (first[1], IID.encode()) or str(uuid.UUID(appended[1].decode())).encode() != appended[1]:
+            raise AssertionError(appended)
+        _, replacement = publisher(receipt)
+        expect(publish(replacement, "invoice/54", route="legacy-store"), (200, b"APPENDED"))
+        expect(publish(replacement, "invoice/54"), appended)
+        wait_for(lambda: receiver_sql("SELECT balance,applies FROM ledger;"), lambda x: x == "21|3",
+                 "one new DomainEventStore effect")
+        expect(sql("SELECT count(*) FROM nd_outbox;"), "3")
+        print("DC-13 publisher store PASS: rollback, retired claims, stable ID and one Durable effect")
         print("DC-13 bridge PASS: original and quarantined identities preserved; rollback, restart, one new effect")
     print("DC-13 PASS: DC-27 copy/activation interruption, same-plan recovery, stale worker fenced, one HTTP effect")
 

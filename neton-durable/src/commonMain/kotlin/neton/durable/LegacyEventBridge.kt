@@ -2,9 +2,16 @@ package neton.durable
 
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import neton.core.event.DomainEventStore
 import neton.core.event.PendingEventRecord
+import neton.core.event.StoredEventRecord
 import neton.database.api.DbContext
 import kotlin.coroutines.cancellation.CancellationException
+
+/** Stable application identity and absolute deadlines, unchanged across retries. */
+data class LegacyEventIdentity(
+    val eventId: String, val acceptUntil: Long, val executeUntil: Long, val retentionUntil: Long,
+)
 
 /**
  * Explicit replacement for one retired RETRYABLE route, never a second publisher.
@@ -28,6 +35,27 @@ class LegacyEventBridge(
 
     internal suspend fun <R> transaction(context: DbContext, block: suspend DbContext.() -> R): R =
         gate.transaction(context, block)
+
+    /**
+     * Publisher port for a bus whose only RETRYABLE listener is this retired route.
+     * Resolve identity inside the owning transaction so even a caught mapping error aborts it.
+     * Only the Durable relay may claim or acknowledge deliveries after takeover.
+     */
+    fun publisherStore(
+        identify: suspend DbContext.(PendingEventRecord) -> LegacyEventIdentity,
+    ): DomainEventStore = object : DomainEventStore {
+        override suspend fun append(record: PendingEventRecord) {
+            gate.enlistedMutation {
+                if (record.listenerId != scope.caller) throw SubmissionConflict()
+                val key = identify(record)
+                enqueue(key.eventId, record, key.acceptUntil, key.executeUntil, key.retentionUntil)
+            }
+        }
+
+        override suspend fun claimDue(now: Long, limit: Int, staleBefore: Long): List<StoredEventRecord> = emptyList()
+        override suspend fun markDelivered(id: Long, claimToken: String, now: Long) = false
+        override suspend fun markFailed(id: Long, claimToken: String, now: Long, nextAttemptAt: Long?, error: String) = false
+    }
 
     suspend fun enqueue(eventId: String, record: PendingEventRecord, acceptUntil: Long,
         executeUntil: Long, retentionUntil: Long): EnlistedMessage = gate.enlistedMutation {

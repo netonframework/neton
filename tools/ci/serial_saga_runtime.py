@@ -127,7 +127,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
         first_dependency_status=409, settlement_lock=None, sustained=False, pool_race=False, nested_trace=False,
         terminal_wait=False, next_hop=False, prepare_successor=None, worker_fencing=False, enlisted_start=False,
         business_start=False, transition_integrity=False, retry_integrity=False, dynamic_commands=False,
-        late_after_stop=False):
+        late_after_stop=False, late_reconciliation=False):
     assert not late_after_stop or interruption == "CANCELLED"
     assert not dynamic_commands or manual
     assert not business_start or (migrate and (dependencies or next_hop))
@@ -716,6 +716,109 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             expect(payment("SELECT count(*) FROM serial_fixture_effect WHERE operation='capture';"), "1")
             expect(coordinator("SELECT count(*) FROM ns_serial_saga_worker_capacity;"), "0")
             print(f"DC-05/N12-05 Saga HTTP {interruption} PASS: original capture queried once after restart")
+            return
+
+        if late_reconciliation:
+            start_wire = json.dumps(dict(key="late-reconciliation", version=1, input="order-7"))
+            started = call("start", start_wire)
+            expect(started[0], 200)
+            saga = started[1].decode()
+            progress()
+            progress()  # Capture committed remotely; the relay mismatched its reply.
+            capture = json.dumps(evidence["capture"])
+            expect(call("status", saga), (200, b"WAITING|1|capture"))
+            # Arm a short deadline on the locked row. The callback must wait for the
+            # new version, then cross its deadline inside the deferred result write.
+            coordinator("""
+                CREATE SEQUENCE crossed_deadline;
+                CREATE FUNCTION stall_capture() RETURNS trigger LANGUAGE plpgsql AS $$
+                DECLARE cutoff timestamptz := to_timestamp(NEW.deadline_ms/1000.0);
+                BEGIN
+                    IF clock_timestamp()<cutoff THEN
+                        PERFORM pg_sleep_until(cutoff+interval '1 millisecond');
+                        PERFORM nextval('crossed_deadline');
+                    END IF;
+                    RETURN NULL;
+                END $$;
+                CREATE CONSTRAINT TRIGGER stall_capture AFTER UPDATE OF result_json ON ns_serial_saga_intent
+                    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+                    WHEN (NEW.operation='capture') EXECUTE FUNCTION stall_capture();
+            """)
+            with ThreadPoolExecutor(1) as pool:
+                with _hold_fixture_lock(coordinator, """
+                    UPDATE ns_serial_saga_intent SET due_ms=0,
+                        deadline_ms=floor(extract(epoch FROM clock_timestamp())*1000)::bigint+1000
+                    WHERE operation='capture' AND attempt=1 AND result_json IS NULL;
+                    SELECT pg_backend_pid();
+                """.strip(), "capture deadline handoff", commit_on_release=True) as blocked:
+                    callback = pool.submit(call, "result", capture)
+                    blocked(1)
+                expect(callback.result(timeout=5), (200, b"APPLIED"))
+            expect(coordinator("SELECT last_value,is_called FROM crossed_deadline;"), "1|t")
+            expect(coordinator("SELECT stop_reason FROM ns_serial_saga;"), "DEADLINE")
+            expect(call("status", saga), (200, b"COMPENSATING|1|refund"))
+            expect(call("result", capture), (200, b"DUPLICATE"))
+            progress()  # Lose the refund reply too. Expiry is not proof of failure.
+            refund = json.dumps(evidence["refund"])
+            coordinator("UPDATE ns_serial_saga_intent SET due_ms=0,deadline_ms=1 WHERE operation='refund';")
+            progress()
+            expect(call("status", saga), (200, b"NEEDS_ATTENTION|1|refund"))
+            expect(call("tick"), (200, b"IDLE"))
+            expect(coordinator("""
+                SELECT i.attempt,i.result_json IS NULL,s.attention_reason,
+                    (SELECT count(*) FROM ns_serial_saga_intent WHERE operation='release')
+                FROM ns_serial_saga s JOIN ns_serial_saga_intent i ON i.invocation_id=s.current_invocation;
+            """), "1|t|DEADLINE|0")
+            snapshot = """
+                SELECT to_jsonb(s),(SELECT jsonb_agg(i ORDER BY invocation_id) FROM ns_serial_saga_intent i),
+                       (SELECT count(*) FROM ns_serial_saga_pending_capacity)
+                FROM ns_serial_saga s;
+            """
+            waiting = coordinator(snapshot)
+            coordinator("""
+                CREATE SEQUENCE changed_release;
+                CREATE FUNCTION corrupt_release() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    UPDATE ns_serial_saga_intent SET attempt=1 WHERE operation='release';
+                    IF FOUND THEN PERFORM nextval('changed_release'); END IF;
+                    RETURN NULL;
+                END $$;
+                CREATE CONSTRAINT TRIGGER corrupt_release AFTER UPDATE OF revision ON ns_serial_saga
+                    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION corrupt_release();
+            """)
+            expect(call("result", refund)[0], 500)
+            expect(coordinator("SELECT last_value,is_called FROM changed_release;"), "1|t")
+            expect(coordinator(snapshot), waiting)
+            coordinator("DROP TRIGGER corrupt_release ON ns_serial_saga; DROP FUNCTION corrupt_release();")
+            kill(proc)
+            proc, port = boot()
+            _, other = boot()
+            with ThreadPoolExecutor(2) as pool:
+                with _hold_fixture_lock(coordinator, "SELECT pg_backend_pid() FROM ns_serial_saga FOR UPDATE;",
+                                        "late refund reconciliation") as blocked:
+                    replies = [pool.submit(request, at, "/serial/result", refund, token) for at in (port, other)]
+                    blocked(2)
+                expect(sorted(job.result(timeout=5) for job in replies), [(200, b"APPLIED"), (200, b"DUPLICATE")])
+            expect(call("status", saga), (200, b"COMPENSATING|1|release"))
+            expect(coordinator("SELECT lane FROM ns_serial_saga_pending_capacity;"), "COMPENSATION")
+            progress()
+            expect(call("status", saga), (200, b"COMPENSATED|1|"))
+            final = coordinator(snapshot)
+            for wire in (capture, refund):
+                expect(call("result", wire), (200, b"DUPLICATE"))
+            expect(call("start", start_wire), started)
+            expect(call("tick"), (200, b"IDLE"))
+            expect(coordinator(snapshot), final)
+            expect(coordinator("""
+                SELECT (SELECT count(*) FROM ns_serial_saga_pending_capacity),
+                       (SELECT count(*) FROM ns_serial_saga_worker_capacity),
+                       (SELECT count(*) FROM ns_serial_saga_intent
+                        WHERE direction='COMPENSATION' AND succeeded AND attempt=1);
+            """), "0|0|2")
+            expect(order, [("/serial/dispatch", op) for op in ("reserve", "capture", "refund", "release")])
+            expect(payment("SELECT string_agg(operation,',' ORDER BY operation) FROM serial_fixture_effect;"), "capture,refund")
+            expect(stock("SELECT string_agg(operation,',' ORDER BY operation) FROM serial_fixture_effect;"), "release,reserve")
+            print("DC-17/DC-05/DC-39 PASS: expiry during capture, late refund replay, one reverse compensation chain")
             return
 
         if result_race:
@@ -3932,6 +4035,7 @@ if __name__ == "__main__":
         raise SystemExit(0)
     if args.transition_integrity_only:
         run(binary, transition_integrity=True)
+        run(binary, late_reconciliation=True)
         raise SystemExit(0)
     if args.enlisted_start_only:
         run(binary, enlisted_start=True)
@@ -3964,6 +4068,7 @@ if __name__ == "__main__":
     run(binary, pool_race=True)
     run(binary, enlisted_start=True)
     run(binary, transition_integrity=True)
+    run(binary, late_reconciliation=True)
     run(binary, version_rollout=True)
     run(binary, manual=True)
     run(binary, manual=True, dynamic_commands=True)

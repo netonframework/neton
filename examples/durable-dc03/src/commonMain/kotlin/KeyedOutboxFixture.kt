@@ -681,7 +681,8 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
                     }
                 }
             }
-            val legacyRoutes = if (legacy == null) emptyList() else listOf("legacy", "legacy-find", "legacy-rollback")
+            val legacyRoutes = if (legacy == null) emptyList() else listOf("legacy", "legacy-find", "legacy-rollback",
+                "legacy-store", "legacy-store-other", "legacy-store-caught", "legacy-store-rollback")
             for (op in legacyRoutes + listOf("plain", "batch", "batch-join", "submit", "submit-other", "find", "find-other", "find-tenant", "find-next",
                 "join", "late-id", "rollback", "caught-join", "caught-admission", "misuse")) post("/outbox/$op") { ctx ->
                 if (ctx.request.headers["Authorization"] != auth) {
@@ -695,6 +696,33 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
                             is SubmissionLookup.NotFound -> "NOT_FOUND"
                             SubmissionLookup.Expired -> "EXPIRED"
                             SubmissionLookup.Unknown -> "UNKNOWN"
+                        }
+                        "legacy-store", "legacy-store-other", "legacy-store-caught", "legacy-store-rollback" -> {
+                            val events = checkNotNull(legacy)
+                            val store = events.publisherStore {
+                                if (op == "legacy-store-caught") throw FixtureOutboxRollback()
+                                neton.durable.LegacyEventIdentity(input.key, input.deadline, input.deadline,
+                                    input.retentionDeadline ?: input.deadline)
+                            }
+                            db.transaction(events) {
+                                val listener = if (op == "legacy-store-other") "other" else "orders"
+                                try {
+                                    transaction(events) {
+                                        store.append(PendingEventRecord("order-created", listener, input.payload))
+                                    }
+                                } catch (_: FixtureOutboxRollback) {
+                                    check(op == "legacy-store-caught")
+                                }
+                                if (op == "legacy-store-caught" || op == "legacy-store-rollback") {
+                                    check(execute("INSERT INTO outbox_fixture_business(submission_key) VALUES (:key)",
+                                        mapOf("key" to input.key)) == 1L)
+                                    if (op == "legacy-store-rollback") throw FixtureOutboxRollback()
+                                }
+                            }
+                            check(store.claimDue(1, 1, 0).isEmpty())
+                            check(!store.markDelivered(1, "retired", 1))
+                            check(!store.markFailed(1, "retired", 1, null, "retired"))
+                            "APPENDED"
                         }
                         "legacy", "legacy-rollback" -> {
                             val events = checkNotNull(legacy)

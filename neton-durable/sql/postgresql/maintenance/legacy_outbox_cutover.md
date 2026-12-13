@@ -83,6 +83,16 @@ and mapping are sealed. In addition to normal Durable permissions, grant the
 publisher only schema USAGE, SELECT on plan and entry, and EXECUTE on
 nd_legacy_outbox.manifest(uuid). Keep maintenance functions and DML private.
 
+For a bus with exactly one RETRYABLE listener, attach
+`events.publisherStore { record -> ... }` with the application codec before
+sealing the bus. Publish inside `db.transaction(events)`. Resolve a
+`LegacyEventIdentity` from immutable business data, never a random ID, a
+payload hash or the current time. The plan's event type must match the
+fully qualified event type emitted by the bus. Other listeners or types
+fail the transaction; there is no fallback to the retired table. The port
+returns no claims and rejects legacy acknowledgements. Drain and revoke
+old workers before activation and run the Durable relay instead.
+
 Focused acceptance:
 
 ```sh
