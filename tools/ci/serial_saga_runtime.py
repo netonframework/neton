@@ -3270,11 +3270,49 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                     expect(third(snapshot), original_input)
                     expect(third("SELECT count(*) FROM nd_management_command WHERE command_id='archive-hop';"), "0")
                     third("INSERT INTO fixture_start_effect SELECT saga_id,7 FROM ns_saga_start;")
+                    with ThreadPoolExecutor(1) as pool:
+                        with _hold_fixture_lock(third, "UPDATE fixture_start_effect SET amount=8 RETURNING pg_backend_pid();",
+                                                "archive changed effect", commit_on_release=True) as waiting:
+                            race = pool.submit(request, third_port, "/serial/archive", archive_request, operator)
+                            waiting(1)
+                        expect(race.result(timeout=6), fenced)
+                    expect(third(snapshot), original_input)
+                    expect(third(effects), f"{saga}|8")
+                    third("UPDATE fixture_start_effect SET amount=7;")
+                    third("""
+                        CREATE SEQUENCE archive_effect_attempt;
+                        CREATE FUNCTION change_archived_effect() RETURNS trigger LANGUAGE plpgsql AS $$
+                        BEGIN
+                            UPDATE fixture_start_effect SET amount=amount+1;
+                            IF FOUND THEN PERFORM nextval('archive_effect_attempt'); END IF;
+                            RETURN NEW;
+                        END $$;
+                        CREATE CONSTRAINT TRIGGER change_archived_effect AFTER INSERT ON nd_management_audit
+                            DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION change_archived_effect();
+                    """)
+                    expect(request(third_port, "/serial/archive", archive_request, operator), fenced)
+                    expect(third("SELECT is_called FROM archive_effect_attempt;"), "t")
+                    expect(third(effects), f"{saga}|7")
+                    expect(third(snapshot), original_input)
+                    expect(third("SELECT count(*) FROM nd_management_command WHERE command_id='archive-hop';"), "0")
+                    third("DROP TRIGGER change_archived_effect ON nd_management_audit; DROP FUNCTION change_archived_effect();")
                     accepted = request(third_port, "/serial/archive", archive_request, operator)
                     expect(accepted[0], 200)
                     expect(json.loads(accepted[1])["decision"], "APPLIED")
                     expect(request(third_port, "/serial/archive-status", archive_request, operator), accepted)
                     expect(request(third_port, "/serial/archive", archive_request, operator), accepted)
+                    archive_key = json.dumps(dict(kind="archive", commandId="archive-hop", plan=successor))
+                    archive_audit = (200, f"{json.loads(accepted[1])['receiptId']}|archive-hop|APPLIED".encode())
+                    expect(request(third_port, "/serial/management-audit", archive_key, operator), archive_audit)
+                    third("DELETE FROM fixture_start_effect;")
+                    expect(request(third_port, "/serial/management-audit", archive_key, operator), (503, b"UNKNOWN"))
+                    for action in ("archive-status", "archive"):
+                        expect(request(third_port, "/serial/" + action, archive_request, operator), fenced)
+                    expect(third("SELECT count(*) FROM nd_management_command WHERE command_id='archive-hop';"), "1")
+                    third("INSERT INTO fixture_start_effect SELECT saga_id,7 FROM ns_saga_start;")
+                    expect(request(third_port, "/serial/archive-status", archive_request, operator), accepted)
+                    expect(request(third_port, "/serial/management-audit", archive_key, operator), archive_audit)
+                    print("DC-28/DC-31 archive PASS: deferred business drift rolled back, missing effect fenced replay")
                     expect(request(third_port, "/serial/start-status", "original", token), first)
                     expect(third("SELECT count(*) FROM ns_serial_saga_intent WHERE payload_json!='null';"), "0")
                     archived = authority(third_port, successor, "original")

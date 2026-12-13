@@ -128,6 +128,7 @@ internal class OutboxReader(private val db: DbContext, private val bridge: Durab
 
     /** The caller has proven activation. Resolve the original key and group in one writer snapshot. */
     suspend fun findSubmission(key: String, activation: MigrationActivationReceipt? = null): SubmissionLookup {
+        currentCoroutineContext().ensureActive()
         require(key.isNotBlank() && key.length <= 128 && '\u0000' !in key &&
             key.encodeToByteArray(throwOnInvalidSequence = true).size <= 128)
         check(!db.inTransaction()) { "Outbox lookup must not observe an uncommitted transaction" }
@@ -319,6 +320,7 @@ internal class OutboxReader(private val db: DbContext, private val bridge: Durab
     }
 
     private suspend fun checkBoundary(operationId: String) {
+        currentCoroutineContext().ensureActive()
         require(operationId.matches(outboxUuid))
         check(!db.inTransaction()) { "Outbox status must not observe an uncommitted transaction" }
     }
@@ -361,12 +363,14 @@ internal suspend fun pollTargetResult(targetId: String, waitMillis: Long,
 /** Every observation includes fresh authorization and writer checks. Never reuse an earlier snapshot on timeout. */
 private suspend fun <T : Any> pollOutbox(budget: Long, unknown: T, read: suspend () -> T, pending: (T) -> Boolean): T {
     require(budget in 0..60_000)
+    currentCoroutineContext().ensureActive()
     if (budget == 0L) return read()
     val clock = TimeSource.Monotonic.markNow()
     return withTimeoutOrNull(budget) {
         val finalWindow = (budget / 10).coerceIn(1, 50)
         var observation = read()
         while (observation == unknown || pending(observation)) {
+            currentCoroutineContext().ensureActive()
             val remaining = budget - clock.elapsedNow().inWholeMilliseconds
             if (remaining <= finalWindow) return@withTimeoutOrNull read()
             delay((remaining - finalWindow).coerceAtMost(100))
@@ -380,10 +384,7 @@ internal val outboxUuid = Regex("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}
 
 internal suspend fun DbContext.limitOutboxReadStatements() {
     // A native DB call may finish after coroutine cancellation. Cap each SQL wait inside the transaction.
-    val limits = fetchAll("""
-        SELECT current_setting('transaction_isolation') AS isolation,
-          CASE WHEN setting::integer NOT BETWEEN 1 AND 1000 THEN set_config(name,'1000',true) END AS applied
-        FROM pg_settings WHERE name IN ('lock_timeout','statement_timeout')
-    """.trimIndent())
-    check(limits.size == 2 && limits.all { it.string("isolation") == "read committed" })
+    currentCoroutineContext().ensureActive()
+    limitDurableWaits(lockMillis = 1_000, statementMillis = 1_000, requireReadCommitted = true)
+    currentCoroutineContext().ensureActive()
 }

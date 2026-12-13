@@ -15,6 +15,7 @@ import kotlin.coroutines.CoroutineContext
 
 // The writer lock may have waited across a cutover. Check the exact receipt even for negative reads.
 internal suspend fun DbContext.verifyReadActivation(activation: MigrationActivationReceipt?) {
+    currentCoroutineContext().ensureActive()
     if (activation == null) return
     MigrationBatches(this, activation.plan.targetResource).requireCurrentActivation(activation)
     currentCoroutineContext().ensureActive()
@@ -142,6 +143,7 @@ internal class DurableTransactionBridge(private val db: DbContext, private val w
 
     /** Discover optional tables under the writer lock, before taking a single data snapshot. */
     suspend fun <R> readSnapshot(activation: MigrationActivationReceipt?, block: suspend DbContext.(Row) -> R): R {
+        currentCoroutineContext().ensureActive()
         check(db.transactionIdentity() == null) { "Outbox observation requires its own transaction boundary" }
         return enlisted(write = false) {
             limitOutboxReadStatements()
@@ -153,16 +155,19 @@ internal class DurableTransactionBridge(private val db: DbContext, private val w
                   AND resource_id=:resource AND generation=:generation FOR SHARE
             """.trimIndent(), mapOf("resource" to writer.resourceId, "generation" to writer.generation))
                 .singleOrNull() ?: throw OutboxWriterUnavailable()
+            currentCoroutineContext().ensureActive()
             block(profile).also { verifyReadActivation(activation) }
         }
     }
 
     /** Bound native SQL waits before attempting to acquire the shared writer fence. */
     suspend fun <R> readAudit(activation: MigrationActivationReceipt? = null, block: suspend DbContext.() -> R): R {
+        currentCoroutineContext().ensureActive()
         check(db.transactionIdentity() == null) { "Outbox audit requires its own transaction boundary" }
         return enlisted(write = false) {
             limitOutboxReadStatements()
-            lockWriter(write = false)
+            fetchWriterBinding(write = false, rejectDrain = false)
+            currentCoroutineContext().ensureActive()
             block().also { verifyReadActivation(activation) }
         }
     }
@@ -304,6 +309,10 @@ internal class DurableTransactionBridge(private val db: DbContext, private val w
 
     private suspend fun DbContext.lockWriter(write: Boolean, rejectDrain: Boolean = write): Row {
         transactionLimits()
+        return fetchWriterBinding(write, rejectDrain)
+    }
+
+    private suspend fun DbContext.fetchWriterBinding(write: Boolean, rejectDrain: Boolean): Row {
         val binding = if (write && eventOnly) fetchAll(EVENT_GATE).singleOrNull() else fetchAll("""
             SELECT resource_id, generation, writable, drain_deadline IS NOT NULL AS draining, ctid::text AS writer_tuple
             FROM nd_outbox_writer

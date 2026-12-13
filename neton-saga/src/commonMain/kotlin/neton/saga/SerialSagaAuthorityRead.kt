@@ -161,7 +161,8 @@ class SerialSagaAuthorityRead(private val target: DbContext, private val plan: S
                 return AuthorityLookup.Unknown
         } else if (receipt.decision == CommandDecision.APPLIED) {
             when (kind) {
-                SerialCommandKind.ARCHIVE -> verifyArchiveAudit(plan.scope, domain, row.string("command_id"), row.string("digest"))
+                SerialCommandKind.ARCHIVE -> verifyArchiveAudit(plan.scope, domain, row.string("command_id"),
+                    row.string("digest"), effects)
                 SerialCommandKind.CANCEL -> Unit
                 SerialCommandKind.RECOVERY, null -> return AuthorityLookup.Unknown
             }

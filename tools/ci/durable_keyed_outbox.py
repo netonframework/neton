@@ -123,6 +123,11 @@ def mixed_deadlines(binary):
     with ExitStack() as stack:
         uri, sql = stack.enter_context(database("outbox"))
         token = secrets.token_hex(32)
+        sql("""
+            ALTER DATABASE :"DBNAME" SET lock_timeout = '750ms';
+            ALTER DATABASE :"DBNAME" SET statement_timeout = '6s';
+            ALTER DATABASE :"DBNAME" SET idle_in_transaction_session_timeout = '60s';
+        """)
         # Validate the real schema at boot, then install the read-delay probe.
         _, port = start(stack, binary, "outbox", uri, token)
         # Only stall the last envelope read after deferred writes have run.
@@ -171,6 +176,21 @@ def mixed_deadlines(binary):
             for i, receipt in enumerate(json.loads(saved)):
                 lookup = json.dumps(dict(key=f"{route}-{i}"))
                 expect(request(port, "/outbox/find", lookup, token), (200, receipt.encode()))
+        # Observe the HTTP reader's own transaction, not the fixture connection.
+        sql("""
+            ALTER TABLE nd_submission RENAME TO fixture_keys;
+            CREATE TABLE fixture_read_limits (limits text);
+            CREATE FUNCTION record_read_limits() RETURNS boolean LANGUAGE plpgsql AS $$
+            BEGIN
+                INSERT INTO fixture_read_limits SELECT string_agg(setting, ',' ORDER BY name)
+                FROM pg_catalog.pg_settings WHERE name IN
+                    ('idle_in_transaction_session_timeout', 'lock_timeout', 'statement_timeout');
+                RETURN true;
+            END $$;
+            CREATE VIEW nd_submission AS SELECT * FROM fixture_keys WHERE record_read_limits();
+        """)
+        expect(request(port, "/outbox/find", lookup, token), (200, receipt.encode()))
+        expect(sql("SELECT DISTINCT limits FROM fixture_read_limits;"), "15000,750,1000")
         print("DC-17/DC-54 PASS: mixed deadlines fence the whole batch; original keys recover after rollback")
 
 

@@ -27,6 +27,12 @@ class SerialSagaArchive internal constructor(private val db: DbContext, private 
 
     init { require(db.dialect is PostgresDialect && minimumRetentionMillis in 1..31_536_000_000L && writerEpoch >= 0) }
 
+    private val tables = runtime?.businessTables.orEmpty().also(::validateBusinessTables)
+    private val effects = serialBusinessPredicate(tables)
+    private val businessFields = tables.mapIndexed { index, table ->
+        """, (SELECT $businessDigest FROM public."$table" e WHERE e.saga_id=s.saga_id) AS effect_$index"""
+    }.joinToString("")
+
     /** Authorization can be rechecked inside the transaction, so it must not perform external I/O. */
     suspend fun archive(command: SerialSagaArchiveCommand, actor: String,
         authorize: suspend () -> Boolean): CommandReceipt {
@@ -35,7 +41,7 @@ class SerialSagaArchive internal constructor(private val db: DbContext, private 
         var expected: String? = null
         val writer = SerialSagaWriterDb(db, scope, writerEpoch, domain, SerialCommandKind.ARCHIVE, runtime = runtime, verifyBeforeCommit = {
             if (expected != null && archiveProof(key) != expected) throw SerialSagaWriterFenced()
-            if (expected == null && it?.decision == CommandDecision.APPLIED) verifyArchived(scope, command, domain)
+            if (expected == null && it?.decision == CommandDecision.APPLIED) verifyArchived(scope, command, domain, effects)
         })
         return DurableCommands(writer, domain)
             .execute(actor, command.commandId, fingerprint, authorize) decide@{
@@ -43,6 +49,7 @@ class SerialSagaArchive internal constructor(private val db: DbContext, private 
                 SELECT s.revision,s.state,$identityProof AS identity_proof,
                     (SELECT jsonb_object_agg(i.invocation_id,encode(sha256(convert_to(i.payload_json,'UTF8')),'hex'))::text
                      FROM ns_serial_saga_intent i WHERE i.saga_id=s.saga_id) AS original_payloads
+                    $businessFields
                 FROM ns_serial_saga s JOIN ns_saga_start b USING(saga_id)
                 WHERE s.saga_id=CAST(:id AS uuid) AND b.namespace=:ns AND b.tenant=:tenant AND b.caller_scope=:caller
                 FOR UPDATE OF s
@@ -53,9 +60,11 @@ class SerialSagaArchive internal constructor(private val db: DbContext, private 
                 return@decide CommandDecision.CONFLICT
 
             // Pin the registered effects until the redaction and its audit commit together.
-            for (table in runtime?.businessTables.orEmpty()) {
-                if (fetchAll("SELECT 1 FROM public.\"$table\" WHERE saga_id=CAST(:id AS uuid) LIMIT 2 FOR SHARE",
-                        key).size != 1) throw SerialSagaWriterFenced()
+            for ((index, table) in tables.withIndex()) {
+                val locked = fetchAll("""SELECT $businessDigest AS digest FROM public."$table" e
+                    WHERE e.saga_id=CAST(:id AS uuid) LIMIT 2 FOR SHARE""", key).singleOrNull()
+                if (locked == null || locked.string("digest") != saga.stringOrNull("effect_$index"))
+                    throw SerialSagaWriterFenced()
             }
             // Pin the exact payload set before computing digests. A concurrent update that
             // finishes during the lock wait must be visible to the eligibility check.
@@ -119,11 +128,16 @@ class SerialSagaArchive internal constructor(private val db: DbContext, private 
         val input = if (redacted) "r.input_sha256" else "encode(sha256(convert_to(s.input_json,'UTF8')),'hex')"
         val payloads = if (redacted) "r.intent_payload_digests" else
             "jsonb_object_agg(i.invocation_id,encode(sha256(convert_to(i.payload_json,'UTF8')),'hex'))"
+        // Row locks do not protect against deferred audit triggers in our own transaction.
+        val business = tables.joinToString("") { table ->
+            """, (SELECT $businessDigest FROM public."$table" e WHERE e.saga_id=s.saga_id)"""
+        }
         return fetchAll("""
             SELECT encode(sha256(convert_to(jsonb_build_array(
                 to_jsonb(s)-'input_json'-'revision',s.revision+${if (redacted) 0 else 1},
                 r.terminal_at,$archivedAt,$input,$payloads,$identityProof,
                 jsonb_object_agg(i.invocation_id,to_jsonb(i)-'payload_json')
+                $business
             )::text,'UTF8')),'hex') AS proof
             FROM ns_serial_saga s JOIN ns_serial_saga_retention r USING(saga_id)
             JOIN ns_saga_start b USING(saga_id)
@@ -139,7 +153,7 @@ class SerialSagaArchive internal constructor(private val db: DbContext, private 
         val (domain, fingerprint) = binding(command, actor, authorize)
         return DurableCommands(SerialSagaWriterDb(db, scope, writerEpoch, kind = SerialCommandKind.ARCHIVE,
             receiptRead = true, runtime = runtime, verifyBeforeCommit = {
-                if (it?.decision == CommandDecision.APPLIED) verifyArchived(scope, command, domain)
+                if (it?.decision == CommandDecision.APPLIED) verifyArchived(scope, command, domain, effects)
             }), domain)
             .lookup(actor, command.commandId, fingerprint, authorize)
     }
@@ -225,7 +239,10 @@ internal fun archiveCommandDigestSql(quotedCommand: String) = """
         (s.revision-1)::text || '}', 'UTF8')),'hex')
 """.trimIndent()
 
-internal suspend fun DbContext.verifyArchiveAudit(scope: SagaStartScope, domain: String, commandId: String, digest: String) {
+private const val businessDigest = "encode(sha256(convert_to(to_jsonb(e)::text,'UTF8')),'hex')"
+
+internal suspend fun DbContext.verifyArchiveAudit(scope: SagaStartScope, domain: String, commandId: String, digest: String,
+    effects: String) {
     val row = fetchAll("""
         SELECT replace(b.saga_id::text,'-','') AS id,s.revision
         FROM ns_saga_start b JOIN ns_serial_saga s USING(saga_id)
@@ -238,11 +255,12 @@ internal suspend fun DbContext.verifyArchiveAudit(scope: SagaStartScope, domain:
         .singleOrNull() ?: throw SerialSagaWriterFenced()
     val command = SerialSagaArchiveCommand(row.string("id"), commandId, row.int("revision") - 1)
     if (serialSagaDigest(Json.encodeToString(command)) != digest) throw SerialSagaWriterFenced()
-    verifyArchived(scope, command, domain)
+    verifyArchived(scope, command, domain, effects)
 }
 
 // Replay never redacts again. Require the archived checkpoint and its surviving recovery trail.
-private suspend fun DbContext.verifyArchived(scope: SagaStartScope, command: SerialSagaArchiveCommand, domain: String) {
+private suspend fun DbContext.verifyArchived(scope: SagaStartScope, command: SerialSagaArchiveCommand, domain: String,
+    effects: String) {
     val key = mapOf("id" to command.sagaId)
     val row = fetchAll("""
         SELECT $identityProof AS identity_proof
@@ -254,6 +272,7 @@ private suspend fun DbContext.verifyArchived(scope: SagaStartScope, command: Ser
           AND coalesce(to_jsonb(m)->>'command_kind','ARCHIVE')='ARCHIVE'
           AND s.revision=:revision AND s.state IN ('SUCCEEDED','COMPENSATED') AND r.archived_at IS NOT NULL
           AND (${serialInputIntact(true)})
+          $effects
     """.trimIndent(), scope.serialArgs + key + mapOf("domain" to domain,
         "revision" to command.expectedRevision.toLong() + 1)).singleOrNull() ?: throw SerialSagaWriterFenced()
     verifyRecoveryHistory(scope, key, row.string("identity_proof"), pin = false)
