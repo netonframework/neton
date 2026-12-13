@@ -39,11 +39,20 @@ class OutboxAuthorityRead(
     }
 
     /** Observe the original key under the live target fence. Missing proof is Unknown, not NotFound. */
-    suspend fun findSubmission(scope: OutboxScope, key: String): SubmissionLookup {
+    suspend fun findSubmission(scope: OutboxScope, key: String): SubmissionLookup =
+        findSubmission(scope, key) { true }
+
+    /** Recheck current access after resolving the peer and before revealing either a hit or a miss. */
+    suspend fun findSubmission(scope: OutboxScope, key: String, authorize: suspend () -> Boolean): SubmissionLookup {
         check(!targetDb.inTransaction()) { "Outbox authority lookup must not join a caller transaction" }
         return withTimeoutOrNull(AUTHORITY_READ_MILLIS) {
-            if (boundedResolver.resolve() == null) return@withTimeoutOrNull SubmissionLookup.Unknown
-            OutboxReader(targetDb, DurableTransactionBridge(targetDb, writer), scope, writer).findSubmission(key)
+            if (!authorize()) throw CommandDenied()
+            val activation = boundedResolver.resolve()
+            if (!authorize()) throw CommandDenied()
+            if (activation == null) return@withTimeoutOrNull SubmissionLookup.Unknown
+            val result = OutboxReader(targetDb, DurableTransactionBridge(targetDb, writer), scope, writer).findSubmission(key)
+            if (!authorize()) throw CommandDenied()
+            result
         } ?: SubmissionLookup.Unknown
     }
 
@@ -143,18 +152,12 @@ class OutboxAuthorityRead(
 
     internal suspend fun <R> prepareOutbox(context: DbContext, scope: OutboxScope,
         block: suspend DbContext.(EnlistedRoutedOutbox) -> R): R {
-        check(context === targetDb && !context.inTransaction()) {
-            "Resolve Outbox authority before starting the exact target transaction"
-        }
-        if (boundedResolver.resolve() == null) throw OutboxWriterUnavailable()
-        val events = DurableClient(targetDb, scope, writer)
-        val commands = SenderTargetResults(targetDb, scope, writer)
-        val fanOut = OutboxFanOut(targetDb, scope, writer)
-        return DurableTransactionBridge(targetDb, writer).transaction(context) {
+        return DurableTransactionBridge(targetDb, writer).routed(context, this, scope, boundedResolver::resolve, {
             val lifetime = outboxLifetime()
-            block(EnlistedRoutedOutbox(events, EnlistedSenderCommands(commands, lifetime),
-                OutboxFanOutEnlistment(fanOut, lifetime), lifetime))
-        }
+            EnlistedRoutedOutbox(DurableClient(targetDb, scope, writer),
+                EnlistedSenderCommands(SenderTargetResults(targetDb, scope, writer), lifetime),
+                OutboxFanOutEnlistment(OutboxFanOut(targetDb, scope, writer), lifetime), lifetime)
+        }, block)
     }
 
     /** Prove the fixed target before opening a fan-out transaction. Resolve an ambiguous commit by its original key. */
@@ -211,7 +214,7 @@ class EnlistedRoutedOutbox internal constructor(private val events: DurableClien
     }
 }
 
-/** Prove the routed target before opening the application transaction. No peer call is made inside it. */
+/** Resolve once before opening the transaction. Only the owning job, exact route and scope may JOIN. */
 suspend fun <R> DbContext.transaction(authority: OutboxAuthorityRead, scope: OutboxScope,
     block: suspend DbContext.(EnlistedRoutedOutbox) -> R): R = authority.prepareOutbox(this, scope, block)
 

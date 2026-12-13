@@ -707,6 +707,27 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
         require(version >= 0 && hash(digest) && hash(expectedActivationGroup))
         // One snapshot binds the target, committed receipt, and the persisted activation requirement.
         val row = receiptSnapshot(plan, includeGroupedEvidence = true)
+        return groupedReceipt(plan, version, digest, expectedActivationGroup, row)
+    }
+
+    // The peer was resolved outside the transaction. Recheck only this primary's evidence under the writer fence.
+    internal suspend fun requireCurrentActivation(expected: MigrationActivationReceipt) {
+        check(db.inTransaction())
+        val actual = try {
+            val row = db.cutover(expected.plan, includeGroupedEvidence = true)
+            val group = expected.activationGroup
+            if (group != null) groupedReceipt(expected.plan, expected.manifestVersion, expected.manifestDigest, group, row)
+            else activationReceipt(expected.plan, expected.manifestVersion, expected.manifestDigest, row)?.takeIf {
+                row.stringOrNull("activation_group") == null && matchesFrozenGroupReceipt(row, it)
+            }
+        } catch (_: MigrationBatchConflict) {
+            null
+        }
+        if (actual != expected) throw OutboxWriterUnavailable()
+    }
+
+    private fun groupedReceipt(plan: MigrationCutoverPlan, version: Long, digest: String,
+        expectedActivationGroup: String, row: Row): MigrationActivationReceipt? {
         val group = row.stringOrNull("activation_group")?.takeIf { it == expectedActivationGroup } ?: return null
         val receipt = activationReceipt(plan, version, digest, row) ?: return null
         val profile = row.stringOrNull("closed_external_profile_digest")

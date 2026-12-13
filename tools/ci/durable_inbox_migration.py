@@ -1,15 +1,133 @@
 """Run the native Inbox migration harness across two disposable PostgreSQL databases."""
 
+import hashlib
 import json
 import os
 import secrets
 import subprocess
 import sys
 import tempfile
+import uuid
 from contextlib import ExitStack
 from pathlib import Path
+from unittest.mock import patch
 
-from durable_dc03 import ROOT, database, expect, request, start
+from durable_dc03 import ROOT, _hold_fixture_lock, database, expect, request, start
+
+
+def migrated_keys(binary):
+    with ExitStack() as stack:
+        src_uri, src = stack.enter_context(database("receiver"))
+        dst_uri, dst = stack.enter_context(database("receiver"))
+        for sql in (src, dst):
+            for name in ("V032__async_result_outbox.sql", "V033__async_result_failure.sql",
+                         "V037__callback_inbox_trace.sql", "V044__async_inbox_result_binding.sql",
+                         "V045__async_inbox_result_terminal_fence.sql", "V048__async_result_reservation_capacity.sql",
+                         "V057__async_result_outstanding_pool.sql", "V059__async_result_pool_transfer.sql",
+                         "V075__result_pool_checked_release.sql"):
+                sql((ROOT / "neton-durable/sql/postgresql" / name).read_text())
+            sql("CREATE TABLE receipt_gate(id integer PRIMARY KEY); INSERT INTO receipt_gate VALUES (1);")
+        src("""
+            INSERT INTO nd_async_result_pool VALUES ('outcomes',1);
+            INSERT INTO nd_async_result_pool_member VALUES ('dc03','local','orders','ledger','outcomes');
+        """)
+        token = secrets.token_hex(32)
+        scope = dict(namespace="dc03", tenant="local", source="orders", target="ledger")
+        expiry = int(src("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint+600;"))
+        move = dict(poolId="outcomes", outstandingLimit=1, scopes=[scope], offerId=str(uuid.uuid4()),
+                    migration="inbox-original-keys", sourceResource="result-pool-source", sourceEpoch=1,
+                    targetResource="result-pool-target", targetEpoch=2,
+                    targetIncarnation="8ccaab66-2096-4d8b-9e70-e4116257b588")
+        with patch.dict(os.environ, DC03_RESULT_POOL_TARGET_DB=dst_uri):
+            _, control = start(stack, binary, "control", src_uri, token)
+
+        def call(op, data, expected=200):
+            status, body = request(control, "/pool/" + op, json.dumps(data), token)
+            expect(status, expected)
+            return body
+
+        def read(port, message, amount=7, action="result"):
+            identity = dict(scope, protocolVersion=1, messageId=message, invocationId="original-invocation",
+                            requestDigest=hashlib.sha256(f"credit:v1:{amount}".encode()).hexdigest())
+            return request(port, "/async/" + action, json.dumps(dict(identity=identity, amount=amount, expiresAt=expiry)), token)
+
+        # Both business workers and both RESULT scanners stay behind a separate SQL gate.
+        gate = "SELECT pg_backend_pid() FROM receipt_gate WHERE id=1 FOR UPDATE;"
+        ports = []
+        operation = str(uuid.uuid4())
+        for uri, sql in ((src_uri, src), (dst_uri, dst)):
+            waiting = stack.enter_context(_hold_fixture_lock(sql, gate, "inbox migration readers"))
+            with patch.dict(os.environ, DC03_RESULT_SCAN_GATE="1", DC03_ASYNC_RESULT_POOL="outcomes",
+                            DC03_ASYNC_RESULT_URL="http://127.0.0.1:1/result", DC03_ASYNC_RESULT_TOKEN=secrets.token_hex(32),
+                            DC03_ASYNC_RESULT_OPERATION=operation, DC03_ASYNC_RESULT_DEADLINE=str(expiry+600)):
+                worker, port = start(stack, binary, "receiver", uri, token, async_inbox=True)
+            waiting(2)
+            ports.append(port)
+            stack.callback(worker.kill)
+        old, new = ports
+        keys = ("z-original", "a-alias")
+        replies = {key: read(old, key, action="accept") for key in keys}
+        for status, _ in replies.values():
+            expect(status, 202)
+        ids = [json.loads(replies[key][1])["receiptId"] for key in keys]
+        expect(len(set(ids)), 2)
+        call("reserve", move)
+        plan = json.loads(call("freeze", move))
+        args = dict(plan=plan, version=int(call("copy", dict(plan=plan))))
+        lookup = dict(args, scope=scope, receipt=ids[0])
+
+        def unavailable(port):
+            for key in (*keys, "missing"):
+                expect(read(port, key), (503, b"UNKNOWN"))
+            expect(read(port, keys[1], amount=8), (503, b"UNKNOWN"))
+
+        def available():
+            for key in keys:
+                expect(read(new, key), replies[key])
+                expect(read(new, key, action="accept"), replies[key])
+                expect(read(new, key, amount=8), (409, b"ID_CONFLICT"))
+            expect(read(new, "missing"), (404, b"UNKNOWN"))
+            expect(call("lookup", lookup), b"NOT_FOUND")
+
+        unavailable(old)
+        unavailable(new)
+        # Snapshot JSON omits ownership. Even an expired token must not survive on standby.
+        def owner(assignments):
+            dst(f"""
+                ALTER TABLE nd_async_inbox DISABLE TRIGGER nd_guard_result_pool_move_async;
+                UPDATE nd_async_inbox SET {assignments} WHERE receipt_id=:'id';
+                ALTER TABLE nd_async_inbox ENABLE TRIGGER nd_guard_result_pool_move_async;
+            """, id=ids[0])
+
+        owner("owner_token=gen_random_uuid(),owner_until=clock_timestamp()-interval '1 minute'")
+        expect(call("retire", args, 409), b"REFUSED")
+        expect(src("SELECT count(*) FROM nd_migration_retirement;"), "0")
+        owner("owner_token=NULL,owner_until=NULL")
+        call("retire", args)
+        call("open", args)
+        unavailable(old)
+        available()
+        dst("UPDATE nd_migration_control SET verified_version=NULL,verified_digest=NULL;")
+        unavailable(new)
+        expect(call("lookup", lookup), b"UNKNOWN")
+        dst("""UPDATE nd_migration_control c SET verified_version=c.manifest_version,verified_digest=p.source_snapshot_digest
+               FROM nd_migration_cutover p WHERE c.resource_id=p.resource_id;""")
+        available()
+        dst("""
+            CREATE TABLE saved_activation AS TABLE nd_migration_activation;
+            ALTER TABLE nd_migration_activation DISABLE TRIGGER nd_migration_keep_activation;
+            DELETE FROM nd_migration_activation;
+            ALTER TABLE nd_migration_activation ENABLE TRIGGER nd_migration_keep_activation;
+        """)
+        unavailable(new)
+        expect(call("lookup", lookup), b"UNKNOWN")
+        dst("INSERT INTO nd_migration_activation SELECT * FROM saved_activation;")
+        available()
+        for sql in (src, dst):
+            expect(sql("SELECT balance,applies FROM ledger;"), "0|0")
+            expect(sql("SELECT count(*) FROM nd_async_inbox;"), "2")
+            expect(sql("SELECT receipt_id FROM nd_async_result_pool_charge;"), ids[0])
+        print("DC-29/DC-35/DC-40 PASS: original and alias retain distinct receipts; incomplete authority fails closed")
 
 
 def verify_restored_control_proofs(binary, source, source_sql, target, target_sql, *, outbox=False):
@@ -70,6 +188,7 @@ def verify_restored_control_proofs(binary, source, source_sql, target, target_sq
 
 if __name__ == "__main__":
     binary = Path(sys.argv[1]).resolve(strict=True)
+    migrated_keys(binary)
     with database("receiver") as (source, source_sql), database("receiver") as (target, target_sql):
         migration = (ROOT / "neton-durable/sql/postgresql/V032__async_result_outbox.sql").read_text()
         source_sql(migration)

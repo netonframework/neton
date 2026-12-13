@@ -53,7 +53,7 @@ private data class AuthoritySubmission(val key: String, val payload: String, val
 }
 
 @Serializable
-private data class AuthoritySubmissionKey(val key: String)
+private data class AuthoritySubmissionKey(val key: String, val revokeAt: Int? = null)
 
 @Serializable
 private data class AuthorityQueryEvidence(val operationId: String, val command: DurableQueryCommand)
@@ -65,7 +65,7 @@ private data class PreparedRegistration(val plan: FixtureResultRegistration,
 @Serializable
 private data class AuthorityFanOutInput(val key: String, val payload: String, val deadline: Long,
     val prepared: Boolean = false, val rollBack: Boolean = false,
-    val query: DurableQueryCommand? = null, val eventKey: String? = null)
+    val query: DurableQueryCommand? = null, val eventKey: String? = null, val failJoin: Boolean = false)
 
 private class AuthorityQueryRollback : Exception()
 
@@ -227,16 +227,34 @@ internal fun RequestEngine.outboxAuthorityStatusRoute(db: DbContext, read: Outbo
         val (status, body) = try {
             val input = Json.decodeFromString<AuthorityFanOutInput>(ctx.request.text())
             val targets = listOf("audit", "ledger").map { OutboxFanOutTarget(it, "notifications") }
+            if (input.prepared) db.transaction {
+                check(runCatching { transaction(read, scope) { } }.exceptionOrNull() is IllegalStateException)
+            }
             val reference = db.transaction(read, scope) { enlisted ->
                 try {
-                    val group = enlisted.fanOut.enqueue(input.key, targets, "order-created", 1, input.payload,
-                        input.deadline, input.deadline, input.deadline) { id ->
-                        check(execute("INSERT INTO fixture_fanout_effect VALUES (CAST(:id AS uuid))",
-                            mapOf("id" to id)) == 1L)
-                        if (input.rollBack) throw AuthorityQueryRollback()
+                    if (input.prepared) {
+                        check(runCatching { transaction(read, scope.copy(tenant = "other")) { } }
+                            .exceptionOrNull() is IllegalStateException)
+                        coroutineScope {
+                            check(async { runCatching { db.transaction(read, scope) { } }
+                                .exceptionOrNull() is IllegalStateException }.await())
+                        }
                     }
-                    input.query?.let { enlisted.commands.enqueue(input.key + "-query", listOf(it), input.deadline) }
-                    input.eventKey?.let { enlisted.enqueueEvent(AuthoritySubmission(it, input.payload, input.deadline).submission()) }
+                    val group = read.fanOutTransaction(scope) { fanOut ->
+                        check(fanOut === enlisted.fanOut)
+                        fanOut.enqueue(input.key, targets, "order-created", 1, input.payload,
+                            input.deadline, input.deadline, input.deadline) { id ->
+                            check(execute("INSERT INTO fixture_fanout_effect VALUES (CAST(:id AS uuid))",
+                                mapOf("id" to id)) == 1L)
+                            if (input.rollBack) throw AuthorityQueryRollback()
+                        }
+                    }
+                    transaction(read, scope) { joined ->
+                        check(joined === enlisted)
+                        input.query?.let { joined.commands.enqueue(input.key + "-query", listOf(it), input.deadline) }
+                        input.eventKey?.let { joined.enqueueEvent(AuthoritySubmission(it, input.payload, input.deadline).submission()) }
+                        if (input.failJoin) throw AuthorityQueryRollback()
+                    }
                     group
                 } catch (_: AuthorityQueryRollback) {
                     null
@@ -466,13 +484,19 @@ internal fun RequestEngine.outboxAuthorityStatusRoute(db: DbContext, read: Outbo
             return@post null
         }
         val (status, body) = try {
-            val key = Json.decodeFromString<AuthoritySubmissionKey>(ctx.request.text()).key
-            when (val result = read.findSubmission(scope, key)) {
+            val input = Json.decodeFromString<AuthoritySubmissionKey>(ctx.request.text())
+            var checks = 0
+            when (val result = read.findSubmission(scope, input.key) {
+                check(!db.inTransaction())
+                ++checks != input.revokeAt
+            }) {
                 is SubmissionLookup.Found -> HttpStatus.OK to result.receipt.operationId
                 is SubmissionLookup.NotFound -> HttpStatus.NOT_FOUND to "NOT_FOUND"
                 SubmissionLookup.Expired -> HttpStatus.GONE to "EXPIRED"
                 SubmissionLookup.Unknown -> HttpStatus.SERVICE_UNAVAILABLE to "UNKNOWN"
             }
+        } catch (_: CommandDenied) {
+            HttpStatus.FORBIDDEN to "FORBIDDEN"
         } catch (_: IllegalArgumentException) {
             HttpStatus.BAD_REQUEST to "invalid submission key"
         }

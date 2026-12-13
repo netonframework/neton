@@ -60,6 +60,16 @@ internal object InboxSnapshot {
         val rows = count(db, move, shape.table)
         if (rows > maxRows || (expectedRows != null && rows != expectedRows) || count(db, move, shape.other) != 0L)
             throw MigrationBatchConflict()
+        // The logical digest deliberately removes ownership. A target (including a
+        // pooled standby) must independently prove that no execution rights survived.
+        if (move.profile == InboxProfile.ASYNC && db.fetchAll("""
+            SELECT 1 WHERE EXISTS (SELECT FROM nd_inbox_cutover WHERE $inboxWhere AND standby
+                AND resource_id=:target_resource) AND (
+                EXISTS (SELECT FROM nd_async_inbox WHERE $inboxWhere AND (owner_token IS NOT NULL OR owner_until IS NOT NULL))
+                ${if (shape.returns) "OR EXISTS (SELECT FROM nd_async_result_outbox WHERE $inboxWhere AND (lease_token IS NOT NULL OR lease_until IS NOT NULL OR state='LEASED'))" else ""}
+            )
+        """.trimIndent(), move.scope.params() + ("target_resource" to move.targetResource)).isNotEmpty())
+            throw MigrationBatchConflict()
         requireBoundResults(db, move, shape)
         if (shape.returns && db.fetchAll("""
             SELECT 1 FROM nd_async_result_outbox q WHERE $inboxWhere AND

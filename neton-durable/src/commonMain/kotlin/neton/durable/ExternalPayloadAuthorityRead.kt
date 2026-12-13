@@ -1,5 +1,6 @@
 package neton.durable
 
+import kotlinx.serialization.json.Json
 import neton.database.api.DbContext
 
 /**
@@ -68,7 +69,7 @@ class ExternalPayloadAuthorityRead(
             checkAccess()
             if (bound?.owner != owner) throw CommandDenied()
             if (bound == null) return@authorityRead AuthorityLookup.NotFound
-            if (owner != null && !bound.ownerLive) return@authorityRead AuthorityLookup.Unknown
+            if (!bound.readable || bound.referenceGeneration == null) return@authorityRead AuthorityLookup.Unknown
             val reader = if (bound.drainInstalled) fencedCatalog else catalog
             val bytes = reader.readLeased(bound.key, owner ?: "neton-migration:${bound.receipt}", readerToken,
                 AUTHORITY_READ_MILLIS, AUTHORITY_READ_MILLIS,
@@ -95,7 +96,7 @@ class ExternalPayloadAuthorityRead(
     }
 
     private data class Binding(val key: String, val digest: String, val size: Int, val receipt: String, val owner: String?,
-        val ownerLive: Boolean, val drainInstalled: Boolean)
+        val readable: Boolean, val referenceGeneration: String?, val drainInstalled: Boolean)
 
     private suspend fun binding(activation: MigrationActivationReceipt, batchId: String, slot: String): Binding? =
         targetDb.transaction {
@@ -111,30 +112,67 @@ class ExternalPayloadAuthorityRead(
             // An inbound activation remains queryable for audit after this tenant drains onward.
             if (drainInstalled && !PayloadIoDrain(targetDb, targetTenant).admit(this)) throw MigrationBatchConflict()
             val scope = mapOf("resource" to plan.targetResource, "migration" to plan.migration)
-            val live = fetchAll("""
-                SELECT 1 FROM nd_migration_control c JOIN nd_migration_activation a USING (resource_id,migration_id)
-                JOIN nd_migration_cutover p USING (resource_id,migration_id)
-                WHERE p.activation_group IS NOT DISTINCT FROM NULLIF(:activation_group,'')
-                  AND c.resource_id=:resource AND c.migration_id=:migration AND c.phase='ACTIVATED'
-                  AND c.plan_digest=:plan AND a.receipt_id=CAST(:receipt AS uuid)
-                  AND $migrationRestoreOpen
-            """.trimIndent(), scope + mapOf("plan" to plan.planDigest, "receipt" to activation.receiptId,
-                "activation_group" to activation.activationGroup.orEmpty()))
-            if (live.isEmpty()) throw MigrationBatchConflict()
+            // A missing authority is not a missing slot. Keep both in one snapshot and retain the
+            // reference's creating transaction across this bounded GET to detect detach/re-attach.
             val row = fetchAll("""
                 SELECT p.object_key::text AS key,p.digest,p.size_bytes,b.receipt_id::text AS receipt,
-                    to_jsonb(p)->>'target_owner' AS target_owner,
-                    EXISTS (SELECT 1 FROM nd_payload_ref r WHERE (r.tenant,r.object_key)=(p.tenant,p.object_key)
-                        AND r.owner=(to_jsonb(p)->>'target_owner')) AS owner_live
-                FROM nd_migration_batch_payload p JOIN nd_migration_batch b USING (resource_id,migration_id,batch_id)
-                WHERE p.resource_id=:resource AND p.migration_id=:migration AND p.batch_id=:batch AND p.slot=:slot
-                  AND p.tenant=:tenant AND b.manifest_version<=:version
-            """.trimIndent(), scope + mapOf("batch" to batchId, "slot" to slot, "tenant" to targetTenant,
-                "version" to activation.manifestVersion)).singleOrNull() ?: return@transaction null
+                    to_jsonb(p)->>'target_owner' AS target_owner,r.xmin::text AS reference_generation,
+                    to_jsonb(p)->>'owner_source_tenant' AS source_tenant,
+                    to_jsonb(p)->>'source_profile' IS NOT NULL AS external_source,
+                    to_jsonb(cut)->>'closed_external_profile_digest' AS closed_profile,
+                    to_jsonb(cut)->>'frozen_version_profile_digest' IS NOT NULL AS frozen,
+                    (p.tenant=:tenant AND b.manifest_version<=a.manifest_version
+                     AND o.state='LIVE' AND o.upload_phase='SETTLED' AND NOT o.cleanup_final
+                     AND o.integrity_problem IS NULL AND o.digest=p.digest
+                     AND (to_jsonb(o)->>'migration_bound_owner') IS NOT DISTINCT FROM (to_jsonb(p)->>'target_owner')
+                     AND COALESCE(to_jsonb(o)->>'migration_owner_pending','false')='false'
+                     AND (to_jsonb(p)->>'target_owner' IS NULL OR
+                         to_jsonb(p)->>'owner_source_resource'=cut.source_resource)) IS TRUE AS readable
+                FROM nd_migration_control c JOIN nd_migration_activation a USING (resource_id,migration_id)
+                JOIN nd_migration_cutover cut USING (resource_id,migration_id)
+                LEFT JOIN nd_migration_batch_payload p ON (p.resource_id,p.migration_id)=(c.resource_id,c.migration_id)
+                    AND p.batch_id=:batch AND p.slot=:slot
+                LEFT JOIN nd_migration_batch b ON (b.resource_id,b.migration_id,b.batch_id)=(p.resource_id,p.migration_id,p.batch_id)
+                LEFT JOIN nd_payload o ON (o.tenant,o.object_key)=(p.tenant,p.object_key)
+                LEFT JOIN nd_payload_ref r ON (r.tenant,r.object_key)=(p.tenant,p.object_key)
+                    AND r.owner=COALESCE(to_jsonb(p)->>'target_owner','neton-migration:'||b.receipt_id::text)
+                WHERE cut.activation_group IS NOT DISTINCT FROM NULLIF(:activation_group,'')
+                  AND c.resource_id=:resource AND c.migration_id=:migration AND c.phase='ACTIVATED'
+                  AND c.plan_digest=:plan AND a.receipt_id=CAST(:receipt AS uuid)
+                  AND a.retirement_id=CAST(:retirement AS uuid) AND a.manifest_version=:version AND a.manifest_digest=:digest
+                  AND c.manifest_version=a.manifest_version AND c.verified_version=a.manifest_version
+                  AND c.verified_digest=a.manifest_digest AND cut.source_resource=:source
+                  AND $migrationRestoreOpen
+            """.trimIndent(), scope + mapOf("plan" to plan.planDigest, "receipt" to activation.receiptId,
+                "activation_group" to activation.activationGroup.orEmpty(), "source" to plan.sourceResource,
+                "retirement" to activation.retirementId, "digest" to activation.manifestDigest,
+                "batch" to batchId, "slot" to slot, "tenant" to targetTenant,
+                "version" to activation.manifestVersion)).singleOrNull() ?: throw MigrationBatchConflict()
+            val key = row.stringOrNull("key") ?: return@transaction null
+            val owner = row.stringOrNull("target_owner")
+            if (owner != null) {
+                val source = row.stringOrNull("source_tenant") ?: throw MigrationBatchConflict()
+                if (row.boolean("frozen")) {
+                    if (fetchAll("""
+                        SELECT 1 FROM nd_frozen_version_target_pin
+                        WHERE resource_id=:resource AND migration_id=:migration
+                          AND document->'scope'->>'sourceTenant'=:source AND document->'scope'->>'targetTenant'=:target
+                    """.trimIndent(), scope + mapOf("source" to source, "target" to targetTenant)).isEmpty())
+                        throw MigrationBatchConflict()
+                } else {
+                    // Same canonical profile as PayloadMigrationCutover; grouped targets pin it separately.
+                    val domain = if (row.boolean("external_source")) "neton-closed-external-owned-payload-activation-v1"
+                        else "neton-owned-payload-activation-v1"
+                    val canonical = "$domain:${source.length}:$source:${targetTenant.length}:$targetTenant:" + Json.encodeToString(plan)
+                    val profile = row.stringOrNull("closed_profile") ?: activation.activationGroup ?: throw MigrationBatchConflict()
+                    if (fetchAll("SELECT 1 WHERE encode(sha256(convert_to(:input,'UTF8')),'hex')=:profile",
+                            mapOf("input" to canonical, "profile" to profile)).isEmpty()) throw MigrationBatchConflict()
+                }
+            }
             val size = row.long("size_bytes")
             if (size !in 0..1_048_576L) throw MigrationBatchConflict()
-            Binding(row.string("key"), row.string("digest"), size.toInt(), row.string("receipt"),
-                row.stringOrNull("target_owner"), row.boolean("owner_live"), drainInstalled)
+            Binding(key, row.string("digest"), size.toInt(), row.string("receipt"),
+                owner, row.boolean("readable"), row.stringOrNull("reference_generation"), drainInstalled)
         }
 
     private companion object {

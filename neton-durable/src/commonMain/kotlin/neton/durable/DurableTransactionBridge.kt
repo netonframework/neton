@@ -57,6 +57,34 @@ internal class DurableTransactionBridge(private val db: DbContext, private val w
         return open(write, block)
     }
 
+    suspend fun <R> routed(context: DbContext, authority: OutboxAuthorityRead, scope: OutboxScope,
+        resolve: suspend () -> MigrationActivationReceipt?,
+        prepare: suspend DbContext.() -> EnlistedRoutedOutbox,
+        block: suspend DbContext.(EnlistedRoutedOutbox) -> R): R {
+        check(context === db) { "Routed Outbox requires the bound target" }
+        if (db.transactionIdentity() != null) {
+            requireEnlisted()
+            val route = currentCoroutineContext()[Enlistment]?.route
+            check(route != null && route.authority === authority && route.scope == scope) {
+                "Only the original routed Outbox and scope may join"
+            }
+            return db.joinedMutation { block(route.handle) }
+        }
+        check(currentCoroutineContext()[Enlistment] == null)
+        val activation = resolve() ?: throw OutboxWriterUnavailable()
+        val target = MigrationBatches(db, writer.resourceId)
+        return open(write = true, block = {
+            target.requireCurrentActivation(activation)
+            val handle = prepare()
+            checkNotNull(currentCoroutineContext()[Enlistment]).route = Route(authority, scope, handle)
+            verifyAtOwnerExit {
+                db.lockWriter(write = true)
+                target.requireCurrentActivation(activation)
+            }
+            block(handle)
+        })
+    }
+
     /** Retention takes its own row locks and must not authorize submissions or continue during drain. */
     suspend fun <R> retain(block: suspend DbContext.() -> R): R {
         check(db.transactionIdentity() == null) { "Durable retention requires its own transaction boundary" }
@@ -210,10 +238,13 @@ internal class DurableTransactionBridge(private val db: DbContext, private val w
         return write && eventOnly && binding.boolean("shared_gate")
     }
 
+    private class Route(val authority: OutboxAuthorityRead, val scope: OutboxScope, val handle: EnlistedRoutedOutbox)
+
     private class Enlistment(val db: DbContext, val writer: OutboxWriter, val identity: Any, val write: Boolean) :
         AbstractCoroutineContextElement(Enlistment) {
         var owner: Job? = null
         var shared = false
+        var route: Route? = null
         val checks = mutableListOf<suspend () -> Unit>()
         val attachments = mutableSetOf<String>()
         var failure: Throwable? = null

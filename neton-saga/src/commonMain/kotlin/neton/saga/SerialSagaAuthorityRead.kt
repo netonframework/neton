@@ -165,29 +165,7 @@ class SerialSagaAuthorityRead(private val target: DbContext, private val plan: S
     private suspend fun observe(predicate: String, args: Map<String, String>,
         authorize: suspend () -> Boolean): SerialSagaAuthorityStatus =
         atTarget({ SerialSagaAuthorityStatus.Forbidden }, SerialSagaAuthorityStatus.Unknown, authorize) {
-            // Only the host supplies SQL identifiers. Keep every per-start check in
-            // the same snapshot as the state, including a concurrently consumed slot.
-            val capacity = if (plan.capacityPool == null) "" else """
-                AND CASE WHEN s.state IN ('WAITING','COMPENSATING') AND i.attempt=0 THEN
-                    EXISTS (SELECT 1 FROM ns_serial_saga_pending_capacity p
-                        WHERE p.scope=:pool AND p.invocation_id=i.invocation_id
-                          AND p.lane=CASE WHEN i.direction='COMPENSATION' THEN 'COMPENSATION'
-                              WHEN i.ordinal=0 THEN 'NORMAL' ELSE 'RESULT' END)
-                ELSE NOT EXISTS (SELECT 1 FROM ns_serial_saga_pending_capacity p
-                    WHERE p.scope=:pool AND p.invocation_id=i.invocation_id) END
-            """
-            val poolArgs = plan.capacityPool?.let { mapOf("pool" to it) }.orEmpty()
-            val row = fetchAll("""
-                SELECT replace(b.saga_id::text,'-','') AS saga_id,b.flow_name,b.flow_version,s.revision,s.state,s.current_invocation,
-                    (s.saga_id IS NOT NULL AND (s.current_invocation IS NULL OR i.invocation_id IS NOT NULL)
-                     AND (s.state NOT IN ('WAITING','COMPENSATING') OR
-                        (i.result_json IS NULL AND NOT i.abandoned AND
-                         i.direction=CASE WHEN s.state='WAITING' THEN 'FORWARD' ELSE 'COMPENSATION' END))
-                     $effects $capacity) AS complete
-                FROM ns_saga_start b LEFT JOIN ns_serial_saga s USING(saga_id)
-                LEFT JOIN ns_serial_saga_intent i ON i.saga_id=b.saga_id AND i.invocation_id=s.current_invocation
-                WHERE $SERIAL_SCOPE AND $predicate
-            """.trimIndent(), plan.scope.serialArgs + args + poolArgs).singleOrNull()
+            val row = serialStartView(plan.scope, plan.capacityPool, effects, predicate, args)
                 ?: return@atTarget SerialSagaAuthorityStatus.NotFound
             if (!row.boolean("complete")) return@atTarget SerialSagaAuthorityStatus.Unknown
             SerialSagaAuthorityStatus.Found(SerialSagaAuthorityView(row.string("saga_id"), row.string("flow_name"),
@@ -209,12 +187,15 @@ class SerialSagaAuthorityRead(private val target: DbContext, private val plan: S
                 }
                 if (!authorize()) return@withTimeoutOrNull denied()
                 val proof = readTrustedProof(plan)
+                if (!authorize()) return@withTimeoutOrNull denied()
                 if (proof == null || proof.plan != plan) unknown else target.transaction {
                     limitSerialSagaWaits()
                     if (!serialSagaScopeLock(plan.scope, exclusive = false)) return@transaction unknown
                     val live = readSerialActivation(plan) ?: return@transaction unknown
                     if (live.retirementId != proof.receiptId || live.digest != proof.digest) return@transaction unknown
-                    if (serialSagaPoolMatches(plan.scope, plan.capacityPool) != true) return@transaction unknown
+                    if (hasSerialSagaScopeCapacity()) {
+                        if (serialSagaPoolMatches(plan.scope, plan.capacityPool) != true) return@transaction unknown
+                    } else if (plan.capacityPool != null) return@transaction unknown
                     read()
                 }
             } catch (cancelled: CancellationException) {
@@ -226,4 +207,39 @@ class SerialSagaAuthorityRead(private val target: DbContext, private val plan: S
             if (authorize()) value else denied()
         } ?: unknown
     }
+}
+
+internal suspend fun DbContext.serialStartView(scope: SagaStartScope, pool: String?, effects: String,
+    predicate: String, args: Map<String, String>): neton.database.api.Row? {
+    // Only the host supplies SQL identifiers. Keep every per-start check in
+    // the same snapshot as the state, including a concurrently consumed slot.
+    val capacity = if (pool == null) "" else """
+        AND CASE WHEN s.state IN ('WAITING','COMPENSATING') AND i.attempt=0 THEN
+            EXISTS (SELECT 1 FROM ns_serial_saga_pending_capacity p
+                WHERE p.scope=:pool AND p.invocation_id=i.invocation_id
+                  AND p.lane=CASE WHEN i.direction='COMPENSATION' THEN 'COMPENSATION'
+                      WHEN i.ordinal=0 THEN 'NORMAL' ELSE 'RESULT' END)
+        ELSE NOT EXISTS (SELECT 1 FROM ns_serial_saga_pending_capacity p
+            WHERE p.scope=:pool AND p.invocation_id=i.invocation_id) END
+    """
+    // Pre-V021 unpooled readers must not even parse a reference to the absent relation.
+    val binding = if (pool != null || hasSerialSagaScopeCapacity()) """
+        AND EXISTS (SELECT 1 FROM ns_serial_saga_scope_capacity p WHERE $SERIAL_SCOPE
+            AND p.pool IS NOT DISTINCT FROM CAST(:pool AS text))
+    """ else ""
+    val params = scope.serialArgs + args
+    return fetchAll("""
+        SELECT replace(b.saga_id::text,'-','') AS saga_id,b.flow_name,b.flow_version,b.input_digest,s.revision,s.state,s.current_invocation,
+            (s.saga_id IS NOT NULL AND (s.current_invocation IS NULL OR i.invocation_id IS NOT NULL)
+             $binding
+             AND (s.state IN ('SUCCEEDED','COMPENSATED') OR
+                 b.input_digest=encode(sha256(convert_to('neton-serial-saga-start-v1:' || s.input_json,'UTF8')),'hex'))
+             AND (s.state NOT IN ('WAITING','COMPENSATING') OR
+                (i.result_json IS NULL AND NOT i.abandoned AND
+                 i.direction=CASE WHEN s.state='WAITING' THEN 'FORWARD' ELSE 'COMPENSATION' END))
+             $effects $capacity) AS complete
+        FROM ns_saga_start b LEFT JOIN ns_serial_saga s USING(saga_id)
+        LEFT JOIN ns_serial_saga_intent i ON i.saga_id=b.saga_id AND i.invocation_id=s.current_invocation
+        WHERE $SERIAL_SCOPE AND $predicate
+    """.trimIndent(), if (binding.isEmpty()) params else params + ("pool" to pool)).singleOrNull()
 }

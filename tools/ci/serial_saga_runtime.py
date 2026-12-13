@@ -90,7 +90,7 @@ def verify_terminal_wait(sql, call, operator, saga, plan, control_reads, progres
         expect(observe(lane, 350), (503, b"UNKNOWN"))
     expect(revision(), before)
 
-    # Each authorization is independently committed. Four checks require a second
+    # Each authorization is independently committed. Wait for a second
     # observation on both paths, without relying on a sleep or a notification.
     with ThreadPoolExecutor(2) as pool:
         for revoke in (True, False):
@@ -98,7 +98,7 @@ def verify_terminal_wait(sql, call, operator, saga, plan, control_reads, progres
             proofs = control_reads["/serial/move-retirement"]
             pending = [pool.submit(observe, lane, 5000) for lane in lanes]
             wait_for(lambda: int(sql("SELECT min(checks) FROM serial_fixture_wait_access;")),
-                     lambda n: n >= 4, "local and authoritative Saga rereads")
+                     lambda n: n >= 5, "local and authoritative Saga rereads")
             if revoke:
                 sql("UPDATE serial_fixture_wait_access SET granted=false;")
                 expected = (403, b"FORBIDDEN")
@@ -115,6 +115,8 @@ def verify_terminal_wait(sql, call, operator, saga, plan, control_reads, progres
     sql("UPDATE serial_fixture_wait_access SET checks=0,grant_limit=CASE lane WHEN 'local' THEN 1 ELSE 2 END;")
     for lane in lanes:
         expect(observe(lane, 3000), (403, b"FORBIDDEN"))
+    sql("UPDATE serial_fixture_wait_access SET checks=0,grant_limit=3 WHERE lane='authority';")
+    expect(observe("authority", 3000), (403, b"FORBIDDEN"))
     print("DC-35 Serial Saga terminal wait PASS: timeout without cache, revocation, fresh proof and committed compensation")
 
 
@@ -1171,6 +1173,23 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 expect(counts(), "0|0|0|0|0")
                 expect(traffic, Counter())
                 coordinator("DROP TRIGGER alter_enlisted ON fixture_start_effect; DROP FUNCTION alter_enlisted();")
+            # Run after the application's final write, not during the immediate INSERT.
+            coordinator("""
+                CREATE SEQUENCE rebound_start_seen;
+                CREATE FUNCTION rebound_start() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    UPDATE ns_saga_start SET flow_version=2 WHERE saga_id=NEW.saga_id;
+                    IF FOUND THEN PERFORM nextval('rebound_start_seen'); END IF;
+                    RETURN NEW;
+                END $$;
+                CREATE CONSTRAINT TRIGGER rebound_start AFTER INSERT ON fixture_start_effect
+                DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION rebound_start();
+            """)
+            expect(call("enqueue", start_wire, traceparent=parent)[0], 500)
+            expect(coordinator("SELECT is_called FROM rebound_start_seen;"), "t")
+            expect(counts(), "0|0|0|0|0")
+            expect(call("start-status", "original"), (404, b"UNKNOWN"))
+            coordinator("DROP TRIGGER rebound_start ON fixture_start_effect; DROP FUNCTION rebound_start();")
             for action in ("enqueue-rollback", "enqueue-caught"):
                 expect(call(action, start_wire), (409, b"CONFLICT"))
                 expect(counts(), "0|0|0|0|0")
@@ -1197,6 +1216,13 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 expect(coordinator(lineage), saved_lineage)
             expect(call("start-status", "original"), original)
             expect(counts(), "1|1|1|1|1")
+            coordinator("UPDATE ns_serial_saga_pending_capacity SET lane='RESULT';")
+            for route, wire in (("start-status", "original"), ("enqueue", start_wire)):
+                expect(call(route, wire), (409, b"FENCED"))
+            coordinator("UPDATE ns_serial_saga_pending_capacity SET lane='NORMAL';")
+            expect(call("start-status", "original"), original)
+            expect(call("enqueue", start_wire), original)
+            expect(counts(), "1|1|1|1|1")
             progress()
             expect(stock("SELECT count(*) FROM serial_fixture_effect WHERE operation='reserve';"), "1")
             expect(len(delivery_traces), 1)
@@ -1204,6 +1230,29 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             _, observed, span, _ = headers["traceparent"].split("-")
             expect(observed, trace_id)
             assert span not in (saved_lineage.split("|")[1], "b" * 16)
+            # Commit a v2 business start without reading the reply. A v1-only reader
+            # on the pre-V021 unpooled schema must return its original identity.
+            legacy_uri, legacy = stack.enter_context(database("coordinator"))
+            install(legacy)
+            legacy("CREATE TABLE fixture_start_effect(saga_id uuid PRIMARY KEY REFERENCES ns_saga_start(saga_id));")
+            writer, at = boot(legacy_uri, versions="2", capacity_pool="disabled", registered=True)
+            v2 = json.dumps(dict(key="original-v2", version=2, input="order-v2"))
+            binding = """SELECT replace(b.saga_id::text,'-','') FROM ns_saga_start b
+                         JOIN fixture_start_effect USING(saga_id) JOIN ns_serial_saga_intent USING(saga_id)
+                         WHERE b.start_key='original-v2' AND b.flow_version=2 AND operation='capture-v2';"""
+            with unread_post(at, "/serial/enqueue", v2, token):
+                wait_for(lambda: legacy(binding), bool, "unpooled v2 enlisted commit")
+                kill(writer)
+            recovered = legacy(binding).encode()
+            reader, at = boot(legacy_uri, versions="1", capacity_pool="disabled", registered=True)
+            expect(request(at, "/serial/start-status", "original-v2", token), (200, recovered))
+            legacy("DROP TABLE ns_serial_saga_scope_capacity;")
+            expect(request(at, "/serial/start-status", "original-v2", token), (200, recovered))
+            expect(request(at, "/serial/start-status", "absent", token), (404, b"UNKNOWN"))
+            expect(request(at, "/serial/status", recovered, token), (200, b"WAITING|2|capture-v2"))
+            expect(legacy("SELECT count(*) FROM fixture_start_effect;"), "1")
+            stop(reader)
+            print("DC-29/DC-54 PASS: lost v2 receipt recovered without V021; pooled replay checks pending lane")
             print("DC-18/N12-05 enlisted commit PASS: late mutation rolls back; restart dispatch uses original trace")
             print("DC-18/DC-54 Saga enqueue PASS: isolated JOIN, caught conflict, capacity and restart retain one start")
             return
@@ -2101,6 +2150,25 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 expect(found, (200, f"{saga}|WAITING|{target('SELECT revision FROM ns_serial_saga;')}".encode()))
                 expect(authority(port, pinned, "original"), found)
                 expect(authority(port, pinned, "missing"), (404, b"UNKNOWN"))
+                for grant in (2, 3):
+                    target("UPDATE serial_fixture_wait_access SET checks=0,grant_limit=:'n' WHERE lane='authority';",
+                           n=str(grant))
+                    expect(authority(port, pinned, "original"), (403, b"FORBIDDEN"))
+                target("UPDATE serial_fixture_wait_access SET checks=0,grant_limit=NULL WHERE lane='authority';")
+                expect(authority(port, pinned, "original"), found)
+                # Replaying a migrated binding does not require reloading its executable definition.
+                v2_only, other = boot(target_uri, target_endpoint, versions="2")
+                try:
+                    expect(request(other, "/serial/start-status", "original", token), first)
+                    expect(request(other, "/serial/enqueue", start_wire, token), first)
+                    for change in (dict(version=2), dict(input="order-8")):
+                        changed = json.dumps(dict(json.loads(start_wire), **change))
+                        expect(request(other, "/serial/enqueue", changed, token), (409, b"CONFLICT"))
+                    expect(target(effects), f"{saga}|7")
+                    expect(target(pending), source_pending)
+                finally:
+                    kill(v2_only)
+                    ports["target"] = port
                 unknown = (503, b"UNKNOWN")
                 target("""
                     INSERT INTO ns_saga_start(namespace,tenant,caller_scope,flow_name,start_key,flow_version,input_digest)
@@ -2130,6 +2198,8 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 target("INSERT INTO fixture_start_effect SELECT saga_id,7 FROM ns_saga_start;")
                 target("UPDATE ns_serial_saga_scope_capacity SET pool=NULL;")
                 before_drift = traffic.copy()
+                expect(call("start-status", "original"), (409, b"FENCED"))
+                expect(call("start-status", "missing"), (409, b"FENCED"))
                 for route, wire, _ in receipt_checks:
                     expect(call(route, wire, operator), (409, b"FENCED"))
                 expect(call("archive", json.dumps(archived), operator), (409, b"FENCED"))

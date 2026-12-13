@@ -38,25 +38,18 @@ internal suspend fun DbContext.inboxAdmission(scope: InboxScope, profile: InboxP
                 scope.params()).isNotEmpty()) throw InboxUnavailable()
         return
     }
-    if (!fence.boolean("opened") || fence.string("profile") != profile.name) throw InboxUnavailable()
+    if (!fence.boolean("authoritative") || fence.string("profile") != profile.name) throw InboxUnavailable()
 }
 
 /** A routed read is stricter than ordinary admission: an unprovisioned database is not the target. */
 internal suspend fun DbContext.inboxAuthorityAdmission(scope: InboxScope, profile: InboxProfile,
     proof: MigrationActivationReceipt) {
     inboxLock(scope, authorityRead = true)
-    val plan = proof.plan
-    if (fetchAll("""
-        SELECT 1 FROM nd_inbox_cutover f JOIN nd_migration_cutover p USING (resource_id)
-        JOIN nd_migration_control c USING (resource_id,migration_id)
-        JOIN nd_migration_activation a USING (resource_id,migration_id)
-        WHERE $inboxWhere AND f.standby AND f.opened AND f.profile=:profile
-          AND f.resource_id=:target_resource AND c.migration_id=:migration
-          AND p.activation_group IS NOT DISTINCT FROM NULLIF(:activation_group,'')
-          AND c.phase='ACTIVATED' AND c.plan_digest=:plan AND a.receipt_id=CAST(:receipt AS uuid)
-    """.trimIndent(), scope.params() + mapOf("profile" to profile.name, "target_resource" to plan.targetResource,
-        "activation_group" to proof.activationGroup.orEmpty(),
-        "migration" to plan.migration, "plan" to plan.planDigest, "receipt" to proof.receiptId)).isEmpty())
+    val fence = inboxFence(scope) ?: throw InboxUnavailable()
+    if (!fence.boolean("authoritative") || fence.string("profile") != profile.name ||
+        !fence.matchesPlan(proof.plan) || fence.stringOrNull("activation_group") != proof.activationGroup ||
+        fence.string("activation_id") != proof.receiptId || fence.string("retirement_id") != proof.retirementId ||
+        fence.long("manifest_version") != proof.manifestVersion || fence.string("source_snapshot_digest") != proof.manifestDigest)
         throw InboxUnavailable()
 }
 
@@ -65,12 +58,25 @@ internal suspend fun DbContext.isInboxSource(resource: String): Boolean =
         fetchAll("SELECT 1 FROM public.nd_inbox_cutover WHERE resource_id=:resource LIMIT 1",
             mapOf("resource" to resource)).isNotEmpty()
 
+// A damaged control chain must not make a fenced scope look like a never-migrated writer.
 private suspend fun DbContext.inboxFence(scope: InboxScope): Row? = fetchAll("""
-    SELECT f.profile,f.standby,f.opened,f.resource_id,p.source_snapshot_digest,p.activation_group,c.plan_digest,c.cursor_pos
-    FROM nd_inbox_cutover f JOIN nd_migration_cutover p USING (resource_id)
-    JOIN nd_migration_control c USING (resource_id,migration_id)
+    SELECT f.profile,f.standby,f.opened,f.resource_id,p.source_snapshot_digest,p.activation_group,c.plan_digest,c.cursor_pos,
+           p.migration_id,p.source_resource,p.source_epoch,p.target_resource,p.target_epoch,p.target_incarnation::text AS incarnation,
+           a.receipt_id::text AS activation_id,a.retirement_id::text AS retirement_id,a.manifest_version,
+           (f.standby AND f.opened AND f.resource_id=p.target_resource AND NOT p.outbox_managed
+            AND c.phase='ACTIVATED' AND c.verified_version=c.manifest_version AND c.verified_digest=p.source_snapshot_digest
+            AND a.manifest_version=c.manifest_version AND a.manifest_digest=p.source_snapshot_digest) IS TRUE AS authoritative
+    FROM nd_inbox_cutover f LEFT JOIN nd_migration_cutover p USING (resource_id)
+    LEFT JOIN nd_migration_control c USING (resource_id,migration_id)
+    LEFT JOIN nd_migration_activation a USING (resource_id,migration_id)
     WHERE $inboxWhere
 """.trimIndent(), scope.params()).singleOrNull()
+
+private fun Row.matchesPlan(plan: MigrationCutoverPlan) =
+    stringOrNull("plan_digest") == plan.planDigest && string("migration_id") == plan.migration &&
+        string("source_resource") == plan.sourceResource && long("source_epoch") == plan.sourceEpoch &&
+        string("target_resource") == plan.targetResource && long("target_epoch") == plan.targetEpoch &&
+        string("incarnation") == plan.targetIncarnation && string("source_snapshot_digest") == plan.sourceSnapshotDigest
 
 @Serializable
 data class InboxMove(
@@ -293,7 +299,8 @@ class InboxMigration(private val db: DbContext, private val resource: String, pr
     private fun requireFence(plan: InboxMigrationPlan, row: Row?, standby: Boolean, allowOpened: Boolean = false) {
         if (row == null || row.boolean("standby") != standby || (!allowOpened && row.boolean("opened")) ||
             row.string("profile") != plan.move.profile.name || row.string("resource_id") != resource ||
-            row.string("plan_digest") != plan.cutover.planDigest) throw MigrationBatchConflict()
+            !row.matchesPlan(plan.cutover) || (row.boolean("opened") && !row.boolean("authoritative")))
+            throw MigrationBatchConflict()
     }
 
     private fun requireAuthority(authority: MigrationAuthority, plan: InboxMigrationPlan) {

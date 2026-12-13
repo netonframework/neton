@@ -67,7 +67,10 @@ private fun neton.database.api.Row.matchesTables(runtime: SerialSagaCapacityDb):
     stringOrNull("business_tables")?.let { Json.decodeFromString<List<String>>(it) == runtime.businessTables }
         ?: runtime.businessTables.isEmpty()
 
-internal suspend fun DbContext.requireSerialSagaLocalRead(scope: SagaStartScope, epoch: Long, runtime: SerialSagaCapacityDb) {
+internal suspend fun DbContext.hasSerialSagaScopeCapacity(): Boolean =
+    fetchAll("SELECT to_regclass('ns_serial_saga_scope_capacity') IS NOT NULL AS installed").single().boolean("installed")
+
+internal suspend fun DbContext.requireSerialSagaLocalRead(scope: SagaStartScope, epoch: Long, runtime: SerialSagaCapacityDb): String? {
     limitSerialSagaWaits()
     val installed = try {
         serialSagaScopeLock(scope, exclusive = false, tryShared = true)
@@ -78,6 +81,16 @@ internal suspend fun DbContext.requireSerialSagaLocalRead(scope: SagaStartScope,
     val allowed = if (row == null) epoch == 0L
         else row.long("writer_epoch") == epoch && row.string("phase") in setOf("SOURCE", "DRAINING", "ACTIVE")
     if (!allowed || (row != null && !row.matchesTables(runtime))) throw SerialSagaWriterFenced()
+    // Read-only clients need not own a worker pool. Use the writer's binding, not theirs.
+    if (!hasSerialSagaScopeCapacity()) {
+        if (row?.stringOrNull("capacity_pool") != null) throw SerialSagaWriterFenced()
+        return null
+    }
+    if (row == null) return fetchAll("SELECT pool FROM ns_serial_saga_scope_capacity WHERE $SERIAL_SCOPE",
+        scope.serialArgs).singleOrNull()?.stringOrNull("pool")
+    val pool = row.stringOrNull("capacity_pool")
+    if (serialSagaPoolMatches(scope, pool) != true) throw SerialSagaWriterFenced()
+    return pool
 }
 
 @OptIn(neton.core.annotations.InternalNetonApi::class)

@@ -38,7 +38,8 @@ class InboxAuthorityRead(
     }
 
     private val resolver = MigrationAuthorityResolver(plan.cutover, manifestVersion, plan.cutover.sourceSnapshotDigest,
-        { readSourceRetirement(plan) }, MigrationBatches(targetDb, plan.move.targetResource).authorityReader(expectedGroup))
+        { readSourceRetirement(plan)?.takeIf { it.outboxManifest == null } },
+        MigrationBatches(targetDb, plan.move.targetResource).authorityReader(expectedGroup))
 
     suspend fun lookupCommitted(id: DeliveryIdentity, expiresAt: Long): AuthorityLookup<DeliveryReceipt> =
         lookupCommitted(id, expiresAt) { true }
@@ -109,6 +110,9 @@ class InboxAuthorityRead(
         targetDb.requireStandaloneInbox("An authority lookup must not join a caller transaction")
         return authorizedAuthorityRead(authorize) {
             val proof = resolver.resolve() ?: return@authorizedAuthorityRead AuthorityLookup.Unknown
+            // Resolving both writers can outlive access to the key. Do not start the
+            // receipt lookup on stale permission; the outer check still guards its reply.
+            if (!authorize()) throw CommandDenied()
             read(proof)?.let { AuthorityLookup.Found(it) } ?: AuthorityLookup.NotFound
         }
     }

@@ -168,7 +168,14 @@ class ExternalPayloadMigration(
             SELECT c.phase,c.cursor_pos,c.manifest_version AS current_version,
                 b.request_digest,b.cursor_before,b.cursor_after,b.manifest_version,b.receipt_id::text AS receipt,
                 p.slot,p.tenant,p.object_key::text AS object_key,p.digest,p.size_bytes,
-                to_jsonb(p)->>'target_owner' AS target_owner
+                to_jsonb(p)->>'target_owner' AS target_owner,
+                to_jsonb(p)->>'owner_source_resource' AS owner_resource,
+                to_jsonb(p)->>'owner_source_tenant' AS owner_tenant,
+                to_jsonb(p)->>'source_object_key' AS source_key,
+                to_jsonb(p)->>'source_owner' AS source_owner,
+                to_jsonb(p)->>'source_profile' AS source_profile,
+                to_jsonb(p)->>'source_retain_until_ms' AS source_retention,
+                to_jsonb(p)->>'source_multipart_store' AS source_store
             FROM nd_migration_control c
             LEFT JOIN nd_migration_cutover cutover USING (resource_id,migration_id)
             LEFT JOIN nd_migration_batch b ON b.resource_id=c.resource_id AND b.migration_id=c.migration_id AND b.batch_id=:batch
@@ -177,6 +184,7 @@ class ExternalPayloadMigration(
                 AND c.plan_digest=:plan AND c.controller_token=:controller
                 AND (c.phase='ACTIVATED' OR (c.phase='FROZEN' AND c.controller_until>statement_timestamp()))
                 AND cutover.source_resource IS DISTINCT FROM c.resource_id
+                AND to_jsonb(cutover)->>'frozen_version_profile_digest' IS NULL
                 AND $migrationRestoreOpen
         """.trimIndent(), mapOf("resource" to targetResource, "migration" to authority.migration,
             "plan" to authority.planDigest, "controller" to authority.controllerToken, "batch" to batch.id))
@@ -187,11 +195,23 @@ class ExternalPayloadMigration(
                     row.long("current_version") != batch.expectedVersion)) throw MigrationBatchConflict()
             return null
         }
+        // V051/V053 persist the original owner scope independently of the request digest.
+        // Validate that audit record, not the current live reference (which can be detached).
+        val owned = payload.targetOwner != null
+        val external = payload.external.takeIf { owned }
         if (row.string("request_digest") != batch.requestDigest || row.long("cursor_before") != batch.cursor ||
             row.long("cursor_after") != batch.nextCursor || row.long("manifest_version") != batch.expectedVersion + 1 ||
+            row.long("current_version") < row.long("manifest_version") || row.long("cursor_pos") < batch.nextCursor ||
             row.stringOrNull("slot") != payload.slot || row.stringOrNull("tenant") != targetTenant ||
             row.stringOrNull("digest") != payload.digest || row.long("size_bytes") != payload.sizeBytes ||
-            row.stringOrNull("target_owner") != payload.targetOwner)
+            row.stringOrNull("target_owner") != payload.targetOwner ||
+            row.stringOrNull("owner_resource") != sourceResource.takeIf { owned } ||
+            row.stringOrNull("owner_tenant") != source.tenant.takeIf { owned } ||
+            row.stringOrNull("source_key") != payload.objectKey.takeIf { external != null } ||
+            row.stringOrNull("source_owner") != payload.owner.takeIf { external != null } ||
+            row.stringOrNull("source_profile") != external?.profile?.name ||
+            row.stringOrNull("source_retention") != external?.retainUntilEpochMillis?.toString() ||
+            row.stringOrNull("source_store") != external?.multipartStore)
             throw MigrationBatchConflict()
         return MigrationBatchReceipt(batch.id, receipt, row.long("cursor_after"), row.long("manifest_version"),
             listOf(MigrationPayloadBinding(payload.slot, targetTenant, row.string("object_key"), payload.digest, payload.sizeBytes)))

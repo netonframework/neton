@@ -581,10 +581,16 @@ def verify_prepared_cutover(binary):
         tgt("UPDATE nd_outbox SET payload='drift' WHERE target_id='ledger';")
         expect(read_group(port)["type"].rsplit(".", 1)[-1], "Unknown")
         lookup = json.dumps(dict(key=request_data["key"]))
+        for attempt in (1, 2, 3):
+            for key in (request_data["key"], "absent-fanout"):
+                expect(request(port, "/outbox/authority-find", json.dumps(dict(key=key, revokeAt=attempt)), token),
+                       (403, b"FORBIDDEN"))
         expect(request(port, "/outbox/authority-find", lookup, token), (503, b"UNKNOWN"))
         tgt("UPDATE nd_outbox SET payload='7' WHERE target_id='ledger';")
         expect(read_group(port), migrated)
         expect(request(port, "/outbox/authority-find", lookup, token), (200, first["invocationId"].encode()))
+        expect(request(port, "/outbox/authority-find", json.dumps(dict(key=request_data["key"], revokeAt=3)), token),
+               (403, b"FORBIDDEN"))
         # A detached anchor still has a valid submission and envelope. Its sibling proves
         # this was not a single-target submission, so neither lookup may claim success.
         anchor = first["invocationId"]
@@ -637,6 +643,38 @@ def verify_prepared_cutover(binary):
         for key in ("composed-fanout", "composed-fanout-query"):
             expect(request(port, "/outbox/authority-find", json.dumps(dict(key=key)), token), (404, b"NOT_FOUND"))
         composed = json.dumps(dict(mixed, eventKey="composed-event"))
+        # The caller catches a nested JOIN failure after all three enqueues. Nothing can commit.
+        expect(request(port, routed_path, json.dumps(dict(json.loads(composed), failJoin=True)), token),
+               (409, b"ROLLED_BACK"))
+        expect(tgt("SELECT count(*) FROM nd_outbox;"), "4")
+        expect(tgt("SELECT count(*) FROM fixture_fanout_effect;"), "1")
+        expect(tgt("SELECT count(*) FROM nd_result_target;"), "0")
+        # Inject loss of the local activation at commit, after resolving the source.
+        activation = tgt("SELECT receipt_id FROM nd_migration_activation;")
+        tgt("""
+            CREATE SEQUENCE fixture_activation_loss;
+            CREATE FUNCTION lose_activation() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                UPDATE nd_migration_activation SET receipt_id=gen_random_uuid();
+                IF FOUND THEN PERFORM nextval('fixture_activation_loss'); END IF;
+                RETURN NULL;
+            END $$;
+            ALTER TABLE nd_migration_activation DISABLE TRIGGER nd_migration_keep_activation;
+            CREATE CONSTRAINT TRIGGER lose_activation AFTER INSERT ON fixture_fanout_effect
+                DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION lose_activation();
+        """)
+        try:
+            expect(request(port, routed_path, composed, token), (503, b"UNKNOWN"))
+            expect(tgt("SELECT is_called FROM fixture_activation_loss;"), "t")
+            expect(tgt("SELECT receipt_id FROM nd_migration_activation;"), activation)
+            expect(tgt("SELECT count(*) FROM nd_outbox;"), "4")
+            expect(tgt("SELECT count(*) FROM fixture_fanout_effect;"), "1")
+            expect(tgt("SELECT count(*) FROM nd_result_target;"), "0")
+        finally:
+            tgt("DROP TRIGGER lose_activation ON fixture_fanout_effect; "
+                "ALTER TABLE nd_migration_activation ENABLE TRIGGER nd_migration_keep_activation;")
+        for key in ("composed-fanout", "composed-fanout-query", "composed-event"):
+            expect(request(port, "/outbox/authority-find", json.dumps(dict(key=key)), token), (404, b"NOT_FOUND"))
         status, accepted = request(port, routed_path, composed, token)
         expect(status, 200)
         expect(request(port, routed_path, composed, token), (200, accepted))

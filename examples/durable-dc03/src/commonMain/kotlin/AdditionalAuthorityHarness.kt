@@ -187,14 +187,24 @@ internal suspend fun verifyExternalPayloadAuthority(source: DbContext, target: D
         }
     }
     check(gets == 2)
+    val installed = PayloadCatalog(target, tenant)
+    val objectKey = committed.bindings.single().objectKey
+    val pin = "neton-migration:${committed.receiptId}"
+    check(!target.transaction(installed) { installed.detach(objectKey, pin) })
+    // Only the disposable fixture may simulate a lost internal pin. Test before digest quarantine.
+    val identity = mapOf("tenant" to tenant, "key" to objectKey, "pin" to pin)
+    check(target.fetchAll("""
+        DELETE FROM nd_payload_ref WHERE tenant=:tenant AND object_key=CAST(:key AS uuid)
+          AND owner=:pin RETURNING owner
+    """.trimIndent(), identity).single().string("owner") == pin)
+    check(restarted.originalSlot() == AuthorityLookup.Unknown && gets == 2)
+    target.execute("""
+        INSERT INTO nd_payload_ref(tenant,object_key,owner) VALUES (:tenant,CAST(:key AS uuid),:pin)
+    """.trimIndent(), identity)
     corrupt = true
     check(restarted.originalSlot() == AuthorityLookup.Unknown && gets == 3)
     corrupt = false
     check(route().originalSlot() == AuthorityLookup.Unknown && gets == 3)
-    val installed = PayloadCatalog(target, tenant)
-    check(target.transaction(installed) {
-        installed.detach(committed.bindings.single().objectKey, "neton-migration:${committed.receiptId}")
-    })
     check(restarted.originalSlot() == AuthorityLookup.Unknown && gets == 3)
 }
 

@@ -26,7 +26,7 @@ private class StartScope(val runtime: SerialSagaRuntime) : AbstractCoroutineCont
     val checks = mutableListOf<suspend DbContext.() -> Unit>()
 }
 
-internal suspend fun verifyNewSagaBeforeCommit(verify: suspend DbContext.() -> Unit) {
+internal suspend fun verifySagaStartBeforeCommit(verify: suspend DbContext.() -> Unit) {
     checkNotNull(currentCoroutineContext()[StartScope]).checks.add(verify)
 }
 
@@ -45,7 +45,8 @@ internal suspend fun <T> prepareSagaStart(runtime: SerialSagaRuntime, db: DbCont
             try {
                 val result = block(db)
                 currentCoroutineContext().ensureActive()
-                // Nested JOINs share this list. Check after the last application write.
+                // Flush deferred application writes before checking every nested JOIN.
+                if (proof.checks.isNotEmpty()) execute("SET CONSTRAINTS ALL IMMEDIATE")
                 for (verify in proof.checks) verify(this)
                 currentCoroutineContext().ensureActive()
                 result

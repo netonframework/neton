@@ -107,7 +107,7 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
             val policy = definition.ordered.first().forward.policy
             insert(first, policy, 0)
             val expected = saga.copy(current = first.ref.invocationId, traceId = trace?.traceId, startSpanId = trace?.spanId)
-            verifyNewSagaBeforeCommit {
+            verifySagaStartBeforeCommit {
                 val stored = fetchAll("""
                     $checkpointSql WHERE $SCOPE AND s.saga_id=CAST(:id AS uuid)
                         AND b.start_key=:key AND b.input_digest=:digest FOR UPDATE OF s
@@ -121,6 +121,13 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
         if (!created) {
             val saved = lock(receipt.sagaId) ?: throw SagaStartConflict()
             saved.current?.let { invocation(saved, it) }
+            verifySagaStartBeforeCommit {
+                val row = serialStartView(scope, writeDb.poolKey, effects, "b.flow_name=:flow AND b.start_key=:key",
+                    mapOf("flow" to flow, "key" to key))
+                if (row == null || !row.boolean("complete") || row.string("saga_id") != receipt.sagaId ||
+                    row.int("flow_version") != version || row.string("input_digest") != digest)
+                    throw SerialSagaWriterFenced()
+            }
         }
         return EnlistedSaga(receipt.sagaId, receipt.flowVersion, created)
     }
@@ -133,14 +140,10 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
         boundary()
         require(serialKey(flow) && serialKey(key))
         return db.transaction {
-            requireSerialSagaLocalRead(scope, writerEpoch, writeDb)
-            fetchAll("""
-                SELECT replace(b.saga_id::text,'-','') AS saga_id,b.flow_version,
-                       (s.saga_id IS NOT NULL $effects) AS business_ready
-                FROM ns_saga_start b LEFT JOIN ns_serial_saga s USING (saga_id)
-                WHERE $SCOPE AND b.flow_name=:flow AND b.start_key=:key
-            """.trimIndent(), scopeArgs + mapOf("flow" to flow, "key" to key)).singleOrNull()?.let {
-                if (!it.boolean("business_ready")) throw SerialSagaWriterFenced()
+            val pool = requireSerialSagaLocalRead(scope, writerEpoch, writeDb)
+            serialStartView(scope, pool, effects, "b.flow_name=:flow AND b.start_key=:key",
+                mapOf("flow" to flow, "key" to key))?.let {
+                if (!it.boolean("complete")) throw SerialSagaWriterFenced()
                 SagaStartReceipt(it.string("saga_id"), it.int("flow_version"))
             }
         }
