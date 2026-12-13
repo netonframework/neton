@@ -139,7 +139,11 @@ Pending Inbox and RESULT work cannot run or acknowledge; the
 archive's original receipt and RESULT rows remain available for maintenance
 inspection. For V057/V059 the same seal covers pool limits, membership,
 receipt charges, transfer plans, scope rosters and transaction work markers.
-Restore the complete pool together. Before commit the receiver seal checks
+Restore the complete pool together. Before commit the receiver seal checks every
+RESULT envelope against its canonical Inbox identity and terminal payload. For
+V044 bindings it also verifies the operation and deadline, requires a queue row
+for each bound terminal, and counts pending reservations against both per-scope
+limits (4096 retained and 256 outstanding), including unpooled scopes. It checks
 V047 decision bindings, enrolled canonical receipts against live charges,
 and V059 transfer limits and rosters. A verified standby or frozen source
 must match its original charge snapshot. After activation the live set can

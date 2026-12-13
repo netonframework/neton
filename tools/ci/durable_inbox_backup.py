@@ -148,6 +148,67 @@ def run(binary):
         expect(target("SELECT balance,applies FROM ledger;"), "0|0")
         prepared = base + ["-f", prepare, "-f", sql, "-f", seal]
         subprocess.run(prepared + ["-v", "restored_generation=11"], check=True)
+        snapshot = "SELECT jsonb_agg(to_jsonb(q) ORDER BY receipt_id) FROM nd_async_result_outbox q;"
+        original = target(snapshot)
+        for change in (
+            "SET send_until=send_until+1",
+            "SET wire=jsonb_set(wire::jsonb,'{operationId}',to_jsonb(gen_random_uuid()))::text",
+            "SET wire=jsonb_set(wire::jsonb,'{receipt,identity,messageId}',to_jsonb('other'::text))::text",
+            "SET wire=jsonb_set(wire::jsonb,'{receipt,result}',to_jsonb('changed'::text))::text",
+            "SET wire=jsonb_set(wire::jsonb,'{receipt,state}',to_jsonb('RECEIVED'::text))::text",
+            "DELETE",
+        ):
+            table = "public.nd_async_result_outbox"
+            mutation = f"DELETE FROM {table}" if change == "DELETE" else f"UPDATE {table} {change}"
+            fault = (f"ALTER TABLE {table} DISABLE TRIGGER USER; {mutation} WHERE state='PENDING'; "
+                     f"ALTER TABLE {table} ENABLE TRIGGER USER;")
+            damaged = subprocess.run(base + ["-v", "restored_generation=12", "-f", prepare, "-f", sql,
+                                             "-c", fault, "-f", seal], capture_output=True, text=True)
+            reason = "binding" if change == "DELETE" else "envelope"
+            assert damaged.returncode and f"Inconsistent restored RESULT {reason}" in damaged.stderr, (
+                change, damaged.stderr[-600:])
+            expect(target("SELECT generation FROM nd_inbox_restore_quarantine;"), "11")
+            expect(target(snapshot), original)
+        print("DC-21 RESULT backup PASS: six damaged pending deliveries rejected without replacing sealed evidence")
+        # The archive already has one pending and one confirmed RESULT. Populate
+        # just enough additional rows to cross each limit only with the reservation.
+        for count, state in ((255, "PENDING"), (4094, "CONFIRMED")):
+            fault = f"""
+                SET LOCAL search_path=pg_catalog,public;
+                ALTER TABLE nd_async_result_outbox DISABLE TRIGGER USER;
+                WITH copies AS (
+                    INSERT INTO nd_async_inbox
+                    SELECT (jsonb_populate_record(i,jsonb_build_object('receipt_id',gen_random_uuid(),
+                        'message_id','copy-'||n,'invocation_id','copy-'||n))).*
+                    FROM nd_async_inbox i CROSS JOIN generate_series(1,{count}) n WHERE message_id='terminal'
+                    RETURNING *
+                )
+                INSERT INTO nd_async_result_outbox
+                SELECT (jsonb_populate_record(q,jsonb_build_object('receipt_id',c.receipt_id,'state','{state}',
+                    'wire',jsonb_set(jsonb_set(jsonb_set(q.wire::jsonb,'{{receipt,receiptId}}',to_jsonb(c.receipt_id)),
+                        '{{receipt,identity,messageId}}',to_jsonb(c.message_id)),
+                        '{{receipt,identity,invocationId}}',to_jsonb(c.invocation_id))::text))).*
+                FROM copies c CROSS JOIN nd_async_result_outbox q WHERE q.state='PENDING';
+                ALTER TABLE nd_async_result_outbox ENABLE TRIGGER USER;
+                SET LOCAL search_path=pg_catalog;
+            """
+            # The ordinary queued acceptance has no binding. Exactly full is legal;
+            # roll back this successful seal so the next import sees the same database.
+            restore = base + ["-v", "restored_generation=12", "-f", prepare, "-f", sql, "-c", fault]
+            full = subprocess.run(restore + ["-f", seal, "-c", "ROLLBACK"], capture_output=True, text=True)
+            assert full.returncode == 0, full.stderr[-600:]
+            reserve = """
+                SET LOCAL search_path=pg_catalog,public;
+                UPDATE public.nd_async_inbox SET result_operation_id=gen_random_uuid(),
+                    result_send_until=accept_until+300 WHERE message_id='queued';
+                SET LOCAL search_path=pg_catalog;
+            """
+            damaged = subprocess.run(restore + ["-c", reserve, "-f", seal], capture_output=True, text=True)
+            assert damaged.returncode and "Inconsistent restored RESULT capacity" in damaged.stderr, (
+                count, damaged.stderr[-600:])
+            expect(target("SELECT generation FROM nd_inbox_restore_quarantine;"), "11")
+            expect(target(snapshot), original)
+        print("DC-18/DC-21 RESULT backup PASS: reservations count against outstanding and retained limits")
         rejected = subprocess.run(prepared + ["-v", "restored_generation=3"], capture_output=True, text=True)
         assert rejected.returncode and "exceed the existing Inbox seal" in rejected.stderr, rejected.stderr
         expect(target("SELECT generation FROM nd_inbox_restore_quarantine;"), "11")

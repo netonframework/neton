@@ -87,6 +87,50 @@ BEGIN
         ) THEN RAISE EXCEPTION 'Inconsistent restored RESULT audit'; END IF;
     END IF;
 
+    -- Validate even unpooled and unaudited deliveries. V032 archives predate
+    -- the V044 operation/deadline binding, but still have canonical receipts.
+    IF to_regclass('public.nd_async_result_outbox') IS NOT NULL THEN
+        IF EXISTS (
+            SELECT FROM public.nd_async_result_outbox q
+            LEFT JOIN public.nd_async_inbox i USING (receipt_id,namespace,tenant,source_id,target_id)
+            CROSS JOIN LATERAL (SELECT q.wire::jsonb AS body) w
+            WHERE i.receipt_id IS NULL OR i.canonical_message_id IS NOT NULL
+               OR (i.result IS NULL) = (i.rejection IS NULL)
+               OR octet_length(i.result)>8192
+               OR coalesce(w.body->>'operationId','') !~ '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
+               OR (to_jsonb(i)->>'result_operation_id' IS NOT NULL AND
+                   (w.body->>'operationId' IS DISTINCT FROM to_jsonb(i)->>'result_operation_id'
+                    OR q.send_until::text IS DISTINCT FROM to_jsonb(i)->>'result_send_until'))
+               OR w.body - 'receipt' IS DISTINCT FROM jsonb_build_object('operationId',w.body->>'operationId')
+               OR jsonb_build_object('rejection',NULL) || (w.body->'receipt') IS DISTINCT FROM
+                  jsonb_build_object('identity',jsonb_build_object(
+                      'protocolVersion',1,'namespace',i.namespace,'tenant',i.tenant,
+                      'source',i.source_id,'target',i.target_id,'messageId',i.message_id,
+                      'invocationId',i.invocation_id,'requestDigest',i.digest),
+                      'receiptId',i.receipt_id,'state',CASE WHEN i.result IS NULL THEN 'FAILED' ELSE 'SUCCEEDED' END,
+                      'result',i.result,'rejection',i.rejection)
+        ) THEN RAISE EXCEPTION 'Inconsistent restored RESULT envelope'; END IF;
+    END IF;
+    IF EXISTS (SELECT FROM pg_attribute WHERE attrelid=to_regclass('public.nd_async_inbox')
+               AND attname='result_operation_id' AND NOT attisdropped) THEN
+        IF EXISTS (
+            SELECT FROM public.nd_async_inbox i LEFT JOIN public.nd_async_result_outbox q USING (receipt_id)
+            WHERE i.result_operation_id IS NOT NULL AND (i.result IS NOT NULL OR i.rejection IS NOT NULL)
+              AND q.receipt_id IS NULL
+        ) THEN RAISE EXCEPTION 'Inconsistent restored RESULT binding'; END IF;
+        -- A pending reservation consumes both limits, even without a shared pool.
+        IF EXISTS (
+            SELECT FROM (
+                SELECT namespace,tenant,source_id,target_id,state<>'CONFIRMED' AS outstanding
+                FROM public.nd_async_result_outbox
+                UNION ALL
+                SELECT namespace,tenant,source_id,target_id,true FROM public.nd_async_inbox
+                WHERE result_operation_id IS NOT NULL AND result IS NULL AND rejection IS NULL
+            ) slots GROUP BY namespace,tenant,source_id,target_id
+            HAVING count(*)>4096 OR count(*) FILTER (WHERE outstanding)>256
+        ) THEN RAISE EXCEPTION 'Inconsistent restored RESULT capacity'; END IF;
+    END IF;
+
     SELECT count(*) INTO pools FROM unnest(ARRAY['nd_async_result_pool','nd_async_result_pool_member',
         'nd_async_result_pool_charge']) t(name) WHERE to_regclass('public.' || name) IS NOT NULL;
     SELECT count(*) INTO moves FROM unnest(ARRAY['nd_result_pool_move','nd_result_pool_move_scope',
