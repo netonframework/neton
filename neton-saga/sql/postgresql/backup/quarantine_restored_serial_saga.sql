@@ -98,6 +98,27 @@ BEGIN
         sealed_tables := sealed_tables || ARRAY['ns_serial_saga_capacity_profile',
             'ns_serial_saga_pending_capacity','ns_serial_saga_worker_capacity'];
     END IF;
+    -- Legacy plans omit businessTables. Validate the JSON types before extracting names.
+    IF EXISTS (
+        SELECT FROM (SELECT plan::jsonb AS doc FROM public.ns_serial_saga_cutover) c
+        WHERE CASE
+            WHEN jsonb_typeof(doc) <> 'object' THEN true
+            WHEN NOT (doc ? 'businessTables') THEN false
+            WHEN jsonb_typeof(doc->'businessTables') <> 'array' THEN true
+            WHEN jsonb_array_length(doc->'businessTables') > 8 THEN true
+            ELSE EXISTS (
+                SELECT FROM (
+                    SELECT jsonb_typeof(item) AS kind, item #>> '{}' AS name,
+                           lag(item #>> '{}') OVER (ORDER BY pos) AS previous
+                    FROM jsonb_array_elements(doc->'businessTables') WITH ORDINALITY AS e(item,pos)
+                ) names
+                WHERE kind <> 'string' OR name COLLATE "C" !~ '^[a-z][a-z0-9_]{0,62}$'
+                   OR name ~ '^(ns|nd|pg)_' OR name COLLATE "C" <= previous
+            )
+        END
+    ) THEN
+        RAISE EXCEPTION 'Serial Saga restore malformed businessTables';
+    END IF;
     -- Discover application tables from actual validated foreign keys, never
     -- interpolate an identifier supplied by the archived plan into DDL.
     FOR relation IN
@@ -107,8 +128,9 @@ BEGIN
         JOIN pg_catalog.pg_constraint f ON f.conrelid=t.oid AND f.contype='f' AND f.conkey=p.conkey
         JOIN pg_catalog.pg_attribute b ON b.attrelid=f.confrelid AND f.confkey=ARRAY[b.attnum]
         WHERE t.relnamespace='public'::regnamespace AND b.attrelid='public.ns_saga_start'::regclass
-          AND b.attname='saga_id' AND f.convalidated AND t.relname !~ '^(ns|nd|pg)_'
-          AND t.relname ~ '^[a-z][a-z0-9_]{0,62}$'
+          AND t.relpersistence='p' AND b.attname='saga_id' AND f.convalidated
+          AND coalesce((to_jsonb(f)->>'conenforced')::boolean,true)
+          AND t.relname !~ '^(ns|nd|pg)_' AND t.relname COLLATE "C" ~ '^[a-z][a-z0-9_]{0,62}$'
     LOOP
         sealed_tables := array_append(sealed_tables, relation);
     END LOOP;

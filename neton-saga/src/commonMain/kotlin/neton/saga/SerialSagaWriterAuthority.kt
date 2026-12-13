@@ -90,7 +90,8 @@ internal suspend fun DbContext.requireSerialSagaLocalRead(scope: SagaStartScope,
     val row = if (installed) serialSagaCutover(scope) else null
     val allowed = if (row == null) epoch == 0L
         else row.long("writer_epoch") == epoch && row.string("phase") in setOf("SOURCE", "DRAINING", "ACTIVE")
-    if (!allowed || (row != null && !row.matchesTables(runtime))) throw SerialSagaWriterFenced()
+    if (!allowed || (row != null && !row.matchesTables(runtime)) ||
+        !serialBusinessSchemaReady(runtime.businessTables)) throw SerialSagaWriterFenced()
     // Read-only clients need not own a worker pool. Use the writer's binding, not theirs.
     if (!hasSerialSagaScopeCapacity()) {
         if (row?.stringOrNull("capacity_pool") != null) throw SerialSagaWriterFenced()
@@ -146,6 +147,7 @@ internal suspend fun DbContext.serialSagaResultAdmission(scope: SagaStartScope, 
     } catch (_: SerialSagaWriterFenced) {
         return SerialSagaResultAdmission.FENCED
     }
+    if (!serialBusinessSchemaReady(runtime.businessTables)) return SerialSagaResultAdmission.FENCED
     if (cutover == null) return if (writerEpoch == 0L && serialSagaPoolMatches(scope, runtime.poolKey) == true)
         SerialSagaResultAdmission.ACTIVE else SerialSagaResultAdmission.FENCED
     if (cutover.long("writer_epoch") != writerEpoch || !cutover.matchesTables(runtime) ||
@@ -165,6 +167,7 @@ private suspend fun DbContext.serialSagaWriterAuthorizedUnderLock(
     bind: Boolean = false,
 ): Boolean {
     val authority = if (installed) serialSagaCutover(scope) else null
+    if (runtime != null && !serialBusinessSchemaReady(runtime.businessTables)) throw SerialSagaWriterFenced()
     if (authority == null) {
         if (writerEpoch != 0L) return false
         if (runtime != null) when (serialSagaPoolMatches(scope, runtime.poolKey, bind)) {

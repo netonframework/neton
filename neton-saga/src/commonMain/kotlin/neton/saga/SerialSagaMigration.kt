@@ -474,16 +474,9 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
     }
 
     private suspend fun DbContext.businessReady(plan: SerialSagaMigrationPlan): Boolean {
+        if (!serialBusinessSchemaReady(registered)) return false
         for (part in businessParts) {
-            val valid = fetchAll("""
-                SELECT 1 FROM pg_attribute a
-                JOIN pg_constraint p ON p.conrelid=a.attrelid AND p.contype='p' AND p.conkey=ARRAY[a.attnum]
-                JOIN pg_constraint f ON f.conrelid=a.attrelid AND f.contype='f' AND f.conkey=p.conkey
-                JOIN pg_attribute b ON b.attrelid=f.confrelid AND f.confkey=ARRAY[b.attnum]
-                WHERE a.attrelid=to_regclass(:relation) AND a.attname='saga_id'
-                  AND b.attrelid='ns_saga_start'::regclass AND b.attname='saga_id' AND f.convalidated
-            """.trimIndent(), mapOf("relation" to part.table))
-            if (valid.isEmpty() || hasRows("""
+            if (hasRows("""
                 SELECT 1 FROM ($starts) s WHERE NOT EXISTS
                     (SELECT 1 FROM ${part.table} e WHERE e.saga_id=s.saga_id)
             """.trimIndent(), plan)) return false
@@ -707,6 +700,7 @@ private fun SerialSagaActivation.matchesPlan(): Boolean {
 }
 
 internal suspend fun DbContext.readSerialActivation(plan: SerialSagaMigrationPlan): SerialSagaActivation? {
+    if (!serialBusinessSchemaReady(plan.businessTables)) return null
     val row = fetchAll("""
         SELECT receipt_id::text AS receipt,source_receipt_id::text AS source_receipt,digest,
             to_jsonb(c)->>'dependency_evidence' AS evidence,to_jsonb(c)->>'timer_dependency_evidence' AS timer_evidence
@@ -737,6 +731,23 @@ internal fun Row.requireActiveRoster(scope: SagaStartScope) {
     } catch (_: IllegalStateException) {
         throw SerialSagaWriterFenced()
     }
+}
+
+// A surviving row alone does not prove that the application still owns a
+// durable one-to-one binding. Check the entire registered set in one snapshot.
+internal suspend fun DbContext.serialBusinessSchemaReady(names: List<String>): Boolean {
+    if (names.isEmpty()) return true
+    return fetchAll("""
+        SELECT count(DISTINCT t.oid) AS ready
+        FROM jsonb_array_elements_text(CAST(CAST(:names AS text) AS jsonb)) AS tables(name)
+        JOIN pg_catalog.pg_class t ON t.oid=to_regclass(format('public.%I',tables.name))
+        JOIN pg_catalog.pg_attribute a ON a.attrelid=t.oid AND a.attname='saga_id'
+        JOIN pg_catalog.pg_constraint p ON p.conrelid=t.oid AND p.contype='p' AND p.conkey=ARRAY[a.attnum]
+        JOIN pg_catalog.pg_constraint f ON f.conrelid=t.oid AND f.contype='f' AND f.conkey=p.conkey
+        JOIN pg_catalog.pg_attribute b ON b.attrelid=f.confrelid AND f.confkey=ARRAY[b.attnum]
+        WHERE t.relpersistence='p' AND b.attrelid='ns_saga_start'::regclass AND b.attname='saga_id'
+          AND f.convalidated AND coalesce((to_jsonb(f)->>'conenforced')::boolean,true)
+    """.trimIndent(), mapOf("names" to Json.encodeToString(names))).single().long("ready") == names.size.toLong()
 }
 
 // Correlated with the scoped start row b, never with a caller-supplied table name.

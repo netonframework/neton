@@ -2737,6 +2737,32 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 expect(call("start-status", "original"), (409, b"FENCED"))
                 expect(call("status", saga), (409, b"FENCED"))
                 target("INSERT INTO fixture_start_effect SELECT saga_id,7 FROM ns_saga_start;")
+                # Keep the rows byte-for-byte intact: a key match must not hide
+                # a lost durability contract or an unvalidated owner binding.
+                def incompatible_shape():
+                    before = traffic.copy()
+                    for key in ("original", "missing"):
+                        expect(authority(port, pinned, key), unknown)
+                        expect(call("start-status", key), (409, b"FENCED"))
+                    expect(call("management-audit", audit_key, operator), unknown)
+                    expect(call("tick"), (409, b"FENCED"))
+                    expect(call("enqueue", start_wire), (409, b"FENCED"))
+                    expect(call("result", conflicting_reserve), (503, b"RETRY_AUTHORITY"))
+                    expect(target(effects), f"{saga}|7")
+                    expect(target(pending), source_pending)
+                    expect(traffic, before)
+
+                target("ALTER TABLE fixture_start_effect DROP CONSTRAINT fixture_start_effect_saga_id_fkey;")
+                incompatible_shape()
+                target("ALTER TABLE fixture_start_effect ADD FOREIGN KEY(saga_id) REFERENCES ns_saga_start(saga_id) NOT VALID;")
+                incompatible_shape()
+                target("ALTER TABLE fixture_start_effect VALIDATE CONSTRAINT fixture_start_effect_saga_id_fkey;")
+                target("ALTER TABLE fixture_start_effect SET UNLOGGED;")
+                incompatible_shape()
+                target("ALTER TABLE fixture_start_effect SET LOGGED;")
+                expect(authority(port, pinned, "original"), found)
+                expect(call("enqueue", start_wire), first)
+                print("DC-21/DC-29/DC-40 PASS: business FK loss, unvalidated FK and unlogged rows fence reads and dispatch")
                 target("UPDATE ns_serial_saga_scope_capacity SET pool=NULL;")
                 before_drift = traffic.copy()
                 expect(call("start-status", "original"), (409, b"FENCED"))
@@ -3652,26 +3678,54 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                     inventory = effects.rstrip(";") + " ORDER BY saga_id;"
                     saved_effects = target(inventory)
                     expect(len(saved_effects.splitlines()), 2)
-                    for damage, reason in (
+                    incompatible = "business table missing or incompatible"
+                    damages = [
                         ("DELETE FROM public.fixture_start_effect", "business row missing"),
-                        ("ALTER TABLE public.fixture_start_effect DROP CONSTRAINT fixture_start_effect_saga_id_fkey",
-                         "business table missing or incompatible"),
+                        ("ALTER TABLE public.fixture_start_effect DROP CONSTRAINT fixture_start_effect_saga_id_fkey", incompatible),
+                        ("ALTER TABLE public.fixture_start_effect SET UNLOGGED", incompatible),
                         ("DELETE FROM public.ns_serial_saga_pending_capacity", "pending reservations do not match"),
                         ("UPDATE public.ns_serial_saga_pending_capacity SET lane='RESULT'", "pending reservations do not match"),
                         ("UPDATE public.ns_serial_saga_scope_capacity SET pool=NULL", "pool differs from cutover plan"),
-                    ):
+                    ]
+                    malformed = [
+                        None, {}, "fixture_start_effect", [None], [True], [1], [{}], [[]],
+                        [""], ["Bad"], ["a" * 64], ["ns_saga_start"], ["nd_management_command"], ["pg_class"],
+                        ["fixture_start_effect"] * 2, [f"fixture_{i}" for i in range(9)],
+                    ]
+                    if linked_business:
+                        order_inventory = orders.rstrip(";") + " ORDER BY saga_id;"
+                        saved_orders = target(order_inventory)
+                        expect(len(saved_orders.splitlines()), 2)
+                        malformed.append(tables_in_plan[::-1])
+                        damages.extend([
+                            ("ALTER TABLE public.fixture_start_order DROP CONSTRAINT fixture_start_order_saga_id_fkey",
+                             incompatible),
+                            # Remove the immediate child FK so DELETE reaches the quarantine check.
+                            ("ALTER TABLE public.fixture_start_effect DROP CONSTRAINT order_fk; "
+                             "DELETE FROM public.fixture_start_order", "business row missing"),
+                        ])
+                    plan_query = "SELECT plan FROM public.ns_serial_saga_cutover ORDER BY plan;"
+                    saved_plan = target(plan_query)
+                    for value in malformed:
+                        damages.append(("UPDATE public.ns_serial_saga_cutover SET plan="
+                                        f"jsonb_set(plan::jsonb, '{{businessTables}}', '{json.dumps(value)}'::jsonb)::text",
+                                        "malformed businessTables"))
+                    for damage, reason in damages:
                         failed = subprocess.run([
                             "psql", "-Xq", "--single-transaction", "-v", "ON_ERROR_STOP=1", "-d", target_uri,
                             "-v", f"restored_database={name}", "-v", "restored_epoch=2",
                             "-f", scripts / "prepare_serial_saga_restore.sql", "-f", sql, "-c", damage,
                             "-f", scripts / "quarantine_restored_serial_saga.sql",
                         ], capture_output=True, text=True, timeout=12)
-                        assert failed.returncode and reason in failed.stderr, failed.stderr
+                        assert failed.returncode and reason in failed.stderr, (damage, failed.stderr)
                         expect(target("SELECT to_regclass('public.ns_serial_saga_restore_quarantine') IS NULL;"), "t")
+                        expect(target(plan_query), saved_plan)
+                        if linked_business:
+                            expect(target(order_inventory), saved_orders)
                         expect(target(inventory), saved_effects)
                         expect(target(pending), saved_pending)
                         expect(target(cutover), saved_cutover)
-                    print("DC-21 Saga restore rollback PASS: business, FK, pending, lane and pool damage rejected")
+                    print("DC-21 Saga restore rollback PASS: malformed businessTables, business, FK, persistence, pending, lane and pool damage rejected")
                 with ThreadPoolExecutor(1) as pool, subprocess.Popen([
                     "psql", "-XqAt", "-v", "ON_ERROR_STOP=1", "-d", target_uri,
                     "-v", f"restored_database={name}", "-v", "restored_epoch=2",
