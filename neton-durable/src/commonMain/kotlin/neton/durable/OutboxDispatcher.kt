@@ -21,7 +21,7 @@ import kotlin.time.TimeSource
 @Serializable
 data class OutboxEvent(val identity: DeliveryIdentity, val destination: String, val subscriptionVersion: Int,
     val operationType: String, val schemaVersion: Int, val payload: String, val acceptUntil: Long, val executeUntil: Long) {
-    private fun digestInput(): String = JsonArray(listOf(
+    internal fun digestInput(): String = JsonArray(listOf(
         JsonPrimitive("neton-outbox-event-v1"), JsonPrimitive("EVENT"), JsonPrimitive("NONE"),
         JsonPrimitive(identity.namespace), JsonPrimitive(identity.tenant), JsonPrimitive(identity.source),
         JsonPrimitive(identity.target), JsonPrimitive(identity.invocationId),
@@ -43,11 +43,14 @@ internal fun DeliveryReceipt.confirmsHandoff(expected: DeliveryIdentity): Boolea
     identity == expected && resultVersion == 1 && receiptId.length in 1..128 && receiptId.all { it in '!'..'~' } &&
         (state == "RECEIVED" || state == "SUCCEEDED" || state == "FAILED")
 
-internal suspend fun Row.outboxEvent(db: DbContext): OutboxEvent {
-    val event = OutboxEvent(DeliveryIdentity(1, string("namespace"), string("tenant"), string("caller_scope"),
+private fun Row.unsignedEvent() =
+    OutboxEvent(DeliveryIdentity(1, string("namespace"), string("tenant"), string("caller_scope"),
         string("target_id"), string("message_id"), string("wire_invocation_id"), ""), string("destination"),
         int("subscription_version"), string("operation_type"), int("schema_version"), string("payload"),
         long("accept_until"), long("execute_until"))
+
+internal suspend fun Row.outboxEvent(db: DbContext): OutboxEvent {
+    val event = unsignedEvent()
     return event.copy(identity = event.identity.copy(requestDigest = event.digest(db)))
 }
 
@@ -126,7 +129,19 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
         }
     }
 
-    private data class Claim(val event: OutboxEvent, val token: String, val attempts: Int, val trace: OutboxDeliveryTrace?)
+    private data class Claim(val event: OutboxEvent, val token: String, val attempts: Int,
+        val trace: OutboxDeliveryTrace?, val fingerprint: String)
+
+    // Internal PostgreSQL comparison only. Keep both fan-out IDs, not just the wire invocation.
+    private fun fingerprint(attempts: String) = """
+        encode(sha256(convert_to(jsonb_build_array(
+            o.namespace,o.tenant,o.caller_scope,o.target_id,o.message_id,o.operation_id,o.fanout_invocation_id,
+            o.destination,o.subscription_version,o.operation_type,o.schema_version,o.payload,o.accept_until,o.execute_until,
+            $attempts,o.replay_limit,o.delivery_trace_id,o.delivery_parent_span_id
+        )::text,'UTF8')),'hex')
+    """.trimIndent()
+    private val claimFingerprint = fingerprint("o.attempts")
+    private val nextFingerprint = fingerprint("o.attempts+1")
 
     private val binding = mapOf("resource" to writer.resourceId, "generation" to writer.generation)
 
@@ -169,7 +184,8 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
             .single().long("n") >= limit) return@dispatchTransaction null
         val row = fetchAll("""
             WITH dispatcher AS MATERIALIZED (SELECT set_config('neton.outbox_fanout_dispatch','1',true)), due AS (
-                SELECT message_id FROM nd_outbox WHERE attempts < CASE WHEN replay_limit>0 THEN replay_limit ELSE :attempts END
+                SELECT o.message_id,$nextFingerprint AS expected FROM nd_outbox o
+                WHERE attempts < CASE WHEN replay_limit>0 THEN replay_limit ELSE :attempts END
                   AND accept_until > extract(epoch FROM clock_timestamp())
                   AND ((delivery_state IN ('READY','RETRY_WAIT') AND next_attempt_at <= clock_timestamp())
                     OR (delivery_state='LEASED' AND lease_until <= clock_timestamp()))
@@ -181,10 +197,22 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
               o.message_id::text AS message_id,coalesce(o.fanout_invocation_id,o.operation_id)::text AS wire_invocation_id,
               o.destination,o.subscription_version,
               o.operation_type,o.schema_version,o.payload,o.accept_until,o.execute_until,o.lease_token::text AS lease_token,o.attempts,
-              o.delivery_trace_id,o.delivery_parent_span_id
+              o.delivery_trace_id,o.delivery_parent_span_id,due.expected AS fingerprint,
+              ($claimFingerprint=due.expected) AS intact
         """.trimIndent(), limits).singleOrNull() ?: return@dispatchTransaction null
+        check(row.boolean("intact")) { "EVENT claim changed the selected delivery" }
+        val event = row.unsignedEvent()
+        val token = row.string("lease_token")
+        val expected = row.string("fingerprint")
+        // Reuse the wire digest query to verify the stored row after AFTER triggers, before commit.
+        val digest = fetchAll("""
+            SELECT encode(sha256(convert_to(:input,'UTF8')),'hex') AS digest FROM nd_outbox o
+            WHERE message_id=CAST(:message AS uuid) AND lease_token=CAST(:token AS uuid)
+              AND delivery_state='LEASED' AND $claimFingerprint=:fingerprint
+        """.trimIndent(), mapOf("input" to event.digestInput(), "message" to event.identity.messageId,
+            "token" to token, "fingerprint" to expected)).single().string("digest")
         val trace = row.stringOrNull("delivery_trace_id")?.let { OutboxDeliveryTrace(it, row.string("delivery_parent_span_id")) }
-        Claim(row.outboxEvent(db), row.string("lease_token"), row.int("attempts"), trace)
+        Claim(event.copy(identity = event.identity.copy(requestDigest = digest)), token, row.int("attempts"), trace, expected)
     }
 
     private suspend fun dispatchOne(): Boolean {
@@ -199,7 +227,8 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
                 FROM nd_outbox o CROSS JOIN nd_outbox_writer w WHERE w.singleton AND w.writable
                   AND w.resource_id=:resource AND w.generation=:generation
                   AND o.message_id=CAST(:message AS uuid) AND o.lease_token=CAST(:token AS uuid)
-            """.trimIndent(), binding + key).singleOrNull()?.long("millis")
+                  AND o.delivery_state='LEASED' AND $claimFingerprint=:fingerprint
+            """.trimIndent(), binding + key + ("fingerprint" to claim.fingerprint)).singleOrNull()?.long("millis")
         } ?: return true
         val permitted = (budget - beforeAuthorization.elapsedNow().inWholeMilliseconds).coerceAtMost(sendMillis)
         // A claim can cross the send cutoff before I/O starts. The sweep handles expired claims.
@@ -210,11 +239,11 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
         val shift = (claim.attempts - 1).coerceAtMost(14)
         val cap = (initialBackoffMillis shl shift).coerceAtMost(maxBackoffMillis)
         val jitter = Random.nextLong(cap / 2, cap + 1)
-        settle(key, valid?.receiptId, jitter)
+        settle(key, claim.fingerprint, valid?.receiptId, jitter)
         return true
     }
 
-    private suspend fun settle(key: Map<String, String>, receiptId: String?, jitter: Long) {
+    private suspend fun settle(key: Map<String, String>, fingerprint: String, receiptId: String?, jitter: Long) {
         dispatchTransaction {
             if (authoritative(claim = false) == null) return@dispatchTransaction
             val cutoff = fetchAll("""
@@ -238,13 +267,18 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
             """.trimIndent(), key + mapOf("receipt" to receiptId, "attempts" to maxAttempts, "delay" to jitter))
             // The update clears the lease. Recheck its original deadline after any trigger waits.
             if (changed == 1L) check(fetchAll("""
-                SELECT 1 FROM nd_outbox WHERE message_id=CAST(:message AS uuid)
+                SELECT 1 FROM nd_outbox o WHERE message_id=CAST(:message AS uuid)
                   AND lease_token IS NULL AND lease_until IS NULL
                   AND receipt_id IS NOT DISTINCT FROM CAST(:receipt AS text)
-                  AND (delivery_state='HANDED_OFF')=(CAST(:receipt AS text) IS NOT NULL)
+                  AND $claimFingerprint=:fingerprint
+                  AND delivery_state=CASE WHEN CAST(:receipt AS text) IS NOT NULL THEN 'HANDED_OFF'
+                      WHEN attempts>=CASE WHEN replay_limit>0 THEN replay_limit ELSE :attempts END THEN 'QUARANTINED'
+                      ELSE 'RETRY_WAIT' END
+                  AND last_outcome IS NOT DISTINCT FROM
+                      CASE WHEN CAST(:receipt AS text) IS NULL THEN 'UNCONFIRMED' ELSE NULL END
                   AND clock_timestamp()<CAST(:cutoff AS timestamptz)
             """.trimIndent(), mapOf("message" to key.getValue("message"), "receipt" to receiptId,
-                "cutoff" to cutoff)).size == 1)
+                "fingerprint" to fingerprint, "attempts" to maxAttempts, "cutoff" to cutoff)).size == 1)
         }
     }
 }

@@ -12,6 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from durable_dc03 import database, expect, start, stop
+from durable_outbox_copy import wait_for
 from saga_recovery_capacity import process_log
 
 
@@ -57,6 +58,7 @@ def run(binary):
         held_attempts = {2: release_dropped_ack, 7: threading.Event(), 9: threading.Event(), 11: threading.Event()}
         count_lock = threading.Lock()
         count = 0
+        reject_attempts = {1}
 
         class Relay(BaseHTTPRequestHandler):
             def log_message(self, *_args):
@@ -75,7 +77,7 @@ def run(binary):
                     with count_lock:
                         count += 1
                         attempt = count
-                    if attempt == 1:
+                    if attempt in reject_attempts:
                         # Definite failure, before the receiver executes.
                         self.send_response(503)
                         self.send_header("Content-Length", "0")
@@ -292,6 +294,103 @@ def run(binary):
         expect(receiver_sql("SELECT balance,applies FROM ledger"), "35|5")
         held_attempts[11].set()
         expect(count, 12)
+        stop(proc)
+        sender_sql("""
+            DROP TRIGGER trace_fixture_reject_first_finish ON nd_outbox;
+            CREATE SEQUENCE event_settlement_witness;
+            CREATE FUNCTION change_event_decision() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                CASE TG_ARGV[0]
+                    WHEN 'trace' THEN NEW.delivery_trace_id := NULL; NEW.delivery_parent_span_id := NULL;
+                    WHEN 'payload' THEN NEW.payload := '8';
+                    WHEN 'budget' THEN NEW.replay_limit := 64;
+                    WHEN 'retry' THEN
+                        IF NEW.delivery_state <> 'RETRY_WAIT' THEN RAISE EXCEPTION 'expected retry'; END IF;
+                        NEW.delivery_state := 'QUARANTINED';
+                    ELSE RAISE EXCEPTION 'unknown fault';
+                END CASE;
+                PERFORM nextval('event_settlement_witness');
+                RETURN NEW;
+            END $$;
+        """)
+        for index, fault in enumerate(("trace", "payload", "budget", "retry"), start=1):
+            attempt = count + 1
+            if fault == "retry":
+                reject_attempts.add(attempt)
+            sender_sql("""
+                CREATE TRIGGER zz_change_event_decision BEFORE UPDATE ON nd_outbox
+                    FOR EACH ROW WHEN (OLD.delivery_state='LEASED' AND OLD.attempts=1
+                        AND NEW.delivery_state IN ('HANDED_OFF','RETRY_WAIT'))
+                    EXECUTE FUNCTION change_event_decision(:'fault');
+            """, fault=fault)
+            proc, port = sender(True, allow_stop=True)
+            op, parent = submit(port, json.dumps({"key": fault, "deadline": deadline}), TRACE)
+            original, header, receipt = observed(attempt)
+            wait_for(lambda: sender_sql("SELECT last_value FROM event_settlement_witness WHERE is_called;"),
+                     lambda n: n == str(index), f"{fault} trigger reached settlement")
+            expect(sender_sql("""
+                SELECT delivery_state,attempts,lease_token IS NOT NULL,lease_until>clock_timestamp(),
+                       receipt_id IS NULL,payload,replay_limit,delivery_trace_id,delivery_parent_span_id
+                FROM nd_outbox WHERE operation_id=:'op' FOR UPDATE;
+            """, op=op), f"LEASED|1|t|t|t|7|0|{TRACE}|{parent}")
+            stop(proc)
+            sender_sql("""
+                DROP TRIGGER zz_change_event_decision ON nd_outbox;
+                UPDATE nd_outbox SET lease_until=clock_timestamp() WHERE operation_id=:'op';
+            """, op=op)
+            proc, _ = sender(True)
+            replay, replay_header, recovered = observed(attempt + 1)
+            expect(replay, original)
+            expect(receipt, None if fault == "retry" else recovered)
+            assert trace_span(header) != trace_span(replay_header)
+            delivered(op, 2, recovered)
+            stop(proc)
+            expect(count, attempt + 1)
+            expect(receiver_sql("SELECT balance,applies FROM ledger"), f"{7 * (5 + index)}|{5 + index}")
+            print(f"DC-05 EVENT {fault} PASS: altered settlement rolls back; restart delivers original once")
+        for index, timing in enumerate(("BEFORE", "AFTER"), start=1):
+            sender_sql(f"""
+                CREATE SEQUENCE event_claim_witness;
+                CREATE FUNCTION change_event_claim() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    IF TG_WHEN='BEFORE' THEN
+                        NEW.payload := '8';
+                    ELSE
+                        UPDATE nd_outbox SET delivery_trace_id=NULL,delivery_parent_span_id=NULL
+                            WHERE message_id=NEW.message_id;
+                    END IF;
+                    PERFORM nextval('event_claim_witness');
+                    RETURN NEW;
+                END $$;
+                CREATE TRIGGER zz_change_event_claim {timing} UPDATE OF delivery_state ON nd_outbox
+                    FOR EACH ROW WHEN (OLD.delivery_state='READY' AND NEW.delivery_state='LEASED')
+                    EXECUTE FUNCTION change_event_claim();
+            """)
+            before = count
+            proc, port = sender(True)
+            op, parent = submit(port, json.dumps({"key": timing, "deadline": int(time.time()) + 180}), TRACE)
+            wait_for(lambda: sender_sql("SELECT is_called FROM event_claim_witness;"),
+                     lambda called: called == "t", f"{timing} claim fault executed")
+            expect(sender_sql("""
+                SELECT delivery_state,attempts,lease_token IS NULL,payload,delivery_trace_id,delivery_parent_span_id
+                FROM nd_outbox WHERE operation_id=:'op' FOR UPDATE;
+            """, op=op), f"READY|0|t|7|{TRACE}|{parent}")
+            stop(proc)
+            expect(count, before)
+            sender_sql("""
+                DROP TRIGGER zz_change_event_claim ON nd_outbox;
+                DROP FUNCTION change_event_claim();
+                DROP SEQUENCE event_claim_witness;
+            """)
+            proc, _ = sender(True)
+            raw, header, receipt = observed(before + 1)
+            expect(json.loads(raw)["payload"], "7")
+            trace_span(header)
+            delivered(op, 1, receipt)
+            stop(proc)
+            expect(count, before + 1)
+            expect(receiver_sql("SELECT balance,applies FROM ledger"), f"{7 * (9 + index)}|{9 + index}")
+            print(f"DC-05 EVENT {timing} claim PASS: no wire or attempt until the original claim is intact")
     print("N12-05 Outbox trace PASS: stable trace, restart, opt-out, classified logs, timeout and cancellation recovery")
 
 
