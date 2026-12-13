@@ -59,10 +59,44 @@ def run(binary):
             first.wait(timeout=5)
         untouched()
 
+        # Even ON CONFLICT DO NOTHING runs BEFORE INSERT. A deferred effect
+        # must not change the canonical request after a replay reads its receipt.
+        sql("""
+            CREATE TABLE replay_probe(message_id text PRIMARY KEY);
+            CREATE TABLE replay_marker(message_id text PRIMARY KEY);
+            CREATE SEQUENCE replay_witness;
+            CREATE FUNCTION stage_replay() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                INSERT INTO replay_marker SELECT message_id FROM replay_probe WHERE message_id=NEW.message_id;
+                RETURN NEW;
+            END $$;
+            CREATE TRIGGER stage_replay BEFORE INSERT ON nd_async_inbox FOR EACH ROW EXECUTE FUNCTION stage_replay();
+            CREATE FUNCTION damage_replay() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                UPDATE nd_async_inbox SET payload='changed'
+                WHERE message_id=(SELECT coalesce(canonical_message_id,message_id) FROM nd_async_inbox
+                                  WHERE message_id=NEW.message_id);
+                IF NOT FOUND THEN RAISE EXCEPTION 'missing replay subject'; END IF;
+                PERFORM nextval('replay_witness');
+                RETURN NULL;
+            END $$;
+            CREATE CONSTRAINT TRIGGER damage_replay AFTER INSERT ON replay_marker
+                DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION damage_replay();
+        """)
+
+        def replay_fault(port, message, attempts):
+            sql("INSERT INTO replay_probe VALUES (:'msg');", msg=json.loads(message)["identity"]["messageId"])
+            expect(request(port, "/async/accept", message, token), (503, b"UNKNOWN"))
+            expect(sql("SELECT last_value FROM replay_witness WHERE is_called;"), str(attempts))
+            expect(sql("SELECT count(*) FROM replay_marker;"), "0")
+            sql("DELETE FROM replay_probe;")
+
         with hold_table(sql, "receipt_gate") as blocked:
             left, port_a = boot()
             right, port_b = boot()
             blocked(2)
+            replay_fault(port_a, wire, 1)
+            untouched()
             with ThreadPoolExecutor(max_workers=2) as pool:
                 replies = list(pool.map(lambda port: request(port, "/async/accept", wire, token), (port_a, port_b)))
             for status, body in replies:
@@ -93,6 +127,7 @@ def run(binary):
         stop(left)
         stop(right)
         final_worker, port = boot()
+        replay_fault(port, wire, 2)
         for path in ("/async/accept", "/async/result"):
             status, body = request(port, path, wire, token)
             expect(status, 200)
@@ -150,6 +185,7 @@ def run(binary):
         else:
             raise AssertionError("worker did not recover the rolled-back transaction")
         expect(json.loads(body), dict(pending_result, state="SUCCEEDED", result="credited:5"))
+        replay_fault(port, alias_wire, 3)
         # The foreign key alone allows a different committed message in this same scope.
         expect(sql("""
             UPDATE nd_async_inbox SET canonical_message_id='async-order-14'

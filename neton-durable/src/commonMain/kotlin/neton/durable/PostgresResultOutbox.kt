@@ -629,17 +629,18 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
 
     private class SettlementExpired : RuntimeException()
 
-    private suspend fun DbContext.sweepExhausted(): Int {
+    private fun sweepFingerprint(lock: Boolean) = """encode(sha256(convert_to(jsonb_build_array(
+        to_jsonb(o) - 'state' - 'lease_token' - 'lease_until' - 'last_failure',
+        (SELECT to_jsonb(i) FROM nd_async_inbox i WHERE i.receipt_id=o.receipt_id
+            ${if (lock) "FOR SHARE" else ""}))::text,'UTF8')),'hex')"""
+
+    private suspend fun DbContext.sweepExhausted(): List<Row> {
         // Keep the locked projection independent of UPDATE triggers. A false confirmation
         // would release a pooled reservation without evidence from the sender.
         // The canonical Inbox decision must survive quarantine for later evidence reconciliation.
-        fun fingerprint(lock: Boolean) = """encode(sha256(convert_to(jsonb_build_array(
-            to_jsonb(o) - 'state' - 'lease_token' - 'lease_until' - 'last_failure',
-            (SELECT to_jsonb(i) FROM nd_async_inbox i WHERE i.receipt_id=o.receipt_id
-                ${if (lock) "FOR SHARE" else ""}))::text,'UTF8')),'hex')"""
         val selected = fetchAll("""
             WITH exhausted AS MATERIALIZED (
-                SELECT receipt_id,${fingerprint(false)} AS fingerprint,
+                SELECT receipt_id,${sweepFingerprint(false)} AS fingerprint,
                     CASE WHEN send_until<=extract(epoch FROM statement_timestamp()) THEN 'DEADLINE_ELAPSED'
                          ELSE 'ATTEMPTS_EXHAUSTED' END AS failure
                 FROM nd_async_result_outbox o WHERE $inboxWhere
@@ -654,13 +655,17 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
             SELECT e.receipt_id::text AS id,e.fingerprint,e.failure,c.receipt_id IS NOT NULL AS updated
             FROM exhausted e LEFT JOIN changed c USING (receipt_id)
         """.trimIndent(), args)
-        if (selected.isEmpty()) return 0
+        check(selected.all { it.boolean("updated") })
+        return selected
+    }
+
+    private suspend fun DbContext.verifySweep(selected: List<Row>) {
+        if (selected.isEmpty()) return
         requireDurableCommit()
         flushDurableWrites()
-        check(selected.all { it.boolean("updated") })
         val ids = selected.joinToString(",") { it.string("id") }
         val stored = fetchAll("""
-            SELECT receipt_id::text AS id,${fingerprint(true)} AS fingerprint,last_failure AS failure
+            SELECT receipt_id::text AS id,${sweepFingerprint(true)} AS fingerprint,last_failure AS failure
             FROM nd_async_result_outbox o WHERE $inboxWhere AND state='NEEDS_ATTENTION'
               AND lease_token IS NULL AND lease_until IS NULL
               AND receipt_id=ANY(string_to_array(:ids,',')::uuid[])
@@ -669,7 +674,6 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
         check(stored.size == selected.size && stored.decisions() == selected.decisions())
         check(resultChargesMatch(scope, ids, released = false))
         inboxAdmission(scope, InboxProfile.ASYNC)
-        return selected.size
     }
 
     private suspend fun <R> settle(block: suspend DbContext.() -> R): R? = try {
@@ -720,12 +724,16 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
                 )
             """.trimIndent(), args).singleOrNull()?.boolean("acquired")
             if (admitted != true) return@dispatchTransaction null
-            swept = sweepExhausted()
+            val exhausted = sweepExhausted()
+            swept = exhausted.size
             if (fetchAll("""
                 SELECT 1 FROM nd_async_result_outbox WHERE $inboxWhere AND state='LEASED'
                   AND lease_until>clock_timestamp() LIMIT 1
-            """.trimIndent(), args).isNotEmpty()) return@dispatchTransaction null
-            fetchAll("""
+            """.trimIndent(), args).isNotEmpty()) {
+                verifySweep(exhausted)
+                return@dispatchTransaction null
+            }
+            val candidate = fetchAll("""
                 WITH due AS MATERIALIZED (
                     SELECT receipt_id,wire,send_until,next_attempt_at,last_failure,attempts+1 AS attempt,gen_random_uuid() AS token,
                         LEAST(clock_timestamp()+interval '10 seconds',to_timestamp(send_until)) AS cutoff
@@ -746,12 +754,17 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
                     i.digest,i.result,i.rejection,due.send_until,$decision AS decision_digest$binding,
                     installed.receipt_id IS NOT NULL AS written
                 FROM due LEFT JOIN installed USING (receipt_id) LEFT JOIN nd_async_inbox i USING (receipt_id)
-            """.trimIndent(), args).singleOrNull()?.also { claim ->
+            """.trimIndent(), args).singleOrNull()
+            // Claim triggers can rewrite a row quarantined earlier in this transaction.
+            verifySweep(exhausted)
+            candidate?.also { claim ->
                 // A suppressed UPDATE can still have trigger side effects. Only an empty selection is idle.
                 check(claim.boolean("written"))
                 // Flush deferred writes before comparing the stored decision with the locked selection.
-                requireDurableCommit()
-                flushDurableWrites()
+                if (exhausted.isEmpty()) {
+                    requireDurableCommit()
+                    flushDurableWrites()
+                }
                 check(resultChargesMatch(scope, claim.string("id"), released = false))
                 inboxAdmission(scope, InboxProfile.ASYNC)
                 // A claim already expired at exit must not spend an attempt without a send.

@@ -778,11 +778,52 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
             expect(wires, [])
             expect(sender_sql("SELECT count(*) FROM nd_remote_result;"), "0")
             receiver_sql("DROP TRIGGER change_claim_result ON nd_async_result_outbox;")
+            # Both rows must be eligible on the same poll. The real delivery is still PENDING.
+            receiver_sql("""
+                WITH exhausted AS (
+                    INSERT INTO nd_async_inbox(namespace,tenant,source_id,target_id,message_id,
+                        invocation_id,digest,accept_until,payload,result)
+                    VALUES ('dc03','local','orders','ledger','sweep-a','sweep-a',repeat('f',64),
+                            :'expiry','fixture','fixture')
+                    RETURNING receipt_id,namespace,tenant,source_id,target_id,accept_until
+                )
+                INSERT INTO nd_async_result_outbox(receipt_id,namespace,tenant,source_id,target_id,
+                    wire,send_until,attempts)
+                SELECT receipt_id,namespace,tenant,source_id,target_id,'{}',accept_until,8 FROM exhausted;
+                CREATE SEQUENCE sweep_claim_witness;
+                CREATE FUNCTION damage_prior_sweep() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    UPDATE nd_async_result_outbox SET last_failure='DEADLINE_ELAPSED'
+                    WHERE receipt_id<>NEW.receipt_id AND state='NEEDS_ATTENTION'
+                      AND last_failure='ATTEMPTS_EXHAUSTED';
+                    IF NOT FOUND THEN RAISE EXCEPTION 'missing prior sweep'; END IF;
+                    PERFORM nextval('sweep_claim_witness');
+                    RETURN NEW;
+                END $$;
+                CREATE :kind TRIGGER damage_prior_sweep AFTER UPDATE ON nd_async_result_outbox :timing
+                    FOR EACH ROW WHEN (NEW.state='LEASED') EXECUTE FUNCTION damage_prior_sweep();
+            """, expiry=expiry, kind=constraint, timing=timing)
+            snapshot = "SELECT jsonb_agg(to_jsonb(o) ORDER BY receipt_id) FROM nd_async_result_outbox o;"
+            before = receiver_sql(snapshot)
+            broken, _ = boot()
+            wait_for(lambda: receiver_sql("SELECT is_called FROM sweep_claim_witness;"),
+                     lambda called: called == "t", "claim trigger rewrote the prior sweep")
+            wait_for(lambda: "ASYNC_RESULT_WORKER_ATTENTION" in process_log(broken.pid), bool,
+                     "claim invalidated sweep evidence")
+            stop(broken)
+            expect(receiver_sql(snapshot), before)
+            expect(wires, [])
+            expect(sender_sql("SELECT count(*) FROM nd_remote_result;"), "0")
+            receiver_sql("DROP TRIGGER damage_prior_sweep ON nd_async_result_outbox;")
             wake.set()
             boot()
             expect(json.loads(next_wire())["receipt"]["receiptId"], receipt)
-            wait_for(lambda: receiver_sql("SELECT state,attempts FROM nd_async_result_outbox;"),
+            wait_for(lambda: receiver_sql("SELECT state,attempts FROM nd_async_result_outbox WHERE receipt_id=:'rid';",
+                                          rid=receipt),
                      lambda value: value == "CONFIRMED|1", "original RESULT survives a rejected claim")
+            expect(receiver_sql("SELECT state,attempts,last_failure FROM nd_async_result_outbox WHERE receipt_id<>:'rid';",
+                                rid=receipt), "NEEDS_ATTENTION|8|ATTEMPTS_EXHAUSTED")
+            print(f"DC-54 RESULT PASS: claim drift rolls back sweep and attempt before I/O (deferred={deferred})")
             expect(receiver_sql("SELECT balance,applies FROM ledger;"), "7|1")
             expect(len(wires), 1)
             assert re.fullmatch(rf"00-{original_trace_id}-[0-9a-f]{{16}}-00", trace_headers[0])

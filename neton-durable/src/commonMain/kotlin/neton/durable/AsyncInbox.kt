@@ -186,7 +186,7 @@ class AsyncInbox private constructor(private val db: DbContext, private val scop
             }
             // Only a new canonical receipt owns this ingress. Replays may arrive on another trace.
             val verifyTrace = inserted != null && (trace != null || traceEffects)
-            val stored = find(id, verifyTrace, snapshot = inserted != null || enlisted != null)
+            val stored = find(id, verifyTrace, snapshot = true)
             if (inserted != null) {
                 if (stored == null || stored.string("rid") != inserted.string("rid") ||
                     !stored.boolean("pending_canonical") || stored.stringOrNull("result") != null ||
@@ -209,7 +209,7 @@ class AsyncInbox private constructor(private val db: DbContext, private val scop
                     RETURNING accept_until>extract(epoch FROM clock_timestamp()) AS in_window,receipt_id::text AS rid
                 """.trimIndent(), params - "payload" + ("canonical" to canonical.string("message_id"))).singleOrNull()
                 if (alias?.boolean("in_window") == false) throw DeliveryExpired()
-                val saved = find(id, snapshot = alias != null || enlisted != null) ?: throw DeliveryExpired()
+                val saved = find(id, snapshot = true) ?: throw DeliveryExpired()
                 if (saved.string("canonical_rid") != canonical.string("rid")) throw InboxUnavailable()
                 if (alias != null) {
                     fresh = true
@@ -220,21 +220,20 @@ class AsyncInbox private constructor(private val db: DbContext, private val scop
             }
             if (row.string("payload") != canonicalPayload) throw DeliveryConflict()
             val receipt = row.receipt(id, acceptUntil)
-            if (fresh || enlisted != null) {
-                val fingerprint = row.string("fingerprint")
-                val canonical = inserted != null
-                val reserved = row.string("canonical_rid").takeIf { !canonical && row.boolean("bound") }
-                atAsyncInboxExit(scope, acceptUntil.takeIf { fresh && enlisted != null }, reserved) {
-                    if (canonical && !resultChargesMatch(scope, receipt.receiptId, released = false))
-                        throw ResultOutboxUnavailable()
-                    val saved = find(id, snapshot = true) ?: throw InboxUnavailable()
-                    if (saved.string("fingerprint") != fingerprint) throw InboxUnavailable()
-                    // A worker may advance an existing RECEIVED row, never rewrite a terminal.
-                    if ((canonical || receipt.state != AsyncInboxState.RECEIVED) &&
-                        saved.receipt(id, acceptUntil) != receipt) throw InboxUnavailable()
-                    if (canonical && !saved.boolean("pending_canonical")) throw InboxUnavailable()
-                    if (fresh && !saved.boolean("live")) throw DeliveryExpired()
-                }
+            // A conflicting insert can still stage deferred writes through BEFORE INSERT.
+            val fingerprint = row.string("fingerprint")
+            val canonical = inserted != null
+            val reserved = row.string("canonical_rid").takeIf { !canonical && row.boolean("bound") }
+            atAsyncInboxExit(scope, acceptUntil.takeIf { fresh && enlisted != null }, reserved) {
+                if (canonical && !resultChargesMatch(scope, receipt.receiptId, released = false))
+                    throw ResultOutboxUnavailable()
+                val saved = find(id, snapshot = true) ?: throw InboxUnavailable()
+                if (saved.string("fingerprint") != fingerprint) throw InboxUnavailable()
+                // A worker may advance an existing RECEIVED row, never rewrite a terminal.
+                if ((canonical || receipt.state != AsyncInboxState.RECEIVED) &&
+                    saved.receipt(id, acceptUntil) != receipt) throw InboxUnavailable()
+                if (canonical && !saved.boolean("pending_canonical")) throw InboxUnavailable()
+                if (fresh && !saved.boolean("live")) throw DeliveryExpired()
             }
             receipt
         }
