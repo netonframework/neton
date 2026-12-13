@@ -197,7 +197,7 @@ class TimerMigration(private val db: DbContext, private val resource: String) {
             limitTimerWaits()
             if (!timerRestoreAvailable()) return@transaction denied
             timerLock(move.scope, exclusive = true)
-            work()
+            finishMigrationWork(work)
         }
     }
 

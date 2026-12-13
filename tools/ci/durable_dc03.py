@@ -21,6 +21,27 @@ from urllib.parse import quote
 ROOT = Path(__file__).resolve().parents[2]
 
 
+def reject_async_commit(sql, table, invoke):
+    # A sequence survives rollback and proves we reached the deferred trigger.
+    sql(f"""
+        CREATE SEQUENCE fixture_wal_calls;
+        CREATE FUNCTION fixture_wal_fault() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            PERFORM nextval('fixture_wal_calls');
+            SET LOCAL synchronous_commit = off;
+            RETURN NULL;
+        END $$;
+        CREATE CONSTRAINT TRIGGER fixture_wal AFTER INSERT ON {table}
+            DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION fixture_wal_fault();
+    """)
+    try:
+        expect(invoke(), (503, b"WAL_UNAVAILABLE"))
+        expect(sql("SELECT is_called FROM fixture_wal_calls;"), "t")
+        expect(sql(f"SELECT count(*) FROM {table};"), "0")
+    finally:
+        sql(f"DROP TRIGGER fixture_wal ON {table}; DROP FUNCTION fixture_wal_fault(); DROP SEQUENCE fixture_wal_calls;")
+
+
 def expect(actual, wanted):
     if actual != wanted:
         raise AssertionError(f"expected {wanted!r}, got {actual!r}")

@@ -37,6 +37,15 @@ suspend fun DbContext.verifyPostgresDurability(): PostgresDurability {
 @neton.core.annotations.InternalNetonApi
 suspend fun DbContext.flushDurableMaintenanceWrites() = flushDurableWrites()
 
+// For standalone migration boundaries only: never force an application's deferred constraints early.
+internal suspend fun <T> DbContext.finishMigrationWork(work: suspend DbContext.() -> T): T {
+    val result = work()
+    requireDurableCommit()
+    flushDurableWrites()
+    requireDurableCommit()
+    return result
+}
+
 internal suspend fun DbContext.flushDurableWrites(reject: () -> Nothing = { throw DurableCommitUnavailable() }) {
     execute("SET CONSTRAINTS ALL IMMEDIATE")
     if (fetchAll("SELECT 1 WHERE $localWal").size != 1) reject()

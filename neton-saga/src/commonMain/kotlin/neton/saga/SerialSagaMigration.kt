@@ -425,7 +425,7 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
             limitSerialSagaWaits(5000, 10000)
             execute("SET LOCAL TIME ZONE 'UTC'")
             check(serialSagaScopeLock(plan.scope, exclusive = true)) { "Serial Saga migration requires Saga V013" }
-            work()
+            work().also { flushSagaWrites() }
         }
     }
 

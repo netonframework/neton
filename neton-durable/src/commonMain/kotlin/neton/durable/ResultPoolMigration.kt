@@ -689,7 +689,7 @@ class ResultPoolMigration private constructor(
             db.transaction {
                 execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
                 limitDurableWaits(lockMillis = 2_000, statementMillis = 8_000)
-                work()
+                finishMigrationWork(work)
             }
         }
     }

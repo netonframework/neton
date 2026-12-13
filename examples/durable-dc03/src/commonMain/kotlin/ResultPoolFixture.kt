@@ -181,6 +181,9 @@ internal fun resultPoolFixture(args: Array<String>, port: Int, auth: String, sou
                     } catch (_: CommandIdentityConflict) {
                         ctx.response.status = HttpStatus.CONFLICT
                         ctx.response.text("ID_CONFLICT")
+                    } catch (_: neton.durable.DurableCommitUnavailable) {
+                        ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                        ctx.response.text("WAL_UNAVAILABLE")
                     } catch (_: MigrationBatchConflict) {
                         ctx.response.status = HttpStatus.CONFLICT
                         ctx.response.text("REFUSED")

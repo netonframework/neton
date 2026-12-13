@@ -136,7 +136,7 @@ internal class DurableTransactionBridge(private val db: DbContext, private val w
                 FOR ${if (read) "SHARE" else "UPDATE"}
             """.trimIndent(), mapOf("resource" to writer.resourceId, "generation" to writer.generation))
                 .singleOrNull() ?: throw OutboxWriterUnavailable()
-            block(binding)
+            if (read) block(binding) else finishMigrationWork { block(binding) }
         }
     }
 

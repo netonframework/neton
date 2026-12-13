@@ -353,7 +353,7 @@ class FrozenVersionInventory(
         sourceDb.transaction {
             execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
             limitDurableWaits(lockMillis = 2_000, statementMillis = 5_000)
-            work()
+            finishMigrationWork(work)
         }
     }
 }

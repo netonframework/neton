@@ -29,7 +29,11 @@ class SagaStarts(private val db: DbContext, private val scope: SagaStartScope) {
         require(version > 0 && digest.length == 64 && digest.all { it in '0'..'9' || it in 'a'..'f' })
         return db.transaction {
             limitSerialSagaWaits(lockMillis = 3_000, statementMillis = 8_000)
-            bind(this, flow, key, version, digest, create = create)
+            bind(this, flow, key, version, digest) { receipt ->
+                create(receipt)
+                // Only standalone starts own the flush before bind re-reads the receipt.
+                flushSagaWrites()
+            }
         }
     }
 

@@ -47,6 +47,7 @@ class CompensationStore(private val db: DbContext) {
         require(leaseMillis > 0)
         check(!db.inTransaction())
         return try { db.transaction {
+            limitSerialSagaWaits(lockMillis = 3_000, statementMillis = 8_000)
             val capacity = admission()
             val row = lock(id)
             if (row.retired) return@transaction CompensationClaim.Unavailable.RETIRED
@@ -80,6 +81,7 @@ class CompensationStore(private val db: DbContext) {
         require(leaseMillis > 0)
         check(!db.inTransaction())
         return try { db.transaction {
+            limitSerialSagaWaits(lockMillis = 3_000, statementMillis = 8_000)
             // An admission scan cannot miss a concurrently extended lease.
             admission()
             val row = lock(claim.id)
@@ -121,16 +123,19 @@ class CompensationStore(private val db: DbContext) {
             val resume = row.state == "NEEDS_ATTENTION" && row.generation == generation && row.max < Int.MAX_VALUE &&
                 restoreCheckpoint()
             val decision = if (resume) CompensationRecovery.RESUMED else CompensationRecovery.CONFLICT
-            if (resume) {
-                check(execute("UPDATE ns_compensation SET max_attempts=max_attempts+1,state='READY',next_attempt_at=clock_timestamp() WHERE id=:id",
-                    mapOf("id" to id)) == 1L)
-            }
+            val expected = if (resume) {
+                val due = fetchAll("""
+                    WITH schedule AS (SELECT clock_timestamp() AS due)
+                    UPDATE ns_compensation SET max_attempts=max_attempts+1,state='READY',next_attempt_at=schedule.due
+                    FROM schedule WHERE id=:id RETURNING extract(epoch FROM schedule.due)::text AS due
+                """.trimIndent(), mapOf("id" to id)).single().string("due")
+                row.copy(state = "READY", max = row.max + 1, due = due)
+            } else row
             check(execute("""
                 INSERT INTO ns_compensation_recovery(id,request_id,generation,workflow_version,actor,evidence,outcome)
                 VALUES (:id,:request,:gen,:version,:actor,:evidence,:outcome)
             """.trimIndent(), key + mapOf("gen" to generation, "version" to version, "actor" to actor, "evidence" to evidence,
                 "outcome" to decision.name)) == 1L)
-            val expected = if (resume) row.copy(state = "READY", max = row.max + 1) else row
             verifyWrite(id, expected)
             if (recordedRecovery(key, generation, version, actor, evidence, exact = true) != decision)
                 throw CommandEvidenceUnavailable()
@@ -180,11 +185,13 @@ class CompensationStore(private val db: DbContext) {
         require(retryDelayMillis >= 0)
         check(!db.inTransaction())
         return try { db.transaction {
+            limitSerialSagaWaits(lockMillis = 3_000, statementMillis = 8_000)
             val id = claim.id
             val row = lock(id)
             if (row.retired || row.state != "LEASED" || row.generation != claim.generation || !unexpired(id) || drainExpired(id)) {
                 return@transaction CompensationFinish.FENCED
             }
+            var due = row.due
             val outcome = when {
                 confirmed -> {
                     onHandoff()
@@ -198,7 +205,7 @@ class CompensationStore(private val db: DbContext) {
                     CompensationFinish.NEEDS_ATTENTION
                 }
                 else -> {
-                    finishOwned(claim, "READY", retryDelayMillis)
+                    due = finishOwned(claim, "READY", retryDelayMillis)
                     CompensationFinish.RETRY_READY
                 }
             }
@@ -206,7 +213,7 @@ class CompensationStore(private val db: DbContext) {
                 CompensationFinish.RETRY_READY -> "READY"
                 else -> outcome.name
             }
-            verifyWrite(id, row.copy(state = state, cutoff = null),
+            verifyWrite(id, row.copy(state = state, cutoff = null, due = due),
                 if (outcome == CompensationFinish.NEEDS_ATTENTION) "DELIVERY_UNCONFIRMED" else null)
             verifySettlement(id, row, renewing = false)
             outcome
@@ -232,18 +239,19 @@ class CompensationStore(private val db: DbContext) {
             """.trimIndent(), mapOf("cutoff" to cutoff)).isEmpty()) throw FinishFenced()
     }
 
-    private suspend fun DbContext.finishOwned(claim: CompensationClaim.Acquired, state: String, delay: Int = 0) {
-        if (execute("""
+    private suspend fun DbContext.finishOwned(claim: CompensationClaim.Acquired, state: String, delay: Int = 0): String =
+        fetchAll("""
+            WITH schedule AS (SELECT clock_timestamp()+CAST(:ms AS bigint)*interval '1 millisecond' AS due)
             UPDATE ns_compensation SET state=:state,lease_until=NULL,
-              next_attempt_at=CASE WHEN CAST(:state AS text)='READY'
-                THEN clock_timestamp()+CAST(:ms AS bigint)*interval '1 millisecond' ELSE next_attempt_at END
+              next_attempt_at=CASE WHEN CAST(:state AS text)='READY' THEN schedule.due ELSE next_attempt_at END
+            FROM schedule
             WHERE id=:id AND NOT retired AND state='LEASED' AND generation=:gen AND lease_until>clock_timestamp()
               AND NOT EXISTS(SELECT 1 FROM ns_compensation_drain WHERE id=:id AND deadline<=clock_timestamp())
               AND NOT EXISTS(SELECT 1 FROM ns_saga_compensation_member m JOIN ns_saga_snapshot s USING(saga_id)
                   WHERE m.command_id=:id AND s.phase='DRAINING' AND s.deadline<=clock_timestamp())
-        """.trimIndent(), mapOf("id" to claim.id, "gen" to claim.generation, "state" to state, "ms" to delay)) != 1L)
-            throw FinishFenced()
-    }
+            RETURNING extract(epoch FROM schedule.due)::text AS due
+        """.trimIndent(), mapOf("id" to claim.id, "gen" to claim.generation, "state" to state, "ms" to delay))
+            .singleOrNull()?.string("due") ?: throw FinishFenced()
 
     /** Serialize a business-result writer with retirement, before writing the result Inbox. */
     suspend fun ownsResult(id: String): Boolean {
@@ -466,7 +474,8 @@ class CompensationStore(private val db: DbContext) {
                 it.string("state"), it.string("audit"), it.string("recovery"))
         }
 
-    private data class Row(val state: String, val generation: Int, val max: Int, val retired: Boolean, val cutoff: String?)
+    private data class Row(val state: String, val generation: Int, val max: Int, val retired: Boolean,
+        val cutoff: String?, val due: String)
 
     private suspend fun DbContext.admission(): Int =
         fetchAll("SELECT capacity FROM ns_compensation_admission WHERE singleton FOR UPDATE").single().int("capacity")
@@ -475,10 +484,12 @@ class CompensationStore(private val db: DbContext) {
 
     private suspend fun DbContext.lockOrNull(id: String): Row? =
         fetchAll("""
-            SELECT state,generation,max_attempts,retired,extract(epoch FROM lease_until)::text AS cutoff
+            SELECT state,generation,max_attempts,retired,extract(epoch FROM lease_until)::text AS cutoff,
+                   extract(epoch FROM next_attempt_at)::text AS due
             FROM ns_compensation WHERE id=:id FOR UPDATE
         """.trimIndent(), mapOf("id" to id)).singleOrNull()?.let {
-            Row(it.string("state"), it.int("generation"), it.int("max_attempts"), it.boolean("retired"), it.stringOrNull("cutoff"))
+            Row(it.string("state"), it.int("generation"), it.int("max_attempts"), it.boolean("retired"),
+                it.stringOrNull("cutoff"), it.string("due"))
         }
 
     // Evaluate the lease against database time only after acquiring the row lock.

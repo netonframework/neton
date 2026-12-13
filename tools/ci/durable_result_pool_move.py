@@ -12,7 +12,7 @@ from pathlib import Path
 from queue import Queue
 from unittest.mock import patch
 
-from durable_dc03 import ROOT, _hold_fixture_lock, database, expect, request, start
+from durable_dc03 import ROOT, _hold_fixture_lock, database, expect, reject_async_commit, request, start
 from durable_outbox_copy import wait_for
 from result_evidence_immutability import verify as verify_audit
 from saga_forward_cutover import kill, unread_post
@@ -257,6 +257,10 @@ def run(binary, successor=False, audited=False, active_lease=False):
             expect(source("SELECT count(*) FROM nd_inbox_cutover;"), "0")
             source("UPDATE nd_async_result_outbox SET recovery_audit=:'audit'::jsonb WHERE receipt_id=:'id';",
                    audit=decision.decode(), id=original)
+        reject_async_commit(source, "nd_result_pool_move", lambda: call("freeze", move))
+        expect(charges(source), original_charges)
+        expect(source("SELECT count(*) FROM nd_inbox_cutover;"), "0")
+        expect(source("SELECT count(*) FROM nd_migration_control;"), "0")
         plan = json.loads(ok("freeze", move))
         expect(plan["snapshot"]["chargeIds"], original_charges)
         expect([x["rows"] for x in plan["snapshot"]["scopes"]], [1, 1, int(audited)])

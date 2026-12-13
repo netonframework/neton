@@ -566,6 +566,7 @@ def run(binary, scenario):
 
             for count, change in enumerate((
                 "UPDATE ns_compensation SET max_attempts=max_attempts+1 WHERE id=NEW.id",
+                "UPDATE ns_compensation SET next_attempt_at=next_attempt_at+interval '1 day' WHERE id=NEW.id",
                 "UPDATE ns_compensation_recovery SET evidence='changed' WHERE id=NEW.id AND request_id=NEW.request_id",
             ), start=2):
                 coordinator_sql(f"""

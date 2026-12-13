@@ -1200,7 +1200,7 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
     private suspend fun <T> storageTransaction(block: suspend DbContext.() -> T): T =
         durableStorageBoundary { db.transaction {
             currentCoroutineContext().ensureActive()
-            block().also { currentCoroutineContext().ensureActive() }
+            finishMigrationWork(block).also { currentCoroutineContext().ensureActive() }
         } }
 
     private fun scope(authority: MigrationAuthority) = mapOf("resource" to resource, "migration" to authority.migration)

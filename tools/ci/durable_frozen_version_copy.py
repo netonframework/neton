@@ -12,7 +12,7 @@ from tempfile import TemporaryDirectory
 from threading import Event, Thread
 from urllib.parse import parse_qs, urlsplit
 
-from durable_dc03 import ROOT, database, expect, request, start, stop
+from durable_dc03 import ROOT, database, expect, reject_async_commit, request, start, stop
 from durable_external_payload_migration import archive_target, object_relay, restore_quarantined_target
 from durable_outbox_copy import wait_for
 from durable_payload_external_closure import Minio
@@ -251,6 +251,7 @@ def run(binary, grouped_outbox=None, *, mixed=False, grouped_pool=None, onward=N
                 release_proof.set()
             expect(pending.result(timeout=5), refused)
         expect(source("SELECT count(*) FROM nd_frozen_version_inventory;"), "0")
+        reject_async_commit(source, "nd_frozen_version_inventory", lambda: command("publish", source_controller))
         proof = assert_published(source_controller)
         expect(proof["isolationEvidenceId"], "revoked-source-writer")
         if mixed:
