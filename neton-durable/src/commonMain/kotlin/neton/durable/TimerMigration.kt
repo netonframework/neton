@@ -45,6 +45,10 @@ class TimerMigration(private val db: DbContext, private val resource: String) {
         if (row != null) return@maintenance row.string("plan") == plan(move) && row.string("phase") != "RETIRED"
         if (!empty(move.scope)) return@maintenance false
         execute("INSERT INTO nd_timer_cutover(scope,plan,phase) VALUES(:scope,:plan,'STANDBY')", move.args())
+        val installed = timerFence(move.scope)
+        check(installed?.string("plan") == plan(move) && installed.string("phase") == "STANDBY" && empty(move.scope)) {
+            "Timer reservation evidence changed"
+        }
         true
     }
 
@@ -67,19 +71,24 @@ class TimerMigration(private val db: DbContext, private val resource: String) {
             if (timerFence(move.scope) != null) return@maintenance null
             require(countRows("nd_timer_owner", move.scope) + countRows("nd_timer", move.scope) <= 4096)
             if (!validHistory(move.scope)) return@maintenance null
+            // Derive the intended transfer before a trigger can suppress or alter lease release.
+            val snapshot = snapshot(move.scope, requeue = true)
+            require(bounded(snapshot))
             execute("""
                 UPDATE nd_timer SET state='SCHEDULED',token=NULL,lease_until=NULL,version=version+1
                 WHERE scope=:scope AND state='LEASED'
             """.trimIndent(), mapOf("scope" to move.scope))
-            val snapshot = snapshot(move.scope)
-            require(bounded(snapshot))
             val digest = digest(move, snapshot)
-            val receipt = fetchAll("""
+            val receipt = newReceipt()
+            execute("""
                 INSERT INTO nd_timer_cutover(scope,plan,phase,receipt_id,snapshot,digest)
-                VALUES(:scope,:plan,'RETIRED',gen_random_uuid(),:snapshot,:digest)
-                RETURNING receipt_id::text AS receipt
-            """.trimIndent(), move.args() + mapOf("snapshot" to snapshot, "digest" to digest)).single().string("receipt")
-            TimerTransfer(move, receipt, digest, snapshot)
+                VALUES(:scope,:plan,'RETIRED',CAST(:receipt AS uuid),:snapshot,:digest)
+            """.trimIndent(), move.args() + mapOf("snapshot" to snapshot, "digest" to digest, "receipt" to receipt))
+            val transfer = TimerTransfer(move, receipt, digest, snapshot)
+            check(retirementInTransaction(move) == transfer && snapshot(move.scope) == snapshot) {
+                "Timer retirement evidence changed"
+            }
+            transfer
         }
     }
 
@@ -137,12 +146,20 @@ class TimerMigration(private val db: DbContext, private val resource: String) {
             check(validHistory(move.scope)) { "Invalid timer transfer history" }
             check(fetchAll("SELECT 1 FROM nd_timer WHERE scope=:scope AND (state='LEASED' OR token IS NOT NULL)",
                 mapOf("scope" to move.scope)).isEmpty())
-            fetchAll("""
-                UPDATE nd_timer_cutover SET phase='ACTIVE',receipt_id=gen_random_uuid(),
+            val receipt = newReceipt()
+            execute("""
+                UPDATE nd_timer_cutover SET phase='ACTIVE',receipt_id=CAST(:activation AS uuid),
                     source_receipt_id=CAST(:receipt AS uuid),digest=:digest
-                WHERE scope=:scope RETURNING receipt_id::text AS receipt
+                WHERE scope=:scope
             """.trimIndent(), mapOf("scope" to move.scope, "digest" to proof.digest,
-                "receipt" to proof.retirementId)).single().string("receipt")
+                "receipt" to proof.retirementId, "activation" to receipt))
+            val installed = timerFence(move.scope)
+            check(installed?.string("phase") == "ACTIVE" && installed.string("plan") == plan(move) &&
+                installed.string("receipt") == receipt && installed.string("retirement") == proof.retirementId &&
+                installed.string("digest") == proof.digest && snapshot(move.scope) == proof.snapshot) {
+                "Timer activation evidence changed"
+            }
+            receipt
         }
     }
 
@@ -186,11 +203,16 @@ class TimerMigration(private val db: DbContext, private val resource: String) {
         LIMIT 1
     """.trimIndent(), mapOf("scope" to scope)).isEmpty()
 
-    private suspend fun DbContext.snapshot(scope: String): String = fetchAll("""
+    private suspend fun DbContext.newReceipt() =
+        fetchAll("SELECT gen_random_uuid()::text AS receipt").single().string("receipt")
+
+    private suspend fun DbContext.snapshot(scope: String, requeue: Boolean = false): String = fetchAll("""
         SELECT jsonb_build_object('owners', COALESCE(
             (SELECT jsonb_agg(to_jsonb(t) ORDER BY t.slot COLLATE "C") FROM nd_timer_owner t WHERE t.scope=:scope), '[]'::jsonb),
             'timers', COALESCE(
-            (SELECT jsonb_agg(to_jsonb(t) ORDER BY t.slot COLLATE "C",t.incarnation,t.generation) FROM nd_timer t WHERE t.scope=:scope),
+            (SELECT jsonb_agg(CASE WHEN $requeue AND t.state='LEASED' THEN
+                to_jsonb(t) || jsonb_build_object('state','SCHEDULED','token',NULL,'lease_until',NULL,'version',t.version+1)
+                ELSE to_jsonb(t) END ORDER BY t.slot COLLATE "C",t.incarnation,t.generation) FROM nd_timer t WHERE t.scope=:scope),
             '[]'::jsonb))::text AS snapshot
     """.trimIndent(), mapOf("scope" to scope)).single().string("snapshot")
 
@@ -209,7 +231,7 @@ private fun plan(move: TimerMove) = Json.encodeToString(move)
 private fun TimerMove.args() = mapOf("scope" to scope, "plan" to plan(this))
 
 private suspend fun DbContext.timerFence(scope: String) =
-    fetchAll("SELECT plan,phase,receipt_id::text AS receipt,snapshot,digest FROM nd_timer_cutover WHERE scope=:scope",
+    fetchAll("SELECT plan,phase,receipt_id::text AS receipt,source_receipt_id::text AS retirement,snapshot,digest FROM nd_timer_cutover WHERE scope=:scope",
         mapOf("scope" to scope)).singleOrNull()
 
 private suspend fun DbContext.timerLock(scope: String, exclusive: Boolean) {

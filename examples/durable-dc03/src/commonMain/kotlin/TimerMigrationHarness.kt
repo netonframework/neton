@@ -62,6 +62,21 @@ internal suspend fun verifyTimerMigration(source: DbContext, target: DbContext) 
     when (checkNotNull(getEnv("DC03_TIMER_STEP"))) {
         "routed-proof-http" -> routedTimerProofHttp(plan, from)
         "routed-write-http" -> routedTimerWriteHttp(target, plan)
+        "reject-reserve" -> {
+            val failure = runCatching { to.reserve(plan) }.exceptionOrNull()
+            check(failure is IllegalStateException && failure.message == "Timer reservation evidence changed")
+            check(to.reservation(plan) == null)
+        }
+        "reject-freeze" -> {
+            val failure = runCatching { from.freeze(plan, to::reservation) }.exceptionOrNull()
+            check(failure is IllegalStateException && failure.message == "Timer retirement evidence changed")
+            check(from.retirement(plan) == null)
+        }
+        "reject-activate" -> {
+            val failure = runCatching { to.activate(plan, from::retirement) }.exceptionOrNull()
+            check(failure is IllegalStateException && failure.message == "Timer activation evidence changed")
+            check(to.activationReceipt(plan) == null && to.reservation(plan) == plan)
+        }
         "prepare" -> {
             check(to.reserve(plan))
             check(!to.reserve(wrongMove))

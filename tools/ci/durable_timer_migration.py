@@ -266,6 +266,24 @@ def prepare_with_host_limits(origin, step):
         origin("ALTER DATABASE :\"DBNAME\" RESET lock_timeout; ALTER DATABASE :\"DBNAME\" RESET statement_timeout;")
 
 
+def reject_drift(sql, step, stage, event, body, table="nd_timer_cutover"):
+    def state():
+        return tuple(sql(f"SELECT to_jsonb(t) FROM {name} t ORDER BY 1;")
+                     for name in ("nd_timer_owner", "nd_timer", "nd_timer_cutover"))
+
+    original = state()
+    sql(f"""
+        CREATE FUNCTION drift_timer() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN {body}; RETURN NEW; END $$;
+        CREATE TRIGGER drift_timer {event} ON {table} FOR EACH ROW EXECUTE FUNCTION drift_timer();
+    """)
+    try:
+        step("reject-" + stage)
+        expect(state(), original)
+    finally:
+        sql(f"DROP TRIGGER drift_timer ON {table}; DROP FUNCTION drift_timer();")
+
+
 def run(binary):
     with database("control") as (source, origin), database("control") as (target, destination), ExitStack() as http:
         env = dict(os.environ, DC03_INBOX_SOURCE=source, DC03_INBOX_TARGET=target)
@@ -274,7 +292,12 @@ def run(binary):
         def step(stage, timeout=20):
             subprocess.run(entry, env=dict(env, DC03_TIMER_STEP=stage), check=True, timeout=timeout)
 
+        reject_drift(destination, step, "reserve", "BEFORE INSERT", "NEW.plan := 'other'")
         prepare_with_host_limits(origin, step)
+        alter_pending = "UPDATE nd_timer SET due_ms=due_ms+1 WHERE slot='pending'"
+        reject_drift(origin, step, "freeze", "BEFORE UPDATE", "RETURN NULL", "nd_timer")
+        reject_drift(origin, step, "freeze", "BEFORE INSERT", "NEW.receipt_id := gen_random_uuid()")
+        reject_drift(origin, step, "freeze", "AFTER INSERT", alter_pending)
         old = origin("SELECT incarnation,generation,token,version FROM nd_timer WHERE slot='pending';")
         draining = origin("SELECT incarnation,generation,token,version FROM nd_timer WHERE slot='draining';")
         env.update(DC03_TIMER_OLD=old,
@@ -327,6 +350,10 @@ def run(binary):
                 proc.wait(timeout=5)
         expect(destination("SELECT count(*) FROM nd_timer;"), "0")
         destination("DROP TRIGGER delay_cutover ON nd_timer_cutover;")
+        reject_drift(destination, step, "activate", "BEFORE UPDATE", "NEW.source_receipt_id := gen_random_uuid()")
+        reject_drift(destination, step, "activate", "BEFORE UPDATE", "NEW.receipt_id := gen_random_uuid()")
+        reject_drift(destination, step, "activate", "AFTER UPDATE", alter_pending)
+        print("Timer cutover rollback PASS: reservation, lease release, history and receipt drift rejected")
         subprocess.run(entry, env=dict(env, DC03_TIMER_STEP="activate"), stdout=subprocess.DEVNULL,
                        check=True, timeout=20)
         receipt = destination("SELECT receipt_id FROM nd_timer_cutover WHERE phase='ACTIVE';")
