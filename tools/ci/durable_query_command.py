@@ -335,7 +335,8 @@ def cutover_single_plan(stack, binary, source, target, src, target_sql, origin, 
 
 
 def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=False, interrupt=None, restore=False,
-                    accept_cutoff=False, retention_cutoff=False, integrity=False, claim_fault=False, routed=False):
+                    accept_cutoff=False, retention_cutoff=False, integrity=False, claim_fault=False, routed=False,
+                    fairness=False):
     with ExitStack() as stack:
         sender_db, src = stack.enter_context(database("outbox_migration" if migrate else "outbox"))
         receiver_db, dst = stack.enter_context(database("receiver"))
@@ -400,7 +401,7 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
                     if len(wires) == 1:
                         accepted.set()
                         expect(release.wait(8), True)
-                        if not any((claim_fault, settle_wait, locked_expired, accept_cutoff, retention_cutoff, integrity)):
+                        if not any((claim_fault, settle_wait, locked_expired, accept_cutoff, retention_cutoff, integrity, fairness)):
                             self.close_connection = True
                             return
                     elif settle_wait or interrupt:
@@ -450,7 +451,7 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
                                            "DC03_RESULT_PUSH_TOKEN_LEDGER": evidence_token}
                             | ({"DC03_QUERY_DISPATCH_URL": f"http://127.0.0.1:{relay.server_port}/command/accept"} if dispatch else {})
                             | ({"DC03_EXPORT_RESULT_TRACE": "1"} if claim_fault and not dispatch else {})
-                            | ({"DC03_COMMAND_STOP_TOKEN": stop_token} if interrupt == "CANCELLED" or integrity else {})
+                            | ({"DC03_COMMAND_STOP_TOKEN": stop_token} if interrupt == "CANCELLED" or integrity or fairness else {})
                             | ({"DC03_COMMAND_HTTP_TIMEOUT_MS": "2500"} if interrupt == "CLIENT_TIMEOUT" else {})):
                 return start(stack, binary, "outbox", uri, send_token, outbox_drain=migrate, outbox_binding=binding,
                              trace={"COMMAND_LOG": "1"})
@@ -624,6 +625,77 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
             raise AssertionError(f"No durable receipt; dispatch={src('SELECT query_dispatch FROM nd_result_target;')!r}")
         expect(src("SELECT query_dispatch->>'state',query_dispatch->>'attempts' FROM nd_result_target;"), "LEASED|1")
         expect(dst("SELECT balance,applies FROM ledger;"), "0|0")
+        if fairness:
+            release.set()
+            wait_for(lambda: src("SELECT query_dispatch->>'state' FROM nd_result_target;"),
+                     lambda state: state == "HANDED_OFF", "original QUERY handoff before send fault")
+            expect(request(sender_port, "/fixture/command-worker/stop", "", stop_token), (200, b"stopped"))
+            original_log = attempt_logs(sender)[0]
+            expect((original_log[0], original_log[1], original_log[3]), ("attempt", "RECEIVED_RESPONSE", trace_id))
+            fresh = dict(command, identity=dict(identity, messageId="fresh-send", invocationId="fresh-send"))
+            fresh_trace = "3" * 32
+            body = json.dumps(dict(key="fresh-send", commands=[fresh], retentionUntil=retention))
+            status, fresh_op = request(sender_port, "/outbox/query-commands", body, send_token,
+                                       traceparent=f"00-{fresh_trace}-{'4' * 16}-01")
+            expect(status, 200)
+            src("""
+                UPDATE nd_result_target SET query_dispatch=query_dispatch-'nextPollAt'-'token'-'leaseUntil'
+                WHERE message_id='command-dispatch';
+                CREATE SEQUENCE suppressed_send;
+                CREATE TABLE leaked_send(message_id text);
+                CREATE FUNCTION suppress_fresh_send() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    INSERT INTO leaked_send VALUES (NEW.message_id);
+                    PERFORM nextval('suppressed_send');
+                    RETURN NULL;
+                END $$;
+                CREATE TRIGGER suppress_fresh_send BEFORE UPDATE OF query_dispatch ON nd_result_target
+                    FOR EACH ROW WHEN (NEW.message_id='fresh-send' AND NEW.query_dispatch->>'state'='LEASED')
+                    EXECUTE FUNCTION suppress_fresh_send();
+            """)
+            stop(receiver)
+            _, receiver_port = boot_receiver(worker=True)
+            wait_for(lambda: dst("SELECT balance,applies FROM ledger;"), lambda value: value == "7|1",
+                     "original QUERY terminal available before dispatcher restart")
+            allow_terminal.set()
+            # SKIP LOCKED keeps the terminal poll ineligible until a real send claim has failed.
+            with _hold_fixture_lock(src, "SELECT pg_backend_pid() FROM nd_result_target "
+                                    "WHERE message_id='command-dispatch' FOR UPDATE;", "original QUERY poll"):
+                worker, _ = boot_sender()
+                wait_for(lambda: src("SELECT is_called FROM suppressed_send;"), lambda seen: seen == "t",
+                         "fresh QUERY send suppressed before terminal poll")
+                expect(src("SELECT count(*) FROM nd_remote_result;"), "0")
+            settled = "SELECT receipt_id,state,result FROM nd_remote_result WHERE operation_id=:'id';"
+            wait_for(lambda: src(settled, id=operation.decode()),
+                     lambda value: value == f"{receipts[0]}|SUCCEEDED|credited:7",
+                     "handed-off QUERY settles while every new send claim still fails")
+            expect(src("""
+                SELECT query_dispatch->>'attempts',query_dispatch->>'receiptId',command_trace_id
+                FROM nd_result_target WHERE message_id='command-dispatch';
+            """), f"1|{receipts[0]}|{trace_id}")
+            expect(src("SELECT query_dispatch IS NULL,command_trace_id FROM nd_result_target "
+                       "WHERE message_id='fresh-send' FOR UPDATE;"), f"t|{fresh_trace}")
+            expect(src("SELECT count(*) FROM leaked_send;"), "0")
+            expect([json.loads(raw) for raw in wires], [command])
+            expect(json.loads(lookups[-1]), command)
+            expect(dst("SELECT balance,applies FROM ledger;"), "7|1")
+            terminal_log, = [row for row in attempt_logs(worker) if row[:2] == ("lookup", "TERMINAL_RESPONSE")]
+            expect(terminal_log[3], trace_id)
+            assert terminal_log[4] != original_log[4], "terminal lookup reused the send span"
+
+            src("DROP TRIGGER suppress_fresh_send ON nd_result_target;")
+            wait_for(lambda: src(settled, id=fresh_op.decode()), lambda value: value.endswith("|SUCCEEDED|credited:7"),
+                     "same QUERY worker resumes fresh delivery after fault removal")
+            expect(worker.poll(), None)
+            expect([json.loads(raw) for raw in wires], [command, fresh])
+            expect(src(settled, id=fresh_op.decode()), f"{receipts[1]}|SUCCEEDED|credited:7")
+            expect(len(set(receipts)), 2)
+            expect(src("SELECT count(*) FROM nd_remote_result;"), "2")
+            expect(src("SELECT count(*) FROM leaked_send;"), "0")
+            expect(dst("SELECT balance,applies FROM ledger;"), "14|2")
+            expect([row[3] for row in attempt_logs(worker) if row[0] == "attempt"], [fresh_trace])
+            print("DC-05/DC-39 QUERY fairness PASS: failed sends do not starve terminal polls; same worker resumes once")
+            return
         if integrity:
             release.set()
             wait_for(lambda: src("SELECT query_dispatch->>'state' FROM nd_result_target;"),
@@ -1149,6 +1221,7 @@ if __name__ == "__main__":
     verify_dispatch(executable)
     verify_dispatch(executable, claim_fault=True)
     verify_dispatch(executable, claim_fault="skip")
+    verify_dispatch(executable, fairness=True)
     verify_dispatch(executable, settle_wait="skip")
     verify_dispatch(executable, migrate=True)
     verify_dispatch(executable, migrate=True, routed=True)

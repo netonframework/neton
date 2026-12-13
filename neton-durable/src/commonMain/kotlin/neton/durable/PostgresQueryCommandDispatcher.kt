@@ -41,21 +41,56 @@ class PostgresQueryCommandDispatcher(private val db: DbContext, private val scop
             limitDurableWaits()
             fetchAll("SELECT query_dispatch,command_trace_id,command_parent_span_id FROM nd_result_target LIMIT 0")
         }
-        var backoff = 50L
+        // Keep one in-flight operation. A failed send transaction must not suppress
+        // reconciliation of already handed-off commands (or reset its backoff).
+        val sends = DispatchLane(onWorkerFailure)
+        val polls = DispatchLane(onWorkerFailure)
+        var storageBackoff = 50L
         while (true) {
             try {
-                val sent = dispatch(onWorkerFailure)
-                val polled = pollResult(onWorkerFailure)
+                val sent = sends.attempt { dispatch(onWorkerFailure) }
+                val polled = lookupTargets != null && polls.attempt { pollResult(onWorkerFailure) }
                 if (!sent && !polled) delay(100)
-                backoff = 50
+                storageBackoff = 50
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: OutboxWriterUnavailable) {
                 delay(250)
-            } catch (failure: Exception) {
-                reportWorkerFailure(if (failure is DurableStoragePaused) onStoragePaused else onWorkerFailure)
-                delay(workerRecoveryDelay(backoff))
+            } catch (_: DurableStoragePaused) {
+                currentCoroutineContext().ensureActive()
+                reportWorkerFailure(onStoragePaused)
+                delay(workerRecoveryDelay(storageBackoff))
+                storageBackoff = (storageBackoff * 2).coerceAtMost(5_000)
+            }
+        }
+    }
+
+    private class DispatchLane(private val onFailure: () -> Unit) {
+        private var backoff = 50L
+        private var failedAt: kotlin.time.TimeMark? = null
+        private var retryMillis = 0L
+
+        suspend fun attempt(work: suspend () -> Boolean): Boolean {
+            currentCoroutineContext().ensureActive()
+            if (failedAt?.let { it.elapsedNow().inWholeMilliseconds < retryMillis } == true) return false
+            return try {
+                val progressed = work()
+                failedAt = null
+                backoff = 50
+                progressed
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (closed: OutboxWriterUnavailable) {
+                throw closed
+            } catch (paused: DurableStoragePaused) {
+                throw paused
+            } catch (_: Exception) {
+                currentCoroutineContext().ensureActive()
+                reportWorkerFailure(onFailure)
+                failedAt = TimeSource.Monotonic.markNow()
+                retryMillis = workerRecoveryDelay(backoff)
                 backoff = (backoff * 2).coerceAtMost(5_000)
+                false
             }
         }
     }
