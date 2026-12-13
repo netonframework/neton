@@ -20,6 +20,10 @@ internal object CheckoutForwardTimers {
                 CASE WHEN t.state='LEASED' THEN to_jsonb(t) || jsonb_build_object(
                     'state','SCHEDULED','token',NULL,'lease_until',NULL,'version',t.version+1)
                 ELSE to_jsonb(t) END ORDER BY t.slot,t.incarnation,t.generation), '[]')::text AS data,
+                COALESCE(jsonb_agg(
+                    CASE WHEN t.state IN ('SCHEDULED','LEASED') THEN to_jsonb(t) || jsonb_build_object(
+                        'state','CANCELLED','token',NULL,'lease_until',NULL,'version',t.version+1)
+                    ELSE to_jsonb(t) END), '[]')::text AS retired,
                 count(*) FILTER (WHERE t.state IN ('SCHEDULED','LEASED')) AS active
             FROM nd_timer t WHERE $scope
         """.trimIndent(), key).single()
@@ -27,6 +31,10 @@ internal object CheckoutForwardTimers {
             UPDATE nd_timer t SET state='CANCELLED',token=NULL,lease_until=NULL,version=t.version+1
             WHERE $scope AND t.state IN ('SCHEDULED','LEASED')
         """.trimIndent(), key) == rows.long("active"))
+        // The transfer requeues leases, but the source must retain exactly the cancelled history.
+        db.execute("SET CONSTRAINTS ALL IMMEDIATE")
+        CheckoutSnapshotRows.TIMER_OWNERS.verify(db, saga, owners)
+        CheckoutSnapshotRows.TIMERS.verify(db, saga, rows.string("retired"))
         return Snapshot(owners, rows.string("data"))
     }
 

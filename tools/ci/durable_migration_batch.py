@@ -167,6 +167,9 @@ def run(binary):
             "UPDATE nd_migration_batch SET receipt_id=gen_random_uuid() WHERE batch_id='second'",
             "UPDATE nd_migration_mapping SET external_idempotency_key='changed' WHERE batch_id='second'",
             "UPDATE nd_migration_batch_payload SET size_bytes=size_bytes+1 WHERE batch_id='second'",
+            "DELETE FROM nd_payload_ref WHERE object_key IN (SELECT object_key FROM nd_migration_batch_payload WHERE batch_id='second')",
+            "UPDATE nd_payload SET digest=repeat('0',64) WHERE object_key IN (SELECT object_key FROM nd_migration_batch_payload WHERE batch_id='second')",
+            "UPDATE nd_payload SET retain_until=retain_until-interval '1 second' WHERE object_key IN (SELECT object_key FROM nd_migration_batch_payload WHERE batch_id='second')",
             "UPDATE nd_migration_control SET controller_until=controller_until+interval '1 hour'",
         ):
             reject_deferred_change(sql, call, "batch", second, change)

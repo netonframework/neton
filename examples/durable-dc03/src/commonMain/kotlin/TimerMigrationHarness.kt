@@ -90,6 +90,23 @@ internal suspend fun verifyTimerMigration(source: DbContext, target: DbContext) 
         "routed-proof-http" -> routedTimerProofHttp(plan, from)
         "routed-write-http" -> routedTimerWriteHttp(target, plan)
         "caught-owner-input" -> verifyCaughtOwnerInput(source, sourceTimers)
+        "reject-checkpoint-owner", "reject-checkpoint-timer" -> {
+            val saga = "a".repeat(32)
+            val table = if (getEnv("DC03_TIMER_STEP") == "reject-checkpoint-owner") "nd_timer_owner" else "nd_timer"
+            val failure = runCatching {
+                source.transaction {
+                    val key = mapOf("slot" to "$saga:reserve")
+                    execute("INSERT INTO nd_timer_owner(scope,slot,generation) VALUES('checkout-reconcile',:slot,1)", key)
+                    execute("""
+                        INSERT INTO nd_timer(scope,slot,incarnation,generation,due_ms,state,token,lease_until)
+                        SELECT scope,slot,incarnation,generation,0,'LEASED',gen_random_uuid(),clock_timestamp()
+                        FROM nd_timer_owner WHERE scope='checkout-reconcile' AND slot=:slot
+                    """.trimIndent(), key)
+                    CheckoutForwardTimers.capture(this, saga)
+                }
+            }.exceptionOrNull()
+            check(failure is IllegalStateException && failure.message == "Checkout relation changed during activation: $table")
+        }
         "reject-reserve" -> {
             val failure = runCatching { to.reserve(plan) }.exceptionOrNull()
             check(failure is IllegalStateException && failure.message == "Timer reservation evidence changed")

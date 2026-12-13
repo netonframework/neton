@@ -468,6 +468,12 @@ def run(binary):
             subprocess.run(entry, env=dict(env, DC03_TIMER_STEP=stage), check=True, timeout=timeout)
 
         step("caught-owner-input")
+        reject_drift(origin, step, "checkpoint-owner", "AFTER UPDATE",
+                     "UPDATE nd_timer_owner SET generation=generation+1 WHERE scope=NEW.scope AND slot=NEW.slot",
+                     "nd_timer", deferred=True)
+        reject_drift(origin, step, "checkpoint-timer", "AFTER UPDATE",
+                     "IF OLD.state='LEASED' THEN UPDATE nd_timer SET due_ms=due_ms+1 "
+                     "WHERE scope=NEW.scope AND slot=NEW.slot; END IF", "nd_timer", deferred=True)
         expect(origin("""
             SELECT (SELECT count(*) FROM fixture_timer_effect),
                    (SELECT count(*) FROM nd_timer_owner), (SELECT count(*) FROM nd_timer);
@@ -553,6 +559,9 @@ def run(binary):
         reject_drift(destination, step, "activate", "AFTER UPDATE", EXTRA_DECISION)
         reject_drift(destination, step, "activate", "AFTER UPDATE", EXTRA_DECISION, deferred=True)
         reject_drift(destination, step, "activate", "AFTER UPDATE", alter_pending, deferred=True)
+        reject_drift(destination, step, "activate", "AFTER UPDATE",
+                     "UPDATE nd_timer_owner SET generation=generation+1 WHERE scope=NEW.scope AND slot='pending'",
+                     deferred=True)
         reject_late_quarantine(destination, step, "activate")
         print("Timer cutover rollback PASS: reservation, lease release, history and receipt drift rejected")
         with ExitStack() as controllers:

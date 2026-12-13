@@ -395,6 +395,39 @@ def run(binary, grouped_outbox=None, *, mixed=False, grouped_pool=None, onward=N
         seal_op = "seal" if grouped_outbox is None else "seal-grouped"
         expect(command(seal_op, target_controller), refused)
         expect(command("retire", source_controller), refused)
+        faults = [
+            "UPDATE nd_payload SET retain_until=retain_until+interval '1 second' WHERE object_key=v_key;",
+            "DELETE FROM nd_payload_ref WHERE object_key=v_key;",
+        ]
+        for fault in faults:
+            dest(f"""
+                CREATE FUNCTION fixture_checkpoint_fault() RETURNS trigger LANGUAGE plpgsql AS $$
+                DECLARE v_key uuid;
+                BEGIN
+                    SELECT p.object_key INTO STRICT v_key FROM nd_migration_batch_payload p
+                    JOIN nd_migration_batch b USING(resource_id,migration_id,batch_id)
+                    WHERE b.manifest_version=NEW.manifest_version;
+                    {fault}
+                    IF NOT FOUND THEN RAISE EXCEPTION 'missing checkpoint payload'; END IF;
+                    RETURN NEW;
+                END $$;
+                CREATE CONSTRAINT TRIGGER fixture_checkpoint_fault AFTER UPDATE ON nd_migration_control
+                    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.cursor_pos>OLD.cursor_pos)
+                    EXECUTE FUNCTION fixture_checkpoint_fault();
+            """)
+            expect(command("copy", second), refused)
+            dest("DROP TRIGGER fixture_checkpoint_fault ON nd_migration_control; DROP FUNCTION fixture_checkpoint_fault();")
+            expect(dest("""
+                SELECT cursor_pos,manifest_version,(SELECT count(*) FROM nd_migration_batch),
+                    (SELECT count(*) FROM nd_migration_batch_payload),(SELECT count(*) FROM fixture_frozen_copy)
+                FROM nd_migration_control;
+            """), "1|1|1|1|1")
+            orphan = dest("SELECT object_key FROM nd_payload WHERE state='UPLOADING' AND object_key<>:'failed';", failed=failed)
+            expect(attempt(orphan), "UPLOADING|SETTLED|f|t|t|0")
+            expire_attempt(orphan)
+            expect(ok("frozen-versions/cleanup"), "1")
+            expect(target.call("exists", orphan), "missing")
+            expect(attempt(winner), "STAGED|SETTLED|f|f|f|1")
         r2 = json.loads(ok("frozen-versions/copy", json.dumps(second)))
         copied = [(first, direct_key, direct_text, direct_version, r1),
                   (second, broker_key, multipart_text, broker_version, r2)]
@@ -406,8 +439,9 @@ def run(binary, grouped_outbox=None, *, mixed=False, grouped_pool=None, onward=N
             copied.append((third, managed_key, managed_text, None, r3))
         known_gets = [(urlsplit(path).path.rsplit("/", 1)[1], parse_qs(urlsplit(path).query).get("versionId"))
                       for method, path in source_wire[before[0]:] if method == "GET"]
-        expect(known_gets, [(direct_key, [direct_version])] * 4 +
-               [(key, [version] if version is not None else None) for _, key, _, version, _ in copied])
+        expect(known_gets, [(direct_key, [direct_version])] * 5 +
+               [(broker_key, [broker_version])] * len(faults) +
+               [(key, [version] if version is not None else None) for _, key, _, version, _ in copied[1:]])
         expect(dest("""
             SELECT source_object_key,source_profile,coalesce(frozen_source_version,'<none>'),frozen_source_store
             FROM nd_migration_batch_payload ORDER BY batch_id;

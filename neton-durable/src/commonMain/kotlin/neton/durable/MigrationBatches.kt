@@ -191,6 +191,7 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
             // Catalog collectors also lock the payload row; acquire multiple keys in a stable order.
             val bindings = attempt.sortedBy { it.objectKey }
                 .map { bindPayload(query, receipt, it, retainUntilEpochMillis, targetOwner, frozen) }.sortedBy { it.slot }
+            val payloads = payloadCheckpoint(query, receipt, bindings.size, targetOwner, retainUntilEpochMillis)
             val mappings = records.map { mapSource(query, it) }
             apply(mappings.toList())
             requireDurableCommit()
@@ -202,6 +203,8 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
                 "before" to batch.cursor, "previous" to batch.expectedVersion)) != 1L) throw MigrationBatchConflict()
             execute("SET CONSTRAINTS ALL IMMEDIATE")
             verifyPage?.invoke(this)
+            if (payloads != payloadCheckpoint(query, receipt, bindings.size, targetOwner, retainUntilEpochMillis))
+                throw MigrationBatchConflict()
             checkCheckpoint(authority, batch, receipt, bindings, mappings, control)
             MigrationBatchReceipt(batch.id, receipt, batch.nextCursor, version, bindings)
         }
@@ -252,6 +255,39 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
                 row.stringOrNull("slot")?.let { MigrationPayloadBinding(it, row.string("tenant"), row.string("object_key"),
                     row.string("digest"), row.long("size_bytes")) }
             }.sortedBy { it.slot } != bindings) throw MigrationBatchConflict()
+    }
+
+    // A batch receipt is also a promise that the copied bytes are still pinned. Check both
+    // sides of the application callback, including deferred writes caused by the cursor update.
+    private suspend fun DbContext.payloadCheckpoint(query: Map<String, String>, receipt: String, count: Int,
+        owner: PendingMigrationOwner?, retention: Long?): List<String> {
+        if (count == 0) return emptyList()
+        // The original unowned profile predates the direct, multipart and V051 owner columns.
+        val rows = fetchAll("""
+            SELECT jsonb_build_array(p,d.retain_until,d.upload_token)::text AS witness
+            FROM nd_migration_batch_payload p JOIN nd_payload d USING(tenant,object_key)
+            JOIN nd_payload_ref r USING(tenant,object_key)
+            WHERE p.resource_id=:resource AND p.migration_id=:migration AND p.batch_id=:batch
+              AND r.owner=:pin AND d.digest=p.digest AND d.upload_phase='SETTLED'
+              AND (to_jsonb(d)->>'integrity_problem') IS NULL AND NOT d.cleanup_final
+              AND (to_jsonb(d)->>'multipart_owner') IS NULL AND (to_jsonb(d)->>'direct_owner') IS NULL
+              AND d.state=:state AND COALESCE((to_jsonb(d)->>'migration_owner_pending')::boolean,false)=:pending
+              AND (to_jsonb(p)->>'target_owner') IS NOT DISTINCT FROM NULLIF(:owner,'')
+              AND (to_jsonb(d)->>'migration_bound_owner') IS NOT DISTINCT FROM (to_jsonb(p)->>'target_owner')
+              AND (to_jsonb(p)->>'owner_source_resource') IS NOT DISTINCT FROM NULLIF(:source,'')
+              AND (to_jsonb(p)->>'owner_source_tenant') IS NOT DISTINCT FROM NULLIF(:source_tenant,'')
+              AND (NOT :pending OR NOT EXISTS (
+                  SELECT FROM nd_payload_ref x WHERE x.tenant=d.tenant AND x.object_key=d.object_key AND x.owner<>r.owner
+              ))
+              ${if (retention == null) "" else "AND d.retain_until>=TIMESTAMPTZ 'epoch' + CAST(CAST(:retain_ms AS bigint) || ' milliseconds' AS interval)"}
+            ORDER BY p.slot LIMIT 101
+        """.trimIndent(), query + mapOf("pin" to "neton-migration:$receipt",
+            "state" to if (owner == null) "LIVE" else "STAGED", "pending" to (owner != null),
+            "owner" to owner?.owner.orEmpty(), "source" to owner?.sourceResource.orEmpty(),
+            "source_tenant" to owner?.sourceTenant.orEmpty()) +
+            (retention?.let { mapOf("retain_ms" to it) } ?: emptyMap()))
+        if (rows.size != count) throw MigrationBatchConflict()
+        return rows.map { it.string("witness") }
     }
 
     private suspend fun DbContext.bindPayload(query: Map<String, String>, receipt: String,
