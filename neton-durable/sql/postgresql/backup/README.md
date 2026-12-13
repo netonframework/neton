@@ -8,6 +8,11 @@ without creating or reconnecting to a database. Execute
 invocation against the offline target. Do not use the quarantine script on a live primary.
 The script stops on errors, including a missing transaction, but the command-line
 flag is still required to stop on errors in the archive SQL.
+
+Keep the Inbox, Outbox and payload quarantine scripts alongside `check_restored_migration.sql`.
+Run each script by filename (`psql -f`), not through stdin: the relative include checks batch
+continuity, the final cursor and local cutover receipts before committing the restore.
+These checks cannot detect a consistent but stale snapshot or authorize a writer.
 Preparation rejects a competing restore or a conflicting writer-table lock immediately. Keep the
 target offline, investigate the conflicting access, and restart from the archive;
 do not retry the seal independently of the restore. The archive SQL itself may

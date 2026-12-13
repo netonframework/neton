@@ -417,7 +417,8 @@ DECLARE
 BEGIN
     FOREACH relation IN ARRAY ARRAY['nd_migration_control','nd_migration_cutover',
         'nd_management_command','nd_management_audit','nd_outbox_recovery_audit','nd_outbox_successor',
-        'nd_migration_batch','nd_migration_retirement','nd_migration_activation',
+        'nd_migration_batch','nd_migration_batch_payload','nd_migration_mapping',
+        'nd_migration_retirement','nd_migration_activation',
         'nd_outbox_continuation_profile','nd_outbox_continuation',
         'nd_outbox_continuation_move','nd_outbox_continuation_import','nd_submission','nd_submission_slot'] LOOP
         IF to_regclass(format('public.%I',relation)) IS NULL THEN CONTINUE; END IF;
@@ -429,6 +430,8 @@ BEGIN
     END LOOP;
 END;
 $$;
+
+\ir check_restored_migration.sql
 
 -- Keep pending envelopes and previous receipts intact for offline reconciliation.
 -- No unlock is provided: missing evidence must never lead to automatic replay.

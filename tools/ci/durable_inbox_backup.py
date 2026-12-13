@@ -241,6 +241,10 @@ def run(binary):
             "-c", "UPDATE nd_async_result_outbox SET attempts=attempts+1"],
             capture_output=True, text=True)
         assert old_claim.returncode and "Restored Inbox is quarantined" in old_claim.stderr, old_claim.stderr
+        for table in ("nd_migration_batch_payload", "nd_migration_mapping"):
+            blocked = subprocess.run(["psql", "-Xqw", "-v", "ON_ERROR_STOP=1", "-d", dst,
+                                      "-c", f"DELETE FROM public.{table} WHERE false"], capture_output=True, text=True)
+            assert blocked.returncode and "Restored Inbox is quarantined" in blocked.stderr, blocked.stderr
         print("DC-21 Inbox backup PASS: no authoritative ACK, pending business/RESULT unchanged, generation cannot roll back")
         print("DC-21/DC-39 RESULT audit backup PASS: original audit preserved but not returned as authoritative")
 

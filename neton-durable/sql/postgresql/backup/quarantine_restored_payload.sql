@@ -48,3 +48,5 @@ BEGIN
     END LOOP;
 END;
 $$;
+
+\ir check_restored_migration.sql

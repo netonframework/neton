@@ -44,7 +44,8 @@ BEGIN
         'nd_dc03_inbox','nd_async_inbox','nd_async_result_outbox',
         'nd_async_result_pool','nd_async_result_pool_member','nd_async_result_pool_charge',
         'nd_result_pool_move','nd_result_pool_move_scope','nd_result_pool_move_work','nd_result_pool_successor','nd_migration_control',
-        'nd_migration_cutover','nd_migration_batch','nd_migration_retirement','nd_migration_activation'] LOOP
+        'nd_migration_cutover','nd_migration_batch','nd_migration_batch_payload','nd_migration_mapping',
+        'nd_migration_retirement','nd_migration_activation'] LOOP
         IF to_regclass(format('public.%I',relation)) IS NULL THEN CONTINUE; END IF;
         EXECUTE format('LOCK TABLE public.%I IN ACCESS EXCLUSIVE MODE NOWAIT',relation);
         EXECUTE format('DROP TRIGGER IF EXISTS nd_restored_inbox_seal ON public.%I',relation);
@@ -54,6 +55,8 @@ BEGIN
     END LOOP;
 END;
 $$;
+
+\ir check_restored_migration.sql
 
 -- All archived rows are now locked and sealed. Reject inconsistent evidence in
 -- this same transaction; never repair a charge or synthesize a decision here.

@@ -70,6 +70,19 @@ def restore_snapshot(stack, source_uri, resource, generation, parent):
         assert damaged.returncode and reason in damaged.stderr, (reason, damaged.stderr)
         expect(restore("SELECT generation,writable FROM nd_outbox_writer;"), f"{generation - 1}|f")
         expect(restore("SELECT count(*) FROM nd_submission;"), "0")
+    for mutation, reason in (
+        ("ALTER TABLE public.nd_migration_mapping RENAME TO missing_mapping", "Incomplete restored migration schema"),
+        ("UPDATE public.nd_migration_batch SET cursor_before=-1 WHERE manifest_version=1", "Inconsistent restored migration checkpoint"),
+        ("UPDATE public.nd_migration_batch SET manifest_version=manifest_version+1", "Inconsistent restored migration checkpoint"),
+        ("UPDATE public.nd_migration_control SET cursor_pos=cursor_pos+1", "Inconsistent restored migration checkpoint"),
+        ("UPDATE public.nd_migration_control SET verified_digest=repeat('0',64) WHERE phase='ACTIVATED'",
+         "Inconsistent restored migration cutover"),
+    ):
+        damaged = subprocess.run(command + ["-c", "SET LOCAL search_path = pg_catalog, public; " + mutation,
+                                            "-f", cleanup], capture_output=True, text=True)
+        assert damaged.returncode and reason in damaged.stderr, (mutation, damaged.stderr)
+        expect(restore("SELECT generation,writable FROM nd_outbox_writer;"), f"{generation - 1}|f")
+        expect(restore("SELECT count(*) FROM nd_submission;"), "0")
     subprocess.run(command + ["-f", cleanup], check=True)
     expect(restore("""
         SELECT w.generation,w.writable,p.generation,p.physical_limit,p.continuation_reserve
@@ -92,7 +105,8 @@ def restore_snapshot(stack, source_uri, resource, generation, parent):
                     "-v", f"restored_generation={generation + 1}", "-f", hooks / "prepare_outbox_restore.sql",
                     "-f", statements, "-f", cleanup], check=True)
     expect(second("SELECT generation,writable FROM nd_outbox_writer;"), f"{generation + 1}|f")
-    for table in ("nd_outbox_continuation", "nd_outbox_continuation_import", "nd_outbox_continuation_move"):
+    for table in ("nd_outbox_continuation", "nd_outbox_continuation_import", "nd_outbox_continuation_move",
+                  "nd_migration_batch_payload", "nd_migration_mapping"):
         rows = f"SELECT to_jsonb(t) FROM {table} t ORDER BY 1;"
         expect(second(rows), restore(rows))
     print("DC-18/DC-21 archive PASS: capacity, imported profile and exact claims checked; sealed copy restored again")
@@ -111,7 +125,8 @@ def assert_restore_isolated(stack, binary, restore_uri, restore, resource, gener
     address = urlsplit(restore_uri)
     runtime = address._replace(netloc=f"{role}:{password}@{address.hostname}:{address.port}").geturl()
     for table in ("nd_outbox_writer", "nd_outbox_continuation_profile", "nd_outbox_continuation",
-                  "nd_outbox_continuation_move", "nd_outbox_continuation_import", "nd_submission"):
+                  "nd_outbox_continuation_move", "nd_outbox_continuation_import", "nd_submission",
+                  "nd_migration_batch_payload", "nd_migration_mapping"):
         expect(restore("""
             SELECT count(*) FROM pg_trigger
             WHERE tgrelid=to_regclass('public.'||:'table') AND tgname='nd_restored_outbox_quarantine'
