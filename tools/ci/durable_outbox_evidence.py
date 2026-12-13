@@ -375,6 +375,38 @@ def run_case(binary, manual_first):
         mode = "normal"
         if manual_first:
             original = send_sql("SELECT delivery_state,attempts,replay_limit,evidence_conflict FROM nd_outbox;")
+            snapshot = "SELECT row_to_json(o) FROM nd_outbox o;"
+            original_row = send_sql(snapshot)
+
+            def check_recovery_fault(event, table, body, condition=""):
+                send_sql(f"""
+                    CREATE FUNCTION recovery_fault() RETURNS trigger LANGUAGE plpgsql AS $$
+                    BEGIN {body} END $$;
+                    CREATE TRIGGER recovery_fault {event} ON {table}
+                        FOR EACH ROW {condition} EXECUTE FUNCTION recovery_fault();
+                """)
+                try:
+                    expect(request(sender, "/outbox/recover", command, token), (503, b"UNKNOWN"))
+                    expect(request(sender, "/outbox/recover-status", command, token), (404, b"UNKNOWN"))
+                    expect(send_sql(snapshot), original_row)
+                    expect(send_sql("""
+                        SELECT (SELECT count(*) FROM nd_management_command),
+                               (SELECT count(*) FROM nd_management_audit),
+                               (SELECT count(*) FROM nd_outbox_recovery_audit);
+                    """), "0|0|0")
+                finally:
+                    send_sql(f"DROP TRIGGER recovery_fault ON {table}; DROP FUNCTION recovery_fault();")
+
+            for body in (
+                "RETURN NULL;",
+                "NEW.replay_limit := NEW.replay_limit + 1; RETURN NEW;",
+                "NEW.next_attempt_at := NEW.next_attempt_at + interval '1 hour'; RETURN NEW;",
+            ):
+                check_recovery_fault("BEFORE UPDATE", "nd_outbox", body,
+                                     "WHEN (OLD.delivery_state='QUARANTINED' AND NEW.delivery_state='READY')")
+            check_recovery_fault("AFTER INSERT", "nd_management_audit",
+                                 "UPDATE nd_outbox SET payload='8' WHERE delivery_state='READY'; RETURN NEW;")
+
             send_sql("""
                 CREATE FUNCTION replace_reason() RETURNS trigger LANGUAGE plpgsql AS $$
                 BEGIN NEW.reason_code='WRONG_REASON'; RETURN NEW; END $$;

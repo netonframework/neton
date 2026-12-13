@@ -1088,6 +1088,48 @@ def run_event_dispatch(binary, mount, tablespace, pg_log, settlement=False):
         print(f"DC-18 EVENT {state} disk-full PASS: original receipt confirmed once with no duplicate effect")
 
 
+def run_event_recovery(binary, mount, tablespace, pg_log):
+    from durable_outbox_evidence import protect_commands
+
+    with ExitStack() as stack:
+        uri, sql = stack.enter_context(database("outbox"))
+        receiver_uri, ledger = stack.enter_context(database("receiver"))
+        protect_commands(sql)
+        auth = secrets.token_hex(32)
+        service, port = start(stack, binary, "outbox", uri, auth, outbox_drain=True)
+        deadline = int(sql("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint+600;"))
+        status, operation = request(port, "/outbox/submit",
+                                    json.dumps(dict(key="manual-full", payload="7", deadline=deadline)), auth)
+        expect(status, 200)
+        sql("UPDATE nd_outbox SET delivery_state='QUARANTINED',attempts=3,last_outcome='UNCONFIRMED';")
+        original = sql("SELECT to_jsonb(o) FROM nd_outbox o;")
+        message = sql("SELECT message_id FROM nd_outbox;")
+        body = json.dumps(dict(operationId=operation.decode(), commandId="manual-full", expectedAttempts=3))
+        relation, block = restrict_empty_table(sql, "nd_management_audit", mount, tablespace)
+        exhaust_write(lambda: request(port, "/outbox/recover", body, auth), service, mount / "dc18-manual",
+                      mount, pg_log, relation, block, "manual-recovery",
+                      "OUTBOX_RECOVERY_STORAGE_PAUSED reason=DISK_FULL sqlstate=53100")
+        expect(sql("SELECT to_jsonb(o) FROM nd_outbox o;"), original)
+        expect(sql("""SELECT (SELECT count(*) FROM nd_management_command),
+                             (SELECT count(*) FROM nd_management_audit),
+                             (SELECT count(*) FROM nd_outbox_recovery_audit);"""), "0|0|0")
+        expect(request(port, "/outbox/recover-status", body, auth), (404, b"UNKNOWN"))
+        stop(service)
+        _, receiver = start(stack, binary, "receiver", receiver_uri, auth)
+        _, retry = start(stack, binary, "outbox", uri, auth, receiver, outbox_drain=True)
+        decision = request(retry, "/outbox/recover", body, auth)
+        expect(decision[0], 200)
+        expect(json.loads(decision[1])["decision"], "APPLIED")
+        wait_for(lambda: sql("SELECT delivery_state FROM nd_outbox;"), lambda state: state == "HANDED_OFF",
+                 "original quarantined delivery after manual recovery")
+        for route in ("recover", "recover-status"):
+            expect(request(retry, "/outbox/" + route, body, auth), decision)
+        expect(sql("SELECT receipt_id FROM nd_outbox_recovery_history;"), json.loads(decision[1])["receiptId"])
+        expect(sql("SELECT message_id,attempts,replay_limit FROM nd_outbox;"), f"{message}|4|4")
+        expect(ledger("SELECT balance,applies FROM ledger;"), "7|1")
+        print("DC-18/DC-39 manual recovery disk-full PASS: audit rollback, original key and one handoff")
+
+
 def run_event_reconciliation(binary, mount, tablespace, pg_log):
     with ExitStack() as stack:
         uri, sql = stack.enter_context(database("outbox"))
@@ -1514,6 +1556,7 @@ def run(binary):
                 run_query_poll(binary, mount, tablespace, pg_log, dispatch_state="HANDED_OFF")
                 run_event_dispatch(binary, mount, tablespace, pg_log)
                 run_event_dispatch(binary, mount, tablespace, pg_log, settlement=True)
+                run_event_recovery(binary, mount, tablespace, pg_log)
                 run_event_reconciliation(binary, mount, tablespace, pg_log)
                 run_timer_writes(binary, mount, tablespace, pg_log)
                 run_payload_upload(binary, mount, tablespace, pg_log)

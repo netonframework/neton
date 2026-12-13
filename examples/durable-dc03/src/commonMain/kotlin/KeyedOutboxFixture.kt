@@ -491,6 +491,10 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
                         op == "recover"
                     }
                     ctx.response.text(Json.encodeToString(result))
+                } catch (_: DurableStoragePaused) {
+                    println("OUTBOX_RECOVERY_STORAGE_PAUSED reason=DISK_FULL sqlstate=53100")
+                    ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                    ctx.response.text("STORAGE_PAUSED:DISK_FULL")
                 } catch (_: CommandEvidenceUnavailable) {
                     ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
                     ctx.response.text("UNKNOWN")

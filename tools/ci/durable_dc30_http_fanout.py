@@ -80,6 +80,46 @@ def verify_group_integrity(binary):
         print("DC-30 group integrity PASS: divergent lineage blocked both claims, independent EVENT delivered")
 
 
+def verify_member_recovery(binary):
+    from durable_outbox_evidence import protect_commands
+
+    with ExitStack() as stack:
+        token = secrets.token_hex(32)
+        source, sql = stack.enter_context(database("outbox"))
+        protect_commands(sql)
+        with patch.dict(os.environ, DC03_FANOUT_THREE="1"):
+            _, port = start(stack, binary, "outbox", source, token, outbox_fanout=True)
+        deadline = int(sql("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint+600;"))
+        status, raw = request(port, "/outbox/submit-fanout",
+                              json.dumps(dict(key="recover-group", payload="7", deadline=deadline)), token)
+        expect(status, 200)
+        members = {m["targetId"]: m["operationId"] for m in json.loads(raw)["members"]}
+        expect(sorted(members), ["audit", "ledger", "warehouse"])
+        sql("""
+            UPDATE nd_outbox SET delivery_state='QUARANTINED',attempts=3,last_outcome='UNCONFIRMED';
+            CREATE TABLE missing_peer AS SELECT * FROM nd_outbox WHERE target_id='warehouse';
+            DELETE FROM nd_outbox WHERE target_id='warehouse';
+        """)
+        command = json.dumps(dict(operationId=members["ledger"], commandId="retry-ledger", expectedAttempts=3))
+        expect(request(port, "/outbox/recover", command, token), (503, b"UNKNOWN"))
+        expect(request(port, "/outbox/recover-status", command, token), (404, b"UNKNOWN"))
+        expect(sql("SELECT count(*) FROM nd_management_command;"), "0")
+        expect(sql("SELECT count(*) FROM nd_outbox WHERE delivery_state='QUARANTINED' AND replay_limit=0;"), "2")
+        sql("INSERT INTO nd_outbox SELECT * FROM missing_peer;")
+        siblings = "SELECT to_jsonb(o) FROM nd_outbox o WHERE target_id<>'ledger' ORDER BY target_id;"
+        before = sql(siblings)
+        decision = request(port, "/outbox/recover", command, token)
+        expect(decision[0], 200)
+        expect(json.loads(decision[1])["decision"], "APPLIED")
+        expect(request(port, "/outbox/recover", command, token), decision)
+        expect(sql(siblings), before)
+        expect(sql("SELECT operation_id,attempts,replay_limit FROM nd_outbox WHERE delivery_state='READY';"),
+               f"{members['ledger']}|3|4")
+        expect(sql("SELECT operation_id,receipt_id FROM nd_outbox_recovery_history;"),
+               f"{members['ledger']}|{json.loads(decision[1])['receiptId']}")
+        print("DC-30/DC-39 manual recovery PASS: incomplete roster rejected; only original target admitted")
+
+
 def verify_missing_member(binary):
     with ExitStack() as stack:
         token = secrets.token_hex(32)
@@ -549,6 +589,7 @@ if __name__ == "__main__":
     parser.add_argument("--native-tests", type=Path)
     args = parser.parse_args()
     verify_group_integrity(args.binary.resolve(strict=True))
+    verify_member_recovery(args.binary.resolve(strict=True))
     verify_missing_member(args.binary.resolve(strict=True))
     run(args.binary.resolve(strict=True))
     verify_prepared_cutover(args.binary.resolve(strict=True))

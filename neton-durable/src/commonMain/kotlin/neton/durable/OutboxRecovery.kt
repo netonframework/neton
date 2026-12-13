@@ -26,9 +26,12 @@ class OutboxRecovery(private val db: DbContext, private val scope: OutboxScope, 
         validateLookup(command, actor)
         if (!authorize()) throw CommandDenied()
         val digest = db.commandDigest(command)
+        var planned: ReplayPlan? = null
         return commands.executeGuarded(actor, command.commandId, digest, authorize, { gate.fenceManagementWrite() },
             verifyEvidence = { original ->
                 if (readAudit(command, actor)?.receipt != original) throw CommandEvidenceUnavailable()
+                // A later replay reads the immutable audit, not the delivery which may have advanced.
+                planned?.let { verifyReplay(command, it) }
             }) { receipt ->
             // The writer lock serializes this check. Include the new command's uncommitted reservation.
             val used = fetchAll("""
@@ -36,22 +39,56 @@ class OutboxRecovery(private val db: DbContext, private val scope: OutboxScope, 
             """.trimIndent()).single().long("used")
             if (used > MAX_OUTBOX_RECOVERY_RECEIPTS) throw OutboxAdmissionRejected()
             val args = outboxOperationKey(scope, command.operationId) + ("attempts" to command.expectedAttempts)
-            val updated = if (!lockOutboxOperation(scope, command.operationId)) 0L else execute("""
-                UPDATE nd_outbox o SET delivery_state='READY',next_attempt_at=clock_timestamp(),replay_limit=o.attempts+1
-                FROM nd_submission s WHERE o.operation_id=CAST(CAST(:id AS text) AS uuid)
-                  AND o.namespace=:namespace AND o.tenant=:tenant AND o.caller_scope=:caller
-                  AND s.operation_id=o.operation_id AND NOT s.details_compacted
-                  AND s.retention_until>extract(epoch FROM clock_timestamp())
+            val plan = if (lockOutboxOperation(scope, command.operationId)) planReplay(command) else null
+            planned = plan
+            if (plan?.eligible == true && execute("""
+                UPDATE nd_outbox o SET delivery_state='READY',
+                    next_attempt_at=CAST(CAST(:due AS text) AS timestamptz),replay_limit=o.attempts+1
+                WHERE $operation AND o.delivery_state='QUARANTINED' AND o.attempts=:attempts AND o.replay_limit=0
                   AND o.accept_until>extract(epoch FROM clock_timestamp())
-                  AND o.delivery_state='QUARANTINED' AND o.attempts=:attempts AND o.replay_limit=0
-            """.trimIndent(), args)
+            """.trimIndent(), args + ("due" to plan.due)) != 1L) throw CommandEvidenceUnavailable()
             if (execute("""
                 INSERT INTO nd_outbox_recovery_audit(receipt_id,namespace,tenant,caller_scope,operation_id,expected_attempts,reason_code)
                 VALUES (CAST(CAST(:receipt AS text) AS uuid),:namespace,:tenant,:caller,CAST(CAST(:id AS text) AS uuid),:attempts,:reason)
             """.trimIndent(), args + mapOf("receipt" to receipt, "reason" to command.reasonCode)) != 1L)
                 throw CommandEvidenceUnavailable()
-            if (updated == 1L) CommandDecision.APPLIED else CommandDecision.CONFLICT
+            if (plan?.eligible == true) CommandDecision.APPLIED else CommandDecision.CONFLICT
         }
+    }
+
+    private data class ReplayPlan(val eligible: Boolean, val due: String, val expected: String, val invocation: String?)
+
+    private val operation = """
+        o.operation_id=CAST(CAST(:id AS text) AS uuid) AND o.namespace=:namespace
+        AND o.tenant=:tenant AND o.caller_scope=:caller
+    """.trimIndent()
+
+    // Compute the intended post-image from the locked delivery, before any command or audit triggers.
+    private suspend fun DbContext.planReplay(command: OutboxRecoveryCommand): ReplayPlan {
+        val row = fetchAll("""
+            WITH instant AS MATERIALIZED (SELECT clock_timestamp() AS due), candidate AS (
+                SELECT o,s,due,NOT s.details_compacted AND s.retention_until>extract(epoch FROM due)
+                    AND o.accept_until>extract(epoch FROM due) AND o.delivery_state='QUARANTINED'
+                    AND o.attempts=:attempts AND o.replay_limit=0 AS eligible
+                FROM nd_outbox o JOIN nd_submission s USING(operation_id) CROSS JOIN instant WHERE $operation
+            )
+            SELECT eligible,due::text AS due,to_jsonb(o)->>'fanout_invocation_id' AS invocation,
+                encode(sha256(convert_to(jsonb_build_array(s,CASE WHEN eligible THEN
+                    to_jsonb(o)||jsonb_build_object('delivery_state','READY','next_attempt_at',due,
+                        'replay_limit',(o).attempts+1) ELSE to_jsonb(o) END)::text,'UTF8')),'hex') AS expected
+            FROM candidate
+        """.trimIndent(), outboxOperationKey(scope, command.operationId) + ("attempts" to command.expectedAttempts))
+            .singleOrNull() ?: throw CommandEvidenceUnavailable()
+        return ReplayPlan(row.boolean("eligible"), row.string("due"), row.string("expected"), row.stringOrNull("invocation"))
+    }
+
+    private suspend fun DbContext.verifyReplay(command: OutboxRecoveryCommand, plan: ReplayPlan) {
+        if (!intactMembership(command.operationId, plan.invocation) || fetchAll("""
+            SELECT 1 FROM nd_outbox o JOIN nd_submission s USING(operation_id)
+            WHERE $operation AND encode(sha256(convert_to(jsonb_build_array(s,o)::text,'UTF8')),'hex')=:expected
+              AND (NOT :eligible OR LEAST(o.accept_until,s.retention_until)>extract(epoch FROM clock_timestamp()))
+        """.trimIndent(), outboxOperationKey(scope, command.operationId) +
+            mapOf("expected" to plan.expected, "eligible" to plan.eligible)).size != 1) throw CommandEvidenceUnavailable()
     }
 
     /** Read the original receipt of this exact command on the bound writer, without admitting a retry. */
