@@ -774,6 +774,45 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                 expect(len(wires), 1)
                 receiver_sql("DROP TRIGGER zz_damage_result_audit ON nd_async_result_outbox;")
             print("DC-18/DC-39 RESULT audit PASS: missing or substituted audit rolls back confirmation and pool release")
+            lineage = "SELECT receiver_trace_id,receiver_parent_span_id FROM nd_async_inbox;"
+            before = receiver_sql(lineage)
+            root, parent = before.split("|")
+            expect(root, original_trace_id)
+            assert len(parent) == 16
+            hold_proof.set()
+            with ThreadPoolExecutor(1) as executor:
+                stale = executor.submit(reconcile)
+                try:
+                    expect(proof_waiting.wait(4), True)
+                    receiver_sql("""
+                        UPDATE nd_async_inbox SET receiver_parent_span_id=
+                            CASE WHEN receiver_parent_span_id=repeat('a',16) THEN repeat('b',16) ELSE repeat('a',16) END;
+                    """)
+                finally:
+                    hold_proof.clear()
+                    release_proof.set()
+                expect(stale.result(timeout=5), (409, b"UNRESOLVED"))
+            proof_waiting.clear()
+            release_proof.clear()
+            expect(receiver_sql(snapshot), "PENDING|1|t|t|t")
+            expect(receiver_sql(charges), receipt)
+            receiver_sql("UPDATE nd_async_inbox SET receiver_parent_span_id=:'parent';", parent=parent)
+            receiver_sql("""
+                CREATE FUNCTION clear_result_trace() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    UPDATE nd_async_inbox SET receiver_trace_id=NULL,receiver_parent_span_id=NULL
+                        WHERE receipt_id=NEW.receipt_id;
+                    RETURN NEW;
+                END $$;
+                CREATE TRIGGER clear_result_trace AFTER UPDATE OF recovery_audit ON nd_async_result_outbox
+                    FOR EACH ROW EXECUTE FUNCTION clear_result_trace();
+            """)
+            expect(reconcile(), (503, b"UNKNOWN"))
+            expect(receiver_sql(lineage), before)
+            expect(receiver_sql(snapshot), "PENDING|1|t|t|t")
+            expect(receiver_sql(charges), receipt)
+            receiver_sql("DROP TRIGGER clear_result_trace ON nd_async_result_outbox;")
+            print("N12-05/DC-39 RESULT proof PASS: stale lineage rejected, post-update loss rolls back charge and audit")
             if late_proof == "leased":
                 hold_proof.set()
                 with ThreadPoolExecutor(1) as executor:

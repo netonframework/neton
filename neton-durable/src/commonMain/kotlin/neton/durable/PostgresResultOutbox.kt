@@ -317,6 +317,13 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
         if (initial.stringOrNull("recovery_audit") != null) return initial.replay()
         if (!initial.candidate()) return null
         val original = initial.readStoredResult(bound = true) ?: return null
+        fun Row.sameDelivery(): Boolean =
+            string("wire") == initial.string("wire") && long("send_until") == initial.long("send_until") &&
+                stringOrNull("bound_operation") == initial.stringOrNull("bound_operation") &&
+                longOrNull("bound_deadline") == initial.longOrNull("bound_deadline") &&
+                stringOrNull("receiver_trace_id") == initial.stringOrNull("receiver_trace_id") &&
+                stringOrNull("receiver_parent_span_id") == initial.stringOrNull("receiver_parent_span_id") &&
+                readStoredResult(true) == original
         val proof = SenderResultProofRequest(original.operationId, original.receipt.identity, command.receiptId)
         val evidence = withTimeoutOrNull(5_000) { readTrusted(proof) }
         requireAccess()
@@ -326,8 +333,7 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
             requireAccess()
             if (row == null) return@inboxTransaction null
             if (row.stringOrNull("recovery_audit") != null) return@inboxTransaction row.replay()
-            if (!row.candidate() || row.string("wire") != initial.string("wire") || row.readStoredResult(true) != original)
-                return@inboxTransaction null
+            if (!row.candidate() || !row.sameDelivery()) return@inboxTransaction null
             val clock = fetchAll("""
                 SELECT gen_random_uuid()::text AS id,
                     floor(extract(epoch FROM clock_timestamp())*1000)::bigint AS millis
@@ -343,8 +349,7 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
             if (changed != 1L) throw InboxUnavailable()
             // Audit and pool release must describe the same decision even after trigger execution.
             val saved = recoveryRow(command.receiptId, lock = false) ?: throw InboxUnavailable()
-            if (saved.checkedAudit() != audit || saved.string("wire") != row.string("wire") ||
-                saved.long("send_until") != row.long("send_until")) throw InboxUnavailable()
+            if (saved.checkedAudit() != audit || !saved.sameDelivery()) throw InboxUnavailable()
             requireAccess()
             audit
         }
@@ -352,14 +357,20 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
         return result
     }
 
+    // Only lock the canonical receipt during settlement, never across the external proof read.
     private suspend fun DbContext.recoveryRow(receiptId: String, lock: Boolean): Row? = fetchAll("""
         SELECT q.receipt_id::text AS id,q.state,q.attempts,q.last_failure,q.wire,q.send_until,q.recovery_audit::text AS recovery_audit,
             i.message_id,i.invocation_id,i.digest,i.result,i.rejection,
+            to_jsonb(i)->>'receiver_trace_id' AS receiver_trace_id,
+            to_jsonb(i)->>'receiver_parent_span_id' AS receiver_parent_span_id,
             to_jsonb(i)->>'result_operation_id' AS bound_operation,
             CAST(to_jsonb(i)->>'result_send_until' AS bigint) AS bound_deadline
-        FROM nd_async_result_outbox q LEFT JOIN nd_async_inbox i ON i.receipt_id=q.receipt_id
-          AND i.namespace=q.namespace AND i.tenant=q.tenant AND i.source_id=q.source_id AND i.target_id=q.target_id
-          AND i.canonical_message_id IS NULL
+        FROM nd_async_result_outbox q LEFT JOIN LATERAL (
+            SELECT * FROM nd_async_inbox r WHERE r.receipt_id=q.receipt_id
+              AND r.namespace=q.namespace AND r.tenant=q.tenant AND r.source_id=q.source_id AND r.target_id=q.target_id
+              AND r.canonical_message_id IS NULL
+            ${if (lock) "FOR SHARE OF r" else ""}
+        ) i ON true
         WHERE q.namespace=:ns AND q.tenant=:tenant AND q.source_id=:src AND q.target_id=:dst
           AND q.receipt_id=CAST(:id AS uuid)
         ${if (lock) "FOR UPDATE OF q" else ""}
