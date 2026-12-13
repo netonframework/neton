@@ -184,7 +184,7 @@ class DurableCommands(private val db: DbContext, private val scope: String) {
                     if (!timerRestoreAvailable()) throw CommandEvidenceUnavailable()
                     if (localHistory) requireLocalCommandHistory(scope)
                     // Transaction decorators verify the requested result before commit.
-                    find(key, digest)?.let(project).also { if (localHistory) requireLocalCommandHistory(scope) }
+                    find(key, digest, verifyLocalHistory = localHistory)?.let(project)
                 }
             } catch (failure: Exception) {
                 if (failure.isPostgresLockUnavailable()) throw CommandEvidenceUnavailable()
@@ -224,7 +224,8 @@ class DurableCommands(private val db: DbContext, private val scope: String) {
         throw failure
     }
 
-    private suspend fun DbContext.find(key: Map<String, String>, digest: String?): CommandAudit? = managementSql {
+    private suspend fun DbContext.find(key: Map<String, String>, digest: String?,
+        verifyLocalHistory: Boolean = false): CommandAudit? = managementSql {
         // An inner join would turn a damaged decision into a missing command.
         val row = fetchAll("""
             SELECT c.digest,c.receipt_id::text AS receipt,c.outcome,a.outcome AS audited,
@@ -232,7 +233,11 @@ class DurableCommands(private val db: DbContext, private val scope: String) {
                     to_char(a.decided_at AT TIME ZONE 'UTC',$auditFormat) END AS decided
             FROM nd_management_command c LEFT JOIN nd_management_audit a USING (receipt_id)
             WHERE $where
-        """.trimIndent(), key).singleOrNull() ?: return@managementSql null
+        """.trimIndent(), key).singleOrNull()
+        // The audit read may have waited across retirement. Even a digest conflict
+        // would disclose a decision from a history this writer no longer owns.
+        if (verifyLocalHistory) requireLocalCommandHistory(scope)
+        if (row == null) return@managementSql null
         val outcome = row.stringOrNull("outcome") ?: throw CommandEvidenceUnavailable()
         if (row.stringOrNull("audited") != outcome) throw CommandEvidenceUnavailable()
         val decided = row.stringOrNull("decided") ?: throw CommandEvidenceUnavailable()

@@ -200,6 +200,12 @@ private suspend fun DbContext.verifyRecoveryHistory(key: Map<String, String>, or
 
 // V014 has no receipt-to-Saga foreign key. Match the original compact Kotlin wire,
 // not jsonb::text or the newest archive in this scope. Redaction advances revision exactly once.
+internal fun archiveCommandDigestSql(quotedCommand: String) = """
+    encode(sha256(convert_to('{"sagaId":"' || replace(s.saga_id::text,'-','') ||
+        '","commandId":' || ($quotedCommand) || ',"expectedRevision":' ||
+        (s.revision-1)::text || '}', 'UTF8')),'hex')
+""".trimIndent()
+
 internal suspend fun DbContext.verifyArchiveAudit(scope: SagaStartScope, domain: String, commandId: String, digest: String) {
     val row = fetchAll("""
         SELECT replace(b.saga_id::text,'-','') AS id,s.revision
@@ -207,9 +213,7 @@ internal suspend fun DbContext.verifyArchiveAudit(scope: SagaStartScope, domain:
         JOIN ns_serial_saga_retention r USING(saga_id)
         WHERE b.namespace=:ns AND b.tenant=:tenant AND b.caller_scope=:caller
           AND r.archived_at IS NOT NULL AND s.revision>0
-          AND encode(sha256(convert_to('{"sagaId":"' || replace(b.saga_id::text,'-','') ||
-              '","commandId":' || CAST(:quoted AS text) || ',"expectedRevision":' ||
-              (s.revision-1)::text || '}', 'UTF8')),'hex')=:digest
+          AND ${archiveCommandDigestSql("CAST(:quoted AS text)")}=:digest
         LIMIT 2
     """.trimIndent(), scope.serialArgs + mapOf("quoted" to Json.encodeToString(commandId), "digest" to digest))
         .singleOrNull() ?: throw SerialSagaWriterFenced()

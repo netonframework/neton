@@ -131,6 +131,23 @@ final enum class neton.database.migration/MigrationCommand : kotlin/Enum<neton.d
     final fun values(): kotlin/Array<neton.database.migration/MigrationCommand> // neton.database.migration/MigrationCommand.values|values#static(){}[0]
 }
 
+final enum class neton.database.migration/MigrationError : kotlin/Enum<neton.database.migration/MigrationError> { // neton.database.migration/MigrationError|null[0]
+    enum entry CHECKSUM_MISMATCH // neton.database.migration/MigrationError.CHECKSUM_MISMATCH|null[0]
+    enum entry HISTORY_MISSING // neton.database.migration/MigrationError.HISTORY_MISSING|null[0]
+    enum entry MIGRATION_FAILED // neton.database.migration/MigrationError.MIGRATION_FAILED|null[0]
+    enum entry MIGRATION_LOCK_LOST // neton.database.migration/MigrationError.MIGRATION_LOCK_LOST|null[0]
+    enum entry MIGRATION_LOCK_TIMEOUT // neton.database.migration/MigrationError.MIGRATION_LOCK_TIMEOUT|null[0]
+    enum entry PREVIOUS_FAILURE // neton.database.migration/MigrationError.PREVIOUS_FAILURE|null[0]
+    enum entry SCRIPT_FAILED // neton.database.migration/MigrationError.SCRIPT_FAILED|null[0]
+    enum entry SCRIPT_MISSING // neton.database.migration/MigrationError.SCRIPT_MISSING|null[0]
+
+    final val entries // neton.database.migration/MigrationError.entries|#static{}entries[0]
+        final fun <get-entries>(): kotlin.enums/EnumEntries<neton.database.migration/MigrationError> // neton.database.migration/MigrationError.entries.<get-entries>|<get-entries>#static(){}[0]
+
+    final fun valueOf(kotlin/String): neton.database.migration/MigrationError // neton.database.migration/MigrationError.valueOf|valueOf#static(kotlin.String){}[0]
+    final fun values(): kotlin/Array<neton.database.migration/MigrationError> // neton.database.migration/MigrationError.values|values#static(){}[0]
+}
+
 abstract fun interface <#A: kotlin/Any> neton.database.api/EntityMapper { // neton.database.api/EntityMapper|null[0]
     abstract fun map(neton.database.api/Row): #A // neton.database.api/EntityMapper.map|map(neton.database.api.Row){}[0]
 }
@@ -1711,15 +1728,20 @@ final class neton.database.dsl/TableMeta { // neton.database.dsl/TableMeta|null[
 
 final class neton.database.migration/MigrationConfig { // neton.database.migration/MigrationConfig|null[0]
     constructor <init>(neton.core.module/MigrationDialect, kotlin/String = ...) // neton.database.migration/MigrationConfig.<init>|<init>(neton.core.module.MigrationDialect;kotlin.String){}[0]
+    constructor <init>(neton.core.module/MigrationDialect, kotlin/String = ..., kotlin/Int = ...) // neton.database.migration/MigrationConfig.<init>|<init>(neton.core.module.MigrationDialect;kotlin.String;kotlin.Int){}[0]
 
     final val dialect // neton.database.migration/MigrationConfig.dialect|{}dialect[0]
         final fun <get-dialect>(): neton.core.module/MigrationDialect // neton.database.migration/MigrationConfig.dialect.<get-dialect>|<get-dialect>(){}[0]
     final val historyTable // neton.database.migration/MigrationConfig.historyTable|{}historyTable[0]
         final fun <get-historyTable>(): kotlin/String // neton.database.migration/MigrationConfig.historyTable.<get-historyTable>|<get-historyTable>(){}[0]
+    final val lockTimeoutSeconds // neton.database.migration/MigrationConfig.lockTimeoutSeconds|{}lockTimeoutSeconds[0]
+        final fun <get-lockTimeoutSeconds>(): kotlin/Int // neton.database.migration/MigrationConfig.lockTimeoutSeconds.<get-lockTimeoutSeconds>|<get-lockTimeoutSeconds>(){}[0]
 
     final fun component1(): neton.core.module/MigrationDialect // neton.database.migration/MigrationConfig.component1|component1(){}[0]
     final fun component2(): kotlin/String // neton.database.migration/MigrationConfig.component2|component2(){}[0]
+    final fun component3(): kotlin/Int // neton.database.migration/MigrationConfig.component3|component3(){}[0]
     final fun copy(neton.core.module/MigrationDialect = ..., kotlin/String = ...): neton.database.migration/MigrationConfig // neton.database.migration/MigrationConfig.copy|copy(neton.core.module.MigrationDialect;kotlin.String){}[0]
+    final fun copy(neton.core.module/MigrationDialect = ..., kotlin/String = ..., kotlin/Int = ...): neton.database.migration/MigrationConfig // neton.database.migration/MigrationConfig.copy|copy(neton.core.module.MigrationDialect;kotlin.String;kotlin.Int){}[0]
     final fun equals(kotlin/Any?): kotlin/Boolean // neton.database.migration/MigrationConfig.equals|equals(kotlin.Any?){}[0]
     final fun hashCode(): kotlin/Int // neton.database.migration/MigrationConfig.hashCode|hashCode(){}[0]
     final fun toString(): kotlin/String // neton.database.migration/MigrationConfig.toString|toString(){}[0]
@@ -1733,7 +1755,27 @@ final class neton.database.migration/MigrationConfig { // neton.database.migrati
 final class neton.database.migration/MigrationEngine { // neton.database.migration/MigrationEngine|null[0]
     constructor <init>(neton.database.api/DbContext, neton.database.migration/MigrationConfig) // neton.database.migration/MigrationEngine.<init>|<init>(neton.database.api.DbContext;neton.database.migration.MigrationConfig){}[0]
 
+    final suspend fun plan(kotlin.collections/List<neton.core.module/MigrationSource>): neton.database.migration/MigrationPlan // neton.database.migration/MigrationEngine.plan|plan(kotlin.collections.List<neton.core.module.MigrationSource>){}[0]
     final suspend fun run(neton.database.migration/MigrationCommand, kotlin.collections/List<neton.core.module/MigrationSource>): neton.database.migration/MigrationResult // neton.database.migration/MigrationEngine.run|run(neton.database.migration.MigrationCommand;kotlin.collections.List<neton.core.module.MigrationSource>){}[0]
+}
+
+final class neton.database.migration/MigrationPlan { // neton.database.migration/MigrationPlan|null[0]
+    constructor <init>(neton.database.migration/MigrationResult.Status, kotlin.collections/List<neton.database.migration/MigrationResult.ScriptView>, neton.database.migration/MigrationResult.Aborted?) // neton.database.migration/MigrationPlan.<init>|<init>(neton.database.migration.MigrationResult.Status;kotlin.collections.List<neton.database.migration.MigrationResult.ScriptView>;neton.database.migration.MigrationResult.Aborted?){}[0]
+
+    final val blocker // neton.database.migration/MigrationPlan.blocker|{}blocker[0]
+        final fun <get-blocker>(): neton.database.migration/MigrationResult.Aborted? // neton.database.migration/MigrationPlan.blocker.<get-blocker>|<get-blocker>(){}[0]
+    final val pending // neton.database.migration/MigrationPlan.pending|{}pending[0]
+        final fun <get-pending>(): kotlin.collections/List<neton.database.migration/MigrationResult.ScriptView> // neton.database.migration/MigrationPlan.pending.<get-pending>|<get-pending>(){}[0]
+    final val status // neton.database.migration/MigrationPlan.status|{}status[0]
+        final fun <get-status>(): neton.database.migration/MigrationResult.Status // neton.database.migration/MigrationPlan.status.<get-status>|<get-status>(){}[0]
+
+    final fun component1(): neton.database.migration/MigrationResult.Status // neton.database.migration/MigrationPlan.component1|component1(){}[0]
+    final fun component2(): kotlin.collections/List<neton.database.migration/MigrationResult.ScriptView> // neton.database.migration/MigrationPlan.component2|component2(){}[0]
+    final fun component3(): neton.database.migration/MigrationResult.Aborted? // neton.database.migration/MigrationPlan.component3|component3(){}[0]
+    final fun copy(neton.database.migration/MigrationResult.Status = ..., kotlin.collections/List<neton.database.migration/MigrationResult.ScriptView> = ..., neton.database.migration/MigrationResult.Aborted? = ...): neton.database.migration/MigrationPlan // neton.database.migration/MigrationPlan.copy|copy(neton.database.migration.MigrationResult.Status;kotlin.collections.List<neton.database.migration.MigrationResult.ScriptView>;neton.database.migration.MigrationResult.Aborted?){}[0]
+    final fun equals(kotlin/Any?): kotlin/Boolean // neton.database.migration/MigrationPlan.equals|equals(kotlin.Any?){}[0]
+    final fun hashCode(): kotlin/Int // neton.database.migration/MigrationPlan.hashCode|hashCode(){}[0]
+    final fun toString(): kotlin/String // neton.database.migration/MigrationPlan.toString|toString(){}[0]
 }
 
 final class neton.database.sql/BuiltSql { // neton.database.sql/BuiltSql|null[0]
@@ -1847,15 +1889,23 @@ sealed class neton.database.migration/MigrationResult { // neton.database.migrat
 
     final class Aborted : neton.database.migration/MigrationResult { // neton.database.migration/MigrationResult.Aborted|null[0]
         constructor <init>(kotlin/String, kotlin.collections/List<kotlin/String> = ...) // neton.database.migration/MigrationResult.Aborted.<init>|<init>(kotlin.String;kotlin.collections.List<kotlin.String>){}[0]
+        constructor <init>(kotlin/String, kotlin.collections/List<kotlin/String> = ..., neton.database.migration/MigrationError = ..., neton.database.migration/MigrationResult.Status? = ...) // neton.database.migration/MigrationResult.Aborted.<init>|<init>(kotlin.String;kotlin.collections.List<kotlin.String>;neton.database.migration.MigrationError;neton.database.migration.MigrationResult.Status?){}[0]
 
+        final val code // neton.database.migration/MigrationResult.Aborted.code|{}code[0]
+            final fun <get-code>(): neton.database.migration/MigrationError // neton.database.migration/MigrationResult.Aborted.code.<get-code>|<get-code>(){}[0]
         final val reason // neton.database.migration/MigrationResult.Aborted.reason|{}reason[0]
             final fun <get-reason>(): kotlin/String // neton.database.migration/MigrationResult.Aborted.reason.<get-reason>|<get-reason>(){}[0]
+        final val status // neton.database.migration/MigrationResult.Aborted.status|{}status[0]
+            final fun <get-status>(): neton.database.migration/MigrationResult.Status? // neton.database.migration/MigrationResult.Aborted.status.<get-status>|<get-status>(){}[0]
         final val warnings // neton.database.migration/MigrationResult.Aborted.warnings|{}warnings[0]
             final fun <get-warnings>(): kotlin.collections/List<kotlin/String> // neton.database.migration/MigrationResult.Aborted.warnings.<get-warnings>|<get-warnings>(){}[0]
 
         final fun component1(): kotlin/String // neton.database.migration/MigrationResult.Aborted.component1|component1(){}[0]
         final fun component2(): kotlin.collections/List<kotlin/String> // neton.database.migration/MigrationResult.Aborted.component2|component2(){}[0]
+        final fun component3(): neton.database.migration/MigrationError // neton.database.migration/MigrationResult.Aborted.component3|component3(){}[0]
+        final fun component4(): neton.database.migration/MigrationResult.Status? // neton.database.migration/MigrationResult.Aborted.component4|component4(){}[0]
         final fun copy(kotlin/String = ..., kotlin.collections/List<kotlin/String> = ...): neton.database.migration/MigrationResult.Aborted // neton.database.migration/MigrationResult.Aborted.copy|copy(kotlin.String;kotlin.collections.List<kotlin.String>){}[0]
+        final fun copy(kotlin/String = ..., kotlin.collections/List<kotlin/String> = ..., neton.database.migration/MigrationError = ..., neton.database.migration/MigrationResult.Status? = ...): neton.database.migration/MigrationResult.Aborted // neton.database.migration/MigrationResult.Aborted.copy|copy(kotlin.String;kotlin.collections.List<kotlin.String>;neton.database.migration.MigrationError;neton.database.migration.MigrationResult.Status?){}[0]
         final fun equals(kotlin/Any?): kotlin/Boolean // neton.database.migration/MigrationResult.Aborted.equals|equals(kotlin.Any?){}[0]
         final fun hashCode(): kotlin/Int // neton.database.migration/MigrationResult.Aborted.hashCode|hashCode(){}[0]
         final fun toString(): kotlin/String // neton.database.migration/MigrationResult.Aborted.toString|toString(){}[0]
@@ -1933,6 +1983,8 @@ sealed class neton.database.migration/MigrationResult { // neton.database.migrat
             final fun <get-historyTable>(): kotlin/String // neton.database.migration/MigrationResult.Status.historyTable.<get-historyTable>|<get-historyTable>(){}[0]
         final val mismatchCount // neton.database.migration/MigrationResult.Status.mismatchCount|{}mismatchCount[0]
             final fun <get-mismatchCount>(): kotlin/Int // neton.database.migration/MigrationResult.Status.mismatchCount.<get-mismatchCount>|<get-mismatchCount>(){}[0]
+        final val missingCount // neton.database.migration/MigrationResult.Status.missingCount|{}missingCount[0]
+            final fun <get-missingCount>(): kotlin/Int // neton.database.migration/MigrationResult.Status.missingCount.<get-missingCount>|<get-missingCount>(){}[0]
         final val pendingCount // neton.database.migration/MigrationResult.Status.pendingCount|{}pendingCount[0]
             final fun <get-pendingCount>(): kotlin/Int // neton.database.migration/MigrationResult.Status.pendingCount.<get-pendingCount>|<get-pendingCount>(){}[0]
         final val scripts // neton.database.migration/MigrationResult.Status.scripts|{}scripts[0]
@@ -1955,6 +2007,8 @@ sealed class neton.database.migration/MigrationResult { // neton.database.migrat
 
         final val applied // neton.database.migration/MigrationResult.Up.applied|{}applied[0]
             final fun <get-applied>(): kotlin.collections/List<neton.database.migration/MigrationResult.AppliedScript> // neton.database.migration/MigrationResult.Up.applied.<get-applied>|<get-applied>(){}[0]
+        final val error // neton.database.migration/MigrationResult.Up.error|{}error[0]
+            final fun <get-error>(): neton.database.migration/MigrationError? // neton.database.migration/MigrationResult.Up.error.<get-error>|<get-error>(){}[0]
         final val failedAt // neton.database.migration/MigrationResult.Up.failedAt|{}failedAt[0]
             final fun <get-failedAt>(): neton.database.migration/MigrationResult.AppliedScript? // neton.database.migration/MigrationResult.Up.failedAt.<get-failedAt>|<get-failedAt>(){}[0]
         final val historyTable // neton.database.migration/MigrationResult.Up.historyTable|{}historyTable[0]

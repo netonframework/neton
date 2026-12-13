@@ -25,6 +25,29 @@ import kotlin.test.assertTrue
  * dialect, scripts=[MigrationScript(version, desc, content, checksum)])。
  */
 class MigrationEngineContractTest {
+    @Test
+    fun legacyMigrationSignaturesPreserveLockAndFailureMetadata() {
+        val config: (MigrationDialect, String) -> MigrationConfig = ::MigrationConfig
+        val original = config(MigrationDialect.POSTGRESQL, "history")
+        assertEquals(60, original.lockTimeoutSeconds)
+        val configured = original.copy(lockTimeoutSeconds = 3)
+        val copyConfig: (MigrationDialect, String) -> MigrationConfig = configured::copy
+        assertEquals(3, copyConfig(MigrationDialect.POSTGRESQL, "other").lockTimeoutSeconds)
+        assertEquals(configured, configured.copy())
+
+        val abort: (String, List<String>) -> MigrationResult.Aborted = MigrationResult::Aborted
+        val failed = abort("failed", emptyList())
+        assertEquals(MigrationError.MIGRATION_FAILED, failed.code)
+        assertNull(failed.status)
+        val status = MigrationResult.Status("history", true, emptyList(), emptyList())
+        val typed = failed.copy(code = MigrationError.MIGRATION_LOCK_LOST, status = status)
+        val copyFailure: (String, List<String>) -> MigrationResult.Aborted = typed::copy
+        val copied = copyFailure("lost", listOf("warning"))
+        assertEquals(MigrationError.MIGRATION_LOCK_LOST, copied.code)
+        assertEquals(status, copied.status)
+        assertEquals(typed, typed.copy())
+    }
+
 
     private val config = MigrationConfig(
         dialect = MigrationDialect.POSTGRESQL,

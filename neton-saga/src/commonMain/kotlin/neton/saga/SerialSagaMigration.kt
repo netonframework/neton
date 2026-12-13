@@ -511,6 +511,7 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
             WHERE e.receipt_id IS NOT NULL OR c.outcome='APPLIED'
         """.trimIndent(), plan.scope.serialArgs)
         // Reconstruct the original Kotlin wire format, not a reordered jsonb representation.
+        val archives = mutableListOf<List<String>>()
         val requests = rows.mapNotNull { row ->
             val declared = domains[row.string("scope")]?.name
             val kind = row.stringOrNull("kind") ?: declared ?: return false
@@ -518,14 +519,41 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
             if (kind == SerialCommandKind.RECOVERY.name) listOf(row.string("digest"), row.recoveryRequest())
             else {
                 if (row.stringOrNull("evidence_id") != null) return false
+                if (kind == SerialCommandKind.ARCHIVE.name) {
+                    if (declared != kind) return false
+                    archives.add(listOf(Json.encodeToString(row.string("command_id")), row.string("digest")))
+                }
                 null
             }
         }
+        if (!completeArchives(plan, archives)) return false
         if (requests.isEmpty()) return true
         return fetchAll("""
             SELECT 1 FROM jsonb_array_elements(CAST(CAST(:requests AS text) AS jsonb)) AS r(pair)
             WHERE (pair->>0) <> encode(sha256(convert_to(pair->>1,'UTF8')),'hex') LIMIT 1
         """.trimIndent(), mapOf("requests" to Json.encodeToString(requests))).isEmpty()
+    }
+
+    // A valid redaction and a valid audit considered separately do not prove that the
+    // original command still addresses this revision. Check both directions in one query.
+    private suspend fun DbContext.completeArchives(plan: SerialSagaMigrationPlan, archives: List<List<String>>): Boolean {
+        if (!retentionInstalled()) return archives.isEmpty()
+        return fetchAll("""
+            WITH archived AS (
+                SELECT s.saga_id,s.revision,s.state FROM ($starts) b JOIN ns_serial_saga s USING(saga_id)
+                JOIN ns_serial_saga_retention r USING(saga_id) WHERE r.archived_at IS NOT NULL
+            ), decisions AS (
+                SELECT pair->>0 AS quoted,pair->>1 AS digest,n
+                FROM jsonb_array_elements(CAST(CAST(:archives AS text) AS jsonb)) WITH ORDINALITY AS x(pair,n)
+            ), matches AS (
+                SELECT s.saga_id,c.n FROM archived s JOIN decisions c
+                    ON ${archiveCommandDigestSql("c.quoted")}=c.digest
+                WHERE s.revision>0 AND s.state IN ('SUCCEEDED','COMPENSATED')
+            )
+            SELECT count(*)=count(DISTINCT saga_id) AND count(*)=count(DISTINCT n)
+                AND count(*)=(SELECT count(*) FROM archived)
+                AND count(*)=(SELECT count(*) FROM decisions) AS complete FROM matches
+        """.trimIndent(), plan.scope.serialArgs + ("archives" to Json.encodeToString(archives))).single().boolean("complete")
     }
 
     private suspend fun DbContext.snapshot(plan: SerialSagaMigrationPlan, parts: List<Part>): String {

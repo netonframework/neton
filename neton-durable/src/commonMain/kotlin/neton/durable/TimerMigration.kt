@@ -4,6 +4,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import neton.database.api.DbContext
+import neton.database.api.Row
 import neton.database.sql.PostgresDialect
 
 /** Set [includeCommands] only for a dedicated same-name DurableCommands scope on both resources. */
@@ -50,7 +51,8 @@ class TimerMigration(private val db: DbContext, private val resource: String) {
         execute("INSERT INTO nd_timer_cutover(scope,plan,phase) VALUES(:scope,:plan,'STANDBY')", move.args())
         flushCutoverConstraints()
         val installed = timerFence(move.scope)
-        check(installed?.string("plan") == plan(move) && installed.string("phase") == "STANDBY" && empty(move)) {
+        check(timerRestoreAvailable() && installed?.string("plan") == plan(move) &&
+            installed.string("phase") == "STANDBY" && empty(move)) {
             "Timer reservation evidence changed"
         }
         true
@@ -67,8 +69,9 @@ class TimerMigration(private val db: DbContext, private val resource: String) {
 
     suspend fun freeze(move: TimerMove, reservation: suspend (TimerMove) -> TimerMove?): TimerTransfer? {
         check(!db.inTransaction() && resource == move.source)
-        val local = proofRead { retirementInTransaction(move) } ?: return null
-        local.value?.let { return it }
+        val local = proofRead { retirementEvidence(move, includeSnapshot = true) } ?: return null
+        // An existing but inconsistent fence is not a fresh move. Do not poll the target.
+        local.value?.let { return it.transfer(move) }
         if (withTimeoutOrNull(8_000) { reservation(move) } != move) return null
         return maintenance(move, move.source, null) {
             retirementInTransaction(move)?.let { return@maintenance it }
@@ -90,7 +93,7 @@ class TimerMigration(private val db: DbContext, private val resource: String) {
             """.trimIndent(), move.args() + mapOf("snapshot" to snapshot, "digest" to digest, "receipt" to receipt))
             val transfer = TimerTransfer(move, receipt, digest, snapshot)
             flushCutoverConstraints()
-            check(retirementInTransaction(move) == transfer && snapshot(move) == snapshot) {
+            check(timerRestoreAvailable() && retirementInTransaction(move) == transfer) {
                 "Timer retirement evidence changed"
             }
             transfer
@@ -106,11 +109,7 @@ class TimerMigration(private val db: DbContext, private val resource: String) {
     suspend fun retirementReceipt(move: TimerMove): TimerRetirementReceipt? {
         check(!db.inTransaction() && resource == move.source)
         return proofRead {
-            fetchAll("""
-                SELECT receipt_id::text AS receipt,digest FROM nd_timer_cutover
-                WHERE scope=:scope AND plan=:plan AND phase='RETIRED'
-                  AND digest=encode(sha256(convert_to('neton-timer-move-v1:'||plan||':'||snapshot,'UTF8')),'hex')
-            """.trimIndent(), move.args()).singleOrNull()?.let {
+            retirementEvidence(move, includeSnapshot = false)?.takeIf { it.boolean("verified") }?.let {
                 TimerRetirementReceipt(move, it.string("receipt"), it.string("digest"))
             }
         }?.value
@@ -167,7 +166,7 @@ class TimerMigration(private val db: DbContext, private val resource: String) {
                 "receipt" to proof.retirementId, "activation" to receipt))
             flushCutoverConstraints()
             val installed = timerFence(move.scope)
-            check(installed?.string("phase") == "ACTIVE" && installed.string("plan") == plan(move) &&
+            check(timerRestoreAvailable() && installed?.string("phase") == "ACTIVE" && installed.string("plan") == plan(move) &&
                 installed.string("receipt") == receipt && installed.string("retirement") == proof.retirementId &&
                 installed.string("digest") == proof.digest && snapshot(move) == proof.snapshot) {
                 "Timer activation evidence changed"
@@ -202,10 +201,22 @@ class TimerMigration(private val db: DbContext, private val resource: String) {
         }
     }
 
+    // Compare the seal and the drained rows in one PostgreSQL snapshot. A late timer or audit
+    // write invalidates both the transfer and the compact routing proof, even if the seal is intact.
+    private suspend fun DbContext.retirementEvidence(move: TimerMove, includeSnapshot: Boolean): Row? = fetchAll("""
+        SELECT receipt_id::text AS receipt,digest${if (includeSnapshot) ",snapshot" else ""},
+            CASE WHEN phase='RETIRED' AND plan=:plan THEN
+                digest=encode(sha256(convert_to('neton-timer-move-v1:'||plan||':'||snapshot,'UTF8')),'hex')
+                AND snapshot=(${snapshotSql(move)})
+            ELSE false END AS verified
+        FROM nd_timer_cutover WHERE scope=:scope
+    """.trimIndent(), move.args()).singleOrNull()
+
+    private fun Row.transfer(move: TimerMove): TimerTransfer? =
+        if (boolean("verified")) TimerTransfer(move, string("receipt"), string("digest"), string("snapshot")) else null
+
     private suspend fun DbContext.retirementInTransaction(move: TimerMove): TimerTransfer? =
-        timerFence(move.scope)?.takeIf { it.string("phase") == "RETIRED" && it.string("plan") == plan(move) }?.let {
-            TimerTransfer(move, it.string("receipt"), it.string("digest"), it.string("snapshot"))
-        }
+        retirementEvidence(move, includeSnapshot = true)?.transfer(move)
 
     private suspend fun DbContext.activation(move: TimerMove): String? =
         timerFence(move.scope)?.takeIf { it.string("phase") == "ACTIVE" && it.string("plan") == plan(move) }?.string("receipt")
@@ -246,7 +257,10 @@ class TimerMigration(private val db: DbContext, private val resource: String) {
         """.trimIndent(), rows + ("scope" to move.scope))
     }
 
-    private suspend fun DbContext.snapshot(move: TimerMove, requeue: Boolean = false): String = fetchAll("""
+    private suspend fun DbContext.snapshot(move: TimerMove, requeue: Boolean = false): String =
+        fetchAll(snapshotSql(move, requeue), mapOf("scope" to move.scope)).single().string("snapshot")
+
+    private fun snapshotSql(move: TimerMove, requeue: Boolean = false) = """
         SELECT jsonb_build_object(${if (move.includeCommands) commandSnapshot else ""}'owners', COALESCE(
             (SELECT jsonb_agg(to_jsonb(t) ORDER BY t.slot COLLATE "C") FROM nd_timer_owner t WHERE t.scope=:scope), '[]'::jsonb),
             'timers', COALESCE(
@@ -254,7 +268,7 @@ class TimerMigration(private val db: DbContext, private val resource: String) {
                 to_jsonb(t) || jsonb_build_object('state','SCHEDULED','token',NULL,'lease_until',NULL,'version',t.version+1)
                 ELSE to_jsonb(t) END ORDER BY t.slot COLLATE "C",t.incarnation,t.generation) FROM nd_timer t WHERE t.scope=:scope),
             '[]'::jsonb))::text AS snapshot
-    """.trimIndent(), mapOf("scope" to move.scope)).single().string("snapshot")
+    """.trimIndent()
 
     // Independent primaries and restore sessions can have different TimeZone settings.
     private val commandSnapshot = """

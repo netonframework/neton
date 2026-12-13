@@ -628,6 +628,25 @@ def run(binary):
         expect(call("lookup", missing, other), (404, b"UNKNOWN"))
         expect(command_counts(), "5|0")
         expect(witness(), "2|t")
+        changed = dict(gate_command, reason="different")
+        expect(call("lookup", changed, other), (409, b"ID_CONFLICT"))
+        # Wait until all readers have passed the first history check. Publish
+        # retirement before releasing the audit lock, without relying on sleeps.
+        move = json.dumps(dict(scope="fixture", id="command-retire", source="a", target="b",
+                               includeCommands=True))
+        with ThreadPoolExecutor(3) as readers:
+            with _hold_fixture_lock(sql, "LOCK TABLE nd_management_audit IN ACCESS EXCLUSIVE MODE; SELECT pg_backend_pid();",
+                                    "command lookup retirement") as waiting:
+                results = [readers.submit(call, "lookup", command, other) for command in
+                           (gate_command, missing, changed)]
+                waiting(3)
+                sql("""INSERT INTO nd_timer_cutover(scope,plan,phase,receipt_id,snapshot,digest)
+                       VALUES ('fixture',:'move','RETIRED',gen_random_uuid(),'{}',repeat('a',64));""", move=move)
+            for pending in results:
+                expect(pending.result(timeout=3), (503, b"UNKNOWN"))
+        expect(command_counts(), "5|0")
+        expect(witness(), "2|t")
+        print("DC-31 retired command history PASS: existing, absent and conflicting lookups all lose authority")
         print("DC-31/DC-36/DC-42 management integrity PASS: immutable decisions and bounded audit lookup")
         print("DC-31/DC-42 PASS: audit time substitution rolls back; committed replay needs no insert lock or trigger")
         print("DC-42/DC-54 timer command PASS: pause rolls back key reservation without an owner write; existing receipt replays under gate")

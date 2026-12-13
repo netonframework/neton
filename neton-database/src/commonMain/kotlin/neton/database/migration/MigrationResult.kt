@@ -99,5 +99,12 @@ sealed class MigrationResult {
         override val warnings: List<String> = emptyList(),
         val code: MigrationError = MigrationError.MIGRATION_FAILED,
         val status: Status? = null,
-    ) : MigrationResult()
+    ) : MigrationResult() {
+        // Preserve the old KLIB entry points without losing the typed failure on copy.
+        constructor(reason: String, warnings: List<String> = emptyList()) :
+            this(reason, warnings, MigrationError.MIGRATION_FAILED, null)
+
+        fun copy(reason: String = this.reason, warnings: List<String> = this.warnings): Aborted =
+            Aborted(reason, warnings, code, status)
+    }
 }

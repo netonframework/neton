@@ -26,10 +26,19 @@ import neton.core.module.MigrationDialect
 data class MigrationConfig(
     val dialect: MigrationDialect,
     val historyTable: String = DEFAULT_HISTORY_TABLE,
-    val lockTimeoutSeconds: Int = 60,
+    val lockTimeoutSeconds: Int = DEFAULT_LOCK_TIMEOUT_SECONDS,
 ) {
     init { require(lockTimeoutSeconds >= 0) }
+
+    // Keep the original KLIB signatures. A legacy copy must retain a configured lock budget.
+    constructor(dialect: MigrationDialect, historyTable: String = DEFAULT_HISTORY_TABLE) :
+        this(dialect, historyTable, DEFAULT_LOCK_TIMEOUT_SECONDS)
+
+    fun copy(dialect: MigrationDialect = this.dialect, historyTable: String = this.historyTable): MigrationConfig =
+        MigrationConfig(dialect, historyTable, lockTimeoutSeconds)
+
     companion object {
+        private const val DEFAULT_LOCK_TIMEOUT_SECONDS = 60
         const val DEFAULT_HISTORY_TABLE: String = "neton_schema_history"
     }
 }

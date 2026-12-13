@@ -270,6 +270,31 @@ def routed_timer_bridge(stack, entry, env, origin, destination):
             check_commands(available=False)
         mode = "valid"
         check_commands(available=True)
+        # A valid stored digest is insufficient if a late write changed the drained audit.
+        seal = origin("SELECT to_jsonb(f) FROM nd_timer_cutover f WHERE scope='transfer';")
+        def shift_audit(sign):
+            expect(origin(f"""
+                UPDATE nd_management_audit a SET decided_at=a.decided_at {sign} interval '1 microsecond'
+                FROM nd_management_command c WHERE a.receipt_id=c.receipt_id AND c.scope='transfer'
+                  AND c.actor='timer-operator' AND c.command_id='applied' RETURNING c.command_id;
+            """), "applied")
+
+        shift_audit("+")
+        mode = "damaged-snapshot"
+        try:
+            expect(origin("SELECT to_jsonb(f) FROM nd_timer_cutover f WHERE scope='transfer';"), seal)
+            expect(request(proof_port, "/timer-routed/retirement", json.dumps(move), token), (404, b"NOT_FOUND"))
+            command = commands[0][0]
+            for query in (dict(actor=command["actor"], commandId=command["commandId"], audit=True, replay=False),
+                          dict(command, replay=True)):
+                expect(request(port, "/timer-routed/command", json.dumps(query), token), (503, b"UNKNOWN"))
+            expect(request(port, write_path, body("late-audit"), token), (503, b"UNKNOWN"))
+            expect(business_rows(destination), "")
+            expect(command_evidence(destination), transferred)
+        finally:
+            shift_audit("-")
+            mode = "valid"
+        check_commands(available=True)
         print("Timer commands PASS: scoped audit preserved, proof required, both decisions replayed without decide")
 
     def after_activation():
@@ -424,6 +449,16 @@ def reject_drift(sql, step, stage, event, body, table="nd_timer_cutover", *, def
         sql(f"DROP TRIGGER drift_timer ON {table}; DROP FUNCTION drift_timer();")
 
 
+def reject_late_quarantine(sql, step, stage):
+    sql("CREATE SEQUENCE fixture_timer_quarantine_seen;")
+    reject_drift(sql, step, stage, "AFTER UPDATE" if stage == "activate" else "AFTER INSERT",
+                 "CREATE TABLE public.nd_timer_restore_quarantine(id integer); "
+                 "PERFORM nextval('fixture_timer_quarantine_seen')", deferred=True)
+    expect(sql("SELECT last_value,is_called FROM fixture_timer_quarantine_seen;"), "1|t")
+    expect(sql("SELECT to_regclass('public.nd_timer_restore_quarantine') IS NULL;"), "t")
+    sql("DROP SEQUENCE fixture_timer_quarantine_seen;")
+
+
 def run(binary):
     with database("control") as (source, origin), database("control") as (target, destination), ExitStack() as http:
         env = dict(os.environ, DC03_INBOX_SOURCE=source, DC03_INBOX_TARGET=target, DC03_TIMER_COMMANDS="1")
@@ -434,12 +469,14 @@ def run(binary):
 
         reject_drift(destination, step, "reserve", "BEFORE INSERT", "NEW.plan := 'other'")
         reject_drift(destination, step, "reserve", "AFTER INSERT", EXTRA_DECISION, deferred=True)
+        reject_late_quarantine(destination, step, "reserve")
         prepare_with_host_limits(origin, step)
         alter_pending = "UPDATE nd_timer SET due_ms=due_ms+1 WHERE slot='pending'"
         reject_drift(origin, step, "freeze", "BEFORE UPDATE", "RETURN NULL", "nd_timer")
         reject_drift(origin, step, "freeze", "BEFORE INSERT", "NEW.receipt_id := gen_random_uuid()")
         reject_drift(origin, step, "freeze", "AFTER INSERT", alter_pending)
         reject_drift(origin, step, "freeze", "AFTER INSERT", alter_pending, deferred=True)
+        reject_late_quarantine(origin, step, "freeze")
         old = origin("SELECT incarnation,generation,token,version FROM nd_timer WHERE slot='pending';")
         draining = origin("SELECT incarnation,generation,token,version FROM nd_timer WHERE slot='draining';")
         env.update(DC03_TIMER_OLD=old,
@@ -474,6 +511,16 @@ def run(binary):
         expect(origin("SELECT phase FROM nd_timer_cutover;"), "RETIRED")
         expect(origin("SELECT slot,state FROM nd_timer ORDER BY slot;"),
                "draining|FIRED\nfinished|FIRED\nfuture|SCHEDULED\npending|SCHEDULED\nreceipt-key|SCHEDULED")
+        # No restore lock or quarantine marker: the only discrepancy is the drained timer.
+        seal = origin("SELECT to_jsonb(f) FROM nd_timer_cutover f WHERE scope='transfer';")
+        expect(origin(alter_pending + " RETURNING slot;"), "pending")
+        try:
+            step("restore-source", timeout=5)
+            expect(origin("SELECT to_jsonb(f) FROM nd_timer_cutover f WHERE scope='transfer';"), seal)
+            expect(destination("SELECT phase FROM nd_timer_cutover;"), "STANDBY")
+            expect(command_evidence(destination), "")
+        finally:
+            expect(origin("UPDATE nd_timer SET due_ms=due_ms-1 WHERE slot='pending' RETURNING slot;"), "pending")
         step("standby")
         verify_commands, verify_routed = routed_timer_bridge(http, entry, env, origin, destination)
         destination("""
@@ -500,6 +547,7 @@ def run(binary):
         reject_drift(destination, step, "activate", "AFTER UPDATE", EXTRA_DECISION)
         reject_drift(destination, step, "activate", "AFTER UPDATE", EXTRA_DECISION, deferred=True)
         reject_drift(destination, step, "activate", "AFTER UPDATE", alter_pending, deferred=True)
+        reject_late_quarantine(destination, step, "activate")
         print("Timer cutover rollback PASS: reservation, lease release, history and receipt drift rejected")
         with ExitStack() as controllers:
             with hold_table(origin, "timer_fire_gate") as reached:

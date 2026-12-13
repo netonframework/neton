@@ -10,7 +10,9 @@ import neton.durable.CommandReceipt
 // Read the binding with the decision. An inner join would hide a missing proof.
 internal const val RECOVERY_COLUMNS = """
     e.evidence_id,e.expected_revision,e.invocation_id,replace(b.saga_id::text,'-','') AS recovery_saga,
-    b.flow_version,i.step_id,i.direction,i.result_json,i.succeeded,i.result_schema
+    b.flow_version,i.step_id,i.direction,i.result_json,i.succeeded,i.result_schema,i.attempt,
+    EXISTS (SELECT 1 FROM ns_serial_saga checkpoint WHERE checkpoint.saga_id=e.saga_id
+            AND checkpoint.revision>e.expected_revision) AS recovery_advanced
 """
 internal const val RECOVERY_JOINS = """
     LEFT JOIN ns_serial_saga_recovery_evidence e ON e.receipt_id=c.receipt_id
@@ -97,7 +99,10 @@ internal fun Row.recoveryRequest(): String {
     } catch (_: IllegalArgumentException) {
         throw CommandEvidenceUnavailable()
     }
-    if (string("outcome") != "APPLIED" || result.succeeded != boolean("succeeded") ||
+    // applyResult requires a dispatched invocation and advances the checkpoint. Later
+    // transitions (including archive) may advance it further, never back to the CAS input.
+    if (string("outcome") != "APPLIED" || int("attempt") <= 0 || !boolean("recovery_advanced") ||
+        result.succeeded != boolean("succeeded") ||
         result.schemaVersion != int("result_schema")) throw CommandEvidenceUnavailable()
     val ref = SagaInvocationRef(id, int("flow_version"), string("step_id"),
         SagaStepDirection.valueOf(string("direction")), string("invocation_id"))

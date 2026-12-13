@@ -2986,6 +2986,13 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             coordinator("UPDATE ns_serial_saga_recovery_evidence SET evidence_id='proof-01';")
             expect(coordinator(identity_sql), original_identity)
             # Damage predates the archive snapshot: comparing before/after hashes alone cannot detect it.
+            refund_attempt = int(coordinator("SELECT attempt FROM ns_serial_saga_intent WHERE operation='refund';"))
+            expect(refund_attempt > 0, True)
+            coordinator("UPDATE ns_serial_saga_intent SET attempt=0 WHERE operation='refund';")
+            expect(call("archive", archive_wire, operator), (409, b"FENCED"))
+            check_archive_rollback()
+            expect(coordinator(identity_sql), original_identity)
+            coordinator(f"UPDATE ns_serial_saga_intent SET attempt={refund_attempt} WHERE operation='refund';")
             coordinator("""
                 CREATE TABLE missing_domain AS SELECT * FROM ns_serial_saga_command_scope
                     WHERE command_scope=(SELECT scope FROM nd_management_command WHERE command_id='refund-recovery');
@@ -3356,6 +3363,16 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             expect(coordinator("SELECT phase,receipt_id IS NULL FROM ns_serial_saga_cutover;"), "SOURCE|t")
             expect(call("recover-status", wire, operator), (503, b"UNKNOWN"))
             coordinator("UPDATE ns_serial_saga_recovery_evidence SET expected_revision=expected_revision-1;")
+            # Keep the redaction, audit and recovery request intact. Only the original
+            # archive CAS no longer matches; a round-trip of the damaged rows is not proof.
+            coordinator("UPDATE ns_serial_saga SET revision=revision+1;")
+            expect(call("archive-status", archive_wire, operator), (409, b"FENCED"))
+            expect(call("move-freeze", plan, operator), (503, b"UNKNOWN"))
+            expect(coordinator("SELECT phase,receipt_id IS NULL,drain_deadline IS NULL FROM ns_serial_saga_cutover;"),
+                   "SOURCE|t|t")
+            expect(target("SELECT phase FROM ns_serial_saga_cutover;"), "STANDBY")
+            coordinator("UPDATE ns_serial_saga SET revision=revision-1;")
+            expect(call("archive-status", archive_wire, operator), (200, archived_receipt))
             coordinator("""
                 CREATE TABLE original_retention AS SELECT * FROM ns_serial_saga_retention;
                 UPDATE ns_serial_saga_retention SET intent_payload_digests='{}';
@@ -3561,9 +3578,6 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             print("DC-28/DC-39 PASS: archived roster and recovery registration required across restart and migration")
             for query in (recovery_key, recovery_lookup):
                 expect(call("management-audit", query, operator), (200, f"{receipt}|refund-recovery|APPLIED".encode()))
-            target("UPDATE ns_serial_saga_recovery_evidence SET evidence_id='substituted';")
-            expect(call("archive-status", archive_wire, operator), (409, b"FENCED"))
-            check_archive_audit(unknown_audit)
 
             def check_invalid_recovery():
                 for route in ("recover", "recover-status"):
@@ -3572,6 +3586,25 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                     expect(call("management-audit", query, operator), (503, b"UNKNOWN"))
                 expect((target(audit_sql), target(archived_sql)), before)
 
+            # Neither fault changes the request digest, result body, receipt or audit.
+            # A recovery could not have applied before dispatch or without advancing the CAS.
+            for table, column, predicate, invalid in (
+                    ("ns_serial_saga_intent", "attempt", "operation='refund'", 0),
+                    ("ns_serial_saga", "revision", "true", command["expectedRevision"])):
+                saved = int(target(f"SELECT {column} FROM {table} WHERE {predicate};"))
+                expect(saved > invalid, True)
+                target(f"UPDATE {table} SET {column}={invalid} WHERE {predicate};")
+                check_invalid_recovery()
+                for route in ("archive-status", "archive"):
+                    expect(call(route, archive_wire, operator), (409, b"FENCED"))
+                check_archive_audit(unknown_audit)
+                target(f"UPDATE {table} SET {column}={saved} WHERE {predicate};")
+                expect(call("recover-status", wire, operator), (200, body))
+                check_archive_audit(archive_found)
+            print("DC-31/DC-39 PASS: migration binds archive revision; recovery requires dispatch and checkpoint advance")
+            target("UPDATE ns_serial_saga_recovery_evidence SET evidence_id='substituted';")
+            expect(call("archive-status", archive_wire, operator), (409, b"FENCED"))
+            check_archive_audit(unknown_audit)
             check_invalid_recovery()
             target("DELETE FROM ns_serial_saga_recovery_evidence;")
             check_invalid_recovery()
