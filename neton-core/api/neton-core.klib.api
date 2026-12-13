@@ -1122,9 +1122,19 @@ sealed interface neton.core.http.upgrade/UpgradeDecision { // neton.core.http.up
     }
 }
 
+final class <#A: in kotlin/Any?> neton.core.messaging/MessageBudget { // neton.core.messaging/MessageBudget|null[0]
+    constructor <init>(kotlin/Long, kotlin/Function1<#A, kotlin/Long>) // neton.core.messaging/MessageBudget.<init>|<init>(kotlin.Long;kotlin.Function1<1:0,kotlin.Long>){}[0]
+
+    final val inUse // neton.core.messaging/MessageBudget.inUse|{}inUse[0]
+        final fun <get-inUse>(): kotlin/Long // neton.core.messaging/MessageBudget.inUse.<get-inUse>|<get-inUse>(){}[0]
+    final val maxBytes // neton.core.messaging/MessageBudget.maxBytes|{}maxBytes[0]
+        final fun <get-maxBytes>(): kotlin/Long // neton.core.messaging/MessageBudget.maxBytes.<get-maxBytes>|<get-maxBytes>(){}[0]
+}
+
 final class <#A: kotlin/Any?, #B: kotlin/Any?, #C: kotlin/Any?> neton.core.messaging/MessagePipeline : neton.core.messaging/MessageDispatcher<#A, #B, #C> { // neton.core.messaging/MessagePipeline|null[0]
     constructor <init>(neton.core.messaging/MessageDispatcher<#A, #B, #C>, kotlinx.coroutines/CoroutineDispatcher, kotlin/Int, kotlin/Int = ..., kotlin.collections/List<neton.core.messaging/MessageInterceptor<#A, #B, #C>> = ..., neton.core.messaging/MessageExecution = ...) // neton.core.messaging/MessagePipeline.<init>|<init>(neton.core.messaging.MessageDispatcher<1:0,1:1,1:2>;kotlinx.coroutines.CoroutineDispatcher;kotlin.Int;kotlin.Int;kotlin.collections.List<neton.core.messaging.MessageInterceptor<1:0,1:1,1:2>>;neton.core.messaging.MessageExecution){}[0]
     constructor <init>(neton.core.messaging/MessageDispatcher<#A, #B, #C>, kotlinx.coroutines/CoroutineDispatcher, kotlin/Int, kotlin/Int = ..., kotlin.collections/List<neton.core.messaging/MessageInterceptor<#A, #B, #C>> = ..., neton.core.messaging/MessageExecution = ..., neton.core.messaging/MessagePolicy<#C>) // neton.core.messaging/MessagePipeline.<init>|<init>(neton.core.messaging.MessageDispatcher<1:0,1:1,1:2>;kotlinx.coroutines.CoroutineDispatcher;kotlin.Int;kotlin.Int;kotlin.collections.List<neton.core.messaging.MessageInterceptor<1:0,1:1,1:2>>;neton.core.messaging.MessageExecution;neton.core.messaging.MessagePolicy<1:2>){}[0]
+    constructor <init>(neton.core.messaging/MessageDispatcher<#A, #B, #C>, kotlinx.coroutines/CoroutineDispatcher, kotlin/Int, kotlin/Int = ..., kotlin.collections/List<neton.core.messaging/MessageInterceptor<#A, #B, #C>> = ..., neton.core.messaging/MessageExecution = ..., neton.core.messaging/MessagePolicy<#C>, neton.core.messaging/MessageBudget<#B>?) // neton.core.messaging/MessagePipeline.<init>|<init>(neton.core.messaging.MessageDispatcher<1:0,1:1,1:2>;kotlinx.coroutines.CoroutineDispatcher;kotlin.Int;kotlin.Int;kotlin.collections.List<neton.core.messaging.MessageInterceptor<1:0,1:1,1:2>>;neton.core.messaging.MessageExecution;neton.core.messaging.MessagePolicy<1:2>;neton.core.messaging.MessageBudget<1:1>?){}[0]
 
     final val inFlight // neton.core.messaging/MessagePipeline.inFlight|{}inFlight[0]
         final fun <get-inFlight>(): kotlin/Int // neton.core.messaging/MessagePipeline.inFlight.<get-inFlight>|<get-inFlight>(){}[0]
@@ -1135,6 +1145,7 @@ final class <#A: kotlin/Any?, #B: kotlin/Any?, #C: kotlin/Any?> neton.core.messa
 }
 
 final class <#A: kotlin/Any?> neton.core.messaging/MessagePolicy { // neton.core.messaging/MessagePolicy|null[0]
+    constructor <init>(kotlin.time/Duration? = ..., kotlin.time/Duration? = ..., kotlin/Function1<kotlin/Exception, #A>? = ..., kotlin.time/Duration?, kotlin/Function1<neton.core.messaging/MessageCompletion, kotlin/Unit>? = ...) // neton.core.messaging/MessagePolicy.<init>|<init>(kotlin.time.Duration?;kotlin.time.Duration?;kotlin.Function1<kotlin.Exception,1:0>?;kotlin.time.Duration?;kotlin.Function1<neton.core.messaging.MessageCompletion,kotlin.Unit>?){}[0]
     constructor <init>(kotlin.time/Duration? = ..., kotlin.time/Duration? = ..., kotlin/Function1<kotlin/Exception, #A>? = ..., kotlin/Function1<neton.core.messaging/MessageCompletion, kotlin/Unit>? = ...) // neton.core.messaging/MessagePolicy.<init>|<init>(kotlin.time.Duration?;kotlin.time.Duration?;kotlin.Function1<kotlin.Exception,1:0>?;kotlin.Function1<neton.core.messaging.MessageCompletion,kotlin.Unit>?){}[0]
 
     final val executionTimeout // neton.core.messaging/MessagePolicy.executionTimeout|{}executionTimeout[0]
@@ -1145,6 +1156,8 @@ final class <#A: kotlin/Any?> neton.core.messaging/MessagePolicy { // neton.core
         final fun <get-observe>(): kotlin/Function1<neton.core.messaging/MessageCompletion, kotlin/Unit>? // neton.core.messaging/MessagePolicy.observe.<get-observe>|<get-observe>(){}[0]
     final val queueTimeout // neton.core.messaging/MessagePolicy.queueTimeout|{}queueTimeout[0]
         final fun <get-queueTimeout>(): kotlin.time/Duration? // neton.core.messaging/MessagePolicy.queueTimeout.<get-queueTimeout>|<get-queueTimeout>(){}[0]
+    final val totalTimeout // neton.core.messaging/MessagePolicy.totalTimeout|{}totalTimeout[0]
+        final fun <get-totalTimeout>(): kotlin.time/Duration? // neton.core.messaging/MessagePolicy.totalTimeout.<get-totalTimeout>|<get-totalTimeout>(){}[0]
 }
 
 final class neton.core.command/CommandBinding { // neton.core.command/CommandBinding|null[0]
@@ -2828,6 +2841,7 @@ final class neton.core.service/WorkDeadline : kotlin.coroutines/AbstractCoroutin
 
     final object Key : kotlin.coroutines/CoroutineContext.Key<neton.core.service/WorkDeadline> { // neton.core.service/WorkDeadline.Key|null[0]
         final suspend fun <#A2: kotlin/Any?> within(kotlin.time/Duration, kotlin.coroutines/SuspendFunction0<#A2>): #A2 // neton.core.service/WorkDeadline.Key.within|within(kotlin.time.Duration;kotlin.coroutines.SuspendFunction0<0:0>){0§<kotlin.Any?>}[0]
+        final suspend fun remainingOr(kotlin.time/Duration): kotlin.time/Duration // neton.core.service/WorkDeadline.Key.remainingOr|remainingOr(kotlin.time.Duration){}[0]
         final suspend fun remainingOrNull(): kotlin.time/Duration? // neton.core.service/WorkDeadline.Key.remainingOrNull|remainingOrNull(){}[0]
     }
 }

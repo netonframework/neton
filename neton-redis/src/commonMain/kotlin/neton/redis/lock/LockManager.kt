@@ -6,6 +6,7 @@ import kotlin.time.Duration.Companion.milliseconds
 /**
  * 分布式锁管理。v1：单 Redis 实例 SET NX PX + Lua token 校验释放；lock key 前缀由实现层自动加。
  */
+@MustUseReturnValues
 interface LockManager {
     /**
      * 尝试获取锁。

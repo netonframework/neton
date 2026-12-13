@@ -61,6 +61,11 @@ class WorkDeadline private constructor(private val limit: Duration) : AbstractCo
     companion object Key : CoroutineContext.Key<WorkDeadline> {
         suspend fun remainingOrNull(): Duration? = currentCoroutineContext()[Key]?.remaining
 
+        suspend fun remainingOr(limit: Duration): Duration {
+            require(limit.isFinite() && limit.isPositive())
+            return minOf(limit, remainingOrNull() ?: limit)
+        }
+
         suspend fun <T> within(timeout: Duration, block: suspend () -> T): T {
             require(timeout.isPositive() && timeout.isFinite())
             val parent = remainingOrNull()

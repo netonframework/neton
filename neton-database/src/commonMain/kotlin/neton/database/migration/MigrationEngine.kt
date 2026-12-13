@@ -235,7 +235,7 @@ class MigrationEngine(
                             errorMessage = err.take(2000),
                         )
                     )
-                }
+                }.onFailure { if (it is CancellationException) throw it }
                 val failed = MigrationResult.AppliedScript(
                     moduleId = script.moduleId,
                     version = script.version,

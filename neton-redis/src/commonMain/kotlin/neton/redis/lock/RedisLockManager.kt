@@ -1,6 +1,12 @@
 package neton.redis.lock
 
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.delay
+import neton.core.service.WorkDeadline
 import neton.core.http.LockNotAcquiredException
 import neton.redis.RedisClient
 import kotlin.random.Random
@@ -69,15 +75,22 @@ class RedisLockManager(
 
         suspend fun attempt(): Boolean = redis.setIfAbsent(rk, token, pxMillis)
 
+        currentCoroutineContext().ensureActive()
+        if (WorkDeadline.remainingOrNull() == Duration.ZERO) return null
         if (wait <= Duration.ZERO) {
             return if (attempt()) RedisDistributedLock(key, token, rk, this) else null
         }
+        require(retryInterval.isPositive())
         val deadline = kotlin.time.TimeSource.Monotonic.markNow() + wait
-        while (true) {
+        while (!deadline.hasPassedNow()) {
+            currentCoroutineContext().ensureActive()
+            if (WorkDeadline.remainingOrNull() == Duration.ZERO) return null
             if (attempt()) return RedisDistributedLock(key, token, rk, this)
-            if (deadline.hasPassedNow()) return null
-            delay(retryInterval)
+            val left = minOf(-deadline.elapsedNow(), WorkDeadline.remainingOrNull() ?: Duration.INFINITE)
+            if (!left.isPositive()) break
+            delay(minOf(retryInterval, left))
         }
+        return null
     }
 
     override suspend fun <T> withLock(
@@ -89,11 +102,7 @@ class RedisLockManager(
     ): T {
         val lock = tryLock(key, ttl, wait, retryInterval)
             ?: throw LockNotAcquiredException(key = key)
-        try {
-            return block()
-        } finally {
-            lock.release()
-        }
+        return lock.useOwned(block)
     }
 
     internal suspend fun release(redisKey: String, token: String): Boolean =
@@ -107,4 +116,27 @@ internal class RedisDistributedLock(
     private val manager: RedisLockManager
 ) : DistributedLock {
     override suspend fun release(): Boolean = manager.release(redisKey, token)
+}
+
+
+internal suspend fun <T> DistributedLock.useOwned(block: suspend () -> T): T {
+    var primary: Throwable? = null
+    try {
+        currentCoroutineContext().ensureActive()
+        return block()
+    } catch (e: Throwable) {
+        primary = e
+        throw e
+    } finally {
+        try {
+            withContext(NonCancellable) {
+                val released = withTimeoutOrNull(2_000L) { release() }
+                    ?: error("Redis lock release timed out")
+                check(released) { "Redis lock ownership lost" }
+            }
+        } catch (cleanup: Throwable) {
+            if (primary == null) throw cleanup
+            primary.addSuppressed(cleanup)
+        }
+    }
 }

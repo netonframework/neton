@@ -84,3 +84,12 @@ if (useLocalNetonstream) {
         includeBuild(dir)
     }
 }
+
+// Exercise the four source trees together without publishing snapshots.
+providers.gradleProperty("msgtrans.sourcesDir").orNull?.let { path ->
+    includeBuild(path)
+    if (providers.gradleProperty("netonstream.local").orNull == "false") {
+        includeBuild(file(path).resolve("../io"))
+    }
+    if (providers.gradleProperty("actor.sourcesDir").isPresent) include(":examples:runtime-contracts")
+}

@@ -3,6 +3,7 @@ package neton.redis.lock
 /**
  * 分布式锁句柄。释放必须通过 token 校验（Lua GET==token 再 DEL），避免误删其他客户端锁。
  */
+@MustUseReturnValues
 interface DistributedLock {
     /** 业务 key（未加 lock 前缀） */
     val key: String

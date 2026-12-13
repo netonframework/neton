@@ -13,6 +13,9 @@ import neton.core.annotations.*
 import neton.core.messaging.MessageDispatcher
 import neton.core.messaging.MessageHandler
 import neton.core.messaging.MessagePipeline
+import neton.core.messaging.MessageBudget
+import neton.core.messaging.MessagePolicy
+import kotlin.time.Duration.Companion.seconds
 import neton.core.service.*
 
 fun main() = Neton.run()
@@ -67,7 +70,10 @@ class DemoService(
     private val demo: DemoRun,
     dispatcher: ClaimDispatcher,
 ) : NetonService {
-    private val pipeline = MessagePipeline(dispatcher, context.worker, maxInFlight = 8, queueCapacity = 8)
+    private val pipeline = MessagePipeline(
+        dispatcher, context.worker, maxInFlight = 8, queueCapacity = 8,
+        policy = MessagePolicy(totalTimeout = 2.seconds), budget = MessageBudget(1024) { 64L },
+    )
 
     override suspend fun run() {
         try {

@@ -47,7 +47,7 @@ class PlayerLogic {
         val directory = current.value?.takeIf { it.accepting.value }
             ?: throw ServiceUnavailableException("players")
         val players = directory.players
-        val remaining = WorkDeadline.remainingOrNull() ?: players.defaultTimeout
-        return players.ask(key, Unit, minOf(remaining, players.defaultTimeout))
+        val remaining = WorkDeadline.remainingOr(players.defaultTimeout)
+        return players.ask(key, Unit, remaining)
     }
 }

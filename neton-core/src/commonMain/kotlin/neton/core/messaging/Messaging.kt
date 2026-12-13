@@ -28,6 +28,7 @@ fun interface MessageSender<in M> {
     suspend fun send(message: M)
 }
 
+@MustUseReturnValues
 fun interface MessageDispatcher<in C, in M, out R> {
     suspend fun dispatch(context: C, message: M): R
 }
@@ -64,6 +65,7 @@ class MessageOverloadedException : IllegalStateException("Message pipeline at ca
  * Admission includes suspended work. Once the bounded waiting area fills, callers are rejected.
  * Only detached messages may cross dispatchers. The caller owns response encoding and writing.
  */
+@MustUseReturnValues
 class MessagePipeline<C, M, R>(
     dispatcher: MessageDispatcher<C, M, R>,
     private val worker: CoroutineDispatcher,
@@ -72,7 +74,18 @@ class MessagePipeline<C, M, R>(
     interceptors: List<MessageInterceptor<C, M, R>> = emptyList(),
     private val execution: MessageExecution = MessageExecution.WORKER,
     private val policy: MessagePolicy<R>,
+    private val budget: MessageBudget<M>?,
 ) : MessageDispatcher<C, M, R> {
+    constructor(
+        dispatcher: MessageDispatcher<C, M, R>,
+        worker: CoroutineDispatcher,
+        maxInFlight: Int,
+        queueCapacity: Int = 0,
+        interceptors: List<MessageInterceptor<C, M, R>> = emptyList(),
+        execution: MessageExecution = MessageExecution.WORKER,
+        policy: MessagePolicy<R>,
+    ) : this(dispatcher, worker, maxInFlight, queueCapacity, interceptors, execution, policy, null)
+
     constructor(
         dispatcher: MessageDispatcher<C, M, R>,
         worker: CoroutineDispatcher,
@@ -101,11 +114,19 @@ class MessagePipeline<C, M, R>(
         .coerceIn(0, queueCapacity)
 
     override suspend fun dispatch(context: C, message: M): R {
-        val timing = policy.observe?.let { Timing(TimeSource.Monotonic.markNow()) }
+        val total = policy.totalTimeout
+        val timing = if (policy.observe != null || total != null) Timing(TimeSource.Monotonic.markNow()) else null
         var outcome = MessageOutcome.FAILED
         try {
             currentCoroutineContext().ensureActive()
-            val response = dispatchAdmitted(context, message, timing)
+            val response = if (total == null) dispatchAdmitted(context, message, timing) else {
+                val boxed = withTimeoutOrNull(total) {
+                    WorkDeadline.propagate(total) { Result.success(dispatchAdmitted(context, message, timing)) }
+                } ?: throw MessageTimeoutException(
+                    if (timing?.scheduled == null) MessagePhase.QUEUE else MessagePhase.EXECUTION
+                )
+                boxed.getOrThrow()
+            }
             outcome = MessageOutcome.SUCCESS
             return response
         } catch (cancel: CancellationException) {
@@ -140,7 +161,9 @@ class MessagePipeline<C, M, R>(
         service?.requireAccepting()
         if (!admitted.tryAcquire()) throw MessageOverloadedException()
         var acquired = false
+        var reserved = 0L
         try {
+            reserved = budget?.reserve(message) ?: 0L
             val wait = policy.queueTimeout
             if (running.tryAcquire()) {
                 acquired = true
@@ -165,6 +188,7 @@ class MessagePipeline<C, M, R>(
             return result.getOrThrow()
         } finally {
             if (acquired) running.release()
+            if (reserved > 0) budget?.release(reserved)
             admitted.release()
         }
     }
@@ -193,6 +217,8 @@ class MessagePipeline<C, M, R>(
 
     private suspend fun invokeChain(service: ServiceContext?, context: C, message: M, timing: Timing?): R {
         currentCoroutineContext().ensureActive()
+        if (WorkDeadline.remainingOrNull() == kotlin.time.Duration.ZERO)
+            throw MessageTimeoutException(MessagePhase.EXECUTION)
         timing?.started = TimeSource.Monotonic.markNow()
         if (service == null) return chain(context, message)
         return service.inGeneration { chain(context, message) }

@@ -42,10 +42,39 @@ class MessagePolicy<R>(
     val queueTimeout: Duration? = null,
     val executionTimeout: Duration? = null,
     val mapFailure: ((Exception) -> R)? = null,
+    val totalTimeout: Duration?,
     val observe: ((MessageCompletion) -> Unit)? = null,
 ) {
+    constructor(
+        queueTimeout: Duration? = null,
+        executionTimeout: Duration? = null,
+        mapFailure: ((Exception) -> R)? = null,
+        observe: ((MessageCompletion) -> Unit)? = null,
+    ) : this(queueTimeout, executionTimeout, mapFailure, null, observe)
+
     init {
+        require(totalTimeout == null || totalTimeout.isFinite() && totalTimeout.isPositive())
         require(queueTimeout == null || queueTimeout.isFinite() && queueTimeout.isPositive())
         require(executionTimeout == null || executionTimeout.isFinite() && executionTimeout.isPositive())
     }
+}
+
+/** Share across pipelines when their queued and running messages draw on the same memory. */
+@OptIn(ExperimentalAtomicApi::class)
+class MessageBudget<in M>(val maxBytes: Long, private val sizeOf: (M) -> Long) {
+    init { require(maxBytes > 0) }
+    private val bytes = AtomicLong(0)
+    val inUse: Long get() = bytes.load()
+
+    internal fun reserve(message: M): Long {
+        val cost = sizeOf(message)
+        require(cost > 0) { "Message cost must be positive" }
+        while (true) {
+            val current = bytes.load()
+            if (cost > maxBytes - current) throw MessageOverloadedException()
+            if (bytes.compareAndSet(current, current + cost)) return cost
+        }
+    }
+
+    internal fun release(cost: Long) { bytes.addAndFetch(-cost) }
 }
