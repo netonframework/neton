@@ -52,14 +52,12 @@ class CommittedDelivery(internal val db: DbContext) {
         val invocation = scope + ("op" to id.invocationId)
         val parameters = invocation + mapOf("msg" to id.messageId, "digest" to id.requestDigest, "expiry" to expiresAt)
         val rowFields = "invocation_id,digest,expires_at,receipt_id::text AS rid"
-        suspend fun checkNew(row: Row?) {
-            if (row?.boolean("in_window") != false) return
-            // This entry point can join a caller transaction. Do not leave a late
-            // receipt behind if the caller catches DeliveryExpired and commits.
-            db.joinedMutation {
-                if (execute("DELETE FROM nd_dc03_inbox WHERE $where AND message_id=:msg AND receipt_id=CAST(:rid AS uuid)",
-                        scope + mapOf("msg" to id.messageId, "rid" to row.string("rid"))) != 1L) throw InboxUnavailable()
-            }
+        fun checkNew(row: Row?) {
+            if (row?.boolean("in_window") == false) throw DeliveryExpired()
+        }
+        suspend fun missingReceipt(): Nothing {
+            if (db.fetchAll("SELECT :expiry > extract(epoch FROM clock_timestamp()) AS live",
+                    mapOf("expiry" to expiresAt)).single().boolean("live")) throw InboxUnavailable()
             throw DeliveryExpired()
         }
         suspend fun verifyStored(rid: String, alias: Boolean): Row {
@@ -100,7 +98,7 @@ class CommittedDelivery(internal val db: DbContext) {
             val row = find(id) ?: run {
                 // A different message can refer to the same committed operation, but must have its own receipt.
                 val canonical = fetchAll("SELECT $rowFields FROM nd_dc03_inbox WHERE $where AND invocation_id=:op AND is_alias IS NULL",
-                    invocation).singleOrNull() ?: throw DeliveryExpired()
+                    invocation).singleOrNull() ?: missingReceipt()
                 if (canonical.string("digest") != id.requestDigest || canonical.long("expires_at") != expiresAt) {
                     throw DeliveryConflict()
                 }
@@ -109,7 +107,7 @@ class CommittedDelivery(internal val db: DbContext) {
                     SELECT :ns,:tenant,:src,:dst,:msg,:op,:digest,:expiry,true WHERE :expiry > extract(epoch from clock_timestamp())
                     ON CONFLICT DO NOTHING RETURNING $rowFields,expires_at>extract(epoch FROM clock_timestamp()) AS in_window
                 """.trimIndent(), parameters).singleOrNull().also { checkNew(it) }
-                if (alias == null) find(id) ?: throw DeliveryExpired()
+                if (alias == null) find(id) ?: missingReceipt()
                 else joinedMutation {
                     val stored = verifyStored(alias.string("rid"), alias = true)
                     if (stored.string("canonical_rid") != canonical.string("rid")) throw InboxUnavailable()

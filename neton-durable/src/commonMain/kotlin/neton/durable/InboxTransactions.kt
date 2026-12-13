@@ -156,12 +156,17 @@ internal suspend fun DbContext.joinCommittedInbox(scope: InboxScope, delivery: C
     val prepared = inboxOwner(scope, InboxProfile.COMMITTED).committed
     check(prepared?.delivery === delivery) { "Different committed delivery writer" }
     val expired = joinedMutation {
+        // A caller may handle expiry and commit other work. Undo the entire attempted
+        // insert, including trigger writes, not just the receipt row.
+        execute("SAVEPOINT nd_inbox_admission")
         try {
             block()
+            execute("RELEASE SAVEPOINT nd_inbox_admission")
             null
         } catch (failure: DeliveryExpired) {
-            // Admission removes a late insert. A failed business effect has
-            // already marked the owning transaction rollback-only.
+            requireDurableCommit()
+            execute("ROLLBACK TO SAVEPOINT nd_inbox_admission")
+            execute("RELEASE SAVEPOINT nd_inbox_admission")
             failure
         }
     }

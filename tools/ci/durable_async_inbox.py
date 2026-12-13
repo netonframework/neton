@@ -210,6 +210,43 @@ def run(binary):
         print("DC-14/DC-25 PASS: worker crash, stable 202, message alias shares canonical result, one effect")
 
 
+def suppressed_join(binary):
+    with ExitStack() as stack:
+        uri, sql = stack.enter_context(database("receiver"))
+        token = secrets.token_hex(32)
+        _, port = start(stack, binary, "receiver", uri, token)
+        expiry = int(sql("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint+300;"))
+
+        def credit(message, invocation):
+            identity = dict(protocolVersion=1, namespace="dc03", tenant="local", source="orders", target="ledger",
+                            messageId=message, invocationId=invocation, requestDigest=hashlib.sha256(b"credit:v1:7").hexdigest())
+            return json.dumps(dict(identity=identity, amount=7, expiresAt=expiry))
+
+        original = credit("original", "canonical")
+        status, receipt = request(port, "/receive", original, token)
+        expect(status, 200)
+        sql("""
+            CREATE TABLE fixture_inbox_expiry_commit(message_id text PRIMARY KEY);
+            CREATE SEQUENCE suppressed_inserts;
+            CREATE FUNCTION suppress_join() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                PERFORM nextval('suppressed_inserts');
+                UPDATE ledger SET applies=applies+1;
+                RETURN NULL;
+            END $$;
+            CREATE TRIGGER suppress_join BEFORE INSERT ON nd_dc03_inbox FOR EACH ROW
+                WHEN (NEW.message_id='new' OR NEW.is_alias IS TRUE) EXECUTE FUNCTION suppress_join();
+        """)
+        for index, body in enumerate((credit("new", "fresh"), credit("alias", "canonical")), 1):
+            expect(request(port, "/nested-expiry", body, token), (503, b"UNKNOWN"))
+            expect(sql("SELECT last_value,is_called FROM suppressed_inserts;"), f"{index}|t")
+            expect(sql("SELECT count(*) FROM fixture_inbox_expiry_commit;"), "0")
+            expect(sql("SELECT balance,applies FROM ledger;"), "7|1")
+            expect(request(port, "/lookup", body, token), (404, b"UNKNOWN"))
+            expect(request(port, "/lookup", original, token), (200, receipt))
+        print("DC-54 PASS: suppressed canonical and alias inserts cannot commit trigger effects as expiry")
+
+
 def deadline_on_insert(binary, async_profile):
     with ExitStack() as stack:
         uri, sql = stack.enter_context(database("receiver"))
@@ -222,9 +259,11 @@ def deadline_on_insert(binary, async_profile):
             CREATE TABLE receipt_gate(id int PRIMARY KEY);
             INSERT INTO receipt_gate VALUES (1);
             CREATE TABLE fixture_inbox_expiry_commit(message_id text PRIMARY KEY);
+            CREATE TABLE late_insert_marker(message_id text PRIMARY KEY);
             CREATE FUNCTION stall_inbox_insert() RETURNS trigger LANGUAGE plpgsql AS $$
             BEGIN
                 IF NEW.message_id IN ('deadline-new','deadline-joined') OR ({alias_test}) THEN
+                    INSERT INTO late_insert_marker VALUES (NEW.message_id);
                     PERFORM id FROM command_commit_gate WHERE id=1 FOR UPDATE;
                 END IF;
                 RETURN NEW;
@@ -290,6 +329,7 @@ def deadline_on_insert(binary, async_profile):
             for attempt in attempts:
                 expect(attempt.result(timeout=8), (410, b"EXPIRED"))
         expect(sql(f"SELECT message_id FROM {table};"), "deadline-original")
+        expect(sql("SELECT count(*) FROM late_insert_marker;"), "0")
         if not async_profile:
             expect(sql("SELECT message_id FROM fixture_inbox_expiry_commit;"), "deadline-joined")
             expect(request(port, "/lookup", targets[-1][1], token), (404, b"UNKNOWN"))
@@ -768,6 +808,17 @@ def native(binary):
                 WHEN (NEW.namespace='prepared-sync' AND NEW.message_id='defer-sync')
                 EXECUTE FUNCTION fixture_deferred_committed_change();
             CREATE TABLE joined_writes(kind text NOT NULL, tx xid8 NOT NULL DEFAULT pg_current_xact_id());
+            -- A SAVEPOINT gives the inserted tuple its own xmin. Capture both that exact
+            -- tuple and the top-level transaction at INSERT, before either ledger write.
+            CREATE TABLE sync_insert_witness(receipt uuid PRIMARY KEY, writer xid NOT NULL, tx xid8 NOT NULL);
+            CREATE FUNCTION witness_sync_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                INSERT INTO sync_insert_witness VALUES (NEW.receipt_id, NEW.xmin, pg_current_xact_id());
+                RETURN NULL;
+            END $$;
+            CREATE TRIGGER witness_sync_insert AFTER INSERT ON nd_dc03_inbox FOR EACH ROW
+                WHEN (NEW.namespace='prepared-sync' AND NEW.message_id='original')
+                EXECUTE FUNCTION witness_sync_insert();
             -- Immediate sequences survive rollback. The deferred one must stay untouched
             -- even if a later validation or the transaction runner would also abort.
             CREATE SEQUENCE sync_after_catch;
@@ -791,8 +842,9 @@ def native(binary):
                 -- The nested sync credit and the post-catch credit run in one transaction.
                 -- Exclude the separate deferred alias corruption case, which also credits twice.
                 IF NEW.applies <> OLD.applies AND EXISTS (
-                    SELECT FROM nd_dc03_inbox WHERE namespace='prepared-sync' AND message_id='original'
-                        AND xmin=pg_current_xact_id()::xid
+                    SELECT FROM nd_dc03_inbox i JOIN sync_insert_witness w ON w.receipt=i.receipt_id
+                    WHERE i.namespace='prepared-sync' AND i.message_id='original'
+                        AND i.xmin=w.writer AND w.tx=pg_current_xact_id()
                 ) AND NOT EXISTS (
                     SELECT FROM nd_dc03_inbox WHERE namespace='prepared-sync' AND message_id='defer-sync'
                 ) THEN
@@ -852,6 +904,7 @@ def native(binary):
         print(result.stdout, end="")
         result.check_returncode()
         expect(sql("SELECT last_value,is_called FROM sync_after_catch;"), "1|t")
+        expect(sql("SELECT count(*) FROM sync_insert_witness;"), "1")
         expect(sql("SELECT last_value,is_called FROM async_conflict;"), "1|t")
         expect(sql("SELECT last_value,is_called FROM result_sink_write;"), "3|t")
         expect(sql("SELECT is_called FROM doomed_inbox_flush;"), "f")
@@ -975,6 +1028,7 @@ if __name__ == "__main__":
     decision_deadline(binary, shortened=True)
     decision_deadline(binary, during_sink=True)
     fan_out_targets(binary)
+    suppressed_join(binary)
     run(binary)
     for async_profile in (False, True):
         deadline_on_insert(binary, async_profile)
