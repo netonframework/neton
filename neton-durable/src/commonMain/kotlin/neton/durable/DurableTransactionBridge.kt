@@ -41,7 +41,8 @@ internal suspend fun DbContext.outboxLifetime(): suspend () -> Unit {
 
 /** A local PostgreSQL writer gate. DbContext alone owns commit and rollback. */
 @OptIn(DbTransactionBridgeApi::class)
-internal class DurableTransactionBridge(private val db: DbContext, private val writer: OutboxWriter) {
+internal class DurableTransactionBridge(private val db: DbContext, private val writer: OutboxWriter,
+    private val eventOnly: Boolean = false) {
     suspend fun <R> transaction(context: DbContext, block: suspend DbContext.() -> R): R {
         check(context === db) { "Outbox requires its exact bound DbContext" }
         if (db.transactionIdentity() != null) {
@@ -127,7 +128,10 @@ internal class DurableTransactionBridge(private val db: DbContext, private val w
             proof.owner != null && proof.owner === context[Job] && proof.identity === db.transactionIdentity()) {
             "Outbox enqueue requires an active, prepared transaction in the owning coroutine"
         }
+        check(!proof.shared || eventOnly) { "Cannot upgrade shared event admission to a composite writer" }
     }
+
+    suspend fun hasSharedAdmission(): Boolean = currentCoroutineContext()[Enlistment]?.shared == true
 
     /** A multi-statement enlistment must not leave partial writes when its caller catches a failure. */
     suspend fun <R> enlistedMutation(block: suspend DbContext.() -> R): R {
@@ -144,7 +148,8 @@ internal class DurableTransactionBridge(private val db: DbContext, private val w
 
     private suspend fun <R> open(write: Boolean, block: suspend DbContext.() -> R, rejectDrain: Boolean = write): R =
         enlisted(write) {
-            lockWriter(write, rejectDrain)
+            val shared = lockWriter(write, rejectDrain)
+            if (shared) checkNotNull(currentCoroutineContext()[Enlistment]).shared = true
             if (write) outboxContinuationAdmission { block() } else block()
         }
 
@@ -172,9 +177,9 @@ internal class DurableTransactionBridge(private val db: DbContext, private val w
     private suspend fun DbContext.transactionLimits(lockMillis: Int = 5_000) =
         limitDurableWaits(lockMillis = lockMillis, requireReadCommitted = true)
 
-    private suspend fun DbContext.lockWriter(write: Boolean, rejectDrain: Boolean = write) {
+    private suspend fun DbContext.lockWriter(write: Boolean, rejectDrain: Boolean = write): Boolean {
         transactionLimits()
-        val binding = fetchAll("""
+        val binding = if (write && eventOnly) fetchAll(EVENT_GATE).singleOrNull() else fetchAll("""
             SELECT resource_id, generation, writable, drain_deadline IS NOT NULL AS draining FROM nd_outbox_writer
             WHERE singleton FOR ${if (write) "UPDATE" else "SHARE"}
         """.trimIndent()).singleOrNull()
@@ -182,12 +187,33 @@ internal class DurableTransactionBridge(private val db: DbContext, private val w
             binding.string("resource_id") != writer.resourceId || binding.long("generation") != writer.generation) {
             throw OutboxWriterUnavailable()
         }
+        return write && eventOnly && binding.boolean("shared_gate")
     }
 
     private class Enlistment(val db: DbContext, val writer: OutboxWriter, val identity: Any, val write: Boolean) :
         AbstractCoroutineContextElement(Enlistment) {
         var owner: Job? = null
+        var shared = false
         var failure: Throwable? = null
         companion object Key : CoroutineContext.Key<Enlistment>
     }
 }
+
+// Only one branch can lock a row. Unprovisioned and continuation writers still
+// serialize their count-based budgets; legacy writers conflict with both modes.
+private const val EVENT_GATE = """
+    WITH profile AS MATERIALIZED (
+        SELECT to_regclass('nd_outbox_continuation_profile') IS NULL AND EXISTS (
+            SELECT 1 FROM pg_catalog.pg_constraint
+            WHERE conrelid='nd_submission'::regclass AND conname='nd_submission_has_slot'
+              AND contype='f' AND convalidated AND confrelid=to_regclass('nd_submission_slot')
+        ) AS enabled
+    ), parallel_writer AS MATERIALIZED (
+        SELECT resource_id,generation,writable,drain_deadline IS NOT NULL AS draining,true AS shared_gate
+        FROM nd_outbox_writer WHERE singleton AND (SELECT enabled FROM profile) FOR SHARE
+    ), serial_writer AS MATERIALIZED (
+        SELECT resource_id,generation,writable,drain_deadline IS NOT NULL AS draining,false AS shared_gate
+        FROM nd_outbox_writer WHERE singleton AND NOT (SELECT enabled FROM profile) FOR UPDATE
+    )
+    SELECT * FROM parallel_writer UNION ALL SELECT * FROM serial_writer
+"""

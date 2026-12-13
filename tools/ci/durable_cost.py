@@ -16,7 +16,7 @@ import time
 import uuid
 from unittest.mock import patch
 
-from durable_dc03 import _hold_fixture_lock, database, expect, request, start
+from durable_dc03 import ROOT, _hold_fixture_lock, database, expect, hold_table, request, start
 from durable_disk_full import scratch_postgres
 from durable_payload_read_cost import run as payload_reads
 
@@ -199,11 +199,95 @@ def linux_transport_counts(proc):
     return counts
 
 
-def profile_run(binary, profile, count=128, concurrency=16):
+def install_slots(sql):
+    sql((ROOT / "neton-durable/sql/postgresql/V079__outbox_submission_slots.sql").read_text())
+
+
+def shared_admission(binary):
+    with ExitStack() as stack, ThreadPoolExecutor(2) as pool:
+        uri, sql = stack.enter_context(database("outbox"))
+        auth = secrets.token_hex(32)
+        ports = [start(stack, binary, "outbox", uri, auth)[1] for _ in range(2)]
+        deadline = int(sql("SELECT extract(epoch FROM clock_timestamp())::bigint + 600;"))
+
+        def call(index, op, key, payload="7"):
+            return request(ports[index], "/outbox/" + op,
+                           json.dumps(dict(key=key, payload=payload, deadline=deadline)), auth)
+
+        seed = call(0, "submit", "seed")
+        expect(seed[0], 200)
+        install_slots(sql)
+        expect(call(1, "find", "seed"), seed)
+        expect(sql("SELECT operation_id FROM nd_submission_slot WHERE operation_id IS NOT NULL;"), seed[1].decode())
+        with _hold_fixture_lock(sql, "SELECT pg_backend_pid() FROM nd_outbox_writer FOR SHARE;",
+                                "compatible writer"):
+            expect(call(0, "rollback", "abort"), (409, b"ROLLED_BACK"))
+            expect(call(1, "join", "accepted")[0], 200)
+        expect(sql("SELECT count(operation_id) FROM nd_submission_slot;"), "2")
+        # Even a skipped charge must fail at commit. The client cannot observe success.
+        sql("ALTER TABLE nd_submission DISABLE TRIGGER nd_charge_submission_slot;")
+        try:
+            code, _ = call(0, "join", "missing-charge")
+            expect(code, 500)
+        finally:
+            sql("ALTER TABLE nd_submission ENABLE TRIGGER nd_charge_submission_slot;")
+        expect(call(1, "find", "missing-charge"), (200, b"NOT_FOUND"))
+        expect(sql("SELECT count(*) FROM outbox_fixture_business;"), "1")
+
+        def race(op, keys, payloads):
+            with hold_table(sql, "nd_outbox") as waiting:
+                requests = [pool.submit(call, i, op, keys[i], payloads[i]) for i in range(2)]
+                waiting(2)
+                # Both writers must reach the publication statement before either commits.
+                expect(sql("""
+                    SELECT count(*) FROM pg_stat_activity WHERE datname=current_database()
+                      AND wait_event_type='Lock' AND query ILIKE '%WITH admitted AS%INSERT INTO nd_submission(%';
+                """), "2")
+            return [r.result(timeout=6) for r in requests]
+
+        first, second = race("submit", ["same"] * 2, ["7"] * 2)
+        expect(first[0], 200)
+        expect(second, first)
+        replies = race("submit", ["different"] * 2, ["7", "8"])
+        expect(sorted(status for status, _ in replies), [200, 409])
+        expect(next(raw for status, raw in replies if status == 409), b"CONFLICT")
+        expect(sql("SELECT count(operation_id) FROM nd_submission_slot;"), "4")
+        with _hold_fixture_lock(sql, """
+            UPDATE nd_outbox_writer SET writable=false RETURNING pg_backend_pid();
+        """, "writer retirement", commit_on_release=True) as waiting:
+            blocked = pool.submit(call, 1, "join", "retired")
+            waiting(1)
+        expect(blocked.result(timeout=6), (503, b"UNKNOWN"))
+        sql("""
+            UPDATE nd_outbox_writer SET writable=true;
+            INSERT INTO nd_submission(namespace,tenant,caller_scope,submission_key,request_digest,retention_until)
+            SELECT 'fixture','capacity','fixture',n::text,'v1:sha256:' || repeat('a',64),1
+            FROM generate_series(1,4091) n;
+        """)
+        expect(call(0, "batch-join", "partial"), (409, b"ADMISSION_REJECTED"))
+        expect(sql("SELECT count(operation_id) FROM nd_submission_slot;"), "4095")
+        replies = race("join", ["last-a", "last-b"], ["7"] * 2)
+        expect(sorted(status for status, _ in replies), [200, 409])
+        for key, (status, raw) in zip(["last-a", "last-b"], replies):
+            if status == 409:
+                expect(raw, b"ADMISSION_REJECTED")
+            expect(call(0, "find", key), (200, raw if status == 200 else b"NOT_FOUND"))
+        expect(sql("""
+            SELECT count(operation_id), (SELECT count(*) FROM nd_submission),
+                (SELECT count(*) FROM nd_outbox), (SELECT count(*) FROM outbox_fixture_business)
+            FROM nd_submission_slot;
+        """), "4096|4096|5|2")
+        expect(call(1, "submit", "same"), first)
+        print("DC-18/45/54 shared admission PASS: backfill, concurrent replay, retirement and final slot")
+
+
+def profile_run(binary, profile, count=128, concurrency=16, *, shared=False):
     # Do not charge a later variant for scanning an earlier variant's retained history.
     with ExitStack() as stack:
         installed = profile != "no-schema"
         uri, sql = stack.enter_context(database("outbox" if installed else "empty_restore"))
+        if shared:
+            install_slots(sql)
         if not installed:
             sql("CREATE TABLE outbox_fixture_business (submission_key text PRIMARY KEY);")
             expect(sql("SELECT to_regclass('public.nd_outbox_writer') IS NULL;"), "t")
@@ -252,6 +336,7 @@ def profile_run(binary, profile, count=128, concurrency=16):
             expect(len(set(json.loads(ids))), 8)
             expect(sql("SELECT count(*) FROM nd_outbox;"), str(int(expected) + 8))
             result.update(injectedGateDenials=1, explicitSameKeyRetries=1)
+        result["slotAdmission"] = shared
         print(json.dumps(result, sort_keys=True), flush=True)
         return result
 
@@ -262,6 +347,10 @@ def run(binary):
     expect(results["plain"]["sqlCalls"], results["no-schema"]["sqlCalls"])
     expect(results["batch"]["sqlCalls"], results["batch-join"]["sqlCalls"])
     payload_reads(binary)
+    shared_admission(binary)
+    for profile in ("join", "batch", "batch-join"):
+        measured = profile_run(binary, profile, shared=True)
+        expect(measured["sqlCalls"], results[profile]["sqlCalls"])
 
 
 if __name__ == "__main__":

@@ -113,7 +113,7 @@ class OutboxAuthorityRead(
         val events = DurableClient(targetDb, scope, writer)
         val commands = SenderTargetResults(targetDb, scope, writer)
         val fanOut = OutboxFanOut(targetDb, scope, writer)
-        return context.transaction(events) {
+        return DurableTransactionBridge(targetDb, writer).transaction(context) {
             val lifetime = outboxLifetime()
             block(EnlistedRoutedOutbox(events, EnlistedSenderCommands(commands, lifetime),
                 OutboxFanOutEnlistment(fanOut, lifetime), lifetime))

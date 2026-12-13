@@ -85,7 +85,7 @@ class DurableClient(
     private val writer: OutboxWriter,
 ) {
     init { require(db.dialect is PostgresDialect) }
-    private val bridge = DurableTransactionBridge(db, writer)
+    private val bridge = DurableTransactionBridge(db, writer, eventOnly = true)
     private val reader = OutboxReader(db, bridge, scope, writer)
 
     suspend fun status(operationId: String, access: OutboxReadAccess): OutboxOperationStatus =
@@ -198,7 +198,9 @@ class DurableClient(
     internal suspend fun <R> transaction(context: DbContext, block: suspend DbContext.() -> R): R =
         bridge.transaction(context, block)
 
-    private suspend fun append(submission: Submission): String = existing(submission) ?: appendFresh(submission)
+    private suspend fun append(submission: Submission): String =
+        if (bridge.hasSharedAdmission()) appendFresh(submission, shared = true)
+        else existing(submission) ?: appendFresh(submission)
 
     private suspend fun existing(submission: Submission): String? {
         val key = keyArgs(submission.key)
@@ -217,10 +219,13 @@ class DurableClient(
     }
 
     private suspend fun appendFresh(submission: Submission, reservedId: String? = null,
-        continuationParent: Boolean = false, inheritedTrace: OutboxDeliveryTrace? = null): String {
+        continuationParent: Boolean = false, inheritedTrace: OutboxDeliveryTrace? = null, shared: Boolean = false): String {
         // Check persisted values, not just row counts: a trigger can redirect a reserved write.
         // Legacy single-event writers do not require the V029 fan-out column.
         val singleTarget = if (continuationParent || reservedId != null) "AND fanout_invocation_id IS NULL" else ""
+        // V079 owns the physical bound. Avoid a second key lookup and an unprotected count.
+        val admission = if (shared) "NOT EXISTS (SELECT 1 FROM nd_submission WHERE $SCOPED_KEY)"
+            else "(SELECT count(*) FROM nd_submission) < $MAX_OUTBOX_SUBMISSIONS"
         // A delayed redemption can run in an unrelated request or a worker with no HTTP context.
         val trace = if (inheritedTrace == null) currentHttpTrace() else null
         val row = db.fetchAll("""
@@ -230,7 +235,8 @@ class DurableClient(
                        COALESCE(CAST(CAST(:reserved AS text) AS uuid),gen_random_uuid())
                 FROM (SELECT extract(epoch FROM clock_timestamp()) AS now) t
                 WHERE :accept > t.now AND :retain <= t.now + 2592000
-                    AND (SELECT count(*) FROM nd_submission) < $MAX_OUTBOX_SUBMISSIONS
+                    AND $admission
+                ${if (shared) "ON CONFLICT (namespace,tenant,caller_scope,submission_key) DO NOTHING" else ""}
                 RETURNING operation_id, namespace, tenant, caller_scope,
                     namespace=:ns AND tenant=:tenant AND caller_scope=:caller AND submission_key=:key
                     AND request_digest=$OUTBOX_SUBMISSION_DIGEST AND retention_until=:retain
@@ -261,7 +267,12 @@ class DurableClient(
             "execute" to submission.executeUntil, "retain" to submission.retentionUntil,
             "trace" to (inheritedTrace?.traceId ?: trace?.traceId),
             "parent" to (inheritedTrace?.parentSpanId ?: trace?.spanId),
-        )).singleOrNull() ?: throw OutboxAdmissionRejected()
+        )).singleOrNull() ?: run {
+            // A concurrent insert can win after the initial lookup. READ COMMITTED
+            // needs a new statement to see its receipt. Never replay a continuation effect.
+            if (shared) existing(submission)?.let { return it }
+            throw OutboxAdmissionRejected()
+        }
         return db.joinedMutation {
             if (!row.boolean("published")) throw OutboxAdmissionRejected()
             row.string("id")

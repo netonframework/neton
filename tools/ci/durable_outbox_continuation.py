@@ -16,10 +16,12 @@ from saga_forward_cutover import kill, unread_post
 from saga_recovery_capacity import process_log
 
 
-def run(binary):
+def run(binary, *, slots=False):
     with ExitStack() as stack:
         uri, sql = stack.enter_context(database("outbox_migration"))
         sql((ROOT / "neton-durable/sql/postgresql/V055__outbox_continuation_admission.sql").read_text())
+        if slots:
+            sql((ROOT / "neton-durable/sql/postgresql/V079__outbox_submission_slots.sql").read_text())
         sql("""
             INSERT INTO nd_outbox_continuation_profile
             SELECT singleton,resource_id,generation,5,2 FROM nd_outbox_writer WHERE singleton;
@@ -182,6 +184,8 @@ def run(binary):
         expect(accepted(second, "alpha", "normal", key="normal"), ordinary)
         expect(accepted(first, "beta", "redeem", parent=parent), child)
         expect(counts(), "5|5|2|2|2")
+        if slots:
+            expect(sql("SELECT count(operation_id) FROM nd_submission_slot;"), "5")
         expect(sql("""
             SELECT count(*) FROM nd_outbox_continuation c JOIN nd_submission s
                 ON (s.operation_id,s.namespace,s.tenant,s.caller_scope,s.submission_key,s.request_digest)=
@@ -193,4 +197,6 @@ def run(binary):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
-    run(parser.parse_args().binary.resolve(strict=True))
+    binary = parser.parse_args().binary.resolve(strict=True)
+    run(binary)
+    run(binary, slots=True)

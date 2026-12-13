@@ -14,7 +14,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from queue import Queue
 
-from durable_dc03 import database, expect, request, start, stop
+from durable_dc03 import ROOT, database, expect, request, start, stop
 from durable_inbox_migration import verify_restored_control_proofs
 from durable_outbox_drain import hold_receipt
 
@@ -39,7 +39,7 @@ def snapshot(sql):
     """)
 
 
-def run(binary):
+def run(binary, *, slots=False):
     with ExitStack() as stack:
         source, source_sql = stack.enter_context(database("outbox_migration"))
         target, target_sql = stack.enter_context(database("outbox_migration"))
@@ -50,6 +50,8 @@ def run(binary):
         target_binding = ("outbox-destination", 8)
 
         for sql, binding, writable in ((source_sql, source_binding, "true"), (target_sql, target_binding, "false")):
+            if slots:
+                sql((ROOT / "neton-durable/sql/postgresql/V079__outbox_submission_slots.sql").read_text())
             sql("""
                 UPDATE nd_outbox_writer SET resource_id=:'resource',generation=:'epoch',writable=:'writable',dispatch_limit=1;
             """, resource=binding[0], epoch=binding[1], writable=writable)
@@ -346,6 +348,8 @@ def run(binary):
         expect(receiver_sql("SELECT balance,applies FROM ledger;"), "31|3")
         expect(receiver_sql("SELECT count(*) FROM nd_dc03_inbox;"), "3")
         expect(target_sql("SELECT count(*) FROM nd_submission;"), "3")
+        if slots:
+            expect(target_sql("SELECT count(operation_id) FROM nd_submission_slot;"), "3")
         expect(source_sql("SELECT phase FROM nd_migration_control WHERE resource_id=:'resource';", resource=source_binding[0]),
                "RETIRED")
         expect(source_sql("SELECT writable FROM nd_outbox_writer;"), "f")
@@ -358,4 +362,6 @@ def run(binary):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
-    run(parser.parse_args().binary.resolve(strict=True))
+    binary = parser.parse_args().binary.resolve(strict=True)
+    run(binary)
+    run(binary, slots=True)

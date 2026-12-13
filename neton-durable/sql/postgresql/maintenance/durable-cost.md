@@ -24,6 +24,31 @@ database samples client connections, transactions and lock waiters at
 roughly 5 ms intervals. These are observed peaks, not pool checkout counts;
 lockWaitSamples sums waiting sessions across observations, not milliseconds.
 The client reports nearest-rank p99 and completed requests per wall second.
+The opt-in fixture sampler separately reports the peak sqlx4k pool size and
+busy count (size minus idle, rejecting unstable samples). The largest
+sampled pg_locks.waitstart age is a lower bound, not total wait time.
+A separate blocked status request verifies the wait probe outside timing.
+
+## Optional V079 shared EVENT admission
+
+With writers stopped, apply V079 to the keyed Outbox database using a
+maintenance connection and the application schema search path. It takes
+NOWAIT locks and backfills all keys, including compacted identities. On
+contention or overflow roll back; do not delete keys to make it fit.
+The trigger runs as the writer: grant writers and importers SELECT and
+UPDATE(operation_id) on nd_submission_slot. Include this table, both
+foreign keys and the trigger in full backups. Do not truncate it, restore
+it separately or admit writers until constraints and authority are verified.
+Logical imports charge destination slots, never copy physical slot numbers.
+
+Plain EVENT transactions can then share the writer fence. Legacy writers,
+V055 reservations and mixed command/fan-out transactions retain exclusive
+admission. Start a mixed transaction through its composite entry point:
+upgrading an already shared EVENT transaction is rejected. A temporarily
+locked final slot can reject admission; resolve by the original key before
+retrying. The cap is 4096 permanent identities, not a disk-space guarantee.
+The three extra profiles check top-level SQL parity, not equal WAL or
+equal wire trips: slot updates and deferred foreign keys have real costs.
 
 Four fixture processes share a real MinIO object. The read barrier holds
 16 independent leases through overflow refusal, owner detach and GC refusal.
