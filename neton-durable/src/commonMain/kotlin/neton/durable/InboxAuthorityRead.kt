@@ -38,7 +38,11 @@ class InboxAuthorityRead(
     }
 
     private val resolver = MigrationAuthorityResolver(plan.cutover, manifestVersion, plan.cutover.sourceSnapshotDigest,
-        { readSourceRetirement(plan)?.takeIf { it.outboxManifest == null } },
+        {
+            val retirement = readSourceRetirement(plan)
+            currentCoroutineContext().ensureActive()
+            retirement?.takeIf { it.outboxManifest == null }
+        },
         MigrationBatches(targetDb, plan.move.targetResource).authorityReader(expectedGroup))
 
     suspend fun lookupCommitted(id: DeliveryIdentity, expiresAt: Long): AuthorityLookup<DeliveryReceipt> =
@@ -113,7 +117,14 @@ class InboxAuthorityRead(
             // Resolving both writers can outlive access to the key. Do not start the
             // receipt lookup on stale permission; the outer check still guards its reply.
             if (!authorize()) throw CommandDenied()
-            read(proof)?.let { AuthorityLookup.Found(it) } ?: AuthorityLookup.NotFound
+            currentCoroutineContext().ensureActive()
+            val value = try {
+                read(proof)
+            } catch (_: InboxUnavailable) {
+                // Even an unavailable target must pass the final access check after a gate wait.
+                return@authorizedAuthorityRead AuthorityLookup.Unknown
+            }
+            value?.let { AuthorityLookup.Found(it) } ?: AuthorityLookup.NotFound
         }
     }
 }
@@ -125,6 +136,7 @@ internal suspend fun authorizedAuditRead(authorize: suspend () -> Boolean,
 internal suspend fun <T : Any> authorizedAuthorityRead(authorize: suspend () -> Boolean,
     read: suspend () -> AuthorityLookup<T>): AuthorityLookup<T> = authorityRead {
     if (!authorize()) throw CommandDenied()
+    currentCoroutineContext().ensureActive()
     val result = try {
         read()
     } catch (conflict: DeliveryConflict) {
@@ -132,6 +144,7 @@ internal suspend fun <T : Any> authorizedAuthorityRead(authorize: suspend () -> 
         throw conflict
     }
     if (!authorize()) throw CommandDenied()
+    currentCoroutineContext().ensureActive()
     result
 }
 

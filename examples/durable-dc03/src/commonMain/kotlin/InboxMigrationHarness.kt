@@ -22,6 +22,9 @@ import neton.durable.MigrationAuthority
 import neton.durable.MigrationBatch
 import neton.durable.MigrationBatchConflict
 import neton.durable.MigrationBatches
+import neton.durable.MigrationGroupMember
+import neton.durable.MigrationRetirementReceipt
+import neton.durable.MultiResourceMigration
 import neton.durable.PostgresResultOutbox
 import neton.durable.ResultDeliveryState
 import neton.durable.ResultDeliverySummary
@@ -186,6 +189,7 @@ internal suspend fun resultInboxCutover(source: DbContext, target: DbContext, ac
 internal suspend fun inboxMigrationHarness(source: DbContext, target: DbContext) {
     val incarnation = "bba77e48-701b-46b4-a039-923a06594785"
     val deadline = 4_000_000_000L
+    val retired = mutableMapOf<MigrationGroupMember, MigrationRetirementReceipt>()
     for (profile in InboxProfile.entries) {
         val scope = InboxScope("fixture-inbox-${profile.name}", "tenant", "sender", "receiver")
         val move = InboxMove(scope, profile, "fixture-inbox", "source-${profile.name}", 1,
@@ -332,15 +336,73 @@ internal suspend fun inboxMigrationHarness(source: DbContext, target: DbContext)
             changeDigest("a")
         }
         expectInboxFailure<MigrationBatchConflict> { to.activate(targetAuthority, plan, version, from::retirement) }
-        check(from.retire(sourceAuthority, plan, to::reservation) == from.retirement(plan))
+        val retirement = from.retire(sourceAuthority, plan, to::reservation)
+        check(retirement == from.retirement(plan))
+        expectInboxFailure<MigrationBatchConflict> {
+            to.activate(targetAuthority, plan, version) { retirement.copy(outboxManifest = plan.cutover.sourceSnapshotDigest) }
+        }
+        check(target.fetchAll("SELECT 1 FROM nd_migration_activation WHERE resource_id=:resource", resource).isEmpty())
         val activation = to.activate(targetAuthority, plan, version, from::retirement)
-        check(to.activate(targetAuthority, plan, version, from::retirement) == activation)
+        suspend fun replay() = to.activate(targetAuthority, plan, version) { error("replay polled retired source") }
+        check(replay() == activation)
+        retired[MigrationGroupMember(plan.cutover, version, plan.cutover.sourceSnapshotDigest)] = retirement
+        if (retired.size == 2) {
+            val group = MultiResourceMigration(target, retired.keys.toList())
+            val barrier = checkNotNull(group.authorize { requested -> retired.values.single { it.plan == requested } })
+            expectInboxFailure<MigrationBatchConflict> { to.activateGrouped(targetAuthority, plan, version, barrier) }
+            check(replay() == activation)
+        }
         check(from.retire(sourceAuthority, plan) { error("retirement replay consulted target") } == from.retirement(plan))
         val routed = InboxAuthorityRead(target, plan, version, from::retirement)
         suspend fun aliasStatus() = if (profile == InboxProfile.ASYNC) routed.lookupAsync(alias, deadline)
             else routed.lookupCommitted(alias, deadline)
         val originalAlias = aliasStatus()
         check(originalAlias == AuthorityLookup.Found(if (profile == InboxProfile.ASYNC) asyncReceipts[1] else syncReceipts[1]))
+        suspend fun lookup(reader: InboxAuthorityRead, key: DeliveryIdentity, access: suspend () -> Boolean) =
+            if (profile == InboxProfile.ASYNC) reader.lookupAsync(key, deadline, access)
+            else reader.lookupCommitted(key, deadline, access)
+        val missing = id("missing", "missing")
+        val changed = alias.copy(requestDigest = "b".repeat(64))
+        var reads = 0
+        val counted = InboxAuthorityRead(target, plan, version) { reads++; from.retirement(it) }
+        for (store in listOf(source, target)) {
+            store.transaction {
+                expectInboxFailure<IllegalStateException> { lookup(counted, alias) { true } }
+                expectInboxFailure<IllegalStateException> { replay() }
+            }
+        }
+        expectInboxFailure<IllegalArgumentException> { lookup(counted, alias.copy(tenant = "foreign")) { true } }
+        expectInboxFailure<CommandDenied> { lookup(counted, alias) { false } }
+        check(reads == 0)
+        suspend fun revoked(key: DeliveryIdentity) {
+            var checks = 0
+            expectInboxFailure<CommandDenied> { lookup(counted, key) { ++checks < 3 } }
+            check(checks == 3)
+        }
+        for (key in listOf(alias, missing, changed)) revoked(key)
+        check(reads == 3)
+        suspend fun incomplete() {
+            for (key in listOf(canonical, alias, missing, changed))
+                check(lookup(routed, key) { true } == AuthorityLookup.Unknown)
+            revoked(alias)
+            expectInboxFailure<MigrationBatchConflict> { replay() }
+        }
+        changeControl("cursor_pos=cursor_pos+1")
+        incomplete()
+        changeControl("cursor_pos=cursor_pos-1")
+        suspend fun firstCursor(value: Long) {
+            check(target.execute("""
+                UPDATE nd_migration_batch SET cursor_before=:value
+                WHERE resource_id=:resource AND manifest_version=1
+            """.trimIndent(), resource + ("value" to value)) == 1L)
+        }
+        firstCursor(-1)
+        incomplete()
+        firstCursor(0)
+        check(replay() == activation && aliasStatus() == originalAlias)
+        check(lookup(routed, missing) { true } == AuthorityLookup.NotFound)
+        expectInboxFailure<neton.durable.DeliveryConflict> { lookup(routed, changed) { true } }
+        println("DC-29/DC-35/DC-42 $profile PASS: standalone replay, page chain, transaction boundaries and revocation")
         suspend fun changeCanonical(field: String, value: String) {
             check(target.execute("UPDATE $table SET $field=$value WHERE namespace=:ns AND message_id=:msg",
                 mapOf("ns" to scope.namespace, "msg" to canonical.messageId)) == 1L)
@@ -389,6 +451,7 @@ internal suspend fun inboxMigrationHarness(source: DbContext, target: DbContext)
             expectInboxFailure<InboxUnavailable> { syncFrom.lookup(alias, deadline) }
         }
         check(effects == 1)
+        check(replay() == activation && aliasStatus() == originalAlias)
     }
     if (source.fetchAll("SELECT to_regclass('nd_async_result_outbox') IS NOT NULL AS installed").single().boolean("installed")) {
         verifyExpiredSuccessClaim(source, deadline, afterEnqueue = false)

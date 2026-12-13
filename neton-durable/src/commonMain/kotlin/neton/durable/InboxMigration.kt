@@ -96,10 +96,10 @@ internal suspend fun DbContext.isInboxSource(resource: String): Boolean =
 // A damaged control chain must not make a fenced scope look like a never-migrated writer.
 private suspend fun DbContext.inboxFence(scope: InboxScope): Row? = fetchAll("""
     SELECT f.profile,f.standby,f.opened,f.resource_id,p.source_snapshot_digest,p.activation_group,c.plan_digest,c.cursor_pos,
-           kind.pooled,
+           kind.pooled,history.complete,
            p.migration_id,p.source_resource,p.source_epoch,p.target_resource,p.target_epoch,p.target_incarnation::text AS incarnation,
            a.receipt_id::text AS activation_id,a.retirement_id::text AS retirement_id,a.manifest_version,
-           (f.standby AND f.opened AND f.resource_id=p.target_resource AND NOT p.outbox_managed
+           (f.standby AND f.opened AND history.complete AND f.resource_id=p.target_resource AND NOT p.outbox_managed
             AND c.phase='ACTIVATED' AND c.verified_version=c.manifest_version AND c.verified_digest=p.source_snapshot_digest
             AND c.plan_digest=encode(sha256(convert_to(CASE WHEN kind.pooled THEN
                 'neton-result-pool-plan-v1:' || p.source_snapshot_digest
@@ -111,6 +111,19 @@ private suspend fun DbContext.inboxFence(scope: InboxScope): Row? = fetchAll("""
     LEFT JOIN nd_migration_control c USING (resource_id,migration_id)
     LEFT JOIN nd_migration_activation a USING (resource_id,migration_id)
     CROSS JOIN LATERAL (SELECT coalesce((to_jsonb(f)->>'result_pool_managed')::boolean,false) AS pooled) kind
+    -- Live receipts can advance after activation. Validate the immutable page chain instead.
+    CROSS JOIN LATERAL (
+        SELECT (count(*)=c.manifest_version AND coalesce(max(page.cursor_after),0)=c.cursor_pos
+            AND coalesce(bool_and(page.manifest_version=page.ordinal AND page.cursor_before=page.previous
+                AND page.cursor_after-page.cursor_before BETWEEN 1 AND 4),true)) IS TRUE AS complete
+        FROM (
+            SELECT b.manifest_version,b.cursor_before,b.cursor_after,
+                row_number() OVER pages AS ordinal,lag(b.cursor_after,1,0::bigint) OVER pages AS previous
+            FROM nd_migration_batch b
+            WHERE (b.resource_id,b.migration_id)=(c.resource_id,c.migration_id)
+            WINDOW pages AS (ORDER BY b.manifest_version)
+        ) page
+    ) history
     WHERE $inboxWhere
 """.trimIndent(), scope.params()).singleOrNull()
 
@@ -202,6 +215,7 @@ class InboxMigration(private val db: DbContext, private val resource: String, pr
     private suspend fun DbContext.standbyManifest(plan: InboxMigrationPlan): String {
         val fence = inboxFence(plan.move.scope) ?: throw MigrationBatchConflict()
         requireFence(plan, fence, standby = true)
+        if (!fence.boolean("complete")) throw MigrationBatchConflict()
         return InboxSnapshot.manifest(this, plan.move, fence.long("cursor_pos"))
     }
 
@@ -223,10 +237,13 @@ class InboxMigration(private val db: DbContext, private val resource: String, pr
     }
 
     suspend fun retirement(plan: InboxMigrationPlan): MigrationRetirementReceipt? {
-        check(!db.inTransaction())
-        db.validatePlan(plan, standby = false)
-        requireFence(plan, db.inboxFence(plan.move.scope), standby = false)
-        return batches.retirement(plan.cutover)
+        db.requireStandaloneInbox()
+        db.transaction {
+            limitDurableWaits(lockMillis = 1_000, statementMillis = AUTHORITY_READ_MILLIS.toInt())
+            validatePlan(plan, standby = false)
+            requireFence(plan, inboxFence(plan.move.scope), standby = false)
+        }
+        return batches.retirement(plan.cutover)?.takeIf { it.outboxManifest == null }
     }
 
     suspend fun retire(authority: MigrationAuthority, plan: InboxMigrationPlan,
@@ -256,17 +273,33 @@ class InboxMigration(private val db: DbContext, private val resource: String, pr
         check(!db.inTransaction())
         db.validatePlan(plan, standby = true)
         requireAuthority(authority, plan)
-        requireFence(plan, db.inboxFence(plan.move.scope), standby = true, allowOpened = true)
+        val initial = db.inboxFence(plan.move.scope) ?: throw MigrationBatchConflict()
+        requireFence(plan, initial, standby = true, allowOpened = true)
+        // Generic activation returns a historical receipt on retry without invoking admit or the
+        // retirement reader. Bind that fast path to the same group and exact source retirement.
+        val group = initial.stringOrNull("activation_group")
+        if ((group == null) != (barrier == null)) throw MigrationBatchConflict()
+        val member = MigrationGroupMember(plan.cutover, version, plan.cutover.sourceSnapshotDigest)
+        val groupedProof = barrier?.let {
+            val proof = it.retirement(member) ?: throw MigrationBatchConflict()
+            if (group == null || proof.outboxManifest != null || !it.matches(group, member, proof))
+                throw MigrationBatchConflict()
+            proof
+        }
         val admit: suspend DbContext.() -> Unit = {
             inboxLock(plan.move.scope, exclusive = true)
             if (standbyManifest(plan) != plan.cutover.sourceSnapshotDigest) throw MigrationBatchConflict()
             check(execute("UPDATE nd_inbox_cutover SET opened=true WHERE $inboxWhere", plan.move.scope.params()) == 1L)
         }
-        val receipt = batches.activateInbox(authority, plan, version, this, barrier, trustedRetirement, admit)
+        val receipt = batches.activateInbox(authority, plan, version, this, barrier,
+            { trustedRetirement(it)?.takeIf { proof -> proof.outboxManifest == null } }, admit)
         // Generic activation replay does not invoke our admission callback.
         val opened = db.inboxFence(plan.move.scope)
         requireFence(plan, opened, standby = true, allowOpened = true)
-        if (opened?.boolean("opened") != true) throw MigrationBatchConflict()
+        if (opened?.boolean("opened") != true || opened.stringOrNull("activation_group") != group ||
+            opened.string("activation_id") != receipt.receiptId || opened.string("retirement_id") != receipt.retirementId ||
+            opened.long("manifest_version") != version ||
+            (groupedProof != null && groupedProof.receiptId != receipt.retirementId)) throw MigrationBatchConflict()
         return receipt
     }
 

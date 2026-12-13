@@ -158,6 +158,18 @@ def migrated_keys(binary):
         incomplete_pool()
         dst("UPDATE nd_migration_control SET cursor_pos=cursor_pos-1;")
         available()
+        # Preserve final cursor, row count, signed snapshot and activation. A broken first page
+        # cannot authorize a hit, miss, conflict or duplicate acceptance on the new writer.
+        expect(dst("UPDATE nd_migration_batch SET cursor_before=-1 WHERE manifest_version=1 "
+                   "AND cursor_before=0 RETURNING batch_id IS NOT NULL;"), "t")
+        try:
+            incomplete_pool()
+            expect(dst("SELECT count(*) FROM nd_async_inbox;"), "2")
+            expect(dst("SELECT receipt_id FROM nd_async_result_pool_charge;"), ids[0])
+        finally:
+            expect(dst("UPDATE nd_migration_batch SET cursor_before=0 WHERE manifest_version=1 "
+                       "AND cursor_before=-1 RETURNING batch_id IS NOT NULL;"), "t")
+        available()
         dst("UPDATE nd_migration_control SET verified_version=NULL,verified_digest=NULL;")
         unavailable(new)
         expect(call("lookup", lookup), b"UNKNOWN")

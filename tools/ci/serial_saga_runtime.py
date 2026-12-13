@@ -1191,9 +1191,55 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             expect(counts(), "0|0|0|0|0")
             expect(call("start-status", "original"), (404, b"UNKNOWN"))
             coordinator("DROP TRIGGER rebound_start ON fixture_start_effect; DROP FUNCTION rebound_start();")
+            # The pending lane stays correct, but the application's last deferred write
+            # detaches the entire scope from the pool admitted by the outer transaction.
+            coordinator("""
+                CREATE SEQUENCE scope_unbound;
+                CREATE FUNCTION unbind_scope() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    UPDATE ns_serial_saga_scope_capacity SET pool=NULL WHERE pool='serial-fixture';
+                    IF FOUND THEN PERFORM nextval('scope_unbound'); END IF;
+                    RETURN NULL;
+                END $$;
+                CREATE CONSTRAINT TRIGGER unbind_scope AFTER INSERT ON fixture_start_effect
+                    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION unbind_scope();
+            """)
+            expect(call("enqueue", start_wire), (409, b"FENCED"))
+            expect(coordinator("SELECT last_value,is_called FROM scope_unbound;"), "1|t")
+            expect(coordinator("SELECT pool FROM ns_serial_saga_scope_capacity;"), "serial-fixture")
+            expect(counts(), "0|0|0|0|0")
+            expect(traffic, Counter())
+            coordinator("DROP TRIGGER unbind_scope ON fixture_start_effect; DROP FUNCTION unbind_scope();")
             for action in ("enqueue-rollback", "enqueue-caught"):
                 expect(call(action, start_wire), (409, b"CONFLICT"))
                 expect(counts(), "0|0|0|0|0")
+            # Cancel the database statement during the deferred flush, after all JOIN writes.
+            coordinator("""
+                CREATE TABLE start_exit_gate(id integer PRIMARY KEY);
+                CREATE FUNCTION park_start_exit() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    PERFORM id FROM start_exit_gate FOR UPDATE;
+                    RETURN NULL;
+                END $$;
+                CREATE CONSTRAINT TRIGGER park_start_exit AFTER INSERT ON fixture_start_effect
+                    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION park_start_exit();
+            """)
+            with ThreadPoolExecutor(1) as pool:
+                with _hold_fixture_lock(coordinator, """
+                    LOCK TABLE start_exit_gate IN EXCLUSIVE MODE; SELECT pg_backend_pid();
+                """.strip(), "deferred Saga start verification") as blocked:
+                    pending = pool.submit(call, "enqueue", start_wire)
+                    blocked(1)
+                    expect(coordinator("""
+                        SELECT pg_cancel_backend(pid) FROM pg_locks
+                        WHERE database=(SELECT oid FROM pg_database WHERE datname=current_database())
+                          AND relation='start_exit_gate'::regclass AND NOT granted AND mode='RowShareLock';
+                    """), "t")
+                    expect(pending.result(timeout=6)[0], 500)
+            expect(counts(), "0|0|0|0|0")
+            expect(call("start-status", "original"), (404, b"UNKNOWN"))
+            expect(traffic, Counter())
+            coordinator("DROP TRIGGER park_start_exit ON fixture_start_effect; DROP FUNCTION park_start_exit();")
             with ThreadPoolExecutor(1) as pool:
                 with _hold_fixture_lock(coordinator, """
                     LOCK TABLE fixture_start_effect IN SHARE MODE; SELECT pg_backend_pid();
@@ -1221,8 +1267,42 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             for route, wire in (("start-status", "original"), ("enqueue", start_wire)):
                 expect(call(route, wire), (409, b"FENCED"))
             coordinator("UPDATE ns_serial_saga_pending_capacity SET lane='NORMAL';")
+            # ON CONFLICT skips the new start, but its BEFORE trigger can still queue
+            # application work. Neither change breaks the structural start lookup.
+            coordinator("""
+                CREATE TABLE replay_write(id integer);
+                CREATE SEQUENCE replay_drift_seen;
+                CREATE FUNCTION queue_replay_write() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN INSERT INTO replay_write VALUES (1); RETURN NEW; END $$;
+                CREATE TRIGGER queue_replay_write BEFORE INSERT ON ns_saga_start
+                    FOR EACH ROW EXECUTE FUNCTION queue_replay_write();
+            """)
+            snapshot = """SELECT to_jsonb(s),to_jsonb(i) FROM ns_serial_saga s
+                          JOIN ns_serial_saga_intent i USING(saga_id);"""
+            saved = coordinator(snapshot)
+            for n, damage in enumerate(("UPDATE ns_serial_saga SET revision=revision+1",
+                                        "UPDATE ns_serial_saga_intent SET operation='rerouted'"), 1):
+                coordinator(f"""
+                    CREATE FUNCTION drift_replay() RETURNS trigger LANGUAGE plpgsql AS $$
+                    BEGIN
+                        {damage};
+                        IF FOUND THEN PERFORM nextval('replay_drift_seen'); END IF;
+                        RETURN NULL;
+                    END $$;
+                    CREATE CONSTRAINT TRIGGER drift_replay AFTER INSERT ON replay_write
+                        DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION drift_replay();
+                """)
+                expect(call("enqueue", start_wire), (409, b"FENCED"))
+                expect(coordinator("SELECT last_value,is_called FROM replay_drift_seen;"), f"{n}|t")
+                expect(coordinator("SELECT count(*) FROM replay_write;"), "0")
+                expect(coordinator(snapshot), saved)
+                expect(counts(), "1|1|1|1|1")
+                expect(traffic, Counter())
+                coordinator("DROP TRIGGER drift_replay ON replay_write; DROP FUNCTION drift_replay();")
+            coordinator("DROP TRIGGER queue_replay_write ON ns_saga_start; DROP FUNCTION queue_replay_write();")
             expect(call("start-status", "original"), original)
             expect(call("enqueue", start_wire), original)
+            print("DC-42/DC-54 Saga JOIN PASS: deferred pool loss and replay checkpoint/intent drift roll back")
             expect(counts(), "1|1|1|1|1")
             progress()
             expect(stock("SELECT count(*) FROM serial_fixture_effect WHERE operation='reserve';"), "1")

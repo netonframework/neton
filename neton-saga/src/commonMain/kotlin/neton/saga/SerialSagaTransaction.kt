@@ -27,11 +27,24 @@ private class StartScope(val runtime: SerialSagaRuntime) : AbstractCoroutineCont
 }
 
 internal suspend fun verifySagaStartBeforeCommit(verify: suspend DbContext.() -> Unit) {
-    checkNotNull(currentCoroutineContext()[StartScope]).checks.add(verify)
+    val context = currentCoroutineContext()
+    context.ensureActive()
+    val proof = checkNotNull(context[StartScope])
+    check(proof.owner != null && proof.owner === context[Job])
+    proof.checks.add(verify)
+}
+
+internal suspend fun DbContext.requireStandaloneSaga() {
+    val context = currentCoroutineContext()
+    context.ensureActive()
+    // A different DbContext may not see the transaction that holds the start gate.
+    check(context[StartScope] == null && !inTransaction()) { "Saga API requires its own transaction boundary" }
 }
 
 internal suspend fun <T> prepareSagaStart(runtime: SerialSagaRuntime, db: DbContext, writer: DbContext,
+    verifyWriter: suspend DbContext.() -> Unit,
     block: suspend DbContext.() -> T): T {
+    currentCoroutineContext().ensureActive()
     if (db.transactionIdentity() != null) return enlistedSagaStart(runtime, db) { block(db) }
     check(currentCoroutineContext()[StartScope] == null) { "Expired Saga start transaction" }
     val proof = StartScope(runtime)
@@ -43,11 +56,21 @@ internal suspend fun <T> prepareSagaStart(runtime: SerialSagaRuntime, db: DbCont
             proof.owner = checkNotNull(currentCoroutineContext()[Job])
             proof.writer = this
             try {
+                currentCoroutineContext().ensureActive()
                 val result = block(db)
                 currentCoroutineContext().ensureActive()
+                // Revoke JOIN rights before running any exit checks.
+                proof.owner = null
                 // Flush deferred application writes before checking every nested JOIN.
-                if (proof.checks.isNotEmpty()) execute("SET CONSTRAINTS ALL IMMEDIATE")
-                for (verify in proof.checks) verify(this)
+                if (proof.checks.isNotEmpty()) {
+                    execute("SET CONSTRAINTS ALL IMMEDIATE")
+                    currentCoroutineContext().ensureActive()
+                    verifyWriter()
+                    for (verify in proof.checks) {
+                        currentCoroutineContext().ensureActive()
+                        verify(this)
+                    }
+                }
                 currentCoroutineContext().ensureActive()
                 result
             } finally {

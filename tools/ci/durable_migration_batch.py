@@ -13,6 +13,26 @@ from pathlib import Path
 from durable_dc03 import database, expect, hold_table, request, start
 
 
+def reject_deferred_change(sql, call, operation, body, change):
+    before = sql("SELECT to_jsonb(c) FROM nd_migration_control c;")
+    sql(f"""
+        CREATE SEQUENCE control_fault;
+        CREATE FUNCTION change_control() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            IF nextval('control_fault')=1 THEN
+                {change};
+            END IF;
+            RETURN NULL;
+        END $$;
+        CREATE CONSTRAINT TRIGGER control_fault AFTER UPDATE ON nd_migration_control
+            DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION change_control();
+    """)
+    expect(call(operation, body), (409, b"CONFLICT"))
+    expect(sql("SELECT is_called FROM control_fault;"), "t")
+    expect(sql("SELECT to_jsonb(c) FROM nd_migration_control c;"), before)
+    sql("DROP TRIGGER control_fault ON nd_migration_control; DROP FUNCTION change_control(); DROP SEQUENCE control_fault;")
+
+
 def run(binary):
     with ExitStack() as stack:
         uri, sql = stack.enter_context(database("migration"))
@@ -113,6 +133,17 @@ def run(binary):
             expect(sql("SELECT state FROM nd_payload WHERE object_key=:'key';", key=winning_key), "STAGED")
             sql("DROP TRIGGER damage_checkpoint ON nd_migration_control;")
         sql("DROP FUNCTION damage_checkpoint(); DROP SEQUENCE checkpoint_fault;")
+        for change in (
+            "UPDATE nd_migration_batch SET receipt_id=gen_random_uuid() WHERE batch_id='second'",
+            "UPDATE nd_migration_mapping SET external_idempotency_key='changed' WHERE batch_id='second'",
+            "UPDATE nd_migration_batch_payload SET size_bytes=size_bytes+1 WHERE batch_id='second'",
+            "UPDATE nd_migration_control SET controller_until=controller_until+interval '1 hour'",
+        ):
+            reject_deferred_change(sql, call, "batch", second, change)
+            expect(snapshot(), "1|1|1|FROZEN|1|1")
+            expect(sql("SELECT count(*) FROM nd_migration_mapping;"), "1")
+            expect(sql("SELECT count(*) FROM nd_migration_batch_payload;"), "0")
+            expect(sql("SELECT state FROM nd_payload WHERE object_key=:'key';", key=winning_key), "STAGED")
         print("DC-50 checkpoint PASS: cursor, token, receipt, mapping and payload drift each roll back the batch")
         with socket.create_connection(("127.0.0.1", other_port), timeout=10) as conn:
             head = (f"POST /migration/batch HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {auth}\r\n"
@@ -171,7 +202,11 @@ def run(binary):
         """)
         expect(manifest, f"{winning_key}|{hashlib.sha256(b'two').hexdigest()}|3")
         digest = hashlib.sha256(f"{contents}|{manifest}|{first_target}|{second_target}".encode()).hexdigest()
+        reject_deferred_change(sql, call, "verify", f"controller|2|{digest}",
+                               "UPDATE nd_migration_control SET verified_digest=repeat('c',64)")
         expect(call("verify", f"controller|2|{digest}"), (200, b"VERIFIED"))
+        reject_deferred_change(sql, call, "activate", f"controller|2|{digest}",
+                               "UPDATE nd_migration_control SET cursor_pos=cursor_pos+1")
         expect(call("activate", f"controller|2|{digest}"), (200, b"ACTIVATED"))
         expect(call("batch", "controller|third|2|2|3|three"), (409, b"CONFLICT"))
         expect(snapshot(), "2|2|2|ACTIVATED|2|2")
@@ -217,6 +252,10 @@ def controller_recovery(binary):
             status, receipt = pending.result()
             expect(status, 200)
         expect(phase(), "FROZEN|1|1|-")
+        reject_deferred_change(sql, call, "takeover", "controller",
+                               "UPDATE nd_migration_control SET controller_token='substituted'")
+        reject_deferred_change(sql, call, "takeover", "controller",
+                               "UPDATE nd_migration_control SET manifest_version=manifest_version+1")
         status, body = call("takeover", "controller")
         expect(status, 200)
         token = body.decode()
@@ -228,7 +267,11 @@ def controller_recovery(binary):
         expect(call("batch", f"{token}|locked|0|0|1|locked"), (200, receipt))
         expect(call("verify", f"{token}|0|{initial}"), (409, b"CONFLICT"))
         expect(call("activate", f"{token}|0|{initial}"), (409, b"CONFLICT"))
+        reject_deferred_change(sql, call, "renew", token,
+                               "UPDATE nd_migration_control SET controller_until=controller_until+interval '1 hour'")
         expect(call("renew", token), (200, b"RENEWED"))
+        expect(call("batch", f"{token}|locked|0|0|1|locked"), (200, receipt))
+        print("DC-46/DC-50 PASS: deferred token, lease and checkpoint replacement rolled back; receipt unchanged")
         old_worker.kill()
         old_worker.wait(timeout=5)
         _, port_a = start(stack, binary, "migration", uri, auth)
@@ -317,6 +360,18 @@ def cross_db_cutover(binary):
             FROM bad_retirement CROSS JOIN nd_migration_control WHERE resource_id='origin';
         """), "t|FROZEN|0")
         source_sql("DROP TRIGGER substitute_manifest ON nd_migration_retirement;")
+        # V014 must reject receipt replacement itself. Then change a writable control
+        # field to prove the runtime checks the same transaction after deferred writes.
+        reject_deferred_change(source_sql, lambda op, data: call(origin_a, op, data), "retire", body(), """
+            BEGIN
+                UPDATE nd_migration_retirement SET receipt_id=gen_random_uuid();
+                RAISE EXCEPTION 'retirement receipt was mutable';
+            EXCEPTION WHEN check_violation THEN
+                UPDATE nd_migration_control SET controller_until=controller_until+interval '1 hour';
+            END
+        """)
+        expect(source_sql("SELECT count(*) FROM nd_migration_retirement;"), "0")
+        expect(call(dest_a, "activate"), (409, b"CONFLICT"))
 
         with ThreadPoolExecutor(max_workers=1) as pool:
             with hold_table(source_sql, "migration_commit_gate") as blocked:
@@ -355,6 +410,17 @@ def cross_db_cutover(binary):
             FROM bad_activation CROSS JOIN nd_migration_control WHERE resource_id='dest-a';
         """), "t|FROZEN|0|0")
         sql_a("DROP TRIGGER substitute_proof ON nd_migration_activation;")
+        reject_deferred_change(sql_a, lambda op, data: call(dest_a, op, data), "activate", body(), """
+            BEGIN
+                UPDATE nd_migration_activation SET retirement_id=gen_random_uuid();
+                RAISE EXCEPTION 'activation proof was mutable';
+            EXCEPTION WHEN check_violation THEN
+                UPDATE nd_migration_control SET cursor_pos=cursor_pos+1;
+            END
+        """)
+        expect(sql_a("SELECT count(*) FROM nd_migration_activation;"), "0")
+        expect(sql_a("SELECT count(*) FROM fixture_import WHERE value='opened';"), "0")
+        expect(call(origin_a, "retirement"), (200, receipt_wire))
         print("DC-47/DC-48 PASS: substituted retirement manifest and activation proof cannot commit")
 
         # Rebuild the same logical target in a separate database, with a registered new

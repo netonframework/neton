@@ -80,7 +80,10 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
 
     internal suspend fun <T> prepareStart(context: DbContext, block: suspend DbContext.() -> T): T {
         check(context === db) { "Saga start requires its bound DbContext" }
-        return prepareSagaStart(this, db, startWriter, block)
+        return prepareSagaStart(this, db, startWriter, verifyWriter = {
+            // The shared fence blocks another writer, not our own deferred SQL. Never bind anew here.
+            if (!serialSagaWriterAuthorized(scope, writerEpoch, runtime = writeDb)) throw SerialSagaWriterFenced()
+        }, block = block)
     }
 
     /** Requires db.transaction(runtime). The returned handle is not a committed receipt. */
@@ -120,12 +123,19 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
         }
         if (!created) {
             val saved = lock(receipt.sagaId) ?: throw SagaStartConflict()
-            saved.current?.let { invocation(saved, it) }
+            val pending = saved.current?.let {
+                findInvocation(saved, it, includeDrain = true) ?: throw SerialSagaWriterFenced()
+            }
             verifySagaStartBeforeCommit {
                 val row = serialStartView(scope, writeDb.poolKey, effects, "b.flow_name=:flow AND b.start_key=:key",
                     mapOf("flow" to flow, "key" to key))
                 if (row == null || !row.boolean("complete") || row.string("saga_id") != receipt.sagaId ||
                     row.int("flow_version") != version || row.string("input_digest") != digest)
+                    throw SerialSagaWriterFenced()
+                // A replay owns the checkpoint lock. A still-valid shape is not proof that
+                // application SQL left the original checkpoint and dispatch evidence intact.
+                if (lock(receipt.sagaId) != saved || (pending != null &&
+                        findInvocation(saved, pending.intent.ref.invocationId, includeDrain = true) != pending))
                     throw SerialSagaWriterFenced()
             }
         }
@@ -879,8 +889,8 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
         return saga
     }
 
-    private suspend fun DbContext.findInvocation(saga: Checkpoint, id: String, forUpdate: Boolean = false): Invocation? {
-        val includeDrain = writerEpoch != 0L
+    private suspend fun DbContext.findInvocation(saga: Checkpoint, id: String, forUpdate: Boolean = false,
+        includeDrain: Boolean = writerEpoch != 0L): Invocation? {
         val drainColumn = if (includeDrain) ",to_jsonb(i)->>'drain_result_json' AS drain_result" else ""
         val lock = if (forUpdate) " FOR UPDATE" else ""
         return fetchAll("SELECT $INTENT_COLUMNS $drainColumn FROM ns_serial_saga_intent i WHERE saga_id=CAST(:id AS uuid) AND invocation_id=:inv$lock",
@@ -920,7 +930,7 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
 
     private suspend fun DbContext.now(): Long = fetchAll("SELECT $CLOCK AS now_ms").single().long("now_ms")
     private fun definition(saga: Checkpoint) = definitions[saga.flow to saga.version]
-    private suspend fun boundary() = check(!db.inTransaction()) { "Saga API requires its own transaction boundary" }
+    private suspend fun boundary() = db.requireStandaloneSaga()
 
     private data class Checkpoint(val id: String, val flow: String, val version: Int, val revision: Int,
         val state: SerialSagaState, val current: String?, val stop: String?, val attention: String?, val input: JsonElement,
