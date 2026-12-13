@@ -178,7 +178,7 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
                        to_regclass('public.nd_result_pool_move') IS NOT NULL AS transferable
             """.trimIndent()).single()
             if (!schema.boolean("installed")) throw ResultOutboxUnavailable()
-            reserveAccepted(transaction, acceptUntil)
+            reserveAccepted(transaction, receiptId, acceptUntil)
             val binding = args + mapOf("operation" to operationId, "deadline" to sendUntil, "receipt" to receiptId)
             if (poolId == null && transaction.execute("""
                 UPDATE nd_async_inbox SET result_operation_id=CAST(:operation AS uuid),result_send_until=:deadline
@@ -224,15 +224,23 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
     }
 
     /** Called after inserting a canonical Inbox row, while both the record and its reservation are uncommitted. */
-    internal suspend fun reserveAccepted(transaction: DbContext, acceptUntil: Long) {
+    internal suspend fun reserveAccepted(transaction: DbContext, receiptId: String, acceptUntil: Long) {
         check(transaction === db && db.inTransaction()) { "RESULT reservation needs its Inbox transaction" }
         db.awaitEnqueueGate()
+        checkReservation(receiptId, acceptUntil)
+        // The gate excludes other writers, not later JOINs or deferred triggers in
+        // this transaction. A pending receipt must still own an unused slot at exit.
+        db.atAsyncInboxExit(scope) { checkReservation(receiptId, acceptUntil) }
+    }
+
+    private suspend fun checkReservation(receiptId: String, acceptUntil: Long) {
         val row = db.fetchAll("""
-            SELECT :deadline>extract(epoch FROM clock_timestamp()) AS live, capacity.*
+            SELECT :deadline>extract(epoch FROM clock_timestamp()) AS live, capacity.fits,
+                   NOT EXISTS (SELECT FROM nd_async_result_outbox WHERE receipt_id=CAST(:receipt AS uuid)) AS unused
             FROM (${resultScopeCapacity(pooled = false)}) capacity
-        """.trimIndent(), args + ("deadline" to acceptUntil)).single()
+        """.trimIndent(), args + mapOf("deadline" to acceptUntil, "receipt" to receiptId)).single()
         if (!row.boolean("live")) throw DeliveryExpired()
-        if (!row.boolean("fits")) throw ResultOutboxUnavailable()
+        if (!row.boolean("fits") || !row.boolean("unused")) throw ResultOutboxUnavailable()
     }
 
     /** After owner admission a failed enqueue aborts the Inbox transaction even if the sink catches it. */

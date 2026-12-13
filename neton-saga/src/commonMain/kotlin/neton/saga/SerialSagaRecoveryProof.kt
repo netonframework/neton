@@ -36,9 +36,23 @@ internal suspend fun DbContext.serialDecisionProof(id: String, mark: String? = n
     val includeArchive = schema.boolean("registry") && archiveDomain != null
     val archive = if (includeArchive)
         "(SELECT to_jsonb(m) FROM ns_serial_saga_command_scope m WHERE m.command_scope=:archive)" else "NULL::jsonb"
+    // The gate stabilizes this pool across the decision and its deferred audit.
+    // Include only grants for this Saga, never the mutable backlog of other workflows.
+    val capacity = if (serialCapacityGate == null) "NULL::jsonb" else """
+        (SELECT jsonb_build_array(binding,profile,(
+            SELECT jsonb_agg(jsonb_build_array(i.invocation_id,p,w) ORDER BY i.invocation_id)
+            FROM ns_serial_saga_intent i
+            LEFT JOIN ns_serial_saga_pending_capacity p ON p.scope=binding.pool AND p.invocation_id=i.invocation_id
+            LEFT JOIN ns_serial_saga_worker_capacity w ON w.scope=binding.pool AND w.invocation_id=i.invocation_id
+            WHERE i.saga_id=s.saga_id
+        ))
+        FROM ns_serial_saga_scope_capacity binding
+        JOIN ns_serial_saga_capacity_profile profile ON profile.scope=binding.pool
+        WHERE binding.namespace=b.namespace AND binding.tenant=b.tenant AND binding.caller_scope=b.caller_scope)
+    """.trimIndent()
     val args = mapOf("id" to id, "mark" to mark, "receipt" to receipt)
     return fetchAll("""
-        SELECT encode(sha256(convert_to(jsonb_build_array(b,s,$retention,$archive,
+        SELECT encode(sha256(convert_to(jsonb_build_array(b,s,$retention,$archive,$capacity,
             (SELECT jsonb_agg(CASE WHEN i.invocation_id=CAST(:mark AS text)
                 THEN to_jsonb(i)||jsonb_build_object('conflicting_result_seen',true) ELSE to_jsonb(i) END
                 ORDER BY i.invocation_id) FROM ns_serial_saga_intent i WHERE i.saga_id=s.saga_id),

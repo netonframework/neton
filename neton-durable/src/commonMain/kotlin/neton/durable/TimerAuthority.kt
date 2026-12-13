@@ -76,6 +76,12 @@ class TimerAuthority(
         }
     }
 
+    suspend fun lookupCommandAudit(actor: String, commandId: String, authorize: suspend () -> Boolean): CommandAudit? {
+        val timers = commandTimers(authorize)
+        return DurableCommands(targetDb, move.scope).lookupAuditGuarded(actor, commandId, authorize,
+            fence = { timers.prepareOwnerWrites() })
+    }
+
     suspend fun executeCommand(actor: String, commandId: String, digest: String, authorize: suspend () -> Boolean,
         decide: suspend DbContext.(EnlistedTimers) -> CommandDecision): CommandReceipt {
         val timers = commandTimers(authorize)

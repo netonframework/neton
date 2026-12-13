@@ -2384,6 +2384,49 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                     (SELECT result_json IS NULL FROM ns_serial_saga_intent WHERE operation='refund')
                 FROM ns_serial_saga;
             """), f"{revision}|NEEDS_ATTENTION|0|0|0|t")
+            # The release intent itself stays intact. Only its capacity changes after
+            # verifyPending, while the original recovery decision is being audited.
+            coordinator("CREATE SEQUENCE recovery_capacity_seen;")
+            capacity_before = """
+                SELECT s.revision,s.state,i.result_json IS NULL,
+                    (SELECT pool FROM ns_serial_saga_scope_capacity),
+                    (SELECT count(*) FROM ns_serial_saga_pending_capacity),
+                    (SELECT count(*) FROM ns_serial_saga_worker_capacity),
+                    (SELECT count(*) FROM ns_serial_saga_intent WHERE operation='release'),
+                    (SELECT count(*) FROM ns_serial_saga_recovery_evidence),
+                    (SELECT count(*) FROM nd_management_command WHERE command_id='refund-recovery'),
+                    (SELECT count(*) FROM nd_management_audit)
+                FROM ns_serial_saga s JOIN ns_serial_saga_intent i USING(saga_id) WHERE i.operation='refund';
+            """
+            baseline = coordinator(capacity_before)
+            seen_traffic = traffic.copy()
+            for count, mutation in enumerate((
+                "DELETE FROM ns_serial_saga_pending_capacity WHERE lane='COMPENSATION'",
+                "UPDATE ns_serial_saga_pending_capacity SET lane='NORMAL' WHERE lane='COMPENSATION'",
+                "UPDATE ns_serial_saga_scope_capacity SET pool=NULL WHERE pool='serial-fixture'",
+                """INSERT INTO ns_serial_saga_worker_capacity(scope,invocation_id,lane,attempt,lease_until_ms)
+                   SELECT scope,invocation_id,lane,1,253402300799000 FROM ns_serial_saga_pending_capacity
+                   WHERE lane='COMPENSATION'""",
+            ), 1):
+                coordinator(f"""
+                    CREATE FUNCTION drift_release_capacity() RETURNS trigger LANGUAGE plpgsql AS $$
+                    BEGIN
+                        {mutation};
+                        IF FOUND THEN PERFORM nextval('recovery_capacity_seen'); END IF;
+                        RETURN NEW;
+                    END $$;
+                    CREATE CONSTRAINT TRIGGER drift_release_capacity AFTER INSERT ON nd_management_audit
+                    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION drift_release_capacity();
+                """)
+                try:
+                    expect(call("recover", wire, operator), (409, b"FENCED"))
+                    expect(coordinator("SELECT last_value,is_called FROM recovery_capacity_seen;"), f"{count}|t")
+                finally:
+                    coordinator("""DROP TRIGGER drift_release_capacity ON nd_management_audit;
+                                   DROP FUNCTION drift_release_capacity();""")
+                expect(coordinator(capacity_before), baseline)
+                expect(call("recover-status", wire, operator), (404, b"UNKNOWN"))
+                expect(traffic, seen_traffic)
             peer, peer_port = boot()
             callback_peer, callback_port = boot()
             racing_archive = json.dumps(dict(sagaId=saga, commandId="archive-during-recovery", expectedRevision=revision))
@@ -2417,9 +2460,18 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             code, body = call("recover-status", wire, operator)
             expect(code, 200)
             expect(json.loads(body), {"receiptId": receipt, "decision": "APPLIED"})
+            release_slot = """
+                SELECT p.scope,p.lane,i.invocation_id,i.attempt FROM ns_serial_saga_pending_capacity p
+                JOIN ns_serial_saga_intent i USING(invocation_id) WHERE i.operation='release';
+            """
+            slot = coordinator(release_slot)
+            expect(slot, f"serial-fixture|COMPENSATION|{saga}:0:COMPENSATION|0")
             with ThreadPoolExecutor(2) as pool:
                 for reply in pool.map(lambda _: call("recover", wire, operator), range(2)):
                     expect(reply, (200, body))
+            expect(coordinator(release_slot), slot)
+            expect(traffic, seen_traffic)
+            print("DC-18/DC-39 PASS: recovery audit preserves one compensation slot across lost reply and replay")
             expect(call("recover", json.dumps(dict(command, evidenceId="proof-02")), operator), (409, b"CONFLICT"))
             expect(coordinator("""
                 SELECT count(*),min(evidence_id),min(expected_revision) FROM ns_serial_saga_recovery_evidence

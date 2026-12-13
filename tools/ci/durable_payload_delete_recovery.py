@@ -180,9 +180,52 @@ def run(binary, multipart):
         expect(len(probes), 1)
         expect(sql("SELECT state,cleanup_final FROM nd_payload WHERE object_key=:'key';", key=key), "RETIRING|f")
         fake_404.clear()
+        # The provider is already absent. Restore a reference only after both settlement
+        # writes and probe consumption; row counts alone cannot detect this late change.
+        sql("""
+            CREATE SEQUENCE fixture_late_reference_seen;
+            CREATE FUNCTION fixture_late_reference() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                INSERT INTO nd_payload_ref(tenant,object_key,owner) VALUES (NEW.tenant,NEW.object_key,'owner');
+                PERFORM nextval('fixture_late_reference_seen');
+                RETURN NULL;
+            END $$;
+            CREATE CONSTRAINT TRIGGER fixture_late_reference AFTER UPDATE ON nd_payload_version_delete
+                DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.settled_at IS NOT NULL)
+                EXECUTE FUNCTION fixture_late_reference();
+        """)
+        expect(call(recover, key), refused)
+        expect(sql("SELECT is_called FROM fixture_late_reference_seen;"), "t")
+        expect(len(probes), 2)
+        kill(proc)
+        expect(sql("""
+            SELECT state,cleanup_final,attempt_id,settled_at IS NULL,
+                   (SELECT count(*) FROM nd_payload_ref),
+                   (SELECT count(*) FROM probe_commits WHERE kind='VERSION_DELETE_PROOF')
+            FROM nd_payload JOIN nd_payload_version_delete USING (tenant,object_key);
+        """), f"RETIRING|f|{attempt}|t|0|0")
+        stranded = sql("SELECT token FROM nd_payload_external_probe WHERE kind='VERSION_DELETE_PROOF';")
+        uuid.UUID(stranded)
+        sql("DROP TRIGGER fixture_late_reference ON nd_payload_version_delete; DROP FUNCTION fixture_late_reference(); "
+            "DROP SEQUENCE fixture_late_reference_seen;")
+        proc, port = boot()
+        expect(call(collect, key), refused)
+        expect(call(recover, key), refused)
+        expect(len(deletes), 1)
+        expect(len(probes), 2)
+        if multipart:
+            attest(stranded)
+            expect(ok("multipart-release-probes"), "1")
+        else:
+            expect(sql("""
+                SELECT nd_release_direct_probe(:'tenant',:'key','owner',:'digest','VERSION_DELETE_PROOF',
+                    :'probe',:'attempt','late-reference-executor-drained');
+            """, tenant=tenant, key=key, digest=hashlib.sha256(token.encode()).hexdigest(),
+                       probe=stranded, attempt=attempt), "t")
+        expect(sql("SELECT count(*) FROM nd_payload_external_probe;"), "0")
         block_release(sql, "VERSION_DELETE_PROOF")
         expect(call(recover, key)[0], 500)
-        expect(len(probes), 2)
+        expect(len(probes), 3)
         kill(proc)
         expect(sql("SELECT state,cleanup_final FROM nd_payload;"), "RETIRING|f")
         expect(sql("SELECT settled_at IS NULL FROM nd_payload_version_delete;"), "t")
@@ -191,7 +234,7 @@ def run(binary, multipart):
             proc, port = boot()
             block_release(sql, "VERSION_DELETE_PROOF")
             expect(call(recover, key)[0], 500)
-            expect(len(probes), 3)
+            expect(len(probes), 4)
             kill(proc)
             probe = abandoned_probe("VERSION_DELETE_PROOF")
             sql("DELETE FROM fixture_delete_quiescence;")
@@ -211,7 +254,7 @@ def run(binary, multipart):
             expect(call(recover, key), refused)
             expect(call("io-drain/start", "test-cut|10000"), refused)
             expect(sql("SELECT token FROM nd_payload_external_probe;"), probe)
-            expect(len(probes), 2)
+            expect(len(probes), 3)
             kill(proc)
             # Independent proof for the abandoned GET is not proof for the original DELETE.
             sql("DELETE FROM fixture_delete_quiescence;")
@@ -223,7 +266,7 @@ def run(binary, multipart):
             expect(sql("SELECT count(*) FROM nd_payload_external_probe;"), "0")
             expect(sql("SELECT state,cleanup_final FROM nd_payload;"), "RETIRING|f")
             expect(sql("SELECT settled_at IS NULL FROM nd_payload_version_delete;"), "t")
-            expect(len(probes), 3)
+            expect(len(probes), 4)
             sql("INSERT INTO fixture_delete_quiescence VALUES (:'tenant',:'key',:'attempt',:'store',:'version');",
                 tenant=tenant, key=key, attempt=attempt, store=storage_id, version=original)
         if multipart:
@@ -233,15 +276,20 @@ def run(binary, multipart):
             expect(sql("SELECT evidence_id FROM nd_multipart_probe_drain WHERE token=:'probe';", probe=probe), "executor-drained")
             expect(sql("SELECT state,cleanup_final FROM nd_payload;"), "RETIRING|f")
             expect(sql("SELECT settled_at IS NULL FROM nd_payload_version_delete;"), "t")
-            expect(len(probes), 2)
+            expect(len(probes), 3)
             sql("INSERT INTO fixture_delete_quiescence VALUES (:'tenant',:'key',:'attempt',:'store',:'version');",
                 tenant=tenant, key=key, attempt=attempt, store=storage_id, version=original)
         wait_for(lambda: sql("SELECT settled_at IS NOT NULL FROM nd_payload_version_delete WHERE attempt_id=:'id';", id=attempt),
                  lambda value: value == "t", "restart worker finalizes original exact deletion")
+        # Neither fast path may report success from one half of an inconsistent receipt.
+        sql("INSERT INTO nd_payload_ref(tenant,object_key,owner) VALUES (:'tenant',:'key','owner');", tenant=tenant, key=key)
+        expect(call(recover, key), refused)
+        expect(call(collect, key), refused)
+        expect(sql("DELETE FROM nd_payload_ref WHERE object_key=:'key' RETURNING owner;", key=key), "owner")
         expect(ok(recover, key), "COLLECTED")
         expect(ok(collect, key), "COLLECTED")
         expect(len(deletes), 1)
-        expect(len(probes), 3 if multipart else 4)
+        expect(len(probes), 4 if multipart else 5)
         expect(sql("SELECT state,cleanup_final FROM nd_payload WHERE object_key=:'key';", key=key), "DELETED|t")
         stages = ["MULTIPART_VERIFY"] if multipart else ["DIRECT_CLOSE", "DIRECT_VERIFY"]
         expect(sql("SELECT kind FROM probe_commits ORDER BY kind;").splitlines(), stages + ["VERSION_DELETE_PROOF"])

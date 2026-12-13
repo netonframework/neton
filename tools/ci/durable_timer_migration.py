@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from datetime import datetime, timezone
 from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -172,7 +173,8 @@ def routed_timer_bridge(stack, entry, env, origin, destination):
         expect((scope, actor, command_id, stored_digest, outcome, audited),
                ("transfer", "timer-operator", key, digest, decision, decision))
         assert receipt and timestamp
-        commands.append((dict(actor=actor, commandId=key, digest=digest), dict(receiptId=receipt, decision=decision)))
+        utc = datetime.fromisoformat(timestamp).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        commands.append((dict(actor=actor, commandId=key, digest=digest), dict(receiptId=receipt, decision=decision), utc))
     incarnation, generation, source_due = origin("""
         SELECT incarnation,generation,due_ms FROM nd_timer WHERE slot='future';
     """).split("|")
@@ -232,9 +234,10 @@ def routed_timer_bridge(stack, entry, env, origin, destination):
         return sql("SELECT generation,due_ms,state FROM nd_timer WHERE slot='future' ORDER BY generation;")
 
     def check_commands(*, available, standby=False):
-        for command, receipt in commands:
+        for command, receipt, utc in commands:
             key = dict(actor=command["actor"], commandId=command["commandId"])
-            for query in (dict(key, replay=False), dict(command, replay=False), dict(command, replay=True)):
+            for query in (dict(key, replay=False), dict(command, replay=False), dict(command, replay=True),
+                          dict(key, replay=False, audit=True)):
                 before = len(observations)
                 payload = json.dumps(query)
                 status, raw = request(port, "/timer-routed/command", payload, token)
@@ -242,7 +245,7 @@ def routed_timer_bridge(stack, entry, env, origin, destination):
                     expect(len(observations) - before, 1)
                 if available:
                     expect(status, 200)
-                    expect(json.loads(raw), receipt)
+                    expect(json.loads(raw), dict(receipt=receipt, decidedAtUtc=utc) if query.get("audit") else receipt)
                 else:
                     expect((status, raw), (503, b"UNKNOWN"))
         expect(command_evidence(origin), source_rows)
@@ -479,6 +482,9 @@ def run(binary):
             finally:
                 destination('ALTER DATABASE :"DBNAME" RESET lock_timeout; ALTER DATABASE :"DBNAME" RESET statement_timeout;')
         step("command-rollback")
+        unchanged_command()
+        reject_drift(destination, step, "audit", "BEFORE INSERT", "NEW.decided_at := 'infinity'",
+                     "nd_management_audit")
         unchanged_command()
         for mutation in ("UPDATE nd_timer SET due_ms=0", "UPDATE nd_timer_owner SET generation=generation+1"):
             reject_drift(destination, step, "command", "AFTER INSERT",

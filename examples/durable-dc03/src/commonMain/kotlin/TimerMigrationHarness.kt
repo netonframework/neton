@@ -119,6 +119,7 @@ internal suspend fun verifyTimerMigration(source: DbContext, target: DbContext) 
                     CommandDecision.CONFLICT
                 }
                 check(applied.decision == CommandDecision.APPLIED && conflict.decision == CommandDecision.CONFLICT)
+                check(commands.lookupAudit(actor, "applied") { true }?.receipt == applied)
                 // Same identity, different scope and decision: never part of this move.
                 DurableCommands(source, "other").execute(actor, "applied", "a".repeat(64), { true }) {
                     CommandDecision.CONFLICT
@@ -241,7 +242,7 @@ internal suspend fun verifyTimerMigration(source: DbContext, target: DbContext) 
             check(sourceTimers.claim(30_000) == null)
         }
         "busy" -> assertClosed(routed, claimFromEnv("pending").owner)
-        "command-blocked", "command-rollback", "command-without-ack", "reject-command" -> {
+        "command-blocked", "command-rollback", "command-without-ack", "reject-command", "reject-audit" -> {
             val stage = getEnv("DC03_TIMER_STEP")
             var reads = 0
             val authority = TimerAuthority(target, plan) {
@@ -275,14 +276,24 @@ internal suspend fun verifyTimerMigration(source: DbContext, target: DbContext) 
                 "command-blocked" -> check(failure?.isPostgresLockUnavailable() == true)
                 "command-rollback" -> check(failure is TimerOwnerChanged)
                 "reject-command" -> check(failure is TimerTransactionPaused)
+                "reject-audit" -> check(failure is CommandEvidenceUnavailable)
                 else -> if (failure != null) throw failure
             }
         }
         "command-after-restart" -> {
             val retired = DurableCommands(source, plan.scope)
+            for (id in listOf("applied", "new")) {
+                check(runCatching { retired.lookupAudit("timer-operator", id) { true } }
+                    .exceptionOrNull() is CommandEvidenceUnavailable)
+                var checks = 0
+                check(runCatching { routed.lookupCommandAudit("timer-operator", id) { ++checks < 3 } }
+                    .exceptionOrNull() is CommandDenied && checks == 3)
+            }
             check(runCatching { retired.lookup("timer-operator", "new", "d".repeat(64)) { true } }
                 .exceptionOrNull() is CommandEvidenceUnavailable)
             val receipt = checkNotNull(routed.lookupCommand("timer-operator", "new") { true })
+            check(routed.lookupCommandAudit("timer-operator", "new") { true }?.receipt == receipt)
+            check(routed.lookupCommandAudit("another-operator", "new") { true } == null)
             check(routed.lookupCommand("timer-operator", "new", "d".repeat(64)) { true } == receipt)
             check(routed.lookupCommand("another-operator", "new") { true } == null)
             var polled = false
@@ -399,7 +410,8 @@ private data class RoutedTimerWrite(val key: String, val expected: TimerOwner, v
 private data class RoutedTimerView(val timer: TimerOwner, val dueMs: Long, val state: String)
 
 @Serializable
-private data class RoutedTimerCommand(val actor: String, val commandId: String, val digest: String? = null, val replay: Boolean)
+private data class RoutedTimerCommand(val actor: String, val commandId: String, val digest: String? = null,
+    val replay: Boolean, val audit: Boolean = false)
 
 private class FixtureRoutedTimerRollback : Exception()
 
@@ -430,6 +442,15 @@ private suspend fun routedTimerWriteHttp(target: DbContext, plan: TimerMove) {
                     }
                     val input = Json.decodeFromString<RoutedTimerCommand>(ctx.request.text())
                     try {
+                        if (input.audit) {
+                            check(!input.replay && input.digest == null)
+                            val audit = authority.lookupCommandAudit(input.actor, input.commandId) { true }
+                            if (audit == null) {
+                                ctx.response.status = HttpStatus.NOT_FOUND
+                                return@post ctx.response.text("NOT_FOUND")
+                            }
+                            return@post ctx.response.text(Json.encodeToString(audit))
+                        }
                         val receipt = if (input.replay) {
                             authority.executeCommand(input.actor, input.commandId, checkNotNull(input.digest), { true }) {
                                 error("Migrated command replay entered decide")

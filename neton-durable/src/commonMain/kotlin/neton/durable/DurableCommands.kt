@@ -13,6 +13,10 @@ enum class CommandDecision { APPLIED, CONFLICT }
 @Serializable
 data class CommandReceipt(val receiptId: String, val decision: CommandDecision)
 
+/** Original decision time from the audit, not the time of a replay or import. */
+@Serializable
+data class CommandAudit(val receipt: CommandReceipt, val decidedAtUtc: String)
+
 class CommandDenied : Exception()
 class CommandIdentityConflict : Exception()
 /** The decision cannot be proven. Do not infer absence or issue a replacement command. */
@@ -77,7 +81,7 @@ class DurableCommands(private val db: DbContext, private val scope: String) {
         """.trimIndent(), key + ("digest" to digest)).singleOrNull()
         if (inserted == null) {
             execute("ROLLBACK TO SAVEPOINT nd_command_reservation")
-            val original = find(key, digest) ?: throw CommandEvidenceUnavailable()
+            val original = find(key, digest)?.receipt ?: throw CommandEvidenceUnavailable()
             verifyEvidence(original)
             return@transaction original
         }
@@ -98,7 +102,7 @@ class DurableCommands(private val db: DbContext, private val scope: String) {
         // Affected-row counts cannot prove that the first response will match a later lookup.
         val expected = CommandReceipt(receipt, decision)
         val persisted = try {
-            find(key, digest)
+            find(key, digest)?.receipt
         } catch (_: CommandIdentityConflict) {
             throw CommandEvidenceUnavailable()
         }
@@ -109,7 +113,15 @@ class DurableCommands(private val db: DbContext, private val scope: String) {
     }
 
     suspend fun lookup(actor: String, commandId: String, digest: String, authorize: suspend () -> Boolean): CommandReceipt? =
-        readReceipt(actor, commandId, digest.also(::validateDigest), authorize, {}, localHistory = true)
+        readDecision(actor, commandId, digest.also(::validateDigest), authorize, {}, localHistory = true) { it.receipt }
+
+    /** Authorize the actor's command scope. A retired source cannot answer even a missing key. */
+    suspend fun lookupAudit(actor: String, commandId: String, authorize: suspend () -> Boolean): CommandAudit? =
+        readDecision(actor, commandId, null, authorize, {}, localHistory = true) { it }
+
+    internal suspend fun lookupAuditGuarded(actor: String, commandId: String, authorize: suspend () -> Boolean,
+        fence: suspend DbContext.() -> Unit): CommandAudit? =
+        readDecision(actor, commandId, null, authorize, fence) { it }
 
     /** Only the command decision, not proof of remote completion. Authorize the actor's
      * entire command scope. Migrated callers must use the pinned authority instead. */
@@ -120,17 +132,17 @@ class DurableCommands(private val db: DbContext, private val scope: String) {
 
     internal suspend fun lookupReceiptGuarded(actor: String, commandId: String, authorize: suspend () -> Boolean,
         fence: suspend DbContext.() -> Unit): CommandReceipt? =
-        readReceipt(actor, commandId, null, authorize, fence)
+        readDecision(actor, commandId, null, authorize, fence) { it.receipt }
 
     internal suspend fun lookupGuarded(actor: String, commandId: String, digest: String, authorize: suspend () -> Boolean,
         fence: suspend DbContext.() -> Unit): CommandReceipt? {
         validateDigest(digest)
-        return readReceipt(actor, commandId, digest, authorize, fence)
+        return readDecision(actor, commandId, digest, authorize, fence) { it.receipt }
     }
 
     @OptIn(InternalNetonApi::class)
-    private suspend fun readReceipt(actor: String, commandId: String, digest: String?, authorize: suspend () -> Boolean,
-        fence: suspend DbContext.() -> Unit, localHistory: Boolean = false): CommandReceipt? {
+    private suspend fun <T : Any> readDecision(actor: String, commandId: String, digest: String?, authorize: suspend () -> Boolean,
+        fence: suspend DbContext.() -> Unit, localHistory: Boolean = false, project: (CommandAudit) -> T): T? {
         val key = preflight(actor, commandId, authorize)
         return deliverAuthorized(authorize) {
             try {
@@ -139,7 +151,8 @@ class DurableCommands(private val db: DbContext, private val scope: String) {
                     fence()
                     if (!timerRestoreAvailable()) throw CommandEvidenceUnavailable()
                     if (localHistory) requireLocalCommandHistory(scope)
-                    find(key, digest).also { if (localHistory) requireLocalCommandHistory(scope) }
+                    // Transaction decorators verify the requested result before commit.
+                    find(key, digest)?.let(project).also { if (localHistory) requireLocalCommandHistory(scope) }
                 }
             } catch (failure: Exception) {
                 if (failure.isPostgresLockUnavailable()) throw CommandEvidenceUnavailable()
@@ -170,19 +183,22 @@ class DurableCommands(private val db: DbContext, private val scope: String) {
         return mapOf("scope" to scope, "actor" to actor, "id" to id)
     }
 
-    private suspend fun DbContext.find(key: Map<String, String>, digest: String?): CommandReceipt? {
+    private suspend fun DbContext.find(key: Map<String, String>, digest: String?): CommandAudit? {
         // An inner join would turn a damaged decision into a missing command.
         val row = fetchAll("""
-            SELECT c.digest,c.receipt_id::text AS receipt,c.outcome,a.outcome AS audited
+            SELECT c.digest,c.receipt_id::text AS receipt,c.outcome,a.outcome AS audited,
+                CASE WHEN isfinite(a.decided_at) THEN
+                    to_char(a.decided_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') END AS decided
             FROM nd_management_command c LEFT JOIN nd_management_audit a USING (receipt_id)
             WHERE $where
         """.trimIndent(), key).singleOrNull() ?: return null
         val outcome = row.stringOrNull("outcome") ?: throw CommandEvidenceUnavailable()
         if (row.stringOrNull("audited") != outcome) throw CommandEvidenceUnavailable()
+        val decided = row.stringOrNull("decided") ?: throw CommandEvidenceUnavailable()
         val stored = row.string("digest")
         if (!digestPattern.matches(stored)) throw CommandEvidenceUnavailable()
         if (digest != null && stored != digest) throw CommandIdentityConflict()
-        return CommandReceipt(row.string("receipt"), CommandDecision.valueOf(outcome))
+        return CommandAudit(CommandReceipt(row.string("receipt"), CommandDecision.valueOf(outcome)), decided)
     }
 
     private val where = "scope=:scope AND actor=:actor AND command_id=:id"

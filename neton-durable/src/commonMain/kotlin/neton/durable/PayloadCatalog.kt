@@ -1378,7 +1378,11 @@ class PayloadCatalog private constructor(
             if (versioned && store != null && version == null && row.stringOrNull("multipart_step") != "ABORTED")
                 return@storageTransaction null
             if (row.integrityProblem() != null) return@storageTransaction null
-            if (row.long("finalized") == 1L) return@storageTransaction CollectionClaim("FINAL", version)
+            if (row.long("finalized") == 1L) {
+                if (recoveryStore != null && version != null &&
+                    !exactDeleteSettled(objectKey, recoveryStore, store, version)) return@storageTransaction null
+                return@storageTransaction CollectionClaim("FINAL", version)
+            }
             if (row.string("upload_phase") == "EXTERNAL_CLAIMED") return@storageTransaction null
             val state = row.string("state")
             if (ioDrain != null && state == "RETIRING") return@storageTransaction null
@@ -1506,6 +1510,24 @@ class PayloadCatalog private constructor(
 
     private val deleteAttemptMatch get() = "$predicate AND attempt_id=CAST(:attempt AS uuid) AND storage_id=:storage AND version_id=:version"
 
+    // Replay requires both the original deletion receipt and a matching, unreferenced tombstone.
+    private suspend fun DbContext.exactDeleteSettled(objectKey: String, storage: String, store: String?,
+        version: String, attempt: String? = null): Boolean {
+        val bound = if (store == null) "p.multipart_store IS NULL AND p.provider_version=d.version_id"
+            else "p.multipart_store=d.storage_id AND p.multipart_completed_version=d.version_id"
+        val original = if (attempt == null) "" else "AND d.attempt_id=CAST(:attempt AS uuid)"
+        return fetchAll("""
+            SELECT 1 FROM nd_payload p JOIN nd_payload_version_delete d USING (tenant,object_key)
+            WHERE p.tenant=:tenant AND p.object_key=CAST(:key AS uuid) AND $migrationRestoreOpen
+              AND d.storage_id=:storage AND d.version_id=:version AND d.settled_at IS NOT NULL $original
+              AND $bound AND p.state='DELETED' AND p.cleanup_final AND p.upload_phase='EXTERNAL_CLOSED'
+              AND p.integrity_problem IS NULL AND p.retain_until<=clock_timestamp() AND p.upload_until<=clock_timestamp()
+              AND NOT EXISTS (SELECT FROM nd_payload_ref WHERE $predicate)
+              AND NOT EXISTS (SELECT FROM nd_payload_reader WHERE $predicate AND (expires_at>clock_timestamp() OR NOT available))
+        """.trimIndent(), key(objectKey) + mapOf("storage" to storage, "version" to version) +
+            attempt?.let { mapOf("attempt" to it) }.orEmpty()).isNotEmpty()
+    }
+
     private suspend fun settleExactDelete(attempt: PayloadVersionDeleteAttempt, store: String?,
         probe: ExternalProbe? = null): Boolean = storageTransaction {
         execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
@@ -1520,7 +1542,8 @@ class PayloadCatalog private constructor(
         val original = fetchAll("""
             SELECT settled_at IS NOT NULL AS settled FROM nd_payload_version_delete WHERE $deleteAttemptMatch FOR UPDATE
         """.trimIndent(), args).singleOrNull() ?: return@storageTransaction false
-        if (original.boolean("settled")) return@storageTransaction row.long("finalized") == 1L
+        if (original.boolean("settled")) return@storageTransaction exactDeleteSettled(attempt.objectKey,
+            attempt.storageId, store, attempt.versionId, attempt.attemptId)
         if (execute("""
             UPDATE nd_payload SET state='DELETED',cleanup_final=true WHERE $predicate AND state='RETIRING'
               AND NOT cleanup_final AND retain_until<=clock_timestamp() AND upload_until<=clock_timestamp()
@@ -1531,6 +1554,12 @@ class PayloadCatalog private constructor(
             UPDATE nd_payload_version_delete SET settled_at=clock_timestamp() WHERE $deleteAttemptMatch AND settled_at IS NULL
         """.trimIndent(), args) == 1L)
         probe?.finish(this)
+        // Flush deferred changes before accepting the receipt. On failure the original RETIRING
+        // obligation and any already committed proof probe survive together.
+        execute("SET CONSTRAINTS ALL IMMEDIATE")
+        if (!exactDeleteSettled(attempt.objectKey, attempt.storageId, store, attempt.versionId, attempt.attemptId) ||
+            (probe != null && fetchAll("SELECT 1 FROM nd_payload_external_probe WHERE $predicate",
+                key(attempt.objectKey)).isNotEmpty())) throw PayloadReferencePaused()
         true
     }
 
@@ -1543,8 +1572,9 @@ class PayloadCatalog private constructor(
             FROM nd_payload JOIN nd_payload_version_delete d USING (tenant,object_key)
             WHERE $predicate AND d.storage_id=:storage AND $scope AND $migrationRestoreOpen
         """.trimIndent(), args).singleOrNull() ?: return false
-        if (attempt.boolean("settled")) return true
         val identity = PayloadVersionDeleteAttempt(tenant, objectKey, collection.storageId, attempt.string("version_id"), attempt.string("attempt"))
+        if (attempt.boolean("settled")) return db.exactDeleteSettled(objectKey, identity.storageId, store,
+            identity.versionId, identity.attemptId)
         return externalProbe("VERSION_DELETE_PROOF", key(objectKey), "$predicate AND state='RETIRING' AND NOT cleanup_final") {
             if (!collection.quiescence.verify(identity) || !collection.storage.proveAbsent(identity)) return@externalProbe false
             settleExactDelete(identity, store, it)

@@ -175,7 +175,7 @@ class AsyncInbox private constructor(private val db: DbContext, private val scop
                 if (pooledSink == null && !resultChargesMatch(scope, inserted.string("rid"), released = false))
                     throw ResultOutboxUnavailable()
                 if (reservedSink != null) reservedSink.reserve(this, inserted.string("rid"), acceptUntil)
-                else resultQueue?.reserveAccepted(this, acceptUntil)
+                else resultQueue?.reserveAccepted(this, inserted.string("rid"), acceptUntil)
             }
             // Only a new canonical receipt owns this ingress. Replays may arrive on another trace.
             val verifyTrace = inserted != null && (trace != null || traceEffects)

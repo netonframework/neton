@@ -628,6 +628,45 @@ def native(binary):
                        "[  PASSED  ] 4 tests."):
             expect(marker in result.stdout.splitlines(), True)
 
+        # The shared pool has room for 257. It must be the original scope's
+        # 256-slot limit, not a pool rejection, that rolls the outer transaction back.
+        sql("""
+            INSERT INTO nd_async_result_pool VALUES ('bridge',257);
+            INSERT INTO nd_async_result_pool_member VALUES ('bridge-reserve','local','sender','receiver','bridge');
+            CREATE SEQUENCE bridge_witness;
+            CREATE FUNCTION bridge_late_write() RETURNS trigger LANGUAGE plpgsql AS $$
+            DECLARE mode text := current_setting('fixture.reservation');
+            BEGIN
+                IF mode='premature' THEN
+                    INSERT INTO nd_async_result_outbox(receipt_id,namespace,tenant,source_id,target_id,wire,send_until)
+                    VALUES (NEW.receipt_id,NEW.namespace,NEW.tenant,NEW.source_id,NEW.target_id,
+                            jsonb_build_object('operationId',NEW.result_operation_id)::text,NEW.result_send_until);
+                ELSIF mode IN ('overflow','exact') THEN
+                    INSERT INTO nd_async_inbox(namespace,tenant,source_id,target_id,message_id,invocation_id,
+                                               digest,accept_until,payload,result_operation_id,result_send_until,received_at)
+                    SELECT NEW.namespace,NEW.tenant,NEW.source_id,NEW.target_id,'filler-'||n,'filler-'||n,
+                           NEW.digest,NEW.accept_until,NEW.payload,gen_random_uuid(),NEW.result_send_until,
+                           NEW.received_at+interval '1 second'
+                    FROM generate_series(1,CASE WHEN mode='overflow' THEN 256 ELSE 255 END) n;
+                ELSE
+                    RAISE EXCEPTION 'unexpected bridge mode';
+                END IF;
+                PERFORM nextval('bridge_witness');
+                RETURN NULL;
+            END $$;
+            CREATE CONSTRAINT TRIGGER bridge_late_write AFTER INSERT ON nd_async_inbox
+                DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+                WHEN (NEW.namespace='bridge-reserve' AND NEW.message_id='original')
+                EXECUTE FUNCTION bridge_late_write();
+        """)
+        bridge = subprocess.run([str(binary), "--ktest_filter=*AsyncInboxReservationPostgresTest*", "--ktest_logger=GTEST"],
+                                env=dict(os.environ, NETON_INBOX_TEST_URI=uri), text=True, capture_output=True, timeout=60)
+        print(bridge.stdout, end="")
+        bridge.check_returncode()
+        expect("NETON_INBOX_RESERVATION_EXIT_EXECUTED" in bridge.stdout.splitlines(), True)
+        expect([line for line in bridge.stdout.splitlines() if line.startswith("[  PASSED  ]")]
+               in (["[  PASSED  ] 1 test."], ["[  PASSED  ] 1 tests."]), True)
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
