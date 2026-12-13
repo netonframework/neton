@@ -147,6 +147,63 @@ class FrozenVersionInventory(
     private val inventoryDigestFunction = scope.inventoryDigestFunction()
     private val source = MigrationBatches(sourceDb, plan.sourceResource)
 
+    /** V073: a grouped target can become a managed source without replacing the inbound audit. */
+    suspend fun prepareSuccessor(authority: MigrationAuthority, previous: MigrationActivationReceipt,
+        completion: MigrationGroupCompletion, leaseMillis: Long) {
+        require(leaseMillis in 1..120_000)
+        val args = controller(authority)
+        val prior = previous.plan
+        val group = previous.activationGroup ?: throw MigrationBatchConflict()
+        if (!completion.contains(previous) || scope.managedStore == null ||
+            plan.sourceResource != "payload-next:" + previous.receiptId || plan.sourceEpoch != prior.targetEpoch ||
+            plan.targetEpoch <= plan.sourceEpoch || plan.migration == prior.migration ||
+            plan.targetResource == prior.targetResource || plan.targetIncarnation == prior.targetIncarnation ||
+            MigrationBatches(sourceDb, prior.targetResource).activation(prior, previous.manifestVersion,
+                previous.manifestDigest, group) != previous) throw MigrationBatchConflict()
+        val next = mapOf("resource" to plan.sourceResource, "migration" to plan.migration,
+            "epoch" to plan.sourceEpoch, "target" to plan.targetResource, "generation" to plan.targetEpoch,
+            "incarnation" to plan.targetIncarnation, "snapshot" to plan.sourceSnapshotDigest)
+        val link = mapOf("resource" to plan.sourceResource, "prior" to prior.targetResource,
+            "activation" to previous.receiptId, "pin" to group, "roster" to completion.roster,
+            "receipts" to completion.evidence)
+        transaction {
+            if (fetchAll("""
+                SELECT 1 FROM nd_frozen_version_target_pin t
+                WHERE resource_id=:prior AND document->'scope'->>'targetTenant'=:tenant AND $migrationRestoreOpen
+                  AND pg_try_advisory_xact_lock(hashtextextended('neton-durable:'||CAST(:resource AS text),0))
+            """.trimIndent(), mapOf("prior" to prior.targetResource, "tenant" to scope.sourceTenant,
+                "resource" to plan.sourceResource)).isEmpty()) throw MigrationBatchConflict()
+            if (fetchAll("SELECT 1 FROM nd_migration_control WHERE resource_id=:resource",
+                    mapOf("resource" to plan.sourceResource)).isEmpty()) {
+                check(execute("""
+                    INSERT INTO nd_migration_control(resource_id,migration_id,plan_digest,controller_token,
+                        controller_until,phase,verified_version,verified_digest)
+                    VALUES (:resource,:migration,:plan,:controller,clock_timestamp()+CAST(:lease AS bigint)*interval '1 millisecond',
+                        'FROZEN',0,:snapshot)
+                """.trimIndent(), args + mapOf("lease" to leaseMillis, "snapshot" to plan.sourceSnapshotDigest)) == 1L)
+                check(execute("""
+                    INSERT INTO nd_migration_cutover(resource_id,migration_id,source_resource,source_epoch,
+                        target_resource,target_epoch,target_incarnation,source_snapshot_digest)
+                    VALUES (:resource,:migration,:resource,:epoch,:target,:generation,CAST(:incarnation AS uuid),:snapshot)
+                """.trimIndent(), next) == 1L)
+                check(execute("""
+                    INSERT INTO nd_frozen_payload_successor(resource_id,predecessor,activation_id,group_digest,group_roster,group_receipts)
+                    VALUES (:resource,:prior,CAST(:activation AS uuid),:pin,:roster,CAST(:receipts AS jsonb))
+                """.trimIndent(), link) == 1L)
+            }
+            if (fetchAll("""
+                SELECT 1 FROM nd_frozen_payload_successor s JOIN nd_migration_cutover p USING(resource_id)
+                WHERE s.resource_id=:resource AND s.predecessor=:prior AND s.activation_id=CAST(:activation AS uuid)
+                  AND s.group_digest=:pin AND s.group_roster=:roster AND s.group_receipts=CAST(:receipts AS jsonb)
+                  AND p.migration_id=:migration AND p.source_epoch=:epoch AND p.target_resource=:target
+                  AND p.target_epoch=:generation AND p.target_incarnation=CAST(:incarnation AS uuid)
+                  AND p.source_snapshot_digest=:snapshot
+            """.trimIndent(), next + link).isEmpty()) throw MigrationBatchConflict()
+            if (!fetchAll("SELECT $pinSql AS pinned", args + configured + managedConfig).single().boolean("pinned"))
+                throw MigrationBatchConflict()
+        }
+    }
+
     /** Call during source provisioning, before making migration control routes available. */
     suspend fun pinSource(authority: MigrationAuthority) {
         val args = controller(authority)

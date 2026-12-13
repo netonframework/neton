@@ -31,7 +31,7 @@ BEGIN
         'nd_migration_control',
         'nd_migration_batch','nd_migration_batch_payload','nd_migration_mapping',
         'nd_migration_cutover','nd_migration_retirement','nd_migration_activation',
-        'nd_frozen_version_source','nd_frozen_version_inventory','nd_frozen_version_retirement',
+        'nd_frozen_version_source','nd_frozen_version_inventory','nd_frozen_version_retirement','nd_frozen_payload_successor',
         'nd_frozen_version_target_pin','nd_frozen_version_target_seal','nd_frozen_version_group_pin_work'] LOOP
         IF to_regclass(format('public.%I', relation)) IS NULL THEN
             CONTINUE;

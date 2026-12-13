@@ -1,4 +1,6 @@
 import kotlinx.serialization.Serializable
+import neton.core.config.getEnv
+import neton.durable.MigrationActivationReceipt
 import kotlinx.serialization.json.Json
 import kotlinx.coroutines.flow.collect
 import neton.core.http.HttpHeaders
@@ -184,7 +186,7 @@ internal class FrozenVersionFixture(private val source: DbContext, private val t
         for (op in listOf("profile", "pin-source", "publish", "proof", "source-takeover", "target-takeover",
             "target-pin", "copy", "seal", "retire", "plain-retire", "activate", "plain-activate", "lookup", "roster",
             "seal-grouped", "group-digest", "pin-grouped", "retire-grouped", "activate-grouped", "activation-grouped",
-            "detach", "collect", "plain-activate-grouped")) post("/frozen-versions/$op") { ctx ->
+            "prepare-successor", "cleanup", "detach", "collect", "plain-activate-grouped")) post("/frozen-versions/$op") { ctx ->
             if (ctx.request.headers["Authorization"] != auth) {
                 ctx.response.status = HttpStatus.UNAUTHORIZED
                 return@post ctx.response.text("unauthorized")
@@ -195,6 +197,19 @@ internal class FrozenVersionFixture(private val source: DbContext, private val t
                 val result = when (op) {
                     "detach", "collect" -> maintainOwner(Json.decodeFromString<FrozenFxLookup>(body), op == "collect")
                     "profile" -> target.profileDigest()
+                    "cleanup" -> targetCatalog.cleanupBatch(16, 1_000) { targetStore.delete(it) }.toString()
+                    "prepare-successor" -> {
+                        val previous = getEnv("DC03_PAYLOAD_PREVIOUS_ACTIVATION")?.let {
+                            Json.decodeFromString<MigrationActivationReceipt>(it)
+                        } ?: throw MigrationBatchConflict()
+                        val proof = getEnv("DC03_PAYLOAD_COMPLETION")?.let {
+                            Json.decodeFromString<CompletedPoolGroup>(it)
+                        } ?: throw MigrationBatchConflict()
+                        val group = previous.activationGroup ?: throw MigrationBatchConflict()
+                        inventory.prepareSuccessor(authority(), previous,
+                            proof.verify(source, group) ?: throw MigrationBatchConflict(), 120_000)
+                        "PREPARED"
+                    }
                     "pin-source" -> "PINNED".also { inventory.pinSource(authority()) }
                     "publish" -> Json.encodeToString(inventory.publish(authority()))
                     "proof" -> inventory.proof(authority())?.let { Json.encodeToString(it) } ?: "UNKNOWN"

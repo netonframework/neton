@@ -19,7 +19,7 @@ from durable_payload_external_closure import Minio
 from saga_forward_cutover import kill, unread_post
 
 
-def run(binary, grouped_outbox=None, *, mixed=False, grouped_pool=None):
+def run(binary, grouped_outbox=None, *, mixed=False, grouped_pool=None, onward=None):
     if grouped_pool is not None and grouped_outbox is None:
         raise ValueError("the pool contract requires a grouped Outbox")
     with ExitStack() as stack:
@@ -443,12 +443,78 @@ def run(binary, grouped_outbox=None, *, mixed=False, grouped_pool=None):
 
         if group_request is not None:
             from serial_saga_runtime import run as serial_saga
+
+            def prepare_next():
+                from frozen_payload_successor import prepare
+                previous = json.loads(ok("frozen-versions/activate-grouped", json.dumps(group_request)))
+                expect(previous["receiptId"], original_activation_receipt)
+                code, raw = request(origin_control, "/migration/cutover/retirement", json.dumps(dict(plan=plan)), auth)
+                expect(code, 200)
+                # Only expire the abandoned copy from the failed application transaction.
+                orphan = dest("""
+                    UPDATE nd_payload p SET retain_until=now(),upload_until=now()
+                    WHERE state='STAGED' AND upload_phase='SETTLED' AND NOT cleanup_final
+                      AND NOT EXISTS (SELECT FROM nd_payload_ref r WHERE r.object_key=p.object_key)
+                    RETURNING object_key;
+                """)
+                expect(len(orphan.splitlines()), 1)
+                expect(ok("frozen-versions/cleanup"), "1")
+                expect(target.call("exists", orphan), "missing")
+                expect(dest("SELECT count(*) FROM fixture_installed_payload_owner;"), str(count))
+
+                def drain(channel):
+                    key = copied[0][-1]["bindings"][0]["objectKey"]
+                    req = dict(batch=first["batch"]["id"], slot="body", token=str(uuid.uuid4()),
+                               owner=first["targetOwner"], expectedGroup=expected_group)
+                    with ThreadPoolExecutor(max_workers=1) as pool:
+                        with hold_target("GET") as blocked:
+                            reading = pool.submit(command, "lookup", req)
+                            expect(blocked(), key)
+                            expect(request(channel, "/payload/io-drain/start", "serial-next|120000", auth),
+                                   (200, b"WAITING"))
+                            expect(dest("SELECT count(*) FROM nd_payload_reader WHERE NOT available;"), "1")
+                            expect(command("lookup", dict(req, token=str(uuid.uuid4()))), (200, b"UNKNOWN"))
+                        expect(reading.result(timeout=8), (200, b"UNKNOWN"))
+                    expect(dest("SELECT count(*) FROM nd_payload_reader;"), "0")
+                    expect(request(channel, "/payload/io-drain/start", "serial-next|120000", auth), (200, b"QUIESCENT"))
+
+                def forward(proof, next_peer, peer_url, pool_url, next_pool):
+                    return prepare(stack, binary, work, auth, target_uri, dest, target, target_endpoint,
+                                   previous, proof, next_peer, peer_url, pool_url, next_pool, drain)
+                return onward(previous, json.loads(raw), forward)
+
             serial_saga(binary, migrate=True, dependency_group=expected_group, first_dependency_status=404, dependencies=(
                 (member, lambda _: command("activation-grouped", group_request), activate_payload),
                 (peer, read_outbox, activate_outbox),
                 *other_dependencies,
-            ))
+            ), next_hop=onward is not None, prepare_successor=prepare_next if onward else None)
             expect(dest("SELECT frozen_version_activation_group_digest FROM nd_migration_activation;"), expected_group)
+            if onward:
+                before_old_reads = len(target_wire)
+                for entry, _, _, _, receipt in copied:
+                    req = dict(batch=entry["batch"]["id"], slot="body", token=str(uuid.uuid4()),
+                               owner=entry["targetOwner"], expectedGroup=expected_group)
+                    expect(command("lookup", req), (200, b"UNKNOWN"))
+                    expect(target.call("exists", receipt["bindings"][0]["objectKey"]), "present")
+                expect(len(target_wire), before_old_reads)
+                expect(dest("SELECT count(*) FROM fixture_installed_payload_owner;"), str(count))
+                expect(dest("SELECT count(*) FROM nd_frozen_payload_successor;"), "1")
+                archive = work / "middle.pgdump"
+                archive_target(target_uri, dest, archive, profile="payload")
+                restored_uri, restored = restore_quarantined_target(stack, archive, profile="payload")
+                for table in ("nd_frozen_payload_successor", "nd_frozen_version_inventory", "nd_migration_retirement",
+                              "nd_migration_activation", "nd_migration_batch_payload"):
+                    query = f"SELECT to_jsonb(t) FROM {table} t ORDER BY 1;"
+                    expect(restored(query), dest(query))
+                expect(restored("""
+                    SELECT count(*) FROM pg_trigger WHERE tgrelid='nd_frozen_payload_successor'::regclass
+                        AND tgname IN ('nd_restored_payload_seal','nd_restored_payload_truncate_seal') AND tgenabled='A';
+                """), "2")
+                restored_proc, restored_port = boot(restored_uri)
+                expect(request(restored_port, "/frozen-versions/activation-grouped", json.dumps(group_request), auth), refused)
+                stop(restored_proc)
+                print("DC-41/DC-51 payload successor PASS: original objects fenced, independent third owner and audit")
+                return
         else:
             activate_payload()
         activation = json.loads(ok(f"frozen-versions/{activation_op}", json.dumps(activation_request)))

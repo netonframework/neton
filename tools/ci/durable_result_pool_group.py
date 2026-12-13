@@ -175,10 +175,10 @@ def prepare_outbox(stack, binary, auth, deadline, migration, *, prior=None, cont
         if not prior:
             continuations.install(stack, binary, source_uri, source, writer_binding)
         continuations.install(stack, binary, target_uri, target, dst)
-        _, offer = start(stack, binary, "outbox", target_uri, auth, outbox_binding=dst, outbox_drain=True)
+        offer_proc, offer = start(stack, binary, "outbox", target_uri, auth, outbox_binding=dst, outbox_drain=True)
         env["DC03_OUTBOX_CONTINUATION_PEER"] = f"http://127.0.0.1:{offer}"
     with patch.dict(os.environ, env):
-        _, writer = start(stack, binary, "outbox", source_uri, auth, outbox_binding=writer_binding, outbox_drain=True)
+        export_proc, writer = start(stack, binary, "outbox", source_uri, auth, outbox_binding=writer_binding, outbox_drain=True)
     operation = checked(post(writer, "/outbox/submit", auth,
                              dict(key="group-peer-event", payload="7", deadline=deadline)), "submit")
     if prior:
@@ -213,6 +213,9 @@ def prepare_outbox(stack, binary, auth, deadline, migration, *, prior=None, cont
         pages.append(page)
         cursor = dict(after=page["last"], limit=1)
     expect(post(writer, "/outbox/export", auth, cursor), (404, b"NOT_FOUND"))
+    kill(export_proc)
+    if continuations:
+        kill(offer_proc)
     plan = dict(move, sourceSnapshotDigest=digest, outboxManaged=True)
     plan["planDigest"] = hashlib.sha256(json.dumps(plan, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     member = dict(plan=plan, manifestVersion=len(pages), manifestDigest=digest)
@@ -310,13 +313,16 @@ def prepare_outbox(stack, binary, auth, deadline, migration, *, prior=None, cont
     return member, origin, bind, (target_uri, target, dst, operation)
 
 
-def run(binary, *, mixed=False, successor=False, regroup=False, regroup_continuations=False, mixed_continuations=False):
+def run(binary, *, mixed=False, successor=False, regroup=False, regroup_continuations=False, mixed_continuations=False,
+        regroup_mixed=False):
+    if regroup_mixed:
+        mixed = regroup_continuations = True
     if mixed_continuations:
         mixed = True
     if regroup_continuations:
         regroup = successor = True
     assert not regroup or successor
-    assert not (mixed and successor)
+    assert not (mixed and successor) or regroup_mixed
     with ExitStack() as stack:
         source_uri, source = stack.enter_context(database("receiver"))
         target_uri, target = stack.enter_context(database("receiver"))
@@ -547,8 +553,10 @@ def run(binary, *, mixed=False, successor=False, regroup=False, regroup_continua
         stack.callback(evidence.shutdown)
         retirement_origin = f"http://127.0.0.1:{evidence.server_port}"
 
+        retire_peer = lookup_peer = None
+
         def prepare(expected=None, payload=None, origin=None):
-            nonlocal proc, port, payload_env, bindings
+            nonlocal proc, port, payload_env, bindings, retire_peer, lookup_peer
             members = [member, peer]
             if payload is not None:
                 members.append(payload)
@@ -611,7 +619,7 @@ def run(binary, *, mixed=False, successor=False, regroup=False, regroup_continua
                 expect(charges(target), original_charges)
             return retire_peer, lookup_peer, open_peer, (member, lookup_pool, open_pool)
 
-        def prepare_successor():
+        def prepare_successor(payload_activation=None, payload_retirement=None, forward=None):
             nonlocal target, target_uri, port, bindings
             verify_restore(activated=True)
             lookup = dict(bindings, scope=scopes[a], receipt=receipt_a)
@@ -620,6 +628,9 @@ def run(binary, *, mixed=False, successor=False, regroup=False, regroup_continua
             remote = json.loads(checked(lookup_peer(None), "read Outbox activation"))
             retirements = [json.loads(checked(pool("retirement", bindings), "pool retirement")), retire_peer()]
             proof = dict(members=bindings["members"], retirements=retirements, activations=[previous, remote])
+            if forward:
+                proof["activations"].append(payload_activation)
+                proof["retirements"].append(payload_retirement)
             onward = dict(move, migration="serial-next", offerId=str(uuid.uuid4()),
                           sourceResource="pool-next:" + previous["receiptId"], sourceEpoch=2,
                           targetResource="result-pool-third", targetEpoch=3,
@@ -665,29 +676,43 @@ def run(binary, *, mixed=False, successor=False, regroup=False, regroup_continua
                 wait_for(lambda: middle("SELECT count(*) FROM nd_inbox_cutover WHERE opened;"),
                          lambda n: n == "0", "close original grouped pool")
                 kill(controller)
-            _, port = resume(dict(proof, members=list(reversed(proof["members"]))))
+            controller, port = resume(dict(proof, members=list(reversed(proof["members"]))))
             next_plan = json.loads(checked(pool("freeze", onward), "recover original successor"))
             expect(next_plan["snapshot"]["chargeIds"], original_charges)
             expect(pool("freeze", dict(onward, offerId=str(uuid.uuid4()))), (409, b"REFUSED"))
             expect(post(first_port, "/pool/lookup", auth, lookup), (200, b"UNKNOWN"))
-            expect(middle("SELECT jsonb_array_length(group_receipts) FROM nd_result_pool_successor;"), "2")
+            expect(middle("SELECT jsonb_array_length(group_receipts) FROM nd_result_pool_successor;"), "3" if forward else "2")
             expect(middle("SELECT receipt_id FROM nd_migration_activation;"), previous["receiptId"])
+            next_member = dict(plan=next_plan["cutover"], manifestVersion=2,
+                               manifestDigest=next_plan["cutover"]["sourceSnapshotDigest"])
+            origins = {}
+            if forward:
+                payload, payload_url, bind_payload = forward(
+                    proof, next_peer, f"http://127.0.0.1:{next_origin}", retirement_origin, next_member)
+                origins[payload["plan"]["sourceResource"]] = payload_url
+                next_peer_env.update(DC03_POOL_PAYLOAD_PLAN=json.dumps(payload["plan"]),
+                                     DC03_POOL_PAYLOAD_ORIGIN=payload_url)
+                kill(controller)
+                _, port = resume(proof)
+            bindings = dict(plan=next_plan, version=2)
+            if regroup:
+                bindings["members"] = [next_peer, next_member]
+                if forward:
+                    expect(pool("group-digest", bindings), (409, b"REFUSED"))
+                    bindings["members"].append(payload)
+                next_group = checked(pool("group-digest", bindings), "derive successor group").decode()
+                assert next_group != previous["activationGroup"]
+                bindings["group"] = next_group
+                retire_next, read_outbox, activate_outbox = bind_next(
+                    next_group, bindings["members"], retirement_origin, origins, onward["sourceResource"])
+                if forward:
+                    read_payload, activate_payload = bind_payload(bindings["members"], next_group)
+                expect(pool("copy", dict(bindings, group=previous["activationGroup"])), (409, b"REFUSED"))
             # Keep both scanners alive, but control the exact shared-lock interval.
             with _hold_fixture_lock(middle, gate, "middle receiver scans") as waiting:
                 _, closed = boot(middle_uri, b)
                 waiting(2)
                 expect(accept(closed, b), (503, b"UNKNOWN"))
-                bindings = dict(plan=next_plan, version=2)
-                next_member = dict(plan=next_plan["cutover"], manifestVersion=2,
-                                   manifestDigest=next_plan["cutover"]["sourceSnapshotDigest"])
-                if regroup:
-                    bindings["members"] = [next_peer, next_member]
-                    next_group = checked(pool("group-digest", bindings), "derive successor group").decode()
-                    assert next_group != previous["activationGroup"]
-                    bindings["group"] = next_group
-                    retire_next, read_outbox, activate_outbox = bind_next(
-                        next_group, bindings["members"], retirement_origin, {}, onward["sourceResource"])
-                    expect(pool("copy", dict(bindings, group=previous["activationGroup"])), (409, b"REFUSED"))
                 expect(checked(pool("copy", bindings), "copy original pool"), b"2")
                 lookup = dict(bindings, scope=scopes[a], receipt=receipt_a)
                 expect(pool("open", bindings), (409, b"REFUSED"))
@@ -722,12 +747,16 @@ def run(binary, *, mixed=False, successor=False, regroup=False, regroup_continua
             dependencies = [(next_member, lookup_next, open_next)]
             if regroup:
                 dependencies.insert(0, (next_peer, read_outbox, activate_outbox))
+            if forward:
+                dependencies.append((payload, read_payload, activate_payload))
+                dependencies.sort(key=lambda dep: dep[0]["plan"]["sourceResource"])
             return dependencies, bindings.get("group")
 
         if mixed:
             from durable_frozen_version_copy import run as frozen_versions
             frozen_versions(binary, grouped_outbox=(peer, f"http://127.0.0.1:{peer_port}", auth, prepare),
-                            mixed=True, grouped_pool=(member, retirement_origin))
+                            mixed=True, grouped_pool=(member, retirement_origin),
+                            onward=prepare_successor if regroup_mixed else None)
         else:
             retire_peer, lookup_peer, open_peer, pool_dependency = prepare()
             retire_peer()
@@ -824,10 +853,12 @@ if __name__ == "__main__":
     parser.add_argument("binary", type=Path)
     parser.add_argument("--mixed", action="store_true")
     parser.add_argument("--mixed-continuations", action="store_true")
+    parser.add_argument("--regroup-mixed", action="store_true")
     parser.add_argument("--successor", action="store_true")
     parser.add_argument("--regroup", action="store_true")
     parser.add_argument("--regroup-continuations", action="store_true",
                         help="Regroup twice with spent and reserved Outbox continuations")
     args = parser.parse_args()
     run(args.binary.resolve(strict=True), mixed=args.mixed, successor=args.successor or args.regroup,
-        regroup=args.regroup, regroup_continuations=args.regroup_continuations, mixed_continuations=args.mixed_continuations)
+        regroup=args.regroup, regroup_continuations=args.regroup_continuations, mixed_continuations=args.mixed_continuations,
+        regroup_mixed=args.regroup_mixed)

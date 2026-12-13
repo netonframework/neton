@@ -34,6 +34,7 @@ class ExternalPayloadAuthorityRead(
     }
 
     private val catalog = PayloadCatalog(targetDb, targetTenant)
+    private val fencedCatalog = PayloadCatalog(targetDb, targetTenant, ioDrainEnabled = true)
     private val resolver = MigrationAuthorityResolver(plan, manifestVersion, manifestDigest,
         readSourceRetirement, MigrationBatches(targetDb, plan.targetResource).authorityReader(expectedGroup))
 
@@ -68,7 +69,8 @@ class ExternalPayloadAuthorityRead(
             if (bound?.owner != owner) throw CommandDenied()
             if (bound == null) return@authorityRead AuthorityLookup.NotFound
             if (owner != null && !bound.ownerLive) return@authorityRead AuthorityLookup.Unknown
-            val bytes = catalog.readLeased(bound.key, owner ?: "neton-migration:${bound.receipt}", readerToken,
+            val reader = if (bound.drainInstalled) fencedCatalog else catalog
+            val bytes = reader.readLeased(bound.key, owner ?: "neton-migration:${bound.receipt}", readerToken,
                 AUTHORITY_READ_MILLIS, AUTHORITY_READ_MILLIS) { key, digest, lease ->
                 if (digest != bound.digest || binding(activation, batchId, slot) != bound) throw MigrationBatchConflict()
                 checkAccess()
@@ -92,15 +94,20 @@ class ExternalPayloadAuthorityRead(
     }
 
     private data class Binding(val key: String, val digest: String, val size: Int, val receipt: String, val owner: String?,
-        val ownerLive: Boolean)
+        val ownerLive: Boolean, val drainInstalled: Boolean)
 
     private suspend fun binding(activation: MigrationActivationReceipt, batchId: String, slot: String): Binding? =
         targetDb.transaction {
             execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
             // Use the migration controller's gate, but never hold it across object-store I/O.
-            val held = fetchAll("SELECT pg_try_advisory_xact_lock_shared(hashtextextended(:gate,0)) AS held",
-                mapOf("gate" to "neton-durable:${plan.targetResource}")).single().boolean("held")
-            if (!held) throw MigrationBatchConflict()
+            val gate = fetchAll("""
+                SELECT pg_try_advisory_xact_lock_shared(hashtextextended(:gate,0)) AS held,
+                    to_regclass('public.nd_payload_io_drain') IS NOT NULL AS drain_installed
+            """.trimIndent(), mapOf("gate" to "neton-durable:${plan.targetResource}")).single()
+            if (!gate.boolean("held")) throw MigrationBatchConflict()
+            val drainInstalled = gate.boolean("drain_installed")
+            // An inbound activation remains queryable for audit after this tenant drains onward.
+            if (drainInstalled && !PayloadIoDrain(targetDb, targetTenant).admit(this)) throw MigrationBatchConflict()
             val scope = mapOf("resource" to plan.targetResource, "migration" to plan.migration)
             val live = fetchAll("""
                 SELECT 1 FROM nd_migration_control c JOIN nd_migration_activation a USING (resource_id,migration_id)
@@ -125,7 +132,7 @@ class ExternalPayloadAuthorityRead(
             val size = row.long("size_bytes")
             if (size !in 0..1_048_576L) throw MigrationBatchConflict()
             Binding(row.string("key"), row.string("digest"), size.toInt(), row.string("receipt"),
-                row.stringOrNull("target_owner"), row.boolean("owner_live"))
+                row.stringOrNull("target_owner"), row.boolean("owner_live"), drainInstalled)
         }
 
     private companion object {
