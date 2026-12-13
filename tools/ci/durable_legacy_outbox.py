@@ -13,7 +13,7 @@ from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
 
-from durable_dc03 import ROOT, database, expect, request, start, stop
+from durable_dc03 import ROOT, _hold_fixture_lock, database, expect, request, start, stop
 from durable_outbox_copy import wait_for
 
 
@@ -186,8 +186,8 @@ def run(binary):
         early.kill()
         early.wait(timeout=5)
 
-        def publisher(proof, generation=2):
-            with patch.dict(os.environ, DC03_LEGACY_PLAN=PLAN, DC03_LEGACY_MANIFEST=digest,
+        def publisher(proof, generation=2, plan=PLAN):
+            with patch.dict(os.environ, DC03_LEGACY_PLAN=plan, DC03_LEGACY_MANIFEST=digest,
                             DC03_LEGACY_RECEIPT=proof):
                 return start(stack, binary, "outbox", source, token, outbox_binding=("outbox-fixture", generation))
 
@@ -195,9 +195,35 @@ def run(binary):
             return request(port, "/outbox/" + route, json.dumps(dict(key=event_id, payload=payload,
                            deadline=accept, retentionDeadline=retention)), token)
 
+        writer = dict(resourceId="outbox-fixture", generation=2)
+
+        def observe(port, route, event_id="invoice/49", **options):
+            # No submission key, generated UUID, payload or deadline is available to the reader.
+            return request(port, "/outbox/legacy-" + route, json.dumps(dict(key=event_id, **options)), token)
+
+        def decoded(response):
+            code, body = response
+            expect(code, 200)
+            data = json.loads(body)
+            kind = data.pop("type").rsplit(".", 1)[-1].replace("_", "").lower()
+            if "view" in data:
+                data["view"].setdefault("receiptId", None)
+            return kind, data
+
+        def found(operation, message, handoff=None):
+            return "found", dict(view=dict(operationId=operation, messageId=message, targetId="ledger",
+                deliveryState="READY" if handoff is None else "HANDED_OFF", receiptId=handoff,
+                attempts=0 if handoff is None else 1, writer=writer))
+
+        def unknown(port, event_id="invoice/49"):
+            expect(observe(port, "lookup", event_id), (200, b"UNKNOWN"))
+            for route in ("status", "await"):
+                expect(decoded(observe(port, route, event_id)), ("unknown", {}))
+
         # Keep the process with the uncommitted receipt alive across the real takeover.
         retention = int(sql("SELECT retention_until FROM nd_legacy_outbox.source_event WHERE message_id=:'mid';", mid=MID))
         _, interrupted = publisher(interrupted_receipt)
+        unknown(interrupted)
         expect(publish(interrupted, "invoice/49", route="legacy-find"), (200, b"UNKNOWN"))
         expect(publish(interrupted, "invoice/53"), (503, b"UNKNOWN"))
         expect(publish(interrupted, "invoice/53", route="legacy-store"), (503, b"UNKNOWN"))
@@ -236,11 +262,41 @@ def run(binary):
         expect(poll(revived), (200, b"POLLED"))
         expect(sql("SELECT message_id,operation_id,attempts FROM nd_outbox;"), f"{MID}|{IID}|0")
         expect(receiver_sql("SELECT applies FROM ledger;"), "0")
-        _, candidate = start(stack, binary, "outbox", source, token, receiver, outbox_drain=True,
-                             outbox_binding=("outbox-fixture", 2))
-        status, raw = request(candidate, "/outbox/await-relay", "", token)
-        expect(status, 200)
-        delivery_receipt = raw.decode()
+        proc, live = publisher(receipt)
+        expect(observe(live, "lookup"), (200, IID.encode()))
+        expect(observe(live, "lookup", "missing"), (200, b"NOT_FOUND"))
+        for limit in (0, 1):
+            expect(observe(live, "lookup", grantLimit=limit), (403, b"FORBIDDEN"))
+        for route in ("status", "await"):
+            expect(decoded(observe(live, route, grantLimit=2)), found(IID, MID))
+            expect(decoded(observe(live, route, "missing")), ("notfound", dict(writer=writer)))
+            for limit in (0, 1):
+                expect(decoded(observe(live, route, grantLimit=limit)), ("forbidden", {}))
+
+        # The dispatcher skips the locked row while both readers observe READY.
+        # Keep process startup outside the per-read authorization timeout.
+        with ThreadPoolExecutor(2) as readers:
+            with _hold_fixture_lock(sql, "SELECT pg_backend_pid() FROM nd_outbox FOR UPDATE;", "legacy handoff"):
+                _, candidate = start(stack, binary, "outbox", source, token, receiver, outbox_drain=True,
+                                     outbox_binding=("outbox-fixture", 2))
+                waits = {name: readers.submit(observe, live, "await", waitMillis=8000, checkpoint=name)
+                         for name in ("handoff", "revoked")}
+                try:
+                    for name in waits:
+                        expect(request(live, "/outbox/status-checkpoint/" + name, "", token), (200, b"REACHED"))
+                    expect(sql("SELECT delivery_state,attempts FROM nd_outbox;"), "READY|0")
+                finally:
+                    for name in waits:
+                        expect(request(live, "/outbox/status-resume/" + name, "", token), (200, b"RESUMED"))
+                expect(decoded(waits["revoked"].result(timeout=9)), ("forbidden", {}))
+            status, raw = request(candidate, "/outbox/await-relay", "", token)
+            expect(status, 200)
+            delivery_receipt = raw.decode()
+            handed_off = found(IID, MID, delivery_receipt)
+            expect(decoded(waits["handoff"].result(timeout=9)), handed_off)
+        expect(decoded(observe(live, "status")), handed_off)
+        expect(decoded(request(live, "/outbox/await-result", json.dumps(dict(operationId=IID)), token)),
+               ("resultnotrequested", {}))
         expect(sql("SELECT message_id,operation_id,delivery_state,attempts,receipt_id FROM nd_outbox;"),
                f"{MID}|{IID}|HANDED_OFF|1|{delivery_receipt}")
         expect(receiver_sql("SELECT receipt_id FROM nd_dc03_inbox WHERE message_id=:'mid';", mid=MID), delivery_receipt)
@@ -259,10 +315,12 @@ def run(binary):
         expect(sql("SELECT count(*) FROM nd_outbox;"), "1")
         expect(sql("SELECT count(*) FROM nd_legacy_outbox.source_event;"), "4")
 
-        for port in (interrupted, publisher(interrupted_receipt)[1], publisher(receipt, generation=1)[1]):
+        for port in (interrupted, publisher(interrupted_receipt)[1], publisher(receipt, generation=1)[1],
+                     publisher(receipt, plan="e1230000-0000-4000-8000-000000000099")[1]):
+            unknown(port)
+            unknown(port, "missing")
             expect(publish(port, "invoice/49", route="legacy-find"), (200, b"UNKNOWN"))
             expect(publish(port, "invoice/53"), (503, b"UNKNOWN"))
-        proc, live = publisher(receipt)
         expect(publish(live, "invoice/49"), (200, IID.encode()))
         expect(publish(live, "invoice/49", route="legacy-find"), (200, IID.encode()))
         expect(publish(live, "invoice/49", "8"), (409, b"CONFLICT"))
@@ -289,6 +347,7 @@ def run(binary):
                                                       ("8", changed, "ledger", "8")):
             rewrite_import(payload, saved_digest, target)
             try:
+                unknown(live)
                 expect(publish(live, "invoice/49", route="legacy-find"), (200, b"UNKNOWN"))
                 expect(publish(live, "invoice/49", retry), (503, b"UNKNOWN"))
                 expect(sql("SELECT operation_id,attempts,delivery_state,receipt_id FROM nd_outbox;"),
@@ -296,10 +355,12 @@ def run(binary):
                 expect(receiver_sql("SELECT balance,applies FROM ledger;"), "7|1")
             finally:
                 rewrite_import("7", original)
+            expect(decoded(observe(live, "status")), handed_off)
             expect(publish(live, "invoice/49", route="legacy-find"), (200, IID.encode()))
             expect(publish(live, "invoice/49"), (200, IID.encode()))
         print("DC-27 bridge PASS: interrupted publisher fenced across activation; substituted import refused")
         for old in ("invoice/50", "invoice/51", "invoice/52"):
+            unknown(live, old)
             expect(publish(live, old, route="legacy-find"), (200, b"UNKNOWN"))
             expect(publish(live, old), (503, b"UNKNOWN"))
         expect(publish(live, "invoice/53", route="legacy-rollback"), (409, b"ROLLED_BACK"))
@@ -323,6 +384,27 @@ def run(binary):
         expect(publish(restarted, "invoice/53"), first)
         wait_for(lambda: receiver_sql("SELECT balance,applies FROM ledger;"), lambda x: x == "14|2",
                  "one additional bridge effect")
+        fresh_id = first[1].decode()
+        fresh_row = """SELECT message_id,delivery_state,attempts,receipt_id FROM nd_outbox
+                       WHERE operation_id=:'id';"""
+        saved = wait_for(lambda: sql(fresh_row, id=fresh_id), lambda row: "|HANDED_OFF|1|" in row,
+                         "fresh publisher handoff settled once")
+        message, _, _, ack = saved.split("|")
+        expect(receiver_sql("SELECT receipt_id FROM nd_dc03_inbox WHERE message_id=:'mid';", mid=message), ack)
+        expect(observe(restarted, "lookup", "invoice/53"), first)
+        expect(decoded(observe(restarted, "status")), handed_off)
+        for route in ("status", "await"):
+            expect(decoded(observe(restarted, route, "invoice/53")), found(fresh_id, message, ack))
+        sql("UPDATE nd_outbox SET payload='changed' WHERE operation_id=:'id';", id=fresh_id)
+        try:
+            unknown(restarted, "invoice/53")
+        finally:
+            sql("UPDATE nd_outbox SET payload='7' WHERE operation_id=:'id';", id=fresh_id)
+        expect(decoded(observe(restarted, "status", "invoice/53")), found(fresh_id, message, ack))
+        expect(sql(fresh_row, id=fresh_id), saved)
+        expect(sql(fresh_row, id=IID), f"{MID}|HANDED_OFF|1|{delivery_receipt}")
+        expect(receiver_sql("SELECT balance,applies FROM ledger;"), "14|2")
+        print("DC-29/DC-35 legacy reads PASS: original IDs, fenced waits, handoff only and no replay after restart")
         expect(sql("SELECT count(*) FROM nd_outbox;"), "2")
         expect(sql("SELECT count(*) FROM nd_legacy_outbox.source_event;"), "4")
         expect(sql("SELECT count(*) FROM nd_submission WHERE submission_key LIKE 'event-v1:%';"), "1")

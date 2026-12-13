@@ -102,6 +102,9 @@ private data class OutboxInput(
     val subscriptionVersion: Int = 1, val schemaVersion: Int = 1,
     val retentionDeadline: Long? = null,
     val firstDeadline: Long? = null,
+    val waitMillis: Long = 0,
+    val grantLimit: Int? = null,
+    val checkpoint: String? = null,
 ) {
     fun submission() = Submission(key, destination, target, subscriptionVersion, "order-created",
         schemaVersion, payload, deadline, deadline, retentionDeadline ?: deadline)
@@ -754,6 +757,7 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
                 }
             }
             val legacyRoutes = if (legacy == null) emptyList() else listOf("legacy", "legacy-find", "legacy-rollback",
+                "legacy-lookup", "legacy-status", "legacy-await",
                 "legacy-store", "legacy-store-other", "legacy-store-caught", "legacy-store-rollback",
                 "legacy-bus", "legacy-bus-caught", "legacy-bus-reverse", "legacy-bus-duplicate")
             for (op in legacyRoutes + listOf("plain", "batch", "batch-join", "submit", "submit-other", "find", "find-other", "find-tenant", "find-next",
@@ -764,11 +768,38 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
                 } else try {
                     val input = Json.decodeFromString<OutboxInput>(ctx.request.text())
                     val result = when (op) {
-                        "legacy-find" -> when (val found = checkNotNull(legacy).lookup(input.key)) {
-                            is SubmissionLookup.Found -> found.receipt.operationId
-                            is SubmissionLookup.NotFound -> "NOT_FOUND"
-                            SubmissionLookup.Expired -> "EXPIRED"
-                            SubmissionLookup.Unknown -> "UNKNOWN"
+                        "legacy-find", "legacy-lookup", "legacy-status", "legacy-await" -> {
+                            val events = checkNotNull(legacy)
+                            val checkpoint = input.checkpoint?.let(statusCheckpoints::getValue)
+                            var checks = 0
+                            val allowed: suspend () -> Boolean = {
+                                checks++
+                                // Pause only after the initial pending read and its delivery check.
+                                if (checks == 3 && checkpoint != null) {
+                                    checkpoint.reached.complete(Unit)
+                                    withTimeout(7_000) { checkpoint.resume.await() }
+                                }
+                                checks <= (input.grantLimit ?: Int.MAX_VALUE) && !(checkpoint?.revoked == true && checks > 3)
+                            }
+                            when (op) {
+                                "legacy-status" -> Json.encodeToString<OutboxOperationStatus>(events.status(input.key, allowed))
+                                "legacy-await" -> Json.encodeToString<OutboxOperationStatus>(
+                                    events.awaitHandoff(input.key, input.waitMillis, allowed))
+                                else -> {
+                                    val found = if (op == "legacy-find") events.lookup(input.key) else try {
+                                        events.lookup(input.key, allowed)
+                                    } catch (_: CommandDenied) {
+                                        ctx.response.status = HttpStatus.FORBIDDEN
+                                        return@post ctx.response.text("FORBIDDEN")
+                                    }
+                                    when (found) {
+                                        is SubmissionLookup.Found -> found.receipt.operationId
+                                        is SubmissionLookup.NotFound -> "NOT_FOUND"
+                                        SubmissionLookup.Expired -> "EXPIRED"
+                                        SubmissionLookup.Unknown -> "UNKNOWN"
+                                    }
+                                }
+                            }
                         }
                         "legacy-bus", "legacy-bus-caught", "legacy-bus-reverse", "legacy-bus-duplicate" -> {
                             val events = checkNotNull(legacy)

@@ -2,6 +2,7 @@ package neton.durable
 
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withTimeoutOrNull
 import neton.core.event.DomainEvent
 import neton.core.event.DomainEventStore
 import neton.core.event.PendingEventRecord
@@ -105,29 +106,60 @@ class LegacyEventBridge(
         result
     }
 
-    suspend fun lookup(eventId: String): SubmissionLookup {
+    suspend fun lookup(eventId: String): SubmissionLookup = lookup(eventId) { true }
+
+    /** Authorize the immutable event ID in this listener scope, both before and after observation. */
+    suspend fun lookup(eventId: String, authorize: suspend () -> Boolean): SubmissionLookup =
+        when (val observation = status(eventId, authorize)) {
+            is OutboxOperationStatus.Found -> SubmissionLookup.Found(SubmissionReceipt(observation.view.operationId))
+            is OutboxOperationStatus.NotFound -> SubmissionLookup.NotFound(writer)
+            OutboxOperationStatus.Expired -> SubmissionLookup.Expired
+            OutboxOperationStatus.Unknown -> SubmissionLookup.Unknown
+            OutboxOperationStatus.Forbidden -> throw CommandDenied()
+        }
+
+    /** Resolve the legacy ID and its delivery in one snapshot. EVENT/NONE has no business result. */
+    suspend fun status(eventId: String, authorize: suspend () -> Boolean): OutboxOperationStatus {
         check(!db.inTransaction())
-        return try {
-            gate.readAudit {
-                val saved = resolve(eventId)
-                when {
-                    saved.id == null -> SubmissionLookup.NotFound(writer)
-                    saved.expired -> SubmissionLookup.Expired
-                    else -> SubmissionLookup.Found(SubmissionReceipt(saved.id))
-                }
+        currentCoroutineContext().ensureActive()
+        return withTimeoutOrNull(AUTHORITY_READ_MILLIS) {
+            if (!authorize()) return@withTimeoutOrNull OutboxOperationStatus.Forbidden
+            val observation = try {
+                gate.readAudit { resolve(eventId).status }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                currentCoroutineContext().ensureActive()
+                OutboxOperationStatus.Unknown
             }
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (_: Exception) {
             currentCoroutineContext().ensureActive()
-            SubmissionLookup.Unknown
+            if (authorize()) observation else OutboxOperationStatus.Forbidden
+        } ?: OutboxOperationStatus.Unknown
+    }
+
+    suspend fun awaitHandoff(eventId: String, waitMillis: Long,
+        authorize: suspend () -> Boolean): OutboxOperationStatus {
+        var original: OutboxOperationView? = null
+        return pollHandoff(waitMillis) {
+            val current = status(eventId, authorize)
+            val prior = original
+            when {
+                current is OutboxOperationStatus.Found -> {
+                    val view = current.view
+                    if (prior == null) original = view
+                    if (prior != null && (prior.operationId != view.operationId || prior.messageId != view.messageId))
+                        OutboxOperationStatus.Unknown else current
+                }
+                prior != null && current is OutboxOperationStatus.NotFound -> OutboxOperationStatus.Unknown
+                else -> current
+            }
         }
     }
 
     private data class Route(val key: String, val imported: String?, val destination: String,
         val target: String, val subscription: Int, val type: String, val schema: Int)
 
-    private data class Resolved(val route: Route, val id: String?, val expired: Boolean)
+    private data class Resolved(val route: Route, val id: String?, val status: OutboxOperationStatus)
 
     private suspend fun resolve(eventId: String): Resolved {
         require(eventId.isNotBlank() && '\u0000' !in eventId &&
@@ -138,6 +170,7 @@ class LegacyEventBridge(
             SELECT p.destination,p.target,p.subscription_version,p.event_type,p.schema_version,
                 e.snapshot->>'invocation_id' AS imported,k.key,s.operation_id::text AS id,
                 s.request_digest,s.retention_until,s.details_compacted,o.accept_until,o.execute_until,
+                o.message_id::text AS message_id,o.delivery_state,o.receipt_id,o.attempts,
                 coalesce(e.snapshot->>'payload',o.payload) AS payload,
                 (s.details_compacted OR s.retention_until<=extract(epoch FROM clock_timestamp())) IS TRUE AS expired
             FROM nd_legacy_outbox.plan p
@@ -177,7 +210,14 @@ class LegacyEventBridge(
                     mapOf("digest" to row.string("request_digest"), "input" to original.digestInput())).isEmpty())
                 throw OutboxWriterUnavailable()
         }
-        return Resolved(route, id, row.boolean("expired"))
+        val status = when {
+            id == null -> OutboxOperationStatus.NotFound(writer)
+            row.boolean("expired") -> OutboxOperationStatus.Expired
+            else -> OutboxOperationStatus.Found(OutboxOperationView(id, row.string("message_id"), route.target,
+                OutboxDeliveryState.valueOf(row.string("delivery_state")), row.stringOrNull("receipt_id"),
+                row.int("attempts"), writer))
+        }
+        return Resolved(route, id, status)
     }
 }
 
