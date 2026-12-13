@@ -6,6 +6,12 @@ import neton.core.http.HttpStatus
 import neton.core.interfaces.RequestEngine
 import neton.database.api.DbContext
 import neton.durable.EnlistedSenderCommands
+import neton.durable.CommandDenied
+import neton.durable.CommandEvidenceUnavailable
+import neton.durable.CommandIdentityConflict
+import neton.durable.SenderResultPush
+import neton.durable.SenderResultPushAck
+import neton.durable.SenderResultReconciliation
 import neton.durable.DurableCommand
 import neton.durable.DurableQueryCommand
 import neton.durable.OutboxAuthorityRead
@@ -52,7 +58,27 @@ private class AuthorityQueryRollback : Exception()
 
 /** Fixture registration only; applications provide their own current scope and permission policy. */
 internal fun RequestEngine.outboxAuthorityStatusRoute(db: DbContext, read: OutboxAuthorityRead, scope: OutboxScope, auth: String) {
-    post("/outbox/authority-recovery") { ctx ->
+    post("/outbox/authority-observe") { ctx ->
+        ctx.response.header("Cache-Control", "no-store")
+        if (ctx.request.headers["Authorization"] != auth) {
+            ctx.response.status = HttpStatus.UNAUTHORIZED
+            return@post ctx.response.text("unauthorized")
+        }
+        val push = Json.decodeFromString<SenderResultPush>(ctx.request.text())
+        val result = read.observePushedResult(scope, push, { true }) { bound, _, identity ->
+            identity.namespace == bound.namespace && identity.tenant == bound.tenant && identity.source == bound.caller &&
+                identity.target in setOf("ledger", "audit")
+        }
+        when (result) {
+            SenderResultReconciliation.APPLIED, SenderResultReconciliation.ALREADY_APPLIED ->
+                return@post ctx.response.text(Json.encodeToString(SenderResultPushAck(1, push)), "application/json")
+            SenderResultReconciliation.FORBIDDEN -> ctx.response.status = HttpStatus.FORBIDDEN
+            SenderResultReconciliation.UNKNOWN -> ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+            else -> ctx.response.status = HttpStatus.CONFLICT
+        }
+        ctx.response.text(result.name)
+    }
+    for (op in listOf("authority-recovery", "authority-replay")) post("/outbox/$op") { ctx ->
         ctx.response.header("Cache-Control", "no-store")
         if (ctx.request.headers["Authorization"] != auth) {
             ctx.response.status = HttpStatus.UNAUTHORIZED
@@ -60,6 +86,24 @@ internal fun RequestEngine.outboxAuthorityStatusRoute(db: DbContext, read: Outbo
         }
         val input = Json.decodeFromString<OutboxReplayRequest>(ctx.request.text())
         val command = OutboxRecoveryCommand(input.operationId, input.commandId, input.expectedAttempts, "OPERATOR_RETRY")
+        if (op == "authority-replay") {
+            val (code, body) = try {
+                val receipt = read.replay(scope, command, "fixture-operator") {
+                    ctx.request.headers["Authorization"] == auth
+                }
+                HttpStatus.OK to Json.encodeToString(receipt)
+            } catch (_: CommandDenied) {
+                HttpStatus.FORBIDDEN to "DENIED"
+            } catch (_: CommandIdentityConflict) {
+                HttpStatus.CONFLICT to "ID_CONFLICT"
+            } catch (_: CommandEvidenceUnavailable) {
+                HttpStatus.SERVICE_UNAVAILABLE to "UNKNOWN"
+            } catch (_: OutboxWriterUnavailable) {
+                HttpStatus.SERVICE_UNAVAILABLE to "UNKNOWN"
+            }
+            ctx.response.status = code
+            return@post ctx.response.text(body)
+        }
         when (val audit = read.lookupRecoveryAudit(scope, command, "fixture-operator") {
             ctx.request.headers["Authorization"] == auth
         }) {

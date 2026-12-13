@@ -214,6 +214,10 @@ def migrate_recovery_history(stack, binary, token, send_uri, send_sql, sender, r
     def routed(body):
         return request(importer, "/outbox/authority-recovery", body, token)
 
+    def replay(body):
+        return request(importer, "/outbox/authority-replay", body, token)
+
+    expect(replay(receipts[0][0]), (503, b"UNKNOWN"))
     expect(routed(receipts[0][0]), (503, b"UNKNOWN"))
     # Simulate a damaged archive independently of the online write guard.
     def drift(sign):
@@ -232,8 +236,10 @@ def migrate_recovery_history(stack, binary, token, send_uri, send_sql, sender, r
     expect(cutover(importer, "activate-outbox", control)[0], 200)
     for command, original in receipts:
         expect(routed(command), (200, original))
+        expect(replay(command), (200, original))
         expect(request(target, "/outbox/recover", command, token), (200, original))
         changed = json.dumps(dict(json.loads(command), expectedAttempts=4))
+        expect(replay(changed), (409, b"ID_CONFLICT"))
         expect(request(target, "/outbox/recover", changed, token), (409, b"ID_CONFLICT"))
         expect(request(target, "/outbox/recover-denied", command, token), (403, b"DENIED"))
         expect(request(sender, "/outbox/recover", command, token), (503, b"UNKNOWN"))
@@ -256,6 +262,7 @@ def migrate_recovery_history(stack, binary, token, send_uri, send_sql, sender, r
             """)
             for body, _ in receipts:
                 expect(routed(body), (503, b"UNKNOWN"))
+                expect(replay(body), (503, b"UNKNOWN"))
                 for op in ("recover", "recover-status"):
                     expect(request(target, f"/outbox/{op}", body, token), (503, b"UNKNOWN"))
             expect(routed(absent), (404, b"NOT_FOUND"))
@@ -275,6 +282,15 @@ def migrate_recovery_history(stack, binary, token, send_uri, send_sql, sender, r
         print("DC-18/DC-39/DC-50 Outbox migration PASS: 8192 records, lost final response, original audit after activation")
     else:
         expect(target_sql("SELECT delivery_state,attempts,replay_limit FROM nd_outbox;"), "HANDED_OFF|3|4")
+        fresh = json.dumps(dict(json.loads(command), commandId="post-activation"))
+        code, decision = replay(fresh)
+        expect(code, 200)
+        expect(json.loads(decision)["decision"], "CONFLICT")
+        expect(routed(fresh), (200, decision))
+        expect(replay(fresh), (200, decision))
+        expect(history(send_sql), frozen_history)
+        expect(target_sql("SELECT delivery_state,attempts,replay_limit FROM nd_outbox;"), "HANDED_OFF|3|4")
+        print("DC-39 routed recovery PASS: original and new decisions on the active writer only")
 
 
 def run_case(binary, manual_first):

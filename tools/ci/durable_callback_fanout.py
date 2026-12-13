@@ -200,6 +200,7 @@ def run(binary):
         key_path = "/outbox/authority-find"
         key_wire = json.dumps(dict(key=invocation))
         command_path = "/outbox/authority-command/"
+        observe = "/outbox/authority-observe"
         prior_registration = json.dumps(dict(key=invocation, retentionUntil=expiry + 600,
                                              targets=[dict(identity=id, acceptUntil=expiry) for id in identities.values()]))
         query_key = "routed-query"
@@ -212,6 +213,7 @@ def run(binary):
                                        for name, amount in (("audit", "13"), ("ledger", "7"))])
 
         def standby(port):
+            expect(request(port, observe, audit_wire, auth), (503, b"UNKNOWN"))
             expect(request(port, status_path, "", auth)[0], 503)
             expect(request(port, key_path, key_wire, auth), (503, b"UNKNOWN"))
             for kind, wire in (("register", prior_registration), ("callback", request_body),
@@ -236,6 +238,11 @@ def run(binary):
                [(identities["audit"], "FAILED"), (identities["ledger"], "SUCCEEDED")])
         for name, observation in zip(("audit", "ledger"), observations):
             expect(observation["terminal"], json.loads(wires[name][-1])["receipt"])
+            wire = wires[name][-1]
+            expect(request(port, observe, wire, peer_auth[name])[0], 401)
+            status, ack = request(port, observe, wire, auth)
+            expect(status, 200)
+            expect(json.loads(ack), dict(protocolVersion=1, result=json.loads(wire)))
         _, unproven = start(stack, binary, "migration", target_db, auth,
                             cutover=dict(config, PEER="http://127.0.0.1:1"))
         standby(unproven)
@@ -344,7 +351,28 @@ def run(binary):
                           id=joined_op.decode()), "2")
         expect(sender_sql("SELECT count(*) FROM nd_submission;"), "1")
         print("DC-54 registration PASS: nested JOIN, outer rollback, lost ACK, replay and original authority")
+        late = dict(operationId=callback_op.decode(), receipt=dict(identity=callback_ids["ledger"],
+                    receiptId="00000000-0000-4000-8000-000000000123", state="SUCCEEDED", result="7"))
+        late_wire = json.dumps(late)
+        expect(request(unproven, observe, late_wire, auth), (503, b"UNKNOWN"))
+        expect(request(port, observe, json.dumps(dict(late, operationId=joined_op.decode())), auth),
+               (409, b"CONFLICT"))
+        count = "SELECT count(*) FROM nd_remote_result WHERE operation_id=:'id';"
+        expect(target_sql(count, id=callback_op.decode()), "0")
+        with unread_post(port, observe, late_wire, auth):
+            wait_for(lambda: target_sql(count, id=callback_op.decode()), lambda value: value == "1",
+                     "late result committed before response loss")
+        stop(authority_process)
+        authority_process, port = start(stack, binary, "migration", target_db, auth, cutover=config)
+        status, ack = request(port, observe, late_wire, auth)
+        expect(status, 200)
+        expect(json.loads(ack), dict(protocolVersion=1, result=late))
+        expect(target_sql(count, id=callback_op.decode()), "1")
+        expect(sender_sql(count, id=callback_op.decode()), "0")
+        expect(request(port, key_path, json.dumps(dict(key=callback_key)), auth), (200, callback_op))
+        print("DC-29/DC-41 routed RESULT PASS: proof required, lost response and exact replay after restart")
         target_sql("UPDATE nd_outbox_writer SET writable=false;")
+        expect(request(port, observe, late_wire, auth), (503, b"UNKNOWN"))
         standby(port)
         expect(target_sql("SELECT count(*) FROM nd_submission;"), "4")
         expect(target_sql("SELECT operation_id FROM fixture_query_effect;"), query_id)

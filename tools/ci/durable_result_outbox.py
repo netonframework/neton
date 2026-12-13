@@ -894,6 +894,15 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
             expect(reconcile(), (409, b"UNRESOLVED"))
             corrupt_proof.clear()
             expect(receiver_sql(snapshot), "PENDING|1|t|t|t")
+            # Even V075 cannot check a release trigger that never fires. The real
+            # evidence transaction must roll back both the audit and confirmation.
+            release_trigger = "nd_release_confirmed_async_result_pool_charge"
+            receiver_sql(f"ALTER TABLE nd_async_result_outbox DISABLE TRIGGER {release_trigger};")
+            expect(reconcile(), (503, b"UNKNOWN"))
+            expect(receiver_sql(snapshot), "PENDING|1|t|t|t")
+            expect(receiver_sql(charges), receipt)
+            expect(len(wires), 1)
+            receiver_sql(f"ALTER TABLE nd_async_result_outbox ENABLE TRIGGER {release_trigger};")
             receiver_sql("""
                 CREATE FUNCTION damage_result_audit() RETURNS trigger LANGUAGE plpgsql AS $$
                 BEGIN

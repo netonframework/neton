@@ -121,17 +121,20 @@ class SerialSagaAuthorityRead(private val target: DbContext, private val plan: S
                 is SerialSagaCommandKey.Recovery -> serialSagaCommandScope(plan.scope, "recovery", key.commandScope)
                 is SerialSagaCommandKey.Archive -> serialSagaArchiveScope(plan.scope)
             }
-            readAudit(actor, "c.scope=:domain AND c.command_id=:cmd", mapOf("domain" to domain, "cmd" to key.commandId))
+            readAudit(actor, "c.scope=:domain AND c.command_id=:cmd", mapOf("domain" to domain, "cmd" to key.commandId),
+                recovery = key is SerialSagaCommandKey.Recovery)
         }
     }
 
     private suspend fun DbContext.readAudit(actor: String, predicate: String,
-        args: Map<String, String>): AuthorityLookup<SerialSagaManagementAudit> {
+        args: Map<String, String>, recovery: Boolean? = null): AuthorityLookup<SerialSagaManagementAudit> {
         val row = fetchAll("""
-            SELECT c.receipt_id::text AS receipt,c.command_id,c.outcome,a.outcome AS audit_outcome,
+            SELECT c.receipt_id::text AS receipt,c.command_id,c.outcome,c.scope,c.digest,$RECOVERY_COLUMNS,
+                   a.outcome AS audit_outcome,
                    m.command_scope IS NOT NULL AS registered,
                    floor(extract(epoch FROM a.decided_at)*1000)::bigint AS decided
             FROM nd_management_command c LEFT JOIN nd_management_audit a USING (receipt_id)
+            $RECOVERY_JOINS
             LEFT JOIN ns_serial_saga_command_scope m ON m.command_scope=c.scope
               AND m.namespace=:ns AND m.tenant=:tenant AND m.caller_scope=:caller
             WHERE $predicate AND c.actor=:actor
@@ -141,6 +144,12 @@ class SerialSagaAuthorityRead(private val target: DbContext, private val plan: S
         val outcome = row.string("outcome")
         check(row.stringOrNull("audit_outcome") == outcome) { "Incomplete Saga management audit" }
         val receipt = CommandReceipt(row.string("receipt"), CommandDecision.valueOf(outcome))
+        if (row.stringOrNull("evidence_id") != null) {
+            if (recovery == false || serialSagaDigest(row.recoveryRequest()) != row.string("digest"))
+                return AuthorityLookup.Unknown
+        } else if (receipt.decision == CommandDecision.APPLIED && (recovery ?: plan.legacyCommandScopes.any {
+                serialSagaCommandScope(plan.scope, "recovery", it) == row.string("scope")
+            })) return AuthorityLookup.Unknown
         return AuthorityLookup.Found(SerialSagaManagementAudit(receipt, row.string("command_id"), row.long("decided")))
     }
 

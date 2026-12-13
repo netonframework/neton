@@ -24,8 +24,6 @@ class OutboxAuthorityRead(
     init { require(plan.outboxManaged) }
 
     private val writer = OutboxWriter(plan.targetResource, plan.targetEpoch)
-    private val resolver = MigrationAuthorityResolver(plan, manifestVersion, plan.sourceSnapshotDigest,
-        readSourceRetirement, MigrationBatches(targetDb, plan.targetResource).authorityReader(expectedGroup))
     private val boundedResolver = MigrationAuthorityResolver(plan, manifestVersion, plan.sourceSnapshotDigest,
         readSourceRetirement, MigrationBatches(BoundedActivationRead(targetDb), plan.targetResource).authorityReader(expectedGroup))
 
@@ -36,7 +34,7 @@ class OutboxAuthorityRead(
      */
     suspend fun submit(scope: OutboxScope, submission: Submission): SubmissionReceipt {
         check(!targetDb.inTransaction()) { "Outbox authority submit requires its own transaction boundary" }
-        if (resolver.resolve() == null) throw OutboxWriterUnavailable()
+        if (boundedResolver.resolve() == null) throw OutboxWriterUnavailable()
         return DurableClient(targetDb, scope, writer).submit(submission)
     }
 
@@ -44,7 +42,7 @@ class OutboxAuthorityRead(
     suspend fun findSubmission(scope: OutboxScope, key: String): SubmissionLookup {
         check(!targetDb.inTransaction()) { "Outbox authority lookup must not join a caller transaction" }
         return withTimeoutOrNull(AUTHORITY_READ_MILLIS) {
-            if (resolver.resolve() == null) return@withTimeoutOrNull SubmissionLookup.Unknown
+            if (boundedResolver.resolve() == null) return@withTimeoutOrNull SubmissionLookup.Unknown
             DurableClient(targetDb, scope, writer).findSubmission(key)
         } ?: SubmissionLookup.Unknown
     }
@@ -55,7 +53,7 @@ class OutboxAuthorityRead(
         check(!targetDb.inTransaction()) { "Outbox authority status must not join a caller transaction" }
         return withTimeoutOrNull(AUTHORITY_READ_MILLIS) {
             if (!access.allowed(scope, operationId)) return@withTimeoutOrNull OutboxOperationStatus.Forbidden
-            if (resolver.resolve() == null) return@withTimeoutOrNull OutboxOperationStatus.Unknown
+            if (boundedResolver.resolve() == null) return@withTimeoutOrNull OutboxOperationStatus.Unknown
             // The local reader checks current authorization and the live writer fence before serving status.
             DurableClient(targetDb, scope, writer).status(operationId, access)
         } ?: OutboxOperationStatus.Unknown
@@ -95,6 +93,27 @@ class OutboxAuthorityRead(
             if (effect == null) enqueueQueryCommands(key, commands, retentionUntil)
             else enqueueQueryCommands(key, commands, retentionUntil, effect)
         }
+
+    /** Accept late evidence only at the proven sender. UNKNOWN is never an acknowledgement. */
+    suspend fun observePushedResult(scope: OutboxScope, push: SenderResultPush,
+        localConflictAccess: () -> Boolean, access: SenderResultPushAccess): SenderResultReconciliation {
+        check(!targetDb.inTransaction()) { "Resolve RESULT authority outside the writer transaction" }
+        require(push.operationId.matches(outboxUuid))
+        if (!access.allowed(scope, push.operationId, push.receipt.identity)) return SenderResultReconciliation.FORBIDDEN
+        if (boundedResolver.resolve() == null) return SenderResultReconciliation.UNKNOWN
+        return SenderTargetResults(targetDb, scope, writer)
+            .observePushedResult(push.operationId, push.receipt, localConflictAccess, access)
+    }
+
+    /** Resolve before running the command. A lost reply must be queried by the same key via [lookupRecoveryAudit]. */
+    suspend fun replay(scope: OutboxScope, command: OutboxRecoveryCommand, actor: String,
+        authorize: suspend () -> Boolean): CommandReceipt {
+        val recovery = OutboxRecovery(targetDb, scope, writer)
+        recovery.validateLookup(command, actor)
+        if (!authorize()) throw CommandDenied()
+        if (boundedResolver.resolve() == null) throw OutboxWriterUnavailable()
+        return recovery.replay(command, actor, authorize)
+    }
 
     private suspend fun commandWrite(scope: OutboxScope,
         write: suspend SenderTargetResults.() -> SubmissionReceipt): SubmissionReceipt {
@@ -171,7 +190,7 @@ class EnlistedRoutedOutbox internal constructor(private val events: DurableClien
 suspend fun <R> DbContext.transaction(authority: OutboxAuthorityRead, scope: OutboxScope,
     block: suspend DbContext.(EnlistedRoutedOutbox) -> R): R = authority.prepareOutbox(this, scope, block)
 
-/** Give the existing activation lookup a server-side deadline without changing other authority paths. */
+/** Bound the activation query separately from any subsequent writer transaction. */
 private class BoundedActivationRead(private val db: DbContext) : DbContext by db {
     override suspend fun fetchAll(sql: String, params: Map<String, Any?>): List<Row> {
         check(!db.inTransaction())

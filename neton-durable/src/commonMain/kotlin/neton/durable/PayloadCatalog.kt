@@ -713,6 +713,36 @@ class PayloadCatalog private constructor(
         } == true
     }
 
+    internal suspend fun releaseDrainedMultipartProbes(store: String, limit: Int): Int {
+        outsideTransaction()
+        check(closedExternal)
+        require(limit in 1..100)
+        return storageTransaction {
+            execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            limitDurableWaits(statementMillis = 5_000)
+            if (!checkNotNull(ioDrain).admit(this)) return@storageTransaction 0
+            // Match before LIMIT so stale attestations cannot starve a different live probe.
+            fetchAll("""
+                WITH candidates AS MATERIALIZED (
+                    SELECT p.tenant,p.object_key,x.token FROM nd_payload p
+                    JOIN nd_payload_external_probe x USING (tenant,object_key)
+                    JOIN nd_multipart_probe_drain d ON (d.tenant,d.object_key,d.token,d.kind,d.store,d.nonce)
+                        =(p.tenant,p.object_key,x.token,x.kind,p.multipart_store,p.multipart_nonce)
+                    WHERE p.tenant=:tenant AND p.multipart_store=:store
+                      AND CASE x.kind
+                        WHEN 'MULTIPART_LIFECYCLE_INITIATE' THEN p.multipart_lifecycle_recovery
+                        WHEN 'MULTIPART_LIFECYCLE_ABORT' THEN p.multipart_lifecycle_recovery
+                        WHEN 'MULTIPART_EXPIRED_PART' THEN to_jsonb(p)->>'multipart_part_recovery'='true'
+                        ELSE x.kind IN ('MULTIPART_FIND_VERSION','MULTIPART_VERIFY','VERSION_DELETE_PROOF')
+                      END
+                    ORDER BY d.witnessed_at,p.object_key LIMIT :limit FOR UPDATE OF p SKIP LOCKED
+                )
+                SELECT count(*) FILTER (WHERE nd_release_multipart_probe(tenant,object_key,token)) AS released
+                FROM candidates
+            """.trimIndent(), mapOf("tenant" to tenant, "store" to store, "limit" to limit)).single().long("released").toInt()
+        }
+    }
+
     internal suspend fun claimMultipartVersionLookup(store: String, retryMillis: Long): MultipartRecovery? =
         claimMultipartRecovery(store, retryMillis, "multipart_nonce IS NOT NULL AND multipart_step='COMPLETING'")
 

@@ -117,11 +117,21 @@ def run(binary, cancel_effect=False, fault=None):
         paused = (503, b"RESULT_CAPACITY")
         legacy, legacy_port = boot("dc03", reserved=False)
         expect(accept("dc03", legacy_port), paused)
+        if not cancel_effect and fault is None:
+            receiver("ALTER TABLE nd_async_inbox DISABLE TRIGGER nd_async_inbox_pool_accept;")
+            expect(accept("dc03", legacy_port), paused)
+            receiver("ALTER TABLE nd_async_inbox ENABLE TRIGGER nd_async_inbox_pool_accept;")
         no_acceptance("dc03")
         expect(charges(), "")
         kill(legacy)
         workers = {namespace: boot(namespace, pause=cancel_effect) for namespace in operations}
         if not cancel_effect and fault is None:
+            for guard in ("nd_guard_async_result_pool_materialization", "nd_release_confirmed_async_result_pool_charge"):
+                receiver(f"ALTER TABLE nd_async_result_outbox DISABLE TRIGGER {guard};")
+                expect(accept("dc03", workers["dc03"][1]), paused)
+                no_acceptance("dc03")
+                expect(charges(), "")
+                receiver(f"ALTER TABLE nd_async_result_outbox ENABLE TRIGGER {guard};")
             receiver("""
                 CREATE SEQUENCE admission_witness;
                 CREATE FUNCTION damage_admission() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -196,6 +206,36 @@ def run(binary, cancel_effect=False, fault=None):
             for process, _ in workers.values():
                 kill(process)
             expect(charges(), winner_receipt)
+            # Lose the charge after the materialization guard has already approved
+            # INSERT. The business mutation and terminal receipt must roll back too.
+            receiver("""
+                ALTER TABLE nd_async_result_pool_charge DISABLE TRIGGER nd_guard_async_result_pool_charge;
+                CREATE SEQUENCE materialization_witness;
+                CREATE FUNCTION lose_charge() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    DELETE FROM nd_async_result_pool_charge WHERE receipt_id=NEW.receipt_id;
+                    IF FOUND THEN PERFORM nextval('materialization_witness'); END IF;
+                    RETURN NEW;
+                END $$;
+                CREATE TRIGGER zz_lose_charge AFTER INSERT ON nd_async_result_outbox
+                    FOR EACH ROW EXECUTE FUNCTION lose_charge();
+            """)
+            damaged, _ = boot(winner)
+            wait_for(lambda: receiver("SELECT is_called FROM materialization_witness;"), lambda seen: seen == "t",
+                     "materialized RESULT lost its charge inside the owner transaction")
+            expect(receiver("SELECT balance,applies FROM ledger FOR UPDATE;"), "0|0")
+            kill(damaged)
+            expect(receiver("SELECT result IS NULL AND rejection IS NULL FROM nd_async_inbox WHERE receipt_id=:'id';",
+                            id=winner_receipt), "t")
+            expect(receiver("SELECT count(*) FROM nd_async_result_outbox;"), "0")
+            expect(charges(), winner_receipt)
+            expect(wire_count, 0)
+            receiver("""
+                DROP TRIGGER zz_lose_charge ON nd_async_result_outbox;
+                DROP FUNCTION lose_charge();
+                DROP SEQUENCE materialization_witness;
+                ALTER TABLE nd_async_result_pool_charge ENABLE TRIGGER nd_guard_async_result_pool_charge;
+            """)
             workers = {namespace: boot(namespace) for namespace in operations}
 
         first = received.get(timeout=10)
@@ -217,7 +257,9 @@ def run(binary, cancel_effect=False, fault=None):
         expect(charges(), winner_receipt)
         if not fault and not cancel_effect:
             for timing, damage in (("BEFORE", "attempts"), ("AFTER", "trace"),
-                                   ("BEFORE", "schedule"), ("BEFORE", "failure")):
+                                   ("BEFORE", "schedule"), ("BEFORE", "failure"), ("AFTER", "charge")):
+                if damage == "charge":
+                    receiver("ALTER TABLE nd_async_result_pool_charge DISABLE TRIGGER nd_guard_async_result_pool_charge;")
                 receiver(f"""
                     CREATE SEQUENCE result_claim_witness;
                     CREATE FUNCTION damage_claim() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -226,6 +268,9 @@ def run(binary, cancel_effect=False, fault=None):
                             NEW.next_attempt_at := OLD.next_attempt_at + interval '1 day';
                         ELSIF TG_ARGV[0]='failure' THEN
                             NEW.last_failure := 'ATTEMPTS_EXHAUSTED';
+                        ELSIF TG_ARGV[0]='charge' THEN
+                            DELETE FROM nd_async_result_pool_charge WHERE receipt_id=NEW.receipt_id;
+                            IF NOT FOUND THEN RAISE EXCEPTION 'missing original charge'; END IF;
                         ELSIF TG_WHEN='BEFORE' THEN
                             NEW.attempts := 7;
                         ELSE
@@ -251,11 +296,26 @@ def run(binary, cancel_effect=False, fault=None):
                 kill(damaged)
                 expect(wire_count, 1)
                 expect(charges(), winner_receipt)
+                if damage == "charge":
+                    receiver("ALTER TABLE nd_async_result_pool_charge ENABLE TRIGGER nd_guard_async_result_pool_charge;")
                 expect(accept(loser, workers[loser][1]), paused)
                 no_acceptance(loser)
                 receiver("DROP TRIGGER zz_damage_claim ON nd_async_result_outbox; "
                          "DROP FUNCTION damage_claim(); DROP SEQUENCE result_claim_witness;")
-        if fault:
+        if fault == "release":
+            # V057 alone does not check the DELETE count. The worker must reject
+            # a successful ACK update if the original reservation survived it.
+            receiver("""
+                CREATE SEQUENCE settlement_witness;
+                CREATE FUNCTION skip_release() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    PERFORM nextval('settlement_witness');
+                    RETURN NULL;
+                END $$;
+                CREATE TRIGGER zz_skip_release BEFORE DELETE ON nd_async_result_pool_charge
+                    FOR EACH ROW EXECUTE FUNCTION skip_release();
+            """)
+        elif fault:
             # AFTER triggers run in name order. Witness the release inside the transaction,
             # then corrupt one independent field before the worker can verify its decision.
             receiver("""
@@ -280,6 +340,7 @@ def run(binary, cancel_effect=False, fault=None):
                     FOR EACH ROW WHEN (NEW.state='CONFIRMED' AND NEW.attempts=2)
                     EXECUTE FUNCTION damage_settlement(:'fault');
             """, fault=fault)
+        if fault:
             original = receiver("SELECT receiver_trace_id,receiver_parent_span_id FROM nd_async_inbox WHERE receipt_id=:'id';",
                                 id=winner_receipt)
             receiver("UPDATE nd_async_result_outbox SET lease_until=clock_timestamp() WHERE receipt_id=:'id';",
@@ -287,7 +348,7 @@ def run(binary, cancel_effect=False, fault=None):
             damaged, _ = boot(winner)
             expect(received.get(timeout=10), first)
             wait_for(lambda: receiver("SELECT is_called FROM settlement_witness;"), lambda seen: seen == "t",
-                     "trigger observed the uncommitted charge release")
+                     "trigger witnessed the RESULT settlement fault")
             expect(receiver("""
                 SELECT state,attempts,lease_token IS NOT NULL,lease_until>clock_timestamp()
                 FROM nd_async_result_outbox WHERE receipt_id=:'id' FOR UPDATE;
@@ -299,7 +360,10 @@ def run(binary, cancel_effect=False, fault=None):
             expect(accept(loser, workers[loser][1]), paused)
             no_acceptance(loser)
             expect(receiver("SELECT balance,applies FROM ledger;"), "7|1")
-            receiver("DROP TRIGGER zz_damage_settlement ON nd_async_result_outbox;")
+            if fault == "release":
+                receiver("DROP TRIGGER zz_skip_release ON nd_async_result_pool_charge;")
+            else:
+                receiver("DROP TRIGGER zz_damage_settlement ON nd_async_result_outbox;")
         receiver("UPDATE nd_async_result_outbox SET lease_until=clock_timestamp()-interval '1 second' WHERE receipt_id=:'id';",
                  id=winner_receipt)
         with _hold_fixture_lock(receiver, """
@@ -343,3 +407,4 @@ if __name__ == "__main__":
     run(binary, cancel_effect=True)
     run(binary, fault="attempts")
     run(binary, fault="trace")
+    run(binary, fault="release")

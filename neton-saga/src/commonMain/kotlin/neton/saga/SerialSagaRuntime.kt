@@ -412,7 +412,10 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
     suspend fun recoverWithEvidence(commandScope: String, command: SerialSagaRecoveryCommand, actor: String,
         authorize: suspend () -> Boolean): CommandReceipt {
         val (scope, fingerprint) = recoveryBinding(commandScope, command, actor, authorize)
-        return DurableCommands(SerialSagaWriterDb(writeDb, this.scope, writerEpoch, scope), scope)
+        val writer = SerialSagaWriterDb(writeDb, this.scope, writerEpoch, scope, verifyBeforeCommit = {
+            verifyRecoveryReceipt(this@SerialSagaRuntime.scope, checkNotNull(it), fingerprint)
+        })
+        return DurableCommands(writer, scope)
             .execute(actor, command.commandId, fingerprint, authorize) decide@{
             val saga = lock(command.ref.sagaId) ?: return@decide CommandDecision.CONFLICT
             if (!authorize()) throw CommandDenied()
@@ -436,7 +439,11 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
     suspend fun findEvidenceRecovery(commandScope: String, command: SerialSagaRecoveryCommand, actor: String,
         authorize: suspend () -> Boolean): CommandReceipt? {
         val (scope, fingerprint) = recoveryBinding(commandScope, command, actor, authorize)
-        return DurableCommands(SerialSagaWriterDb(db, this.scope, writerEpoch, receiptRead = true, runtime = writeDb), scope)
+        val reader = SerialSagaWriterDb(db, this.scope, writerEpoch, receiptRead = true, runtime = writeDb,
+            verifyBeforeCommit = {
+                if (it != null) verifyRecoveryReceipt(this@SerialSagaRuntime.scope, it, fingerprint)
+            })
+        return DurableCommands(reader, scope)
             .lookup(actor, command.commandId, fingerprint, authorize)
     }
 
@@ -448,7 +455,7 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
             command.ref.flowVersion > 0 && command.expectedRevision >= 0)
         if (!authorize()) throw CommandDenied()
         requireNotNull(boundedJson(SagaStepResult.serializer(), command.result)) { "Oversized recovery evidence" }
-        return db.serialSagaCommandScope(scope, "recovery", commandScope) to db.serialSagaDigest(Json.encodeToString(command))
+        return db.serialSagaCommandScope(scope, "recovery", commandScope) to db.serialSagaDigest(command.digestInput())
     }
 
     private suspend fun cancellation(commandScope: String, write: Boolean = false): SagaCancellation {

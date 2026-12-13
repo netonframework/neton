@@ -17,6 +17,26 @@ import kotlin.time.TimeSource
 /** Admission is paused. Roll back the owner transaction; do not acknowledge a terminal. */
 class ResultOutboxUnavailable : IllegalStateException("Durable RESULT queue unavailable")
 
+// Membership is immutable. Check the actual charge after statement triggers, without
+// acquiring the pool admission lock or requiring V057 on legacy writers.
+internal suspend fun DbContext.resultChargesMatch(scope: InboxScope, receiptIds: String, released: Boolean): Boolean {
+    val schema = fetchAll("""
+        SELECT to_regclass('public.nd_async_result_pool_member') IS NOT NULL AS members,
+               to_regclass('public.nd_async_result_pool_charge') IS NOT NULL AS charges,
+               to_regclass('public.nd_async_result_pool') IS NOT NULL AS pools
+    """.trimIndent()).single()
+    if (!schema.boolean("members")) return !schema.boolean("charges") && !schema.boolean("pools")
+    if (!schema.boolean("charges") || !schema.boolean("pools")) return false
+    return fetchAll("""
+        SELECT NOT EXISTS (
+            SELECT 1 FROM unnest(string_to_array(:ids,',')::uuid[]) AS r(id)
+            LEFT JOIN public.nd_async_result_pool_charge c ON c.receipt_id=r.id
+            WHERE c.pool_id IS DISTINCT FROM CASE WHEN NOT :released THEN
+                (SELECT pool_id FROM public.nd_async_result_pool_member WHERE $inboxWhere) END
+        ) AS valid
+    """.trimIndent(), scope.params() + mapOf("ids" to receiptIds, "released" to released)).single().boolean("valid")
+}
+
 @OptIn(InternalNetonApi::class)
 internal suspend fun <T> resultPoolAdmission(block: suspend () -> T): T = try {
     block()
@@ -123,6 +143,14 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
                         AND tgname='nd_async_inbox_pool_accept' AND tgenabled IN ('O','A') AND tgtype=5
                         AND NOT tgisinternal AND tgqual IS NULL
                         AND tgfoid=to_regprocedure('public.nd_async_inbox_pool_accept()'))
+                    AND EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid=to_regclass('public.nd_async_result_outbox')
+                        AND tgname='nd_guard_async_result_pool_materialization' AND tgenabled IN ('O','A') AND tgtype=23
+                        AND NOT tgisinternal AND tgqual IS NULL
+                        AND tgfoid=to_regprocedure('public.nd_guard_async_result_pool_materialization()'))
+                    AND EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid=to_regclass('public.nd_async_result_outbox')
+                        AND tgname='nd_release_confirmed_async_result_pool_charge' AND tgenabled IN ('O','A') AND tgtype=17
+                        AND NOT tgisinternal AND tgqual IS NOT NULL
+                        AND tgfoid=to_regprocedure('public.nd_release_confirmed_async_result_pool_charge()'))
                     AND EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid=to_regclass('public.nd_async_result_pool_charge')
                         AND tgname='nd_guard_async_result_pool_charge' AND tgenabled IN ('O','A') AND tgtype=15
                         AND NOT tgisinternal AND tgqual IS NULL
@@ -220,7 +248,8 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
                   AND next_attempt_at=CAST(:scheduled AS timestamptz)
                   AND lease_token IS NULL AND lease_until IS NULL AND (to_jsonb(o)->>'last_failure') IS NULL
             """.trimIndent(), binding + ("scheduled" to scheduled))
-            if (saved.size != 1) throw ResultOutboxUnavailable()
+            if (saved.size != 1 || !db.resultChargesMatch(scope, receipt.receiptId, released = false))
+                throw ResultOutboxUnavailable()
         }
     }
 
@@ -366,6 +395,7 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
             if (row == null) return@inboxTransaction null
             if (row.stringOrNull("recovery_audit") != null) return@inboxTransaction row.replay()
             if (!row.candidate() || !row.sameDelivery()) return@inboxTransaction null
+            if (!resultChargesMatch(scope, command.receiptId, released = false)) throw InboxUnavailable()
             val clock = fetchAll("""
                 SELECT gen_random_uuid()::text AS id,
                     floor(extract(epoch FROM clock_timestamp())*1000)::bigint AS millis
@@ -382,6 +412,7 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
             // Audit and pool release must describe the same decision even after trigger execution.
             val saved = recoveryRow(command.receiptId, lock = false) ?: throw InboxUnavailable()
             if (saved.checkedAudit() != audit || !saved.sameDelivery()) throw InboxUnavailable()
+            if (!resultChargesMatch(scope, command.receiptId, released = true)) throw InboxUnavailable()
             requireAccess()
             audit
         }
@@ -521,6 +552,7 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
         """.trimIndent(), args + ("ids" to ids))
         fun List<Row>.decisions() = associate { it.string("id") to (it.string("fingerprint") to it.string("failure")) }
         check(stored.size == selected.size && stored.decisions() == selected.decisions())
+        check(resultChargesMatch(scope, ids, released = false))
         return selected.size
     }
 
@@ -597,6 +629,7 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
             """.trimIndent(), args).singleOrNull()?.also { claim ->
                 // Check the locked selection against the stored row after all statement triggers.
                 check(fetchAll("SELECT 1 FROM nd_async_result_outbox WHERE $intact", claim.claimArgs()).size == 1)
+                check(resultChargesMatch(scope, claim.string("id"), released = false))
             }
         }
         if (swept > 0) reportWorkerFailure(onAttention)
@@ -609,6 +642,7 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
 
         // Roll back late settlement including any capacity released by the update.
         suspend fun DbContext.verifySettlement(state: String, failure: String?, cutoff: String, scheduled: String) {
+            check(resultChargesMatch(scope, row.string("id"), released = state == "CONFIRMED"))
             val live = fetchAll("""
                 SELECT clock_timestamp()<CAST(:cutoff AS timestamptz) AS live
                 FROM nd_async_result_outbox WHERE $inboxWhere AND receipt_id=CAST(:receipt AS uuid)
@@ -646,6 +680,7 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
         val budget = dispatchTransaction {
             // Admission can close after claim commit. Recheck without holding a gate over HTTP.
             inboxAdmission(scope, InboxProfile.ASYNC)
+            check(resultChargesMatch(scope, row.string("id"), released = false))
             fetchAll("""
                 SELECT floor(extract(epoch FROM LEAST(lease_until,to_timestamp(send_until))-clock_timestamp())*1000)::bigint AS millis
                 FROM nd_async_result_outbox WHERE $intact
@@ -662,6 +697,7 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
             // A lock-only blocker need not make PostgreSQL re-evaluate an UPDATE predicate.
             // Acquire the row first so the lease check below uses time after the wait.
             val cutoff = lockCutoff() ?: return@settle null
+            check(resultChargesMatch(scope, row.string("id"), released = false))
             val update = fetchAll("""
                 WITH schedule AS MATERIALIZED (
                     SELECT clock_timestamp()+CAST(:retry AS bigint)*interval '1 millisecond' AS due

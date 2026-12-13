@@ -1,11 +1,11 @@
 package neton.saga
 
-import neton.durable.limitDurableMaintenanceWaits
-
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonPrimitive
 import neton.database.api.DbContext
+import neton.durable.CommandReceipt
+import neton.durable.limitDurableMaintenanceWaits
 
 class SerialSagaWriterFenced : IllegalStateException("Serial Saga writer is not authoritative for this scope and epoch")
 class SerialSagaMaintenanceBusy : IllegalStateException("Serial Saga maintenance did not acquire the scope lock")
@@ -172,7 +172,7 @@ internal class SerialSagaWriterDb(
     private val receiptRead: Boolean = false,
     // Read-only receipts and archive commands need the binding, not a capacity reservation.
     private val runtime: SerialSagaCapacityDb? = db as? SerialSagaCapacityDb,
-    private val verifyBeforeCommit: (suspend DbContext.() -> Unit)? = null,
+    private val verifyBeforeCommit: (suspend DbContext.(CommandReceipt?) -> Unit)? = null,
 ) : DbContext by db {
     override suspend fun <R> transaction(block: suspend DbContext.() -> R): R = db.transaction {
         if (receiptRead) {
@@ -204,7 +204,7 @@ internal class SerialSagaWriterDb(
             VALUES (:ns,:tenant,:caller,:command) ON CONFLICT (namespace,tenant,caller_scope,command_scope) DO NOTHING
         """.trimIndent(), scope.serialArgs + ("command" to commandScope))
         val result = block()
-        verifyBeforeCommit?.invoke(this)
+        verifyBeforeCommit?.invoke(this, result as CommandReceipt?)
         result
     }
 }

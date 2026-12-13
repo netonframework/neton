@@ -237,16 +237,39 @@ class ExternalMultipartPayloads internal constructor(
         }
     }
 
+    /**
+     * V081, trusted janitor only. Consume independent operator attestations for abandoned read
+     * probes in this namespace. Never grant this worker INSERT on nd_multipart_probe_drain.
+     * A release neither settles the original mutation nor proves that a version is absent.
+     */
+    suspend fun releaseDrainedProbes(limit: Int): Int {
+        checkNotNull(versionedStorage)
+        return catalog.releaseDrainedMultipartProbes(namespace, limit)
+    }
+
+    /** Like [runCleanup], with an independent [releaseDrainedProbes] phase requiring V081. */
+    suspend fun runCleanupWithProbeRecovery(limit: Int = 10, pollMillis: Long = 1_000, retryMillis: Long = 5_000,
+        onWorkerFailure: () -> Unit = {}) {
+        checkNotNull(versionedStorage)
+        cleanupLoop(limit, pollMillis, retryMillis, true, onWorkerFailure)
+    }
+
     /** Host-owned janitor. Cancel and join it before closing storage or the catalog's database.
      * Each pass is bounded, and failure of an abort does not stall unrelated object collection.
      * The observer must be non-blocking; it must not log upload contents or credentials.
      */
     suspend fun runCleanup(limit: Int = 10, pollMillis: Long = 1_000, retryMillis: Long = 5_000,
         onWorkerFailure: () -> Unit = {}) {
+        cleanupLoop(limit, pollMillis, retryMillis, false, onWorkerFailure)
+    }
+
+    private suspend fun cleanupLoop(limit: Int, pollMillis: Long, retryMillis: Long, recoverProbes: Boolean,
+        onWorkerFailure: () -> Unit) {
         catalog.outsideTransaction()
         require(limit in 1..100 && pollMillis in 10..60_000 && retryMillis in 100..60_000)
         // Back off only the failing phase. Keep claims and storage I/O sequential.
         val phases = buildList {
+            if (recoverProbes) add(CleanupPhase { releaseDrainedProbes(limit) })
             if (versionedStorage != null) add(CleanupPhase { reconcileCompletions(limit, retryMillis) })
             if (lifecycleQuiescence != null) add(CleanupPhase { reconcileLifecycle(limit, retryMillis) })
             if (partQuiescence != null) add(CleanupPhase { reconcileExpiredParts(limit, retryMillis) })

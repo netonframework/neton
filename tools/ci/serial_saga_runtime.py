@@ -2160,6 +2160,25 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             wrong = dict(command, commandId="old-revision", expectedRevision=revision - 1)
             expect(json.loads(call("recover", json.dumps(wrong), operator)[1])["decision"], "CONFLICT")
             expect(coordinator("SELECT count(*) FROM ns_serial_saga_recovery_evidence;"), "0")
+            # An INSERT count of one does not prove that the original evidence was recorded.
+            coordinator("""
+                CREATE FUNCTION substitute_proof() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN NEW.evidence_id := 'substituted'; RETURN NEW; END $$;
+                CREATE TRIGGER substitute_proof BEFORE INSERT ON ns_serial_saga_recovery_evidence
+                FOR EACH ROW EXECUTE FUNCTION substitute_proof();
+            """)
+            expect(call("recover", wire, operator), (503, b"UNKNOWN"))
+            expect(call("recover-status", wire, operator), (404, b"UNKNOWN"))
+            expect(coordinator("""
+                SELECT revision,state,(SELECT count(*) FROM ns_serial_saga_recovery_evidence),
+                    (SELECT count(*) FROM nd_management_command WHERE command_id='refund-recovery'),
+                    (SELECT count(*) FROM ns_serial_saga_intent WHERE operation='refund' AND result_json IS NOT NULL)
+                FROM ns_serial_saga;
+            """), f"{revision}|NEEDS_ATTENTION|0|0|0")
+            coordinator("""
+                DROP TRIGGER substitute_proof ON ns_serial_saga_recovery_evidence;
+                DROP FUNCTION substitute_proof();
+            """)
             peer, peer_port = boot()
             racing_archive = json.dumps(dict(sagaId=saga, commandId="archive-during-recovery", expectedRevision=revision))
             # Recovery holds the checkpoint while its evidence INSERT waits. The peer must
@@ -2648,6 +2667,11 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             standby, destination = boot(target_uri, target_endpoint)
             expect(call("move-prepare", plan, operator), (200, b"PREPARED"))
             expect(request(destination, "/serial/move-reserve", plan, operator), (200, b"RESERVED"))
+            coordinator("UPDATE ns_serial_saga_recovery_evidence SET expected_revision=expected_revision+1;")
+            expect(call("move-freeze", plan, operator), (503, b"UNKNOWN"))
+            expect(coordinator("SELECT phase,receipt_id IS NULL FROM ns_serial_saga_cutover;"), "SOURCE|t")
+            expect(call("recover-status", wire, operator), (503, b"UNKNOWN"))
+            coordinator("UPDATE ns_serial_saga_recovery_evidence SET expected_revision=expected_revision-1;")
             retired = call("move-freeze", plan, operator)
             expect(retired[0], 200)
             expect(call("recover", wire, operator), (409, b"FENCED"))
@@ -2721,6 +2745,22 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             expect((target(audit_sql), target(archived_sql)), before)
             expect(traffic, seen)
             # Damage only the isolated destination after verifying the intact restore.
+            recovery_lookup = json.dumps(dict(plan=json.loads(plan), receiptId=receipt))
+            for damage in ("UPDATE ns_serial_saga_recovery_evidence SET evidence_id='substituted';",
+                           "DELETE FROM ns_serial_saga_recovery_evidence;"):
+                target(damage)
+                for route in ("recover", "recover-status"):
+                    expect(call(route, wire, operator), (503, b"UNKNOWN"))
+                for query in (recovery_key, recovery_lookup):
+                    expect(call("management-audit", query, operator), (503, b"UNKNOWN"))
+                expect((target(audit_sql), target(archived_sql)), before)
+            target("""
+                INSERT INTO ns_serial_saga_recovery_evidence(receipt_id,saga_id,invocation_id,expected_revision,evidence_id)
+                SELECT CAST(:'receipt' AS uuid),saga_id,invocation_id,:'revision'::integer,'proof-01'
+                FROM ns_serial_saga_intent WHERE operation='refund';
+            """, receipt=receipt, revision=str(command["expectedRevision"]))
+            expect(call("recover-status", wire, operator), (200, body))
+            print("DC-31/DC-39 recovery proof PASS: substitution rolls back; damaged migration and audit fail closed")
             target("""DELETE FROM nd_management_audit WHERE receipt_id=:'receipt';""", receipt=receipt)
             expect(call("recover-status", wire, operator), (503, b"UNKNOWN"))
             expect(call("management-audit", recovery_key, operator), (503, b"UNKNOWN"))
@@ -2762,8 +2802,12 @@ if __name__ == "__main__":
     parser.add_argument("--worker-fencing-only", action="store_true")
     parser.add_argument("--enlisted-start-only", action="store_true")
     parser.add_argument("--transition-integrity-only", action="store_true")
+    parser.add_argument("--recovery-proof-only", action="store_true")
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
+    if args.recovery_proof_only:
+        run(binary, manual=True)
+        raise SystemExit(0)
     if args.transition_integrity_only:
         run(binary, transition_integrity=True)
         raise SystemExit(0)

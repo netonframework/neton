@@ -71,6 +71,8 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
     val closedExternalDrain = getEnv("DC03_PAYLOAD_CLOSED_EXTERNAL_DRAIN") == "1"
     val versionedDirect = getEnv("DC03_PAYLOAD_VERSIONED_DIRECT") == "1"
     val versionedMultipart = getEnv("DC03_PAYLOAD_VERSIONED_MULTIPART") == "1"
+    val probeRecovery = getEnv("DC03_PAYLOAD_MULTIPART_PROBE_RECOVERY") == "1"
+    require(!probeRecovery || versionedMultipart)
     val deleteRecovery = getEnv("DC03_PAYLOAD_VERSION_DELETE_RECOVERY") == "1"
     val multipartLifecycle = getEnv("DC03_PAYLOAD_MULTIPART_LIFECYCLE_RECOVERY") == "1"
     val multipartPartRecovery = getEnv("DC03_PAYLOAD_MULTIPART_PART_RECOVERY") == "1"
@@ -232,9 +234,10 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
             if (auto) onStart {
                 worker = CoroutineScope(Dispatchers.Default).launch {
                     if (versionedMultipart) {
-                        checkNotNull(multipart).runCleanup(limit = 1, pollMillis = 100, retryMillis = 500) {
-                            println("PAYLOAD_VERSIONED_MULTIPART_RECOVERY_FAILED")
-                        }
+                        val broker = checkNotNull(multipart)
+                        val failure = { println("PAYLOAD_VERSIONED_MULTIPART_RECOVERY_FAILED") }
+                        if (probeRecovery) broker.runCleanupWithProbeRecovery(1, 100, 500, failure)
+                        else broker.runCleanup(1, 100, 500, failure)
                         return@launch
                     }
                     while (isActive) {
@@ -357,9 +360,10 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
                 val versionedOps = if (versionedDirect) listOf("direct-put-version", "direct-stage-version", "direct-read-version",
                     "direct-collect-version") else emptyList()
                 val multipartVersionOps = if (versionedMultipart) listOf("multipart-recover-version", "multipart-read-version") else emptyList()
-                val recoveryOps = if (!deleteRecovery) emptyList() else buildList {
-                    if (versionedDirect) add("direct-recover-delete")
-                    if (versionedMultipart) add("multipart-recover-delete")
+                val recoveryOps = buildList {
+                    if (deleteRecovery && versionedDirect) add("direct-recover-delete")
+                    if (deleteRecovery && versionedMultipart) add("multipart-recover-delete")
+                    if (probeRecovery) add("multipart-release-probes")
                 }
                 val lifecycleOps = if (multipartLifecycle) listOf("multipart-recover-init", "multipart-recover-abort") else emptyList()
                 val partRecoveryOps = if (multipartPartRecovery) listOf("multipart-abort-expired-part") else emptyList()
@@ -399,6 +403,7 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
                             }
                             "multipart-abort" -> if (multipart?.abort("owner", PayloadUpload(key, fields[1])) == true) "ABORTED" else null
                             "multipart-abort-expired" -> multipart?.abortExpiredBatch(10)?.toString()
+                            "multipart-release-probes" -> checkNotNull(multipart).releaseDrainedProbes(1).toString()
                             "multipart-abort-expired-part" -> if (multipart?.abortExpiredPart("owner", PayloadUpload(key, fields[1])) == true)
                                 "ABORTED" else null
                             "multipart-collect" -> if (multipart?.collect(key) == true) "COLLECTED" else null

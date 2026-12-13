@@ -223,7 +223,10 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
                                 }
                             })?.let { json.encodeToString(it) }
                         else -> move.activation(plan)?.let { json.encodeToString(it) }
-                    } } catch (_: SerialSagaMaintenanceBusy) {
+                    } } catch (_: CommandEvidenceUnavailable) {
+                        ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                        return@post ctx.response.text("UNKNOWN")
+                    } catch (_: SerialSagaMaintenanceBusy) {
                         ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
                         return@post ctx.response.text("MAINTENANCE_BUSY")
                     } catch (_: SerialSagaWriterFenced) { null }

@@ -25,7 +25,8 @@ def run(binary, multipart):
         uri, sql = stack.enter_context(database("migration"))
         sql((ROOT / "examples/durable-dc03/sql/payload.sql").read_text())
         migrations = ROOT / "neton-durable/sql/postgresql"
-        for number in (27, 31, 38, 40, 41, 42, 43, 52, 58, 60, 61, 82):
+        extra = (65, 80, 81) if multipart else ()
+        for number in (27, 31, 38, 40, 41, 42, 43, 52, 58, 60, 61, *extra, 82):
             migration, = migrations.glob(f"V{number:03d}__*.sql")
             sql(migration.read_text())
         sql("""
@@ -87,6 +88,7 @@ def run(binary, multipart):
             return start(stack, binary, "payload", uri, auth, payload={
                 "ENDPOINT": endpoint, "BUCKET": "neton-payload-proof", "ACCESS": access, "SECRET": secret,
                 "CLOSED_EXTERNAL_DRAIN": "1", "VERSION_DELETE_RECOVERY": "1",
+                "MULTIPART_PROBE_RECOVERY": "1" if multipart else "0",
                 "VERSIONED_MULTIPART": "1" if multipart else "0", "VERSIONED_DIRECT": "0" if multipart else "1",
                 "DIRECT": "0" if multipart else "1", "AUTO": "1" if auto else "0",
             })
@@ -101,6 +103,19 @@ def run(binary, multipart):
             assert status == 200, (op, status, raw)
             return raw.decode()
 
+        def abandoned_probe(kind):
+            probe = sql("SELECT token FROM nd_payload_external_probe WHERE kind=:'kind';", kind=kind)
+            uuid.UUID(probe)
+            sql("DROP TRIGGER block_direct_probe ON nd_payload_external_probe; DROP FUNCTION block_direct_probe();")
+            return probe
+
+        def attest(probe):
+            sql("""
+                INSERT INTO nd_multipart_probe_drain(tenant,object_key,store,nonce,kind,token,evidence_id)
+                SELECT tenant,object_key,multipart_store,multipart_nonce,kind,CAST(:'probe' AS uuid),'executor-drained'
+                FROM nd_payload JOIN nd_payload_external_probe USING(tenant,object_key) WHERE object_key=:'key';
+            """, probe=probe, key=key)
+
         content = store.body.read_bytes()
         digest = hashlib.sha256(content).hexdigest()
         prefix = "multipart" if multipart else "direct"
@@ -109,6 +124,18 @@ def run(binary, multipart):
         if multipart:
             etag = ok("multipart-part", f"{upload}|{content.decode()}")
             expect(ok("multipart-complete", f"{upload}|{etag}"), "COMPLETED")
+            block_release(sql, "MULTIPART_VERIFY")
+            expect(call("multipart-stage", f"{upload}|{digest}")[0], 500)
+            kill(proc)
+            verification = abandoned_probe("MULTIPART_VERIFY")
+            proc, port = boot()
+            expect(call("multipart-stage", f"{upload}|{digest}"), (409, b"REFUSED"))
+            expect(ok("multipart-release-probes"), "0")
+            attest(verification)
+            expect(ok("multipart-release-probes"), "1")
+            expect(ok("multipart-release-probes"), "0")
+            expect(sql("SELECT state,multipart_step,digest IS NULL FROM nd_payload;"), "UPLOADING|COMPLETE|t")
+            expect(call("multipart-stage", f"{upload}|{'0' * 64}"), (409, b"REFUSED"))
             expect(ok("multipart-stage", f"{upload}|{digest}"), "STAGED")
         else:
             expect(ok("direct-claim", upload), "CLAIMED")
@@ -152,22 +179,45 @@ def run(binary, multipart):
         expect(len(probes), 1)
         expect(sql("SELECT state,cleanup_final FROM nd_payload WHERE object_key=:'key';", key=key), "RETIRING|f")
         fake_404.clear()
-        if not multipart:
-            block_release(sql, "VERSION_DELETE_PROOF")
-            expect(call(recover, key)[0], 500)
-            expect(len(probes), 2)
+        block_release(sql, "VERSION_DELETE_PROOF")
+        expect(call(recover, key)[0], 500)
+        expect(len(probes), 2)
         kill(proc)
+        expect(sql("SELECT state,cleanup_final FROM nd_payload;"), "RETIRING|f")
+        expect(sql("SELECT settled_at IS NULL FROM nd_payload_version_delete;"), "t")
         if not multipart:
+            reconcile(stack, uri, sql, upload, "VERSION_DELETE_PROOF", attempt)
+        else:
+            probe = abandoned_probe("VERSION_DELETE_PROOF")
+            proc, port = boot()
+            expect(ok("multipart-release-probes"), "0")
+            attest(str(uuid.uuid4()))
+            expect(ok("multipart-release-probes"), "0")
+            expect(call(recover, key), refused)
+            expect(call("io-drain/start", "test-cut|10000"), refused)
+            expect(sql("SELECT token FROM nd_payload_external_probe;"), probe)
+            expect(len(probes), 2)
+            kill(proc)
+            # Independent proof for the abandoned GET is not proof for the original DELETE.
+            sql("DELETE FROM fixture_delete_quiescence;")
+            attest(probe)
+        _, port = boot(auto=True)
+        if multipart:
+            wait_for(lambda: sql("SELECT count(*) FROM nd_payload_external_probe WHERE token=:'probe';", probe=probe),
+                     lambda value: value == "0", "worker releases only the independently drained GET")
+            expect(ok("multipart-release-probes"), "0")
+            expect(sql("SELECT evidence_id FROM nd_multipart_probe_drain WHERE token=:'probe';", probe=probe), "executor-drained")
             expect(sql("SELECT state,cleanup_final FROM nd_payload;"), "RETIRING|f")
             expect(sql("SELECT settled_at IS NULL FROM nd_payload_version_delete;"), "t")
-            reconcile(stack, uri, sql, upload, "VERSION_DELETE_PROOF", attempt)
-        _, port = boot(auto=True)
+            expect(len(probes), 2)
+            sql("INSERT INTO fixture_delete_quiescence VALUES (:'tenant',:'key',:'attempt',:'store',:'version');",
+                tenant=tenant, key=key, attempt=attempt, store=storage_id, version=original)
         wait_for(lambda: sql("SELECT settled_at IS NOT NULL FROM nd_payload_version_delete WHERE attempt_id=:'id';", id=attempt),
                  lambda value: value == "t", "restart worker finalizes original exact deletion")
         expect(ok(recover, key), "COLLECTED")
         expect(ok(collect, key), "COLLECTED")
         expect(len(deletes), 1)
-        expect(len(probes), 2 if multipart else 3)
+        expect(len(probes), 3)
         expect(sql("SELECT state,cleanup_final FROM nd_payload WHERE object_key=:'key';", key=key), "DELETED|t")
         stages = ["MULTIPART_VERIFY"] if multipart else ["DIRECT_CLOSE", "DIRECT_VERIFY"]
         expect(sql("SELECT kind FROM probe_commits ORDER BY kind;").splitlines(), stages + ["VERSION_DELETE_PROOF"])

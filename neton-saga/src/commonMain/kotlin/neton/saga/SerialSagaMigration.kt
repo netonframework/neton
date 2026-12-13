@@ -7,6 +7,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import neton.database.api.DbContext
 import neton.database.sql.PostgresDialect
+import neton.durable.CommandEvidenceUnavailable
 import neton.durable.MigrationActivationReceipt
 import neton.durable.MigrationGroupMember
 import neton.durable.MultiResourceMigration
@@ -168,8 +169,8 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
             if (!phase(plan, "DRAINING") || hasLiveLease(plan) || !capacityReady(plan)) return@maintenance null
             if (!businessReady(plan)) return@maintenance null
             registerLegacyScopes(plan)
-            check(completeManagement(plan)) { "Serial Saga transfer is missing management audit or evidence bindings" }
             val snapshot = snapshot(plan, snapshotParts(plan, reservation.retentionEnabled))
+            if (!completeManagement(plan)) throw CommandEvidenceUnavailable()
             val receipt = fetchAll("SELECT gen_random_uuid()::text AS id").single().string("id")
             val digest = transferDigest(plan, receipt, snapshot)
             check(execute("""
@@ -271,8 +272,9 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
                 """.trimIndent(), mapOf("snapshot" to proof.snapshot))
             }
             // Every imported row must be visible in the scoped re-export; no extras or silent merges.
+            if (!completeManagement(plan)) throw CommandEvidenceUnavailable()
             check(businessReady(plan) && capacityReady(plan) && !hasNonSerialStarts(plan) &&
-                completeManagement(plan) && snapshot(plan, parts) == proof.snapshot) {
+                snapshot(plan, parts) == proof.snapshot) {
                 "Serial Saga transfer does not round-trip in the reserved scope"
             }
             // Verify the original snapshot, but never activate a lease issued on the source clock.
@@ -478,14 +480,30 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
         """.trimIndent(), plan.scope.serialArgs + ("hash" to hash))
     }
 
-    private suspend fun DbContext.completeManagement(plan: SerialSagaMigrationPlan): Boolean =
-        !hasRows("""
+    private suspend fun DbContext.completeManagement(plan: SerialSagaMigrationPlan): Boolean {
+        if (hasRows("""
             SELECT 1 FROM ($commands) c LEFT JOIN nd_management_audit a USING (receipt_id)
             WHERE c.outcome IS NULL OR a.outcome IS DISTINCT FROM c.outcome
-        """.trimIndent(), plan) && !hasRows("""
+        """.trimIndent(), plan) || hasRows("""
             SELECT 1 FROM ns_serial_saga_recovery_evidence e JOIN ($starts) b USING (saga_id)
             WHERE NOT EXISTS (SELECT 1 FROM ($commands) c WHERE c.receipt_id=e.receipt_id AND c.outcome='APPLIED')
-        """.trimIndent(), plan)
+        """.trimIndent(), plan)) return false
+
+        val domains = plan.legacyCommandScopes.map { serialSagaCommandScope(plan.scope, "recovery", it) }
+        val rows = fetchAll("""
+            SELECT c.command_id,c.outcome,c.digest,$RECOVERY_COLUMNS
+            FROM ($commands) c $RECOVERY_JOINS
+            WHERE e.receipt_id IS NOT NULL OR (c.outcome='APPLIED' AND
+                c.scope IN (SELECT jsonb_array_elements_text(CAST(CAST(:domains AS text) AS jsonb))))
+        """.trimIndent(), plan.scope.serialArgs + ("domains" to Json.encodeToString(domains)))
+        if (rows.isEmpty()) return true
+        // Reconstruct the original Kotlin wire format, not a reordered jsonb representation.
+        val requests = rows.map { listOf(it.string("digest"), it.recoveryRequest()) }
+        return fetchAll("""
+            SELECT 1 FROM jsonb_array_elements(CAST(CAST(:requests AS text) AS jsonb)) AS r(pair)
+            WHERE (pair->>0) <> encode(sha256(convert_to(pair->>1,'UTF8')),'hex') LIMIT 1
+        """.trimIndent(), mapOf("requests" to Json.encodeToString(requests))).isEmpty()
+    }
 
     private suspend fun DbContext.snapshot(plan: SerialSagaMigrationPlan, parts: List<Part>): String {
         val count = parts.joinToString(" + ") { "(SELECT count(*) FROM (${it.rows}) r)" }

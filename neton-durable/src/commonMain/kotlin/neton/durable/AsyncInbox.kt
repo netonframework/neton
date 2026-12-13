@@ -149,6 +149,10 @@ class AsyncInbox private constructor(private val db: DbContext, private val scop
             // The row can wait in INSERT after the input filter has already passed.
             if (inserted?.boolean("in_window") == false) throw DeliveryExpired()
             if (inserted != null) {
+                // Legacy producers cannot opt a configured scope out of its pool, even
+                // when the V057 acceptance trigger is disabled. Do not charge replays.
+                if (pooledSink == null && !resultChargesMatch(scope, inserted.string("rid"), released = false))
+                    throw ResultOutboxUnavailable()
                 if (reservedSink != null) reservedSink.reserve(this, inserted.string("rid"), acceptUntil)
                 else resultQueue?.reserveAccepted(this, acceptUntil)
             }

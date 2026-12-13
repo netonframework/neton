@@ -6,7 +6,11 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
 import neton.core.annotations.InternalNetonApi
 import neton.core.config.getEnv
 import neton.database.adapter.sqlx.SqlxDatabase
@@ -16,6 +20,7 @@ import neton.database.config.DatabaseDriver
 import neton.durable.AuthorityLookup
 import neton.durable.CommandDecision
 import neton.durable.CommandDenied
+import neton.durable.CommandEvidenceUnavailable
 import neton.durable.CommandIdentityConflict
 import kotlin.random.Random
 import kotlin.test.Test
@@ -62,6 +67,9 @@ class SerialSagaMigrationPostgresTest {
         val recovery = from.recoverWithEvidence("dynamic", recover, "operator") { true }
         assertEquals(CommandDecision.CONFLICT, recoveryConflict.decision)
         assertEquals(CommandDecision.APPLIED, recovery.decision)
+        assertEquals(source.serialSagaDigest(Json.encodeToString(recover)), source.fetchAll("""
+            SELECT digest FROM nd_management_command WHERE receipt_id=CAST(:receipt AS uuid)
+        """.trimIndent(), mapOf("receipt" to recovery.receiptId)).single().string("digest"))
         val history = from.history(key.sagaId)
         val checkpoint = from.status(key.sagaId)
 
@@ -87,6 +95,21 @@ class SerialSagaMigrationPostgresTest {
         assertNull(b.activate(plan) { proof.copy(snapshot = proof.snapshot + " ") })
         assertFailsWith<SerialSagaWriterFenced> { to.findStart("flow", "recover") }
 
+        // Even a canonical snapshot with a valid transfer digest cannot rebind the original command.
+        val snapshot = Json.parseToJsonElement(proof.snapshot).jsonObject
+        val evidence = snapshot.getValue("evidence").jsonArray.single().jsonObject
+        val substituted = JsonObject(evidence + ("evidence_id" to JsonPrimitive("substituted")))
+        val altered = JsonObject(snapshot + ("evidence" to JsonArray(listOf(substituted))))
+        val canonical = target.fetchAll("SELECT CAST(CAST(:body AS text) AS jsonb)::text AS body",
+            mapOf("body" to altered.toString())).single().string("body")
+        val alteredDigest = target.serialSagaDigest(
+            "neton-serial-saga-move-v1:${Json.encodeToString(plan)}:${proof.receiptId}:$canonical")
+        assertFailsWith<CommandEvidenceUnavailable> {
+            b.activate(plan) { proof.copy(snapshot = canonical, digest = alteredDigest) }
+        }
+        assertNull(b.activation(plan))
+        assertEquals(plan, b.reservation(plan)?.plan)
+
         // A digest-valid but noncanonical transfer must roll back every import and keep standby closed.
         val malformed = proof.snapshot.dropLast(1) + ",\"unexpected\":[]}"
         val digest = target.serialSagaDigest("neton-serial-saga-move-v1:${Json.encodeToString(plan)}:${proof.receiptId}:$malformed")
@@ -110,6 +133,17 @@ class SerialSagaMigrationPostgresTest {
             to.recoverWithEvidence("dynamic", recover.copy(evidenceId = "different"), "operator") { true }
         }
         val args = mapOf("receipt" to recovery.receiptId)
+        val changeProof = """
+            UPDATE ns_serial_saga_recovery_evidence SET evidence_id=:proof WHERE receipt_id=CAST(:receipt AS uuid)
+        """.trimIndent()
+        assertEquals(1L, target.execute(changeProof, args + ("proof" to "substituted")))
+        assertFailsWith<CommandEvidenceUnavailable> {
+            to.findEvidenceRecovery("dynamic", recover, "operator") { true }
+        }
+        val reader = SerialSagaAuthorityRead(target, plan) { proof.authorityProof() }
+        assertEquals(AuthorityLookup.Unknown, reader.managementAudit(recovery.receiptId, "operator") { true })
+        assertEquals(1L, target.execute(changeProof, args + ("proof" to "proof")))
+        assertEquals(recovery, to.findEvidenceRecovery("dynamic", recover, "operator") { true })
         val audit = "SELECT outcome,decided_at::text AS decided FROM nd_management_audit WHERE receipt_id=CAST(:receipt AS uuid)"
         assertEquals(source.fetchAll(audit, args).single().string("decided"),
             target.fetchAll(audit, args).single().string("decided"))
