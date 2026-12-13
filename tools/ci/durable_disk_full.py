@@ -28,6 +28,7 @@ from unittest.mock import patch
 
 from durable_dc03 import ROOT, database, expect, request, start, stop
 from durable_outbox_copy import wait_for
+from durable_outbox_drain import hold_receipt
 from durable_payload import minio
 from durable_payload_external_closure import Minio
 from durable_payload_joint_drain import run as run_joint_drain
@@ -524,8 +525,11 @@ def exhaust_upload_write(call, service, fill, mount, pg_log, relation, block, ph
 
 
 def exhaust_payload_write(call, service, fill, mount, pg_log, relation, block, phase, kind):
+    exhaust_write(call, service, fill, mount, pg_log, relation, block, phase, f"PAYLOAD_{kind}_STORAGE_PAUSED reason=DISK_FULL")
+
+
+def exhaust_write(call, service, fill, mount, pg_log, relation, block, phase, signal):
     offset = pg_log.stat().st_size
-    signal = f"PAYLOAD_{kind}_STORAGE_PAUSED reason=DISK_FULL"
     previous = process_log(service.pid).count(signal)
     fill_image(mount, fill, block)
     try:
@@ -1083,6 +1087,72 @@ def run_event_dispatch(binary, mount, tablespace, pg_log, settlement=False):
         print(f"DC-18 EVENT {state} disk-full PASS: original receipt confirmed once with no duplicate effect")
 
 
+def run_event_reconciliation(binary, mount, tablespace, pg_log):
+    with ExitStack() as stack:
+        uri, sql = stack.enter_context(database("outbox"))
+        standby_uri, standby = stack.enter_context(database("outbox"))
+        receiver_uri, ledger = stack.enter_context(database("receiver"))
+        auth = secrets.token_hex(32)
+        _, receiver = start(stack, binary, "receiver", receiver_uri, auth)
+        wires = []
+        proxy, committed, release = hold_receipt(stack, receiver, ledger, auth, envelopes=wires, drop_reply=True)
+        stack.callback(release.set)
+        worker, port = start(stack, binary, "outbox", uri, auth, proxy, outbox_drain=True)
+        deadline = int(sql("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint+600;"))
+        status, operation = request(port, "/outbox/submit",
+                                    json.dumps(dict(key="disk-proof", payload="7", deadline=deadline)), auth)
+        expect(status, 200)
+        receipt = committed.result(timeout=8)
+        worker.kill()
+        worker.wait(timeout=5)
+        release.set()
+        message = receipt["identity"]["messageId"]
+        proof = json.dumps(dict(operationId=operation.decode()))
+        hooks = ROOT / "neton-durable/sql/postgresql/backup"
+        archive = Path(stack.enter_context(tempfile.TemporaryDirectory())) / "leased.sql"
+        command("pg_dump", "--clean", "--if-exists", "--no-owner", "--no-privileges", "-f", archive, uri)
+        command("psql", "-Xqw", "-v", "ON_ERROR_STOP=1", "--single-transaction", "-d", standby_uri,
+                "-v", "restored_database=" + standby("SELECT current_database();"), "-v", "restored_generation=2",
+                "-v", "restored_resource=outbox-fixture", "-f", hooks / "prepare_outbox_restore.sql",
+                "-f", archive, "-f", hooks / "quarantine_restored_outbox.sql")
+        for database_uri, read, generation, endpoint in (
+            (uri, sql, 1, "reconcile"), (standby_uri, standby, 2, "reconcile-restored")
+        ):
+            read("""
+                CREATE TABLE fixture_evidence_write(message_id uuid NOT NULL);
+                CREATE FUNCTION fixture_record_evidence() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    INSERT INTO public.fixture_evidence_write VALUES (NEW.message_id);
+                    RETURN NEW;
+                END $$;
+                CREATE TRIGGER fixture_evidence_write AFTER UPDATE OF evidence_applied ON nd_outbox
+                    FOR EACH ROW WHEN (NEW.evidence_applied) EXECUTE FUNCTION fixture_record_evidence();
+            """)
+            relation, block = restrict_empty_table(read, "fixture_evidence_write", mount, tablespace)
+            binding = ("outbox-fixture", generation)
+            state = "SELECT message_id,delivery_state,attempts,receipt_id,evidence_applied FROM nd_outbox;"
+            expect(read(state), f"{message}|LEASED|1||f")
+            service, at = start(stack, binary, "outbox", database_uri, auth, outbox_lookup_port=receiver,
+                                outbox_binding=binding)
+            route = "/outbox/" + endpoint
+            exhaust_write(lambda: request(at, route, proof, auth), service, mount / "dc18-evidence",
+                          mount, pg_log, relation, block, endpoint,
+                          "OUTBOX_RECONCILE_STORAGE_PAUSED reason=DISK_FULL sqlstate=53100")
+            expect(read(state), f"{message}|LEASED|1||f")
+            expect(read("SELECT count(*) FROM fixture_evidence_write;"), "0")
+            stop(service)
+            _, retry = start(stack, binary, "outbox", database_uri, auth, outbox_lookup_port=receiver,
+                             outbox_binding=binding)
+            expect(request(retry, route, proof, auth), (200, b"APPLIED"))
+            expect(request(retry, route, proof, auth), (200, b"ALREADY_APPLIED"))
+            expect(read(state), f"{message}|HANDED_OFF|1|{receipt['receiptId']}|t")
+            expect(read("SELECT message_id FROM fixture_evidence_write;"), message)
+            expect(read("SELECT generation,writable FROM nd_outbox_writer;"), "1|t" if generation == 1 else "2|f")
+            expect(ledger("SELECT balance,applies FROM ledger;"), "7|1")
+            expect(len(wires), 1)
+            print(f"DC-18/DC-21 {endpoint} disk-full PASS: original evidence settled once without replay")
+
+
 def run_query_poll(binary, mount, tablespace, pg_log, dispatch_state=None):
     with ExitStack() as stack:
         sender_uri, sender = stack.enter_context(database("outbox"))
@@ -1432,6 +1502,7 @@ def run(binary):
                 run_query_poll(binary, mount, tablespace, pg_log, dispatch_state="HANDED_OFF")
                 run_event_dispatch(binary, mount, tablespace, pg_log)
                 run_event_dispatch(binary, mount, tablespace, pg_log, settlement=True)
+                run_event_reconciliation(binary, mount, tablespace, pg_log)
                 run_payload_upload(binary, mount, tablespace, pg_log)
                 run_payload_drain(binary, mount, tablespace, pg_log)
                 run_direct_upload(binary, mount, tablespace, pg_log)

@@ -162,6 +162,8 @@ internal class OutboxReader(private val db: DbContext, private val bridge: Durab
         if (!access.allowed(scope, operationId)) return OutboxHandoffReconciliation.FORBIDDEN
         val event = try {
             evidenceFence(restoredOnly) { delivery(operationId)?.outboxEvent(this) }
+        } catch (paused: DurableStoragePaused) {
+            throw paused
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
@@ -211,6 +213,8 @@ internal class OutboxReader(private val db: DbContext, private val bridge: Durab
                 """.trimIndent(), mapOf("receipt" to proof.receiptId, "message" to event.identity.messageId))
                 if (settled == 1L) OutboxHandoffReconciliation.APPLIED else OutboxHandoffReconciliation.UNKNOWN
             }
+        } catch (paused: DurableStoragePaused) {
+            throw paused
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
@@ -220,7 +224,7 @@ internal class OutboxReader(private val db: DbContext, private val bridge: Durab
     }
 
     private suspend fun <T> evidenceFence(restoredOnly: Boolean, block: suspend DbContext.() -> T): T =
-        if (restoredOnly) bridge.restoredEvidence(block) else bridge.settleEvidence(block)
+        if (restoredOnly) durableStorageBoundary { bridge.restoredEvidence(block) } else bridge.settleEvidence(block)
 
     private suspend fun DbContext.delivery(operationId: String): Row? = fetchAll("""
         SELECT o.namespace,o.tenant,o.caller_scope,o.target_id,o.message_id::text AS message_id,

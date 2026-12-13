@@ -12,7 +12,7 @@ from pathlib import Path
 from durable_dc03 import database, expect, request, start
 
 
-def hold_receipt(stack, receiver, recv_sql, token, envelopes=None, observe=None):
+def hold_receipt(stack, receiver, recv_sql, token, envelopes=None, observe=None, *, drop_reply=False):
     committed = Future()
     release = threading.Event()
 
@@ -42,6 +42,9 @@ def hold_receipt(stack, receiver, recv_sql, token, envelopes=None, observe=None)
                 committed.set_result(receipt)
                 if not release.wait(50):
                     raise AssertionError("test did not release the committed receipt")
+                if drop_reply:
+                    self.close_connection = True
+                    return
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(reply)))

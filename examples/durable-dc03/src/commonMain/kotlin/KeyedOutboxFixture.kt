@@ -560,15 +560,21 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
                     }
                     !op.endsWith("-denied") && !(checkpoint?.revoked == true && checks > 3)
                 }
-                val result = when (op) {
-                    "await-handoff" -> Json.encodeToString<OutboxOperationStatus>(
-                        scoped.awaitHandoff(input.operationId, input.waitMillis, access))
-                    "await-result", "await-result-denied" -> Json.encodeToString<OutboxResultStatus>(
-                        scoped.awaitResult(input.operationId, access))
-                    "reconcile" -> scoped.reconcileHandoff(input.operationId, access) { event -> httpTransport?.query(event) }.name
-                    "reconcile-restored" -> RestoredOutboxReconciliation(db, scope, writer)
-                        .reconcile(input.operationId, access) { event -> httpTransport?.query(event) }.name
-                    else -> Json.encodeToString<OutboxOperationStatus>(scoped.status(input.operationId, access))
+                val result = try {
+                    when (op) {
+                        "await-handoff" -> Json.encodeToString<OutboxOperationStatus>(
+                            scoped.awaitHandoff(input.operationId, input.waitMillis, access))
+                        "await-result", "await-result-denied" -> Json.encodeToString<OutboxResultStatus>(
+                            scoped.awaitResult(input.operationId, access))
+                        "reconcile" -> scoped.reconcileHandoff(input.operationId, access) { event -> httpTransport?.query(event) }.name
+                        "reconcile-restored" -> RestoredOutboxReconciliation(db, scope, writer)
+                            .reconcile(input.operationId, access) { event -> httpTransport?.query(event) }.name
+                        else -> Json.encodeToString<OutboxOperationStatus>(scoped.status(input.operationId, access))
+                    }
+                } catch (_: DurableStoragePaused) {
+                    println("OUTBOX_RECONCILE_STORAGE_PAUSED reason=DISK_FULL sqlstate=53100")
+                    ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                    "STORAGE_PAUSED:DISK_FULL"
                 }
                 ctx.response.text(result)
             }
