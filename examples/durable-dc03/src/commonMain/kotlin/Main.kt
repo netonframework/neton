@@ -765,6 +765,18 @@ fun main(args: Array<String>) {
                             CheckoutParticipantPeer(participantPeer, env("SAGA_PARTICIPANT_PEER_URL"), controlAuth), controlAuth,
                             if (groupAuth == null) null else groupStandby)
                     }
+                    if (role == "coordinator" && getEnv("DC03_SAGA_JOIN_FIXTURE") == "1") post("/saga/join-fixture") { ctx ->
+                        if (ctx.request.headers["Authorization"] != auth) {
+                            ctx.response.status = HttpStatus.UNAUTHORIZED
+                            ctx.response.text("unauthorized")
+                        } else try {
+                            ctx.response.text(saga.joinFixture(ctx.request.text()))
+                        } catch (failure: IllegalStateException) {
+                            if (failure is CancellationException) throw failure
+                            ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                            ctx.response.text("ROLLED_BACK")
+                        }
+                    }
                     if (role == "coordinator") for (operation in listOf("start", "start-status")) post("/saga/$operation") { ctx ->
                         if (ctx.request.headers["Authorization"] != auth) {
                             ctx.response.status = HttpStatus.UNAUTHORIZED

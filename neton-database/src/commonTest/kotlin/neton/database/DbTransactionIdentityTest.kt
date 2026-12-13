@@ -1,9 +1,11 @@
 package neton.database
 
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
 import neton.database.adapter.sqlx.SqlxDbContext
@@ -16,6 +18,7 @@ import neton.database.api.Row
 import neton.database.api.markTransactionRollbackOnly
 import neton.database.api.requireTransactionCommittable
 import neton.database.api.transactionIdentity
+import neton.database.api.verifyTransactionBeforeCommit
 import neton.database.sql.PostgresDialect
 import kotlin.coroutines.CoroutineContext
 import kotlin.test.Test
@@ -27,6 +30,54 @@ import kotlin.test.assertSame
 
 @OptIn(DbTransactionBridgeApi::class)
 class DbTransactionIdentityTest {
+    @Test
+    fun joinedChecksBelongToTheOuterTransactionAndNeverFollowTheSession() = runTest {
+        val runner = BridgeRunner()
+        val db: DbContext = dbWith(runner)
+        val foreign: DbContext = dbWith(BridgeRunner())
+        assertFailsWith<IllegalStateException> { db.verifyTransactionBeforeCommit {} }
+        val writes = runner.session.executed
+        db.transaction {
+            val owner = checkNotNull(transactionIdentity())
+            assertFailsWith<IllegalStateException> { foreign.verifyTransactionBeforeCommit {} }
+            transaction {
+                verifyTransactionBeforeCommit {
+                    assertSame(owner, transactionIdentity())
+                    execute("verify")
+                }
+            }
+            assertEquals(emptyList(), writes)
+            execute("outer")
+        }
+        assertEquals(listOf("outer", "verify"), writes)
+        assertFailsWith<RollbackProbe> {
+            db.transaction { verifyTransactionBeforeCommit { throw RollbackProbe() } }
+        }
+        assertFailsWith<RollbackProbe> {
+            db.transaction {
+                verifyTransactionBeforeCommit { execute("must not run") }
+                markTransactionRollbackOnly(RollbackProbe())
+            }
+        }
+        assertFailsWith<IllegalStateException> {
+            db.transaction {
+                verifyTransactionBeforeCommit { verifyTransactionBeforeCommit { execute("late") } }
+            }
+        }
+        assertFailsWith<IllegalStateException> {
+            db.transaction {
+                verifyTransactionBeforeCommit {
+                    CoroutineScope(currentCoroutineContext()).launch {
+                        verifyTransactionBeforeCommit { execute("late child") }
+                    }
+                }
+            }
+        }
+        db.transaction { execute("next") }
+        assertEquals(4, runner.rollbacks)
+        assertEquals(listOf("outer", "verify", "next"), writes)
+    }
+
     @Test
     fun rollbackOnlyPreservesFirstFailureAndDoesNotFollowTheReusedSession() = runTest {
         val db: DbContext = dbWith(BridgeRunner())

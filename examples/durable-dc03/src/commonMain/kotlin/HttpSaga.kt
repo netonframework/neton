@@ -323,6 +323,25 @@ internal class HttpSaga(private val db: DbContext, private val role: String, pri
             handoff.register(saga, listOf(SagaCompensationMember("$saga:release:command", compensationAttempts)))
     }
 
+    suspend fun joinFixture(kind: String): String = db.transaction {
+        check(execute("INSERT INTO fixture_join_marker(kind) VALUES(:kind)", mapOf("kind" to kind)) == 1L)
+        try {
+            when (kind) {
+                "member" -> compensation.register("fixture-single", 3)
+                "snapshot" -> handoff.register("fixture-group", listOf(
+                    SagaCompensationMember("fixture-a", 3), SagaCompensationMember("fixture-b", 4)))
+                "binding" -> starts.restoreBinding(neton.saga.SagaStartBinding(
+                    SagaStartScope("checkout", "local", "orders"), "checkout", "fixture-start",
+                    "a".repeat(32), 1, "b".repeat(64)))
+                else -> error("Unknown fixture")
+            }
+            "OK"
+        } catch (failure: IllegalStateException) {
+            if (failure is kotlinx.coroutines.CancellationException) throw failure
+            "CAUGHT"
+        }
+    }
+
     suspend fun begin(saga: String, expiry: Long) {
         check(role == "coordinator")
         if (migrationTarget) throw CheckoutStartUnavailable()

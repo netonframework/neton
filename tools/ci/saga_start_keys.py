@@ -11,6 +11,80 @@ import time
 from durable_dc03 import _hold_fixture_lock, database, expect, hold_table, request, start
 
 
+def joined_writes(binary):
+    with ExitStack() as stack:
+        uri, sql = stack.enter_context(database("coordinator"))
+        auth = secrets.token_hex(32)
+        sql("""
+            CREATE TABLE fixture_join_marker(kind text);
+            CREATE SEQUENCE join_fault_seen;
+        """)
+        _, port = start(stack, binary, "coordinator", uri, auth,
+                        control={"JOIN_FIXTURE": "1", "START_CALLER": "orders"})
+
+        def submit(kind):
+            return request(port, "/saga/join-fixture", kind, auth)
+
+        cases = {
+            "member": ("ns_compensation", "NEW.id='fixture-single'",
+                       "UPDATE ns_compensation SET max_attempts=9 WHERE id=NEW.id"),
+            # The last link can damage a member already verified earlier in the same JOIN.
+            "snapshot": ("ns_saga_compensation_member", "NEW.command_id='fixture-b'",
+                         "UPDATE ns_compensation SET max_attempts=9 WHERE id='fixture-a'"),
+            "binding": ("ns_saga_start", "NEW.start_key='fixture-start'",
+                        "UPDATE ns_saga_start SET input_digest=repeat('c',64) WHERE saga_id=NEW.saga_id"),
+        }
+        modes = (("TRIGGER", "BEFORE", ""), ("TRIGGER", "AFTER", ""),
+                 ("CONSTRAINT TRIGGER", "AFTER", "DEFERRABLE INITIALLY DEFERRED"))
+        witness = 0
+        for kind, (table, predicate, drift) in cases.items():
+            sql(f"""
+                CREATE OR REPLACE FUNCTION fail_join_write() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    IF TG_WHEN='BEFORE' THEN
+                        PERFORM nextval('join_fault_seen');
+                        RETURN NULL;
+                    END IF;
+                    {drift};
+                    IF NOT FOUND THEN RAISE EXCEPTION 'missing JOIN drift target'; END IF;
+                    PERFORM nextval('join_fault_seen');
+                    RETURN NEW;
+                END $$;
+            """)
+            for trigger, phase, timing in modes:
+                sql(f"""
+                    CREATE {trigger} fail_join_write {phase} INSERT ON {table} {timing}
+                        FOR EACH ROW WHEN ({predicate}) EXECUTE FUNCTION fail_join_write();
+                """)
+                expect(submit(kind), (503, b"ROLLED_BACK"))
+                witness += 1
+                expect(sql("SELECT last_value,is_called FROM join_fault_seen;"), f"{witness}|t")
+                expect(sql("""
+                    SELECT (SELECT count(*) FROM fixture_join_marker),
+                           (SELECT count(*) FROM ns_compensation),
+                           (SELECT count(*) FROM ns_saga_snapshot),
+                           (SELECT count(*) FROM ns_saga_compensation_member),
+                           (SELECT count(*) FROM ns_saga_start);
+                """), "0|0|0|0|0")
+                sql(f"DROP TRIGGER fail_join_write ON {table};")
+
+        for kind in cases:
+            expect(submit(kind), (200, b"OK"))
+        expect(sql("SELECT kind FROM fixture_join_marker ORDER BY kind;"), "binding\nmember\nsnapshot")
+        expect(sql("""
+            SELECT id,max_attempts,generation,state,lease_until IS NULL,retired
+            FROM ns_compensation ORDER BY id;
+        """), "fixture-a|3|0|READY|t|f\nfixture-b|4|0|READY|t|f\nfixture-single|3|0|READY|t|f")
+        expect(sql("SELECT saga_id,phase FROM ns_saga_snapshot;"), "fixture-group|OWNED")
+        expect(sql("SELECT saga_id,command_id FROM ns_saga_compensation_member ORDER BY command_id;"),
+               "fixture-group|fixture-a\nfixture-group|fixture-b")
+        expect(sql("""
+            SELECT namespace,tenant,caller_scope,flow_name,start_key,replace(saga_id::text,'-',''),flow_version,input_digest
+            FROM ns_saga_start;
+        """), f"checkout|local|orders|checkout|fixture-start|{'a' * 32}|1|{'b' * 64}")
+        print("DC-54 Saga JOIN PASS: suppression and immediate/deferred drift roll back owner; exact retries commit")
+
+
 def run(binary):
     with ExitStack() as stack:
         uri, sql = stack.enter_context(database("coordinator"))
@@ -142,4 +216,6 @@ def run(binary):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
-    run(parser.parse_args().binary.resolve(strict=True))
+    binary = parser.parse_args().binary.resolve(strict=True)
+    joined_writes(binary)
+    run(binary)

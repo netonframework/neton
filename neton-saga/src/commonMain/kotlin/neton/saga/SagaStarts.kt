@@ -92,11 +92,20 @@ class SagaStarts(private val db: DbContext, private val scope: SagaStartScope) {
     suspend fun restoreBinding(binding: SagaStartBinding) {
         check(db.inTransaction())
         require(accepts(binding, binding.sagaId, binding.flow))
-        check(db.execute("""
-            INSERT INTO ns_saga_start(namespace,tenant,caller_scope,flow_name,start_key,flow_version,input_digest,saga_id)
-            VALUES(:ns,:tenant,:caller,:flow,:key,:version,:digest,CAST(:id AS uuid))
-        """.trimIndent(), args(binding.flow, binding.key) + mapOf("version" to binding.flowVersion,
-            "digest" to binding.inputDigest, "id" to binding.sagaId)) == 1L)
+        val params = args(binding.flow, binding.key) + mapOf("version" to binding.flowVersion,
+            "digest" to binding.inputDigest, "id" to binding.sagaId)
+        db.joinSagaMutation({
+            check(execute("""
+                INSERT INTO ns_saga_start(namespace,tenant,caller_scope,flow_name,start_key,flow_version,input_digest,saga_id)
+                VALUES(:ns,:tenant,:caller,:flow,:key,:version,:digest,CAST(:id AS uuid))
+            """.trimIndent(), params) == 1L)
+        }) {
+            check(fetchAll("""
+                SELECT 1 FROM ns_saga_start WHERE namespace=:ns AND tenant=:tenant AND caller_scope=:caller
+                  AND flow_name=:flow AND start_key=:key AND flow_version=:version
+                  AND input_digest=:digest AND saga_id=CAST(:id AS uuid)
+            """.trimIndent(), params).size == 1)
+        }
     }
 
     private suspend fun read(params: Map<String, String>): Row? = db.fetchAll("""

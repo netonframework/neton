@@ -60,6 +60,12 @@ suspend fun DbContext.markTransactionRollbackOnly(cause: Throwable) {
     boundTransactionSession().markFailed(cause)
 }
 
+/** Framework-only final reads, after the outer block and its children, on the same session. */
+@DbTransactionBridgeApi
+suspend fun DbContext.verifyTransactionBeforeCommit(verify: suspend () -> Unit) {
+    boundTransactionSession().addVerification(verify)
+}
+
 /** Check before flushing deferred effects. The runner still checks again before COMMIT. */
 @DbTransactionBridgeApi
 suspend fun DbContext.requireTransactionCommittable() {
@@ -97,10 +103,12 @@ internal class CoroutineDbSessionProvider(
         return transactions.run { transactionSession ->
             val scoped = ScopedDbSession(transactionSession)
             try {
-                val result = withContext(TransactionSession(this, scoped)) { block() }
+                val owner = TransactionSession(this, scoped)
+                val result = withContext(owner) { block() }
                 // Check after structured children finish, before returning to the driver's COMMIT.
                 currentCoroutineContext().ensureActive()
                 scoped.requireCommittable()
+                scoped.verify(owner)
                 result
             } finally {
                 scoped.close()
@@ -115,6 +123,8 @@ private class ScopedDbSession(
 ) : DbSession {
     private val active = AtomicBoolean(true)
     private val failure = AtomicReference<Throwable?>(null)
+    private class Verification(val read: suspend () -> Unit, val next: Verification?)
+    private val pending = AtomicReference<Verification?>(null)
     val identity = Any()
 
     override val dialect: Dialect get() = delegate.dialect
@@ -138,7 +148,31 @@ private class ScopedDbSession(
 
     fun requireCommittable() { failure.load()?.let { throw it } }
 
-    fun close() = active.store(false)
+    fun addVerification(read: suspend () -> Unit) {
+        requireActive()
+        do {
+            val head = pending.load()
+        } while (!pending.compareAndSet(head, Verification(read, head)))
+    }
+
+    suspend fun verify(owner: TransactionSession) {
+        val head = pending.load() ?: return
+        withContext(owner) {
+            var item: Verification? = head
+            while (item != null) {
+                item.read()
+                item = item.next
+            }
+        }
+        currentCoroutineContext().ensureActive()
+        requireCommittable()
+        check(pending.load() === head) { "Cannot enlist writes during final verification" }
+    }
+
+    fun close() {
+        active.store(false)
+        pending.store(null)
+    }
 }
 
 private class TransactionSession(

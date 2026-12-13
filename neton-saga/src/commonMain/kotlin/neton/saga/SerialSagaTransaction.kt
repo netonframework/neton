@@ -10,8 +10,26 @@ import neton.database.api.DbContext
 import neton.database.api.markTransactionRollbackOnly
 import neton.database.api.requireTransactionCommittable
 import neton.database.api.transactionIdentity
+import neton.database.api.verifyTransactionBeforeCommit
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
+
+// Joined writes cannot flush the application's deferred constraints mid-transaction.
+internal suspend fun DbContext.joinSagaMutation(write: suspend DbContext.() -> Unit,
+    verify: suspend DbContext.() -> Unit) {
+    requireTransactionCommittable()
+    try {
+        write()
+        requireTransactionCommittable()
+        verifyTransactionBeforeCommit {
+            flushSagaWrites()
+            verify()
+        }
+    } catch (failure: Throwable) {
+        markTransactionRollbackOnly(failure)
+        throw failure
+    }
+}
 
 /** Local only. Apply dependent writes only when created; commit belongs to the caller. */
 class EnlistedSaga internal constructor(val sagaId: String, val flowVersion: Int, val created: Boolean)

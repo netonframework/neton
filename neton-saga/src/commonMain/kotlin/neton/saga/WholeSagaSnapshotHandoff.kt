@@ -31,10 +31,26 @@ class WholeSagaSnapshotHandoff<T : Any>(
     suspend fun register(sagaId: String, members: List<SagaCompensationMember>) {
         check(db.inTransaction())
         require(validId(sagaId) && validMembers(members.map { it.commandId }) && members.all { it.maxAttempts > 0 })
-        check(db.execute("INSERT INTO ns_saga_snapshot(saga_id) VALUES(:id)", mapOf("id" to sagaId)) == 1L)
-        for (member in members.sortedBy { it.commandId }) {
-            store.register(member.commandId, member.maxAttempts)
-            db.link(sagaId, member.commandId)
+        val expected = members.sortedBy { it.commandId }
+        val keys = mapOf("id" to sagaId)
+        db.joinSagaMutation({
+            check(execute("INSERT INTO ns_saga_snapshot(saga_id) VALUES(:id)", keys) == 1L)
+            for (member in expected) {
+                store.insertMember(member.commandId, member.maxAttempts)
+                link(sagaId, member.commandId)
+            }
+        }) {
+            val stored = fetchAll("""
+                SELECT c.id,c.max_attempts,c.generation,c.state,c.lease_until IS NULL AS unleased,c.retired
+                FROM ns_saga_snapshot s JOIN ns_saga_compensation_member m USING (saga_id)
+                JOIN ns_compensation c ON c.id=m.command_id
+                WHERE s.saga_id=:id AND s.phase='OWNED'
+            """.trimIndent(), keys).map {
+                check(it.int("generation") == 0 && it.string("state") == "READY" &&
+                    it.boolean("unleased") && !it.boolean("retired"))
+                SagaCompensationMember(it.string("id"), it.int("max_attempts"))
+            }
+            check(stored.sortedBy { it.commandId } == expected)
         }
     }
 

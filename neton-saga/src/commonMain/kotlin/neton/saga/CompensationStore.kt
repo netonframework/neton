@@ -45,6 +45,15 @@ class CompensationStore(private val db: DbContext) {
     suspend fun register(id: String, maxAttempts: Int) {
         check(db.inTransaction())
         require(id.isNotBlank() && maxAttempts > 0)
+        db.joinSagaMutation({ insertMember(id, maxAttempts) }) {
+            check(fetchAll("""
+                SELECT 1 FROM ns_compensation WHERE id=:id AND max_attempts=:max
+                  AND generation=0 AND state='READY' AND lease_until IS NULL AND NOT retired
+            """.trimIndent(), mapOf("id" to id, "max" to maxAttempts)).size == 1)
+        }
+    }
+
+    internal suspend fun insertMember(id: String, maxAttempts: Int) {
         check(db.execute("INSERT INTO ns_compensation(id,max_attempts) VALUES(:id,:max)",
             mapOf("id" to id, "max" to maxAttempts)) == 1L)
     }
