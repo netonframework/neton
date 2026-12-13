@@ -3,6 +3,7 @@ import argparse
 import json
 import secrets
 import uuid
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
@@ -75,7 +76,23 @@ def run(binary):
             with hold_table(sql, "payload_read_gate") as blocked:
                 readers = [pool.submit(call, "read", f"{owner}|{token}", ports[i % len(ports)])
                            for i, token in enumerate(tokens)]
-                blocked(READER_LIMIT)
+                try:
+                    blocked(READER_LIMIT)
+                except AssertionError as failure:
+                    # Sample before releasing the gate, without logging keys, bodies or tokens.
+                    outcomes = Counter()
+                    for reader in readers:
+                        if not reader.done():
+                            outcomes["pending"] += 1
+                        elif reader.exception() is not None:
+                            outcomes[type(reader.exception()).__name__] += 1
+                        else:
+                            outcomes[f"http-{reader.result()[0]}"] += 1
+                    live = sql("""
+                        SELECT count(*) AS dc45_probe FROM nd_payload_reader
+                        WHERE object_key=:'key' AND expires_at>clock_timestamp();
+                    """, key=key)
+                    raise AssertionError(f"{failure}; live leases={live}, readers={dict(outcomes)}") from failure
                 check_leases()
                 expect(call("read", f"{owner}|{uuid.uuid4()}"), (409, b"REFUSED"))
                 expect(call("detach", owner), (200, b"DETACHED"))

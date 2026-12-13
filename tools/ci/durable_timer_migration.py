@@ -257,6 +257,15 @@ def routed_timer_bridge(stack, entry, env, origin, destination):
     return after_activation
 
 
+def prepare_with_host_limits(origin, step):
+    # expectNoUpgrade checks the host defaults on a new native connection.
+    try:
+        origin("ALTER DATABASE :\"DBNAME\" SET lock_timeout='150ms'; ALTER DATABASE :\"DBNAME\" SET statement_timeout='900ms';")
+        step("prepare")
+    finally:
+        origin("ALTER DATABASE :\"DBNAME\" RESET lock_timeout; ALTER DATABASE :\"DBNAME\" RESET statement_timeout;")
+
+
 def run(binary):
     with database("control") as (source, origin), database("control") as (target, destination), ExitStack() as http:
         env = dict(os.environ, DC03_INBOX_SOURCE=source, DC03_INBOX_TARGET=target)
@@ -265,11 +274,7 @@ def run(binary):
         def step(stage, timeout=20):
             subprocess.run(entry, env=dict(env, DC03_TIMER_STEP=stage), check=True, timeout=timeout)
 
-        origin("ALTER DATABASE :\"DBNAME\" SET lock_timeout='150ms'; ALTER DATABASE :\"DBNAME\" SET statement_timeout='900ms';")
-        try:
-            step("prepare")
-        finally:
-            origin("ALTER DATABASE :\"DBNAME\" RESET lock_timeout; ALTER DATABASE :\"DBNAME\" RESET statement_timeout;")
+        prepare_with_host_limits(origin, step)
         old = origin("SELECT incarnation,generation,token,version FROM nd_timer WHERE slot='pending';")
         draining = origin("SELECT incarnation,generation,token,version FROM nd_timer WHERE slot='draining';")
         env.update(DC03_TIMER_OLD=old,

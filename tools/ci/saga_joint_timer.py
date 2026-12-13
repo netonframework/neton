@@ -6,6 +6,7 @@ import subprocess
 import uuid
 
 from durable_dc03 import database, expect
+from durable_timer_migration import prepare_with_host_limits
 
 
 def prepare_timer(stack, binary, migration_id):
@@ -27,7 +28,7 @@ def prepare_timer(stack, binary, migration_id):
             SELECT incarnation,generation,token,version FROM nd_timer WHERE slot=:'slot' AND state='LEASED';
         """, slot=slot)
 
-    step("prepare")
+    prepare_with_host_limits(origin, step)
     old, draining = claim("pending"), claim("draining")
     incarnation, generation, old_token, old_version = old.split("|")
     expect(len(draining.split("|")), 4)

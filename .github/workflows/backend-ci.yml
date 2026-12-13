@@ -389,13 +389,13 @@ jobs:
   release-gates:
     name: Neton release gates
     if: always()
-    needs: [reference-release, framework-checks, native-core-checks, postgres-contracts, durable-http-contracts, redis-contracts, ksp-incremental, ksp-arm64-runtime, api-abi, candidate-artifacts, public-app, dependency-baseline, transport-stability, transport-arm64-runtime]
+    needs: [reference-release, framework-checks, native-core-checks, postgres-contracts, durable-http-contracts, durable-contract-shards, redis-contracts, ksp-incremental, ksp-arm64-runtime, api-abi, candidate-artifacts, public-app, dependency-baseline, transport-stability, transport-arm64-runtime]
     runs-on: ubuntu-24.04
     steps:
       - name: Require every gate on this candidate
         env:
           RESULTS: ${{ toJSON(needs) }}
-        run: python3 -c 'import json, os; results=json.loads(os.environ["RESULTS"]); assert len(results)==14 and all(job["result"]=="success" for job in results.values()), results'
+        run: python3 -c 'import json, os; results=json.loads(os.environ["RESULTS"]); assert len(results)==15 and all(job["result"]=="success" for job in results.values()), results'
 
   postgres-contracts:
     runs-on: ubuntu-24.04
@@ -447,7 +447,10 @@ jobs:
   durable-http-contracts:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    services:
+    outputs:
+      archive: ${{ steps.pack.outputs.archive }}
+      checksum: ${{ steps.pack.outputs.checksum }}
+    services: &durable-postgres
       postgres:
         image: postgres:16.6
         env:
@@ -503,17 +506,75 @@ jobs:
             sudo apt-get install -y postgresql-16
           fi
           PATH="/usr/lib/postgresql/16/bin:$PATH" python3 -B tools/ci/durable_cost.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
+      - name: Bundle the tested Linux executables for all contract suites
+        id: pack
+        shell: bash
+        run: |
+          archive="durable-linux-${{ github.sha }}-${{ github.run_attempt }}"
+          tar -cf "$RUNNER_TEMP/$archive.tar" \
+            examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe \
+            neton-saga/build/bin/linuxX64/debugTest/test.kexe \
+            neton-durable/build/bin/linuxX64/debugTest/test.kexe \
+            -C "$RUNNER_TEMP" durable-object-tools/minio
+          echo "archive=$archive" >> "$GITHUB_OUTPUT"
+          sha256sum "$RUNNER_TEMP/$archive.tar" | awk '{print "checksum=" $1}' >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: ${{ steps.pack.outputs.archive }}
+          path: ${{ runner.temp }}/${{ steps.pack.outputs.archive }}.tar
+          if-no-files-found: error
+          retention-days: 3
+      - name: Retain Durable build logs
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: durable-gradle-${{ github.sha }}
+          path: ${{ runner.temp }}/durable-gradle-*.log
+          if-no-files-found: error
+
+  durable-contract-shards:
+    needs: durable-http-contracts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [delivery, result, saga, objects, uploads]
+    services: *durable-postgres
+    env:
+      PGUSER: neton_gate
+      PGPASSWORD: disposable_gate_only
+      PGPORT: "16439"
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-java@v6.3.0
+        if: matrix.suite == 'uploads'
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: ${{ needs.durable-http-contracts.outputs.archive }}
+          path: ${{ runner.temp }}
+      - name: Verify shared Linux executables
+        shell: bash
+        env:
+          ARCHIVE: ${{ needs.durable-http-contracts.outputs.archive }}
+          CHECKSUM: ${{ needs.durable-http-contracts.outputs.checksum }}
+        run: |
+          printf '%s  %s\n' "$CHECKSUM" "$RUNNER_TEMP/$ARCHIVE.tar" | sha256sum -c -
+          tar -xf "$RUNNER_TEMP/$ARCHIVE.tar"
+          echo "$PWD/durable-object-tools" >> "$GITHUB_PATH"
+          command -v psql || sudo apt-get install -y postgresql-client-16
+      - name: Durable delivery contracts
+        if: matrix.suite == 'delivery'
+        shell: bash
+        run: |
           python3 -B tools/ci/durable_outbox_dispatch.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
           python3 -B tools/ci/durable_dc30_http_fanout.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe \
             --native-tests neton-saga/build/bin/linuxX64/debugTest/test.kexe
           python3 -B tools/ci/durable_dc30_sender_results.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
-          python3 -B tools/ci/durable_result_outbox.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
-          python3 -B tools/ci/durable_result_pool.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
-          python3 -B tools/ci/durable_result_pool_move.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
-          python3 -B tools/ci/durable_result_pool_group.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
-          python3 -B tools/ci/durable_result_pool_group.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe --successor
-          python3 -B tools/ci/durable_result_pool_group.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe --regroup
-          python3 -B tools/ci/durable_result_pool_group.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe --regroup-continuations
           python3 -B tools/ci/durable_query_command.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
           python3 -B tools/ci/durable_callback_fanout.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
           python3 -B tools/ci/durable_outbox_drain.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
@@ -534,6 +595,21 @@ jobs:
             --native-tests neton-durable/build/bin/linuxX64/debugTest/test.kexe
           python3 -B tools/ci/durable_rejection.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
           python3 -B tools/ci/durable_migration_batch.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
+      - name: Durable result contracts
+        if: matrix.suite == 'result'
+        shell: bash
+        run: |
+          python3 -B tools/ci/durable_result_outbox.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
+          python3 -B tools/ci/durable_result_pool.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
+          python3 -B tools/ci/durable_result_pool_move.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
+          python3 -B tools/ci/durable_result_pool_group.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
+          python3 -B tools/ci/durable_result_pool_group.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe --successor
+          python3 -B tools/ci/durable_result_pool_group.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe --regroup
+          python3 -B tools/ci/durable_result_pool_group.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe --regroup-continuations
+      - name: Durable saga contracts
+        if: matrix.suite == 'saga'
+        shell: bash
+        run: |
           python3 -B tools/ci/durable_control.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
           python3 -B tools/ci/saga_cancel_drain.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
           python3 -B tools/ci/saga_cancel_final.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
@@ -549,6 +625,7 @@ jobs:
           python3 tools/ci/durable_saga.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
           python3 -B tools/ci/cqrs_projection_contract.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
       - name: Real PostgreSQL and MinIO Durable joint cutover (required)
+        if: matrix.suite == 'objects'
         shell: bash
         env:
           PGUSER: neton_gate
@@ -559,6 +636,7 @@ jobs:
             examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe \
             "$RUNNER_TEMP/durable-object-contracts.log"
       - name: Real PostgreSQL and MinIO multipart crash recovery (required)
+        if: matrix.suite == 'uploads'
         shell: bash
         env:
           PGUSER: neton_gate
@@ -571,6 +649,7 @@ jobs:
             -Pnetonstream.local=false -Pneton.database.driver=postgres \
             2>&1 | tee "$RUNNER_TEMP/durable-multipart.log"
       - name: Real PostgreSQL and MinIO direct upload closure (required)
+        if: matrix.suite == 'uploads'
         shell: bash
         env:
           PGUSER: neton_gate
@@ -586,13 +665,12 @@ jobs:
             2>&1 | tee "$RUNNER_TEMP/durable-direct-upload.log"
           grep -Fq NETON_PAYLOAD_EXTERNAL_MINIO_EXECUTED \
             neton-durable/build/test-results/linuxX64Test/TEST-linuxX64Test.neton.durable.PayloadExternalReclamationTest.xml
-      - name: Retain Durable build logs
-        if: always()
+      - name: Retain Durable object logs
+        if: always() && (matrix.suite == 'objects' || matrix.suite == 'uploads')
         uses: actions/upload-artifact@v7.0.2
         with:
-          name: durable-gradle-${{ github.sha }}
+          name: durable-${{ matrix.suite }}-${{ github.sha }}
           path: |
-            ${{ runner.temp }}/durable-gradle-*.log
             ${{ runner.temp }}/durable-object-contracts.log
             ${{ runner.temp }}/durable-multipart.log
             ${{ runner.temp }}/durable-direct-upload.log
