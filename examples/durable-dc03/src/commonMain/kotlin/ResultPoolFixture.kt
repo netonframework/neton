@@ -37,11 +37,23 @@ private data class PoolFixtureRequest(val plan: ResultPoolMigrationPlan, val ver
     val scope: InboxScope? = null, val receipt: String? = null,
     val group: String? = null, val members: List<MigrationGroupMember> = emptyList())
 
+@Serializable
+private data class CompletedPoolGroup(val members: List<MigrationGroupMember>,
+    val retirements: List<MigrationRetirementReceipt>, val activations: List<MigrationActivationReceipt>)
+
 internal fun resultPoolFixture(args: Array<String>, port: Int, auth: String, source: DbContext, target: DbContext) {
     val inbound = getEnv("DC03_POOL_PREVIOUS_ACTIVATION")?.let { Json.decodeFromString<MigrationActivationReceipt>(it) }
-    val from = if (inbound == null) ResultPoolMigration(source, "result-pool-source", 1)
+    val origin = if (inbound == null) ResultPoolMigration(source, "result-pool-source", 1)
         else runBlocking {
-            ResultPoolMigration(source, "result-pool-target", 2, "8ccaab66-2096-4d8b-9e70-e4116257b588").successor(inbound)
+            val pool = ResultPoolMigration(source, "result-pool-target", 2, "8ccaab66-2096-4d8b-9e70-e4116257b588")
+            val pin = inbound.activationGroup ?: return@runBlocking pool.successor(inbound)
+            // Pinned fixture snapshots of authenticated control responses, never from the request.
+            val evidence = getEnv("DC03_POOL_COMPLETION")?.let { Json.decodeFromString<CompletedPoolGroup>(it) }
+                ?: return@runBlocking null
+            val proof = MultiResourceMigration(source, evidence.members).completion(pin,
+                { plan -> evidence.retirements.singleOrNull { it.plan == plan } },
+                { member -> evidence.activations.singleOrNull { it.plan == member.plan } }) ?: return@runBlocking null
+            pool.successor(inbound, proof)
         }
     val to = if (inbound == null) ResultPoolMigration(target, "result-pool-target", 2, "8ccaab66-2096-4d8b-9e70-e4116257b588")
         else ResultPoolMigration(target, "result-pool-third", 3, "7817dc15-68e2-48b0-8a4b-340e18c501e3")
@@ -60,7 +72,7 @@ internal fun resultPoolFixture(args: Array<String>, port: Int, auth: String, sou
         return MultiResourceMigration(target, input.members)
     }
     suspend fun readRetirement(input: PoolFixtureRequest, plan: MigrationCutoverPlan): MigrationRetirementReceipt? {
-        if (plan == input.plan.cutover) return from.retirement(input.plan)
+        if (plan == input.plan.cutover) return origin?.retirement(input.plan)
         val peerOrigin = peers[plan] ?: return null
         val response = checkNotNull(client).request(HttpClientRequest(HttpClientMethod.Post,
             "$peerOrigin/migration/cutover/retirement", HttpHeaders.of("Authorization" to auth),
@@ -81,6 +93,7 @@ internal fun resultPoolFixture(args: Array<String>, port: Int, auth: String, sou
                     }
                     try {
                         val body = ctx.request.text()
+                        val from = origin ?: throw MigrationBatchConflict()
                         val result = when (op) {
                             "reserve" -> Json.encodeToString(to.reserveTarget(Json.decodeFromString<ResultPoolMove>(body)))
                             "freeze" -> Json.encodeToString(from.freeze(Json.decodeFromString<ResultPoolMove>(body),

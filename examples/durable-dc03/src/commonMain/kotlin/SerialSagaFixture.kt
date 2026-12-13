@@ -48,6 +48,7 @@ import neton.saga.SerialSagaAction
 import neton.saga.SerialSagaArchive
 import neton.saga.SerialSagaArchiveCommand
 import neton.saga.SerialSagaAuthorityRead
+import neton.saga.SerialSagaActivation
 import neton.saga.SerialSagaAuthorityStatus
 import neton.saga.SerialSagaMigration
 import neton.saga.SerialSagaMigrationEndpoint
@@ -72,6 +73,9 @@ import neton.durable.MigrationActivationReceipt
 import neton.durable.MigrationGroupMember
 import neton.durable.TimerActivationReceipt
 import neton.durable.TimerMove
+
+@Serializable
+private data class SerialNextMove(val plan: SerialSagaMigrationPlan, val previous: SerialSagaActivation)
 
 @Serializable
 private data class SerialStart(val key: String, val version: Int, val input: JsonElement)
@@ -178,7 +182,7 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
             get("/ready") { it.response.text(role) }
             val routes = if (saga != null) listOf("start", "start-status", "status", "tick", "result", "cancel", "cancel-status", "recover", "recover-status", "archive", "archive-status")
             else listOf("dispatch", "query")
-            val cutoverRoutes = if (migration != null) listOf("move-prepare", "move-reserve", "move-reservation", "move-freeze",
+            val cutoverRoutes = if (migration != null) listOf("move-prepare", "move-next", "move-reserve", "move-reservation", "move-freeze",
                 "move-retirement", "move-activate", "move-activation") else emptyList()
             val auditRoutes = if (migration != null) listOf("management-audit", "await-terminal") else emptyList()
             val workerRoutes = if (saga != null && getEnv("DC03_TRACE_SERIAL_STOP_CONTROL") == "1")
@@ -193,10 +197,12 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
                 }
                 val raw = ctx.request.text()
                 if (operation in cutoverRoutes) {
-                    val plan = json.decodeFromString<SerialSagaMigrationPlan>(raw)
+                    val next = if (operation == "move-next") json.decodeFromString<SerialNextMove>(raw) else null
+                    val plan = next?.plan ?: json.decodeFromString<SerialSagaMigrationPlan>(raw)
                     val move = checkNotNull(migration)
                     val reply = try { when (operation) {
                         "move-prepare" -> "PREPARED".takeIf { move.prepareSource(plan) }
+                        "move-next" -> "PREPARED".takeIf { move.prepareNextSource(plan, checkNotNull(next).previous) }
                         "move-reserve" -> "RESERVED".takeIf { move.reserve(plan) }
                         "move-reservation" -> move.reservation(plan)?.let { json.encodeToString(it) }
                         "move-freeze" -> move.freeze(plan) { proof("move-reservation", it)?.let { body -> json.decodeFromString<SerialSagaReservation>(body) } }

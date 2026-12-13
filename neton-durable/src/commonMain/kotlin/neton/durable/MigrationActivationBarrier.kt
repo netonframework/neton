@@ -13,6 +13,13 @@ import kotlin.coroutines.cancellation.CancellationException
 @Serializable
 data class MigrationGroupMember(val plan: MigrationCutoverPlan, val manifestVersion: Long, val manifestDigest: String)
 
+/** All targets opened under the same deployment pin. This is historical evidence, not routing authority. */
+class MigrationGroupCompletion internal constructor(internal val roster: String,
+    private val activations: List<MigrationActivationReceipt>) {
+    internal val evidence = Json.encodeToString(activations)
+    internal fun contains(receipt: MigrationActivationReceipt) = receipt in activations
+}
+
 /** An opaque observation, not a transaction or permission to redirect a request. */
 class MigrationActivationBarrier internal constructor(private val digest: String,
     private val proofs: Map<MigrationGroupMember, MigrationRetirementReceipt>) {
@@ -49,6 +56,34 @@ class MultiResourceMigration(db: DbContext, members: List<MigrationGroupMember>)
         val canonical = "neton-cutover-group-v1:" + Json.encodeToString(members)
         return db.fetchAll("SELECT encode(sha256(convert_to(:input,'UTF8')),'hex') AS digest",
             mapOf("input" to canonical)).single().string("digest")
+    }
+
+    /** Use only authenticated, pinned source and target readers. No remote I/O under a database lock. */
+    suspend fun completion(expectedGroup: String,
+        readRetirement: suspend (MigrationCutoverPlan) -> MigrationRetirementReceipt?,
+        readActivation: suspend (MigrationGroupMember) -> MigrationActivationReceipt?): MigrationGroupCompletion? {
+        check(!db.inTransaction())
+        return try {
+            withTimeoutOrNull(10_000) {
+                if (groupDigest() != expectedGroup) return@withTimeoutOrNull null
+                val retired = authorize(readRetirement) ?: return@withTimeoutOrNull null
+                val opened = mutableListOf<MigrationActivationReceipt>()
+                for (member in members) {
+                    val receipt = readActivation(member) ?: return@withTimeoutOrNull null
+                    if (receipt.plan != member.plan || receipt.activationGroup != expectedGroup ||
+                        receipt.manifestVersion != member.manifestVersion || receipt.manifestDigest != member.manifestDigest ||
+                        receipt.retirementId != retired.retirement(member)?.receiptId || !receipt.receiptId.matches(id) ||
+                        opened.any { it.receiptId == receipt.receiptId }) return@withTimeoutOrNull null
+                    opened.add(receipt)
+                }
+                MigrationGroupCompletion(Json.encodeToString(members), opened)
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            currentCoroutineContext().ensureActive()
+            null
+        }
     }
 
     internal suspend fun digestsFor(member: MigrationGroupMember): Pair<String, String> {

@@ -116,8 +116,9 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
         capacity_expiry=False, result_race=None, backup=False, interruption=None, dependencies=(), timer_dependency=None,
         late_drain=None, version_rollout=False, compensation_query_reserve=False, dependency_group=None,
         first_dependency_status=409, settlement_lock=None, sustained=False, pool_race=False, nested_trace=False,
-        terminal_wait=False):
+        terminal_wait=False, next_hop=False, prepare_successor=None):
     assert not terminal_wait or migrate
+    assert not next_hop or migrate
     assert not settlement_lock or (migrate and settlement_lock in ("checkpoint", "intent", "live"))
     assert not dependencies or migrate
     assert not timer_dependency or dependencies
@@ -142,6 +143,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
         dependency_reads = []
         change_group_once = False
         control_reads = Counter()
+        stale_retirement = threading.Event()
         hold_retirement, retirement_ready, release_retirement = (threading.Event() for _ in range(3))
         control = {}
         if migrate or manual:
@@ -176,6 +178,12 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                         dependency_reads.append((timer_dependency[0]["source"], status))
                     else:
                         destination = {"/serial/move-reservation": "target", "/serial/move-retirement": "source"}[self.path]
+                        if json.loads(wire)["migrationId"] == "serial-next":
+                            if destination == "source" and stale_retirement.is_set():
+                                wire = plan
+                                stale_retirement.clear()
+                            else:
+                                destination = "third" if destination == "target" else "target"
                         status, reply = request(ports[destination], self.path, wire, operator)
                         if self.path == "/serial/move-retirement" and hold_retirement.is_set():
                             expect(status, 200)
@@ -351,7 +359,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 **(dict(control, MIGRATION_ENDPOINT=json.dumps(endpoint)) if migrate or manual or backup else {}),
             })
             if (migrate or manual) and capacity_pool is None:
-                ports["target" if endpoint == target_endpoint else "source"] = started_port
+                ports["target" if endpoint == target_endpoint else "source" if endpoint == source_endpoint else "third"] = started_port
                 attempt_logs.append(process_log_path(proc.pid))
             return proc, started_port
 
@@ -1692,6 +1700,91 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             progress()
         if not automatic:
             expect(call("status", saga), (200, b"COMPENSATING|1|release"))
+            if next_hop:
+                target((ROOT / "neton-saga/sql/postgresql/V022__serial_saga_migration_predecessor.sql").read_text())
+                third_uri, third = stack.enter_context(database("coordinator"))
+                install(third)
+                endpoint = dict(resource="third", incarnation="third-db", epoch=2)
+                _, third_port = boot(third_uri, endpoint)
+                prior = json.loads(plan)
+                code, body = call("move-activation", plan, operator)
+                expect(code, 200)
+                previous = json.loads(body)
+                # Pin only the new plan's dependencies. Prior receipts cannot satisfy this gate.
+                members = [prepare_successor()] if prepare_successor else []
+                successor = dict(migrationId="serial-next", source=target_endpoint, target=endpoint,
+                                 scope=prior["scope"], legacyCommandScopes=prior["legacyCommandScopes"],
+                                 capacityPool=prior["capacityPool"], dependencies=[m for m, _, _ in members])
+                wire = json.dumps(successor)
+                prepared = json.dumps(dict(plan=successor, previous=previous))
+                fenced = (409, b"FENCED")
+                pending = "SELECT invocation_id,lane FROM ns_serial_saga_pending_capacity;"
+                original = target(pending)
+                assert original.endswith("|COMPENSATION"), original
+                expect(call("move-prepare", wire, operator), fenced)
+                wrong = dict(previous, receiptId=str(uuid.uuid4()))
+                expect(call("move-next", json.dumps(dict(plan=successor, previous=wrong)), operator), fenced)
+                if dependency_group:
+                    changed = json.loads(prepared)
+                    changed["previous"]["dependencyEvidence"][0]["activationGroup"] = "0" * 64
+                    expect(call("move-next", json.dumps(changed), operator), fenced)
+                expect(call("move-activation", plan, operator), (200, body))
+                expect(request(third_port, "/serial/move-reserve", wire, operator), (200, b"RESERVED"))
+                with unread_post(port, "/serial/move-next", prepared, operator):
+                    wait_for(lambda: target("SELECT phase FROM ns_serial_saga_cutover;"),
+                             lambda phase: phase == "SOURCE", "successor plan commit")
+                    kill(proc)
+                proc, port = boot(target_uri, target_endpoint)
+                expect(call("move-next", prepared, operator), (200, b"PREPARED"))
+                expect(call("move-next", json.dumps(dict(plan=successor, previous=wrong)), operator), fenced)
+                expect(json.loads(target("SELECT predecessor_activation FROM ns_serial_saga_cutover;")), previous)
+                expect(target("""
+                    SELECT receipt_id IS NULL,source_receipt_id IS NULL,digest IS NULL,
+                           to_jsonb(c)->>'dependency_evidence' IS NULL,to_jsonb(c)->>'timer_dependency_evidence' IS NULL
+                    FROM ns_serial_saga_cutover c;
+                """), "t|t|t|t|t")
+                expect(call("management-audit", audit_wire, operator), (503, b"UNKNOWN"))
+                for route in ("move-reserve", "move-activate", "move-activation"):
+                    expect(call(route, plan, operator), fenced)
+                code, retired = call("move-freeze", wire, operator)
+                expect(code, 200)
+                expect(target(pending), "")
+                expect(call("status", saga), fenced)
+                expect(call("tick"), (200, b"IDLE"))
+                stale_retirement.set()
+                expect(request(third_port, "/serial/move-activate", wire, operator), fenced)
+                expect(stale_retirement.is_set(), False)
+                expect(third("SELECT phase FROM ns_serial_saga_cutover;"), "STANDBY")
+                expect(third(pending), "")
+                if members:
+                    member, lookup, activate = members[0]
+                    expect(request(third_port, "/serial/move-activate", wire, operator), fenced)
+                    expect(dependency_reads[-1], (member["plan"]["sourceResource"], 404))
+                    expect(third("SELECT phase FROM ns_serial_saga_cutover;"), "STANDBY")
+                    expect(third(pending), "")
+                    expect(traffic[("/serial/dispatch", "release")], 0)
+                    activate()
+                code, activated = request(third_port, "/serial/move-activate", wire, operator)
+                expect(code, 200)
+                if members:
+                    expect(json.loads(activated)["dependencyEvidence"], [json.loads(lookup(None)[1])])
+                expect(json.loads(activated)["retirementId"], json.loads(retired)["receiptId"])
+                expect(third(pending), original)
+                expect(call("move-next", prepared, operator), (200, b"PREPARED"))
+                expect(call("move-activate", plan, operator), fenced)
+                expect(target("SELECT phase FROM ns_serial_saga_cutover;"), "RETIRED")
+                expect(request(third_port, "/serial/start", start_wire, token), first)
+                audit = json.dumps(dict(json.loads(audit_wire), plan=successor))
+                expect(request(third_port, "/serial/management-audit", audit, operator),
+                       (200, f"{pre_terminal['receiptId']}|pre-terminal|CONFLICT".encode()))
+                expect(request(third_port, "/serial/tick", "", token), (200, b"PROGRESSED"))
+                expect(request(third_port, "/serial/tick", "", token), (200, b"IDLE"))
+                expect(request(third_port, "/serial/status", saga, token), (200, b"COMPENSATED|1|"))
+                expect(third(pending), "")
+                expect(stock("SELECT count(*) FROM serial_fixture_effect WHERE operation='release';"), "1")
+                expect(traffic[("/serial/dispatch", "release")], 1)
+                print("DC-40/DC-41 Serial Saga next hop PASS: predecessor isolated, old writers fenced, one release")
+                return
             if terminal_wait:
                 verify_terminal_wait(coordinator, call, operator, saga, plan, control_reads, progress)
             else:
@@ -2040,10 +2133,14 @@ if __name__ == "__main__":
     parser.add_argument("--native-tests", type=Path)
     parser.add_argument("--drain-evidence-only", action="store_true")
     parser.add_argument("--terminal-wait-only", action="store_true")
+    parser.add_argument("--next-hop-only", action="store_true")
     parser.add_argument("--version-rollout-only", action="store_true")
     parser.add_argument("--compensation-query-reserve-only", action="store_true")
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
+    if args.next_hop_only:
+        run(binary, migrate=True, next_hop=True)
+        raise SystemExit(0)
     if args.terminal_wait_only:
         run(binary, migrate=True, terminal_wait=True)
         raise SystemExit(0)
@@ -2063,6 +2160,7 @@ if __name__ == "__main__":
     run(binary, version_rollout=True)
     run(binary, manual=True)
     run(binary, migrate=True, terminal_wait=True)
+    run(binary, migrate=True, next_hop=True)
     for relation in ("checkpoint", "intent", "live"):
         run(binary, migrate=True, settlement_lock=relation)
     run(binary, takeover=True)

@@ -112,14 +112,19 @@ def prepare_outbox(stack, binary, auth, deadline, migration):
     return member, origin, bind
 
 
-def run(binary, *, mixed=False):
+def run(binary, *, mixed=False, successor=False):
+    assert not (mixed and successor)
     with ExitStack() as stack:
         source_uri, source = stack.enter_context(database("receiver"))
         target_uri, target = stack.enter_context(database("receiver"))
         sender_uri, sender = stack.enter_context(database("outbox"))
         migrations = ROOT / "neton-durable/sql/postgresql"
-        for sql in (source, target):
-            for number in (32, 33, 37, 44, 45, 48, 57, 59):
+        stores = [source, target]
+        if successor:
+            third_uri, third = stack.enter_context(database("receiver"))
+            stores.append(third)
+        for sql in stores:
+            for number in (32, 33, 37, 44, 45, 48, 57, 59) + ((69, 70) if successor else ()):
                 file, = migrations.glob(f"V{number:03d}__*.sql")
                 sql(file.read_text())
             sql("CREATE TABLE receipt_gate(id integer PRIMARY KEY); INSERT INTO receipt_gate VALUES (1);")
@@ -401,6 +406,82 @@ def run(binary, *, mixed=False):
                 expect(charges(target), original_charges)
             return retire_peer, lookup_peer, open_peer, (member, lookup_pool, open_pool)
 
+        def prepare_successor():
+            nonlocal target, target_uri, port, bindings
+            verify_restore(activated=True)
+            lookup = dict(bindings, scope=scopes[a], receipt=receipt_a)
+            middle, middle_uri, first_port = target, target_uri, port
+            previous = json.loads(checked(pool("activation", bindings), "read pool activation"))
+            remote = json.loads(checked(lookup_peer(None), "read Outbox activation"))
+            retirements = [json.loads(checked(pool("retirement", bindings), "pool retirement")), retire_peer()]
+            proof = dict(members=bindings["members"], retirements=retirements, activations=[previous, remote])
+            onward = dict(move, migration="serial-next", offerId=str(uuid.uuid4()),
+                          sourceResource="pool-next:" + previous["receiptId"], sourceEpoch=2,
+                          targetResource="result-pool-third", targetEpoch=3,
+                          targetIncarnation="7817dc15-68e2-48b0-8a4b-340e18c501e3")
+
+            def resume(evidence):
+                with patch.dict(os.environ, DC03_RESULT_POOL_TARGET_DB=third_uri,
+                                DC03_POOL_PREVIOUS_ACTIVATION=json.dumps(previous),
+                                DC03_POOL_COMPLETION=json.dumps(evidence)):
+                    return start(stack, binary, "control", middle_uri, auth)
+
+            controller, port = resume(proof)
+            checked(pool("reserve", onward), "reserve successor")
+            kill(controller)
+            for invalid in (dict(proof, activations=[previous]), dict(proof, retirements=retirements[:1]),
+                            dict(proof, activations=[previous, dict(remote, retirementId=previous["retirementId"])]),
+                            dict(proof, activations=[previous, dict(remote, activationGroup="0" * 64)])):
+                controller, port = resume(invalid)
+                expect(pool("freeze", onward), (409, b"REFUSED"))
+                kill(controller)
+            expect(middle("SELECT count(*) FROM nd_inbox_cutover WHERE opened;"), "3")
+            controller, port = resume(proof)
+            middle("""
+                CREATE FUNCTION lose_member() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN NEW.group_receipts := NEW.group_receipts - 1; RETURN NEW; END $$;
+                CREATE TRIGGER lose_member BEFORE INSERT ON nd_result_pool_successor
+                    FOR EACH ROW EXECUTE FUNCTION lose_member();
+            """)
+            expect(pool("freeze", onward)[0], 500)
+            expect(middle("SELECT count(*) FROM nd_inbox_cutover WHERE opened;"), "3")
+            expect(middle("SELECT count(*) FROM nd_result_pool_successor;"), "0")
+            expect(middle("SELECT count(*) FROM nd_migration_control;"), "1")
+            middle("DROP TRIGGER lose_member ON nd_result_pool_successor; DROP FUNCTION lose_member();")
+            with unread_post(port, "/pool/freeze", json.dumps(onward), auth):
+                wait_for(lambda: middle("SELECT count(*) FROM nd_inbox_cutover WHERE opened;"),
+                         lambda n: n == "0", "close original grouped pool")
+                kill(controller)
+            _, port = resume(dict(proof, members=list(reversed(proof["members"]))))
+            next_plan = json.loads(checked(pool("freeze", onward), "recover original successor"))
+            expect(next_plan["snapshot"]["chargeIds"], original_charges)
+            expect(pool("freeze", dict(onward, offerId=str(uuid.uuid4()))), (409, b"REFUSED"))
+            expect(post(first_port, "/pool/lookup", auth, lookup), (200, b"UNKNOWN"))
+            expect(middle("SELECT jsonb_array_length(group_receipts) FROM nd_result_pool_successor;"), "2")
+            expect(middle("SELECT receipt_id FROM nd_migration_activation;"), previous["receiptId"])
+            _, closed = boot(middle_uri, b)
+            expect(accept(closed, b), (503, b"UNKNOWN"))
+            expect(checked(pool("copy", dict(plan=next_plan)), "copy original pool"), b"2")
+            bindings = dict(plan=next_plan, version=2)
+            lookup = dict(bindings, scope=scopes[a], receipt=receipt_a)
+            expect(pool("open", bindings), (409, b"REFUSED"))
+            checked(pool("retire", bindings), "retire middle")
+            restore_pool(stack, middle_uri, middle, original_charges, True, successor=True, grouped=True)
+            def lookup_next(_):
+                result = pool("activation", bindings)
+                return (404, b"UNKNOWN") if result == (200, b"UNKNOWN") else result
+
+            def open_next():
+                nonlocal target, target_uri
+                opened = checked(pool("open", bindings), "activate third")
+                expect(pool("activation", bindings), (200, opened))
+                expect(pool("lookup", lookup), (200, b"PENDING"))
+                target, target_uri = third, third_uri
+                print("DC-41 grouped RESULT predecessor PASS: complete linked evidence, restart, original reservations")
+
+            return (dict(plan=next_plan["cutover"], manifestVersion=2,
+                         manifestDigest=next_plan["cutover"]["sourceSnapshotDigest"]), lookup_next, open_next)
+
         if mixed:
             from durable_frozen_version_copy import run as frozen_versions
             frozen_versions(binary, grouped_outbox=(peer, f"http://127.0.0.1:{peer_port}", auth, prepare),
@@ -410,8 +491,10 @@ def run(binary, *, mixed=False):
             retire_peer()
             expect(pool("lookup", dict(bindings, scope=scopes[a], receipt=receipt_a)), (200, b"UNKNOWN"))
             serial_saga(binary, migrate=True, dependencies=((peer, lookup_peer, open_peer), pool_dependency),
-                        dependency_group=bindings["group"], first_dependency_status=404)
-        verify_restore(activated=True)
+                        dependency_group=bindings["group"], first_dependency_status=404, next_hop=successor,
+                        prepare_successor=prepare_successor if successor else None)
+        if not successor:
+            verify_restore(activated=True)
         print("DC-21 RESULT pool restore PASS: standby and active archives preserve evidence without authority")
         lookup = dict(bindings, scope=scopes[a], receipt=receipt_a)
         _, former = boot(source_uri, b)
@@ -494,5 +577,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("--mixed", action="store_true")
+    parser.add_argument("--successor", action="store_true")
     args = parser.parse_args()
-    run(args.binary.resolve(strict=True), mixed=args.mixed)
+    run(args.binary.resolve(strict=True), mixed=args.mixed, successor=args.successor)

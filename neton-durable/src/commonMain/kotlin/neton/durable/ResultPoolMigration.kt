@@ -46,6 +46,7 @@ data class ResultPoolCopyPage(val cursor: Long, val scope: InboxScope, val page:
 class ResultPoolMigration private constructor(
     private val db: DbContext, private val resource: String, private val epoch: Long,
     private val incarnation: String?, private val previous: MigrationActivationReceipt?,
+    private val completion: MigrationGroupCompletion? = null,
 ) {
     constructor(db: DbContext, resource: String, epoch: Long, incarnation: String? = null) :
         this(db, resource, epoch, incarnation, null)
@@ -60,16 +61,23 @@ class ResultPoolMigration private constructor(
     val sourceResource: String get() = resource
 
     /** V069: a single member's activation cannot prove that its entire group finished opening. */
-    suspend fun successor(receipt: MigrationActivationReceipt): ResultPoolMigration {
+    suspend fun successor(receipt: MigrationActivationReceipt): ResultPoolMigration = next(receipt, null)
+
+    /** V070: a grouped predecessor also requires every original member's linked activation. */
+    suspend fun successor(receipt: MigrationActivationReceipt, completion: MigrationGroupCompletion): ResultPoolMigration =
+        next(receipt, completion)
+
+    private suspend fun next(receipt: MigrationActivationReceipt, proof: MigrationGroupCompletion?): ResultPoolMigration {
         check(!db.inTransaction())
         val plan = receipt.plan
-        if (previous != null || receipt.activationGroup != null || resource != plan.targetResource || epoch != plan.targetEpoch ||
+        if (previous != null || (receipt.activationGroup == null) != (proof == null) ||
+            (proof != null && !proof.contains(receipt)) || resource != plan.targetResource || epoch != plan.targetEpoch ||
             incarnation != plan.targetIncarnation || receipt.manifestDigest != plan.sourceSnapshotDigest ||
             db.fetchAll("SELECT 1 WHERE to_regclass('public.nd_result_pool_successor') IS NOT NULL AND $migrationRestoreOpen").isEmpty())
             throw MigrationBatchConflict()
-        val activation = batches.activation(plan, receipt.manifestVersion, receipt.manifestDigest)
+        val activation = batches.authorityReader(receipt.activationGroup)(plan, receipt.manifestVersion, receipt.manifestDigest)
         if (activation != receipt) throw MigrationBatchConflict()
-        return ResultPoolMigration(db, "pool-next:" + receipt.receiptId, epoch, null, receipt)
+        return ResultPoolMigration(db, "pool-next:" + receipt.receiptId, epoch, null, receipt, proof)
     }
 
     suspend fun reserveTarget(move: ResultPoolMove): ResultPoolOffer {
@@ -420,7 +428,9 @@ class ResultPoolMigration private constructor(
         SELECT false AS standby,(snapshot->'offer')::text AS offer,snapshot::text AS snapshot
         FROM nd_result_pool_successor WHERE resource_id=:resource AND predecessor=:prior
           AND activation_id=CAST(:activation AS uuid) AND $migrationRestoreOpen
-    """.trimIndent(), key + mapOf("prior" to previous.plan.targetResource, "activation" to previous.receiptId)).singleOrNull()
+          ${if (completion == null) "" else "AND group_roster=:roster AND group_receipts=CAST(:receipts AS jsonb)"}
+    """.trimIndent(), key + mapOf("prior" to previous.plan.targetResource, "activation" to previous.receiptId) +
+        groupEvidence()).singleOrNull()
     else fetchAll("""
         SELECT standby,offer::text AS offer,snapshot::text AS snapshot FROM nd_result_pool_move
         WHERE resource_id=:resource AND $migrationRestoreOpen
@@ -508,10 +518,12 @@ class ResultPoolMigration private constructor(
         if (previous != null) {
             check(!standby)
             check(execute("""
-                INSERT INTO nd_result_pool_successor(resource_id,predecessor,activation_id,snapshot)
-                VALUES (:resource,:prior,CAST(:activation AS uuid),CAST(:snapshot AS jsonb))
+                INSERT INTO nd_result_pool_successor(resource_id,predecessor,activation_id,snapshot
+                    ${if (completion == null) "" else ",group_roster,group_receipts"})
+                VALUES (:resource,:prior,CAST(:activation AS uuid),CAST(:snapshot AS jsonb)
+                    ${if (completion == null) "" else ",:roster,CAST(:receipts AS jsonb)"})
             """.trimIndent(), key + mapOf("prior" to previous.plan.targetResource, "activation" to previous.receiptId,
-                "snapshot" to Json.encodeToString(ResultPoolSnapshot.serializer(), plan.snapshot))) == 1L)
+                "snapshot" to Json.encodeToString(ResultPoolSnapshot.serializer(), plan.snapshot)) + groupEvidence()) == 1L)
             return
         }
         check(execute("""
@@ -577,6 +589,8 @@ class ResultPoolMigration private constructor(
         if (authority.migration != plan.cutover.migration || authority.planDigest != plan.cutover.planDigest)
             throw MigrationBatchConflict()
     }
+
+    private fun groupEvidence() = completion?.let { mapOf("roster" to it.roster, "receipts" to it.evidence) } ?: emptyMap()
 
     private fun requireGroup(group: String): String {
         if (!inboxHash(group)) throw MigrationBatchConflict()

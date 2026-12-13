@@ -98,6 +98,42 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
 
     suspend fun prepareSource(plan: SerialSagaMigrationPlan): Boolean = pin(plan, plan.source, "SOURCE", "RETIRED")
 
+    /** V022: explicitly compare the complete local activation before pinning a different outbound
+     * plan. The old group's receipts remain historical only; no dependency is implicitly activated.
+     */
+    suspend fun prepareNextSource(plan: SerialSagaMigrationPlan, previous: SerialSagaActivation): Boolean {
+        boundary(plan.source)
+        val prior = previous.plan
+        if (prior.target != endpoint || prior.scope != plan.scope || prior.capacityPool != plan.capacityPool ||
+            prior.migrationId == plan.migrationId || !plan.legacyCommandScopes.containsAll(prior.legacyCommandScopes) ||
+            (prior.dependencyGroup != null && prior.dependencyGroup == plan.dependencyGroup) ||
+            previous.dependencyEvidence.size != prior.dependencies.size ||
+            !prior.dependencies.zip(previous.dependencyEvidence).all { (member, receipt) ->
+                matchesDependency(member, receipt, prior.dependencyGroup)
+            } || previous.timerDependencyEvidence.map { it.move } != prior.timerDependencies ||
+            !matchesDependencyGroup(prior, prior.dependencies) || !matchesDependencyGroup(plan, plan.dependencies)) return false
+        val evidence = Json.encodeToString(previous)
+        return maintenance(plan, plan.source) {
+            val row = serialSagaCutover(plan.scope) ?: return@maintenance false
+            if (row.long("writer_epoch") != endpoint.epoch || row.boolean("retention_enabled") != retentionInstalled() ||
+                serialSagaPoolMatches(plan.scope, plan.capacityPool) != true) return@maintenance false
+            val args = plan.scope.serialArgs + mapOf("next" to canonical(plan), "previous" to evidence)
+            if (row.string("phase") != "ACTIVE") return@maintenance fetchAll("""
+                SELECT 1 FROM ns_serial_saga_cutover WHERE $SERIAL_SCOPE AND plan=:next
+                  AND predecessor_activation=:previous AND phase IN ('SOURCE','DRAINING','RETIRED')
+            """.trimIndent(), args).isNotEmpty()
+            if (readActivation(prior) != previous) return@maintenance false
+            // Standalone deployments need neither optional dependency evidence column.
+            val clearDependencies = if (previous.dependencyEvidence.isEmpty()) "" else ",dependency_evidence=NULL"
+            val clearTimers = if (previous.timerDependencyEvidence.isEmpty()) "" else ",timer_dependency_evidence=NULL"
+            execute("""
+                UPDATE ns_serial_saga_cutover SET phase='SOURCE',plan=:next,predecessor_activation=:previous,
+                    receipt_id=NULL,source_receipt_id=NULL,digest=NULL$clearDependencies$clearTimers
+                WHERE $SERIAL_SCOPE AND phase='ACTIVE' AND plan=:prior AND predecessor_activation IS NULL
+            """.trimIndent(), args + ("prior" to canonical(prior))) == 1L
+        }
+    }
+
     suspend fun reserve(plan: SerialSagaMigrationPlan): Boolean = pin(plan, plan.target, "STANDBY", "ACTIVE")
 
     suspend fun reservation(plan: SerialSagaMigrationPlan): SerialSagaReservation? =
@@ -257,7 +293,7 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
     private fun matchesDependency(member: MigrationGroupMember, evidence: MigrationActivationReceipt, group: String?): Boolean =
         evidence.plan == member.plan && evidence.manifestVersion == member.manifestVersion &&
             evidence.manifestDigest == member.manifestDigest && uuid.matches(evidence.receiptId) &&
-            uuid.matches(evidence.retirementId) && (group == null || evidence.activationGroup == group)
+            uuid.matches(evidence.retirementId) && evidence.activationGroup == group
 
     private suspend fun pin(plan: SerialSagaMigrationPlan, expected: SerialSagaMigrationEndpoint,
         initial: String, committed: String): Boolean {

@@ -174,6 +174,18 @@ BEGIN
                    SELECT coalesce(jsonb_agg(c.receipt_id::text ORDER BY c.receipt_id),'[]'::jsonb)
                    FROM public.nd_async_result_pool_charge c WHERE c.pool_id=m.pool_id)
         ) THEN RAISE EXCEPTION 'Inconsistent restored RESULT successor'; END IF;
+        IF EXISTS (SELECT FROM pg_attribute WHERE attrelid='public.nd_result_pool_successor'::regclass
+                   AND attname='group_roster' AND NOT attisdropped) THEN
+            IF EXISTS (
+                SELECT FROM public.nd_result_pool_successor s
+                JOIN public.nd_migration_cutover p ON p.resource_id=s.predecessor
+                JOIN public.nd_migration_activation a ON a.receipt_id=s.activation_id
+                WHERE public.nd_pool_completed_group(p.activation_group,s.group_roster,s.group_receipts,a) IS NOT TRUE
+            ) THEN RAISE EXCEPTION 'Inconsistent restored RESULT group'; END IF;
+        ELSIF EXISTS (
+            SELECT FROM public.nd_result_pool_successor s
+            JOIN public.nd_migration_cutover p ON p.resource_id=s.predecessor WHERE p.activation_group IS NOT NULL
+        ) THEN RAISE EXCEPTION 'Inconsistent restored RESULT group'; END IF;
     END IF;
 END;
 $$;
