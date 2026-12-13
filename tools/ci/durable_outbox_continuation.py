@@ -92,6 +92,32 @@ def run(binary):
         expect(call(first, "beta", "redeem", credential="wrong", parent=parent), (401, b"unauthorized"))
         expect(accepted(first, "beta", "find", key="parent:next"), "NOT_FOUND")
 
+        # Sequence increments survive rollback: distinguish a mid-batch refusal
+        # from rejection before either of the two free ordinary slots was used.
+        sql("""
+            CREATE SEQUENCE fixture_batch_progress;
+            CREATE FUNCTION witness_batch_event() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN PERFORM nextval('fixture_batch_progress'); RETURN NEW; END $$;
+            CREATE TRIGGER fixture_batch_event AFTER INSERT ON nd_outbox
+                FOR EACH ROW EXECUTE FUNCTION witness_batch_event();
+        """)
+        _, producer = start(stack, binary, "outbox", uri, auth)
+        _, observer = start(stack, binary, "outbox", uri, auth)
+        for index, mode in enumerate(("batch", "batch-join"), 1):
+            batch = wire(key="ordinary-batch", payload="7")
+            expect(request(producer, "/outbox/" + mode, batch, auth), (409, b"ADMISSION_REJECTED"))
+            expect(sql("SELECT last_value FROM fixture_batch_progress;"), str(index * 2))
+            expect(counts(), "1|1|1|1|0")
+            expect(sql("SELECT count(*) FROM outbox_fixture_business WHERE submission_key='ordinary-batch';"), "0")
+            for offset in range(8):
+                lookup = wire(key=f"ordinary-batch-{offset}", payload="7")
+                expect(request(observer, "/outbox/find", lookup, auth), (200, b"NOT_FOUND"))
+        sql("""
+            DROP TRIGGER fixture_batch_event ON nd_outbox;
+            DROP FUNCTION witness_batch_event();
+            DROP SEQUENCE fixture_batch_progress;
+        """)
+
         barrier = Barrier(2, timeout=5)
         with ThreadPoolExecutor(max_workers=2) as pool:
             def compete(port, namespace, key):
