@@ -2,6 +2,16 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import neton.core.config.getEnv
+import neton.http.client.HttpClient
+import neton.http.client.create
+import neton.durable.InboxScope
+import neton.durable.InboxTargetResult
+import neton.durable.NetonHttpCommandTransport
+import neton.durable.NetonHttpOutboxTransport
+import neton.durable.OutboxHttpPeer
+import neton.durable.OutboxHttpRoute
+import neton.durable.SenderResultProofRequest
 import neton.core.http.HttpStatus
 import neton.core.interfaces.RequestEngine
 import neton.database.api.DbContext
@@ -46,6 +56,9 @@ private data class AuthoritySubmission(val key: String, val payload: String, val
 private data class AuthoritySubmissionKey(val key: String)
 
 @Serializable
+private data class AuthorityQueryEvidence(val operationId: String, val command: DurableQueryCommand)
+
+@Serializable
 private data class PreparedRegistration(val plan: FixtureResultRegistration,
     val commands: List<DurableCommand> = emptyList(), val rollBack: Boolean = false)
 
@@ -58,6 +71,63 @@ private class AuthorityQueryRollback : Exception()
 
 /** Fixture registration only; applications provide their own current scope and permission policy. */
 internal fun RequestEngine.outboxAuthorityStatusRoute(db: DbContext, read: OutboxAuthorityRead, scope: OutboxScope, auth: String) {
+    post("/outbox/authority-result-proof") { ctx ->
+        ctx.response.header("Cache-Control", "no-store")
+        if (ctx.request.headers["Authorization"] != auth) {
+            ctx.response.status = HttpStatus.UNAUTHORIZED
+            return@post ctx.response.text("unauthorized")
+        }
+        val proof = Json.decodeFromString<SenderResultProofRequest>(ctx.request.text())
+        val ack = read.proveObservedResult(scope, proof) { bound, _, identity ->
+            identity.namespace == bound.namespace && identity.tenant == bound.tenant && identity.source == bound.caller &&
+                identity.target in setOf("ledger", "audit")
+        }
+        if (ack == null) {
+            ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+            return@post ctx.response.text("UNKNOWN")
+        }
+        ctx.response.text(Json.encodeToString(ack), "application/json")
+    }
+    for (kind in listOf("handoff", "query")) post("/outbox/authority-reconcile/$kind") { ctx ->
+        ctx.response.header("Cache-Control", "no-store")
+        if (ctx.request.headers["Authorization"] != auth) {
+            ctx.response.status = HttpStatus.UNAUTHORIZED
+            return@post ctx.response.text("unauthorized")
+        }
+        val raw = ctx.request.text()
+        val access = OutboxReadAccess { _, _ -> ctx.request.headers["Authorization"] == auth }
+        val client = HttpClient.create { }
+        val outcome = try {
+            if (kind == "handoff") {
+                val url = requireNotNull(getEnv("DC03_MIGRATION_OUTBOX_LOOKUP"))
+                val transport = NetonHttpOutboxTransport(client, mapOf(
+                    OutboxHttpRoute("notifications", "ledger") to OutboxHttpPeer(url, auth, url)))
+                read.reconcileHandoff(scope, raw, access, transport::query).name
+            } else {
+                val (id, command) = Json.decodeFromString<AuthorityQueryEvidence>(raw)
+                val sender = OutboxScope("dc03-command", "local", "orders")
+                val url = requireNotNull(getEnv("DC03_MIGRATION_QUERY_LOOKUP"))
+                val token = requireNotNull(getEnv("DC03_MIGRATION_QUERY_TOKEN"))
+                val transport = NetonHttpCommandTransport(client, mapOf(
+                    InboxScope(sender.namespace, sender.tenant, sender.caller, "ledger") to
+                        OutboxHttpPeer(url, "Bearer $token", url)))
+                read.reconcileSenderResult(sender, id, "ledger", access, { true }) { expected ->
+                    if (command.replyMode != "QUERY" || command.identity != expected.identity ||
+                        command.acceptUntil != expected.acceptUntil) InboxTargetResult.Conflict
+                    else transport.query(command)?.let { InboxTargetResult.Observed(it) } ?: InboxTargetResult.Unknown
+                }.name
+            }
+        } finally {
+            client.close()
+        }
+        ctx.response.status = when (outcome) {
+            "APPLIED", "ALREADY_APPLIED" -> HttpStatus.OK
+            "UNKNOWN" -> HttpStatus.SERVICE_UNAVAILABLE
+            "FORBIDDEN" -> HttpStatus.FORBIDDEN
+            else -> HttpStatus.CONFLICT
+        }
+        ctx.response.text(outcome)
+    }
     post("/outbox/authority-observe") { ctx ->
         ctx.response.header("Cache-Control", "no-store")
         if (ctx.request.headers["Authorization"] != auth) {

@@ -83,6 +83,16 @@ internal suspend fun DbContext.verifyResultAtInboxExit(scope: InboxScope, receip
     boundary.verifyResult = verify
 }
 
+/** Run after the terminal UPDATE (including triggers), but before the final lease fence. */
+internal suspend fun DbContext.verifyInboxResult(scope: InboxScope, bound: Boolean) {
+    val boundary = asyncInboxOwner(scope)
+    check(boundary.terminal == null)
+    val verify = boundary.verifyResult
+    if (bound && verify == null) throw ResultOutboxUnavailable()
+    verify?.invoke()
+    boundary.verifyResult = null
+}
+
 @OptIn(DbTransactionBridgeApi::class)
 private suspend fun DbContext.asyncInboxOwner(scope: InboxScope): InboxTransaction {
     val context = currentCoroutineContext()
@@ -111,8 +121,7 @@ private suspend fun <R> DbContext.inInboxTransaction(identity: Any, scope: Inbox
         boundary.owner = checkNotNull(currentCoroutineContext()[Job])
         try {
             val result = block()
-            // The terminal Inbox UPDATE and its triggers run after the sink returns.
-            boundary.verifyResult?.invoke()
+            check(boundary.verifyResult == null) { "Inbox RESULT verification was skipped" }
             currentCoroutineContext().ensureActive()
             result
         } finally {

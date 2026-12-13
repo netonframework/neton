@@ -73,7 +73,7 @@ class TimerAuthority(
         val timers = commandTimers(authorize)
         return DurableCommands(targetDb, move.scope).executeGuarded(actor, commandId, digest, authorize,
             fence = { timers.prepareOwnerWrites() }) {
-            TimerTransaction.enlistCommand(this, timers, decide)
+            TimerTransaction.admitted(this, timers, this@TimerAuthority, block = decide)
         }
     }
 
@@ -96,7 +96,7 @@ class TimerAuthority(
         timerRestoreAvailable()
     }
 
-    private fun timers(proof: TimerRetirementReceipt) = DurableTimers(targetDb, move.scope, proof)
+    private fun timers(proof: TimerRetirementReceipt) = DurableTimers(targetDb, move.scope, proof, this)
 
     private suspend fun <T> write(mutate: suspend DurableTimers.() -> T): T {
         checkBoundary()

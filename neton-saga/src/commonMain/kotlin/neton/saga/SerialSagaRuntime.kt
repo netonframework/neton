@@ -412,7 +412,7 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
     suspend fun recoverWithEvidence(commandScope: String, command: SerialSagaRecoveryCommand, actor: String,
         authorize: suspend () -> Boolean): CommandReceipt {
         val (scope, fingerprint) = recoveryBinding(commandScope, command, actor, authorize)
-        val writer = SerialSagaWriterDb(writeDb, this.scope, writerEpoch, scope, verifyBeforeCommit = {
+        val writer = SerialSagaWriterDb(writeDb, this.scope, writerEpoch, scope, SerialCommandKind.RECOVERY, verifyBeforeCommit = {
             verifyRecoveryReceipt(this@SerialSagaRuntime.scope, checkNotNull(it), fingerprint)
         })
         return DurableCommands(writer, scope)
@@ -462,7 +462,7 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
         boundary()
         require(serialKey(commandScope))
         val binding = db.serialSagaCommandScope(scope, "cancel", commandScope)
-        return SagaCancellation(if (write) SerialSagaWriterDb(writeDb, scope, writerEpoch, binding)
+        return SagaCancellation(if (write) SerialSagaWriterDb(writeDb, scope, writerEpoch, binding, SerialCommandKind.CANCEL)
             else SerialSagaWriterDb(db, scope, writerEpoch, receiptRead = true, runtime = writeDb), binding)
     }
 

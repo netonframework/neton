@@ -94,6 +94,24 @@ class OutboxAuthorityRead(
             else enqueueQueryCommands(key, commands, retentionUntil, effect)
         }
 
+    /** Query only the authenticated original receiver. Never send or replay from this callback. */
+    suspend fun reconcileHandoff(scope: OutboxScope, operationId: String, access: OutboxReadAccess,
+        readTrustedProof: suspend (OutboxEvent) -> DeliveryReceipt?): OutboxHandoffReconciliation =
+        OutboxReader(targetDb, DurableTransactionBridge(targetDb, writer), scope, writer)
+            .reconcileHandoff(operationId, access, readTrustedProof, verifyAuthority = { boundedResolver.resolve() != null })
+
+    /** Query the pinned Inbox using the stored identity and deadline. The local conflict check must not block. */
+    suspend fun reconcileSenderResult(scope: OutboxScope, operationId: String, targetId: String,
+        access: OutboxReadAccess, localConflictAccess: () -> Boolean,
+        readTrusted: suspend (InboxResultTarget) -> InboxTargetResult): SenderResultReconciliation =
+        SenderTargetResults(targetDb, scope, writer)
+            .reconcileAt(operationId, targetId, access, localConflictAccess, readTrusted) { boundedResolver.resolve() != null }
+
+    /** Return only an exact committed terminal at the proven target. Null never proves non-delivery. */
+    suspend fun proveObservedResult(scope: OutboxScope, proof: SenderResultProofRequest,
+        access: SenderResultPushAccess): SenderResultPushAck? =
+        SenderTargetResults(targetDb, scope, writer).proveAt(proof, access) { boundedResolver.resolve() != null }
+
     /** Accept late evidence only at the proven sender. UNKNOWN is never an acknowledgement. */
     suspend fun observePushedResult(scope: OutboxScope, push: SenderResultPush,
         localConflictAccess: () -> Boolean, access: SenderResultPushAccess): SenderResultReconciliation {

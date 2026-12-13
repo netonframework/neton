@@ -157,9 +157,11 @@ internal class OutboxReader(private val db: DbContext, private val bridge: Durab
     }
 
     suspend fun reconcileHandoff(operationId: String, access: OutboxReadAccess,
-        readTrustedProof: suspend (OutboxEvent) -> DeliveryReceipt?, restoredOnly: Boolean = false): OutboxHandoffReconciliation {
+        readTrustedProof: suspend (OutboxEvent) -> DeliveryReceipt?, restoredOnly: Boolean = false,
+        verifyAuthority: (suspend () -> Boolean)? = null): OutboxHandoffReconciliation {
         checkBoundary(operationId)
         if (!access.allowed(scope, operationId)) return OutboxHandoffReconciliation.FORBIDDEN
+        if (verifyAuthority?.invoke() == false) return OutboxHandoffReconciliation.UNKNOWN
         val event = try {
             evidenceFence(restoredOnly) { delivery(operationId)?.outboxEvent(this) }
         } catch (paused: DurableStoragePaused) {
@@ -180,6 +182,8 @@ internal class OutboxReader(private val db: DbContext, private val bridge: Durab
             currentCoroutineContext().ensureActive()
             null
         } ?: return OutboxHandoffReconciliation.UNKNOWN
+        // The peer lookup can outlive the original proof. Never resolve inside the writer transaction.
+        if (verifyAuthority?.invoke() == false) return OutboxHandoffReconciliation.UNKNOWN
         if (!access.allowed(scope, operationId)) return OutboxHandoffReconciliation.FORBIDDEN
         return try {
             evidenceFence(restoredOnly) {

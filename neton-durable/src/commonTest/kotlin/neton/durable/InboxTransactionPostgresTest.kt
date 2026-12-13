@@ -244,6 +244,76 @@ class InboxTransactionPostgresTest {
         println("NETON_INBOX_POSTGRES_ASYNC_EXECUTED")
     }
 
+    @Test
+    fun replacementWorkerCannotDiscardReservation() = postgres { db, observer, deadline ->
+        val id = identity("reserved").copy(namespace = "reserved-boundary")
+        val scope = InboxScope(id.namespace, id.tenant, id.source, id.target)
+        val queue = PostgresResultOutbox(db, scope)
+        val sink = queue.pooledTerminalSink("bba77e48-701b-46b4-a039-923a06594786", deadline, "single")
+        val inbox = AsyncInbox(db, scope, sink)
+        val read = AsyncInbox(observer, scope)
+        val pending = inbox.accept(id, deadline, "payload")
+        val before = observer.applies()
+        // Simulate a missing V045 fence without weakening normal fixture coverage.
+        observer.execute("ALTER TABLE nd_async_inbox DISABLE TRIGGER nd_async_inbox_result_terminal_fence")
+        try {
+            assertFailsWith<ResultOutboxUnavailable> {
+                AsyncInbox(db, scope).processNext { _, _ ->
+                    execute("UPDATE ledger SET applies=applies+1 WHERE id=1")
+                    "lost"
+                }
+            }
+        } finally {
+            observer.execute("ALTER TABLE nd_async_inbox ENABLE TRIGGER nd_async_inbox_result_terminal_fence")
+        }
+        assertEquals(before, observer.applies())
+        assertEquals(pending, read.lookup(id, deadline))
+        assertNull(queue.status(pending.receiptId))
+        val next = id.copy(messageId = "next", invocationId = "next")
+        assertFailsWith<ResultOutboxUnavailable> { inbox.accept(next, deadline, "payload") }
+        assertNull(read.lookup(next, deadline))
+        assertEquals(pending, inbox.accept(id, deadline, "payload"))
+        assertTrue(inbox.processNext { _, _ ->
+            execute("UPDATE ledger SET applies=applies+1 WHERE id=1")
+            "ok"
+        })
+        assertEquals(before + 1, observer.applies())
+        assertEquals(ResultDeliveryState.PENDING, queue.status(pending.receiptId)?.state)
+        assertEquals(pending.receiptId, observer.fetchAll(
+            "SELECT receipt_id::text AS rid FROM nd_async_result_pool_charge WHERE pool_id='single'"
+        ).single().string("rid"))
+        println("NETON_INBOX_POSTGRES_RESERVATION_EXECUTED")
+    }
+
+    @Test
+    fun decisionLeaseIncludesExitVerification() = postgres { db, observer, deadline ->
+        val id = identity("verify-wait").copy(namespace = "lease-boundary")
+        val scope = InboxScope(id.namespace, id.tenant, id.source, id.target)
+        val before = observer.applies()
+        var verified = false
+        val inbox = AsyncInbox(db, scope) { owner, receipt ->
+            owner.verifyResultAtInboxExit(scope, receipt) {
+                // Delay only the final verification, not the effect or terminal UPDATE.
+                owner.fetchAll("SELECT 1 AS waited FROM pg_sleep(1.1)")
+                verified = true
+            }
+        }
+        val pending = inbox.accept(id, deadline, "payload")
+        assertFalse(inbox.processNextDeciding(1_000) { _, _ ->
+            execute("UPDATE ledger SET applies=applies+1 WHERE id=1")
+            "late"
+        })
+        assertTrue(verified)
+        assertEquals(before, observer.applies())
+        assertEquals(pending, AsyncInbox(observer, scope).lookup(id, deadline))
+        assertTrue(AsyncInbox(db, scope).processNextDeciding(10_000) { _, _ ->
+            execute("UPDATE ledger SET applies=applies+1 WHERE id=1")
+            "retried"
+        })
+        assertEquals(before + 1, observer.applies())
+        println("NETON_INBOX_POSTGRES_EXIT_LEASE_EXECUTED")
+    }
+
     private fun postgres(block: suspend (DbContext, DbContext, Long) -> Unit) = runBlocking {
         val uri = getEnv("NETON_INBOX_TEST_URI") ?: return@runBlocking
         require(Regex("postgresql://[^:@/]+:[^@/]+@127\\.0\\.0\\.1:[0-9]+/dc03_receiver_[a-f0-9]{32}").matches(uri))

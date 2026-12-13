@@ -17,6 +17,7 @@ class DurableTimers internal constructor(
     private val db: DbContext,
     private val scope: String,
     private val proof: TimerRetirementReceipt?,
+    private val authority: TimerAuthority? = null,
 ) {
     constructor(db: DbContext, scope: String) : this(db, scope, null)
 
@@ -31,7 +32,7 @@ class DurableTimers internal constructor(
     /** Apply the local application change before locking the timer owner, in the same transaction. No external I/O. */
     suspend fun recreate(slot: String, updateOwner: suspend DbContext.() -> Unit = {}): TimerOwner {
         validate(slot)
-        return ownerMutation({ error("Timer scope is not writable") }, { false }) {
+        return ownerMutation(slot, { error("Timer scope is not writable") }, { false }) {
             updateOwner()
             val args = args(slot)
             execute("INSERT INTO nd_timer_owner(scope,slot) VALUES (:scope,:slot) ON CONFLICT DO NOTHING", args)
@@ -50,7 +51,7 @@ class DurableTimers internal constructor(
     suspend fun retire(expected: TimerOwner, canArchive: suspend DbContext.() -> Boolean,
         archive: suspend DbContext.() -> Unit): Boolean {
         validate(expected.slot)
-        return ownerMutation({ false }, { !it }) {
+        return ownerMutation(expected.slot, { false }, { !it }) {
             if (!canArchive() || owner(expected.slot) != expected) return@ownerMutation false
             cancelTimer(expected)
             rotateOwner(expected.slot)
@@ -88,7 +89,7 @@ class DurableTimers internal constructor(
     private suspend fun change(expected: TimerOwner, nextWork: suspend DbContext.(TimerOwner) -> Unit): TimerOwner? {
         validate(expected.slot)
         require(expected.generation in 0..<Long.MAX_VALUE)
-        return ownerMutation({ null }, { it == null }) {
+        return ownerMutation(expected.slot, { null }, { it == null }) {
             if (owner(expected.slot) != expected) return@ownerMutation null
             cancelTimer(expected)
             val next = advanceOwner(expected)
@@ -158,7 +159,7 @@ class DurableTimers internal constructor(
     /** A worker may release only its own live claim; only the owner may cancel a generation. */
     suspend fun abandon(claim: TimerClaim): Boolean = owned(claim) { due -> finish(claim, "SCHEDULED", due) } == true
 
-    /** Commit the timer and the bounded local effect together. External I/O must be recorded as intent only. */
+    /** Local effects can JOIN the same timer resource for other slots. Record external I/O as intent only. */
     suspend fun fire(claim: TimerClaim, effect: suspend DbContext.() -> Unit): Boolean = fireWhen(claim, { true }, effect)
 
     /** Commit a bounded local effect, FIRED history and the next generation together. Never performs a retry. */
@@ -188,16 +189,19 @@ class DurableTimers internal constructor(
         validate(claim.owner.slot)
         timerWrite {
             if (!admitted()) return@timerWrite null
-            // The checkpoint callback may already have written local state. Reject by rollback.
-            if (!before() || owner(claim.owner.slot) != claim.owner) throw TimerClaimExpired()
-            val id = identity(claim.owner)
-            if (fetchAll("SELECT 1 FROM nd_timer WHERE $where FOR UPDATE", id).isEmpty()) throw TimerClaimExpired()
-            val original = fetchAll("""
-                SELECT due_ms,extract(epoch FROM lease_until)::text AS cutoff FROM nd_timer WHERE $where AND $liveClaim
-                  AND due_ms<=floor(extract(epoch FROM clock_timestamp())*1000)
-            """.trimIndent(), claimArgs(claim)).singleOrNull() ?: throw TimerClaimExpired()
-            val result = work(original.long("due_ms"))
-            if (!withinOriginalLease(original.string("cutoff"))) throw TimerClaimExpired()
+            val (result, cutoff) = TimerTransaction.admitted(db, this@DurableTimers,
+                authority ?: this@DurableTimers, claim.owner.slot) {
+                // The checkpoint callback may already have written local state. Reject by rollback.
+                if (!before() || owner(claim.owner.slot) != claim.owner) throw TimerClaimExpired()
+                val id = identity(claim.owner)
+                if (fetchAll("SELECT 1 FROM nd_timer WHERE $where FOR UPDATE", id).isEmpty()) throw TimerClaimExpired()
+                val original = fetchAll("""
+                    SELECT due_ms,extract(epoch FROM lease_until)::text AS cutoff FROM nd_timer WHERE $where AND $liveClaim
+                      AND due_ms<=floor(extract(epoch FROM clock_timestamp())*1000)
+                """.trimIndent(), claimArgs(claim)).singleOrNull() ?: throw TimerClaimExpired()
+                work(original.long("due_ms")) to original.string("cutoff")
+            }
+            if (!withinOriginalLease(cutoff)) throw TimerClaimExpired()
             result
         }
     } catch (_: TimerClaimExpired) {
@@ -228,18 +232,21 @@ class DurableTimers internal constructor(
     internal suspend fun lockExpectedOwner(expected: TimerOwner): Boolean {
         validate(expected.slot)
         val prepared = checkNotNull(currentCoroutineContext()[TimerTransaction])
-        return prepared.mutate(this, { owner(expected.slot) == expected }, { false })
+        return prepared.mutate(this, null, { owner(expected.slot) == expected }, { false })
     }
 
-    private suspend fun <R> ownerMutation(unavailable: () -> R, stale: (R) -> Boolean, work: suspend DbContext.() -> R): R {
+    private suspend fun <R> ownerMutation(slot: String, unavailable: () -> R, stale: (R) -> Boolean,
+        work: suspend DbContext.() -> R): R {
         val prepared = currentCoroutineContext()[TimerTransaction]
-        if (prepared != null) return prepared.mutate(this, work, stale)
+        if (prepared != null) return prepared.mutate(this, slot, work, stale)
         // A plain JOIN would acquire the migration gate after arbitrary application locks.
         check(!db.inTransaction()) { "Timer owner writes require db.transaction(timers) or a standalone call" }
         return try {
             timerWrite {
                 if (!admitted()) return@timerWrite unavailable()
-                work().also { if (stale(it)) throw TimerOwnerRejected() }
+                TimerTransaction.admitted(db, this@DurableTimers, authority ?: this@DurableTimers) {
+                    work().also { if (stale(it)) throw TimerOwnerRejected() }
+                }
             }
         } catch (_: TimerOwnerRejected) {
             unavailable()

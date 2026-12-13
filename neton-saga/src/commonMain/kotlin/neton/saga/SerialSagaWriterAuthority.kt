@@ -1,5 +1,6 @@
 package neton.saga
 
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonPrimitive
@@ -160,8 +161,45 @@ internal suspend fun DbContext.serialSagaDigest(text: String): String = fetchAll
 ).single().string("digest")
 
 internal suspend fun DbContext.serialSagaCommandScope(scope: SagaStartScope, kind: String, commandScope: String): String =
-    serialSagaDigest(JsonArray((listOf("neton-serial-saga-$kind-v1", commandScope,
-        scope.namespace, scope.tenant, scope.caller)).map(::JsonPrimitive)).toString())
+    serialSagaDigest(commandDomainInput(scope, kind, commandScope))
+
+internal fun commandDomainInput(scope: SagaStartScope, kind: String, commandScope: String): String =
+    JsonArray(listOf("neton-serial-saga-$kind-v1", commandScope,
+        scope.namespace, scope.tenant, scope.caller).map(::JsonPrimitive)).toString()
+
+@Serializable
+internal enum class SerialCommandKind { RECOVERY, CANCEL, ARCHIVE }
+
+internal suspend fun DbContext.hasCommandKind(): Boolean = fetchAll("""
+    SELECT EXISTS (SELECT FROM pg_attribute WHERE attrelid='ns_serial_saga_command_scope'::regclass
+        AND attname='command_kind' AND NOT attisdropped) AS typed
+""".trimIndent()).single().boolean("typed")
+
+internal suspend fun DbContext.registerSerialCommand(scope: SagaStartScope, hash: String, kind: SerialCommandKind,
+    typed: Boolean) {
+    val args = scope.serialArgs + ("hash" to hash)
+    if (!typed) {
+        execute("""
+            INSERT INTO ns_serial_saga_command_scope(namespace,tenant,caller_scope,command_scope)
+            VALUES (:ns,:tenant,:caller,:hash) ON CONFLICT (namespace,tenant,caller_scope,command_scope) DO NOTHING
+        """.trimIndent(), args)
+        return
+    }
+    // Do not rewrite or exclusively lock an already registered domain on every command.
+    execute("""
+        INSERT INTO ns_serial_saga_command_scope(namespace,tenant,caller_scope,command_scope,command_kind)
+        VALUES (:ns,:tenant,:caller,:hash,:kind) ON CONFLICT (namespace,tenant,caller_scope,command_scope) DO NOTHING
+    """.trimIndent(), args + ("kind" to kind.name))
+    val where = "namespace=:ns AND tenant=:tenant AND caller_scope=:caller AND command_scope=:hash"
+    val row = fetchAll("SELECT command_kind FROM ns_serial_saga_command_scope WHERE $where", args).singleOrNull()
+        ?: throw SerialSagaWriterFenced()
+    if (row.stringOrNull("command_kind") == null) {
+        execute("UPDATE ns_serial_saga_command_scope SET command_kind=:kind WHERE $where AND command_kind IS NULL",
+            args + ("kind" to kind.name))
+        if (fetchAll("SELECT command_kind FROM ns_serial_saga_command_scope WHERE $where", args)
+                .singleOrNull()?.stringOrNull("command_kind") != kind.name) throw SerialSagaWriterFenced()
+    } else if (row.string("command_kind") != kind.name) throw SerialSagaWriterFenced()
+}
 
 // Preserve the existing SagaStarts/DurableCommands transaction and authorization contracts.
 internal class SerialSagaWriterDb(
@@ -169,6 +207,7 @@ internal class SerialSagaWriterDb(
     private val scope: SagaStartScope,
     private val epoch: Long,
     private val commandScope: String? = null,
+    private val kind: SerialCommandKind? = null,
     private val receiptRead: Boolean = false,
     // Read-only receipts and archive commands need the binding, not a capacity reservation.
     private val runtime: SerialSagaCapacityDb? = db as? SerialSagaCapacityDb,
@@ -199,10 +238,7 @@ internal class SerialSagaWriterDb(
                 serialSagaPoolMatches(scope, plan.stringOrNull("capacity_pool")) != true)
                 throw SerialSagaWriterFenced()
         }
-        if (commandScope != null && installed) execute("""
-            INSERT INTO ns_serial_saga_command_scope(namespace,tenant,caller_scope,command_scope)
-            VALUES (:ns,:tenant,:caller,:command) ON CONFLICT (namespace,tenant,caller_scope,command_scope) DO NOTHING
-        """.trimIndent(), scope.serialArgs + ("command" to commandScope))
+        if (commandScope != null && installed) registerSerialCommand(scope, commandScope, checkNotNull(kind), hasCommandKind())
         val result = block()
         verifyBeforeCommit?.invoke(this, result as CommandReceipt?)
         result

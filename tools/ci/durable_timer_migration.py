@@ -446,6 +446,25 @@ def run(binary):
         expect(destination("SELECT generation,state FROM nd_timer WHERE slot='receipt-key' ORDER BY generation;"),
                "1|CANCELLED\n2|CANCELLED")
         verify_routed()
+        before = command_evidence(destination)
+
+        def unchanged_command():
+            expect(command_evidence(destination), before)
+            expect(destination("SELECT count(*) FROM nd_timer_owner WHERE slot='command-after-move';"), "0")
+            expect(destination("SELECT count(*) FROM nd_timer WHERE slot='command-after-move';"), "0")
+
+        owner_filter = "FROM nd_timer_owner WHERE scope='transfer' AND slot='receipt-key'"
+        expect(destination(f"SELECT count(*) {owner_filter};"), "1")
+        with _hold_fixture_lock(destination, f"SELECT pg_backend_pid() {owner_filter} FOR UPDATE;", "command owner"):
+            try:
+                destination('ALTER DATABASE :"DBNAME" SET lock_timeout=\'150ms\'; '
+                            'ALTER DATABASE :"DBNAME" SET statement_timeout=\'900ms\';')
+                step("command-blocked", timeout=4)
+                unchanged_command()
+            finally:
+                destination('ALTER DATABASE :"DBNAME" RESET lock_timeout; ALTER DATABASE :"DBNAME" RESET statement_timeout;')
+        step("command-rollback")
+        unchanged_command()
         step("command-without-ack")
         history = command_evidence(destination)
         step("command-after-restart")
@@ -457,6 +476,7 @@ def run(binary):
                 WHERE c.scope='transfer' AND c.actor='timer-operator' AND c.command_id='new'
                   AND t.slot='command-after-move';
             """), expected)
+        print("DC-42/54 timer JOIN PASS: firing slot fenced, caught command failure rolled back, same key replayed")
         print("Timer cutover PASS: interrupted import rolls back, same plan and owner resume, stale token and duplicate effect rejected")
         print("Timer authority PASS: original generation lookup after lost ack; no fallback on absent, mismatched, or busy authority;"
               " target-only writes; bounded schedule/freeze, tighter host limits preserved, and no lock upgrade")

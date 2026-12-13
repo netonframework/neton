@@ -201,6 +201,12 @@ def run(binary):
         key_wire = json.dumps(dict(key=invocation))
         command_path = "/outbox/authority-command/"
         observe = "/outbox/authority-observe"
+        proof_path = "/outbox/authority-result-proof"
+
+        def proof_for(name, **changes):
+            receipt = json.loads(wires[name][-1])["receipt"]
+            proof = dict(operationId=op.decode(), identity=receipt["identity"], receiptId=receipt["receiptId"])
+            return json.dumps(dict(proof, **changes))
         prior_registration = json.dumps(dict(key=invocation, retentionUntil=expiry + 600,
                                              targets=[dict(identity=id, acceptUntil=expiry) for id in identities.values()]))
         query_key = "routed-query"
@@ -213,6 +219,7 @@ def run(binary):
                                        for name, amount in (("audit", "13"), ("ledger", "7"))])
 
         def standby(port):
+            expect(request(port, proof_path, proof_for("audit"), auth), (503, b"UNKNOWN"))
             expect(request(port, observe, audit_wire, auth), (503, b"UNKNOWN"))
             expect(request(port, status_path, "", auth)[0], 503)
             expect(request(port, key_path, key_wire, auth), (503, b"UNKNOWN"))
@@ -239,6 +246,12 @@ def run(binary):
         for name, observation in zip(("audit", "ledger"), observations):
             expect(observation["terminal"], json.loads(wires[name][-1])["receipt"])
             wire = wires[name][-1]
+            expect(request(port, proof_path, proof_for(name), peer_auth[name])[0], 401)
+            other = "ledger" if name == "audit" else "audit"
+            expect(request(port, proof_path, proof_for(name, identity=identities[other]), auth), (503, b"UNKNOWN"))
+            code, proof = request(port, proof_path, proof_for(name), auth)
+            expect(code, 200)
+            expect(json.loads(proof), dict(protocolVersion=1, result=json.loads(wire)))
             expect(request(port, observe, wire, peer_auth[name])[0], 401)
             status, ack = request(port, observe, wire, auth)
             expect(status, 200)

@@ -29,7 +29,8 @@ def protect_commands(sql, *, legacy=False):
         sql(RECOVERY_GUARD.read_text())
 
 
-def migrate_recovery_history(stack, binary, token, send_uri, send_sql, sender, receipts, *, saturated=False):
+def migrate_recovery_history(stack, binary, token, send_uri, send_sql, sender, receipts, *, saturated=False,
+                             late=None):
     target_uri, target_sql = stack.enter_context(database("outbox_migration"))
     protect_commands(target_sql, legacy=not saturated)
     target_sql("UPDATE nd_outbox_writer SET resource_id='recovery-target',generation=2,writable=false;")
@@ -87,6 +88,8 @@ def migrate_recovery_history(stack, binary, token, send_uri, send_sql, sender, r
         config = {"RESOURCE": resource}
         if peer is not None and uri == target_uri:
             config.update(AUTHORITY_PLAN=json.dumps(plan), AUTHORITY_VERSION=str(512 if saturated else 2))
+            if late:
+                config["OUTBOX_LOOKUP"] = f"http://127.0.0.1:{late[0]}/outbox/lookup"
         if peer is not None:
             config["PEER"] = f"http://127.0.0.1:{peer}"
         return start(stack, binary, "migration", uri, token, cutover=config)
@@ -218,6 +221,10 @@ def migrate_recovery_history(stack, binary, token, send_uri, send_sql, sender, r
         return request(importer, "/outbox/authority-replay", body, token)
 
     expect(replay(receipts[0][0]), (503, b"UNKNOWN"))
+    if late:
+        path = "/outbox/authority-reconcile/handoff"
+        operation = json.loads(receipts[0][0])["operationId"]
+        expect(request(importer, path, operation, token), (503, b"UNKNOWN"))
     expect(routed(receipts[0][0]), (503, b"UNKNOWN"))
     # Simulate a damaged archive independently of the online write guard.
     def drift(sign):
@@ -234,6 +241,17 @@ def migrate_recovery_history(stack, binary, token, send_uri, send_sql, sender, r
     expect(target_sql("SELECT writable FROM nd_outbox_writer;"), "f")
     drift("-")
     expect(cutover(importer, "activate-outbox", control)[0], 200)
+    if late:
+        _, blind = launch(target_uri, plan["targetResource"], 1)
+        expect(request(blind, path, operation, token), (503, b"UNKNOWN"))
+        snapshot = "SELECT delivery_state,attempts,receipt_id IS NULL FROM nd_outbox;"
+        expect(target_sql(snapshot), "READY|3|t")
+        expect(request(importer, path, operation, token), (200, b"APPLIED"))
+        expect(request(importer, path, operation, token), (200, b"ALREADY_APPLIED"))
+        expect(target_sql("SELECT receipt_id,evidence_applied,lease_token IS NULL FROM nd_outbox;"),
+               f"{late[1]}|t|t")
+        expect(send_sql(snapshot), "READY|3|t")
+        print("DC-39 handoff authority PASS: late receipt after manual recovery settles only the activated target")
     for command, original in receipts:
         expect(routed(command), (200, original))
         expect(replay(command), (200, original))
@@ -293,7 +311,7 @@ def migrate_recovery_history(stack, binary, token, send_uri, send_sql, sender, r
         print("DC-39 routed recovery PASS: original and new decisions on the active writer only")
 
 
-def run_case(binary, manual_first):
+def run_case(binary, manual_first, late=False):
     with ExitStack() as stack:
         send_uri, send_sql = stack.enter_context(database("outbox_migration" if manual_first else "outbox"))
         protect_commands(send_sql)
@@ -318,6 +336,9 @@ def run_case(binary, manual_first):
                 if status == 200 and mode == "hold":
                     received.set()
                     expect(resume.wait(8), True)
+                    if late:
+                        self.close_connection = True
+                        return
                 elif status == 200 and mode != "normal":
                     mismatched = json.loads(reply)
                     if mode == "identity":
@@ -441,7 +462,7 @@ def run_case(binary, manual_first):
             admin, admin_port = start(stack, binary, "outbox", send_uri, token, outbox_drain=True,
                                       outbox_binding=binding)
             mode = "hold"
-            pending = pool.submit(reconcile, "APPLIED")
+            pending = pool.submit(reconcile, "UNKNOWN" if late else "APPLIED")
             try:
                 expect(received.wait(8), True)
                 with unread_post(admin_port, "/outbox/recover", command, token):
@@ -478,6 +499,16 @@ def run_case(binary, manual_first):
                 resume.set()
             pending.result(timeout=8)
             mode = "normal"
+            if late:
+                expect(request(sender, "/outbox/freeze", "", token), (200, b"true"))
+                verify_recovery(send_sql)
+                migrate_recovery_history(stack, binary, token, send_uri, send_sql, sender,
+                                         [(command, applied), (missing, conflict)],
+                                         late=(peer.server_port, receipt["receiptId"]))
+                expect(len(traces), 5)
+                expect(len(set(traces)), 1)
+                expect(recv_sql("SELECT balance,applies FROM ledger;"), "7|1")
+                return
         else:
             delayed = json.dumps(dict(json.loads(command), hold=True))
             pending = pool.submit(request, sender, "/outbox/recover", delayed, token)
@@ -919,6 +950,7 @@ def run(binary):
     expiry_between_claim_and_send(binary)
     ack_waits_past_acceptance_deadline(binary)
     run_case(binary, manual_first=True)
+    run_case(binary, manual_first=True, late=True)
     run_case(binary, manual_first=False)
     expired_delivery_window(binary)
     independent_recovery_capacity(binary)

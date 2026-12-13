@@ -138,6 +138,16 @@ before it opens. Live source leases must drain; old lease timestamps are removed
 on activation, without changing attempts, ordinary due times or invocation identities.
 The move admits up to 4,096 records and 2 MB per scope.
 
+Install Saga V023 on the target before the source. It adds an immutable action
+kind to the existing command-domain registry; it does not change command keys
+or persist cleartext domain names. A typed source refuses to start draining
+against an untyped reservation. Upgrade the standby and retry the same plan.
+For V013-V022 history, include all previously used names in
+`legacyCommandScopes` before pinning the plan. The old hashes alone cannot
+identify recovery commands. An unclassified applied command blocks transfer
+instead of silently dropping its evidence. After activation, a missing recovery
+record makes the corresponding audit unavailable, even by receipt UUID.
+
 For same-database business effects, pass the same sorted `businessTables`
 list to `SerialSagaRuntime`, `SerialSagaAuthorityRead`, both
 `SerialSagaMigration` instances and the plan. Configure identifiers locally,

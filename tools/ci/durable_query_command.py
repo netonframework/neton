@@ -301,7 +301,7 @@ def cutover_single_plan(stack, binary, source, target, src, target_sql, origin, 
 
 
 def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=False, interrupt=None, restore=False,
-                    accept_cutoff=False, retention_cutoff=False, integrity=False, claim_fault=False):
+                    accept_cutoff=False, retention_cutoff=False, integrity=False, claim_fault=False, routed=False):
     with ExitStack() as stack:
         sender_db, src = stack.enter_context(database("outbox_migration" if migrate else "outbox"))
         receiver_db, dst = stack.enter_context(database("receiver"))
@@ -324,6 +324,7 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
         mismatch, allow_terminal = threading.Event(), threading.Event()
         held_terminal, release_terminal = threading.Event(), threading.Event()
         terminal_reply_attempted = threading.Event()
+        proof_checks = []
         wires, receipts, lookups = [], [], []
         observed = []
 
@@ -339,6 +340,19 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
 
             def do_POST(self):
                 held = False
+                if routed and self.path == "/migration/cutover/retirement":
+                    expect(self.headers["Authorization"], f"Bearer {send_token}")
+                    raw = self.rfile.read(int(self.headers["Content-Length"]))
+                    if proof_checks:
+                        status, payload = 503, b"UNKNOWN"
+                    else:
+                        status, payload = request(retirement_port, self.path, raw, send_token)
+                    proof_checks.append(status)
+                    self.send_response(status)
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    return
                 expect(self.headers["Authorization"], f"Bearer {receive_token}")
                 expect(self.headers["traceparent"], None)  # Local correlation does not opt into propagation.
                 raw = self.rfile.read(int(self.headers["Content-Length"]))
@@ -887,7 +901,43 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
             expect(src("SELECT query_dispatch->>'state',query_dispatch->>'receiptId',query_dispatch->>'token' IS NULL "
                        "FROM nd_result_target;"), f"HANDED_OFF|{receipts[0]}|t")
             release_terminal.set()
-            cutover_single_plan(stack, binary, sender_db, target_uri, src, target_sql, source_port, send_token, target_binding)
+            authority = cutover_single_plan(stack, binary, sender_db, target_uri, src, target_sql, source_port,
+                                            send_token, target_binding)
+            if routed:
+                config = dict(authority, QUERY_LOOKUP=f"http://127.0.0.1:{receiver_port}/command/query",
+                              QUERY_TOKEN=receive_token)
+                path = "/outbox/authority-reconcile/query"
+                body = json.dumps(dict(operationId=operation.decode(), command=command))
+                _, blind = start(stack, binary, "migration", target_uri, send_token,
+                                 cutover=dict(config, PEER="http://127.0.0.1:1"))
+                expect(request(blind, path, body, send_token), (503, b"UNKNOWN"))
+                retirement_port = int(authority["PEER"].rsplit(":", 1)[1])
+                proxy = f"http://127.0.0.1:{relay.server_port}"
+                _, lost = start(stack, binary, "migration", target_uri, send_token,
+                                cutover=dict(config, PEER=proxy, QUERY_LOOKUP=proxy + "/command/query"))
+                before = len(lookups)
+                expect(request(lost, path, body, send_token), (503, b"UNKNOWN"))
+                expect(proof_checks, [200, 503])
+                expect(len(lookups), before + 1)
+                expect(json.loads(lookups[-1]), command)
+                expect(target_sql("SELECT count(*) FROM nd_remote_result;"), "0")
+                process, port = start(stack, binary, "migration", target_uri, send_token, cutover=config)
+                expect(request(port, path, body, receive_token)[0], 401)
+                wrong = dict(command, acceptUntil=deadline-1)
+                expect(request(port, path, json.dumps(dict(operationId=operation.decode(), command=wrong)),
+                               send_token), (409, b"CONFLICT"))
+                expect(target_sql("SELECT count(*) FROM nd_remote_result;"), "0")
+                expect(request(port, path, body, send_token), (200, b"APPLIED"))
+                stop(process)
+                _, port = start(stack, binary, "migration", target_uri, send_token, cutover=config)
+                expect(request(port, path, body, send_token), (200, b"ALREADY_APPLIED"))
+                expect(target_sql("SELECT receipt_id,state,result FROM nd_remote_result;"),
+                       f"{receipts[0]}|SUCCEEDED|credited:7")
+                expect(src("SELECT count(*) FROM nd_remote_result;"), "0")
+                expect(wires, [wires[0], wires[0]])
+                expect(dst("SELECT balance,applies FROM ledger;"), "7|1")
+                print("DC-29/DC-39 QUERY authority PASS: original Inbox receipt settled once after migration")
+                return
             boot_sender(target_uri, target_binding)
         authoritative = target_sql if migrate else src
         wait_for(lambda: authoritative("SELECT receipt_id::text,state FROM nd_remote_result;"),
@@ -938,6 +988,7 @@ if __name__ == "__main__":
     verify_dispatch(executable)
     verify_dispatch(executable, claim_fault=True)
     verify_dispatch(executable, migrate=True)
+    verify_dispatch(executable, migrate=True, routed=True)
     verify_dispatch(executable, settle_wait=True)
     verify_dispatch(executable, settle_wait="after-update")
     verify_dispatch(executable, settle_wait="changed-receipt")

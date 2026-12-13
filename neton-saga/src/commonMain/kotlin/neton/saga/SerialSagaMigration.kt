@@ -58,7 +58,10 @@ data class SerialSagaMigrationPlan(
 }
 
 @Serializable
-data class SerialSagaReservation(val plan: SerialSagaMigrationPlan, val retentionEnabled: Boolean)
+data class SerialSagaReservation(val plan: SerialSagaMigrationPlan, val retentionEnabled: Boolean,
+    val typedCommands: Boolean = false) {
+    constructor(plan: SerialSagaMigrationPlan, retentionEnabled: Boolean) : this(plan, retentionEnabled, false)
+}
 
 @Serializable
 data class SerialSagaRetirement(
@@ -85,7 +88,9 @@ data class SerialSagaActivation(
  * writers). Source and target lookups are trusted control-channel calls, not supplied proofs from
  * clients. Keep the original plan and the retired source available until activation commits.
  * Install V014 on both databases or neither before preparing the move; do not change that profile
- * during cutover. A freeze attempt publishes a fixed drain deadline and stops new claims before
+ * during cutover. Install V023 on targets before sources. On V013-V022 include all historical
+ * management domains in legacyCommandScopes; untyped decisions cannot be inferred from a UUID.
+ * A freeze attempt publishes a fixed drain deadline and stops new claims before
  * waiting for admitted work. Retries never reopen the source or move that deadline.
  *
  * Source rows remain as historical reads, not routing authority. In-flight sends cannot be revoked;
@@ -162,6 +167,7 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
         return maintenance(plan, plan.source) {
             readRetirement(plan)?.let { return@maintenance it }
             if (pinnedRetention(plan) != reservation.retentionEnabled || hasNonSerialStarts(plan)) return@maintenance null
+            if (!reservation.typedCommands && hasCommandKind()) return@maintenance null
             if (phase(plan, "SOURCE")) check(execute("""
                 UPDATE ns_serial_saga_cutover SET phase='DRAINING',drain_deadline=clock_timestamp()+interval '60 seconds'
                 WHERE $SERIAL_SCOPE AND phase='SOURCE'
@@ -341,7 +347,7 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
         if (row.string("plan") != canonical(plan) || row.long("writer_epoch") != endpoint.epoch ||
             row.string("phase") != "STANDBY") return null
         val enabled = row.boolean("retention_enabled")
-        return SerialSagaReservation(plan, enabled).takeIf {
+        return SerialSagaReservation(plan, enabled, hasCommandKind()).takeIf {
             enabled == retentionInstalled() && plan.businessTables == registered && businessReady(plan)
         }
     }
@@ -425,9 +431,10 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
     private suspend fun DbContext.emptyTarget(plan: SerialSagaMigrationPlan): Boolean {
         if (hasRows("SELECT 1 FROM ns_saga_start WHERE $SERIAL_SCOPE", plan) ||
             hasRows("SELECT 1 FROM ns_serial_saga_command_scope WHERE $SERIAL_SCOPE", plan)) return false
-        return legacyScopes(plan).none { hash ->
-            fetchAll("SELECT 1 FROM nd_management_command WHERE scope=:hash LIMIT 1", mapOf("hash" to hash)).isNotEmpty()
-        }
+        return fetchAll("""
+            SELECT 1 FROM nd_management_command
+            WHERE scope IN (SELECT jsonb_object_keys(CAST(CAST(:domains AS text) AS jsonb))) LIMIT 1
+        """.trimIndent(), mapOf("domains" to Json.encodeToString(legacyKinds(plan)))).isEmpty()
     }
 
     private suspend fun DbContext.hasNonSerialStarts(plan: SerialSagaMigrationPlan) = hasRows("""
@@ -468,16 +475,17 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
     private suspend fun DbContext.hasRows(sql: String, plan: SerialSagaMigrationPlan) =
         fetchAll("$sql LIMIT 1", plan.scope.serialArgs).isNotEmpty()
 
-    private suspend fun DbContext.legacyScopes(plan: SerialSagaMigrationPlan): List<String> =
-        plan.legacyCommandScopes.flatMap { name ->
-            listOf(serialSagaCommandScope(plan.scope, "cancel", name), serialSagaCommandScope(plan.scope, "recovery", name))
-        } + serialSagaArchiveScope(plan.scope)
-
     private suspend fun DbContext.registerLegacyScopes(plan: SerialSagaMigrationPlan) {
-        for (hash in legacyScopes(plan)) execute("""
-            INSERT INTO ns_serial_saga_command_scope(namespace,tenant,caller_scope,command_scope)
-            VALUES(:ns,:tenant,:caller,:hash) ON CONFLICT (namespace,tenant,caller_scope,command_scope) DO NOTHING
-        """.trimIndent(), plan.scope.serialArgs + ("hash" to hash))
+        val typed = hasCommandKind()
+        val columns = if (typed) ",command_kind" else ""
+        val values = if (typed) ",value" else ""
+        val conflict = if (typed) "DO UPDATE SET command_kind=EXCLUDED.command_kind WHERE ns_serial_saga_command_scope.command_kind IS NULL"
+            else "DO NOTHING"
+        execute("""
+            INSERT INTO ns_serial_saga_command_scope(namespace,tenant,caller_scope,command_scope$columns)
+            SELECT :ns,:tenant,:caller,key$values FROM jsonb_each_text(CAST(CAST(:domains AS text) AS jsonb))
+            ON CONFLICT (namespace,tenant,caller_scope,command_scope) $conflict
+        """.trimIndent(), plan.scope.serialArgs + ("domains" to Json.encodeToString(legacyKinds(plan))))
     }
 
     private suspend fun DbContext.completeManagement(plan: SerialSagaMigrationPlan): Boolean {
@@ -489,16 +497,25 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
             WHERE NOT EXISTS (SELECT 1 FROM ($commands) c WHERE c.receipt_id=e.receipt_id AND c.outcome='APPLIED')
         """.trimIndent(), plan)) return false
 
-        val domains = plan.legacyCommandScopes.map { serialSagaCommandScope(plan.scope, "recovery", it) }
+        val domains = legacyKinds(plan)
         val rows = fetchAll("""
-            SELECT c.command_id,c.outcome,c.digest,$RECOVERY_COLUMNS
+            SELECT c.command_id,c.outcome,c.digest,c.scope,to_jsonb(m)->>'command_kind' AS kind,$RECOVERY_COLUMNS
             FROM ($commands) c $RECOVERY_JOINS
-            WHERE e.receipt_id IS NOT NULL OR (c.outcome='APPLIED' AND
-                c.scope IN (SELECT jsonb_array_elements_text(CAST(CAST(:domains AS text) AS jsonb))))
-        """.trimIndent(), plan.scope.serialArgs + ("domains" to Json.encodeToString(domains)))
-        if (rows.isEmpty()) return true
+            JOIN ($registry) m ON m.command_scope=c.scope
+            WHERE e.receipt_id IS NOT NULL OR c.outcome='APPLIED'
+        """.trimIndent(), plan.scope.serialArgs)
         // Reconstruct the original Kotlin wire format, not a reordered jsonb representation.
-        val requests = rows.map { listOf(it.string("digest"), it.recoveryRequest()) }
+        val requests = rows.mapNotNull { row ->
+            val declared = domains[row.string("scope")]?.name
+            val kind = row.stringOrNull("kind") ?: declared ?: return false
+            if (declared != null && declared != kind) return false
+            if (kind == SerialCommandKind.RECOVERY.name) listOf(row.string("digest"), row.recoveryRequest())
+            else {
+                if (row.stringOrNull("evidence_id") != null) return false
+                null
+            }
+        }
+        if (requests.isEmpty()) return true
         return fetchAll("""
             SELECT 1 FROM jsonb_array_elements(CAST(CAST(:requests AS text) AS jsonb)) AS r(pair)
             WHERE (pair->>0) <> encode(sha256(convert_to(pair->>1,'UTF8')),'hex') LIMIT 1
@@ -548,7 +565,8 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
                     CASE WHEN to_jsonb(r)->>'drain_result_json' IS NULL
                     THEN to_jsonb(r)-'drain_result_json' ELSE to_jsonb(r) END
                 """.trimIndent()),
-            Part("commandScopes", "ns_serial_saga_command_scope", registry, "r.command_scope COLLATE \"C\""),
+            Part("commandScopes", "ns_serial_saga_command_scope", registry, "r.command_scope COLLATE \"C\"",
+                "jsonb_strip_nulls(to_jsonb(r))"),
             Part("commands", "nd_management_command", commands, "r.receipt_id"),
             Part("audit", "nd_management_audit", "SELECT a.* FROM nd_management_audit a JOIN ($commands) c USING (receipt_id)", "r.receipt_id"),
             Part("evidence", "ns_serial_saga_recovery_evidence",
@@ -577,6 +595,23 @@ internal fun validateBusinessTables(names: List<String>) {
         name.matches(Regex("[a-z][a-z0-9_]{0,62}")) &&
             !name.startsWith("ns_") && !name.startsWith("nd_") && !name.startsWith("pg_")
     })
+}
+
+// Hash the exact same Kotlin inputs as live commands, without one database call per legacy name.
+internal suspend fun DbContext.legacyKinds(plan: SerialSagaMigrationPlan): Map<String, SerialCommandKind> {
+    val archive = serialSagaArchiveScope(plan.scope) to SerialCommandKind.ARCHIVE
+    if (plan.legacyCommandScopes.isEmpty()) return mapOf(archive)
+    val inputs = buildMap {
+        for (name in plan.legacyCommandScopes) {
+            put(commandDomainInput(plan.scope, "cancel", name), SerialCommandKind.CANCEL)
+            put(commandDomainInput(plan.scope, "recovery", name), SerialCommandKind.RECOVERY)
+        }
+    }
+    val rows = fetchAll("""
+        SELECT encode(sha256(convert_to(key,'UTF8')),'hex') AS hash,value AS kind
+        FROM jsonb_each_text(CAST(CAST(:inputs AS text) AS jsonb))
+    """.trimIndent(), mapOf("inputs" to Json.encodeToString(inputs)))
+    return rows.associate { it.string("hash") to SerialCommandKind.valueOf(it.string("kind")) } + archive
 }
 
 private data class Part(val key: String, val table: String, val rows: String, val order: String,

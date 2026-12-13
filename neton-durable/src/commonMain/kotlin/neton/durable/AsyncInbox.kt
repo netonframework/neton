@@ -73,7 +73,9 @@ class AsyncInbox private constructor(private val db: DbContext, private val scop
     }
 
     private val where = "namespace=:ns AND tenant=:tenant AND source_id=:src AND target_id=:dst"
-    private val bindingColumns = if (reservedSink != null) ",result_operation_id,result_send_until" else ""
+    // A replacement worker may not have the original sink. Older schemas lack V044 columns.
+    private val bindingColumns = if (reservedSink != null) ",result_operation_id,result_send_until"
+        else ",to_jsonb(nd_async_inbox)->>'result_operation_id',to_jsonb(nd_async_inbox)->>'result_send_until'"
     private val inputDigest = """encode(sha256(convert_to(jsonb_build_array(
         message_id,invocation_id,digest,accept_until,payload$effectColumns$bindingColumns)::text,'UTF8')),'hex')"""
     private val original = "$where AND canonical_message_id IS NULL AND receipt_id=CAST(:rid AS uuid) AND $inputDigest=:input"
@@ -198,12 +200,20 @@ class AsyncInbox private constructor(private val db: DbContext, private val scop
 
     // A successful UPDATE count alone cannot establish what the terminal sink and business effect committed.
     private suspend fun DbContext.verifyTerminal(input: Row, result: String?, rejection: String?) {
-        check(fetchAll("""
-            SELECT 1 FROM nd_async_inbox WHERE $original AND owner_token IS NULL AND owner_until IS NULL
+        val terminal = fetchAll("""
+            SELECT to_jsonb(nd_async_inbox)->>'result_operation_id' AS operation
+            FROM nd_async_inbox WHERE $original AND owner_token IS NULL AND owner_until IS NULL
               AND result IS NOT DISTINCT FROM CAST(:result AS text)
               AND rejection IS NOT DISTINCT FROM CAST(:rejection AS text)
         """.trimIndent(), scope.params() + mapOf("rid" to input.string("rid"), "input" to input.string("input_digest"),
-            "result" to result, "rejection" to rejection)).size == 1) { "Inbox terminal decision changed" }
+            "result" to result, "rejection" to rejection)).singleOrNull() ?: error("Inbox terminal decision changed")
+        val bound = terminal.stringOrNull("operation") != null
+        verifyInboxResult(scope, bound)
+        if (bound && fetchAll("""
+            SELECT 1 FROM nd_async_inbox i JOIN nd_async_result_outbox q USING (receipt_id)
+            WHERE i.receipt_id=CAST(:rid AS uuid) AND q.send_until=i.result_send_until
+              AND q.wire::jsonb->>'operationId'=i.result_operation_id::text
+        """.trimIndent(), mapOf("rid" to input.string("rid"))).size != 1) throw ResultOutboxUnavailable()
     }
 
     /** The row lock is the claim. Only bounded local transactional effects are allowed; do not perform network I/O here. */

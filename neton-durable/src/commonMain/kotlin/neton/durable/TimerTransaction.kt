@@ -48,6 +48,7 @@ internal class TimerTransaction(
     private val binding: Any,
     private val identity: Any,
     private val timers: DurableTimers,
+    private val settlingSlot: String?,
 ) : AbstractCoroutineContextElement(Key) {
     private val capability = EnlistedTimers(this)
     private var owner: Job? = null
@@ -66,10 +67,13 @@ internal class TimerTransaction(
         return rollbackOnFailure { block(timers) }
     }
 
-    suspend fun <R> mutate(resource: DurableTimers, block: suspend DbContext.() -> R, stale: (R) -> Boolean): R {
+    suspend fun <R> mutate(resource: DurableTimers, slot: String?, block: suspend DbContext.() -> R, stale: (R) -> Boolean): R {
         requireOwner()
         check(resource === timers) { "Cannot use another timer resource in a prepared transaction" }
-        return rollbackOnFailure { block(db).also { if (stale(it)) throw TimerOwnerChanged() } }
+        return rollbackOnFailure {
+            check(slot == null || slot != settlingSlot) { "Only lease settlement may change the firing timer" }
+            block(db).also { if (stale(it)) throw TimerOwnerChanged() }
+        }
     }
 
     private inline fun <R> rollbackOnFailure(block: () -> R): R = try {
@@ -95,22 +99,25 @@ internal class TimerTransaction(
                 db.transaction {
                     check(this === db)
                     execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-                    enlist(db, binding, timers, block)
+                    timers.prepareOwnerWrites()
+                    admitted(db, timers, binding, block = block)
                 }
             }
         }
 
         /** For a command's first decision, after reserving its key but before it takes business locks. */
         suspend fun <R> enlistCommand(context: DbContext, timers: DurableTimers,
-            block: suspend DbContext.(EnlistedTimers) -> R): R =
-            enlist(context, timers, timers, block)
+            block: suspend DbContext.(EnlistedTimers) -> R): R {
+            timers.prepareOwnerWrites()
+            return admitted(context, timers, timers, block = block)
+        }
 
-        private suspend fun <R> enlist(db: DbContext, binding: Any, timers: DurableTimers,
+        /** The caller already holds the timer fence in this transaction. Never resolve remote evidence here. */
+        suspend fun <R> admitted(db: DbContext, timers: DurableTimers, binding: Any, settlingSlot: String? = null,
             block: suspend DbContext.(EnlistedTimers) -> R): R {
             check(db === timers.database && currentCoroutineContext()[Key] == null)
             val active = checkNotNull(db.transactionIdentity())
-            timers.prepareOwnerWrites()
-            val scope = TimerTransaction(db, binding, active, timers)
+            val scope = TimerTransaction(db, binding, active, timers, settlingSlot)
             return withContext(scope) {
                 scope.owner = checkNotNull(currentCoroutineContext()[Job])
                 try {

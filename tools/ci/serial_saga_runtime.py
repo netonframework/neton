@@ -24,7 +24,7 @@ from saga_forward_cutover import kill, unread_post
 from saga_recovery_capacity import process_log
 
 
-def install(sql):
+def install(sql, typed_commands=False):
     for migration in ("V011__serial_saga_runtime.sql", "V012__serial_saga_evidence_recovery.sql",
                       "V013__serial_saga_migration.sql", "V014__serial_saga_retention.sql",
                       "V015__serial_saga_capacity.sql", "V016__serial_saga_result_conflict.sql",
@@ -32,6 +32,8 @@ def install(sql):
                       "V019__serial_saga_timer_dependency_evidence.sql", "V020__serial_saga_drain_result.sql",
                       "V021__serial_saga_scope_capacity.sql"):
         sql((ROOT / "neton-saga/sql/postgresql" / migration).read_text())
+    if typed_commands:
+        sql((ROOT / "neton-saga/sql/postgresql/V023__serial_saga_command_kind.sql").read_text())
 
 
 def verify_restore_seals(sql):
@@ -121,7 +123,8 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
         late_drain=None, version_rollout=False, compensation_query_reserve=False, dependency_group=None,
         first_dependency_status=409, settlement_lock=None, sustained=False, pool_race=False, nested_trace=False,
         terminal_wait=False, next_hop=False, prepare_successor=None, worker_fencing=False, enlisted_start=False,
-        business_start=False, transition_integrity=False, retry_integrity=False):
+        business_start=False, transition_integrity=False, retry_integrity=False, dynamic_commands=False):
+    assert not dynamic_commands or manual
     assert not business_start or (migrate and (dependencies or next_hop))
     assert not terminal_wait or migrate
     assert not next_hop or migrate
@@ -140,7 +143,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
         token = secrets.token_hex(32)
         operator = secrets.token_hex(32)
         uri, coordinator = stack.enter_context(database("coordinator"))
-        install(coordinator)
+        install(coordinator, dynamic_commands)
         ports = {}
         source_endpoint = {"resource": "source", "incarnation": "source-db", "epoch": 0}
         target_endpoint = {"resource": "target", "incarnation": "target-db", "epoch": 1}
@@ -2650,7 +2653,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
         elif manual:
             plan = json.dumps(dict(migrationId="move-archived", source=source_endpoint, target=target_endpoint,
                                    scope=dict(namespace="serial-fixture", tenant="local", caller="checkout"),
-                                   legacyCommandScopes=["checkout"], capacityPool="serial-fixture"))
+                                   legacyCommandScopes=[] if dynamic_commands else ["checkout"], capacityPool="serial-fixture"))
             audit_sql = """
                 SELECT c.command_id,c.receipt_id,c.digest,c.outcome,a.outcome
                 FROM nd_management_command c JOIN nd_management_audit a USING(receipt_id)
@@ -2667,6 +2670,21 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             standby, destination = boot(target_uri, target_endpoint)
             expect(call("move-prepare", plan, operator), (200, b"PREPARED"))
             expect(request(destination, "/serial/move-reserve", plan, operator), (200, b"RESERVED"))
+            if dynamic_commands:
+                kinds = """SELECT string_agg(command_kind,',' ORDER BY command_kind)
+                           FROM ns_serial_saga_command_scope;"""
+                expect(coordinator(kinds), "ARCHIVE,RECOVERY")
+                expect(call("move-freeze", plan, operator), (409, b"FENCED"))
+                expect(coordinator("SELECT phase,drain_deadline IS NULL FROM ns_serial_saga_cutover;"), "SOURCE|t")
+                target((ROOT / "neton-saga/sql/postgresql/V023__serial_saga_command_kind.sql").read_text())
+                expect(request(destination, "/serial/move-reserve", plan, operator), (200, b"RESERVED"))
+                coordinator("""
+                    CREATE TABLE saved_proof AS SELECT * FROM ns_serial_saga_recovery_evidence;
+                    DELETE FROM ns_serial_saga_recovery_evidence;
+                """)
+                expect(call("move-freeze", plan, operator), (503, b"UNKNOWN"))
+                expect(coordinator("SELECT phase,receipt_id IS NULL FROM ns_serial_saga_cutover;"), "SOURCE|t")
+                coordinator("INSERT INTO ns_serial_saga_recovery_evidence SELECT * FROM saved_proof; DROP TABLE saved_proof;")
             coordinator("UPDATE ns_serial_saga_recovery_evidence SET expected_revision=expected_revision+1;")
             expect(call("move-freeze", plan, operator), (503, b"UNKNOWN"))
             expect(coordinator("SELECT phase,receipt_id IS NULL FROM ns_serial_saga_cutover;"), "SOURCE|t")
@@ -2709,6 +2727,8 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 expect(call("management-audit", lookup, operator), (200, f"{identity}|{command_id}|APPLIED".encode()))
                 expect(call("management-audit", by_key, operator), (200, f"{identity}|{command_id}|APPLIED".encode()))
             expect(target("SELECT receipt_id,evidence_id FROM ns_serial_saga_recovery_evidence;"), f"{receipt}|proof-01")
+            if dynamic_commands:
+                expect(target(kinds), coordinator(kinds))
             for store in (target, coordinator):
                 expect((store(audit_sql), store(archived_sql)), before)
             restored_uri, restored = stack.enter_context(database("coordinator"))
@@ -2761,6 +2781,8 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             """, receipt=receipt, revision=str(command["expectedRevision"]))
             expect(call("recover-status", wire, operator), (200, body))
             print("DC-31/DC-39 recovery proof PASS: substitution rolls back; damaged migration and audit fail closed")
+            if dynamic_commands:
+                print("DC-39 dynamic command domains PASS: no declared names, missing evidence blocks freeze and UUID lookup")
             target("""DELETE FROM nd_management_audit WHERE receipt_id=:'receipt';""", receipt=receipt)
             expect(call("recover-status", wire, operator), (503, b"UNKNOWN"))
             expect(call("management-audit", recovery_key, operator), (503, b"UNKNOWN"))
@@ -2782,10 +2804,12 @@ def native(binary):
         uri, source = stack.enter_context(database("coordinator", fixed_name="neton_serial_saga_test"))
         _, target = stack.enter_context(database("coordinator", fixed_name="neton_serial_saga_test_target"))
         for sql in (source, target):
-            install(sql)
+            install(sql, typed_commands=True)
         result = subprocess.run([str(binary), "--ktest_filter=*SerialSaga*", "--ktest_logger=GTEST"],
                                 env=dict(os.environ, NETON_SERIAL_SAGA_TEST_DB=uri), capture_output=True, text=True)
         print(result.stdout, end="")
+        if result.returncode:
+            print(result.stderr, file=sys.stderr, end="")
         result.check_returncode()
         expect("[  PASSED  ] 15 tests." in result.stdout.splitlines(), True)
 
@@ -2807,6 +2831,7 @@ if __name__ == "__main__":
     binary = args.binary.resolve(strict=True)
     if args.recovery_proof_only:
         run(binary, manual=True)
+        run(binary, manual=True, dynamic_commands=True)
         raise SystemExit(0)
     if args.transition_integrity_only:
         run(binary, transition_integrity=True)
@@ -2842,6 +2867,7 @@ if __name__ == "__main__":
     run(binary, transition_integrity=True)
     run(binary, version_rollout=True)
     run(binary, manual=True)
+    run(binary, manual=True, dynamic_commands=True)
     run(binary, migrate=True, terminal_wait=True)
     run(binary, migrate=True, next_hop=True)
     run(binary, migrate=True, next_hop=True, business_start=True)

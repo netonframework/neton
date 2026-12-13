@@ -85,10 +85,19 @@ internal suspend fun verifyTimerMigration(source: DbContext, target: DbContext) 
             check(!to.reserve(wrongMove))
             check(targetTimers.claim(30_000) == null)
             checkNotNull(sourceTimers.schedule(sourceTimers.recreate("finished"), 0))
-            check(sourceTimers.fire(checkNotNull(sourceTimers.claim(30_000))) {})
-            checkNotNull(sourceTimers.schedule(sourceTimers.recreate("draining"), 0))
+            val finished = checkNotNull(sourceTimers.claim(30_000))
+            var future: TimerOwner? = null
+            check(sourceTimers.fireWhen(finished, {
+                future = transaction(sourceTimers) { it.recreate("future") }
+                true
+            }) {
+                transaction(sourceTimers) { it.schedule(checkNotNull(future), Long.MAX_VALUE) }
+            })
+            val draining = sourceTimers.recreate("draining") {
+                transaction(sourceTimers) { check(it.matchesOwner(finished.owner)) }
+            }
+            checkNotNull(sourceTimers.schedule(draining, 0))
             checkNotNull(sourceTimers.schedule(sourceTimers.recreate("pending"), 0))
-            checkNotNull(sourceTimers.schedule(sourceTimers.recreate("future"), Long.MAX_VALUE))
             check(sourceTimers.claim(60_000)?.owner?.slot == "draining")
             check(sourceTimers.claim(60_000)?.owner?.slot == "pending")
             val key = checkNotNull(sourceTimers.schedule(sourceTimers.recreate("receipt-key"), Long.MAX_VALUE))
@@ -201,10 +210,40 @@ internal suspend fun verifyTimerMigration(source: DbContext, target: DbContext) 
             check(sourceTimers.claim(30_000) == null)
         }
         "busy" -> assertClosed(routed, claimFromEnv("pending").owner)
-        "command-without-ack" -> {
-            routed.executeCommand("timer-operator", "new", "d".repeat(64), { true }) {
-                it.schedule(it.recreate("command-after-move"), Long.MAX_VALUE)
-                CommandDecision.APPLIED
+        "command-blocked", "command-rollback", "command-without-ack" -> {
+            val stage = getEnv("DC03_TIMER_STEP")
+            var reads = 0
+            val authority = TimerAuthority(target, plan) {
+                reads++
+                check(!target.inTransaction() && reads == 1)
+                from.retirementReceipt(it)
+            }
+            val failure = runCatching {
+                authority.executeCommand("timer-operator", "new", "d".repeat(64), { true }) { enlisted ->
+                    val owner = enlisted.recreate("command-after-move")
+                    transaction<Unit>(authority) { joined ->
+                        check(joined === enlisted)
+                        joined.schedule(owner, Long.MAX_VALUE)
+                        if (stage == "command-blocked") {
+                            val limits = fetchAll("""
+                                SELECT current_setting('lock_timeout') AS lock, current_setting('statement_timeout') AS statement
+                            """.trimIndent()).single()
+                            check(limits.string("lock") == "150ms" && limits.string("statement") == "900ms")
+                            joined.recreate("receipt-key")
+                        }
+                    }
+                    if (stage == "command-rollback") {
+                        val stale = runCatching { transaction(authority) { it.cancel(owner) } }.exceptionOrNull()
+                        check(stale is TimerOwnerChanged)
+                    }
+                    CommandDecision.APPLIED
+                }
+            }.exceptionOrNull()
+            check(reads == 1)
+            when (stage) {
+                "command-blocked" -> check(failure?.isPostgresLockUnavailable() == true)
+                "command-rollback" -> check(failure is TimerOwnerChanged)
+                else -> if (failure != null) throw failure
             }
         }
         "command-after-restart" -> {
@@ -255,10 +294,23 @@ internal suspend fun verifyTimerMigration(source: DbContext, target: DbContext) 
             check(live.owner == stale.owner && live.token != stale.token && live.version > stale.version)
             check(!routed.abandon(stale) && routed.renew(stale, 30_000) == null)
             check(!routed.fire(stale) { error("old token imported") })
-            check(routed.fire(live) { record(live) })
+            val refused = runCatching {
+                routed.fire(live) {
+                    record(live)
+                    transaction(routed) { it.cancel(live.owner) }
+                }
+            }.exceptionOrNull()
+            check(refused is IllegalStateException && refused.message == "Only lease settlement may change the firing timer")
+            expectActive(live.owner, 0, TimerState.LEASED)
+            check(target.fetchAll("SELECT 1 FROM fixture_timer_effect WHERE slot='pending'").isEmpty())
+            var cycleOwner: TimerOwner? = null
+            check(routed.fire(live) {
+                record(live)
+                cycleOwner = transaction(routed) { it.recreate("cycle") }
+            })
             check(!routed.fire(live) { error("duplicate effect") } && routed.claim(30_000) == null)
             expectActive(live.owner, 0, TimerState.FIRED)
-            val cycle = checkNotNull(routed.schedule(routed.recreate("cycle"), 0))
+            val cycle = checkNotNull(routed.schedule(checkNotNull(cycleOwner), 0))
             val ticket = checkNotNull(routed.claimSlot("cycle", 30_000))
             check(ticket.owner == cycle)
             val next = checkNotNull(routed.fireAndSchedule(ticket, Long.MAX_VALUE) {})

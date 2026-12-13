@@ -344,9 +344,13 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
     }
 
     /** Read only an exact, already committed RESULT on the authoritative writer. Null is not proof of non-delivery. */
-    suspend fun proveObservedResult(proof: SenderResultProofRequest, access: SenderResultPushAccess): SenderResultPushAck? {
+    suspend fun proveObservedResult(proof: SenderResultProofRequest, access: SenderResultPushAccess): SenderResultPushAck? =
+        proveAt(proof, access, null)
+
+    internal suspend fun proveAt(proof: SenderResultProofRequest, access: SenderResultPushAccess,
+        verifyAuthority: (suspend () -> Boolean)?): SenderResultPushAck? {
         require(outboxUuid.matches(proof.receiptId) && boundedKey(proof.identity.target))
-        val plan = status(proof.operationId) { scope, id -> access.allowed(scope, id, proof.identity) }
+        val plan = statusAt(proof.operationId, { scope, id -> access.allowed(scope, id, proof.identity) }, verifyAuthority)
         val terminal = (plan as? SenderResultPlanStatus.Found)?.targets
             ?.firstOrNull { it.target.identity == proof.identity }?.terminal ?: return null
         if (terminal.receiptId != proof.receiptId || terminal.state == AsyncInboxState.RECEIVED ||
@@ -368,9 +372,14 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
     /** [localConflictAccess] is a nonblocking in-memory revocation check; no I/O or locks. */
     suspend fun reconcile(operationId: String, targetId: String, access: OutboxReadAccess,
         localConflictAccess: () -> Boolean,
-        readTrusted: suspend (InboxResultTarget) -> InboxTargetResult): SenderResultReconciliation {
+        readTrusted: suspend (InboxResultTarget) -> InboxTargetResult): SenderResultReconciliation =
+        reconcileAt(operationId, targetId, access, localConflictAccess, readTrusted, null)
+
+    internal suspend fun reconcileAt(operationId: String, targetId: String, access: OutboxReadAccess,
+        localConflictAccess: () -> Boolean, readTrusted: suspend (InboxResultTarget) -> InboxTargetResult,
+        verifyAuthority: (suspend () -> Boolean)?): SenderResultReconciliation {
         require(boundedKey(targetId))
-        val expected = when (val plan = status(operationId, access)) {
+        val expected = when (val plan = statusAt(operationId, access, verifyAuthority)) {
             is SenderResultPlanStatus.Found -> requireNotNull(plan.targets.firstOrNull {
                 it.target.identity.target == targetId
             }) { "Target was not selected for this operation" }.target
@@ -381,6 +390,7 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
         val proof = uncertain(InboxTargetResult.Unknown) {
             withTimeoutOrNull(5_000) { readTrusted(expected) } ?: InboxTargetResult.Unknown
         }
+        if (verifyAuthority?.invoke() == false) return SenderResultReconciliation.UNKNOWN
         if (!access.allowed(scope, operationId)) return SenderResultReconciliation.FORBIDDEN
         if (proof == InboxTargetResult.Conflict) return SenderResultReconciliation.CONFLICT
         val receipt = (proof as? InboxTargetResult.Observed)?.receipt ?: return SenderResultReconciliation.UNKNOWN

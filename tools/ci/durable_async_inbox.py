@@ -468,13 +468,22 @@ def fan_out_targets(binary):
 
 def native(binary):
     with database("receiver") as (uri, sql):
-        for migration in ("V032__async_result_outbox.sql", "V033__async_result_failure.sql"):
+        for migration in ("V032__async_result_outbox.sql", "V033__async_result_failure.sql",
+                          "V037__callback_inbox_trace.sql", "V044__async_inbox_result_binding.sql",
+                          "V045__async_inbox_result_terminal_fence.sql", "V048__async_result_reservation_capacity.sql",
+                          "V057__async_result_outstanding_pool.sql"):
             sql((ROOT / "neton-durable/sql/postgresql" / migration).read_text())
+        sql("""
+            INSERT INTO nd_async_result_pool VALUES ('single',1);
+            INSERT INTO nd_async_result_pool_member VALUES ('reserved-boundary','local','sender','receiver','single');
+        """)
         result = subprocess.run([str(binary), "--ktest_filter=*InboxTransactionPostgresTest*", "--ktest_logger=GTEST"],
                                 env=dict(os.environ, NETON_INBOX_TEST_URI=uri), text=True, capture_output=True, timeout=60)
         print(result.stdout, end="")
         result.check_returncode()
-        for marker in ("NETON_INBOX_POSTGRES_COMMITTED_EXECUTED", "NETON_INBOX_POSTGRES_ASYNC_EXECUTED", "[  PASSED  ] 2 tests."):
+        for marker in ("NETON_INBOX_POSTGRES_COMMITTED_EXECUTED", "NETON_INBOX_POSTGRES_ASYNC_EXECUTED",
+                       "NETON_INBOX_POSTGRES_RESERVATION_EXECUTED", "NETON_INBOX_POSTGRES_EXIT_LEASE_EXECUTED",
+                       "[  PASSED  ] 4 tests."):
             expect(marker in result.stdout.splitlines(), True)
 
 
