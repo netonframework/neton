@@ -754,6 +754,26 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
             expect(reconcile(), (409, b"UNRESOLVED"))
             corrupt_proof.clear()
             expect(receiver_sql(snapshot), "PENDING|1|t|t|t")
+            receiver_sql("""
+                CREATE FUNCTION damage_result_audit() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    NEW.recovery_audit := CASE WHEN TG_ARGV[0]='drop' THEN NULL
+                        ELSE jsonb_set(NEW.recovery_audit,'{auditId}',to_jsonb(gen_random_uuid())) END;
+                    RETURN NEW;
+                END $$;
+            """)
+            for fault in ("drop", "replace"):
+                receiver_sql("""
+                    CREATE TRIGGER zz_damage_result_audit BEFORE UPDATE OF recovery_audit ON nd_async_result_outbox
+                        FOR EACH ROW EXECUTE FUNCTION damage_result_audit(:'fault');
+                """, fault=fault)
+                expect(reconcile(), (503, b"UNKNOWN"))
+                expect(receiver_sql(snapshot), "PENDING|1|t|t|t")
+                expect(receiver_sql(charges), receipt)
+                expect(receiver_sql("SELECT recovery_audit IS NULL FROM nd_async_result_outbox;"), "t")
+                expect(len(wires), 1)
+                receiver_sql("DROP TRIGGER zz_damage_result_audit ON nd_async_result_outbox;")
+            print("DC-18/DC-39 RESULT audit PASS: missing or substituted audit rolls back confirmation and pool release")
             if late_proof == "leased":
                 hold_proof.set()
                 with ThreadPoolExecutor(1) as executor:
@@ -1075,6 +1095,19 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
             expect(len(wires), 1)
             print("DC-05/DC-23 RESULT cutoff PASS: matching ACK waited beyond send cutoff; no local confirmation or resend")
             return
+        if settle_wait == "changed-wire":
+            receiver_sql("""
+                CREATE SEQUENCE fixture_settlement_witness;
+                CREATE FUNCTION change_result_wire() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    PERFORM nextval('fixture_settlement_witness');
+                    NEW.wire := NEW.wire || ' ';
+                    RETURN NEW;
+                END $$;
+                CREATE TRIGGER change_result_wire BEFORE UPDATE ON nd_async_result_outbox
+                    FOR EACH ROW WHEN (OLD.attempts=1 AND NEW.state='CONFIRMED')
+                    EXECUTE FUNCTION change_result_wire();
+            """)
         if settle_wait == "after-update":
             receiver_sql("""
                 CREATE SEQUENCE fixture_settlement_witness;
@@ -1097,7 +1130,15 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                 WHERE state='LEASED' AND attempts=1 AND lease_until>clock_timestamp()+interval '2 seconds'
                 RETURNING attempts;
             """), "1")
-            if settle_wait == "after-update":
+            if settle_wait == "changed-wire":
+                snapshot = "SELECT to_jsonb(o) FROM nd_async_result_outbox o FOR UPDATE;"
+                leased = receiver_sql(snapshot)
+                wake.set()
+                wait_for(lambda: receiver_sql("SELECT is_called FROM fixture_settlement_witness;"),
+                         lambda called: called == "t", "ACK trigger changed the original RESULT bytes")
+                expect(receiver_sql(snapshot), leased)
+                expect(receiver_sql("SELECT lease_until>clock_timestamp() FROM nd_async_result_outbox;"), "t")
+            elif settle_wait == "after-update":
                 wake.set()
                 wait_for(lambda: receiver_sql("SELECT is_called FROM fixture_settlement_witness;"),
                          lambda called: called == "t", "ACK update entered before lease expiry")
@@ -1119,6 +1160,10 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                      lambda state: state == "CONFIRMED|2", "fresh attempt settles the same RESULT")
             expect(receiver_sql("SELECT balance,applies FROM ledger;"), "7|1")
             expect(sender_sql("SELECT count(*) FROM nd_remote_result;"), "1")
+            if settle_wait == "changed-wire":
+                expect(len(wires), 2)
+                print("DC-05/DC-23 RESULT wire PASS: altered bytes roll back; original envelope confirms once")
+                return
             phase = "after update" if settle_wait == "after-update" else "waiting for the row"
             print(f"DC-05/DC-26 RESULT settlement PASS: expired {phase}; fresh exact replay confirms once")
             return
@@ -1358,6 +1403,7 @@ if __name__ == "__main__":
     run(binary, reserved_sink=True, preflight=True)
     run(binary, settle_wait=True)
     run(binary, settle_wait="after-update")
+    run(binary, settle_wait="changed-wire")
     run(binary, send_cutoff=True)
     run(binary, callback=True)
     run(binary, callback=True, cancel=True)

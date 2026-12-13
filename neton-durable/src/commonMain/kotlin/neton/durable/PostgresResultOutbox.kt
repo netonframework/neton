@@ -333,13 +333,18 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
                     floor(extract(epoch FROM clock_timestamp())*1000)::bigint AS millis
             """.trimIndent()).single()
             val audit = ResultEvidenceAudit(clock.string("id"), command, actor, proof.operationId, clock.long("millis"))
-            check(execute("""
+            val changed = execute("""
                 UPDATE nd_async_result_outbox SET state='CONFIRMED',last_failure=NULL,lease_token=NULL,lease_until=NULL,
                     recovery_audit=CAST(:audit AS jsonb)
                 WHERE $inboxWhere AND receipt_id=CAST(:id AS uuid) AND state=:state AND attempts=:attempts
                   AND recovery_audit IS NULL
             """.trimIndent(), args + mapOf("id" to command.receiptId, "state" to row.string("state"),
-                "attempts" to command.expectedAttempts, "audit" to Json.encodeToString(audit))) == 1L)
+                "attempts" to command.expectedAttempts, "audit" to Json.encodeToString(audit)))
+            if (changed != 1L) throw InboxUnavailable()
+            // Audit and pool release must describe the same decision even after trigger execution.
+            val saved = recoveryRow(command.receiptId, lock = false) ?: throw InboxUnavailable()
+            if (saved.checkedAudit() != audit || saved.string("wire") != row.string("wire") ||
+                saved.long("send_until") != row.long("send_until")) throw InboxUnavailable()
             requireAccess()
             audit
         }
@@ -492,6 +497,7 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
                     attempts=o.attempts+1
                 FROM due JOIN nd_async_inbox i USING (receipt_id) WHERE o.receipt_id=due.receipt_id
                 RETURNING o.receipt_id::text AS id,o.lease_token::text AS token,o.wire,o.attempts,
+                    encode(sha256(convert_to(o.wire,'UTF8')),'hex') AS wire_digest,
                     i.receiver_trace_id,i.receiver_parent_span_id,i.message_id,i.invocation_id,
                     i.digest,i.result,i.rejection,o.send_until$binding
             """.trimIndent(), args).singleOrNull()
@@ -506,12 +512,21 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
         """.trimIndent(), key).singleOrNull()?.string("cutoff")
 
         // Roll back late settlement including any capacity released by the update.
-        suspend fun DbContext.verifySettlement(state: String, cutoff: String) {
+        suspend fun DbContext.verifySettlement(state: String, failure: String?, cutoff: String) {
             val live = fetchAll("""
                 SELECT clock_timestamp()<CAST(:cutoff AS timestamptz) AS live
-                FROM nd_async_result_outbox WHERE receipt_id=CAST(:receipt AS uuid)
+                FROM nd_async_result_outbox WHERE $inboxWhere AND receipt_id=CAST(:receipt AS uuid)
                   AND state=:state AND lease_token IS NULL AND lease_until IS NULL
-            """.trimIndent(), mapOf("receipt" to key.getValue("receipt"), "state" to state,
+                  AND attempts=:attempts AND send_until=:deadline
+                  AND last_failure IS NOT DISTINCT FROM CAST(:failure AS text)
+                  AND encode(sha256(convert_to(wire,'UTF8')),'hex')=:digest
+                  AND EXISTS (SELECT 1 FROM nd_async_inbox WHERE $inboxWhere AND receipt_id=CAST(:receipt AS uuid)
+                      AND receiver_trace_id IS NOT DISTINCT FROM CAST(:trace AS text)
+                      AND receiver_parent_span_id IS NOT DISTINCT FROM CAST(:parent AS text))
+            """.trimIndent(), args + mapOf("receipt" to key.getValue("receipt"), "state" to state,
+                "attempts" to row.int("attempts"), "deadline" to row.long("send_until"),
+                "failure" to failure, "digest" to row.string("wire_digest"),
+                "trace" to row.stringOrNull("receiver_trace_id"), "parent" to row.stringOrNull("receiver_parent_span_id"),
                 "cutoff" to cutoff)).single().boolean("live")
             if (!live) throw SettlementExpired()
         }
@@ -526,7 +541,7 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
                         last_failure=CAST(:failure AS text)
                     WHERE $owned AND LEAST(lease_until,to_timestamp(send_until))>clock_timestamp()
                 """.trimIndent(), key + ("failure" to invalidFailure)) == 1L
-                if (updated) verifySettlement("NEEDS_ATTENTION", cutoff)
+                if (updated) verifySettlement("NEEDS_ATTENTION", invalidFailure, cutoff)
                 updated
             }
             if (quarantined == true) reportWorkerFailure(onAttention)
@@ -565,8 +580,19 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
                 RETURNING state
             """.trimIndent(), key + mapOf("confirmed" to confirmed, "retry" to Random.nextLong(ceiling / 2, ceiling + 1)))
                 .singleOrNull()?.string("state") ?: return@settle null
-            check((settled == "CONFIRMED") == confirmed)
-            verifySettlement(settled, cutoff)
+            // A deadline crossed during the update is rejected by the original cutoff below.
+            val exhausted = row.int("attempts") >= 8
+            check(settled == when {
+                confirmed -> "CONFIRMED"
+                exhausted -> "NEEDS_ATTENTION"
+                else -> "PENDING"
+            })
+            val failure = when {
+                confirmed -> null
+                exhausted -> "ATTEMPTS_EXHAUSTED"
+                else -> "UNCONFIRMED"
+            }
+            verifySettlement(settled, failure, cutoff)
             settled
         }
         if (state == "NEEDS_ATTENTION") reportWorkerFailure(onAttention)

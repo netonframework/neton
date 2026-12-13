@@ -18,7 +18,7 @@ from durable_outbox_copy import wait_for
 from saga_forward_cutover import kill
 
 
-def run(binary, cancel_effect=False):
+def run(binary, cancel_effect=False, fault=None):
     with ExitStack() as stack:
         sender_uri, sender = stack.enter_context(database("outbox"))
         receiver_uri, receiver = stack.enter_context(database("receiver"))
@@ -182,6 +182,51 @@ def run(binary, cancel_effect=False):
         expect(accept(loser, workers[loser][1]), paused)
         no_acceptance(loser)
         expect(charges(), winner_receipt)
+        if fault:
+            # AFTER triggers run in name order. Witness the release inside the transaction,
+            # then corrupt one independent field before the worker can verify its decision.
+            receiver("""
+                CREATE SEQUENCE settlement_witness;
+                CREATE FUNCTION damage_settlement() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    IF EXISTS (SELECT 1 FROM nd_async_result_pool_charge WHERE receipt_id=NEW.receipt_id) THEN
+                        RAISE EXCEPTION 'charge was not released';
+                    END IF;
+                    IF TG_ARGV[0]='attempts' THEN
+                        UPDATE nd_async_result_outbox SET attempts=99 WHERE receipt_id=NEW.receipt_id;
+                    ELSIF TG_ARGV[0]='trace' THEN
+                        UPDATE nd_async_inbox SET receiver_trace_id=repeat('a',32),receiver_parent_span_id=repeat('b',16)
+                            WHERE receipt_id=NEW.receipt_id;
+                    ELSE
+                        RAISE EXCEPTION 'unknown fault';
+                    END IF;
+                    PERFORM nextval('settlement_witness');
+                    RETURN NULL;
+                END $$;
+                CREATE TRIGGER zz_damage_settlement AFTER UPDATE OF state ON nd_async_result_outbox
+                    FOR EACH ROW WHEN (NEW.state='CONFIRMED' AND NEW.attempts=2)
+                    EXECUTE FUNCTION damage_settlement(:'fault');
+            """, fault=fault)
+            original = receiver("SELECT receiver_trace_id,receiver_parent_span_id FROM nd_async_inbox WHERE receipt_id=:'id';",
+                                id=winner_receipt)
+            receiver("UPDATE nd_async_result_outbox SET lease_until=clock_timestamp() WHERE receipt_id=:'id';",
+                     id=winner_receipt)
+            damaged, _ = boot(winner)
+            expect(received.get(timeout=10), first)
+            wait_for(lambda: receiver("SELECT is_called FROM settlement_witness;"), lambda seen: seen == "t",
+                     "trigger observed the uncommitted charge release")
+            expect(receiver("""
+                SELECT state,attempts,lease_token IS NOT NULL,lease_until>clock_timestamp()
+                FROM nd_async_result_outbox WHERE receipt_id=:'id' FOR UPDATE;
+            """, id=winner_receipt), "LEASED|2|t|t")
+            kill(damaged)
+            expect(receiver("SELECT receiver_trace_id,receiver_parent_span_id FROM nd_async_inbox WHERE receipt_id=:'id';",
+                            id=winner_receipt), original)
+            expect(charges(), winner_receipt)
+            expect(accept(loser, workers[loser][1]), paused)
+            no_acceptance(loser)
+            expect(receiver("SELECT balance,applies FROM ledger;"), "7|1")
+            receiver("DROP TRIGGER zz_damage_settlement ON nd_async_result_outbox;")
         receiver("UPDATE nd_async_result_outbox SET lease_until=clock_timestamp()-interval '1 second' WHERE receipt_id=:'id';",
                  id=winner_receipt)
         with _hold_fixture_lock(receiver, """
@@ -207,7 +252,11 @@ def run(binary, cancel_effect=False):
         expect(receiver("SELECT balance,applies FROM ledger;"), "14|2")
         expect(sender("SELECT count(*) FROM nd_remote_result;"), "2")
         expect(receiver("SELECT count(*) FROM nd_async_result_outbox WHERE state='CONFIRMED';"), "2")
-        expect(wire_count, 3)
+        expect(wire_count, 4 if fault else 3)
+        if fault:
+            expect(receiver("SELECT attempts FROM nd_async_result_outbox WHERE receipt_id=:'id';",
+                            id=winner_receipt), "3")
+            print(f"DC-05/DC-18 RESULT {fault} PASS: failed verification restores permit; same wire releases once")
         if cancel_effect:
             print("DC-05/DC-18 PASS: shutdown preserves the shared charge through alias replay and lost ACK")
         print("DC-18 shared RESULT pool PASS: two scopes, legacy refusal, one charge through restart and original-key recovery")
@@ -219,3 +268,5 @@ if __name__ == "__main__":
     binary = parser.parse_args().binary.resolve(strict=True)
     run(binary)
     run(binary, cancel_effect=True)
+    run(binary, fault="attempts")
+    run(binary, fault="trace")
