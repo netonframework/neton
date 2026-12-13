@@ -59,9 +59,24 @@ internal fun durableControlFixture(args: Array<String>, port: Int, auth: String,
                 try {
                     val probe = Json.decodeFromString<PreparedTimerProbe>(ctx.request.text())
                     mode = probe.mode
-                    require(mode in setOf("commit", "cancel", "recreate", "retire", "rollback", "catch-stale",
+                    val direct = mode in setOf("plain-recreate", "plain-schedule", "plain-cancel", "plain-retire")
+                    require(direct || mode in setOf("commit", "cancel", "recreate", "retire", "rollback", "catch-stale",
                         "unprepared", "escaped", "foreign", "child"))
                     val result = when (mode) {
+                        "plain-recreate", "plain-schedule", "plain-cancel", "plain-retire" -> db.transaction {
+                            when (mode) {
+                                "plain-recreate" -> timers.recreate(probe.owner.slot) {
+                                    fetchAll("SELECT nextval('fixture_timer_bridge_entered')")
+                                }
+                                "plain-schedule" -> timers.schedule(probe.owner, 0)
+                                "plain-cancel" -> timers.cancel(probe.owner)
+                                else -> timers.retire(probe.owner, {
+                                    fetchAll("SELECT nextval('fixture_timer_bridge_entered')")
+                                    true
+                                }, {})
+                            }
+                            throw AssertionError("Plain transaction admitted a timer owner write")
+                        }
                         "unprepared" -> db.transaction {
                             db.transaction(timers) { throw AssertionError("Unprepared transaction reached its block") }
                         }
@@ -127,6 +142,7 @@ internal fun durableControlFixture(args: Array<String>, port: Int, auth: String,
                     ctx.response.text("ROLLBACK")
                 } catch (failure: Exception) {
                     val reason = when {
+                        failure is IllegalStateException && failure.message?.startsWith("Timer owner writes require") == true -> "BAD_SCOPE"
                         caughtStale && (failure is TimerOwnerChanged || failure is IllegalStateException) -> "ROLLBACK_ONLY"
                         failure is IllegalStateException && mode in setOf("unprepared", "escaped", "foreign", "child") -> "BAD_SCOPE"
                         failure is IllegalArgumentException -> {
@@ -139,7 +155,7 @@ internal fun durableControlFixture(args: Array<String>, port: Int, auth: String,
                     ctx.response.text(reason)
                 }
             }
-            for (op in listOf("recreate", "restore-owner", "schedule", "claim", "renew", "abandon", "fire", "archive", "command", "lookup")) post("/control/$op") { ctx ->
+            for (op in listOf("recreate", "restore-owner", "schedule", "claim", "renew", "abandon", "fire", "cycle", "archive", "command", "lookup")) post("/control/$op") { ctx ->
                 if (ctx.request.headers["Authorization"] != auth) {
                     ctx.response.status = HttpStatus.UNAUTHORIZED
                     ctx.response.text("unauthorized")
@@ -155,6 +171,13 @@ internal fun durableControlFixture(args: Array<String>, port: Int, auth: String,
                         "claim" -> timers.claim(45_000)?.let { Json.encodeToString(it) }
                         "renew" -> timers.renew(Json.decodeFromString(wire), 45_000)?.let { Json.encodeToString(it) }
                         "abandon" -> if (timers.abandon(Json.decodeFromString(wire))) "RELEASED" else null
+                        "cycle" -> {
+                            val claim = Json.decodeFromString<TimerClaim>(wire)
+                            timers.fireAndSchedule(claim, Long.MAX_VALUE) {
+                                check(execute("UPDATE fixture_timer_bridge_owner SET writes=writes+1 WHERE slot=:slot",
+                                    mapOf("slot" to claim.owner.slot)) == 1L)
+                            }?.let { Json.encodeToString(it) }
+                        }
                         "archive" -> {
                             val expected = Json.decodeFromString<TimerOwner>(wire)
                             val key = mapOf("slot" to expected.slot)

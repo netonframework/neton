@@ -218,7 +218,11 @@ def run(binary):
         def step(stage, timeout=20):
             subprocess.run(entry, env=dict(env, DC03_TIMER_STEP=stage), check=True, timeout=timeout)
 
-        step("prepare")
+        origin("ALTER DATABASE :\"DBNAME\" SET lock_timeout='150ms'; ALTER DATABASE :\"DBNAME\" SET statement_timeout='900ms';")
+        try:
+            step("prepare")
+        finally:
+            origin("ALTER DATABASE :\"DBNAME\" RESET lock_timeout; ALTER DATABASE :\"DBNAME\" RESET statement_timeout;")
         old = origin("SELECT incarnation,generation,token,version FROM nd_timer WHERE slot='pending';")
         draining = origin("SELECT incarnation,generation,token,version FROM nd_timer WHERE slot='draining';")
         env.update(DC03_TIMER_OLD=old,
@@ -226,7 +230,12 @@ def run(binary):
         timer_lock = "hashtextextended('transfer',72669234)"
         with _hold_fixture_lock(origin, "SELECT pg_backend_pid() FROM "
                                 f"pg_advisory_xact_lock({timer_lock});", "timer exclusive"):
-            step("blocked-local-schedule", timeout=4)
+            # Apply the shorter caller budget to every connection in the disposable source pool.
+            origin("ALTER DATABASE :\"DBNAME\" SET lock_timeout='150ms';")
+            try:
+                step("blocked-local-schedule", timeout=4)
+            finally:
+                origin("ALTER DATABASE :\"DBNAME\" RESET lock_timeout;")
             step("blocked-default-schedule", timeout=12)
             expect(origin("SELECT generation,due_ms FROM nd_timer WHERE slot='receipt-key';"),
                    "1|9223372036854775807")
@@ -285,7 +294,10 @@ def run(binary):
         step("write-without-ack")
         step("verify")
         expect(destination("SELECT slot,outcome FROM fixture_timer_effect;"), "pending|FIRED")
-        expect(destination("SELECT count(*) FROM nd_timer WHERE state='FIRED';"), "3")
+        expect(destination("SELECT count(*) FROM nd_timer WHERE state='FIRED' AND slot<>'cycle';"), "3")
+        expect(destination("SELECT generation,state FROM nd_timer WHERE slot='cycle' ORDER BY generation;"),
+               "1|FIRED\n2|SCHEDULED")
+        expect(origin("SELECT count(*) FROM nd_timer WHERE slot='cycle';"), "0")
         expect(origin("SELECT slot,outcome FROM fixture_timer_effect;"), "draining|FIRED")
         expect(origin("SELECT generation,state FROM nd_timer WHERE slot='receipt-key';"), "1|SCHEDULED")
         expect(destination("SELECT generation,state FROM nd_timer WHERE slot='receipt-key' ORDER BY generation;"),

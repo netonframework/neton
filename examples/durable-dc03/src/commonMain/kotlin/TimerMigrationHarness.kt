@@ -97,10 +97,10 @@ internal suspend fun verifyTimerMigration(source: DbContext, target: DbContext) 
         "blocked-local-schedule", "blocked-default-schedule" -> {
             val key = TimerOwner("receipt-key", checkNotNull(getEnv("DC03_TIMER_WRITE_KEY")), 1)
             check(runCatching {
-                if (getEnv("DC03_TIMER_STEP") == "blocked-local-schedule") source.transaction {
-                    execute("SET LOCAL lock_timeout='150ms'")
-                    sourceTimers.schedule(key, 0)
-                } else sourceTimers.schedule(key, 0)
+                if (getEnv("DC03_TIMER_STEP") == "blocked-local-schedule") {
+                    check(source.fetchAll("SHOW lock_timeout").single().string("lock_timeout") == "150ms")
+                }
+                sourceTimers.schedule(key, 0)
             }.exceptionOrNull()?.isPostgresLockUnavailable() == true)
         }
         "standby" -> {
@@ -175,6 +175,14 @@ internal suspend fun verifyTimerMigration(source: DbContext, target: DbContext) 
             check(routed.fire(live) { record(live) })
             check(!routed.fire(live) { error("duplicate effect") } && routed.claim(30_000) == null)
             expectActive(live.owner, 0, TimerState.FIRED)
+            val cycle = checkNotNull(routed.schedule(routed.recreate("cycle"), 0))
+            val ticket = checkNotNull(routed.claimSlot("cycle", 30_000))
+            check(ticket.owner == cycle)
+            val next = checkNotNull(routed.fireAndSchedule(ticket, Long.MAX_VALUE) {})
+            check(next == cycle.copy(generation = cycle.generation + 1))
+            check(routed.fireAndSchedule(ticket, 0) { error("duplicate cycle") } == null)
+            expectActive(cycle, 0, TimerState.FIRED)
+            expectActive(next, Long.MAX_VALUE, TimerState.SCHEDULED)
             val replacement = checkNotNull(routed.schedule(routed.recreate("pending"), Long.MAX_VALUE))
             check(replacement.generation == live.owner.generation && replacement.incarnation != live.owner.incarnation)
             check(routed.cancel(live.owner) == null)
@@ -290,10 +298,10 @@ private suspend fun routedTimerWriteHttp(target: DbContext, plan: TimerMove) {
 }
 
 private suspend fun expectNoUpgrade(source: DbContext, migration: TimerMigration, plan: TimerMove, key: TimerOwner) {
-    source.transaction {
-        execute("SET LOCAL lock_timeout='150ms'")
-        execute("SET LOCAL statement_timeout='900ms'")
-        check(DurableTimers(source, plan.scope).schedule(key.copy(generation = 0), 0) == null)
+    val timers = DurableTimers(source, plan.scope)
+    check(timers.schedule(key.copy(generation = 0), 0) == null)
+    source.transaction(timers) { enlisted ->
+        check(!enlisted.matchesOwner(key.copy(generation = 0)))
         val settings = fetchAll("SELECT current_setting('lock_timeout') AS lock, current_setting('statement_timeout') AS statement").single()
         check(settings.string("lock") == "150ms" && settings.string("statement") == "900ms")
         var polled = false

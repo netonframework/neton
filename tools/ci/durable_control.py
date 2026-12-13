@@ -412,7 +412,7 @@ def prepared_timer(binary):
             CREATE SEQUENCE fixture_timer_bridge_entered;
             CREATE SEQUENCE fixture_timer_bridge_stale_caught;
         """)
-        _, port = start(stack, binary, "control", uri, auth)
+        worker, port = start(stack, binary, "control", uri, auth)
 
         def call(op, body):
             return request(port, f"/control/{op}", json.dumps(body) if isinstance(body, dict) else body, auth)
@@ -445,6 +445,10 @@ def prepared_timer(binary):
             expect(state(), unchanged)
 
         expect(mutation("unprepared", owner), (409, b"BAD_SCOPE"))
+        for action in ("recreate", "schedule", "cancel", "retire"):
+            expect(mutation("plain-" + action, owner), (409, b"BAD_SCOPE"))
+            expect(sql("SELECT is_called FROM fixture_timer_bridge_entered;"), "f")
+            expect(state(), unchanged)
         expect(mutation("escaped", owner), (409, b"BAD_SCOPE"))
         expect(mutation("foreign", owner), (409, b"BAD_SCOPE"))
         expect(mutation("child", owner), (409, b"BAD_SCOPE"))
@@ -491,6 +495,56 @@ def prepared_timer(binary):
         assert retired["incarnation"] != recreated["incarnation"]
         expect(state(), f"14|{retired['incarnation']}|0|1")
         print("DC-42/DC-54 timer bridge PASS: admission before owner SQL, nested JOIN, atomic rollback and stale rollback-only")
+
+        status, raw = call("schedule", retired)
+        expect(status, 200)
+        current = json.loads(raw)
+        status, raw = call("claim", "")
+        expect(status, 200)
+        claim = json.loads(raw)
+        expect(claim["owner"], current)
+        sql("""
+            CREATE FUNCTION hold_next_timer() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN PERFORM 1 FROM timer_fire_gate WHERE id=1 FOR UPDATE; RETURN NEW; END $$;
+            CREATE TRIGGER hold_next_timer AFTER INSERT ON nd_timer FOR EACH ROW EXECUTE FUNCTION hold_next_timer();
+        """)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with hold_table(sql, "timer_fire_gate") as blocked:
+                pending = pool.submit(call, "cycle", claim)
+                blocked(1)
+                expect(state(), f"14|{retired['incarnation']}|1|2")
+                worker.kill()
+                worker.wait(timeout=5)
+                try:
+                    pending.result(timeout=10)
+                except (OSError, http.client.HTTPException):
+                    pass
+                else:
+                    raise AssertionError("interrupted cycle returned a response")
+        _, port = start(stack, binary, "control", uri, auth)
+        expect(state(), f"14|{retired['incarnation']}|1|2")
+        sql("""
+            CREATE OR REPLACE FUNCTION hold_next_timer() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                UPDATE nd_timer SET lease_until=clock_timestamp()-interval '1 second'
+                WHERE scope=NEW.scope AND slot=NEW.slot AND incarnation=NEW.incarnation
+                  AND generation=NEW.generation-1 AND state='LEASED';
+                RETURN NEW;
+            END $$;
+        """)
+        expect(call("cycle", claim), (409, b"FENCED"))
+        sql("DROP TRIGGER hold_next_timer ON nd_timer;")
+        expect(state(), f"14|{retired['incarnation']}|1|2")
+        expect(sql("SELECT state,token,version FROM nd_timer WHERE incarnation=:'id';",
+                   id=retired["incarnation"]), f"LEASED|{claim['token']}|{claim['version']}")
+        status, raw = call("cycle", claim)
+        expect(status, 200)
+        expect(json.loads(raw), dict(current, generation=2))
+        expect(call("cycle", claim), (409, b"FENCED"))
+        expect(state(), f"15|{retired['incarnation']}|2|3")
+        expect(sql("SELECT generation,state,due_ms FROM nd_timer WHERE incarnation=:'id' ORDER BY generation;",
+                   id=retired["incarnation"]), "1|FIRED|0\n2|SCHEDULED|9223372036854775807")
+        print("DC-32 timer cycle PASS: interrupted successor rolls back; original claim commits exactly one effect")
 
 
 if __name__ == "__main__":

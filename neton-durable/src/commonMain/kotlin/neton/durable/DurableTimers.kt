@@ -62,12 +62,14 @@ class DurableTimers internal constructor(
 
     suspend fun schedule(expected: TimerOwner, dueMs: Long): TimerOwner? {
         require(dueMs >= 0)
-        return change(expected) { next ->
-            execute("""
-                INSERT INTO nd_timer(scope,slot,incarnation,generation,due_ms,state)
-                VALUES (:scope,:slot,CAST(:incarnation AS uuid),:generation,:due,'SCHEDULED')
-            """.trimIndent(), identity(next) + ("due" to dueMs))
-        }
+        return change(expected) { next -> insertTimer(next, dueMs) }
+    }
+
+    private suspend fun DbContext.insertTimer(next: TimerOwner, dueMs: Long) {
+        check(execute("""
+            INSERT INTO nd_timer(scope,slot,incarnation,generation,due_ms,state)
+            VALUES (:scope,:slot,CAST(:incarnation AS uuid),:generation,:due,'SCHEDULED')
+        """.trimIndent(), identity(next) + ("due" to dueMs)) == 1L)
     }
 
     suspend fun cancel(expected: TimerOwner): TimerOwner? = change(expected) { }
@@ -78,12 +80,17 @@ class DurableTimers internal constructor(
         return ownerMutation({ null }, { it == null }) {
             if (owner(expected.slot) != expected) return@ownerMutation null
             cancelTimer(expected)
-            val next = expected.copy(generation = expected.generation + 1)
-            check(execute("UPDATE nd_timer_owner SET generation=:next WHERE scope=:scope AND slot=:slot",
-                args(expected.slot) + ("next" to next.generation)) == 1L)
+            val next = advanceOwner(expected)
             nextWork(next)
             next
         }
+    }
+
+    private suspend fun DbContext.advanceOwner(expected: TimerOwner): TimerOwner {
+        val next = expected.copy(generation = expected.generation + 1)
+        check(execute("UPDATE nd_timer_owner SET generation=:next WHERE $where",
+            identity(expected) + ("next" to next.generation)) == 1L)
+        return next
     }
 
     /** Claim only timer rows; never attempt to acquire an owner lock from this transaction. */
@@ -133,6 +140,23 @@ class DurableTimers internal constructor(
 
     /** Commit the timer and the bounded local effect together. External I/O must be recorded as intent only. */
     suspend fun fire(claim: TimerClaim, effect: suspend DbContext.() -> Unit): Boolean = fireWhen(claim, { true }, effect)
+
+    /** Commit a bounded local effect, FIRED history and the next generation together. Never performs a retry. */
+    suspend fun fireAndSchedule(claim: TimerClaim, dueMs: Long, effect: suspend DbContext.() -> Unit): TimerOwner? {
+        require(dueMs >= 0 && claim.owner.generation in 0..<Long.MAX_VALUE)
+        return try {
+            owned(claim) {
+                effect()
+                val next = advanceOwner(claim.owner)
+                insertTimer(next, dueMs)
+                // Insertion may wait. Recheck the original token and lease as the last write.
+                if (!finish(claim, "FIRED")) throw TimerClaimExpired()
+                next
+            }
+        } catch (_: TimerClaimExpired) {
+            null
+        }
+    }
 
     /** Acquire the application's checkpoint fence before locking the timer owner. No external I/O. */
     suspend fun fireWhen(claim: TimerClaim, before: suspend DbContext.() -> Boolean,
@@ -194,6 +218,8 @@ class DurableTimers internal constructor(
     private suspend fun <R> ownerMutation(unavailable: () -> R, stale: (R) -> Boolean, work: suspend DbContext.() -> R): R {
         val prepared = currentCoroutineContext()[TimerTransaction]
         if (prepared != null) return prepared.mutate(this, work, stale)
+        // A plain JOIN would acquire the migration gate after arbitrary application locks.
+        check(!db.inTransaction()) { "Timer owner writes require db.transaction(timers) or a standalone call" }
         return db.transaction { if (admitted()) work() else unavailable() }
     }
 

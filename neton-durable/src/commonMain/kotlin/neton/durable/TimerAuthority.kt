@@ -54,6 +54,8 @@ class TimerAuthority(
     suspend fun renew(claim: TimerClaim, leaseMillis: Long): TimerClaim? = write { renew(claim, leaseMillis) }
     suspend fun abandon(claim: TimerClaim): Boolean = write { abandon(claim) }
     suspend fun fire(claim: TimerClaim, effect: suspend DbContext.() -> Unit): Boolean = write { fire(claim, effect) }
+    suspend fun fireAndSchedule(claim: TimerClaim, dueMs: Long, effect: suspend DbContext.() -> Unit): TimerOwner? =
+        write { fireAndSchedule(claim, dueMs, effect) }
     suspend fun fireWhen(claim: TimerClaim, before: suspend DbContext.() -> Boolean,
         effect: suspend DbContext.() -> Unit): Boolean = write { fireWhen(claim, before, effect) }
 
