@@ -444,6 +444,8 @@ def run(binary, grouped_outbox=None, *, mixed=False, grouped_pool=None, onward=N
         if group_request is not None:
             from serial_saga_runtime import run as serial_saga
 
+            verify_collection = None
+
             def prepare_next():
                 from frozen_payload_successor import prepare
                 previous = json.loads(ok("frozen-versions/activate-grouped", json.dumps(group_request)))
@@ -479,8 +481,11 @@ def run(binary, grouped_outbox=None, *, mixed=False, grouped_pool=None, onward=N
                     expect(request(channel, "/payload/io-drain/start", "serial-next|120000", auth), (200, b"QUIESCENT"))
 
                 def forward(proof, next_peer, peer_url, pool_url, next_pool):
-                    return prepare(stack, binary, work, auth, target_uri, dest, target, target_endpoint,
-                                   previous, proof, next_peer, peer_url, pool_url, next_pool, drain)
+                    nonlocal verify_collection
+                    resource, url, bind, verify_collection = prepare(
+                        stack, binary, work, auth, target_uri, dest, target, target_endpoint,
+                        previous, proof, next_peer, peer_url, pool_url, next_pool, drain)
+                    return resource, url, bind
                 return onward(previous, json.loads(raw), forward)
 
             serial_saga(binary, migrate=True, dependency_group=expected_group, first_dependency_status=404, dependencies=(
@@ -513,6 +518,7 @@ def run(binary, grouped_outbox=None, *, mixed=False, grouped_pool=None, onward=N
                 restored_proc, restored_port = boot(restored_uri)
                 expect(request(restored_port, "/frozen-versions/activation-grouped", json.dumps(group_request), auth), refused)
                 stop(restored_proc)
+                verify_collection()
                 print("DC-41/DC-51 payload successor PASS: original objects fenced, independent third owner and audit")
                 return
         else:

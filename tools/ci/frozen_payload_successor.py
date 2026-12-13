@@ -2,6 +2,7 @@
 import hashlib
 import json
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 
@@ -70,7 +71,7 @@ def prepare(stack, binary, work, auth, middle_uri, middle, middle_store, middle_
     directory.mkdir()
     store = Minio(stack, directory)
     wire = []
-    endpoint, _ = object_relay(stack, f"http://127.0.0.1:{store.port}",
+    endpoint, hold = object_relay(stack, f"http://127.0.0.1:{store.port}",
                                lambda method, path: wire.append((method, path)))
     isolated = False
 
@@ -179,9 +180,13 @@ def prepare(stack, binary, work, auth, middle_uri, middle, middle_store, middle_
     expect(member["manifestVersion"], len(copies))
     _, origin = start(stack, binary, "migration", middle_uri, auth, cutover={"RESOURCE": plan["sourceResource"]})
 
+    activation_request = None
+
     def bind(members, group):
+        nonlocal activation_request
         expect(ok("group-digest", members), group)
         data = dict(authority=target, member=member, members=members, expectedGroup=group)
+        activation_request = data
         ready = json.loads(ok("pin-grouped", data))
         expect(ready["inventoryDigest"], inventory)
         ok("retire-grouped", dict(authority=source, expectedGroup=group))
@@ -221,4 +226,46 @@ def prepare(stack, binary, work, auth, middle_uri, middle, middle_store, middle_
 
         return lookup, activate
 
-    return member, f"http://127.0.0.1:{origin}", bind
+    def verify_collection():
+        nonlocal proc, port
+        audit = """
+            SELECT to_jsonb(a),to_jsonb(b),to_jsonb(p)
+            FROM nd_migration_activation a JOIN nd_migration_batch b USING(resource_id,migration_id)
+            JOIN nd_migration_batch_payload p USING(resource_id,migration_id,batch_id)
+            ORDER BY b.batch_id,p.slot;
+        """
+        saved = third(audit)
+        expect(len(saved.splitlines()), len(copies))
+        activation = json.loads(ok("activation-grouped", activation_request))
+        refused = (409, b"REFUSED")
+        requests = []
+        with ThreadPoolExecutor(1) as pool:
+            for batch, old_key, key, owner, _ in copies:
+                req = dict(batch=batch, slot="body", token=str(uuid.uuid4()), owner=owner,
+                           expectedGroup=activation["activationGroup"])
+                requests.append(req)
+                third("UPDATE nd_payload SET upload_until=now(),retain_until=now() WHERE object_key=:'key';", key=key)
+                expect(command("collect", req), refused)
+                with hold("GET") as blocked:
+                    reading = pool.submit(command, "lookup", req)
+                    expect(blocked(), key)
+                    expect(command("detach", req), (200, b"DETACHED"))
+                    expect(command("collect", req), refused)
+                    expect(third("SELECT count(*) FROM nd_payload_reader WHERE object_key=:'key';", key=key), "1")
+                expect(reading.result(timeout=8), (200, b"UNKNOWN"))
+                expect(command("collect", req), (200, b"COLLECTED"))
+                expect(store.call("exists", key), "missing")
+                expect(middle_store.call("exists", old_key), "present")
+        kill(proc)
+        proc, port = boot(replay=True)
+        before = len(wire)
+        expect(json.loads(ok("activate-grouped", activation_request)), activation)
+        for req in requests:
+            expect(command("lookup", dict(req, token=str(uuid.uuid4()))), (200, b"UNKNOWN"))
+        expect(len(wire), before)
+        expect(third(audit), saved)
+        expect(third("SELECT count(*) FROM fixture_installed_payload_owner;"), "0")
+        expect(third("SELECT count(*) FROM nd_payload_ref;"), "0")
+        print("DC-33/DC-51 successor GC PASS: leased reads fenced, only third copies deleted, audit survives restart")
+
+    return member, f"http://127.0.0.1:{origin}", bind, verify_collection
