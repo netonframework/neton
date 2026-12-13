@@ -1930,6 +1930,8 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                            (409, b"FENCED"))
                     expect(request(other, "/serial/tick", "", token), (409, b"FENCED"))
                     expect(request(other, "/serial/result", conflicting_reserve, token), (503, b"RETRY_AUTHORITY"))
+                    for route, wire, _ in receipt_checks:
+                        expect(request(other, f"/serial/{route}", wire, operator), (409, b"FENCED"))
                     for route, wire in (("cancel", cancel_wire), ("recover", recovery_wire)):
                         command = wire.replace("stale-", wrong + "-")
                         expect(request(other, "/serial/" + route, command, operator), (409, b"FENCED"))
@@ -2005,6 +2007,8 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 expect(request(other, "/serial/start", start_wire, token), (409, b"FENCED"))
                 expect(request(other, "/serial/tick", "", token), (409, b"FENCED"))
                 expect(authority(other, pinned, "original"), unknown)
+                for route, wire, _ in receipt_checks:
+                    expect(request(other, f"/serial/{route}", wire, operator), (409, b"FENCED"))
                 kill(incompatible)
                 ports["target"] = port
                 target("DELETE FROM fixture_start_effect;")
@@ -2016,6 +2020,9 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 target("INSERT INTO fixture_start_effect SELECT saga_id,7 FROM ns_saga_start;")
                 target("UPDATE ns_serial_saga_scope_capacity SET pool=NULL;")
                 before_drift = traffic.copy()
+                for route, wire, _ in receipt_checks:
+                    expect(call(route, wire, operator), (409, b"FENCED"))
+                expect(call("archive", json.dumps(archived), operator), (409, b"FENCED"))
                 expect(authority(port, pinned), unknown)
                 expect(call("management-audit", audit_key, operator), unknown)
                 expect(call("tick"), (409, b"FENCED"))
@@ -2023,6 +2030,8 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 expect(call("result", conflicting_reserve), (503, b"RETRY_AUTHORITY"))
                 expect(traffic, before_drift)
                 target("UPDATE ns_serial_saga_scope_capacity SET pool='serial-fixture';")
+                for route, wire, reply in receipt_checks:
+                    expect(call(route, wire, operator), reply)
                 expect(authority(port, pinned, "original"), found)
                 expect(call("management-audit", audit_key, operator),
                        (200, f"{pre_terminal['receiptId']}|pre-terminal|CONFLICT".encode()))
@@ -2303,6 +2312,30 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                     terminal = authority(third_port, successor, "original")
                     expect(terminal, (200, f"{saga}|COMPENSATED|{third('SELECT revision FROM ns_serial_saga;')}".encode()))
                     expect(authority(third_port, successor), terminal)
+                    third("UPDATE ns_serial_saga_retention SET terminal_at=clock_timestamp()-interval '2 minutes';")
+                    third("UPDATE ns_serial_saga_intent SET deadline_ms=1,due_ms=0;")
+                    snapshot = "SELECT revision,input_json FROM ns_serial_saga;"
+                    original_input = third(snapshot)
+                    archive_request = json.dumps(dict(sagaId=saga, commandId="archive-hop",
+                                                      expectedRevision=int(third("SELECT revision FROM ns_serial_saga;"))))
+                    with ThreadPoolExecutor(1) as pool:
+                        with _hold_fixture_lock(third, "DELETE FROM fixture_start_effect RETURNING pg_backend_pid();",
+                                                "archive business effect", commit_on_release=True) as waiting:
+                            race = pool.submit(request, third_port, "/serial/archive", archive_request, operator)
+                            waiting(1)
+                        expect(race.result(timeout=6), fenced)
+                    expect(third(snapshot), original_input)
+                    expect(third("SELECT count(*) FROM nd_management_command WHERE command_id='archive-hop';"), "0")
+                    third("INSERT INTO fixture_start_effect SELECT saga_id,7 FROM ns_saga_start;")
+                    accepted = request(third_port, "/serial/archive", archive_request, operator)
+                    expect(accepted[0], 200)
+                    expect(json.loads(accepted[1])["decision"], "APPLIED")
+                    expect(request(third_port, "/serial/archive-status", archive_request, operator), accepted)
+                    expect(request(third_port, "/serial/archive", archive_request, operator), accepted)
+                    expect(request(third_port, "/serial/start-status", "original", token), first)
+                    expect(third("SELECT count(*) FROM ns_serial_saga_intent WHERE payload_json!='null';"), "0")
+                    expect(request(third_port, "/serial/management-audit", audit, operator),
+                           (200, f"{pre_terminal['receiptId']}|pre-terminal|CONFLICT".encode()))
                     print("DC-35/40 Saga authority PASS: incomplete business, checkpoint, pool or lane never reports valid status")
                 expect(third(pending), "")
                 expect(stock("SELECT count(*) FROM serial_fixture_effect WHERE operation='release';"), "1")

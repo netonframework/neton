@@ -122,6 +122,10 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
         return EnlistedSaga(receipt.sagaId, receipt.flowVersion, created)
     }
 
+    /** Use the same writer generation, capacity identity and business registration as this runtime. */
+    fun archiveStore(minimumRetentionMillis: Long): SerialSagaArchive =
+        SerialSagaArchive(db, scope, minimumRetentionMillis, writerEpoch, writeDb)
+
     suspend fun findStart(flow: String, key: String): SagaStartReceipt? {
         boundary()
         require(serialKey(flow) && serialKey(key))
@@ -432,7 +436,7 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
     suspend fun findEvidenceRecovery(commandScope: String, command: SerialSagaRecoveryCommand, actor: String,
         authorize: suspend () -> Boolean): CommandReceipt? {
         val (scope, fingerprint) = recoveryBinding(commandScope, command, actor, authorize)
-        return DurableCommands(SerialSagaWriterDb(db, this.scope, writerEpoch, receiptRead = true), scope)
+        return DurableCommands(SerialSagaWriterDb(db, this.scope, writerEpoch, receiptRead = true, runtime = writeDb), scope)
             .lookup(actor, command.commandId, fingerprint, authorize)
     }
 
@@ -452,7 +456,7 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
         require(serialKey(commandScope))
         val binding = db.serialSagaCommandScope(scope, "cancel", commandScope)
         return SagaCancellation(if (write) SerialSagaWriterDb(writeDb, scope, writerEpoch, binding)
-            else SerialSagaWriterDb(db, scope, writerEpoch, receiptRead = true), binding)
+            else SerialSagaWriterDb(db, scope, writerEpoch, receiptRead = true, runtime = writeDb), binding)
     }
 
     private suspend fun DbContext.claim(recoverCapacity: Boolean): Work? {

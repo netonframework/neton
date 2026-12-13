@@ -48,7 +48,6 @@ import neton.saga.SagaStepResult
 import neton.saga.SagaStepTransport
 import neton.saga.SagaWorkerOutcome
 import neton.saga.SerialSagaAction
-import neton.saga.SerialSagaArchive
 import neton.saga.SerialSagaArchiveCommand
 import neton.saga.SerialSagaAuthorityRead
 import neton.saga.SerialSagaActivation
@@ -136,7 +135,7 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
         }
         SerialSagaRuntime(db, scope, definitions, epoch, capacity, businessTables)
     }
-    val archive = client?.let { SerialSagaArchive(db, scope, 60_000, epoch) }
+    val archive = saga?.archiveStore(60_000)
     val migration = endpoint?.let { SerialSagaMigration(db, it, capacity, businessTables) }
     val controlOrigin = getEnv("DC03_TRACE_MIGRATION_PEER")
 

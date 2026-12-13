@@ -18,8 +18,10 @@ data class SerialSagaArchiveCommand(val sagaId: String, val commandId: String, v
  * Bind to an authoritative PostgreSQL primary. Keep the retention policy identical on all writers;
  * [minimumRetentionMillis] is a deployment floor, not a request parameter.
  */
-class SerialSagaArchive(private val db: DbContext, private val scope: SagaStartScope, private val minimumRetentionMillis: Long,
-    private val writerEpoch: Long) {
+class SerialSagaArchive internal constructor(private val db: DbContext, private val scope: SagaStartScope,
+    private val minimumRetentionMillis: Long, private val writerEpoch: Long, private val runtime: SerialSagaCapacityDb?) {
+    constructor(db: DbContext, scope: SagaStartScope, minimumRetentionMillis: Long, writerEpoch: Long) :
+        this(db, scope, minimumRetentionMillis, writerEpoch, null)
     constructor(db: DbContext, scope: SagaStartScope, minimumRetentionMillis: Long) : this(db, scope, minimumRetentionMillis, 0)
 
     init { require(db.dialect is PostgresDialect && minimumRetentionMillis in 1..31_536_000_000L && writerEpoch >= 0) }
@@ -28,7 +30,7 @@ class SerialSagaArchive(private val db: DbContext, private val scope: SagaStartS
     suspend fun archive(command: SerialSagaArchiveCommand, actor: String,
         authorize: suspend () -> Boolean): CommandReceipt {
         val (domain, fingerprint) = binding(command, actor, authorize)
-        return DurableCommands(SerialSagaWriterDb(db, scope, writerEpoch, domain), domain)
+        return DurableCommands(SerialSagaWriterDb(db, scope, writerEpoch, domain, runtime = runtime), domain)
             .execute(actor, command.commandId, fingerprint, authorize) decide@{
             val key = mapOf("id" to command.sagaId)
             val saga = fetchAll("""
@@ -41,6 +43,11 @@ class SerialSagaArchive(private val db: DbContext, private val scope: SagaStartS
             if (saga.int("revision") != command.expectedRevision || saga.string("state") !in setOf("SUCCEEDED", "COMPENSATED"))
                 return@decide CommandDecision.CONFLICT
 
+            // Pin the registered effects until the redaction and its audit commit together.
+            for (table in runtime?.businessTables.orEmpty()) {
+                if (fetchAll("SELECT 1 FROM public.\"$table\" WHERE saga_id=CAST(:id AS uuid) LIMIT 2 FOR SHARE",
+                        key).size != 1) throw SerialSagaWriterFenced()
+            }
             // Pin the exact payload set before computing digests. A concurrent update that
             // finishes during the lock wait must be visible to the eligibility check.
             val intents = fetchAll("""
@@ -75,7 +82,7 @@ class SerialSagaArchive(private val db: DbContext, private val scope: SagaStartS
     suspend fun findArchive(command: SerialSagaArchiveCommand, actor: String,
         authorize: suspend () -> Boolean): CommandReceipt? {
         val (domain, fingerprint) = binding(command, actor, authorize)
-        return DurableCommands(SerialSagaWriterDb(db, scope, writerEpoch, receiptRead = true), domain)
+        return DurableCommands(SerialSagaWriterDb(db, scope, writerEpoch, receiptRead = true, runtime = runtime), domain)
             .lookup(actor, command.commandId, fingerprint, authorize)
     }
 

@@ -170,6 +170,8 @@ internal class SerialSagaWriterDb(
     private val epoch: Long,
     private val commandScope: String? = null,
     private val receiptRead: Boolean = false,
+    // Read-only receipts and archive commands need the binding, not a capacity reservation.
+    private val runtime: SerialSagaCapacityDb? = db as? SerialSagaCapacityDb,
 ) : DbContext by db {
     override suspend fun <R> transaction(block: suspend DbContext.() -> R): R = db.transaction {
         if (receiptRead) {
@@ -185,9 +187,17 @@ internal class SerialSagaWriterDb(
         } catch (_: SerialSagaMaintenanceBusy) {
             throw SerialSagaWriterFenced()
         }
-        if (!serialSagaWriterAuthorizedUnderLock(scope, epoch, installed, runtime = db as? SerialSagaCapacityDb,
+        if (!serialSagaWriterAuthorizedUnderLock(scope, epoch, installed, runtime = runtime,
                 bind = commandScope == null && !receiptRead))
             throw SerialSagaWriterFenced()
+        // Legacy standalone archives have no registered business tables. Never let one
+        // bypass an application-bound cutover, even for an already recorded decision.
+        if (runtime == null && installed) serialSagaCutover(scope)?.let { plan ->
+            val tables = plan.stringOrNull("business_tables")
+            if ((tables != null && Json.decodeFromString<List<String>>(tables).isNotEmpty()) ||
+                serialSagaPoolMatches(scope, plan.stringOrNull("capacity_pool")) != true)
+                throw SerialSagaWriterFenced()
+        }
         if (commandScope != null && installed) execute("""
             INSERT INTO ns_serial_saga_command_scope(namespace,tenant,caller_scope,command_scope)
             VALUES (:ns,:tenant,:caller,:command) ON CONFLICT (namespace,tenant,caller_scope,command_scope) DO NOTHING
