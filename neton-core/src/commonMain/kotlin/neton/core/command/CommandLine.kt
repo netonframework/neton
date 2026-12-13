@@ -14,6 +14,7 @@ import neton.core.config.ConfigOverrideException
 class CommandLine(
     private val commands: List<CommandSpec>,
     private val bindings: List<CommandBinding> = emptyList(),
+    private val diagnostic: (String) -> Unit = { println(it) },
 ) {
     /** Null delegates to the normal serving path. The generated Native main owns process exit. */
     fun dispatch(args: Array<String>, hasServer: Boolean, block: Neton.LaunchBuilder.() -> Unit): Int? {
@@ -59,23 +60,23 @@ class CommandLine(
             return usage("Invalid arguments for ${spec.name}. Run ${spec.name} --help.")
         }
         return try {
-            val call = CommandCall(spec, bindings, parser.values)
+            val call = CommandCall(spec, bindings, parser.values, diagnostic)
             Neton.LaunchBuilder().runCommand(overrides.toTypedArray(), call, block)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (busy: Neton.RuntimeActive) {
-            println(busy.message)
+            diagnostic(busy.message.orEmpty())
             1
         } catch (_: ConfigOverrideException) {
             usage("Unknown configuration override.")
         } catch (failure: Exception) {
-            println("Command ${spec.name} failed (${failure::class.simpleName})")
+            diagnostic("Command ${spec.name} failed (${failure::class.simpleName})")
             1
         }
     }
 
     private fun usage(message: String): Int {
-        println(message)
+        diagnostic(message)
         return 2
     }
 }

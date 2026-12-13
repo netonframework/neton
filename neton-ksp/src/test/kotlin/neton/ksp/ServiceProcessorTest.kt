@@ -33,7 +33,7 @@ class ServiceProcessorTest {
                 class CommandParameter(name: String, type: kotlin.reflect.KClass<*>, help: String)
                 class CommandSpec(name: String, description: String, params: List<CommandParameter>,
                     deps: List<kotlin.reflect.KClass<*>>, create: (neton.core.component.NetonContext, Map<String, Any>) -> NetonCommand)
-                class CommandLine(commands: List<CommandSpec>, bindings: List<CommandBinding>) {
+                class CommandLine(commands: List<CommandSpec>, bindings: List<CommandBinding>, diagnostic: (String) -> Unit = {}) {
                     suspend fun execute(args: Array<String>, block: neton.core.Neton.LaunchBuilder.() -> Unit): Int = 0
                     fun dispatch(args: Array<String>, hasServer: Boolean, block: neton.core.Neton.LaunchBuilder.() -> Unit): Int? = null
                 }

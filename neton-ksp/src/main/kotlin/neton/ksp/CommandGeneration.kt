@@ -77,6 +77,10 @@ internal class CommandGeneration(private val env: SymbolProcessorEnvironment, pr
             private fun cli() = $API.CommandLine($all, $deps)
             suspend fun execute(args: Array<String>, block: neton.core.Neton.LaunchBuilder.() -> Unit = {}): Int =
                 cli().execute(args, block)
+            suspend fun executeWithDiagnostics(
+                args: Array<String>, diagnostic: (String) -> Unit,
+                block: neton.core.Neton.LaunchBuilder.() -> Unit = {},
+            ): Int = $API.CommandLine($all, $deps, diagnostic).execute(args, block)
         """.trimIndent().prependIndent("    ")
     }
 

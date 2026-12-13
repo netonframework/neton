@@ -30,7 +30,9 @@ internal class FakeMigrationDb(
     private val onScriptStatement: ((String) -> Throwable?)? = null,
     /** Simulates pooled DDL visibility: history CREATE is visible externally only after tx commit. */
     private val historyCreateRequiresCommit: Boolean = false,
-) : DbContext {
+) : DbContext, MigrationSession {
+    override suspend fun <T> withPinnedSession(block: suspend (DbContext) -> T): T = block(this)
+
     override val dialect: Dialect = PostgresDialect
 
     override val interceptors: List<QueryInterceptor> = emptyList()
@@ -47,6 +49,9 @@ internal class FakeMigrationDb(
 
     override suspend fun fetchAll(sql: String, params: Map<String, Any?>): List<Row> {
         val s = sql.trim()
+        if (s.startsWith("SELECT hashtextextended")) return listOf(SingleColRow("lock_key" to "1"))
+        if (s.startsWith("SELECT pg_try_advisory_lock")) return listOf(SingleColRow("held" to "true"))
+        if (s.startsWith("SELECT pg_advisory_unlock")) return listOf(SingleColRow("released" to "true"))
         if (s.startsWith("SELECT current_schema()")) {
             return listOf(SingleColRow("table_schema" to "public"))
         }

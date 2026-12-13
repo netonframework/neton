@@ -50,6 +50,13 @@ class CommandLineTest {
         ))
     }
 
+    @Test fun embeddedCallerCanCaptureUsageDiagnostics() = runBlocking {
+        val messages = mutableListOf<String>()
+        val cli = CommandLine(emptyList(), diagnostic = { messages += it })
+        assertEquals(2, cli.execute(arrayOf("missing")) { fail("unexpected launch") })
+        assertEquals(listOf("Unknown command. Run list for available commands."), messages)
+    }
+
     @Test fun parsesBeforeRunningTheBuilder() = runBlocking {
         val line = cli(mutableListOf()) { error("unexpected invocation") }
         for (args in listOf(listOf("--version"), listOf("list"), listOf("help", "work"), listOf("work", "-h"))) {

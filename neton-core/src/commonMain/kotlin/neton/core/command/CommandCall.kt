@@ -10,6 +10,7 @@ internal class CommandCall(
     private val spec: CommandSpec,
     private val bindings: List<CommandBinding>,
     private val values: Map<String, Any>,
+    val diagnostic: (String) -> Unit = { println(it) },
 ) {
     var result = 1
     var cleanupFailed = false

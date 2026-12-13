@@ -1,5 +1,8 @@
 package neton.database.migration
 
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlin.time.Clock
 import kotlin.time.ExperimentalTime
 import neton.core.module.MigrationDialect
@@ -34,14 +37,21 @@ class MigrationEngine(
 
     private val history = SchemaHistoryRepository(db, config)
 
-    /**
-     * 执行命令。Engine 是 pure 函数: 不抛、不写 stdout、不调 exit。
-     */
+    /** A read-only snapshot. UP never consumes a caller-supplied plan. */
+    suspend fun plan(sources: List<MigrationSource>): MigrationPlan {
+        val (scripts, warnings) = flatten(sources)
+        return MigrationPlanner.plan(runStatus(scripts, warnings, history.exists()))
+    }
+
     suspend fun run(command: MigrationCommand, sources: List<MigrationSource>): MigrationResult {
         val (scripts, warnings) = flatten(sources)
         return when (command) {
-            MigrationCommand.STATUS -> runStatus(scripts, warnings)
-            MigrationCommand.UP -> runUp(scripts, warnings)
+            MigrationCommand.STATUS -> runStatus(scripts, warnings, history.exists())
+            MigrationCommand.UP -> if (config.dialect == MigrationDialect.POSTGRESQL) {
+                MigrationLock(config).run(db) { pinned ->
+                    MigrationEngine(pinned, config).runUp(scripts, warnings)
+                }
+            } else runUp(scripts, warnings)
             MigrationCommand.VERIFY -> runVerify(scripts, warnings)
         }
     }
@@ -50,8 +60,11 @@ class MigrationEngine(
     // STATUS
     // ============================================================
 
-    private suspend fun runStatus(scripts: List<OwnedScript>, warnings: List<String>): MigrationResult {
-        val historyExists = history.exists()
+    private suspend fun runStatus(
+        scripts: List<OwnedScript>,
+        warnings: List<String>,
+        historyExists: Boolean,
+    ): MigrationResult.Status {
         if (!historyExists) {
             val views = scripts.map {
                 MigrationResult.ScriptView(
@@ -59,6 +72,7 @@ class MigrationEngine(
                     version = it.version,
                     description = it.description,
                     state = MigrationResult.ScriptState.PENDING,
+                    diskChecksum = it.checksum,
                 )
             }
             return MigrationResult.Status(
@@ -103,6 +117,7 @@ class MigrationEngine(
                     version = s.version,
                     description = s.description,
                     state = MigrationResult.ScriptState.PENDING,
+                    diskChecksum = s.checksum,
                 )
             }
         }
@@ -123,6 +138,7 @@ class MigrationEngine(
         if (!history.exists()) {
             return MigrationResult.Aborted(
                 reason = "history table '${config.historyTable}' does not exist; nothing to verify",
+                code = MigrationError.HISTORY_MISSING,
                 warnings = warnings,
             )
         }
@@ -171,36 +187,15 @@ class MigrationEngine(
     private suspend fun runUp(scripts: List<OwnedScript>, warnings: List<String>): MigrationResult {
         history.ensureExists()
 
-        val executed = history.listAll()
-        val executedSuccessKey = executed.filter { it.success }.associateBy { it.moduleId to it.version }
-        val executedFailed = executed.filter { !it.success }
-        if (executedFailed.isNotEmpty()) {
-            val items = executedFailed.joinToString(", ") { "[${it.moduleId}]V${it.version}" }
-            return MigrationResult.Aborted(
-                reason = "previously failed migrations require manual intervention: $items",
-                warnings = warnings,
-            )
-        }
-
-        val scriptsByKey = scripts.associateBy { it.moduleId to it.version }
-        val mismatches = executedSuccessKey.values.filter { row ->
-            val script = scriptsByKey[row.moduleId to row.version]
-            script != null && script.checksum != row.checksum
-        }
-        if (mismatches.isNotEmpty()) {
-            val items = mismatches.joinToString(", ") { "[${it.moduleId}]V${it.version}" }
-            return MigrationResult.Aborted(
-                reason = "checksum mismatch detected for applied migrations: $items",
-                warnings = warnings,
-            )
-        }
-
-        val pending = scripts.filter { (it.moduleId to it.version) !in executedSuccessKey }
+        val plan = MigrationPlanner.plan(runStatus(scripts, warnings, historyExists = true))
+        plan.blocker?.let { return it }
+        val pendingKeys = plan.pending.mapTo(mutableSetOf()) { it.moduleId to it.version }
+        val pending = scripts.filter { (it.moduleId to it.version) in pendingKeys }
         if (pending.isEmpty()) {
             return MigrationResult.Up(
                 historyTable = config.historyTable,
                 applied = emptyList(),
-                skipped = executedSuccessKey.size,
+                skipped = plan.status.executedCount,
                 warnings = warnings,
             )
         }
@@ -208,10 +203,13 @@ class MigrationEngine(
         val applied = mutableListOf<MigrationResult.AppliedScript>()
 
         for (script in pending) {
+            currentCoroutineContext().ensureActive()
             val start = currentTimeMillis()
             val statements = MigrationSqlSplitter.split(script.content)
 
             val outcome = runCatching { applyScriptAndRecord(script, statements, start) }
+            outcome.exceptionOrNull()?.let { if (it is CancellationException) throw it }
+            currentCoroutineContext().ensureActive()
             val duration = outcome.getOrElse { currentTimeMillis() - start }
 
             if (outcome.isSuccess) {
@@ -249,7 +247,7 @@ class MigrationEngine(
                 return MigrationResult.Up(
                     historyTable = config.historyTable,
                     applied = applied,
-                    skipped = executedSuccessKey.size,
+                    skipped = plan.status.executedCount,
                     failedAt = failed,
                     warnings = warnings,
                 )
@@ -259,7 +257,7 @@ class MigrationEngine(
         return MigrationResult.Up(
             historyTable = config.historyTable,
             applied = applied,
-            skipped = executedSuccessKey.size,
+            skipped = plan.status.executedCount,
             warnings = warnings,
         )
     }

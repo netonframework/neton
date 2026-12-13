@@ -26,7 +26,9 @@ import neton.core.module.MigrationDialect
 data class MigrationConfig(
     val dialect: MigrationDialect,
     val historyTable: String = DEFAULT_HISTORY_TABLE,
+    val lockTimeoutSeconds: Int = 60,
 ) {
+    init { require(lockTimeoutSeconds >= 0) }
     companion object {
         const val DEFAULT_HISTORY_TABLE: String = "neton_schema_history"
     }

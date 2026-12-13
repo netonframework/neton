@@ -484,4 +484,26 @@ class MigrationEngineContractTest {
         assertTrue(u.ok)
         assertEquals(0, u.applied.size)
     }
+
+    @Test
+    fun planIsReadOnlyAndOrderedLikeUp() = runTest {
+        val db = FakeMigrationDb()
+        val engine = MigrationEngine(db, config)
+        val sources = sourcesOf(Triple("z", "10", "a"), Triple("z", "2", "b"), Triple("a", "1", "c"))
+        val plan = engine.plan(sources)
+        assertTrue(db.executedSql.isEmpty())
+        assertNull(plan.blocker)
+        assertEquals(listOf("b", "a", "c"), plan.pending.map { it.diskChecksum })
+        val up = engine.run(MigrationCommand.UP, sources) as MigrationResult.Up
+        assertEquals(plan.pending.map { it.moduleId to it.version }, up.applied.map { it.moduleId to it.version })
+        assertTrue(engine.plan(sources).pending.isEmpty())
+    }
+
+    @Test
+    fun planAndUpAgreeOnMissingHistoryScript() = runTest {
+        val engine = MigrationEngine(FakeMigrationDb(listOf(history("old", "001", "ck"))), config)
+        assertEquals(MigrationError.SCRIPT_MISSING, engine.plan(emptyList()).blocker?.code)
+        val aborted = engine.run(MigrationCommand.UP, emptyList()) as MigrationResult.Aborted
+        assertEquals(MigrationError.SCRIPT_MISSING, aborted.code)
+    }
 }

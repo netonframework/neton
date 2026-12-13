@@ -14,7 +14,7 @@ sealed class MigrationResult {
         val version: String,
         val description: String,
         val state: ScriptState,
-        /** state == CHECKSUM_MISMATCH 时填,其它 null。 */
+        /** 嵌入脚本存在时提供。 */
         val diskChecksum: String? = null,
         val historyChecksum: String? = null,
         /** state == FAILED 时填。 */
@@ -53,6 +53,7 @@ sealed class MigrationResult {
         override val warnings: List<String>,
     ) : MigrationResult() {
         val pendingCount: Int get() = scripts.count { it.state == ScriptState.PENDING }
+        val missingCount: Int get() = scripts.count { it.state == ScriptState.MISSING_ON_DISK }
         val mismatchCount: Int get() = scripts.count { it.state == ScriptState.CHECKSUM_MISMATCH }
         val failedCount: Int get() = scripts.count { it.state == ScriptState.FAILED }
         val executedCount: Int get() = scripts.count { it.state == ScriptState.EXECUTED }
@@ -78,6 +79,7 @@ sealed class MigrationResult {
         override val warnings: List<String>,
     ) : MigrationResult() {
         val ok: Boolean get() = failedAt == null
+        val error: MigrationError? get() = if (ok) null else MigrationError.SCRIPT_FAILED
     }
 
     data class AppliedScript(
@@ -95,5 +97,7 @@ sealed class MigrationResult {
     data class Aborted(
         val reason: String,
         override val warnings: List<String> = emptyList(),
+        val code: MigrationError = MigrationError.MIGRATION_FAILED,
+        val status: Status? = null,
     ) : MigrationResult()
 }

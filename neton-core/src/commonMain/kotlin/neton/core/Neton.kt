@@ -528,7 +528,7 @@ class Neton private constructor() {
                                 logLifecycleStopFailure(log, "component:${component::class.simpleName}", error)
                             } else {
                                 command.cleanupFailed = true
-                                println("Command cleanup failed (${component::class.simpleName})")
+                                command.diagnostic("Command cleanup failed (${component::class.simpleName})")
                             }
                         }
                     }

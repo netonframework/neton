@@ -12,7 +12,7 @@ import neton.database.api.Row
 import neton.database.sql.Dialect
 
 internal class SqlxSessionProvider(
-    root: QueryExecutor,
+    val root: QueryExecutor,
     dialect: Dialect,
 ) : DbSessionProvider by CoroutineDbSessionProvider(
     root = ExecutorSession(root, dialect),

@@ -1,5 +1,9 @@
 package neton.database.adapter.sqlx
 
+import io.github.smyrgeorge.sqlx4k.ConnectionPool
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
+import neton.database.migration.MigrationSession
 import neton.database.api.DbContext
 import neton.database.api.DbSessionProvider
 import neton.database.api.QueryInterceptor
@@ -19,7 +23,20 @@ import kotlin.time.measureTimedValue
 internal class SqlxDbContext(
     private val sessions: DbSessionProvider,
     override val interceptors: List<QueryInterceptor> = emptyList(),
-) : DbContext {
+) : DbContext, MigrationSession {
+    override suspend fun <T> withPinnedSession(block: suspend (DbContext) -> T): T {
+        check(!inTransaction()) { "Migration requires its own session" }
+        val pool = (sessions as SqlxSessionProvider).root as ConnectionPool
+        val connection = withContext(NonCancellable) { pool.acquire().getOrThrow() }
+        try {
+            val pinned = SqlxDbContext(SqlxSessionProvider(connection, dialect), interceptors)
+            pinned.execute("SET search_path TO DEFAULT")
+            return block(pinned)
+        } finally {
+            withContext(NonCancellable) { connection.close().getOrThrow() }
+        }
+    }
+
     override val dialect: Dialect get() = sessions.dialect
 
     override suspend fun fetchAll(sql: String, params: Map<String, Any?>): List<Row> =
