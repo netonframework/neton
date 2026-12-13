@@ -100,8 +100,24 @@ class AsyncInbox private constructor(private val db: DbContext, private val scop
         }
     }
 
+    // Worker-local scheduling hint only. A rollback leaves the original receipt eligible.
+    // Seek with the ready index instead of accumulating skipped IDs or scanning by offset.
+    private class RecoveryScan {
+        var after: Map<String, String> = emptyMap()
+            private set
+        val filter: String get() = if (after.isEmpty()) "" else
+            "AND (received_at,message_id) > (CAST(CAST(:afterTime AS text) AS timestamptz),:afterMessage)"
+
+        fun selected(row: Row) {
+            after = mapOf("afterTime" to row.string("received"), "afterMessage" to row.string("message_id"))
+        }
+
+        fun reset() { after = emptyMap() }
+    }
+
     /**
      * Run a lifecycle-owned worker, with bounded backoff on unexpected transaction failures.
+     * After a failed attempt, later eligible messages may run before the original is retried.
      * Re-enters through the durable Inbox; the effect must remain local and transactional.
      * Supply [rejectionLeaseMillis] when the effect can throw [AsyncInboxRejected]. Cancel and join before closing the pool.
      */
@@ -118,20 +134,27 @@ class AsyncInbox private constructor(private val db: DbContext, private val scop
         require(pollMillis in 10..5_000 && (rejectionLeaseMillis == null || rejectionLeaseMillis in 1..60_000))
         db.fetchAll("SELECT result,rejection,owner_token$effectColumns FROM nd_async_inbox LIMIT 0")
         var backoff = pollMillis
+        val scan = RecoveryScan()
         while (true) {
             currentCoroutineContext().ensureActive()
+            val previous = scan.after
             try {
-                val processed = if (rejectionLeaseMillis == null) processNext(effect)
-                    else processNextDeciding(rejectionLeaseMillis, effect)
-                backoff = pollMillis
+                val processed = if (rejectionLeaseMillis == null) processNext(scan, effect)
+                    else processNextDeciding(rejectionLeaseMillis, scan, effect)
+                // A lost decision grant also returns false, but selected a real candidate.
+                // Wrap only at the end of the scan; an empty suffix must not reset failure backoff.
+                if (processed || scan.after == previous) scan.reset()
+                if (processed || previous.isEmpty()) backoff = pollMillis
                 if (!processed) delay(pollMillis)
             } catch (_: InboxUnavailable) {
+                scan.reset()
                 delay(250)
                 backoff = pollMillis
             } catch (failure: Exception) {
                 // A nested handler/sink timeout rolled back one attempt, not the worker.
                 currentCoroutineContext().ensureActive()
                 if (failure is CancellationException && failure !is TimeoutCancellationException) throw failure
+                if (failure is DurableStoragePaused) scan.reset()
                 reportWorkerFailure(if (failure is DurableStoragePaused) onStoragePaused else onWorkerFailure)
                 delay(backoff)
                 backoff = (backoff * 2).coerceAtMost(5_000L)
@@ -300,15 +323,20 @@ class AsyncInbox private constructor(private val db: DbContext, private val scop
     }
 
     /** The row lock is the claim. Only bounded local transactional effects are allowed; do not perform network I/O here. */
-    suspend fun processNext(effect: suspend DbContext.(DeliveryIdentity, String) -> String): Boolean {
+    suspend fun processNext(effect: suspend DbContext.(DeliveryIdentity, String) -> String): Boolean =
+        processNext(null, effect)
+
+    private suspend fun processNext(scan: RecoveryScan?, effect: suspend DbContext.(DeliveryIdentity, String) -> String): Boolean {
         return db.inboxTransaction(scope, InboxProfile.ASYNC) {
             val row = fetchAll("""
-                SELECT message_id,invocation_id,digest,receipt_id::text AS rid,payload$effectColumns,$inputDigest AS input_digest,
+                SELECT received_at::text AS received,message_id,invocation_id,digest,receipt_id::text AS rid,payload$effectColumns,$inputDigest AS input_digest,
                        owner_token::text AS locked_token,extract(epoch FROM owner_until)::text AS locked_cutoff
                 FROM nd_async_inbox WHERE $where AND canonical_message_id IS NULL AND result IS NULL AND rejection IS NULL
                     AND (owner_until IS NULL OR owner_until<=clock_timestamp())
+                    ${scan?.filter.orEmpty()}
                 ORDER BY received_at,message_id LIMIT 1 FOR NO KEY UPDATE SKIP LOCKED
-            """.trimIndent(), scope.params()).singleOrNull() ?: return@inboxTransaction false
+            """.trimIndent(), scope.params() + scan?.after.orEmpty()).singleOrNull() ?: return@inboxTransaction false
+            scan?.selected(row)
             val identity = identity(row)
             val result = runEffect(row, identity, effect)
             currentCoroutineContext().ensureActive()
@@ -331,22 +359,24 @@ class AsyncInbox private constructor(private val db: DbContext, private val scop
         }
     }
 
-    private suspend fun claimDecision(leaseMillis: Long): Row? = try {
+    private suspend fun claimDecision(leaseMillis: Long, scan: RecoveryScan?): Row? = try {
         db.inboxTransaction(scope, InboxProfile.ASYNC) {
             fetchAll("""
             WITH candidate AS (
-                SELECT receipt_id,$inputDigest AS input_digest,gen_random_uuid() AS token,
+                SELECT receipt_id,message_id,received_at::text AS received,$inputDigest AS input_digest,gen_random_uuid() AS token,
                        clock_timestamp()+CAST(:lease AS bigint)*interval '1 millisecond' AS cutoff
                 FROM nd_async_inbox WHERE $where AND canonical_message_id IS NULL AND result IS NULL AND rejection IS NULL
                   AND (owner_until IS NULL OR owner_until<=clock_timestamp())
+                  ${scan?.filter.orEmpty()}
                 ORDER BY received_at,message_id LIMIT 1 FOR NO KEY UPDATE SKIP LOCKED
             ), installed AS (
                 UPDATE nd_async_inbox i SET owner_token=c.token,owner_until=c.cutoff
                 FROM candidate c WHERE i.receipt_id=c.receipt_id RETURNING 1
-            ) SELECT c.receipt_id::text AS rid,c.token::text AS token,c.input_digest,
+            ) SELECT c.receipt_id::text AS rid,c.token::text AS token,c.input_digest,c.message_id,c.received,
                      extract(epoch FROM c.cutoff)::text AS cutoff,EXISTS (SELECT FROM installed) AS written
               FROM candidate c
-            """.trimIndent(), scope.params() + ("lease" to leaseMillis)).singleOrNull()?.also {
+            """.trimIndent(), scope.params() + scan?.after.orEmpty() + ("lease" to leaseMillis)).singleOrNull()?.also {
+                scan?.selected(it)
                 // A suppressed UPDATE may have trigger writes; only an empty candidate can commit as idle.
                 if (!it.boolean("written")) throw DecisionClaimExpired()
                 suspend fun checkGrant(comparison: String) {
@@ -371,9 +401,13 @@ class AsyncInbox private constructor(private val db: DbContext, private val scop
     }
 
     /** Use for handlers with definitive rejection. A persisted claim fences the separate failure transaction. */
-    suspend fun processNextDeciding(leaseMillis: Long, effect: suspend DbContext.(DeliveryIdentity, String) -> String): Boolean {
+    suspend fun processNextDeciding(leaseMillis: Long, effect: suspend DbContext.(DeliveryIdentity, String) -> String): Boolean =
+        processNextDeciding(leaseMillis, null, effect)
+
+    private suspend fun processNextDeciding(leaseMillis: Long, scan: RecoveryScan?,
+        effect: suspend DbContext.(DeliveryIdentity, String) -> String): Boolean {
         require(leaseMillis in 1..60_000)
-        val claim = claimDecision(leaseMillis) ?: return false
+        val claim = claimDecision(leaseMillis, scan) ?: return false
         val key = scope.params() + mapOf("rid" to claim.string("rid"), "token" to claim.string("token"),
             "input" to claim.string("input_digest"), "cutoff" to claim.string("cutoff"))
         val owns = """$original AND owner_token=CAST(:token AS uuid) AND result IS NULL AND rejection IS NULL

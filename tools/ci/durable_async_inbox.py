@@ -422,6 +422,98 @@ def worker_recovers_in_place(binary):
         print("DC-14 Inbox PASS: same worker recovered from transaction failure; canonical effect committed once")
 
 
+def worker_fairness(binary):
+    for deciding in (False, True):
+        with ExitStack() as stack:
+            uri, sql = stack.enter_context(database("receiver"))
+            token = secrets.token_hex(32)
+            # Suppress the grant itself in deciding mode: a committed lease would
+            # let the next candidate through even without fair worker scheduling.
+            column = "owner_token" if deciding else "result"
+            sql(f"""
+                CREATE TABLE receipt_gate(id integer PRIMARY KEY);
+                INSERT INTO receipt_gate VALUES (1);
+                CREATE TABLE fixture_result_intent(receipt_id uuid PRIMARY KEY,receipt jsonb NOT NULL);
+                CREATE SEQUENCE blocked_first;
+                CREATE SEQUENCE blocked_second;
+                CREATE TABLE fairness_log(message_id text, both_seen boolean);
+                CREATE FUNCTION suppress_oldest() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    INSERT INTO fairness_log SELECT NEW.message_id,a.is_called AND b.is_called
+                        FROM blocked_first a CROSS JOIN blocked_second b;
+                    IF NEW.message_id='fair-01' THEN
+                        PERFORM nextval('blocked_first');
+                        RETURN NULL;
+                    ELSIF NEW.message_id='fair-02' THEN
+                        PERFORM nextval('blocked_second');
+                        RETURN NULL;
+                    END IF;
+                    RETURN NEW;
+                END $$;
+                CREATE TRIGGER suppress_oldest BEFORE UPDATE OF {column} ON nd_async_inbox
+                    FOR EACH ROW WHEN (NEW.{column} IS NOT NULL) EXECUTE FUNCTION suppress_oldest();
+            """)
+            expiry = int(sql("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint+120;"))
+            amounts = {"fair-01": 2, "fair-02": 5, "fair-03": 11}
+            wires, pending, completed = {}, {}, {}
+            with hold_table(sql, "receipt_gate") as blocked:
+                worker, port = start(stack, binary, "receiver", uri, token, async_inbox=True,
+                                     async_reject=deciding, async_terminal_intent=True)
+                blocked(1)
+                # Reverse insertion order so the tied timestamps require the message_id tie-break.
+                for message, amount in reversed(amounts.items()):
+                    identity = dict(protocolVersion=1, namespace="dc03", tenant="local", source="orders",
+                                    target="ledger", messageId=message, invocationId="credit-" + message,
+                                    requestDigest=hashlib.sha256(f"credit:v1:{amount}".encode()).hexdigest())
+                    wires[message] = json.dumps(dict(identity=identity, amount=amount, expiresAt=expiry))
+                    status, body = request(port, "/async/accept", wires[message], token)
+                    expect(status, 202)
+                    pending[message] = dict(identity=identity, receiptId=json.loads(body)["receiptId"],
+                                            state="RECEIVED", result=None)
+                    expect(json.loads(body), pending[message])
+                    completed[message] = dict(pending[message], state="SUCCEEDED", result=f"credited:{amount}")
+                sql("UPDATE nd_async_inbox SET received_at=statement_timestamp();")
+                expect(sql("""SELECT count(*),count(DISTINCT received_at),count(DISTINCT receipt_id)
+                              FROM nd_async_inbox WHERE canonical_message_id IS NULL;"""), "3|1|3")
+
+            def await_success(message):
+                end = time.monotonic() + 10
+                while True:
+                    status, body = request(port, "/async/result", wires[message], token)
+                    if status == 200:
+                        expect(json.loads(body), completed[message])
+                        return
+                    expect(status, 202)
+                    expect(json.loads(body), pending[message])
+                    assert time.monotonic() < end, f"{column} worker starved {message}"
+                    time.sleep(.025)
+
+            await_success("fair-03")
+            # Sequence advancement survives rollback; failed trigger writes must not.
+            expect(sql("SELECT message_id,both_seen FROM fairness_log;"), "fair-03|t")
+            expect(sql("SELECT balance,applies FROM ledger;"), "11|1")
+            expect(json.loads(sql("SELECT receipt FROM fixture_result_intent;")), completed["fair-03"])
+            expect(sql("""SELECT count(*) FROM nd_async_inbox WHERE result IS NULL AND rejection IS NULL
+                          AND owner_token IS NULL AND owner_until IS NULL;"""), "2")
+            for message in ("fair-01", "fair-02"):
+                status, body = request(port, "/async/result", wires[message], token)
+                expect(status, 202)
+                expect(json.loads(body), pending[message])
+
+            sql("DROP TRIGGER suppress_oldest ON nd_async_inbox;")
+            for message in amounts:
+                await_success(message)
+                status, body = request(port, "/async/accept", wires[message], token)
+                expect(status, 200)
+                expect(json.loads(body), completed[message])
+            expect(worker.poll(), None)
+            expect(sql("SELECT balance,applies FROM ledger;"), "18|3")
+            expect(sql("SELECT count(*) FROM nd_async_inbox;"), "3")
+            intents = sql("SELECT jsonb_agg(receipt ORDER BY receipt->'identity'->>'messageId') FROM fixture_result_intent;")
+            expect(json.loads(intents), [completed[message] for message in amounts])
+            print(f"DC-14 Inbox fairness PASS: two suppressed {column} writes, healthy progress and same-worker recovery")
+
+
 def witness_sink(sql):
     sql("""
         CREATE SEQUENCE sink_attempt;
@@ -1028,6 +1120,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
     worker_recovers_in_place(binary)
+    worker_fairness(binary)
     grant_rollback(binary)
     for mode in ("row-lock", "shutdown", "drain"):
         interrupted_effect(binary, mode)
