@@ -426,8 +426,14 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
                                 WHERE operation_id=$OP AND target_id=:target AND terminal_conflict_digest IS NULL
                                   AND $fenced
                             """.trimIndent(), proof + ("fingerprint" to fingerprint))
-                            return@settleEvidence if (recorded == 1L) SenderResultReconciliation.CONFLICT
-                                else SenderResultReconciliation.UNKNOWN
+                            if (recorded != 1L) return@settleEvidence SenderResultReconciliation.UNKNOWN
+                            check(fetchAll("""
+                                SELECT 1 FROM nd_result_target
+                                WHERE operation_id=$OP AND target_id=:target
+                                  AND terminal_conflict_digest=encode(sha256(convert_to(:fingerprint,'UTF8')),'hex')
+                                  AND terminal_conflict_at_ms>0 AND $fenced
+                            """.trimIndent(), proof + ("fingerprint" to fingerprint)).size == 1)
+                            return@settleEvidence SenderResultReconciliation.CONFLICT
                         }
                     }
                     else -> return@settleEvidence SenderResultReconciliation.UNKNOWN
@@ -440,8 +446,18 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
                     WHERE $fenced
                     ON CONFLICT (operation_id,target_id) DO NOTHING
                 """.trimIndent(), outcome)
-                if (inserted == 1L) SenderResultReconciliation.APPLIED
-                else SenderResultReconciliation.UNKNOWN
+                if (inserted != 1L) return@settleEvidence SenderResultReconciliation.UNKNOWN
+                // AFTER triggers and insert-time waits run after the original WHERE fence.
+                // Throw inside the transaction so uncertain() cannot commit a substituted or late fact.
+                check(fetchAll("""
+                    SELECT 1 FROM nd_remote_result
+                    WHERE operation_id=$OP AND target_id=:target AND result_version=1
+                      AND receipt_id=CAST(CAST(:receipt AS text) AS uuid) AND state=:state
+                      AND result IS NOT DISTINCT FROM CAST(:result AS text)
+                      AND rejection IS NOT DISTINCT FROM CAST(:rejection AS text)
+                      AND $fenced
+                """.trimIndent(), outcome).size == 1)
+                SenderResultReconciliation.APPLIED
             }
         }
     }

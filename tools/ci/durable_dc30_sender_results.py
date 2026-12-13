@@ -152,6 +152,19 @@ def run(binary):
             expect(push(origin, "ledger", failure), (403, b"FORBIDDEN"))
             expect(push(origin, "admin", failure), (401, b"unauthorized"))
             expect(src("SELECT count(*) FROM nd_remote_result;"), "0")
+            src("""
+                CREATE FUNCTION change_terminal() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    UPDATE nd_remote_result SET rejection='SUBSTITUTED'
+                    WHERE operation_id=NEW.operation_id AND target_id=NEW.target_id;
+                    RETURN NULL;
+                END $$;
+                CREATE TRIGGER change_terminal AFTER INSERT ON nd_remote_result
+                    FOR EACH ROW EXECUTE FUNCTION change_terminal();
+            """)
+            expect(push(origin, "audit", failure), (503, b"UNKNOWN"))
+            expect(src("SELECT count(*) FROM nd_remote_result;"), "0")
+            src("DROP TRIGGER change_terminal ON nd_remote_result; DROP FUNCTION change_terminal();")
             with ThreadPoolExecutor(max_workers=2) as pool:
                 audit_query = dict(q, target="audit")
                 with _hold_fixture_lock(src, f"""
@@ -177,6 +190,15 @@ def run(binary):
             mismatched = json.dumps(dict(json.loads(contradiction), receiptId=str(uuid.uuid4())))
             expect(push(origin, "audit", mismatched), (409, b"CONFLICT"))
             expect(diagnostic(src, "audit"), "|")
+            src("""
+                CREATE FUNCTION change_diagnostic() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN NEW.terminal_conflict_digest=repeat('a',64); RETURN NEW; END $$;
+                CREATE TRIGGER change_diagnostic BEFORE UPDATE OF terminal_conflict_digest ON nd_result_target
+                    FOR EACH ROW EXECUTE FUNCTION change_diagnostic();
+            """)
+            expect(push(origin, "audit", contradiction), (503, b"UNKNOWN"))
+            expect(diagnostic(src, "audit"), "|")
+            src("DROP TRIGGER change_diagnostic ON nd_result_target; DROP FUNCTION change_diagnostic();")
             lock = f"""
                 SELECT pg_backend_pid() FROM nd_result_target
                 WHERE operation_id='{uuid.UUID(operation)}' AND target_id='audit' FOR UPDATE;
@@ -231,7 +253,30 @@ def run(binary):
         expect(status, 200)
         saved_wires = src("SELECT json_agg(query_wire ORDER BY target_id) FROM nd_result_target WHERE query_wire IS NOT NULL;")
         expect([json.loads(wire) for wire in json.loads(saved_wires)], intents)
-        expect(request(origin, "/outbox/drain", "1000", token)[0], 200)
+        # Witness an actual INSERT before the cutoff and hold it until after the cutoff.
+        # The nontransactional sequence proves the rejection was not an early admission failure.
+        src("""
+            CREATE SEQUENCE terminal_wait_witness;
+            CREATE FUNCTION wait_for_drain() RETURNS trigger LANGUAGE plpgsql AS $$
+            DECLARE cutoff timestamptz;
+            BEGIN
+                SELECT drain_deadline INTO STRICT cutoff FROM nd_outbox_writer WHERE singleton;
+                IF cutoff > clock_timestamp() THEN
+                    PERFORM nextval('terminal_wait_witness');
+                    PERFORM pg_sleep_until(cutoff + interval '1 millisecond');
+                END IF;
+                RETURN NULL;
+            END $$;
+            CREATE TRIGGER wait_for_drain AFTER INSERT ON nd_remote_result
+                FOR EACH ROW EXECUTE FUNCTION wait_for_drain();
+        """)
+        status, cutoff = request(origin, "/outbox/drain", "1000", token)
+        expect(status, 200)
+        expect(push(origin, "ledger", success), (503, b"UNKNOWN"))
+        expect(src("SELECT last_value,is_called FROM terminal_wait_witness;"), "1|t")
+        expect(src("SELECT target_id FROM nd_remote_result;"), "audit")
+        expect(request(origin, "/outbox/drain", "1000", token), (200, cutoff))
+        src("DROP TRIGGER wait_for_drain ON nd_remote_result; DROP FUNCTION wait_for_drain();")
         expect(request(origin, "/outbox/freeze", "", token), (200, b"true"))
         reconcile(origin, "ledger", "UNKNOWN")
         expect(push(origin, "ledger", success), (503, b"UNKNOWN"))

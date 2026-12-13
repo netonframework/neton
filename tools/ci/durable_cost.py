@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import secrets
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -65,7 +66,11 @@ def measure(sql, port, auth, profile, count, concurrency, deadline, operation=No
         data = dict(operationId=operation) if operation else dict(key=key, payload="7", deadline=deadline)
         body = json.dumps(data)
         started = time.monotonic_ns()
-        code, raw = request(port, "/outbox/" + route, body, auth)
+        try:
+            code, raw = request(port, "/outbox/" + route, body, auth)
+        except OSError as failure:
+            failure.add_note(f"DC-45 profile={profile} request={index} concurrency={concurrency}")
+            raise
         elapsed = time.monotonic_ns() - started
         expect(code, 200)
         receipts = {}
@@ -145,7 +150,7 @@ def profile_run(binary, profile, count=128, concurrency=16):
             sql("CREATE TABLE outbox_fixture_business (submission_key text PRIMARY KEY);")
             expect(sql("SELECT to_regclass('public.nd_outbox_writer') IS NULL;"), "t")
         auth = secrets.token_hex(32)
-        _, port = start(stack, binary, "outbox", uri, auth)
+        server, port = start(stack, binary, "outbox", uri, auth)
         deadline = int(sql("SELECT extract(epoch FROM clock_timestamp())::bigint + 600;"))
         operation = None
         if installed:
@@ -154,7 +159,22 @@ def profile_run(binary, profile, count=128, concurrency=16):
             expect(status, 200)
             if profile == "status":
                 operation = raw.decode()
-        result = measure(sql, port, auth, profile, count, concurrency, deadline, operation)
+        try:
+            result = measure(sql, port, auth, profile, count, concurrency, deadline, operation)
+        except Exception:
+            # Diagnose connection resets without retrying requests or exposing fixture credentials.
+            metrics = dict(profile=profile, serverExit=server.poll())
+            try:
+                metrics["businessRows"] = int(sql("SELECT count(*) FROM outbox_fixture_business;"))
+                metrics["sqlCalls"] = sum(row[1] for row in statements(sql).values())
+                proc = Path(f"/proc/{server.pid}")
+                if proc.exists():
+                    metrics["openDescriptors"] = len(list((proc / "fd").iterdir()))
+                    metrics["threads"] = len(list((proc / "task").iterdir()))
+            except Exception as probe_error:
+                metrics["probeFailure"] = type(probe_error).__name__
+            print(json.dumps(metrics), file=sys.stderr, flush=True)
+            raise
         expect(sql("SELECT count(*) FROM outbox_fixture_business;"), str(0 if operation else count))
         if installed:
             expected = str(1 + count * result["eventsPerTransaction"])
