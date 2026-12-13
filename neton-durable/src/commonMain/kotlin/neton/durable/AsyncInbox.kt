@@ -73,6 +73,10 @@ class AsyncInbox private constructor(private val db: DbContext, private val scop
     }
 
     private val where = "namespace=:ns AND tenant=:tenant AND source_id=:src AND target_id=:dst"
+    private val bindingColumns = if (reservedSink != null) ",result_operation_id,result_send_until" else ""
+    private val inputDigest = """encode(sha256(convert_to(jsonb_build_array(
+        message_id,invocation_id,digest,accept_until,payload$effectColumns$bindingColumns)::text,'UTF8')),'hex')"""
+    private val original = "$where AND canonical_message_id IS NULL AND receipt_id=CAST(:rid AS uuid) AND $inputDigest=:input"
     private class HandlerRejection(val rejection: AsyncInboxRejected) : Exception()
     private class DecisionClaimExpired : Exception()
 
@@ -178,11 +182,21 @@ class AsyncInbox private constructor(private val db: DbContext, private val scop
         }
     }
 
+    // A successful UPDATE count alone cannot establish what the terminal sink and business effect committed.
+    private suspend fun DbContext.verifyTerminal(input: Row, result: String?, rejection: String?) {
+        check(fetchAll("""
+            SELECT 1 FROM nd_async_inbox WHERE $original AND owner_token IS NULL AND owner_until IS NULL
+              AND result IS NOT DISTINCT FROM CAST(:result AS text)
+              AND rejection IS NOT DISTINCT FROM CAST(:rejection AS text)
+        """.trimIndent(), scope.params() + mapOf("rid" to input.string("rid"), "input" to input.string("input_digest"),
+            "result" to result, "rejection" to rejection)).size == 1) { "Inbox terminal decision changed" }
+    }
+
     /** The row lock is the claim. Only bounded local transactional effects are allowed; do not perform network I/O here. */
     suspend fun processNext(effect: suspend DbContext.(DeliveryIdentity, String) -> String): Boolean {
         return db.inboxTransaction(scope, InboxProfile.ASYNC) {
             val row = fetchAll("""
-                SELECT message_id,invocation_id,digest,receipt_id::text AS rid,payload$effectColumns
+                SELECT message_id,invocation_id,digest,receipt_id::text AS rid,payload$effectColumns,$inputDigest AS input_digest
                 FROM nd_async_inbox WHERE $where AND canonical_message_id IS NULL AND result IS NULL AND rejection IS NULL
                     AND (owner_until IS NULL OR owner_until<=clock_timestamp())
                 ORDER BY received_at,message_id LIMIT 1 FOR NO KEY UPDATE SKIP LOCKED
@@ -197,6 +211,7 @@ class AsyncInbox private constructor(private val db: DbContext, private val scop
                 AsyncInboxReceipt(identity, receiptId, AsyncInboxState.SUCCEEDED, result), terminalSink)
             check(execute("UPDATE nd_async_inbox SET result=:result,owner_token=NULL,owner_until=NULL WHERE receipt_id=CAST(:rid AS uuid) AND result IS NULL",
                 mapOf("result" to result, "rid" to receiptId)) == 1L)
+            verifyTerminal(row, result, null)
             true
         }
     }
@@ -207,22 +222,36 @@ class AsyncInbox private constructor(private val db: DbContext, private val scop
         val claim = db.inboxTransaction(scope, InboxProfile.ASYNC) {
             fetchAll("""
             WITH candidate AS (
-                SELECT receipt_id FROM nd_async_inbox WHERE $where AND canonical_message_id IS NULL AND result IS NULL AND rejection IS NULL
+                SELECT receipt_id,$inputDigest AS input_digest,gen_random_uuid() AS token,
+                       clock_timestamp()+CAST(:lease AS bigint)*interval '1 millisecond' AS cutoff
+                FROM nd_async_inbox WHERE $where AND canonical_message_id IS NULL AND result IS NULL AND rejection IS NULL
                   AND (owner_until IS NULL OR owner_until<=clock_timestamp())
                 ORDER BY received_at,message_id LIMIT 1 FOR NO KEY UPDATE SKIP LOCKED
-            ) UPDATE nd_async_inbox i SET owner_token=gen_random_uuid(),
-                owner_until=clock_timestamp()+CAST(:lease AS bigint)*interval '1 millisecond'
+            ) UPDATE nd_async_inbox i SET owner_token = c.token,
+                owner_until = c.cutoff
             FROM candidate c WHERE i.receipt_id=c.receipt_id
-            RETURNING i.receipt_id::text AS rid,i.owner_token::text AS token,
-                      extract(epoch FROM i.owner_until)::text AS cutoff
-            """.trimIndent(), scope.params() + ("lease" to leaseMillis)).singleOrNull()
+            RETURNING c.receipt_id::text AS rid,c.token::text AS token,c.input_digest,
+                      extract(epoch FROM c.cutoff)::text AS cutoff
+            """.trimIndent(), scope.params() + ("lease" to leaseMillis)).singleOrNull()?.also {
+                check(fetchAll("""
+                    SELECT 1 FROM nd_async_inbox WHERE $original AND owner_token=CAST(:token AS uuid)
+                      AND extract(epoch FROM owner_until)=CAST(:cutoff AS numeric) AND result IS NULL AND rejection IS NULL
+                """.trimIndent(), scope.params() + mapOf("rid" to it.string("rid"), "token" to it.string("token"),
+                    "input" to it.string("input_digest"), "cutoff" to it.string("cutoff"))).size == 1) {
+                    "Inbox claim changed"
+                }
+            }
         } ?: return false
-        val key = mapOf("rid" to claim.string("rid"), "token" to claim.string("token"))
-        val owns = "receipt_id=CAST(:rid AS uuid) AND owner_token=CAST(:token AS uuid) AND result IS NULL AND rejection IS NULL"
+        val key = scope.params() + mapOf("rid" to claim.string("rid"), "token" to claim.string("token"),
+            "input" to claim.string("input_digest"), "cutoff" to claim.string("cutoff"))
+        val owns = """$original AND owner_token=CAST(:token AS uuid) AND result IS NULL AND rejection IS NULL
+            AND extract(epoch FROM owner_until)<=CAST(:cutoff AS numeric)"""
         val live = "$owns AND owner_until>clock_timestamp()"
         // UPDATE clears owner_until. Its triggers may have waited past the original claim.
-        suspend fun DbContext.verifyDecision(updated: Long) {
-            if (updated != 1L || !withinOriginalLease(claim.string("cutoff"))) throw DecisionClaimExpired()
+        suspend fun DbContext.verifyDecision(updated: Long, result: String?, rejection: String?) {
+            if (updated != 1L) throw DecisionClaimExpired()
+            verifyTerminal(claim, result, rejection)
+            if (!withinOriginalLease(claim.string("cutoff"))) throw DecisionClaimExpired()
         }
         return try {
             db.inboxTransaction(scope, InboxProfile.ASYNC) {
@@ -242,7 +271,7 @@ class AsyncInbox private constructor(private val db: DbContext, private val scop
                     AsyncInboxReceipt(identity, claim.string("rid"), AsyncInboxState.SUCCEEDED, result), terminalSink)
                 val updated = execute("UPDATE nd_async_inbox SET result=:result,owner_token=NULL,owner_until=NULL WHERE $live",
                     key + ("result" to result))
-                verifyDecision(updated)
+                verifyDecision(updated, result, null)
                 true
             }
         } catch (_: DecisionClaimExpired) {
@@ -259,7 +288,7 @@ class AsyncInbox private constructor(private val db: DbContext, private val scop
                 }
                 val updated = execute("UPDATE nd_async_inbox SET rejection=:code,owner_token=NULL,owner_until=NULL WHERE $live",
                     key + ("code" to failed.rejection.code))
-                verifyDecision(updated)
+                verifyDecision(updated, null, failed.rejection.code)
                 true
             } } catch (_: DecisionClaimExpired) { false }
         }

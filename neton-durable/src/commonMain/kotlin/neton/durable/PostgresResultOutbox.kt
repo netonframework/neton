@@ -469,19 +469,25 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
         invalidFailure: String?): Boolean {
         var swept = 0L
         val binding = if (bound) ",i.result_operation_id::text AS bound_operation,i.result_send_until AS bound_deadline" else ""
+        val reservation = if (bound) ",i.result_operation_id,i.result_send_until" else ""
+        // Pin the canonical decision, not just the serialized push: the Inbox owns its identity and trace.
+        val decision = """encode(sha256(convert_to(jsonb_build_array(
+            i.message_id,i.invocation_id,i.digest,i.canonical_message_id,i.result,i.rejection,
+            i.receiver_trace_id,i.receiver_parent_span_id$reservation)::text,'UTF8')),'hex')"""
+        val sameDecision = """
+            SELECT 1 FROM nd_async_inbox i WHERE $inboxWhere AND i.receipt_id=CAST(:receipt AS uuid)
+              AND i.canonical_message_id IS NULL AND $decision=:decision
+        """.trimIndent()
         val owned = "receipt_id=CAST(:receipt AS uuid) AND lease_token=CAST(:token AS uuid)"
         val intact = """
             $owned AND $inboxWhere AND state='LEASED' AND attempts=:attempts AND send_until=:deadline
             AND lease_until<=CAST(:cutoff AS timestamptz)
             AND encode(sha256(convert_to(wire,'UTF8')),'hex')=:digest
-            AND EXISTS (SELECT 1 FROM nd_async_inbox WHERE $inboxWhere AND receipt_id=CAST(:receipt AS uuid)
-                AND receiver_trace_id IS NOT DISTINCT FROM CAST(:trace AS text)
-                AND receiver_parent_span_id IS NOT DISTINCT FROM CAST(:parent AS text))
+            AND EXISTS ($sameDecision)
         """.trimIndent()
         fun Row.claimArgs() = args + mapOf("receipt" to string("id"), "token" to string("token"),
             "attempts" to int("attempts"), "deadline" to long("send_until"), "cutoff" to string("cutoff"),
-            "digest" to string("wire_digest"), "trace" to stringOrNull("receiver_trace_id"),
-            "parent" to stringOrNull("receiver_parent_span_id"))
+            "digest" to string("wire_digest"), "decision" to string("decision_digest"))
         val row = dispatchTransaction {
             inboxAdmission(scope, InboxProfile.ASYNC)
             // V057 charges a new canonical receipt with a nonblocking scope lock. An idle
@@ -514,7 +520,7 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
             """.trimIndent(), args).isNotEmpty()) return@dispatchTransaction null
             fetchAll("""
                 WITH due AS (
-                    SELECT receipt_id,wire,send_until,attempts+1 AS attempt,gen_random_uuid() AS token,
+                    SELECT receipt_id,wire,send_until,next_attempt_at,attempts+1 AS attempt,gen_random_uuid() AS token,
                         LEAST(clock_timestamp()+interval '10 seconds',to_timestamp(send_until)) AS cutoff
                     FROM nd_async_result_outbox WHERE $inboxWhere AND attempts<8
                       AND send_until>extract(epoch FROM clock_timestamp())
@@ -525,9 +531,10 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
                     lease_until=due.cutoff,attempts=due.attempt
                 FROM due JOIN nd_async_inbox i USING (receipt_id) WHERE o.receipt_id=due.receipt_id
                 RETURNING due.receipt_id::text AS id,due.token::text AS token,due.wire,due.attempt AS attempts,
-                    due.cutoff::text AS cutoff,encode(sha256(convert_to(due.wire,'UTF8')),'hex') AS wire_digest,
+                    due.cutoff::text AS cutoff,due.next_attempt_at::text AS scheduled,
+                    encode(sha256(convert_to(due.wire,'UTF8')),'hex') AS wire_digest,
                     i.receiver_trace_id,i.receiver_parent_span_id,i.message_id,i.invocation_id,
-                    i.digest,i.result,i.rejection,due.send_until$binding
+                    i.digest,i.result,i.rejection,due.send_until,$decision AS decision_digest$binding
             """.trimIndent(), args).singleOrNull()?.also { claim ->
                 // Check the locked selection against the stored row after all statement triggers.
                 check(fetchAll("SELECT 1 FROM nd_async_result_outbox WHERE $intact", claim.claimArgs()).size == 1)
@@ -542,7 +549,7 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
         """.trimIndent(), row.claimArgs()).singleOrNull()?.string("cutoff")
 
         // Roll back late settlement including any capacity released by the update.
-        suspend fun DbContext.verifySettlement(state: String, failure: String?, cutoff: String) {
+        suspend fun DbContext.verifySettlement(state: String, failure: String?, cutoff: String, scheduled: String) {
             val live = fetchAll("""
                 SELECT clock_timestamp()<CAST(:cutoff AS timestamptz) AS live
                 FROM nd_async_result_outbox WHERE $inboxWhere AND receipt_id=CAST(:receipt AS uuid)
@@ -550,13 +557,12 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
                   AND attempts=:attempts AND send_until=:deadline
                   AND last_failure IS NOT DISTINCT FROM CAST(:failure AS text)
                   AND encode(sha256(convert_to(wire,'UTF8')),'hex')=:digest
-                  AND EXISTS (SELECT 1 FROM nd_async_inbox WHERE $inboxWhere AND receipt_id=CAST(:receipt AS uuid)
-                      AND receiver_trace_id IS NOT DISTINCT FROM CAST(:trace AS text)
-                      AND receiver_parent_span_id IS NOT DISTINCT FROM CAST(:parent AS text))
+                  AND next_attempt_at=CAST(CAST(:scheduled AS text) AS timestamptz)
+                  AND EXISTS ($sameDecision FOR SHARE)
             """.trimIndent(), args + mapOf("receipt" to key.getValue("receipt"), "state" to state,
                 "attempts" to row.int("attempts"), "deadline" to row.long("send_until"),
                 "failure" to failure, "digest" to row.string("wire_digest"),
-                "trace" to row.stringOrNull("receiver_trace_id"), "parent" to row.stringOrNull("receiver_parent_span_id"),
+                "decision" to row.string("decision_digest"), "scheduled" to scheduled,
                 "cutoff" to cutoff)).single().boolean("live")
             if (!live) throw SettlementExpired()
         }
@@ -571,7 +577,7 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
                         last_failure=CAST(:failure AS text)
                     WHERE $owned AND LEAST(lease_until,to_timestamp(send_until))>clock_timestamp()
                 """.trimIndent(), key + ("failure" to invalidFailure)) == 1L
-                if (updated) verifySettlement("NEEDS_ATTENTION", invalidFailure, cutoff)
+                if (updated) verifySettlement("NEEDS_ATTENTION", invalidFailure, cutoff, row.string("scheduled"))
                 updated
             }
             if (quarantined == true) reportWorkerFailure(onAttention)
@@ -597,7 +603,10 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
             // A lock-only blocker need not make PostgreSQL re-evaluate an UPDATE predicate.
             // Acquire the row first so the lease check below uses time after the wait.
             val cutoff = lockCutoff() ?: return@settle null
-            val settled = fetchAll("""
+            val update = fetchAll("""
+                WITH schedule AS MATERIALIZED (
+                    SELECT clock_timestamp()+CAST(:retry AS bigint)*interval '1 millisecond' AS due
+                )
                 UPDATE nd_async_result_outbox SET lease_token=NULL,lease_until=NULL,
                     state=CASE WHEN :confirmed THEN 'CONFIRMED'
                                WHEN attempts>=8 OR send_until<=extract(epoch FROM statement_timestamp()) THEN 'NEEDS_ATTENTION'
@@ -605,11 +614,12 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
                     last_failure=CASE WHEN :confirmed THEN NULL
                                       WHEN send_until<=extract(epoch FROM statement_timestamp()) THEN 'DEADLINE_ELAPSED'
                                       WHEN attempts>=8 THEN 'ATTEMPTS_EXHAUSTED' ELSE 'UNCONFIRMED' END,
-                    next_attempt_at=clock_timestamp()+CAST(:retry AS bigint)*interval '1 millisecond'
+                    next_attempt_at=schedule.due FROM schedule
                 WHERE $owned AND LEAST(lease_until,to_timestamp(send_until))>clock_timestamp()
-                RETURNING state
+                RETURNING state,schedule.due::text AS scheduled
             """.trimIndent(), key + mapOf("confirmed" to confirmed, "retry" to Random.nextLong(ceiling / 2, ceiling + 1)))
-                .singleOrNull()?.string("state") ?: return@settle null
+                .singleOrNull() ?: return@settle null
+            val settled = update.string("state")
             // A deadline crossed during the update is rejected by the original cutoff below.
             val exhausted = row.int("attempts") >= 8
             check(settled == when {
@@ -622,7 +632,7 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
                 exhausted -> "ATTEMPTS_EXHAUSTED"
                 else -> "UNCONFIRMED"
             }
-            verifySettlement(settled, failure, cutoff)
+            verifySettlement(settled, failure, cutoff, update.string("scheduled"))
             settled
         }
         if (state == "NEEDS_ATTENTION") reportWorkerFailure(onAttention)

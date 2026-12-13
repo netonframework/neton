@@ -399,7 +399,8 @@ fun main(args: Array<String>) {
                         getEnv("DC03_RESULT_SCAN_GATE")?.toInt()?.let { gate ->
                             db.fetchAll("SELECT id FROM receipt_gate WHERE id=:gate FOR UPDATE", mapOf("gate" to gate))
                         }
-                        val dispatcher = if (getEnv("DC03_RESULT_PREFLIGHT_GATE") == "1") {
+                        val pauseRetry = getEnv("DC03_RESULT_RETRY_GATE") == "1"
+                        val dispatcher = if (pauseRetry || getEnv("DC03_RESULT_PREFLIGHT_GATE") == "1") {
                             val witness = object : DbContext by db {
                                 override suspend fun <R> transaction(block: suspend DbContext.() -> R): R {
                                     val result = try {
@@ -408,7 +409,14 @@ fun main(args: Array<String>) {
                                         println("RESULT_DISPATCH_FENCED")
                                         throw closed
                                     }
-                                    db.fetchAll("""
+                                    // Hold only the fixture worker, never the settlement transaction or its schedule.
+                                    if (pauseRetry) {
+                                        while (db.fetchAll("""
+                                            SELECT id FROM receipt_gate WHERE id=3 AND EXISTS (
+                                                SELECT 1 FROM nd_async_result_outbox WHERE state='PENDING' AND attempts=1
+                                            )
+                                        """.trimIndent()).isNotEmpty()) kotlinx.coroutines.delay(20)
+                                    } else db.fetchAll("""
                                         SELECT id FROM receipt_gate WHERE id=2 AND EXISTS (
                                             SELECT 1 FROM nd_async_result_outbox WHERE state='LEASED'
                                         ) FOR UPDATE

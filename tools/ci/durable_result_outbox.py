@@ -23,13 +23,15 @@ from saga_recovery_capacity import process_log
 def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callback=False, cancel=False, gate_timeout=False,
         settle_wait=False, pending_reserve=False, send_cutoff=False, client_timeout=False, reserved_sink=False,
         compete=False, corrupt=None, proof_mode=False, mixed=False, preflight=False, inbox_stop=None, catch_full=False,
-        late_proof=None):
+        late_proof=None, inbox_fault=None):
+    assert inbox_fault is None or (reserved_sink and inbox_fault in ("claim", "success", "reject"))
     assert late_proof is None or (late_proof in ("pending", "leased") and proof_mode and reserved_sink)
     assert not catch_full or (capacity in (256, 4096) and not callback and not reserved_sink)
     assert inbox_stop is None or (inbox_stop in ("success", "reject") and cancel and reserved_sink and not callback)
     assert not compete or (reserved_sink and not callback and capacity == 256 and not pending_reserve)
     assert not mixed or (reserved_sink and not callback and capacity in (256, 4096))
-    trace = (callback or reserved_sink) and (migrate or cancel or late_proof is not None)
+    decision_fault = settle_wait in ("changed-result", "changed-schedule", "changed-claim", "concurrent-result")
+    trace = (callback or reserved_sink) and (migrate or cancel or late_proof is not None or decision_fault or inbox_fault is not None)
     original_trace_id = "1" * 32
     original_trace = f"00-{original_trace_id}-{'2' * 16}-00" if trace else None
     other_trace = f"00-{'a' * 32}-{'b' * 16}-00" if trace else None
@@ -68,14 +70,7 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                 INSERT INTO nd_async_result_pool VALUES ('outcomes',1);
                 INSERT INTO nd_async_result_pool_member VALUES ('dc03','local','orders','ledger','outcomes');
             """)
-            # Keep the first real retry pending until the test explicitly makes it due.
-            receiver_sql("""
-                CREATE FUNCTION pause_retry() RETURNS trigger LANGUAGE plpgsql AS $$
-                BEGIN NEW.next_attempt_at=clock_timestamp()+interval '1 hour'; RETURN NEW; END $$;
-                CREATE TRIGGER pause_retry BEFORE UPDATE ON nd_async_result_outbox
-                    FOR EACH ROW WHEN (OLD.state='LEASED' AND NEW.state='PENDING')
-                    EXECUTE FUNCTION pause_retry();
-            """)
+            receiver_sql("INSERT INTO receipt_gate VALUES (3);")
         token, push_token, status_token = (secrets.token_hex(32) for _ in range(3))
         def boot_sender():
             with patch.dict("os.environ", {
@@ -111,7 +106,8 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
             return spans
         interrupted = []
         expiry = int(receiver_sql("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint+600;"))
-        canonical = b'["neton-command-callback-v1", "credit", 1, "7"]' if callback else b"credit:v1:7"
+        amount = 13 if inbox_fault == "reject" else 7
+        canonical = b'["neton-command-callback-v1", "credit", 1, "7"]' if callback else f"credit:v1:{amount}".encode()
         identity = dict(protocolVersion=1, namespace="dc03", tenant="local", source="orders", target="ledger",
                         messageId="result-dispatch", invocationId="result-dispatch",
                         requestDigest=hashlib.sha256(canonical).hexdigest())
@@ -182,7 +178,10 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                     elif settle_wait or send_cutoff:
                         release = wake if attempt == 1 else second_ack
                         assert release.wait(8), "settlement test did not release its ACK"
-                    elif attempt == 1 and not (capacity or gate_timeout or preflight):
+                        if attempt == 1 and settle_wait == "changed-schedule":
+                            self.close_connection = True
+                            return
+                    elif attempt == 1 and not (capacity or gate_timeout or preflight or inbox_fault):
                         wake.wait(8)
                         self.close_connection = True
                         return
@@ -231,6 +230,7 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                 "DC03_CATCH_RESULT_FULL": "1" if catch_full else "0",
                 "DC03_RESULT_CANCEL_FIXTURE": "1" if cancel or proof_mode or pause_claim else "0",
                 "DC03_RESULT_PREFLIGHT_GATE": "1" if pause_claim else "0",
+                "DC03_RESULT_RETRY_GATE": "1" if late_proof else "0",
                 "DC03_INBOX_CANCEL_FIXTURE": "1" if pause_effect else "0",
                 "DC03_ASYNC_RESERVE_RESULT": "1" if reserved_sink and not legacy_sink else "0",
             } | ({"DC03_ASYNC_RESULT_POOL": "outcomes"} if late_proof else {}) |
@@ -239,7 +239,7 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                   "DC03_RESULT_POLICY_TOKEN": policy_token} if proof_mode else {}) |
                 ({"DC03_CALLBACK_COMMAND": "1", "DC03_CALLBACK_COMMAND_INVOCATION": identity["invocationId"]} if callback else {})):
                 return start(stack, binary, "receiver", uri, token, async_inbox=not callback,
-                             async_reject=inbox_stop == "reject")
+                             async_reject=inbox_stop == "reject" or inbox_fault in ("claim", "reject"))
 
         def cutover(stage, schema_conflict=False):
             result = subprocess.run([binary, f"--{stage}-result-cutover"], check=not schema_conflict, timeout=30,
@@ -324,7 +324,7 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
         accept_path = "/command/accept" if callback else "/async/accept"
         wire = (dict(identity=identity, operationType="credit", schemaVersion=1, acceptUntil=expiry, payload="7",
                      kind="COMMAND", replyMode="CALLBACK", callbackOperationId=operation)
-                if callback else dict(identity=identity, amount=7, expiresAt=expiry))
+                if callback else dict(identity=identity, amount=amount, expiresAt=expiry))
         if mixed:
             unbound = dict(identity, invocationId="unbound-result", messageId="unbound-result")
             status, second = request(sender, "/outbox/results/register", json.dumps(dict(
@@ -415,6 +415,38 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
             expect(len(wires), 1)
             print("DC-05/DC-47 RESULT PASS: migration after claim fences I/O; restart sends the original receipt once")
             return
+        if inbox_fault:
+            receiver_sql("""
+                CREATE SEQUENCE inbox_write_witness;
+                CREATE FUNCTION change_inbox_write() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    IF TG_ARGV[0]='claim' AND NEW.owner_token IS NOT NULL THEN
+                        NEW.payload := 'credit:v1:8';
+                    ELSIF TG_ARGV[0]='reject' AND NEW.rejection IS NOT NULL THEN
+                        NEW.rejection := 'WRONG_POLICY';
+                    ELSIF TG_ARGV[0]='success' AND NEW.result IS NOT NULL THEN
+                        NEW.result := 'incorrect';
+                    ELSE
+                        RETURN NEW;
+                    END IF;
+                    PERFORM nextval('inbox_write_witness');
+                    RETURN NEW;
+                END $$;
+                CREATE TRIGGER zz_change_inbox_write BEFORE UPDATE ON nd_async_inbox
+                    FOR EACH ROW EXECUTE FUNCTION change_inbox_write(:'fault');
+            """, fault=inbox_fault)
+        if settle_wait == "changed-claim":
+            receiver_sql("""
+                CREATE SEQUENCE fixture_claim_witness;
+                CREATE FUNCTION change_claim_result() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    UPDATE nd_async_inbox SET result='incorrect' WHERE receipt_id=NEW.receipt_id;
+                    PERFORM nextval('fixture_claim_witness');
+                    RETURN NEW;
+                END $$;
+                CREATE TRIGGER change_claim_result AFTER UPDATE ON nd_async_result_outbox
+                    FOR EACH ROW WHEN (NEW.state='LEASED') EXECUTE FUNCTION change_claim_result();
+            """)
         receiver, port = boot(pause_effect=bool(inbox_stop))
         if late_proof == "leased":
             # A blocked idle scan must not make V057 reject the first canonical receipt.
@@ -622,6 +654,55 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
             expect(status, 202)
         receipt = json.loads(body)["receiptId"]
 
+        if inbox_fault:
+            wait_for(lambda: receiver_sql("SELECT is_called FROM inbox_write_witness;"),
+                     lambda called: called == "t", "Inbox write intercepted")
+            wait_for(lambda: "ASYNC_INBOX_WORKER_PAUSED" in process_log(receiver.pid), bool,
+                     "changed Inbox write rolls back and reports failure")
+            stop(receiver)
+            expect(receiver_sql("""
+                SELECT receipt_id,payload,result IS NULL,rejection IS NULL,owner_token IS NULL,
+                       result_operation_id,receiver_trace_id FROM nd_async_inbox;
+            """), f"{receipt}|credit:v1:{amount}|t|t|{'f' if inbox_fault == 'reject' else 't'}|{operation}|{original_trace_id}")
+            expect(receiver_sql("SELECT balance,applies FROM ledger;"), "0|0")
+            expect(receiver_sql("SELECT count(*) FROM nd_async_result_outbox;"), "0")
+            expect(wires, [])
+            receiver_sql("DROP TRIGGER zz_change_inbox_write ON nd_async_inbox;")
+            if inbox_fault == "reject":
+                receiver_sql("UPDATE nd_async_inbox SET owner_until=clock_timestamp()-interval '1 second';")
+            boot()
+            terminal = json.loads(next_wire())["receipt"]
+            expect(terminal["receiptId"], receipt)
+            expect(terminal["rejection"] if inbox_fault == "reject" else terminal["result"],
+                   "CREDIT_POLICY" if inbox_fault == "reject" else "credited:7")
+            wait_for(lambda: receiver_sql("SELECT state,attempts FROM nd_async_result_outbox;"),
+                     lambda value: value == "CONFIRMED|1", "original Inbox decision confirms once")
+            expect(receiver_sql("SELECT balance,applies FROM ledger;"), "0|0" if inbox_fault == "reject" else "7|1")
+            expect(len(wires), 1)
+            assert re.fullmatch(rf"00-{original_trace_id}-[0-9a-f]{{16}}-00", trace_headers[0])
+            print(f"DC-14/DC-23 Inbox {inbox_fault} PASS: altered write aborted, original receipt resumed once")
+            return
+
+        if settle_wait == "changed-claim":
+            wait_for(lambda: receiver_sql("SELECT is_called FROM fixture_claim_witness;"),
+                     lambda called: called == "t", "RESULT claim changed canonical decision")
+            stop(receiver)
+            expect(receiver_sql("SELECT state,attempts,lease_token IS NULL FROM nd_async_result_outbox;"), "PENDING|0|t")
+            expect(receiver_sql("SELECT result,receiver_trace_id FROM nd_async_inbox;"), f"credited:7|{original_trace_id}")
+            expect(wires, [])
+            expect(sender_sql("SELECT count(*) FROM nd_remote_result;"), "0")
+            receiver_sql("DROP TRIGGER change_claim_result ON nd_async_result_outbox;")
+            wake.set()
+            boot()
+            expect(json.loads(next_wire())["receipt"]["receiptId"], receipt)
+            wait_for(lambda: receiver_sql("SELECT state,attempts FROM nd_async_result_outbox;"),
+                     lambda value: value == "CONFIRMED|1", "original RESULT survives a rejected claim")
+            expect(receiver_sql("SELECT balance,applies FROM ledger;"), "7|1")
+            expect(len(wires), 1)
+            assert re.fullmatch(rf"00-{original_trace_id}-[0-9a-f]{{16}}-00", trace_headers[0])
+            print("DC-05/DC-23 RESULT claim PASS: canonical drift rolls back without I/O or attempt")
+            return
+
         if inbox_stop:
             path = "/fixture/inbox-worker/stop"
             expect(request(port, path, "{}", token)[0], 401)
@@ -819,7 +900,7 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                     stale = executor.submit(reconcile)
                     try:
                         expect(proof_waiting.wait(4), True)
-                        receiver_sql("UPDATE nd_async_result_outbox SET next_attempt_at=now();")
+                        expect(receiver_sql("DELETE FROM receipt_gate WHERE id=3 RETURNING id;"), "3")
                         expect(next_wire(), original)
                         expect(receiver_sql(snapshot), "LEASED|2|f|f|t")
                     finally:
@@ -1144,19 +1225,25 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
             expect(len(wires), 1)
             print("DC-05/DC-23 RESULT cutoff PASS: matching ACK waited beyond send cutoff; no local confirmation or resend")
             return
-        if settle_wait == "changed-wire":
+        if settle_wait in ("changed-wire", "changed-result", "changed-schedule"):
             receiver_sql("""
                 CREATE SEQUENCE fixture_settlement_witness;
                 CREATE FUNCTION change_result_wire() RETURNS trigger LANGUAGE plpgsql AS $$
                 BEGIN
+                    IF TG_ARGV[0]='changed-wire' THEN
+                        NEW.wire := NEW.wire || ' ';
+                    ELSIF TG_ARGV[0]='changed-result' THEN
+                        UPDATE nd_async_inbox SET result='incorrect' WHERE receipt_id=NEW.receipt_id;
+                    ELSE
+                        NEW.next_attempt_at := clock_timestamp()+interval '1 day';
+                    END IF;
                     PERFORM nextval('fixture_settlement_witness');
-                    NEW.wire := NEW.wire || ' ';
                     RETURN NEW;
                 END $$;
                 CREATE TRIGGER change_result_wire BEFORE UPDATE ON nd_async_result_outbox
-                    FOR EACH ROW WHEN (OLD.attempts=1 AND NEW.state='CONFIRMED')
-                    EXECUTE FUNCTION change_result_wire();
-            """)
+                    FOR EACH ROW WHEN (OLD.attempts=1 AND NEW.state=:'expected')
+                    EXECUTE FUNCTION change_result_wire(:'fault');
+            """, fault=settle_wait, expected="PENDING" if settle_wait == "changed-schedule" else "CONFIRMED")
         if settle_wait == "after-update":
             receiver_sql("""
                 CREATE SEQUENCE fixture_settlement_witness;
@@ -1187,13 +1274,26 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                 """), "1")
             if settle_wait == "extended":
                 wake.set()
-            elif settle_wait == "changed-wire":
+            elif settle_wait == "concurrent-result":
+                with _hold_fixture_lock(receiver_sql, """
+                    UPDATE nd_async_inbox SET result='concurrent' RETURNING pg_backend_pid();
+                """.strip(), "canonical decision during ACK", commit_on_release=True) as blocked:
+                    wake.set()
+                    blocked(1)
+                wait_for(lambda: "ASYNC_RESULT_WORKER_ATTENTION" in process_log(receiver.pid), bool,
+                         "stale ACK rolled back after concurrent decision changed")
+                expect(receiver_sql("SELECT state,attempts,lease_until>clock_timestamp() FROM nd_async_result_outbox;"),
+                       "LEASED|1|t")
+                expect(receiver_sql("UPDATE nd_async_inbox SET result='credited:7' WHERE result='concurrent' RETURNING result;"),
+                       "credited:7")
+            elif settle_wait == "changed-wire" or decision_fault:
                 snapshot = "SELECT to_jsonb(o) FROM nd_async_result_outbox o FOR UPDATE;"
                 leased = receiver_sql(snapshot)
                 wake.set()
                 wait_for(lambda: receiver_sql("SELECT is_called FROM fixture_settlement_witness;"),
-                         lambda called: called == "t", "ACK trigger changed the original RESULT bytes")
+                         lambda called: called == "t", f"RESULT settlement fault reached: {settle_wait}")
                 expect(receiver_sql(snapshot), leased)
+                expect(receiver_sql("SELECT result FROM nd_async_inbox;"), "credited:7")
                 expect(receiver_sql("SELECT lease_until>clock_timestamp() FROM nd_async_result_outbox;"), "t")
             elif settle_wait == "after-update":
                 wake.set()
@@ -1217,6 +1317,12 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                      lambda state: state == "CONFIRMED|2", "fresh attempt settles the same RESULT")
             expect(receiver_sql("SELECT balance,applies FROM ledger;"), "7|1")
             expect(sender_sql("SELECT count(*) FROM nd_remote_result;"), "1")
+            if decision_fault:
+                expect(len(wires), 2)
+                assert all(re.fullmatch(rf"00-{original_trace_id}-[0-9a-f]{{16}}-00", h) for h in trace_headers)
+                expect(len(set(trace_headers)), 2)
+                print(f"DC-05/DC-23 RESULT {settle_wait} PASS: original decision, fresh span, one effect")
+                return
             if settle_wait == "changed-wire":
                 expect(len(wires), 2)
                 print("DC-05/DC-23 RESULT wire PASS: altered bytes roll back; original envelope confirms once")
@@ -1473,6 +1579,10 @@ if __name__ == "__main__":
     run(binary, settle_wait=True)
     run(binary, settle_wait="after-update")
     run(binary, settle_wait="changed-wire")
+    for fault in ("changed-claim", "changed-result", "changed-schedule", "concurrent-result"):
+        run(binary, reserved_sink=True, settle_wait=fault)
+    for fault in ("claim", "success", "reject"):
+        run(binary, reserved_sink=True, inbox_fault=fault)
     run(binary, settle_wait="extended")
     run(binary, send_cutoff=True)
     run(binary, callback=True)
