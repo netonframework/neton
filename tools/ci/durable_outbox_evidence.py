@@ -36,7 +36,39 @@ def migrate_recovery_history(stack, binary, token, send_uri, send_sql, sender, r
     plan = dict(migration="recovery-copy", sourceResource="recovery-source", sourceEpoch=1,
                 targetResource="recovery-target", targetEpoch=2, targetIncarnation=str(uuid.uuid4()),
                 outboxManaged=True)
-    status, digest = request(sender, "/outbox/manifest", "", token)
+    def manifest():
+        return request(sender, "/outbox/manifest", "", token)
+
+    if not saturated:
+        expect(send_sql("SELECT attempts,replay_limit FROM nd_outbox;"), "3|4")
+        for attempts, limit in ((3, 0), (3, 5), (2, 4), (5, 4), (4, 5)):
+            send_sql("UPDATE nd_outbox SET attempts=:'attempts',replay_limit=:'limit';",
+                     attempts=attempts, limit=limit)
+            try:
+                expect(manifest(), (409, b"CONFLICT"))
+            finally:
+                send_sql("UPDATE nd_outbox SET attempts=3,replay_limit=4;")
+
+        receipt_id, reason = send_sql("""
+            SELECT receipt_id,reason_code FROM nd_outbox_recovery_history WHERE outcome='APPLIED';
+        """).split("|")
+
+        def set_reason(value):
+            send_sql("""
+                BEGIN;
+                ALTER TABLE nd_outbox_recovery_audit DISABLE TRIGGER nd_keep_outbox_recovery_audit;
+                UPDATE nd_outbox_recovery_audit SET reason_code=:'reason' WHERE receipt_id=:'receipt';
+                ALTER TABLE nd_outbox_recovery_audit ENABLE TRIGGER nd_keep_outbox_recovery_audit;
+                COMMIT;
+            """, reason=value, receipt=receipt_id)
+
+        set_reason("CHANGED" if reason != "CHANGED" else "OTHER")
+        try:
+            expect(manifest(), (409, b"CONFLICT"))
+        finally:
+            set_reason(reason)
+
+    status, digest = manifest()
     expect(status, 200)
     plan["sourceSnapshotDigest"] = digest.decode()
     plan["planDigest"] = hashlib.sha256(json.dumps(plan, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
@@ -87,6 +119,42 @@ def migrate_recovery_history(stack, binary, token, send_uri, send_sql, sender, r
         expect(page["last"], "r:" + tail["recovery"]["receipt_id"] if "recovery" in tail else tail["message"]["message_id"])
         batch = dict(plan=plan, token=controller, id=f"history-page-{index}", expectedVersion=index,
                      cursor=cursor, nextCursor=cursor + size, page=page)
+        if not saturated and index == 0:
+            expect(manifest(), (200, digest))
+
+            def reject_copy(exported, records):
+                encoded = json.dumps(records)
+                payload = f"neton-outbox-page-v2:{exported.get('after') or ''}:{exported['last']}:{encoded}"
+                changed = dict(exported, rows=encoded, digest=hashlib.sha256(payload.encode()).hexdigest())
+                invalid = dict(batch, page=changed, nextCursor=len(records))
+                expect(cutover(importer, "copy-outbox", invalid), (409, b"CONFLICT"))
+                expect(target_sql("""
+                    SELECT cursor_pos,manifest_version,
+                        (SELECT count(*) FROM nd_migration_batch),
+                        (SELECT count(*) FROM nd_migration_batch_payload),
+                        (SELECT count(*) FROM nd_submission),(SELECT count(*) FROM nd_outbox),
+                        (SELECT count(*) FROM nd_management_command),(SELECT count(*) FROM nd_management_audit),
+                        (SELECT count(*) FROM nd_outbox_recovery_audit)
+                    FROM nd_migration_control WHERE migration_id='recovery-copy';
+                """), "0|0|0|0|0|0|0|0|0")
+
+            recovery = rows[1]["recovery"]
+            original = recovery["digest"]
+            recovery["digest"] = ("0" if original[0] != "0" else "1") + original[1:]
+            reject_copy(page, rows)
+
+            # Receipt UUID order varies. Include both decisions so the grant is always on this page.
+            status, wire = request(sender, "/outbox/export", json.dumps(dict(after=None, limit=3)), token)
+            expect(status, 200)
+            complete = json.loads(wire)
+            records = json.loads(complete["rows"])
+            expect(sorted(row["recovery"]["outcome"] for row in records[1:]), ["APPLIED", "CONFLICT"])
+            expect(records[0]["message"]["replay_limit"], 4)
+            records[0]["message"]["replay_limit"] = 5
+            reject_copy(complete, records)
+            # Locally valid range, but no APPLIED decision for a fifth attempt.
+            records[0]["message"]["attempts"] = 4
+            reject_copy(complete, records)
         if saturated and index == len(sizes) - 1:
             connection = http.client.HTTPConnection("127.0.0.1", importer, timeout=10)
             try:
@@ -133,6 +201,16 @@ def migrate_recovery_history(stack, binary, token, send_uri, send_sql, sender, r
     expect(cutover(origin, "retire-outbox", control)[0], 200)
     control["version"] = len(sizes)
     expect(cutover(importer, "verify", control), (200, b"VERIFIED"))
+    if not saturated:
+        target_sql("UPDATE nd_outbox SET replay_limit=5;")
+        try:
+            expect(cutover(importer, "activate-outbox", control), (409, b"CONFLICT"))
+            expect(target_sql("""
+                SELECT writable,(SELECT count(*) FROM nd_migration_activation) FROM nd_outbox_writer;
+            """), "f|0")
+        finally:
+            target_sql("UPDATE nd_outbox SET replay_limit=4;")
+
     def routed(body):
         return request(importer, "/outbox/authority-recovery", body, token)
 

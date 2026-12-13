@@ -32,3 +32,14 @@ The exact request returns the original decision; a different caller scope
 or different arguments do not match. A missing or inconsistent domain audit
 for a stored command raises `CommandEvidenceUnavailable` locally or yields
 `Unknown` on the routed read. Replaying the command cannot repair that audit.
+
+Outbox migration recomputes each recovery digest, including history created
+before V078. Each APPLIED decision must identify an envelope in the same
+scope and authorize exactly one additional attempt. The envelope may have
+spent that attempt already. CONFLICT decisions grant no attempts.
+Messages can precede their decisions on separate pages, so the importer
+checks each arriving grant against the copied messages and the complete
+manifest also checks the reverse direction. Reject a bad page without
+advancing the batch receipt, cursor or manifest version. If evidence drifts
+after verification, keep the target closed and repair the original data
+before retrying activation under the same plan.

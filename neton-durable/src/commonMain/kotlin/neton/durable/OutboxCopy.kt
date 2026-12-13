@@ -67,6 +67,33 @@ internal object OutboxCopy {
     private const val targets = "item->'targets'"
     private const val targetIntake = "CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof($targets)='array' THEN $targets ELSE '[]'::jsonb END) AS m(member)"
 
+    // V019 archives can predate the V078 write guard. Rebuild the compact six-string JSON
+    // digest from typed columns, without stripping whitespace inside caller-controlled keys.
+    private const val recoveryDigest = """
+        encode(sha256(convert_to(
+            '[' || to_json(h.namespace)::text || ',' || to_json(h.tenant)::text ||
+            ',' || to_json(h.caller_scope)::text || ',' || to_json(h.operation_id::text)::text ||
+            ',' || to_json(h.expected_attempts::text)::text || ',' || to_json(h.reason_code)::text || ']',
+            'UTF8')), 'hex')
+    """
+
+    // Envelopes precede recovery records. During import an allowance may still be waiting
+    // for its decision on a later page; at the final manifest both directions must match.
+    private fun invalidGrants(complete: Boolean) = """
+        EXISTS (
+            SELECT 1 FROM (
+                SELECT namespace,tenant,caller_scope,operation_id,
+                       min(expected_attempts) AS expected,count(*) AS decisions
+                FROM nd_outbox_recovery_history WHERE outcome='APPLIED'
+                GROUP BY namespace,tenant,caller_scope,operation_id
+            ) g ${if (complete) "FULL" else "LEFT"} JOIN
+                (SELECT * FROM nd_outbox WHERE replay_limit>0) o
+                USING (namespace,tenant,caller_scope,operation_id)
+            WHERE o.operation_id IS NULL OR g.decisions IS DISTINCT FROM 1
+               OR o.replay_limit<>g.expected+1 OR o.attempts NOT BETWEEN g.expected AND o.replay_limit
+        )
+    """
+
     suspend fun manifest(db: DbContext): String {
         val row = db.fetchAll("""
             SELECT count(*) AS total,count(*) FILTER (WHERE cursor LIKE 'r:%') AS history_count,
@@ -79,6 +106,9 @@ internal object OutboxCopy {
                     coalesce(jsonb_array_length(item->'targets') BETWEEN 1 AND 16,false)=false) AS invalid_plans,
                 (SELECT count(*) $recoveryCommands) AS command_count,
                 (SELECT count(*) FROM nd_outbox_recovery_audit) AS recovery_audit_count,
+                EXISTS (SELECT 1 FROM nd_outbox_recovery_history h
+                        WHERE h.digest IS DISTINCT FROM $recoveryDigest) AS invalid_history,
+                ${invalidGrants(complete = true)} AS invalid_grants,
                 count(*) FILTER (WHERE item->'message'->>'delivery_state'='LEASED') AS leased_count,
                 encode(sha256(convert_to('neton-outbox-copy-v2:' || coalesce(string_agg(
                   encode(sha256(convert_to(item::text,'UTF8')),'hex'),'' ORDER BY cursor),''),'UTF8')),'hex') AS digest
@@ -92,6 +122,7 @@ internal object OutboxCopy {
             total - history - plans != row.long("outbox_count") || history != row.long("command_count") ||
             plans > 64 || plans != row.long("result_plan_count") || row.long("invalid_plans") != 0L ||
             row.boolean("overlapping") || history != row.long("recovery_audit_count") ||
+            row.boolean("invalid_history") || row.boolean("invalid_grants") ||
             row.long("leased_count") != 0L) throw MigrationBatchConflict()
         if (db.fetchAll("""
             SELECT 1 $joined WHERE o.fanout_invocation_id IS NOT NULL
@@ -242,6 +273,7 @@ internal object OutboxCopy {
         val rows = fetchAll("""
             SELECT coalesce('s:' || ($resultPlan->>'operation_id'),'r:' || ($recovery->>'receipt_id'),$message->>'message_id','') AS id,
               jsonb_exists(item,'recovery') AS history,
+              coalesce($recovery->>'outcome'='APPLIED',false) AS granted,
               jsonb_exists(item,'result_plan') AS planned,
               coalesce(CASE WHEN jsonb_exists(item,'result_plan') THEN
                 NOT jsonb_exists(item,'message') AND NOT jsonb_exists(item,'recovery')
@@ -275,6 +307,10 @@ internal object OutboxCopy {
               ELSE jsonb_typeof($submission)='object' AND NOT jsonb_exists(item,'targets')
                 AND NOT jsonb_exists($message,'lease_token') AND NOT jsonb_exists($message,'lease_until')
                 AND $message->>'delivery_state' IN ('READY','RETRY_WAIT','HANDED_OFF','QUARANTINED')
+                AND (NOT jsonb_exists($message,'replay_limit') OR
+                     (($message->>'replay_limit')::int BETWEEN 2 AND 33 AND
+                      ($message->>'attempts')::int BETWEEN ($message->>'replay_limit')::int-1
+                                                     AND ($message->>'replay_limit')::int))
                 AND (NOT coalesce(($submission->>'details_compacted')::boolean,false) OR
                      ($message->>'delivery_state'='HANDED_OFF' AND $message->>'payload'='' AND $message->>'receipt_id' IS NOT NULL))
               END,false) AS valid
@@ -345,12 +381,21 @@ internal object OutboxCopy {
             """.trimIndent(), args)
         }
         if (history > 0) {
+            if (fetchAll("""
+                SELECT 1 $intake
+                CROSS JOIN LATERAL jsonb_populate_record(NULL::nd_outbox_recovery_history,$recovery) h
+                WHERE jsonb_exists(item,'recovery') AND h.digest IS DISTINCT FROM $recoveryDigest
+                LIMIT 1
+            """.trimIndent(), args).isNotEmpty()) throw MigrationBatchConflict()
             for (table in listOf("nd_management_command", "nd_management_audit", "nd_outbox_recovery_audit")) {
                 check(execute("""
                     INSERT INTO $table SELECT (jsonb_populate_record(NULL::$table,$recovery)).*
                     $intake WHERE jsonb_exists(item,'recovery')
                 """.trimIndent(), args) == history)
             }
+            if (rows.any { it.boolean("granted") } &&
+                fetchAll("SELECT 1 WHERE ${invalidGrants(complete = false)}").isNotEmpty())
+                throw MigrationBatchConflict()
         }
     }
 }
