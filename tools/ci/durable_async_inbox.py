@@ -281,6 +281,20 @@ def worker_recovers_in_place(binary):
             INSERT INTO receipt_gate VALUES (1);
             CREATE TABLE result_gate(id int PRIMARY KEY);
             INSERT INTO result_gate VALUES (1);
+            -- A row lock cannot fence SQL in the effect's own transaction.
+            CREATE SEQUENCE fixture_effect_attempt;
+            CREATE FUNCTION fixture_replace_grant() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                IF NOT (SELECT is_called FROM fixture_effect_attempt) THEN
+                    UPDATE nd_async_inbox SET owner_token=gen_random_uuid(),owner_until=clock_timestamp()+interval '1 minute'
+                    WHERE message_id='in-place' AND owner_token IS NULL;
+                    IF NOT FOUND THEN RAISE EXCEPTION 'missing locked receipt'; END IF;
+                END IF;
+                PERFORM nextval('fixture_effect_attempt');
+                RETURN NEW;
+            END $$;
+            CREATE TRIGGER fixture_replace_grant AFTER UPDATE ON ledger
+                FOR EACH ROW EXECUTE FUNCTION fixture_replace_grant();
             CREATE SEQUENCE fixture_inbox_result_attempt;
             CREATE FUNCTION fixture_fail_first_inbox_result() RETURNS trigger LANGUAGE plpgsql AS $$
             BEGIN
@@ -304,6 +318,8 @@ def worker_recovers_in_place(binary):
             status, accepted = request(port, "/async/accept", wire, token)
             expect(status, 202)
             retry(1)
+            # Changed grant skips terminal UPDATE; next UPDATE fails; only the third effect reaches the gate.
+            expect(sql("SELECT last_value FROM fixture_effect_attempt;"), "3")
             expect(sql("SELECT last_value FROM fixture_inbox_result_attempt;"), "2")
             expect(sql("SELECT balance,applies FROM ledger;"), "0|0")
             expect(request(port, "/async/result", wire, token), (202, accepted))

@@ -1,14 +1,11 @@
 package neton.durable
 
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.ensureActive
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonPrimitive
 import neton.database.api.DbContext
 import neton.database.sql.PostgresDialect
 import neton.http.diagnostics.currentHttpTrace
-import kotlin.coroutines.cancellation.CancellationException
 
 /** Supply these values from current authorization, never from an untrusted request body. */
 data class OutboxScope(val namespace: String, val tenant: String, val caller: String) {
@@ -117,42 +114,7 @@ class DurableClient(
         }
     }
 
-    suspend fun findSubmission(key: String): SubmissionLookup {
-        requireOutboxKeys(key)
-        check(!db.inTransaction()) { "Outbox lookup must not observe an uncommitted transaction" }
-        return try {
-            bridge.standalone(write = false) {
-                val row = fetchAll("""
-                    SELECT s.operation_id::text AS id, o.operation_id IS NOT NULL AS published,
-                        to_jsonb(o)->>'fanout_invocation_id' AS group_id,
-                        (o.operation_id IS NULL OR to_jsonb(o)->>'fanout_invocation_id' IS NOT NULL
-                            OR ${singleEventMatches("o", "s")}) AS bound,
-                        (s.details_compacted OR s.retention_until <= extract(epoch FROM clock_timestamp())) AS expired
-                    FROM nd_submission s LEFT JOIN nd_outbox o USING(namespace,tenant,caller_scope,operation_id)
-                    WHERE $SCOPED_KEY
-                """.trimIndent(), keyArgs(key)).singleOrNull()
-                when {
-                    row == null -> SubmissionLookup.NotFound(writer)
-                    row.boolean("expired") -> SubmissionLookup.Expired
-                    !row.boolean("bound") || !intactMembership(row.string("id"), row.stringOrNull("group_id")) ->
-                        SubmissionLookup.Unknown
-                    !row.boolean("published") && !hasResultPlan(row.string("id")) -> SubmissionLookup.Unknown
-                    else -> SubmissionLookup.Found(SubmissionReceipt(row.string("id")))
-                }
-            }
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (_: Exception) {
-            currentCoroutineContext().ensureActive()
-            SubmissionLookup.Unknown
-        }
-    }
-
-    // V030 query plans share the key space but deliberately have no event envelope.
-    private suspend fun hasResultPlan(id: String): Boolean {
-        if (db.fetchAll("SELECT 1 WHERE to_regclass('nd_result_plan') IS NOT NULL").isEmpty()) return false
-        return db.hasCompleteSenderPlan(id)
-    }
+    suspend fun findSubmission(key: String): SubmissionLookup = reader.findSubmission(key)
 
     suspend fun enqueue(submission: Submission): EnlistedMessage {
         bridge.requireEnlisted()

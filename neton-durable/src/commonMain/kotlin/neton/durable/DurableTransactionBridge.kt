@@ -140,6 +140,23 @@ internal class DurableTransactionBridge(private val db: DbContext, private val w
         }
     }
 
+    /** Discover optional tables under the writer lock, before taking a single data snapshot. */
+    suspend fun <R> readSnapshot(activation: MigrationActivationReceipt?, block: suspend DbContext.(Row) -> R): R {
+        check(db.transactionIdentity() == null) { "Outbox observation requires its own transaction boundary" }
+        return enlisted(write = false) {
+            limitOutboxReadStatements()
+            val profile = fetchAll("""
+                SELECT EXISTS (SELECT FROM pg_catalog.pg_attribute WHERE attrelid='nd_outbox'::regclass
+                    AND attname='fanout_invocation_id' AND NOT attisdropped) AS groups_enabled,
+                    to_regclass('nd_result_plan') IS NOT NULL AS plans_enabled
+                FROM nd_outbox_writer WHERE singleton AND writable
+                  AND resource_id=:resource AND generation=:generation FOR SHARE
+            """.trimIndent(), mapOf("resource" to writer.resourceId, "generation" to writer.generation))
+                .singleOrNull() ?: throw OutboxWriterUnavailable()
+            block(profile).also { verifyReadActivation(activation) }
+        }
+    }
+
     /** Bound native SQL waits before attempting to acquire the shared writer fence. */
     suspend fun <R> readAudit(activation: MigrationActivationReceipt? = null, block: suspend DbContext.() -> R): R {
         check(db.transactionIdentity() == null) { "Outbox audit requires its own transaction boundary" }

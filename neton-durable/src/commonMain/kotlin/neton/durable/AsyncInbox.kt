@@ -119,6 +119,7 @@ class AsyncInbox private constructor(private val db: DbContext, private val scop
         db.fetchAll("SELECT result,rejection,owner_token$effectColumns FROM nd_async_inbox LIMIT 0")
         var backoff = pollMillis
         while (true) {
+            currentCoroutineContext().ensureActive()
             try {
                 val processed = if (rejectionLeaseMillis == null) processNext(effect)
                     else processNextDeciding(rejectionLeaseMillis, effect)
@@ -291,7 +292,8 @@ class AsyncInbox private constructor(private val db: DbContext, private val scop
     suspend fun processNext(effect: suspend DbContext.(DeliveryIdentity, String) -> String): Boolean {
         return db.inboxTransaction(scope, InboxProfile.ASYNC) {
             val row = fetchAll("""
-                SELECT message_id,invocation_id,digest,receipt_id::text AS rid,payload$effectColumns,$inputDigest AS input_digest
+                SELECT message_id,invocation_id,digest,receipt_id::text AS rid,payload$effectColumns,$inputDigest AS input_digest,
+                       owner_token::text AS locked_token,extract(epoch FROM owner_until)::text AS locked_cutoff
                 FROM nd_async_inbox WHERE $where AND canonical_message_id IS NULL AND result IS NULL AND rejection IS NULL
                     AND (owner_until IS NULL OR owner_until<=clock_timestamp())
                 ORDER BY received_at,message_id LIMIT 1 FOR NO KEY UPDATE SKIP LOCKED
@@ -305,8 +307,14 @@ class AsyncInbox private constructor(private val db: DbContext, private val scop
             // Do not extend the terminal index-update window in which alias inserts may wait.
             if (terminalSink != null) publishTerminal(
                 AsyncInboxReceipt(identity, receiptId, AsyncInboxState.SUCCEEDED, result))
-            check(execute("UPDATE nd_async_inbox SET result=:result,owner_token=NULL,owner_until=NULL WHERE receipt_id=CAST(:rid AS uuid) AND result IS NULL",
-                mapOf("result" to result, "rid" to receiptId)) == 1L)
+            // The lock excludes other transactions, not grant changes by local effect or sink SQL.
+            check(execute("""
+                UPDATE nd_async_inbox SET result=:result,owner_token=NULL,owner_until=NULL
+                WHERE receipt_id=CAST(:rid AS uuid) AND result IS NULL AND rejection IS NULL
+                  AND owner_token IS NOT DISTINCT FROM CAST(:locked_token AS uuid)
+                  AND extract(epoch FROM owner_until) IS NOT DISTINCT FROM CAST(:locked_cutoff AS numeric)
+            """.trimIndent(), mapOf("result" to result, "rid" to receiptId,
+                "locked_token" to row.stringOrNull("locked_token"), "locked_cutoff" to row.stringOrNull("locked_cutoff"))) == 1L)
             verifyTerminal(row, result, null)
             true
         }
@@ -409,6 +417,7 @@ class AsyncInbox private constructor(private val db: DbContext, private val scop
             false
         } catch (failed: HandlerRejection) {
             // The effect transaction has unwound; never persist FAILED in that transaction.
+            currentCoroutineContext().ensureActive()
             try { db.inboxTransaction(scope, InboxProfile.ASYNC) {
                 val deadline = lockDeadline() ?: return@inboxTransaction false
                 if (!withinOriginalLease(failed.cutoff)) return@inboxTransaction false

@@ -65,27 +65,24 @@ internal class OutboxReader(private val db: DbContext, private val bridge: Durab
         checkBoundary(operationId)
         if (!access.allowed(scope, operationId)) return OutboxOperationStatus.Forbidden
         val observation = try {
-            val read: suspend DbContext.() -> OutboxOperationStatus = read@{
+            bridge.readSnapshot(activation) read@{ profile ->
                 val row = fetchAll("""
-                    SELECT (s.details_compacted OR s.retention_until<=extract(epoch FROM clock_timestamp())) AS expired,
+                    SELECT (s.details_compacted OR s.retention_until<=extract(epoch FROM statement_timestamp())) AS expired,
                       o.message_id::text AS message_id,o.target_id,o.delivery_state,o.receipt_id,o.attempts,
-                      to_jsonb(o)->>'fanout_invocation_id' AS group_id,
-                      (to_jsonb(o)->>'fanout_invocation_id' IS NOT NULL OR ${singleEventMatches("o", "s")}) AS bound
+                      ${profile.eventBinding()} AS bound
                     FROM nd_submission s LEFT JOIN nd_outbox o USING(namespace,tenant,caller_scope,operation_id)
                     WHERE s.namespace=:namespace AND s.tenant=:tenant AND s.caller_scope=:caller
                       AND s.operation_id=CAST(CAST(:id AS text) AS uuid)
                 """.trimIndent(), mapOf("namespace" to scope.namespace, "tenant" to scope.tenant,
                     "caller" to scope.caller, "id" to operationId)).singleOrNull()
                     ?: return@read OutboxOperationStatus.NotFound(writer)
+                if (!row.boolean("bound")) return@read OutboxOperationStatus.Unknown
                 if (row.boolean("expired")) return@read OutboxOperationStatus.Expired
                 val messageId = row.stringOrNull("message_id") ?: return@read OutboxOperationStatus.Unknown
-                if (!row.boolean("bound") || !intactMembership(operationId, row.stringOrNull("group_id")))
-                    return@read OutboxOperationStatus.Unknown
                 OutboxOperationStatus.Found(OutboxOperationView(operationId, messageId, row.string("target_id"),
                     OutboxDeliveryState.valueOf(row.string("delivery_state")), row.stringOrNull("receipt_id"),
                     row.int("attempts"), writer))
             }
-            if (activation == null) bridge.standalone(write = false, block = read) else bridge.readAudit(activation, read)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
@@ -106,10 +103,7 @@ internal class OutboxReader(private val db: DbContext, private val bridge: Durab
                 if (!access.allowed(scope, invocationId)) return@withTimeoutOrNull OutboxFanOutStatus.Forbidden
             }
             val observation = try {
-                db.transaction {
-                    if (lockReadWriter() == null) return@transaction OutboxFanOutStatus.Unknown
-                    readFanOut(invocationId).also { verifyReadActivation(activation) }
-                }
+                bridge.readSnapshot(activation) { readFanOut(invocationId) }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
@@ -120,52 +114,51 @@ internal class OutboxReader(private val db: DbContext, private val bridge: Durab
         } ?: OutboxFanOutStatus.Unknown
     }
 
-    private suspend fun DbContext.lockReadWriter(): Row? {
-        limitOutboxReadStatements()
-        return fetchAll("""
-            SELECT EXISTS (SELECT FROM pg_catalog.pg_attribute WHERE attrelid='nd_outbox'::regclass
-                AND attname='fanout_invocation_id' AND NOT attisdropped) AS groups_enabled,
-                to_regclass('nd_result_plan') IS NOT NULL AS plans_enabled
-            FROM nd_outbox_writer WHERE singleton AND writable
-              AND resource_id=:resource AND generation=:generation FOR SHARE
-        """.trimIndent(), mapOf("resource" to writer.resourceId, "generation" to writer.generation)).singleOrNull()
+    // A detached anchor must not silently become a single EVENT while siblings still reference it.
+    private fun Row.eventBinding(): String {
+        val single = """(o.operation_id IS NULL OR s.details_compacted OR
+            s.retention_until<=extract(epoch FROM statement_timestamp()) OR ${singleEventMatches("o", "s")})"""
+        return if (!boolean("groups_enabled")) single else """
+            CASE WHEN o.fanout_invocation_id IS NULL THEN NOT EXISTS (
+                SELECT FROM nd_outbox sibling WHERE sibling.fanout_invocation_id=s.operation_id
+            ) AND $single
+            ELSE ${outboxGroupIntact("o.fanout_invocation_id")} IS TRUE END
+        """
     }
 
     /** The caller has proven activation. Resolve the original key and group in one writer snapshot. */
     suspend fun findSubmission(key: String, activation: MigrationActivationReceipt? = null): SubmissionLookup {
         require(key.isNotBlank() && key.length <= 128 && '\u0000' !in key &&
             key.encodeToByteArray(throwOnInvalidSequence = true).size <= 128)
-        check(!db.inTransaction())
+        check(!db.inTransaction()) { "Outbox lookup must not observe an uncommitted transaction" }
         return try {
-            db.transaction {
-                val profile = lockReadWriter() ?: return@transaction SubmissionLookup.Unknown
-                // A detached anchor must not silently become a single EVENT while siblings still reference it.
-                val single = """(o.operation_id IS NULL OR s.details_compacted OR
-                    s.retention_until<=extract(epoch FROM statement_timestamp()) OR ${singleEventMatches("o", "s")})"""
-                val bound = if (!profile.boolean("groups_enabled")) single else """
-                    CASE WHEN o.fanout_invocation_id IS NULL THEN NOT EXISTS (
-                        SELECT FROM nd_outbox sibling WHERE sibling.fanout_invocation_id=s.operation_id
-                    ) AND $single
-                    ELSE ${outboxGroupIntact("o.fanout_invocation_id")} IS TRUE END
-                """
-                val row = fetchAll("""
+            bridge.readSnapshot(activation) { profile ->
+                val plans = profile.boolean("plans_enabled")
+                val fields = if (plans) ",$PLAN_FIELDS" else ""
+                val joins = if (plans) """
+                    LEFT JOIN nd_result_plan p USING (operation_id,namespace,tenant,caller_scope)
+                    LEFT JOIN nd_result_target t ON t.operation_id=p.operation_id
+                """ else ""
+                val rows = fetchAll("""
                     SELECT s.operation_id::text AS id, o.operation_id IS NOT NULL AS published,
-                        $bound AS bound,
-                        (s.details_compacted OR s.retention_until<=extract(epoch FROM statement_timestamp())) AS expired
+                        ${profile.eventBinding()} AS bound,
+                        (s.details_compacted OR s.retention_until<=extract(epoch FROM statement_timestamp())) AS expired $fields
                     FROM nd_submission s LEFT JOIN nd_outbox o USING(namespace,tenant,caller_scope,operation_id)
+                    $joins
                     WHERE s.namespace=:ns AND s.tenant=:tenant AND s.caller_scope=:caller AND s.submission_key=:key
+                    LIMIT 17
                 """.trimIndent(), mapOf("ns" to scope.namespace, "tenant" to scope.tenant,
-                    "caller" to scope.caller, "key" to key)).singleOrNull()
-                val result = when {
+                    "caller" to scope.caller, "key" to key))
+                val row = rows.firstOrNull()
+                val hasPlan = plans && row?.stringOrNull("plan_id") != null
+                when {
                     row == null -> SubmissionLookup.NotFound(writer)
                     !row.boolean("bound") -> SubmissionLookup.Unknown
                     row.boolean("expired") -> SubmissionLookup.Expired
-                    !row.boolean("published") && !(profile.boolean("plans_enabled") && hasCompleteSenderPlan(row.string("id"))) ->
-                        SubmissionLookup.Unknown
+                    row.boolean("published") == hasPlan -> SubmissionLookup.Unknown
+                    hasPlan && !validSenderPlan(rows) -> SubmissionLookup.Unknown
                     else -> SubmissionLookup.Found(SubmissionReceipt(row.string("id")))
                 }
-                verifyReadActivation(activation)
-                result
             }
         } catch (cancelled: CancellationException) {
             throw cancelled

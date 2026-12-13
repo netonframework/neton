@@ -9,6 +9,7 @@ import secrets
 import subprocess
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -192,6 +193,34 @@ def verify_group_integrity(binary):
         expect(request(port, "/outbox/find", wire, token), (200, invocation.encode()))
         expect(status()["type"].rsplit(".", 1)[-1], "Found")
         print("DC-30 group integrity PASS: divergent lineage blocked both claims, independent EVENT delivered")
+        # Pause inside the statement, after PostgreSQL has acquired its snapshot.
+        # A later membership query would incorrectly validate the earlier observation.
+        sql("""
+            ALTER TABLE nd_outbox RENAME TO snapshot_events;
+            CREATE FUNCTION pause_snapshot() RETURNS boolean LANGUAGE plpgsql VOLATILE AS $$
+            BEGIN
+                PERFORM pg_advisory_xact_lock_shared(30046);
+                RETURN true;
+            END $$;
+            CREATE VIEW nd_outbox AS SELECT * FROM snapshot_events WHERE pause_snapshot();
+        """)
+        with ThreadPoolExecutor(1) as pool:
+            for op, data in (("status", json.dumps(dict(operationId=invocation))), ("find", wire)):
+                sql("UPDATE snapshot_events SET payload='different' WHERE target_id='ledger' AND fanout_invocation_id IS NOT NULL;")
+                with _hold_fixture_lock(sql, "SELECT pg_backend_pid() FROM pg_advisory_xact_lock(30046);",
+                                        "fanout snapshot") as blocked:
+                    observing = pool.submit(request, port, "/outbox/" + op, data, token)
+                    blocked(1)
+                    sql("UPDATE snapshot_events SET payload='7' WHERE target_id='ledger' AND fanout_invocation_id IS NOT NULL;")
+                code, raw = observing.result(timeout=5)
+                expect(code, 200)
+                if op == "status":
+                    expect(json.loads(raw)["type"].rsplit(".", 1)[-1], "Unknown")
+                else:
+                    expect(raw, b"UNKNOWN")
+                expect(request(port, "/outbox/find", wire, token), (200, invocation.encode()))
+        sql("DROP VIEW nd_outbox; DROP FUNCTION pause_snapshot(); ALTER TABLE snapshot_events RENAME TO nd_outbox;")
+        print("DC-29/DC-30 PASS: member status and key reads never borrow later group repairs")
         for target in ("ledger", "audit", ""):
             sql("UPDATE nd_outbox SET fanout_invocation_id=NULL WHERE fanout_invocation_id=:'id' "
                 "AND (:'which'='' OR target_id=:'which');", id=invocation, which=target)

@@ -111,7 +111,26 @@ def run(binary):
         src("INSERT INTO nd_result_target SELECT * FROM saved_target; DROP TABLE saved_target;")
         expect(call(origin, "/outbox/find", dict(key="original")), (200, b"UNKNOWN"))
         view(origin, "Unknown")
-        src("UPDATE nd_result_target SET message_id='externally-dispatched' WHERE target_id='ledger';")
+        # Freeze the key read after snapshot acquisition, then repair the plan in another session.
+        src("""
+            ALTER TABLE nd_submission RENAME TO snapshot_keys;
+            CREATE FUNCTION pause_key() RETURNS boolean LANGUAGE plpgsql VOLATILE AS $$
+            BEGIN
+                PERFORM pg_advisory_xact_lock_shared(30047);
+                RETURN true;
+            END $$;
+            CREATE VIEW nd_submission AS SELECT * FROM snapshot_keys WHERE pause_key();
+        """)
+        with ThreadPoolExecutor(1) as pool:
+            with _hold_fixture_lock(src, "SELECT pg_backend_pid() FROM pg_advisory_xact_lock(30047);",
+                                    "sender key snapshot") as blocked:
+                observing = pool.submit(call, origin, "/outbox/find", dict(key="original"))
+                blocked(1)
+                src("UPDATE nd_result_target SET message_id='externally-dispatched' WHERE target_id='ledger';")
+            expect(observing.result(timeout=5), (200, b"UNKNOWN"))
+        src("DROP VIEW nd_submission; DROP FUNCTION pause_key(); ALTER TABLE snapshot_keys RENAME TO nd_submission;")
+        expect(call(origin, "/outbox/find", dict(key="original")), (200, raw))
+        print("DC-30 sender key PASS: a later target repair cannot change an earlier key observation")
         expect(result(origin, "register", dict(register, targets=register["targets"][::-1])), (200, raw))
         expect(result(origin, "register", dict(register, targets=register["targets"][:1]))[0], 409)
         expect(src("SELECT count(*) FROM nd_outbox;"), "0")

@@ -640,7 +640,7 @@ private fun senderPlanInput(profile: String, invocation: String, retention: Long
                 JsonPrimitive(deadline)) + listOfNotNull(wires[id.target]?.let(::JsonPrimitive)))
         }).toString()
 
-private const val PLAN_FIELDS = """
+internal const val PLAN_FIELDS = """
     p.operation_id::text AS plan_id,p.namespace,p.tenant,p.caller_scope,p.invocation_id,
     s.retention_until,s.request_digest AS plan_digest,t.target_id,t.message_id,t.request_digest,t.accept_until,
     to_jsonb(t)->>'query_wire' AS stored_wire
@@ -656,7 +656,7 @@ internal suspend fun DbContext.hasCompleteSenderPlan(id: String): Boolean =
     """.trimIndent(), mapOf("id" to id)))
 
 // Hash only values from the original snapshot. CALLBACK wires are attached after registration.
-private suspend fun DbContext.validSenderPlan(rows: List<Row>): Boolean {
+internal suspend fun DbContext.validSenderPlan(rows: List<Row>): Boolean {
     if (rows.size !in 1..16 || rows.first().stringOrNull("target_id") == null) return false
     val plan = rows.first()
     val invocation = plan.string("invocation_id")
