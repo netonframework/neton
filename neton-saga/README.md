@@ -138,6 +138,17 @@ before it opens. Live source leases must drain; old lease timestamps are removed
 on activation, without changing attempts, ordinary due times or invocation identities.
 The move admits up to 4,096 records and 2 MB per scope.
 
+For same-database business effects, pass the same sorted `businessTables`
+list to both `SerialSagaMigration` instances and the plan. Keep it unchanged
+on successor moves. Register at most eight ordinary public tables with
+lowercase identifiers outside the `ns_`, `nd_` and `pg_` prefixes. Each
+must have `saga_id uuid PRIMARY KEY REFERENCES ns_saga_start(saga_id)`.
+Create exactly one immutable row per scoped start in `db.transaction(runtime)`
+when `enqueueStart` returns `created=true`. Do not mix in standalone new starts
+without these rows. Install matching schemas before reserving the target.
+Rows count toward the same snapshot limits and are checked by re-export
+before activation. This is not replication of mutable application tables.
+
 Apply V020 on both databases before allowing late RESULT intake during cutover.
 Once the pinned drain deadline has elapsed, authenticated `recordResult` can
 return `RECORDED` for an already dispatched invocation: only the evidence was
@@ -160,6 +171,13 @@ role must not own the restored tables, quarantine marker or schema. Do not allow
 application traffic during restore. No epoch or normal migration operation
 reopens this archive; reconcile it with independent participant evidence. The
 seal does not fence any separate database or restore participant effects.
+
+The restore seals all public tables matching the above primary/foreign key
+convention, even before a plan is pinned. For pinned plans it also checks
+table membership and row coverage. With V021 it verifies pool bindings and
+the pending invocation inventory (including lane and retirement) before
+commit. A mismatch aborts the entire restore. These checks do not establish
+that the archived business values are current.
 
 There is no built-in application HTTP adapter, cross-writer global quota,
 flow-wide deadline, parallel/DAG execution or arbitrary code replay. This is

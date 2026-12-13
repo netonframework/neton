@@ -46,6 +46,8 @@ $$;
 DO $$
 DECLARE
     relation text;
+    binding record;
+    missing boolean;
     -- Command history is shared: this recovery database must never serve live workloads.
     sealed_tables text[] := ARRAY['ns_saga_start','ns_serial_saga','ns_serial_saga_intent',
         'ns_serial_saga_cutover','ns_serial_saga_command_scope','ns_serial_saga_recovery_evidence',
@@ -57,6 +59,34 @@ BEGIN
     END IF;
     IF to_regclass('public.ns_serial_saga_scope_capacity') IS NOT NULL THEN
         sealed_tables := array_append(sealed_tables, 'ns_serial_saga_scope_capacity');
+        IF EXISTS (
+            SELECT FROM public.ns_serial_saga_cutover c
+            LEFT JOIN public.ns_serial_saga_scope_capacity p USING(namespace,tenant,caller_scope)
+            WHERE p.namespace IS NULL OR p.pool IS DISTINCT FROM (c.plan::jsonb->>'capacityPool')
+        ) THEN
+            RAISE EXCEPTION 'Serial Saga restore pool differs from cutover plan';
+        END IF;
+        -- First claim consumes the pending slot. Retirement transfers it to the
+        -- successor even though the historical source intent remains readable.
+        IF EXISTS (
+            WITH wanted AS (
+                SELECT p.pool AS scope, i.invocation_id,
+                    CASE WHEN i.direction='COMPENSATION' THEN 'COMPENSATION'
+                         WHEN i.ordinal=0 THEN 'NORMAL' ELSE 'RESULT' END AS lane
+                FROM public.ns_saga_start b
+                JOIN public.ns_serial_saga_scope_capacity p USING(namespace,tenant,caller_scope)
+                LEFT JOIN public.ns_serial_saga_cutover c USING(namespace,tenant,caller_scope)
+                JOIN public.ns_serial_saga s USING(saga_id)
+                JOIN public.ns_serial_saga_intent i ON i.invocation_id=s.current_invocation AND i.saga_id=s.saga_id
+                WHERE p.pool IS NOT NULL AND c.phase IS DISTINCT FROM 'RETIRED'
+                  AND s.state IN ('WAITING','COMPENSATING') AND i.attempt=0
+                  AND i.result_json IS NULL AND NOT i.abandoned
+            )
+            SELECT FROM wanted w FULL JOIN public.ns_serial_saga_pending_capacity a USING(scope,invocation_id,lane)
+            WHERE w.invocation_id IS NULL OR a.invocation_id IS NULL
+        ) THEN
+            RAISE EXCEPTION 'Serial Saga restore pending reservations do not match runnable intents';
+        END IF;
     END IF;
     IF to_regclass('public.ns_serial_saga_scope_capacity') IS NOT NULL OR
        to_regclass('public.ns_serial_saga_capacity_profile') IS NOT NULL OR
@@ -68,6 +98,35 @@ BEGIN
         sealed_tables := sealed_tables || ARRAY['ns_serial_saga_capacity_profile',
             'ns_serial_saga_pending_capacity','ns_serial_saga_worker_capacity'];
     END IF;
+    -- Discover application tables from actual validated foreign keys, never
+    -- interpolate an identifier supplied by the archived plan into DDL.
+    FOR relation IN
+        SELECT DISTINCT t.relname::text FROM pg_catalog.pg_class t
+        JOIN pg_catalog.pg_attribute a ON a.attrelid=t.oid AND a.attname='saga_id'
+        JOIN pg_catalog.pg_constraint p ON p.conrelid=t.oid AND p.contype='p' AND p.conkey=ARRAY[a.attnum]
+        JOIN pg_catalog.pg_constraint f ON f.conrelid=t.oid AND f.contype='f' AND f.conkey=p.conkey
+        JOIN pg_catalog.pg_attribute b ON b.attrelid=f.confrelid AND f.confkey=ARRAY[b.attnum]
+        WHERE t.relnamespace='public'::regnamespace AND b.attrelid='public.ns_saga_start'::regclass
+          AND b.attname='saga_id' AND f.convalidated AND t.relname !~ '^(ns|nd|pg)_'
+          AND t.relname ~ '^[a-z][a-z0-9_]{0,62}$'
+    LOOP
+        sealed_tables := array_append(sealed_tables, relation);
+    END LOOP;
+    FOR binding IN
+        SELECT c.namespace,c.tenant,c.caller_scope,e.name FROM public.ns_serial_saga_cutover c
+        CROSS JOIN LATERAL jsonb_array_elements_text(c.plan::jsonb->'businessTables') e(name)
+    LOOP
+        IF binding.name IS NULL OR binding.name ~ '^(ns|nd|pg)_' OR NOT binding.name=ANY(sealed_tables) THEN
+            RAISE EXCEPTION 'Serial Saga restore business table missing or incompatible';
+        END IF;
+        EXECUTE format('SELECT EXISTS (SELECT FROM public.ns_saga_start s
+            WHERE s.namespace=$1 AND s.tenant=$2 AND s.caller_scope=$3
+              AND NOT EXISTS (SELECT FROM public.%I e WHERE e.saga_id=s.saga_id))', binding.name)
+            INTO missing USING binding.namespace,binding.tenant,binding.caller_scope;
+        IF missing THEN
+            RAISE EXCEPTION 'Serial Saga restore business row missing';
+        END IF;
+    END LOOP;
     -- Older coordinators must fail their claim write even if they do not check
     -- the quarantine marker. The archive history remains readable for operators.
     FOREACH relation IN ARRAY sealed_tables LOOP

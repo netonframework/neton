@@ -2198,7 +2198,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 seen_traffic, seen_reads = traffic.copy(), list(dependency_reads)
                 expect(call("move-activate", plan, operator), (status, receipt))
                 queued = json.dumps({"key": "not-yet-claimed", "version": 1, "input": "order-8"})
-                expect(call("start", queued)[0], 200)
+                expect(call(start_route, queued)[0], 200)
                 pending = "SELECT invocation_id,lane FROM ns_serial_saga_pending_capacity;"
                 saved_pending = target(pending)
                 assert saved_pending.endswith("|NORMAL"), saved_pending
@@ -2209,6 +2209,30 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                                 "--file", sql, archive], check=True)
                 scripts = ROOT / "neton-saga/sql/postgresql/backup"
                 name = target("SELECT current_database();")
+                if business_start:
+                    inventory = effects.rstrip(";") + " ORDER BY saga_id;"
+                    saved_effects = target(inventory)
+                    expect(len(saved_effects.splitlines()), 2)
+                    for damage, reason in (
+                        ("DELETE FROM public.fixture_start_effect", "business row missing"),
+                        ("ALTER TABLE public.fixture_start_effect DROP CONSTRAINT fixture_start_effect_saga_id_fkey",
+                         "business table missing or incompatible"),
+                        ("DELETE FROM public.ns_serial_saga_pending_capacity", "pending reservations do not match"),
+                        ("UPDATE public.ns_serial_saga_pending_capacity SET lane='RESULT'", "pending reservations do not match"),
+                        ("UPDATE public.ns_serial_saga_scope_capacity SET pool=NULL", "pool differs from cutover plan"),
+                    ):
+                        failed = subprocess.run([
+                            "psql", "-Xq", "--single-transaction", "-v", "ON_ERROR_STOP=1", "-d", target_uri,
+                            "-v", f"restored_database={name}", "-v", "restored_epoch=2",
+                            "-f", scripts / "prepare_serial_saga_restore.sql", "-f", sql, "-c", damage,
+                            "-f", scripts / "quarantine_restored_serial_saga.sql",
+                        ], capture_output=True, text=True, timeout=12)
+                        assert failed.returncode and reason in failed.stderr, failed.stderr
+                        expect(target("SELECT to_regclass('public.ns_serial_saga_restore_quarantine') IS NULL;"), "t")
+                        expect(target(inventory), saved_effects)
+                        expect(target(pending), saved_pending)
+                        expect(target(cutover), saved_cutover)
+                    print("DC-21 Saga restore rollback PASS: business, FK, pending, lane and pool damage rejected")
                 with ThreadPoolExecutor(1) as pool, subprocess.Popen([
                     "psql", "-XqAt", "-v", "ON_ERROR_STOP=1", "-d", target_uri,
                     "-v", f"restored_database={name}", "-v", "restored_epoch=2",
@@ -2231,6 +2255,8 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                             expect(call(route, plan, operator), (409, b"FENCED"))
                         expect(call("tick"), (409, b"FENCED"))
                         expect(call("start", start_wire.replace('"original"', '"blocked-by-restore"')), (409, b"FENCED"))
+                        if business_start:
+                            expect(call("enqueue", queued), (409, b"FENCED"))
                         expect(call("result", json.dumps(capture)), (409, b"FENCED"))
                         expect(target(pending), saved_pending)
                         expect(traffic, seen_traffic)
@@ -2254,6 +2280,22 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 expect(target(pending), saved_pending)
                 expect(call("management-audit", audit_key, operator), (503, b"UNKNOWN"))
                 verify_restore_seals(target)
+                if business_start:
+                    expect(call("enqueue", start_wire), (409, b"FENCED"))
+                    expect(call("enqueue", queued.replace("not-yet-claimed", "after-restore")), (409, b"FENCED"))
+                    target("""
+                        DO $$ BEGIN
+                            BEGIN
+                                UPDATE fixture_start_effect SET amount=amount+1;
+                                RAISE EXCEPTION 'Restored business table writable';
+                            EXCEPTION WHEN SQLSTATE '55000' THEN
+                                IF SQLERRM NOT LIKE 'Restored Serial Saga is quarantined%' THEN RAISE; END IF;
+                            END;
+                        END $$;
+                    """)
+                    expect(target(inventory), saved_effects)
+                    expect(target(pending), saved_pending)
+                    print("DC-21 enlisted restore PASS: original and new starts fenced; business rows sealed")
                 for route in ("move-activation", "move-activate"):
                     expect(call(route, plan, operator), (409, b"FENCED"))
                 expect(call("management-audit", audit_wire, operator), (503, b"UNKNOWN"))
