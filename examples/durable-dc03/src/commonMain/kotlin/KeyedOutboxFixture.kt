@@ -430,6 +430,9 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
                 } catch (_: FixtureOutboxRollback) {
                     ctx.response.status = HttpStatus.CONFLICT
                     ctx.response.text("ROLLED_BACK")
+                } catch (_: OutboxAdmissionRejected) {
+                    ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                    ctx.response.text("ADMISSION_REJECTED")
                 } catch (_: SubmissionConflict) {
                     ctx.response.status = HttpStatus.CONFLICT
                     ctx.response.text("CONFLICT")

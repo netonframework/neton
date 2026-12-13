@@ -26,6 +26,58 @@ ENVELOPE = """SELECT row_to_json(o)::text FROM (
 ) o;"""
 
 
+def verify_slot_rollback(source_uri, source, restored, restore, work):
+    # Backfill a real submission while keeping the original pre-V079 archive intact.
+    source((QUARANTINE.parent.parent / "V079__outbox_submission_slots.sql").read_text())
+    expect(source("SELECT count(*),count(operation_id) FROM nd_submission_slot;"), "4096|1")
+    archive, script = work / "slots.dump", work / "slots.sql"
+    subprocess.run(["pg_dump", "--format=custom", "--file", archive, source_uri], check=True)
+    subprocess.run(["pg_restore", "--clean", "--if-exists", "--no-owner", "--no-privileges",
+                    "--file", script, archive], check=True)
+    command = restore + ["-f", script]
+
+    def reject(fault):
+        result = subprocess.run(command + ["-c", fault, "-f", QUARANTINE], capture_output=True, text=True)
+        assert result.returncode and "Inconsistent restored Outbox recovery slot schema" in result.stderr, (
+            fault, result.stderr)
+        expect(restored("SELECT resource_id,generation,writable FROM nd_outbox_writer;"), "outbox-fixture|1|f")
+        expect(restored("SELECT (SELECT count(*) FROM nd_submission), (SELECT count(*) FROM nd_outbox), "
+                        "to_regclass('public.nd_submission_slot') IS NULL, "
+                        "to_regprocedure('public.nd_charge_submission_slot()') IS NULL;"), "0|0|t|t")
+
+    # Matching values and valid constraints must not disguise a different FK endpoint.
+    for local, remote, name, policy in (
+        ("nd_submission", "nd_submission_slot", "nd_submission_has_slot", "DEFERRABLE INITIALLY DEFERRED"),
+        ("nd_submission_slot", "nd_submission", "nd_submission_slot_operation_id_fkey", "ON DELETE RESTRICT"),
+    ):
+        for table in (local, remote):
+            key = "shadow" if table == local else "operation_id"
+            ref = "shadow" if table == remote else "operation_id"
+            reject(f"""
+                ALTER TABLE public.{table} ADD COLUMN shadow uuid GENERATED ALWAYS AS (operation_id) STORED UNIQUE;
+                ALTER TABLE public.{local} DROP CONSTRAINT {name};
+                ALTER TABLE public.{local} ADD CONSTRAINT {name} FOREIGN KEY ({key})
+                    REFERENCES public.{remote}({ref}) {policy};
+            """)
+    reject("ALTER TABLE public.nd_submission_slot DROP CONSTRAINT nd_submission_slot_pkey")
+    reject("ALTER TABLE public.nd_submission_slot DROP CONSTRAINT nd_submission_slot_slot_check")
+    reject("ALTER TABLE public.nd_submission_slot DROP CONSTRAINT nd_submission_slot_slot_check, "
+           "ADD CHECK (slot BETWEEN 1 AND 4097)")
+    reject("ALTER TABLE public.nd_submission_slot ALTER COLUMN operation_id SET DEFAULT gen_random_uuid()")
+    reject("""
+        ALTER TABLE public.nd_submission DROP CONSTRAINT nd_submission_has_slot;
+        ALTER TABLE public.nd_submission_slot DROP CONSTRAINT nd_submission_slot_operation_id_key;
+        CREATE UNIQUE INDEX shadow_unique ON public.nd_submission_slot(operation_id);
+        ALTER TABLE public.nd_submission ADD CONSTRAINT nd_submission_has_slot FOREIGN KEY (operation_id)
+            REFERENCES public.nd_submission_slot(operation_id) DEFERRABLE INITIALLY DEFERRED;
+    """)
+    reject("""
+        ALTER TABLE public.nd_submission_slot RENAME TO misplaced_slots;
+        DROP FUNCTION public.nd_charge_submission_slot() CASCADE;
+    """)
+    print("DC-18/21 V079 restore PASS: wrong FK endpoints and incomplete slot structure rolled back")
+
+
 def run(binary):
     with ExitStack() as stack:
         source_uri, source = stack.enter_context(database("outbox"))
@@ -63,8 +115,9 @@ def run(binary):
         # The scratch target has the same fixture schema, so replace it atomically.
         subprocess.run(["pg_restore", "--clean", "--if-exists", "--no-owner", "--no-privileges",
                         "--file", restore_sql, backup], check=True)
-        restore = ["psql", "-Xq", "-v", "ON_ERROR_STOP=1", "-v", "restored_generation=2", "--single-transaction",
-                   "-d", restored_uri, "-f", PREPARE, "-f", restore_sql]
+        prepared = ["psql", "-Xq", "-v", "ON_ERROR_STOP=1", "-v", "restored_generation=2", "--single-transaction",
+                    "-d", restored_uri, "-f", PREPARE]
+        restore = prepared + ["-f", restore_sql]
         target_name = restored("SELECT current_database();")
         absent_target = subprocess.run(restore + ["-v", "restored_resource=outbox-fixture", "-f", QUARANTINE],
                                        capture_output=True, text=True)
@@ -82,6 +135,8 @@ def run(binary):
         print("DC-21 restore target PASS: same resource on the wrong database keeps its writer and receipt")
         restore += ["-v", f"restored_database={target_name}"]
         restored("UPDATE nd_outbox_writer SET writable=false;")
+        verify_slot_rollback(source_uri, source, restored, prepared + [
+            "-v", f"restored_database={target_name}", "-v", "restored_resource=outbox-fixture"], work)
         for config, reason in (([], "Missing restored_resource psql variable"),
                                (["-v", "restored_resource=another-writer"], "resource does not match reservation")):
             rejected = subprocess.run(restore + config + ["-f", QUARANTINE], capture_output=True, text=True)

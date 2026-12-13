@@ -298,6 +298,7 @@ class DurableClient(
             AND o.delivery_state='READY' AND o.destination=:destination AND o.target_id=:target
             AND o.subscription_version=:subscription AND o.operation_type=:operation AND o.schema_version=:schema
             AND o.payload=:payload AND o.accept_until=:accept AND o.execute_until=:execute
+            AND o.accept_until>extract(epoch FROM clock_timestamp())
             AND s.retention_until=:retain AND NOT s.details_compacted
             AND o.attempts=0 AND o.last_outcome IS NULL AND o.next_attempt_at<=clock_timestamp()
             AND o.replay_limit=0 AND NOT o.evidence_applied AND o.evidence_conflict IS NULL

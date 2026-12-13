@@ -111,12 +111,12 @@ class OutboxFanOut(private val db: DbContext, private val scope: OutboxScope, wr
                     retention_until<=extract(epoch FROM clock_timestamp()) AS expired
                 FROM nd_submission WHERE namespace=:ns AND tenant=:tenant AND caller_scope=:caller AND submission_key=:key
             """.trimIndent(), lookup).singleOrNull()
+            val trace = if (prior == null) currentHttpTrace() else null
             val invocation = if (prior != null) {
                 if (!prior.boolean("matches")) throw SubmissionConflict()
                 if (prior.boolean("expired")) throw SubmissionExpired()
                 prior.string("id")
             } else {
-                val trace = currentHttpTrace()
                 // One statement and one writer transaction: neither workers nor a failed
                 // admission can see a subset of the target set.
                 fetchAll("""
@@ -151,16 +151,49 @@ class OutboxFanOut(private val db: DbContext, private val scope: OutboxScope, wr
                     "schema" to schemaVersion, "payload" to payload, "trace" to trace?.traceId, "parent" to trace?.spanId))
                     .singleOrNull()?.string("id") ?: throw OutboxAdmissionRejected()
             }
-            val members = fetchAll("""
-                SELECT target_id,operation_id::text AS operation,message_id::text AS message FROM nd_outbox
-                WHERE namespace=:ns AND tenant=:tenant AND caller_scope=:caller
-                    AND fanout_invocation_id=CAST(CAST(:invocation AS text) AS uuid)
-            """.trimIndent(), mapOf("ns" to scope.namespace, "tenant" to scope.tenant, "caller" to scope.caller,
-                "invocation" to invocation)).map {
-                OutboxFanOutMember(it.string("target_id"), it.string("operation"), it.string("message"))
-            }.sortedBy { it.targetId }
-            check(members.map { it.targetId } == ordered.map { it.targetId }) { "Incomplete durable fan-out" }
-            if (prior == null) effect?.invoke(this, invocation)
+            // A replay may already have delivered or compacted members. Only fresh groups
+            // must still have their original body, caller trace and unused delivery budget.
+            val fresh = if (prior == null) """
+                AND NOT s.details_compacted AND o.payload=:payload AND o.delivery_state='READY'
+                AND o.accept_until>extract(epoch FROM clock_timestamp())
+                AND o.attempts=0 AND o.replay_limit=0 AND o.next_attempt_at<=clock_timestamp()
+                AND o.last_outcome IS NULL AND NOT o.evidence_applied AND o.evidence_conflict IS NULL
+                AND o.delivery_trace_id IS NOT DISTINCT FROM CAST(:trace AS text)
+                AND o.delivery_parent_span_id IS NOT DISTINCT FROM CAST(:parent AS text)
+            """ else ""
+            val args = lookup + mapOf("invocation" to invocation, "targets" to rows.toString(),
+                "operation" to operationType, "schema" to schemaVersion, "retain" to retentionUntil,
+                "accept" to acceptUntil, "execute" to executeUntil) + if (prior == null)
+                mapOf("payload" to payload, "trace" to trace?.traceId, "parent" to trace?.spanId) else emptyMap()
+            suspend fun readMembers(): List<OutboxFanOutMember> {
+                val saved = fetchAll("""
+                    SELECT o.target_id,o.operation_id::text AS operation,o.message_id::text AS message,
+                      (t.value IS NOT NULL AND s.operation_id IS NOT NULL
+                      AND (o.operation_id=o.fanout_invocation_id)=(t.value->>0='0')
+                      AND s.submission_key=CASE WHEN t.value->>0='0' THEN CAST(:key AS text)
+                          ELSE ${outboxFanOutMemberKey("o.fanout_invocation_id", "o.target_id")} END
+                      AND s.request_digest=$FANOUT_DIGEST AND s.retention_until=:retain
+                      AND o.destination=t.value->>2 AND o.subscription_version=(t.value->>3)::integer
+                      AND o.operation_type=:operation AND o.schema_version=:schema
+                      AND o.accept_until=:accept AND o.execute_until=:execute
+                      $fresh
+                      ) IS TRUE AS matches
+                    FROM nd_outbox o LEFT JOIN nd_submission s USING(namespace,tenant,caller_scope,operation_id)
+                    LEFT JOIN jsonb_array_elements(CAST(CAST(:targets AS text) AS jsonb)) t ON o.target_id=t.value->>1
+                    WHERE o.namespace=:ns AND o.tenant=:tenant AND o.caller_scope=:caller
+                      AND o.fanout_invocation_id=CAST(CAST(:invocation AS text) AS uuid)
+                """.trimIndent(), args).map {
+                    if (!it.boolean("matches")) throw OutboxAdmissionRejected()
+                    OutboxFanOutMember(it.string("target_id"), it.string("operation"), it.string("message"))
+                }.sortedBy { it.targetId }
+                if (saved.map { it.targetId } != ordered.map { it.targetId }) throw OutboxAdmissionRejected()
+                return saved
+            }
+            val members = readMembers()
+            if (prior == null && effect != null) {
+                effect.invoke(this, invocation)
+                if (readMembers() != members) throw OutboxAdmissionRejected()
+            }
             OutboxFanOutReceipt(invocation, members)
         }
         return if (enlisted) bridge.enlistedMutation(persist) else bridge.standalone(write = true, persist)

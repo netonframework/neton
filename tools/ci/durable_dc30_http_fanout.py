@@ -243,6 +243,30 @@ def verify_prepared_cutover(binary):
         request_data = dict(key="prepared-fanout", deadline=deadline, payload="7", prepared=True)
         wire = json.dumps(request_data)
         initial_path = "/outbox/submit-fanout"
+        src("""
+            CREATE SEQUENCE fixture_fanout_drift;
+            CREATE FUNCTION fixture_change_member() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                IF TG_TABLE_NAME='nd_outbox' THEN
+                    UPDATE nd_outbox SET replay_limit=1 WHERE operation_id=NEW.operation_id;
+                ELSE
+                    UPDATE nd_outbox SET delivery_trace_id=repeat('c',32),delivery_parent_span_id=repeat('d',16)
+                    WHERE fanout_invocation_id=NEW.invocation_id AND target_id='ledger';
+                END IF;
+                IF FOUND THEN PERFORM nextval('fixture_fanout_drift'); END IF;
+                RETURN NEW;
+            END $$;
+        """)
+        for attempt, table in enumerate(("nd_outbox", "fixture_fanout_effect"), 1):
+            condition = "WHEN (NEW.target_id='ledger')" if table == "nd_outbox" else ""
+            src(f"""CREATE TRIGGER fixture_drift AFTER INSERT ON {table}
+                   FOR EACH ROW {condition} EXECUTE FUNCTION fixture_change_member();""")
+            expect(request(origin, initial_path, wire, token), (503, b"ADMISSION_REJECTED"))
+            expect(src("SELECT last_value,is_called FROM fixture_fanout_drift;"), f"{attempt}|t")
+            for relation in ("fixture_fanout_effect", "nd_submission", "nd_outbox"):
+                expect(src(f"SELECT count(*) FROM {relation};"), "0")
+            src(f"DROP TRIGGER fixture_drift ON {table};")
+        src("DROP FUNCTION fixture_change_member(); DROP SEQUENCE fixture_fanout_drift;")
         expect(request(origin, initial_path, json.dumps(dict(request_data, rollBack=True)), token),
                (409, b"ROLLED_BACK"))
         for table in ("fixture_fanout_effect", "nd_submission", "nd_outbox"):

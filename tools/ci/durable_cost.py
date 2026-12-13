@@ -219,6 +219,25 @@ def shared_admission(binary):
         install_slots(sql)
         expect(call(1, "find", "seed"), seed)
         expect(sql("SELECT operation_id FROM nd_submission_slot WHERE operation_id IS NOT NULL;"), seed[1].decode())
+        # A valid, identically named FK on a nullable column does not charge a submission.
+        sql("""
+            ALTER TABLE nd_submission DROP CONSTRAINT nd_submission_has_slot,
+                ADD COLUMN unrelated_slot uuid;
+            ALTER TABLE nd_submission ADD CONSTRAINT nd_submission_has_slot
+                FOREIGN KEY (unrelated_slot) REFERENCES nd_submission_slot(operation_id)
+                DEFERRABLE INITIALLY DEFERRED;
+        """)
+        expect(call(0, "join", "accepted"), (503, b"UNKNOWN"))
+        expect(call(1, "find", "seed"), seed)
+        expect(call(1, "find", "accepted"), (200, b"NOT_FOUND"))
+        expect(sql("SELECT count(*) FROM outbox_fixture_business;"), "0")
+        expect(sql("SELECT count(operation_id) FROM nd_submission_slot;"), "1")
+        sql("""
+            ALTER TABLE nd_submission DROP COLUMN unrelated_slot;
+            ALTER TABLE nd_submission ADD CONSTRAINT nd_submission_has_slot
+                FOREIGN KEY (operation_id) REFERENCES nd_submission_slot(operation_id)
+                DEFERRABLE INITIALLY DEFERRED;
+        """)
         with _hold_fixture_lock(sql, "SELECT pg_backend_pid() FROM nd_outbox_writer FOR SHARE;",
                                 "compatible writer"):
             expect(call(0, "rollback", "abort"), (409, b"ROLLED_BACK"))

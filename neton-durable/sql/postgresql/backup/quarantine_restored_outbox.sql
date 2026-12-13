@@ -25,12 +25,28 @@ DECLARE
     slots regclass := to_regclass('public.nd_submission_slot');
     keys_table regclass := to_regclass('public.nd_submission');
     charge regprocedure := to_regprocedure('public.nd_charge_submission_slot()');
+    submission_op smallint;
+    slot_op smallint;
+    slot_number smallint;
 BEGIN
-    IF slots IS NULL AND charge IS NULL THEN RETURN; END IF;
+    IF slots IS NULL AND charge IS NULL
+       AND NOT EXISTS (SELECT FROM pg_trigger WHERE tgrelid=keys_table AND tgname='nd_charge_submission_slot')
+       AND NOT EXISTS (SELECT FROM pg_constraint WHERE conrelid=keys_table AND conname='nd_submission_has_slot')
+    THEN RETURN; END IF;
     IF slots IS NULL OR keys_table IS NULL OR charge IS NULL THEN
         RAISE EXCEPTION 'Inconsistent restored Outbox recovery slot schema';
     END IF;
     LOCK TABLE public.nd_submission, public.nd_submission_slot IN ACCESS EXCLUSIVE MODE NOWAIT;
+    -- Resolve each endpoint separately: a validated FK can bind unrelated columns.
+    SELECT attnum INTO submission_op FROM pg_attribute
+        WHERE attrelid=keys_table AND attname='operation_id' AND NOT attisdropped
+          AND atttypid='uuid'::regtype AND attnotnull;
+    SELECT attnum INTO slot_op FROM pg_attribute
+        WHERE attrelid=slots AND attname='operation_id' AND NOT attisdropped
+          AND atttypid='uuid'::regtype AND NOT attnotnull AND NOT atthasdef;
+    SELECT attnum INTO slot_number FROM pg_attribute
+        WHERE attrelid=slots AND attname='slot' AND NOT attisdropped
+          AND atttypid='integer'::regtype AND attnotnull;
     IF NOT EXISTS (
         SELECT FROM pg_trigger WHERE tgrelid=keys_table AND tgfoid=charge
             AND tgname='nd_charge_submission_slot' AND tgenabled IN ('O','A')
@@ -38,10 +54,23 @@ BEGIN
     ) OR NOT EXISTS (
         SELECT FROM pg_constraint WHERE conrelid=keys_table AND confrelid=slots
             AND conname='nd_submission_has_slot' AND contype='f' AND convalidated
-            AND condeferrable AND condeferred
+            AND conkey=ARRAY[submission_op] AND confkey=ARRAY[slot_op]
+            AND condeferrable AND condeferred AND confdeltype='a' AND confupdtype='a'
     ) OR NOT EXISTS (
         SELECT FROM pg_constraint WHERE conrelid=slots AND confrelid=keys_table
             AND contype='f' AND convalidated AND confdeltype='r'
+            AND conkey=ARRAY[slot_op] AND confkey=ARRAY[submission_op]
+            AND NOT condeferrable AND confupdtype='a'
+    ) OR NOT EXISTS (
+        SELECT FROM pg_constraint WHERE conrelid=slots AND contype='p'
+            AND conkey=ARRAY[slot_number] AND NOT condeferrable
+    ) OR NOT EXISTS (
+        SELECT FROM pg_constraint WHERE conrelid=slots AND contype='u'
+            AND conkey=ARRAY[slot_op] AND NOT condeferrable
+    ) OR NOT EXISTS (
+        SELECT FROM pg_constraint WHERE conrelid=slots AND contype='c' AND convalidated
+            AND conkey=ARRAY[slot_number]
+            AND pg_get_expr(conbin,conrelid)='((slot >= 1) AND (slot <= 4096))'
     ) THEN
         RAISE EXCEPTION 'Inconsistent restored Outbox recovery slot schema';
     END IF;

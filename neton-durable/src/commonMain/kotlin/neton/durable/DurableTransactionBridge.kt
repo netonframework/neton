@@ -202,12 +202,27 @@ internal class DurableTransactionBridge(private val db: DbContext, private val w
 // Only one branch can lock a row. Unprovisioned and continuation writers still
 // serialize their count-based budgets; legacy writers conflict with both modes.
 private const val EVENT_GATE = """
-    WITH profile AS MATERIALIZED (
-        SELECT to_regclass('nd_outbox_continuation_profile') IS NULL AND EXISTS (
-            SELECT 1 FROM pg_catalog.pg_constraint
-            WHERE conrelid='nd_submission'::regclass AND conname='nd_submission_has_slot'
-              AND contype='f' AND convalidated AND confrelid=to_regclass('nd_submission_slot')
-        ) AS enabled
+    WITH tables AS (
+        SELECT 'nd_submission'::regclass AS keys_table, to_regclass('nd_submission_slot') AS slots
+    ), profile AS MATERIALIZED (
+        -- A partial installation must not silently switch to a different capacity model.
+        SELECT slots IS NOT NULL AND to_regclass('nd_outbox_continuation_profile') IS NULL AS enabled
+        FROM tables
+        WHERE (slots IS NULL AND to_regprocedure('nd_charge_submission_slot()') IS NULL)
+           OR EXISTS (
+            SELECT FROM pg_catalog.pg_attribute k
+            JOIN pg_catalog.pg_attribute s ON s.attrelid=slots AND s.attname='operation_id' AND NOT s.attisdropped
+            JOIN pg_catalog.pg_constraint forward_fk ON forward_fk.conrelid=keys_table
+              AND forward_fk.confrelid=slots AND forward_fk.conname='nd_submission_has_slot'
+              AND forward_fk.contype='f' AND forward_fk.convalidated
+              AND forward_fk.condeferrable AND forward_fk.condeferred
+              AND forward_fk.conkey=ARRAY[k.attnum] AND forward_fk.confkey=ARRAY[s.attnum]
+            JOIN pg_catalog.pg_constraint reverse_fk ON reverse_fk.conrelid=slots
+              AND reverse_fk.confrelid=keys_table AND reverse_fk.contype='f' AND reverse_fk.convalidated
+              AND reverse_fk.confdeltype='r'
+              AND reverse_fk.conkey=ARRAY[s.attnum] AND reverse_fk.confkey=ARRAY[k.attnum]
+            WHERE k.attrelid=keys_table AND k.attname='operation_id' AND NOT k.attisdropped
+        )
     ), parallel_writer AS MATERIALIZED (
         SELECT resource_id,generation,writable,drain_deadline IS NOT NULL AS draining,true AS shared_gate
         FROM nd_outbox_writer WHERE singleton AND (SELECT enabled FROM profile) FOR SHARE

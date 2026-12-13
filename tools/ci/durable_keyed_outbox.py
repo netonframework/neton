@@ -19,6 +19,7 @@ def verify_persisted_event(binary):
         _, port = start(stack, binary, "outbox", uri, auth)
         sql("""
             CREATE SEQUENCE fixture_mutations;
+            CREATE SEQUENCE fixture_cutoffs;
             CREATE FUNCTION fixture_change_event() RETURNS trigger LANGUAGE plpgsql AS $$
             BEGIN
                 UPDATE nd_outbox SET
@@ -50,6 +51,24 @@ def verify_persisted_event(binary):
             if slots:
                 expect(sql("SELECT count(operation_id) FROM nd_submission_slot;"), "6")
             sql("DROP TRIGGER fixture_change ON nd_outbox;")
+            # Make the INSERT start in time but complete after admission closes.
+            sql("""
+                CREATE FUNCTION fixture_cross_cutoff() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    PERFORM pg_sleep_until(to_timestamp(NEW.accept_until));
+                    PERFORM nextval('fixture_cutoffs');
+                    RETURN NEW;
+                END $$;
+                CREATE TRIGGER fixture_late AFTER INSERT ON nd_outbox
+                    FOR EACH ROW EXECUTE FUNCTION fixture_cross_cutoff();
+            """)
+            cutoff = int(sql("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint+2;"))
+            late = json.dumps(dict(key=f"late-{slots}", deadline=cutoff, retentionDeadline=cutoff+600))
+            expect(request(port, "/outbox/caught-admission", late, auth), (409, b"ADMISSION_REJECTED"))
+            expect(sql("SELECT last_value,is_called FROM fixture_cutoffs;"), "2|t" if slots else "1|t")
+            expect(request(port, "/outbox/find", late, auth), (200, b"NOT_FOUND"))
+            expect(sql("SELECT count(*) FROM outbox_fixture_business;"), "0")
+            sql("DROP TRIGGER fixture_late ON nd_outbox; DROP FUNCTION fixture_cross_cutoff();")
             for wire in wires:
                 receipt = request(port, "/outbox/submit", wire, auth)
                 expect(receipt[0], 200)
