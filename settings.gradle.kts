@@ -34,6 +34,7 @@ include(":neton")            // 使用方入口：core + logging + http + routin
 include(":examples:helloworld")
 include(":examples:service-basic")
 include(":examples:service-tcp")
+include(":examples:service-http-tcp")
 include(":examples:sse-demo")
 include(":examples:netonstream-hello")
 include(":examples:websocket-echo")

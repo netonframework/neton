@@ -126,13 +126,20 @@ internal class ServiceSupervisor(
         try {
             coroutineScope {
                 val task = async {
-                    val instance = definition.factory(readiness)
-                    slot.instance = instance
-                    instance.init()
-                    entered = true
-                    if (!definition.explicitReady) readiness.ready()
-                    instance.run()
-                    check(readiness.signal.isCompleted) { "Service ${definition.name} exited before readiness" }
+                    val children = Job(coroutineContext.job)
+                    try {
+                        val serviceScope = CoroutineScope(coroutineContext + children)
+                        val instance = definition.factory(readiness, generation, serviceScope)
+                        slot.instance = instance
+                        instance.init()
+                        entered = true
+                        if (!definition.explicitReady) readiness.ready()
+                        instance.run()
+                        check(readiness.signal.isCompleted) { "Service ${definition.name} exited before readiness" }
+                    } finally {
+                        // The parent task waits for the child job and its descendants even on cancellation.
+                        children.cancel()
+                    }
                 }
                 // A self-cancelled Deferred does not cancel its parent. Wake the waiter as well.
                 task.invokeOnCompletion { cause ->

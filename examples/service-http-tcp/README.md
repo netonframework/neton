@@ -1,0 +1,42 @@
+# HTTP 和 TCP 共享业务逻辑
+
+在仓库根目录构建，然后从示例目录启动，以加载限制 HTTP 监听地址的 `config/application.conf` 和 TCP 参数 `config/demo.conf`。仅用于本机开发。
+
+```sh
+./gradlew -Pnetonstream.local=false :examples:service-http-tcp:linkDebugExecutableMacosArm64
+cd examples/service-http-tcp
+./build/bin/macosArm64/debugExecutable/service-http-tcp.kexe
+```
+
+TCP 默认监听 `127.0.0.1:19091`。每帧由两个字节的大端无符号长度和 1 到 4096 字节的 UTF-8 正文组成。响应沿用相同格式。另开终端试用以下命令。
+
+```sh
+python3 - <<'PY'
+import socket
+import struct
+with socket.create_connection(("127.0.0.1", 19091)) as s:
+    reader = s.makefile("rb")
+    for value in (b"HELLO", b"SET online", b"GET"):
+        s.sendall(struct.pack(">H", len(value)) + value)
+        print(reader.read(struct.unpack(">H", reader.read(2))[0]))
+PY
+curl http://127.0.0.1:18080/status
+```
+
+HTTP 响应的 `data` 应为 `online`。两个入口共享由 KSP 装配的 StatusLogic，内含受 Mutex 保护的单值内存缓存。退出后值丢失。HELLO 只演示身份从空到 guest 的变化，任何客户端都能通过。真实应用应替换为凭证验证和授权。
+
+## 调度与资源
+
+- [TcpServer.kt](src/commonMain/kotlin/TcpServer.kt) 由服务实例持有。两个 Reactor 管理最多 128 条连接。每个连接顺序调用 Framed.serveLoop。仅字符串和会话进入业务链，响应回到原 Reactor 编码写出。
+- [Main.kt](src/commonMain/kotlin/Main.kt) 中的共享 Handler 和 Dispatcher 使用构造注入。身份归每条连接独有的 DemoSession 管理。禁止将会话保存在共享组件字段中。
+- 整个服务共享一个 MessagePipeline。默认 16 个在途、16 个排队，超出时返回 BUSY。等待期间暂停该连接后续分发。调整上限只影响该管道。应用可在启动时绑定 NetonExecution 并传入 Dispatchers.Default.limitedParallelism(n) 限制执行并行度。阻塞操作须显式切换到 execution.blocking。
+
+## 回环验证
+
+```sh
+python3 smoke.py build/bin/macosArm64/debugExecutable/service-http-tcp.kexe
+```
+
+脚本使用临时配置和端口，覆盖半包、粘包、非法长度、匿名拒绝、会话隔离、跨入口读取、过载后恢复、SIGTERM 和端口重绑。非法长度会触发一条预期的连接关闭日志。
+
+并发阶段故意收紧至 2 个在途和 1 个排队，48 个客户端各读 50 次。仅成功请求参与延迟统计。BUSY 数量随调度变化，确定性的拒绝和取消测试见 Core 的 MessagePipelineTest。进程 RSS 是并发前后的采样值。

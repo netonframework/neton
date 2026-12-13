@@ -1,13 +1,21 @@
 package neton.ksp
 
+import com.google.devtools.ksp.getAllSuperTypes
 import com.google.devtools.ksp.processing.*
 import com.google.devtools.ksp.symbol.*
 import java.io.OutputStreamWriter
 
+internal val sharedAnnotations = listOf("Logic", "Handler", "Dispatcher").map { "neton.core.annotations.$it" }
+
+private val scopedTypes = setOf(
+    "neton.core.service.ServiceContext", "neton.core.service.ServiceReadiness",
+    "neton.core.service.NetonService", "neton.core.messaging.SessionContext",
+)
+
 /**
  * Logic 自动装配处理器（LOGIC-P0）。
  *
- * 扫描 `@neton.core.annotations.Logic` 标注的类，按 primary constructor 生成
+ * 扫描 `@Logic`、`@Handler`、`@Dispatcher` 标注的共享类，按 primary constructor 生成
  * 构造 + 注册代码，聚合为 `{ModuleId}LogicInitializer`，消灭 ModuleInitializer
  * 里手写的机械 `val x = X(...); ctx.bind(X::class, x)` 样板。
  *
@@ -42,8 +50,22 @@ class LogicProcessor(
     override fun process(resolver: Resolver): List<KSAnnotated> {
         if (invoked) return emptyList()
 
-        val symbols = resolver.getSymbolsWithAnnotation(logicAnnotationName)
-        val classes = symbols.filterIsInstance<KSClassDeclaration>().toList()
+        val classes = sharedAnnotations.flatMap {
+            resolver.getSymbolsWithAnnotation(it).filterIsInstance<KSClassDeclaration>().toList()
+        }.distinctBy { it.qualifiedName?.asString() }
+        for (type in classes) {
+            val parents = type.getAllSuperTypes().mapNotNull { it.declaration.qualifiedName?.asString() }.toSet()
+            if (type.annotations.any {
+                    it.annotationType.resolve().declaration.qualifiedName?.asString() == "neton.core.annotations.Dispatcher"
+                } && "neton.core.messaging.MessageDispatcher" !in parents) {
+                logger.error("@Dispatcher must implement MessageDispatcher", type)
+                return emptyList()
+            }
+            if (type.qualifiedName == null || parents.any { it in scopedTypes }) {
+                logger.error("Invalid application-scoped component: ${type.simpleName.asString()}", type)
+                return emptyList()
+            }
+        }
         if (classes.isEmpty()) return emptyList()
         invoked = true
 
@@ -199,6 +221,10 @@ class LogicProcessor(
                         "(only class types are supported in P0)",
                 p
             )
+            return null
+        }
+        if (fqn in scopedTypes || decl.getAllSuperTypes().any { it.declaration.qualifiedName?.asString() in scopedTypes }) {
+            logger.error("Cannot inject scoped $fqn into shared ${owner.qualifiedName!!.asString()}", p)
             return null
         }
         return when (fqn) {

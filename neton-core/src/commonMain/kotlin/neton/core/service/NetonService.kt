@@ -1,6 +1,7 @@
 package neton.core.service
 
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import neton.core.component.NetonContext
 import neton.core.event.DomainEvent
 
@@ -39,7 +40,7 @@ internal data class Definition(
     val dependsOn: List<String>,
     val required: Boolean,
     val explicitReady: Boolean,
-    val factory: (ServiceReadiness) -> NetonService,
+    val factory: (ServiceReadiness, Int, CoroutineScope) -> NetonService,
 )
 
 /** Per-application registry populated by generated module initializers before freeze. */
@@ -52,6 +53,25 @@ class ServiceRegistry internal constructor(private val context: NetonContext) {
         required: Boolean = true,
         explicitReady: Boolean = false,
         factory: (ServiceReadiness) -> NetonService,
+    ) {
+        add(name, dependsOn, required, explicitReady) { ready, _, _ -> factory(ready) }
+    }
+
+    fun registerWithContext(
+        name: String,
+        dependsOn: List<String> = emptyList(),
+        required: Boolean = true,
+        explicitReady: Boolean = false,
+        factory: (ServiceReadiness, ServiceContext) -> NetonService,
+    ) {
+        add(name, dependsOn, required, explicitReady) { ready, generation, scope ->
+            factory(ready, ServiceContext(context, name, generation, scope))
+        }
+    }
+
+    private fun add(
+        name: String, dependsOn: List<String>, required: Boolean, explicitReady: Boolean,
+        factory: (ServiceReadiness, Int, CoroutineScope) -> NetonService,
     ) {
         check(!context.isFrozen) { "Service registration after freeze: $name" }
         require(name.matches(Regex("[a-zA-Z][a-zA-Z0-9_-]*"))) { "Invalid service name: $name" }

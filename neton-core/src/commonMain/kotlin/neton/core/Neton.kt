@@ -335,6 +335,7 @@ class Neton private constructor() {
                 ctx.bind(neton.core.event.DomainEventBus::class, neton.core.event.DomainEventBus(onError = ::logListenerFailure))
                 for (binding in deferredBindings) binding(ctx)
 
+                ctx.bindIfAbsent(neton.core.service.NetonExecution::class, neton.core.service.NetonExecution())
                 val env = ConfigLoader.resolveEnvironment(args)
                 val appConfig = ConfigLoader.loadApplicationConfig("config", env, args)
                 @Suppress("UNCHECKED_CAST")

@@ -47,6 +47,7 @@ class ServiceProcessor(private val env: SymbolProcessorEnvironment) : SymbolProc
                 continue
             }
             var explicit = false
+            var contextual = false
             val arguments = checkNotNull(constructor).parameters.filterNot { it.hasDefault }.map { p ->
                 val resolved = p.type.resolve()
                 val fqn = resolved.declaration.qualifiedName?.asString()
@@ -55,6 +56,7 @@ class ServiceProcessor(private val env: SymbolProcessorEnvironment) : SymbolProc
                     return emptyList()
                 }
                 val expression = when (fqn) {
+                    "neton.core.service.ServiceContext" -> { contextual = true; "serviceContext" }
                     "neton.core.service.ServiceReadiness" -> { explicit = true; "ready" }
                     "neton.core.component.NetonContext" -> "ctx"
                     "neton.logging.Logger" -> "ctx.get(neton.logging.LoggerFactory::class).get(\"$name\")"
@@ -63,9 +65,10 @@ class ServiceProcessor(private val env: SymbolProcessorEnvironment) : SymbolProc
                 "`${p.name!!.asString()}` = $expression"
             }
             val deps = dependencies.joinToString { "\"$it\"" }
-            val param = if (explicit) "ready" else "_"
+            val method = if (contextual) "registerWithContext" else "register"
+            val param = (if (explicit) "ready" else "_") + if (contextual) ", serviceContext" else ""
             registrations[name] = """
-                ctx.get(neton.core.service.ServiceRegistry::class).register("$name", listOf($deps), $required, $explicit) { $param ->
+                ctx.get(neton.core.service.ServiceRegistry::class).$method("$name", listOf($deps), $required, $explicit) { $param ->
                     ${type.qualifiedName!!.asString()}(${arguments.joinToString()})
                 }
             """.trimIndent().prependIndent("        ")
@@ -79,7 +82,7 @@ class ServiceProcessor(private val env: SymbolProcessorEnvironment) : SymbolProc
             return emptyList()
         }
 
-        val logic = resolver.getSymbolsWithAnnotation("neton.core.annotations.Logic").any()
+        val logic = sharedAnnotations.any { resolver.getSymbolsWithAnnotation(it).any() }
         val inputs = Dependencies(true, *resolver.getAllFiles().toList().toTypedArray())
         env.codeGenerator.createNewFile(inputs, "neton.application", "Neton").bufferedWriter().use { out ->
             out.appendLine("package neton.application")

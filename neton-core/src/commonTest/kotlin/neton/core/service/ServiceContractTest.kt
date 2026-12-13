@@ -136,7 +136,7 @@ class ServiceContractTest {
         val first = CompletableDeferred<Unit>()
         val order = mutableListOf<String>()
         var count = 0
-        val registration = Definition("worker", emptyList(), true, false) {
+        val registration = Definition("worker", emptyList(), true, false) { _, _, _ ->
             val id = ++count
             object : NetonService {
                 override suspend fun run() {
@@ -159,11 +159,54 @@ class ServiceContractTest {
     }
 
     @Test
+    fun generationScopeEndsBeforeStopAndIsNeverReused() = runBlocking {
+        val app = NetonContext(emptyArray())
+        val logs = neton.logging.defaultLoggerFactory(null)
+        app.bind(neton.logging.LoggerFactory::class, logs)
+        app.bind(NetonExecution::class, NetonExecution())
+        val registry = ServiceRegistry(app)
+        val release = CompletableDeferred<Unit>()
+        val contexts = mutableListOf<ServiceContext>()
+        val trace = mutableListOf<String>()
+        registry.registerWithContext("test") { _, context ->
+            contexts += context
+            object : NetonService {
+                override suspend fun run() {
+                    context.scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                        try { awaitCancellation() } finally { trace += "cancel${context.generation}" }
+                    }
+                    if (context.generation == 1) {
+                        release.await()
+                        error("retry")
+                    }
+                }
+                override suspend fun stop() { trace += "stop${context.generation}" }
+            }
+        }
+        val definition = registry.plan(emptyMap()).single().first
+        val options = ServiceOptions(restart = Restart.ON_FAILURE, delayMs = 1)
+        val owner = ServiceSupervisor(this, listOf(definition to options), DomainEventBus()) { _, _ -> }
+        try {
+            owner.start()
+            owner.markServing()
+            release.complete(Unit)
+            withTimeout(5000) { owner.completed.await() }
+            assertEquals(listOf("cancel1", "stop1", "cancel2", "stop2"), trace)
+            assertNotSame(contexts[0].scope, contexts[1].scope)
+            assertSame(contexts[0].execution, contexts[1].execution)
+            assertTrue(contexts.all { it.application === app && !it.scope.isActive })
+        } finally {
+            owner.stop()
+            logs.close()
+        }
+    }
+
+    @Test
     fun shutdownCancelsBackoff() = runBlocking {
         val first = CompletableDeferred<Unit>()
         val stopped = CompletableDeferred<Unit>()
         var count = 0
-        val registration = Definition("worker", emptyList(), true, false) {
+        val registration = Definition("worker", emptyList(), true, false) { _, _, _ ->
             count++
             object : NetonService {
                 override suspend fun run() = first.await()
