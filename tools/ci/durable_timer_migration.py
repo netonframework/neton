@@ -16,6 +16,14 @@ from durable_dc03 import ROOT, _hold_fixture_lock, database, expect, hold_table,
 from durable_outbox_copy import wait_for
 
 RESTORE_LOCK = "SELECT pg_backend_pid() FROM pg_advisory_xact_lock(hashtextextended('neton:timer:backup-restore',0));"
+EXTRA_DECISION = """
+    WITH extra AS (
+        INSERT INTO public.nd_management_command(scope,actor,command_id,digest,outcome)
+        VALUES ('transfer','timer-operator','extra',repeat('c',64),'APPLIED')
+        RETURNING receipt_id,outcome
+    )
+    INSERT INTO public.nd_management_audit(receipt_id,outcome) SELECT receipt_id,outcome FROM extra
+"""
 
 
 def restore_timer_archive(entry, env, live_uri, side):
@@ -75,6 +83,7 @@ def restore_timer_archive(entry, env, live_uri, side):
                 WHERE scope='transfer' AND slot='pending' AND state='SCHEDULED';
             """, "Invalid restored timer history")
         else:
+            reject_corruption(EXTRA_DECISION, "Invalid restored timer retirement")
             reject_corruption("""
                 UPDATE public.nd_timer SET due_ms=due_ms+1
                 WHERE scope='transfer' AND slot='pending' AND state='SCHEDULED';
@@ -94,7 +103,10 @@ def restore_timer_archive(entry, env, live_uri, side):
             _, port = start(stack, entry[0], "control", uri, auth)
             for path in ("lookup", "command"):
                 expect(request(port, "/control/" + path, body, auth), (503, b"UNKNOWN"))
-            expect(restored("SELECT receipt_id FROM nd_management_audit;"), json.loads(decision[1])["receiptId"])
+            expect(restored("""
+                SELECT receipt_id FROM nd_management_command JOIN nd_management_audit USING (receipt_id)
+                WHERE scope='fixture' AND actor='operator' AND command_id='before-restore';
+            """), json.loads(decision[1])["receiptId"])
         snapshot_sql = "SELECT slot,state,version FROM nd_timer ORDER BY slot,generation;"
         snapshot = restored(snapshot_sql)
         assert "pending|SCHEDULED|" in snapshot, snapshot
@@ -137,9 +149,30 @@ def start_timer_http(stack, entry, env, stage, ready, token, peer=None):
     raise AssertionError(f"{ready} failed readiness: {log.read_text()}")
 
 
+def command_evidence(sql, scope_filter=""):
+    return sql(f"""
+        SELECT c.scope,c.actor,c.command_id,c.digest,c.outcome,receipt_id,a.outcome,a.decided_at
+        FROM nd_management_command c FULL JOIN nd_management_audit a USING (receipt_id)
+        {scope_filter} ORDER BY c.scope,c.actor,c.command_id;
+    """)
+
+
 def routed_timer_bridge(stack, entry, env, origin, destination):
     token = secrets.token_hex(32)
     move = json.loads(origin("SELECT plan FROM nd_timer_cutover WHERE phase='RETIRED';"))
+    expect(move["includeCommands"], True)
+    source_rows = command_evidence(origin)
+    transferred = command_evidence(origin, "WHERE c.scope='transfer'")
+    expect(len(source_rows.splitlines()), 3)
+    expect(len(transferred.splitlines()), 2)
+    commands = []
+    for row, (key, digest, decision) in zip(transferred.splitlines(), (
+            ("applied", "a" * 64, "APPLIED"), ("conflict", "b" * 64, "CONFLICT"))):
+        scope, actor, command_id, stored_digest, outcome, receipt, audited, timestamp = row.split("|")
+        expect((scope, actor, command_id, stored_digest, outcome, audited),
+               ("transfer", "timer-operator", key, digest, decision, decision))
+        assert receipt and timestamp
+        commands.append((dict(actor=actor, commandId=key, digest=digest), dict(receiptId=receipt, decision=decision)))
     incarnation, generation, source_due = origin("""
         SELECT incarnation,generation,due_ms FROM nd_timer WHERE slot='future';
     """).split("|")
@@ -198,9 +231,35 @@ def routed_timer_bridge(stack, entry, env, origin, destination):
     def timers(sql):
         return sql("SELECT generation,due_ms,state FROM nd_timer WHERE slot='future' ORDER BY generation;")
 
+    def check_commands(*, available, standby=False):
+        for command, receipt in commands:
+            for replay in (False, True):
+                before = len(observations)
+                payload = json.dumps(dict(command, replay=replay))
+                status, raw = request(port, "/timer-routed/command", payload, token)
+                if not standby:
+                    expect(len(observations) - before, 1)
+                if available:
+                    expect(status, 200)
+                    expect(json.loads(raw), receipt)
+                else:
+                    expect((status, raw), (503, b"UNKNOWN"))
+        expect(command_evidence(origin), source_rows)
+        expect(command_evidence(destination), "" if standby else transferred)
+
     expect(request(port, write_path, body("standby"), token), (503, b"UNKNOWN"))
+    check_commands(available=False, standby=True)
     expect(business_rows(destination), "")
     expect(timers(destination), "")
+
+    def verify_commands():
+        nonlocal mode
+        expect(command_evidence(destination), transferred)
+        for mode in ("missing", "wrong"):
+            check_commands(available=False)
+        mode = "valid"
+        check_commands(available=True)
+        print("Timer commands PASS: scoped audit preserved, proof required, both decisions replayed without decide")
 
     def after_activation():
         nonlocal process, port, mode
@@ -254,7 +313,7 @@ def routed_timer_bridge(stack, entry, env, origin, destination):
         expect(timers(destination), f"{generation}|{source_due}|CANCELLED\n{next_owner['generation']}|{due}|SCHEDULED")
         print("DC-54 routed timer bridge PASS: one proof per transaction, target-only atomic write, exact key after lost reply")
 
-    return after_activation
+    return verify_commands, after_activation
 
 
 def prepare_with_host_limits(origin, step):
@@ -269,7 +328,8 @@ def prepare_with_host_limits(origin, step):
 def reject_drift(sql, step, stage, event, body, table="nd_timer_cutover"):
     def state():
         return tuple(sql(f"SELECT to_jsonb(t) FROM {name} t ORDER BY 1;")
-                     for name in ("nd_timer_owner", "nd_timer", "nd_timer_cutover"))
+                     for name in ("nd_timer_owner", "nd_timer", "nd_timer_cutover",
+                                  "nd_management_command", "nd_management_audit"))
 
     original = state()
     sql(f"""
@@ -286,7 +346,7 @@ def reject_drift(sql, step, stage, event, body, table="nd_timer_cutover"):
 
 def run(binary):
     with database("control") as (source, origin), database("control") as (target, destination), ExitStack() as http:
-        env = dict(os.environ, DC03_INBOX_SOURCE=source, DC03_INBOX_TARGET=target)
+        env = dict(os.environ, DC03_INBOX_SOURCE=source, DC03_INBOX_TARGET=target, DC03_TIMER_COMMANDS="1")
         entry = [binary, "--verify-timer-migration"]
 
         def step(stage, timeout=20):
@@ -333,7 +393,7 @@ def run(binary):
         expect(origin("SELECT slot,state FROM nd_timer ORDER BY slot;"),
                "draining|FIRED\nfinished|FIRED\nfuture|SCHEDULED\npending|SCHEDULED\nreceipt-key|SCHEDULED")
         step("standby")
-        verify_routed = routed_timer_bridge(http, entry, env, origin, destination)
+        verify_commands, verify_routed = routed_timer_bridge(http, entry, env, origin, destination)
         destination("""
             CREATE FUNCTION hold_cutover() RETURNS trigger LANGUAGE plpgsql AS $$
             BEGIN PERFORM 1 FROM timer_fire_gate WHERE id=1 FOR UPDATE; RETURN NEW; END $$;
@@ -344,15 +404,18 @@ def run(binary):
             try:
                 reached(1)
                 expect(destination("SELECT count(*) FROM nd_timer;"), "0")
+                expect(command_evidence(destination), "")
                 expect(destination("SELECT phase FROM nd_timer_cutover;"), "STANDBY")
             finally:
                 proc.kill()
                 proc.wait(timeout=5)
         expect(destination("SELECT count(*) FROM nd_timer;"), "0")
         destination("DROP TRIGGER delay_cutover ON nd_timer_cutover;")
+        expect(command_evidence(destination), "")
         reject_drift(destination, step, "activate", "BEFORE UPDATE", "NEW.source_receipt_id := gen_random_uuid()")
         reject_drift(destination, step, "activate", "BEFORE UPDATE", "NEW.receipt_id := gen_random_uuid()")
         reject_drift(destination, step, "activate", "AFTER UPDATE", alter_pending)
+        reject_drift(destination, step, "activate", "AFTER UPDATE", EXTRA_DECISION)
         print("Timer cutover rollback PASS: reservation, lease release, history and receipt drift rejected")
         subprocess.run(entry, env=dict(env, DC03_TIMER_STEP="activate"), stdout=subprocess.DEVNULL,
                        check=True, timeout=20)
@@ -360,6 +423,7 @@ def run(binary):
         expect(destination("SELECT source_receipt_id FROM nd_timer_cutover;"),
                origin("SELECT receipt_id FROM nd_timer_cutover;"))
         env.update(DC03_TIMER_RECEIPT=receipt)
+        verify_commands()
         with _hold_fixture_lock(origin, RESTORE_LOCK, "timer restore preparation on source"):
             step("restore-source", timeout=5)
         with _hold_fixture_lock(destination, RESTORE_LOCK, "timer restore preparation on target"):
@@ -382,6 +446,17 @@ def run(binary):
         expect(destination("SELECT generation,state FROM nd_timer WHERE slot='receipt-key' ORDER BY generation;"),
                "1|CANCELLED\n2|CANCELLED")
         verify_routed()
+        step("command-without-ack")
+        history = command_evidence(destination)
+        step("command-after-restart")
+        expect(command_evidence(destination), history)
+        for sql, expected in ((origin, ""), (destination, "APPLIED|APPLIED|1|SCHEDULED")):
+            expect(sql("""
+                SELECT c.outcome,a.outcome,t.generation,t.state FROM nd_management_command c
+                JOIN nd_management_audit a USING(receipt_id) JOIN nd_timer t ON t.scope=c.scope
+                WHERE c.scope='transfer' AND c.actor='timer-operator' AND c.command_id='new'
+                  AND t.slot='command-after-move';
+            """), expected)
         print("Timer cutover PASS: interrupted import rolls back, same plan and owner resume, stale token and duplicate effect rejected")
         print("Timer authority PASS: original generation lookup after lost ack; no fallback on absent, mismatched, or busy authority;"
               " target-only writes; bounded schedule/freeze, tighter host limits preserved, and no lock upgrade")

@@ -75,6 +75,9 @@ class DurableCommands(private val db: DbContext, private val scope: String) {
             return@transaction original
         }
         val receipt = inserted.string("receipt")
+        // Only new decisions race the scope snapshot. Replays keep their immutable receipt
+        // even while an exclusive cutover is draining active writers.
+        if (scope != outboxRecoveryCommandScope && !tryTimerCommandWrite(scope)) throw TimerTransactionPaused()
         if (!authorize()) throw CommandDenied()
         val decision = decide(receipt)
         if (execute("UPDATE nd_management_command SET outcome=:outcome WHERE $where AND outcome IS NULL",
@@ -94,13 +97,18 @@ class DurableCommands(private val db: DbContext, private val scope: String) {
         expected
     }
 
+    suspend fun lookup(actor: String, commandId: String, digest: String, authorize: suspend () -> Boolean): CommandReceipt? =
+        lookupGuarded(actor, commandId, digest, authorize) {}
+
     @OptIn(InternalNetonApi::class)
-    suspend fun lookup(actor: String, commandId: String, digest: String, authorize: suspend () -> Boolean): CommandReceipt? {
+    internal suspend fun lookupGuarded(actor: String, commandId: String, digest: String, authorize: suspend () -> Boolean,
+        fence: suspend DbContext.() -> Unit): CommandReceipt? {
         val key = preflight(actor, commandId, digest, authorize)
         return deliverAuthorized(authorize) {
             try {
                 db.transaction {
                     limitDurableWaits(lockMillis = 1_000)
+                    fence()
                     if (!timerRestoreAvailable()) throw CommandEvidenceUnavailable()
                     find(key, digest)
                 }

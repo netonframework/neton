@@ -10,6 +10,8 @@ import neton.core.http.HttpStatus
 import neton.database.adapter.sqlx.isPostgresLockUnavailable
 import neton.database.api.DbContext
 import neton.durable.AuthorityLookup
+import neton.durable.CommandDecision
+import neton.durable.DurableCommands
 import neton.durable.DurableTimers
 import neton.durable.TimerAuthority
 import neton.durable.TimerAuthorityUnavailable
@@ -21,6 +23,7 @@ import neton.durable.TimerOwnerChanged
 import neton.durable.TimerRetirementReceipt
 import neton.durable.TimerState
 import neton.durable.TimerStatus
+import neton.durable.TimerTransactionPaused
 import neton.durable.transaction
 import neton.http.client.HttpClient
 import neton.http.client.HttpClientBody
@@ -35,7 +38,7 @@ import neton.routing.routing
 @OptIn(InternalNetonApi::class)
 internal suspend fun verifyTimerMigration(source: DbContext, target: DbContext) {
     val plan = TimerMove("transfer", getEnv("DC03_TIMER_MIGRATION_ID") ?: "timer-move-1",
-        "timer-source-1", "timer-target-1")
+        "timer-source-1", "timer-target-1", includeCommands = getEnv("DC03_TIMER_COMMANDS") == "1")
     val wrongMove = plan.copy(id = if (plan.id == "other") "wrong" else "other")
     val from = TimerMigration(source, plan.source)
     val to = TimerMigration(target, plan.target)
@@ -89,6 +92,23 @@ internal suspend fun verifyTimerMigration(source: DbContext, target: DbContext) 
             check(sourceTimers.claim(60_000)?.owner?.slot == "draining")
             check(sourceTimers.claim(60_000)?.owner?.slot == "pending")
             val key = checkNotNull(sourceTimers.schedule(sourceTimers.recreate("receipt-key"), Long.MAX_VALUE))
+            if (plan.includeCommands) {
+                val commands = DurableCommands(source, plan.scope)
+                val actor = "timer-operator"
+                val applied = commands.execute(actor, "applied", "a".repeat(64), sourceTimers, { true }) {
+                    check(it.matchesOwner(key))
+                    CommandDecision.APPLIED
+                }
+                val conflict = commands.execute(actor, "conflict", "b".repeat(64), sourceTimers, { true }) {
+                    check(!it.matchesOwner(key.copy(generation = 0)))
+                    CommandDecision.CONFLICT
+                }
+                check(applied.decision == CommandDecision.APPLIED && conflict.decision == CommandDecision.CONFLICT)
+                // Same identity, different scope and decision: never part of this move.
+                DurableCommands(source, "other").execute(actor, "applied", "a".repeat(64), { true }) {
+                    CommandDecision.CONFLICT
+                }
+            }
             expectNoUpgrade(source, from, plan, key)
             val leases = "SELECT token::text AS token FROM nd_timer WHERE state='LEASED' ORDER BY slot"
             val original = source.fetchAll(leases).map { it.string("token") }
@@ -130,6 +150,16 @@ internal suspend fun verifyTimerMigration(source: DbContext, target: DbContext) 
             }.exceptionOrNull()?.isPostgresLockUnavailable() == true)
         }
         "standby" -> {
+            if (plan.includeCommands) {
+                for (database in listOf(source, target)) {
+                    val failure = runCatching {
+                        DurableCommands(database, plan.scope).execute("timer-operator", "new", "d".repeat(64), { true }) {
+                            error("Non-authoritative decision admitted")
+                        }
+                    }.exceptionOrNull()
+                    check(failure is TimerTransactionPaused)
+                }
+            }
             val transfer = checkNotNull(from.retirement(plan))
             // Recompute a valid wire digest so rejection must come from owner/row consistency.
             val bad = source.fetchAll("""
@@ -171,6 +201,19 @@ internal suspend fun verifyTimerMigration(source: DbContext, target: DbContext) 
             check(sourceTimers.claim(30_000) == null)
         }
         "busy" -> assertClosed(routed, claimFromEnv("pending").owner)
+        "command-without-ack" -> {
+            routed.executeCommand("timer-operator", "new", "d".repeat(64), { true }) {
+                it.schedule(it.recreate("command-after-move"), Long.MAX_VALUE)
+                CommandDecision.APPLIED
+            }
+        }
+        "command-after-restart" -> {
+            val receipt = checkNotNull(routed.lookupCommand("timer-operator", "new", "d".repeat(64)) { true })
+            check(receipt.decision == CommandDecision.APPLIED)
+            check(routed.executeCommand("timer-operator", "new", "d".repeat(64), { true }) {
+                error("Replayed new command after lost response")
+            } == receipt)
+        }
         "write-without-ack" -> {
             val previous = TimerOwner("receipt-key", checkNotNull(getEnv("DC03_TIMER_WRITE_KEY")), 1)
             // Deliberately discard the acknowledgement. A later process knows only the original key.
@@ -262,6 +305,9 @@ private data class RoutedTimerWrite(val key: String, val expected: TimerOwner, v
 @Serializable
 private data class RoutedTimerView(val timer: TimerOwner, val dueMs: Long, val state: String)
 
+@Serializable
+private data class RoutedTimerCommand(val actor: String, val commandId: String, val digest: String, val replay: Boolean)
+
 private class FixtureRoutedTimerRollback : Exception()
 
 private suspend fun routedTimerWriteHttp(target: DbContext, plan: TimerMove) {
@@ -284,6 +330,29 @@ private suspend fun routedTimerWriteHttp(target: DbContext, plan: TimerMove) {
             http { this.port = port }
             routing {
                 get("/ready") { it.response.text("timer-write") }
+                if (plan.includeCommands) post("/timer-routed/command") { ctx ->
+                    if (ctx.request.headers["Authorization"] != auth) {
+                        ctx.response.status = HttpStatus.UNAUTHORIZED
+                        return@post ctx.response.text("unauthorized")
+                    }
+                    val input = Json.decodeFromString<RoutedTimerCommand>(ctx.request.text())
+                    try {
+                        val receipt = if (input.replay) {
+                            authority.executeCommand(input.actor, input.commandId, input.digest, { true }) {
+                                error("Migrated command replay entered decide")
+                            }
+                        } else {
+                            authority.lookupCommand(input.actor, input.commandId, input.digest) { true }
+                        }
+                        if (receipt == null) {
+                            ctx.response.status = HttpStatus.NOT_FOUND
+                            ctx.response.text("NOT_FOUND")
+                        } else ctx.response.text(Json.encodeToString(receipt))
+                    } catch (_: TimerAuthorityUnavailable) {
+                        ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                        ctx.response.text("UNKNOWN")
+                    }
+                }
                 post("/timer-routed/write") { ctx ->
                     if (ctx.request.headers["Authorization"] != auth) {
                         ctx.response.status = HttpStatus.UNAUTHORIZED

@@ -34,6 +34,8 @@ BEGIN
         SELECT FROM public.nd_timer_cutover c
         WHERE c.plan::jsonb->>'scope' IS DISTINCT FROM c.scope
            OR (c.phase='STANDBY' AND EXISTS (SELECT FROM public.nd_timer_owner o WHERE o.scope=c.scope))
+           OR (c.phase='STANDBY' AND (c.plan::jsonb->>'includeCommands')::boolean
+               AND EXISTS (SELECT FROM public.nd_management_command m WHERE m.scope=c.scope))
     ) THEN
         RAISE EXCEPTION 'Invalid restored timer plan';
     END IF;
@@ -44,11 +46,19 @@ BEGIN
             OR octet_length(c.snapshot)>2000000
             OR c.digest IS DISTINCT FROM encode(sha256(convert_to(
                 'neton-timer-move-v1:' || c.plan || ':' || c.snapshot,'UTF8')),'hex')
-            OR c.snapshot IS DISTINCT FROM jsonb_build_object(
+            OR c.snapshot IS DISTINCT FROM (jsonb_build_object(
                 'owners', coalesce((SELECT jsonb_agg(to_jsonb(o) ORDER BY o.slot COLLATE "C")
                     FROM public.nd_timer_owner o WHERE o.scope=c.scope), '[]'::jsonb),
                 'timers', coalesce((SELECT jsonb_agg(to_jsonb(t) ORDER BY t.slot COLLATE "C",t.incarnation,t.generation)
-                    FROM public.nd_timer t WHERE t.scope=c.scope), '[]'::jsonb))::text
+                    FROM public.nd_timer t WHERE t.scope=c.scope), '[]'::jsonb))
+                || CASE WHEN (c.plan::jsonb->>'includeCommands')::boolean THEN jsonb_build_object(
+                    'commands', coalesce((SELECT jsonb_agg(to_jsonb(m) ORDER BY m.receipt_id)
+                        FROM public.nd_management_command m WHERE m.scope=c.scope), '[]'::jsonb),
+                    'audits', coalesce((SELECT jsonb_agg(to_jsonb(a) || jsonb_build_object('decided_at',
+                        to_char(a.decided_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"')) ORDER BY a.receipt_id)
+                        FROM public.nd_management_audit a JOIN public.nd_management_command m USING(receipt_id)
+                        WHERE m.scope=c.scope), '[]'::jsonb))
+                ELSE '{}'::jsonb END)::text
         )
     ) THEN
         RAISE EXCEPTION 'Invalid restored timer retirement';

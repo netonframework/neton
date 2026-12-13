@@ -16,7 +16,7 @@ def prepare_timer(stack, binary, migration_id):
     source, origin = stack.enter_context(database("control"))
     target, destination = stack.enter_context(database("control"))
     env = dict(os.environ, DC03_INBOX_SOURCE=source, DC03_INBOX_TARGET=target,
-               DC03_TIMER_MIGRATION_ID=migration_id)
+               DC03_TIMER_MIGRATION_ID=migration_id, DC03_TIMER_COMMANDS="1")
 
     def step(stage, **extra):
         return subprocess.run([binary, "--verify-timer-migration"], check=True, timeout=20,
@@ -42,6 +42,7 @@ def prepare_timer(stack, binary, migration_id):
     expect(destination("SELECT phase FROM nd_timer_cutover;"), "STANDBY")
     move = json.loads(destination("SELECT plan FROM nd_timer_cutover WHERE phase='STANDBY';"))
     expect(move["id"], migration_id)
+    expect(move["includeCommands"], True)
     expect(move, json.loads(origin("SELECT plan FROM nd_timer_cutover WHERE phase='RETIRED';")))
     expect(origin("SELECT state,token IS NULL,version FROM nd_timer WHERE slot='pending';"),
            f"SCHEDULED|t|{int(old_version) + 1}")
@@ -69,6 +70,10 @@ def prepare_timer(stack, binary, migration_id):
         step("activate")
 
     def verify():
+        from durable_timer_migration import command_evidence
+        history = command_evidence(origin, "WHERE c.scope='transfer'")
+        expect(len(history.splitlines()), 2)
+        expect(command_evidence(destination), history)
         status, original = lookup(move)
         expect(status, 200)
         receipt = json.loads(original)["receiptId"]

@@ -6,11 +6,14 @@ import kotlinx.serialization.json.Json
 import neton.database.api.DbContext
 import neton.database.sql.PostgresDialect
 
+/** Set [includeCommands] only for a dedicated same-name DurableCommands scope on both resources. */
 @Serializable
-data class TimerMove(val scope: String, val id: String, val source: String, val target: String) {
+data class TimerMove(val scope: String, val id: String, val source: String, val target: String,
+    val includeCommands: Boolean = false) {
     init {
         require(listOf(scope, id, source, target).all { it.isNotBlank() && it.length <= 128 && '\u0000' !in it })
         require(source != target)
+        require(!includeCommands || scope != outboxRecoveryCommandScope)
     }
 }
 
@@ -43,10 +46,10 @@ class TimerMigration(private val db: DbContext, private val resource: String) {
     suspend fun reserve(move: TimerMove): Boolean = maintenance(move, move.target, false) {
         val row = timerFence(move.scope)
         if (row != null) return@maintenance row.string("plan") == plan(move) && row.string("phase") != "RETIRED"
-        if (!empty(move.scope)) return@maintenance false
+        if (!empty(move)) return@maintenance false
         execute("INSERT INTO nd_timer_cutover(scope,plan,phase) VALUES(:scope,:plan,'STANDBY')", move.args())
         val installed = timerFence(move.scope)
-        check(installed?.string("plan") == plan(move) && installed.string("phase") == "STANDBY" && empty(move.scope)) {
+        check(installed?.string("plan") == plan(move) && installed.string("phase") == "STANDBY" && empty(move)) {
             "Timer reservation evidence changed"
         }
         true
@@ -69,10 +72,10 @@ class TimerMigration(private val db: DbContext, private val resource: String) {
         return maintenance(move, move.source, null) {
             retirementInTransaction(move)?.let { return@maintenance it }
             if (timerFence(move.scope) != null) return@maintenance null
-            require(countRows("nd_timer_owner", move.scope) + countRows("nd_timer", move.scope) <= 4096)
-            if (!validHistory(move.scope)) return@maintenance null
+            require(rowCount(move) <= 4096)
+            if (!validHistory(move.scope) || !validCommands(move)) return@maintenance null
             // Derive the intended transfer before a trigger can suppress or alter lease release.
-            val snapshot = snapshot(move.scope, requeue = true)
+            val snapshot = snapshot(move, requeue = true)
             require(bounded(snapshot))
             execute("""
                 UPDATE nd_timer SET state='SCHEDULED',token=NULL,lease_until=NULL,version=version+1
@@ -85,7 +88,7 @@ class TimerMigration(private val db: DbContext, private val resource: String) {
                 VALUES(:scope,:plan,'RETIRED',CAST(:receipt AS uuid),:snapshot,:digest)
             """.trimIndent(), move.args() + mapOf("snapshot" to snapshot, "digest" to digest, "receipt" to receipt))
             val transfer = TimerTransfer(move, receipt, digest, snapshot)
-            check(retirementInTransaction(move) == transfer && snapshot(move.scope) == snapshot) {
+            check(retirementInTransaction(move) == transfer && snapshot(move) == snapshot) {
                 "Timer retirement evidence changed"
             }
             transfer
@@ -134,15 +137,17 @@ class TimerMigration(private val db: DbContext, private val resource: String) {
             activation(move)?.let { return@maintenance it }
             val row = timerFence(move.scope)
             if (row?.string("plan") != plan(move) || row.string("phase") != "STANDBY" ||
-                !empty(move.scope)) return@maintenance null
+                !empty(move)) return@maintenance null
             val args = mapOf("scope" to move.scope, "rows" to proof.snapshot)
             for ((table, field) in listOf("nd_timer_owner" to "owners", "nd_timer" to "timers")) {
                 val records = "jsonb_populate_recordset(NULL::$table,(CAST(CAST(:rows AS text) AS jsonb))->'$field')"
                 check(fetchAll("SELECT 1 FROM $records r WHERE r.scope IS DISTINCT FROM :scope", args).isEmpty())
                 execute("INSERT INTO $table SELECT * FROM $records", mapOf("rows" to proof.snapshot))
             }
-            check(countRows("nd_timer_owner", move.scope) + countRows("nd_timer", move.scope) <= 4096)
-            check(snapshot(move.scope) == proof.snapshot)
+            if (move.includeCommands) importCommands(move, proof.snapshot)
+            check(rowCount(move) <= 4096)
+            check(snapshot(move) == proof.snapshot)
+            check(validCommands(move)) { "Invalid timer command history" }
             check(validHistory(move.scope)) { "Invalid timer transfer history" }
             check(fetchAll("SELECT 1 FROM nd_timer WHERE scope=:scope AND (state='LEASED' OR token IS NOT NULL)",
                 mapOf("scope" to move.scope)).isEmpty())
@@ -156,7 +161,7 @@ class TimerMigration(private val db: DbContext, private val resource: String) {
             val installed = timerFence(move.scope)
             check(installed?.string("phase") == "ACTIVE" && installed.string("plan") == plan(move) &&
                 installed.string("receipt") == receipt && installed.string("retirement") == proof.retirementId &&
-                installed.string("digest") == proof.digest && snapshot(move.scope) == proof.snapshot) {
+                installed.string("digest") == proof.digest && snapshot(move) == proof.snapshot) {
                 "Timer activation evidence changed"
             }
             receipt
@@ -206,15 +211,46 @@ class TimerMigration(private val db: DbContext, private val resource: String) {
     private suspend fun DbContext.newReceipt() =
         fetchAll("SELECT gen_random_uuid()::text AS receipt").single().string("receipt")
 
-    private suspend fun DbContext.snapshot(scope: String, requeue: Boolean = false): String = fetchAll("""
-        SELECT jsonb_build_object('owners', COALESCE(
+    private suspend fun DbContext.validCommands(move: TimerMove): Boolean = !move.includeCommands || fetchAll("""
+        SELECT 1 FROM nd_management_command c LEFT JOIN nd_management_audit a USING(receipt_id)
+        WHERE c.scope=:scope AND (c.outcome IS NULL OR c.outcome IS DISTINCT FROM a.outcome
+            OR c.digest !~ '^[0-9a-f]{64}$' OR NOT isfinite(a.decided_at)
+            OR length(c.actor) NOT BETWEEN 1 AND 128 OR length(c.command_id) NOT BETWEEN 1 AND 128)
+        LIMIT 1
+    """.trimIndent(), mapOf("scope" to move.scope)).isEmpty()
+
+    private suspend fun DbContext.importCommands(move: TimerMove, snapshot: String) {
+        val commands = "jsonb_populate_recordset(NULL::nd_management_command,CAST(CAST(:rows AS text) AS jsonb)->'commands')"
+        val rows = mapOf("rows" to snapshot)
+        check(fetchAll("SELECT 1 FROM $commands c WHERE c.scope IS DISTINCT FROM :scope",
+            rows + ("scope" to move.scope)).isEmpty())
+        execute("INSERT INTO nd_management_command SELECT * FROM $commands", rows)
+        execute("""
+            INSERT INTO nd_management_audit SELECT a.* FROM
+                jsonb_populate_recordset(NULL::nd_management_audit,CAST(CAST(:rows AS text) AS jsonb)->'audits') a
+            JOIN nd_management_command c USING(receipt_id) WHERE c.scope=:scope
+        """.trimIndent(), rows + ("scope" to move.scope))
+    }
+
+    private suspend fun DbContext.snapshot(move: TimerMove, requeue: Boolean = false): String = fetchAll("""
+        SELECT jsonb_build_object(${if (move.includeCommands) commandSnapshot else ""}'owners', COALESCE(
             (SELECT jsonb_agg(to_jsonb(t) ORDER BY t.slot COLLATE "C") FROM nd_timer_owner t WHERE t.scope=:scope), '[]'::jsonb),
             'timers', COALESCE(
             (SELECT jsonb_agg(CASE WHEN $requeue AND t.state='LEASED' THEN
                 to_jsonb(t) || jsonb_build_object('state','SCHEDULED','token',NULL,'lease_until',NULL,'version',t.version+1)
                 ELSE to_jsonb(t) END ORDER BY t.slot COLLATE "C",t.incarnation,t.generation) FROM nd_timer t WHERE t.scope=:scope),
             '[]'::jsonb))::text AS snapshot
-    """.trimIndent(), mapOf("scope" to scope)).single().string("snapshot")
+    """.trimIndent(), mapOf("scope" to move.scope)).single().string("snapshot")
+
+    // Independent primaries and restore sessions can have different TimeZone settings.
+    private val commandSnapshot = """
+        'commands', COALESCE((SELECT jsonb_agg(to_jsonb(c) ORDER BY c.receipt_id)
+            FROM nd_management_command c WHERE c.scope=:scope), '[]'::jsonb),
+        'audits', COALESCE((SELECT jsonb_agg(to_jsonb(a) || jsonb_build_object('decided_at',
+            to_char(a.decided_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"')) ORDER BY a.receipt_id)
+            FROM nd_management_audit a JOIN nd_management_command c USING(receipt_id)
+            WHERE c.scope=:scope), '[]'::jsonb),
+    """.trimIndent()
 
     private suspend fun DbContext.digest(move: TimerMove, snapshot: String): String = fetchAll(
         "SELECT encode(sha256(convert_to(:data,'UTF8')),'hex') AS digest",
@@ -223,7 +259,11 @@ class TimerMigration(private val db: DbContext, private val resource: String) {
     private suspend fun DbContext.countRows(table: String, scope: String): Long =
         fetchAll("SELECT count(*) AS n FROM $table WHERE scope=:scope", mapOf("scope" to scope)).single().long("n")
 
-    private suspend fun DbContext.empty(scope: String) = countRows("nd_timer_owner", scope) == 0L
+    private suspend fun DbContext.rowCount(move: TimerMove) =
+        countRows("nd_timer_owner", move.scope) + countRows("nd_timer", move.scope) +
+            if (move.includeCommands) 2L * countRows("nd_management_command", move.scope) else 0L
+
+    private suspend fun DbContext.empty(move: TimerMove) = rowCount(move) == 0L
     private fun bounded(snapshot: String) = snapshot.length <= 2_000_000 && snapshot.encodeToByteArray().size <= 2_000_000
 }
 
@@ -252,6 +292,18 @@ internal suspend fun DbContext.timerAuthority(scope: String): Boolean {
     if (!timerRestoreAvailable()) return false
     timerLock(scope, exclusive = false)
     return timerWriterPhaseOpen(scope)
+}
+
+internal suspend fun DbContext.tryTimerCommandWrite(scope: String): Boolean {
+    check(inTransaction())
+    // V006 can also be installed without timer migration. Acquire before reading the
+    // plan so a concurrent first reservation cannot miss a committing decision.
+    if (!fetchAll("SELECT to_regclass('nd_timer_cutover') IS NOT NULL AS installed").single().boolean("installed"))
+        return true
+    if (!fetchAll("SELECT pg_try_advisory_xact_lock_shared($TIMER_LOCK_KEY) AS held",
+            mapOf("scope" to scope)).single().boolean("held")) return false
+    val row = timerFence(scope) ?: return true
+    return row.string("phase") == "ACTIVE" || !Json.decodeFromString<TimerMove>(row.string("plan")).includeCommands
 }
 
 internal suspend fun DbContext.tryTimerOwnerWrite(scope: String): Boolean {

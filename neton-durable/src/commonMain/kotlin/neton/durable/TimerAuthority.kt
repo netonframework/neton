@@ -59,6 +59,31 @@ class TimerAuthority(
     suspend fun fireWhen(claim: TimerClaim, before: suspend DbContext.() -> Boolean,
         effect: suspend DbContext.() -> Unit): Boolean = write { fireWhen(claim, before, effect) }
 
+    /** Resolve the original decision only on the verified target, never on a retired copy. */
+    suspend fun lookupCommand(actor: String, commandId: String, digest: String,
+        authorize: suspend () -> Boolean): CommandReceipt? {
+        val timers = commandTimers(authorize)
+        return DurableCommands(targetDb, move.scope).lookupGuarded(actor, commandId, digest, authorize) {
+            timers.prepareOwnerWrites()
+        }
+    }
+
+    suspend fun executeCommand(actor: String, commandId: String, digest: String, authorize: suspend () -> Boolean,
+        decide: suspend DbContext.(EnlistedTimers) -> CommandDecision): CommandReceipt {
+        val timers = commandTimers(authorize)
+        return DurableCommands(targetDb, move.scope).executeGuarded(actor, commandId, digest, authorize,
+            fence = { timers.prepareOwnerWrites() }) {
+            TimerTransaction.enlistCommand(this, timers, decide)
+        }
+    }
+
+    private suspend fun commandTimers(authorize: suspend () -> Boolean): DurableTimers {
+        checkBoundary()
+        check(move.includeCommands) { "Timer plan does not own command history" }
+        if (!authorize()) throw CommandDenied()
+        return resolveWriteAuthority()
+    }
+
     private suspend fun checkBoundary() {
         check(!targetDb.inTransaction()) { "Routed timer access must not join a caller transaction" }
     }
