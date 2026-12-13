@@ -781,12 +781,49 @@ def native(binary):
                 DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
                 WHEN (NEW.namespace='bridge-reserve' AND NEW.message_id='original')
                 EXECUTE FUNCTION bridge_late_write();
+            CREATE TABLE bridge_replay_fault(mode text PRIMARY KEY);
+            CREATE SEQUENCE bridge_replay_witness;
+            CREATE FUNCTION bridge_replay_change() RETURNS trigger LANGUAGE plpgsql AS $$
+            DECLARE original nd_async_inbox%ROWTYPE;
+            BEGIN
+                SELECT * INTO STRICT original FROM nd_async_inbox
+                    WHERE namespace='bridge-reserve' AND message_id='original';
+                IF NEW.mode='overflow' THEN
+                    INSERT INTO nd_async_inbox(namespace,tenant,source_id,target_id,message_id,invocation_id,
+                                               digest,accept_until,payload,result_operation_id,result_send_until)
+                    VALUES (original.namespace,original.tenant,original.source_id,original.target_id,'extra','extra',
+                            original.digest,original.accept_until,original.payload,gen_random_uuid(),original.result_send_until);
+                ELSIF NEW.mode='released' THEN
+                    INSERT INTO nd_async_result_outbox(receipt_id,namespace,tenant,source_id,target_id,wire,send_until)
+                    VALUES (original.receipt_id,original.namespace,original.tenant,original.source_id,original.target_id,
+                            jsonb_build_object('operationId',original.result_operation_id)::text,original.result_send_until);
+                    UPDATE nd_async_result_outbox SET state='CONFIRMED' WHERE receipt_id=original.receipt_id;
+                    IF EXISTS (SELECT FROM nd_async_result_pool_charge WHERE receipt_id=original.receipt_id) THEN
+                        RAISE EXCEPTION 'premature confirmation did not release the charge';
+                    END IF;
+                ELSIF NEW.mode='trace' THEN
+                    UPDATE nd_async_inbox SET receiver_trace_id=repeat('a',32),receiver_parent_span_id=repeat('b',16)
+                        WHERE receipt_id=original.receipt_id;
+                ELSIF NEW.mode='terminal' THEN
+                    UPDATE nd_async_inbox SET result='replaced' WHERE receipt_id=original.receipt_id AND result='credited';
+                ELSE
+                    RAISE EXCEPTION 'unexpected replay fault';
+                END IF;
+                IF NOT FOUND THEN RAISE EXCEPTION 'replay fault missed original'; END IF;
+                PERFORM nextval('bridge_replay_witness');
+                RETURN NULL;
+            END $$;
+            CREATE CONSTRAINT TRIGGER bridge_replay_change AFTER INSERT ON bridge_replay_fault
+                DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION bridge_replay_change();
         """)
         bridge = subprocess.run([str(binary), "--ktest_filter=*AsyncInboxReservationPostgresTest*", "--ktest_logger=GTEST"],
                                 env=dict(os.environ, NETON_INBOX_TEST_URI=uri), text=True, capture_output=True, timeout=60)
         print(bridge.stdout, end="")
         bridge.check_returncode()
         expect("NETON_INBOX_RESERVATION_EXIT_EXECUTED" in bridge.stdout.splitlines(), True)
+        expect("NETON_INBOX_REPLAY_EXIT_EXECUTED" in bridge.stdout.splitlines(), True)
+        expect(sql("SELECT last_value,is_called FROM bridge_replay_witness;"), "4|t")
+        expect(sql("SELECT count(*) FROM bridge_replay_fault;"), "0")
         expect("NETON_INBOX_RESULT_STOP_RECOVERY_EXECUTED" in bridge.stdout.splitlines(), True)
         expect([line for line in bridge.stdout.splitlines() if line.startswith("[  PASSED  ]")],
                ["[  PASSED  ] 2 tests."])

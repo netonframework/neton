@@ -187,11 +187,56 @@ class AsyncInboxReservationPostgresTest {
                 assertEquals(initial + 1, balance())
                 assertEquals(256L, charges())
                 assertEquals(256L, queue.summary().awaitingResult)
-                assertTrue(inbox.processNext { key, _ ->
-                    assertEquals(id, key)
-                    execute("UPDATE ledger SET balance=balance+7 WHERE id=1")
-                    "credited"
-                })
+                val aliasPending = checkNotNull(read.lookup(alias, deadline))
+                val freshAlias = id.copy(messageId = "fresh-alias")
+                suspend fun replayFault(key: DeliveryIdentity, mode: String) {
+                    db.transaction(inbox) { outer ->
+                        transaction(inbox) { joined ->
+                            assertSame(outer, joined)
+                            joined.enqueue(key, deadline, "payload")
+                        }
+                        execute("UPDATE ledger SET balance=balance+100 WHERE id=1")
+                        execute("INSERT INTO bridge_replay_fault(mode) VALUES (:mode)", mapOf("mode" to mode))
+                    }
+                }
+                for ((index, mode) in listOf("overflow", "released", "trace").withIndex()) {
+                    when (mode) {
+                        "overflow" -> assertFailsWith<ResultOutboxUnavailable> { replayFault(id, mode) }
+                        "released" -> assertFailsWith<ResultOutboxUnavailable> { replayFault(freshAlias, mode) }
+                        else -> assertFailsWith<InboxUnavailable> { replayFault(alias, mode) }
+                    }
+                    assertEquals(index + 1L, observer.fetchAll(
+                        "SELECT last_value FROM bridge_replay_witness WHERE is_called").single().long("last_value"))
+                    assertEquals(initial + 1, balance())
+                    assertEquals(pending, read.lookup(id, deadline))
+                    assertEquals(aliasPending, read.lookup(alias, deadline))
+                    assertNull(read.lookup(freshAlias, deadline))
+                    assertNull(queue.status(pending.receiptId))
+                    assertEquals(256L, charges())
+                    assertEquals(256L, queue.summary().awaitingResult)
+                }
+                // Alias replay must neither lease nor lock its canonical worker out.
+                val joined = CompletableDeferred<Unit>()
+                val settled = CompletableDeferred<Unit>()
+                withTimeout(10_000) {
+                    coroutineScope {
+                        launch {
+                            observer.transaction(read) {
+                                transaction(read) { it.enqueue(alias, deadline, "payload") }
+                                joined.complete(Unit)
+                                settled.await()
+                            }
+                        }
+                        joined.await()
+                        assertTrue(inbox.processNext { key, _ ->
+                            assertEquals(id, key)
+                            execute("UPDATE ledger SET balance=balance+7 WHERE id=1")
+                            "credited"
+                        })
+                        settled.complete(Unit)
+                    }
+                }
+                assertFailsWith<InboxUnavailable> { replayFault(alias, "terminal") }
                 assertEquals(initial + 8, balance())
                 assertEquals("credited", read.lookup(alias, deadline)?.result)
                 assertEquals(256L, charges())
@@ -199,6 +244,7 @@ class AsyncInboxReservationPostgresTest {
                 val summary = queue.summary()
                 assertEquals(255L, summary.awaitingResult)
                 assertEquals(1L, summary.pending)
+                println("NETON_INBOX_REPLAY_EXIT_EXECUTED")
                 println("NETON_INBOX_RESERVATION_EXIT_EXECUTED")
             }
         }

@@ -77,10 +77,46 @@ internal suspend fun DbContext.requireAsyncEnlistment(scope: InboxScope, enliste
 }
 
 internal suspend fun DbContext.atAsyncInboxExit(scope: InboxScope, freshDeadline: Long? = null,
-    verify: suspend () -> Unit) {
+    existingReservation: String? = null, verify: suspend () -> Unit) {
     val owner = asyncInboxOwner(scope)
     if (freshDeadline != null) owner.acceptUntil = minOf(owner.acceptUntil ?: freshDeadline, freshDeadline)
+    if (existingReservation != null) owner.reservations.add(existingReservation)
     owner.checks.add(verify)
+}
+
+// Replays and aliases do not acquire capacity. Observe the canonical reservation, delivery and
+// charge together, so a concurrent worker or confirmation cannot split the evidence across reads.
+private suspend fun DbContext.verifyInboxReservations(scope: InboxScope, receipts: Set<String>) {
+    val schema = fetchAll("""
+        SELECT to_regclass('public.nd_async_result_pool_member') IS NOT NULL AS members,
+               to_regclass('public.nd_async_result_pool_charge') IS NOT NULL AS charges,
+               to_regclass('public.nd_async_result_pool') IS NOT NULL AS pools,
+               to_regclass('public.nd_async_result_outbox') IS NOT NULL AS queue
+    """.trimIndent()).single()
+    val pooled = schema.boolean("members")
+    if (!schema.boolean("queue") || schema.boolean("charges") != pooled || schema.boolean("pools") != pooled)
+        throw ResultOutboxUnavailable()
+    val charge = if (!pooled) "" else """
+        AND (SELECT pool_id FROM public.nd_async_result_pool_charge WHERE receipt_id=i.receipt_id)
+            IS NOT DISTINCT FROM CASE WHEN q.state IS DISTINCT FROM 'CONFIRMED' THEN
+                (SELECT pool_id FROM public.nd_async_result_pool_member WHERE $inboxWhere) END
+    """.trimIndent()
+    if (fetchAll("""
+        SELECT 1 FROM (${resultScopeCapacity(pooled = false)}) capacity
+        WHERE capacity.fits AND NOT EXISTS (
+            SELECT FROM unnest(string_to_array(:ids,',')::uuid[]) r(id)
+            LEFT JOIN nd_async_inbox i ON i.receipt_id=r.id
+            LEFT JOIN nd_async_result_outbox q ON q.receipt_id=r.id
+            WHERE ((i.namespace,i.tenant,i.source_id,i.target_id)=(:ns,:tenant,:src,:dst)
+                AND i.canonical_message_id IS NULL AND i.result_operation_id IS NOT NULL
+                AND CASE WHEN i.result IS NULL AND i.rejection IS NULL THEN q.receipt_id IS NULL
+                    ELSE q.receipt_id IS NOT NULL AND q.send_until=i.result_send_until
+                        AND q.wire::jsonb->>'operationId'=i.result_operation_id::text
+                        AND (q.namespace,q.tenant,q.source_id,q.target_id)=(:ns,:tenant,:src,:dst) END
+                $charge) IS NOT TRUE
+        )
+    """.trimIndent(), scope.params() + ("ids" to receipts.joinToString(","))).isEmpty())
+        throw ResultOutboxUnavailable()
 }
 
 @OptIn(DbTransactionBridgeApi::class)
@@ -225,6 +261,7 @@ private suspend fun <R> DbContext.inInboxTransaction(identity: Any, scope: Inbox
         currentCoroutineContext().ensureActive()
         verify()
     }
+    if (boundary.reservations.isNotEmpty()) verifyInboxReservations(scope, boundary.reservations)
     // A later JOIN's reservation checks may outlive an earlier fresh enqueue. Replays do not expire.
     boundary.acceptUntil?.let {
         currentCoroutineContext().ensureActive()
@@ -240,6 +277,7 @@ private class InboxTransaction(val db: DbContext, val identity: Any, val scope: 
     var enlisted: EnlistedAsyncInbox? = null
     var committed: EnlistedCommittedDelivery? = null
     val checks = mutableListOf<suspend () -> Unit>()
+    val reservations = mutableSetOf<String>()
     var acceptUntil: Long? = null
     var terminal: AsyncInboxReceipt? = null
     var verifyResult: (suspend () -> Unit)? = null

@@ -19,6 +19,35 @@ from durable_inbox_migration import verify_restored_control_proofs
 from durable_outbox_drain import hold_receipt
 
 
+def reject_activation_drift(sql, table, submit, *, update=False):
+    """Prove the standalone writer rechecks the exact activation after deferred effects."""
+    original = sql("SELECT receipt_id FROM nd_migration_activation;")
+    event = "UPDATE" if update else "INSERT"
+    sql(f"""
+        CREATE SEQUENCE fixture_activation_changed;
+        CREATE FUNCTION fixture_replace_activation() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            UPDATE nd_migration_activation SET receipt_id=gen_random_uuid();
+            IF FOUND THEN PERFORM nextval('fixture_activation_changed'); END IF;
+            RETURN NULL;
+        END $$;
+        ALTER TABLE nd_migration_activation DISABLE TRIGGER nd_migration_keep_activation;
+        CREATE CONSTRAINT TRIGGER fixture_change_activation AFTER {event} ON {table}
+            DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION fixture_replace_activation();
+    """)
+    try:
+        expect(submit(), (503, b"UNKNOWN"))
+        expect(sql("SELECT is_called FROM fixture_activation_changed;"), "t")
+        expect(sql("SELECT receipt_id FROM nd_migration_activation;"), original)
+    finally:
+        sql(f"""
+            DROP TRIGGER fixture_change_activation ON {table};
+            ALTER TABLE nd_migration_activation ENABLE TRIGGER nd_migration_keep_activation;
+            DROP FUNCTION fixture_replace_activation();
+            DROP SEQUENCE fixture_activation_changed;
+        """)
+
+
 def wait_for(read, accept, description):
     deadline = time.monotonic() + 10
     while True:
@@ -306,6 +335,9 @@ def run(binary, *, slots=False):
         expect(find_authority(importer, "pending"), (200, pending_op))
         expect(submit_authority(importer, original), (200, original_op))
         expect(submit_authority(importer, input_for("ambiguous", "99")), (409, b"CONFLICT"))
+        expect(find_authority(importer, "new-after-cutover"), (404, b"NOT_FOUND"))
+        reject_activation_drift(target_sql, "nd_outbox",
+                                lambda: submit_authority(importer, input_for("new-after-cutover", "13")))
         expect(find_authority(importer, "new-after-cutover"), (404, b"NOT_FOUND"))
 
         # Withhold the HTTP response from the caller and witness the target commit from PostgreSQL.

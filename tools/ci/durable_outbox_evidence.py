@@ -15,7 +15,7 @@ from pathlib import Path
 
 from durable_dc03 import ROOT, database, expect, hold_outbox_row, hold_table, request, start, stop
 from durable_outbox_drain import hold_receipt
-from durable_outbox_copy import wait_for
+from durable_outbox_copy import reject_activation_drift, wait_for
 from outbox_recovery_integrity import verify as verify_recovery
 from saga_forward_cutover import kill, unread_post
 
@@ -30,7 +30,7 @@ def protect_commands(sql, *, legacy=False):
 
 
 def migrate_recovery_history(stack, binary, token, send_uri, send_sql, sender, receipts, *, saturated=False,
-                             late=None):
+                             late=None, activation_drift=False):
     target_uri, target_sql = stack.enter_context(database("outbox_migration"))
     protect_commands(target_sql, legacy=not saturated)
     target_sql("UPDATE nd_outbox_writer SET resource_id='recovery-target',generation=2,writable=false;")
@@ -250,6 +250,9 @@ def migrate_recovery_history(stack, binary, token, send_uri, send_sql, sender, r
         expect(request(blind, path, operation, token), (503, b"UNKNOWN"))
         snapshot = "SELECT delivery_state,attempts,receipt_id IS NULL FROM nd_outbox;"
         expect(target_sql(snapshot), "READY|3|t")
+        if activation_drift:
+            reject_activation_drift(target_sql, "nd_outbox", lambda: request(importer, path, operation, token), update=True)
+            expect(target_sql(snapshot), "READY|3|t")
         expect(request(importer, path, operation, token), (200, b"APPLIED"))
         expect(request(importer, path, operation, token), (200, b"ALREADY_APPLIED"))
         expect(target_sql("SELECT receipt_id,evidence_applied,lease_token IS NULL FROM nd_outbox;"),
@@ -312,6 +315,8 @@ def migrate_recovery_history(stack, binary, token, send_uri, send_sql, sender, r
     else:
         expect(target_sql("SELECT delivery_state,attempts,replay_limit FROM nd_outbox;"), "HANDED_OFF|3|4")
         fresh = json.dumps(dict(json.loads(command), commandId="post-activation"))
+        reject_activation_drift(target_sql, "nd_outbox_recovery_audit", lambda: replay(fresh))
+        expect(by_key(fresh), (404, b"NOT_FOUND"))
         code, decision = replay(fresh)
         expect(code, 200)
         expect(json.loads(decision)["decision"], "CONFLICT")
@@ -323,7 +328,7 @@ def migrate_recovery_history(stack, binary, token, send_uri, send_sql, sender, r
         print("DC-39 routed recovery PASS: original and new decisions on the active writer only")
 
 
-def run_case(binary, manual_first, late=False):
+def run_case(binary, manual_first, late=False, activation_drift=False):
     with ExitStack() as stack:
         send_uri, send_sql = stack.enter_context(database("outbox_migration" if manual_first else "outbox"))
         protect_commands(send_sql)
@@ -538,8 +543,9 @@ def run_case(binary, manual_first, late=False):
                 verify_recovery(send_sql)
                 migrate_recovery_history(stack, binary, token, send_uri, send_sql, sender,
                                          [(command, applied), (missing, conflict)],
-                                         late=(peer.server_port, receipt["receiptId"]))
-                expect(len(traces), 5)
+                                         late=(peer.server_port, receipt["receiptId"]), activation_drift=activation_drift)
+                # The extra proof lookup precedes the failed target commit. No background resend is allowed.
+                expect(len(traces), 6 if activation_drift else 5)
                 expect(len(set(traces)), 1)
                 expect(recv_sql("SELECT balance,applies FROM ledger;"), "7|1")
                 return
@@ -994,6 +1000,7 @@ def run(binary):
     ack_waits_past_acceptance_deadline(binary)
     run_case(binary, manual_first=True)
     run_case(binary, manual_first=True, late=True)
+    run_case(binary, manual_first=True, late=True, activation_drift=True)
     run_case(binary, manual_first=False)
     expired_delivery_window(binary)
     independent_recovery_capacity(binary)

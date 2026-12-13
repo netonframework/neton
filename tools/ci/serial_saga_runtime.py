@@ -3349,6 +3349,16 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             expect((target(audit_sql), target(archived_sql)), before)
             expect(traffic, seen)
             # Damage only the isolated destination after verifying the intact restore.
+            archive_id = json.loads(archived_receipt)["receiptId"]
+            archive_lookup = json.dumps(dict(plan=json.loads(plan), receiptId=archive_id))
+            archive_found = (200, f"{archive_id}|archive-first|APPLIED".encode())
+
+            def check_archive_audit(reply):
+                for query in (archive_key, archive_lookup):
+                    expect(call("management-audit", query, operator), reply)
+
+            unknown_audit = (503, b"UNKNOWN")
+            check_archive_audit(archive_found)
             target("""
                 CREATE TABLE intact_roster AS SELECT saga_id,intent_payload_digests FROM ns_serial_saga_retention;
                 UPDATE ns_serial_saga_retention SET intent_payload_digests=intent_payload_digests-
@@ -3356,13 +3366,44 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             """)
             for action in ("archive-status", "archive"):
                 expect(call(action, archive_wire, operator), (409, b"FENCED"))
+            check_archive_audit(unknown_audit)
+            # A historical refusal did not redact anything and needs no successful archive proof.
+            prior_id = pre_terminal["receiptId"]
+            for selector in (dict(kind="archive", commandId="pre-terminal"), dict(receiptId=prior_id)):
+                expect(call("management-audit", json.dumps(dict(plan=json.loads(plan), **selector)), operator),
+                       (200, f"{prior_id}|pre-terminal|CONFLICT".encode()))
             expect(target(audit_sql), before[0])
             target("""UPDATE ns_serial_saga_retention r SET intent_payload_digests=i.intent_payload_digests
                       FROM intact_roster i WHERE i.saga_id=r.saga_id; DROP TABLE intact_roster;""")
             for action in ("archive-status", "archive"):
                 expect(call(action, archive_wire, operator), (200, archived_receipt))
+            check_archive_audit(archive_found)
+            # A healthy roster alone cannot identify the original command revision.
+            target("UPDATE ns_serial_saga SET revision=revision+1;")
+            expect(call("archive-status", archive_wire, operator), (409, b"FENCED"))
+            check_archive_audit(unknown_audit)
+            target("UPDATE ns_serial_saga SET revision=revision-1;")
+            check_archive_audit(archive_found)
             expect((target(audit_sql), target(archived_sql)), before)
             cancel_key = json.dumps(dict(plan=json.loads(plan), kind="cancel", commandId="cancel-archived"))
+            if dynamic_commands:
+                # A typed cancel domain cannot masquerade as the writer's fixed archive domain.
+                cancel_id = json.loads(cancel_reply[1])["receiptId"]
+                cancel_lookup = json.dumps(dict(plan=json.loads(plan), receiptId=cancel_id))
+                target("""
+                    CREATE TABLE original_cancel_domain AS SELECT * FROM ns_serial_saga_command_scope
+                        WHERE command_scope=(SELECT scope FROM nd_management_command WHERE receipt_id=:'rid');
+                    DELETE FROM ns_serial_saga_command_scope WHERE command_scope IN (SELECT command_scope FROM original_cancel_domain);
+                    INSERT INTO ns_serial_saga_command_scope(namespace,tenant,caller_scope,command_scope,command_kind)
+                        SELECT namespace,tenant,caller_scope,command_scope,'ARCHIVE' FROM original_cancel_domain;
+                """, rid=cancel_id)
+                for query in (cancel_key, cancel_lookup):
+                    expect(call("management-audit", query, operator), unknown_audit)
+                target("""
+                    DELETE FROM ns_serial_saga_command_scope WHERE command_scope IN (SELECT command_scope FROM original_cancel_domain);
+                    INSERT INTO ns_serial_saga_command_scope SELECT * FROM original_cancel_domain;
+                    DROP TABLE original_cancel_domain;
+                """)
             for route, payload, reply, key in (("cancel", cancel_wire, cancel_reply, cancel_key),
                                                ("archive", archive_wire, (200, archived_receipt), archive_key)):
                 decision_row = json.loads(reply[1])
@@ -3402,37 +3443,49 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             for action in ("archive-status", "archive"):
                 expect(call(action, archive_wire, operator), (409, b"FENCED"))
             expect(target("SELECT count(*) FROM ns_serial_saga_command_scope JOIN saved_registry USING(command_scope);"), "0")
+            check_archive_audit(unknown_audit)
             expect((target(audit_sql), target(archived_sql)), before)
             target("INSERT INTO ns_serial_saga_command_scope SELECT * FROM saved_registry; DROP TABLE saved_registry;")
+            check_archive_audit(archive_found)
             expect(call("archive-status", archive_wire, operator), (200, archived_receipt))
             expect(call("recover-status", wire, operator), (200, body))
             print("DC-28/DC-39 PASS: archived roster and recovery registration required across restart and migration")
             for query in (recovery_key, recovery_lookup):
                 expect(call("management-audit", query, operator), (200, f"{receipt}|refund-recovery|APPLIED".encode()))
-            for damage in ("UPDATE ns_serial_saga_recovery_evidence SET evidence_id='substituted';",
-                           "DELETE FROM ns_serial_saga_recovery_evidence;"):
-                target(damage)
+            target("UPDATE ns_serial_saga_recovery_evidence SET evidence_id='substituted';")
+            expect(call("archive-status", archive_wire, operator), (409, b"FENCED"))
+            check_archive_audit(unknown_audit)
+
+            def check_invalid_recovery():
                 for route in ("recover", "recover-status"):
                     expect(call(route, wire, operator), (503, b"UNKNOWN"))
                 for query in (recovery_key, recovery_lookup):
                     expect(call("management-audit", query, operator), (503, b"UNKNOWN"))
                 expect((target(audit_sql), target(archived_sql)), before)
+
+            check_invalid_recovery()
+            target("DELETE FROM ns_serial_saga_recovery_evidence;")
+            check_invalid_recovery()
             target("""
                 INSERT INTO ns_serial_saga_recovery_evidence(receipt_id,saga_id,invocation_id,expected_revision,evidence_id)
                 SELECT CAST(:'receipt' AS uuid),saga_id,invocation_id,:'revision'::integer,'proof-01'
                 FROM ns_serial_saga_intent WHERE operation='refund';
             """, receipt=receipt, revision=str(command["expectedRevision"]))
             expect(call("recover-status", wire, operator), (200, body))
+            check_archive_audit(archive_found)
             print("DC-31/DC-39 recovery proof PASS: substitution rolls back; damaged migration and audit fail closed")
             if dynamic_commands:
                 print("DC-39 dynamic command domains PASS: no declared names, missing evidence blocks freeze and UUID lookup")
             target("""DELETE FROM nd_management_audit WHERE receipt_id=:'receipt';""", receipt=receipt)
             expect(call("recover-status", wire, operator), (503, b"UNKNOWN"))
             expect(call("management-audit", recovery_key, operator), (503, b"UNKNOWN"))
+            expect(call("management-audit", recovery_lookup, operator), unknown_audit)
+            expect(call("archive-status", archive_wire, operator), (409, b"FENCED"))
+            check_archive_audit(unknown_audit)
+            print("DC-31/DC-39 PASS: archive command, key and UUID require the original roster, revision and recovery audit")
             target("""DELETE FROM ns_serial_saga_command_scope WHERE command_scope=(
                         SELECT scope FROM nd_management_command WHERE receipt_id=:'receipt');""",
                    receipt=json.loads(archived_receipt)["receiptId"])
-            archive_lookup = json.dumps(dict(plan=json.loads(plan), receiptId=json.loads(archived_receipt)["receiptId"]))
             for query in (archive_key, archive_lookup):
                 expect(call("management-audit", query, operator), (503, b"UNKNOWN"))
             expect(traffic, seen)

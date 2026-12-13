@@ -115,18 +115,18 @@ class SerialSagaAuthorityRead(private val target: DbContext, private val plan: S
             is SerialSagaCommandKey.Archive -> require(serialKey(key.commandId))
         }
         return atTarget({ throw CommandDenied() }, AuthorityLookup.Unknown, authorize) {
-            val domain = when (key) {
-                is SerialSagaCommandKey.Cancel -> serialSagaCommandScope(plan.scope, "cancel", key.commandScope)
-                is SerialSagaCommandKey.Recovery -> serialSagaCommandScope(plan.scope, "recovery", key.commandScope)
-                is SerialSagaCommandKey.Archive -> serialSagaArchiveScope(plan.scope)
+            val (domain, kind) = when (key) {
+                is SerialSagaCommandKey.Cancel -> serialSagaCommandScope(plan.scope, "cancel", key.commandScope) to SerialCommandKind.CANCEL
+                is SerialSagaCommandKey.Recovery -> serialSagaCommandScope(plan.scope, "recovery", key.commandScope) to SerialCommandKind.RECOVERY
+                is SerialSagaCommandKey.Archive -> serialSagaArchiveScope(plan.scope) to SerialCommandKind.ARCHIVE
             }
             readAudit(actor, "c.scope=:domain AND c.command_id=:cmd", mapOf("domain" to domain, "cmd" to key.commandId),
-                recovery = key is SerialSagaCommandKey.Recovery)
+                expected = kind)
         }
     }
 
     private suspend fun DbContext.readAudit(actor: String, predicate: String,
-        args: Map<String, String>, recovery: Boolean? = null): AuthorityLookup<SerialSagaManagementAudit> {
+        args: Map<String, String>, expected: SerialCommandKind? = null): AuthorityLookup<SerialSagaManagementAudit> {
         val row = fetchAll("""
             SELECT c.receipt_id::text AS receipt,c.command_id,c.outcome,c.scope,c.digest,$RECOVERY_COLUMNS,
                    a.outcome AS audit_outcome,
@@ -140,25 +140,32 @@ class SerialSagaAuthorityRead(private val target: DbContext, private val plan: S
         """.trimIndent(), plan.scope.serialArgs + args + ("actor" to actor)).singleOrNull()
             ?: return AuthorityLookup.NotFound
         val domain = row.string("scope")
-        val declared = legacyKinds(plan)[domain]?.name
+        val declared = legacyKinds(plan)[domain]
         if (!row.boolean("registered")) {
             // A scoped key, pinned domain or scoped recovery proof establishes ownership
             // even when the registry was lost. Never disclose an unrelated UUID.
-            return if (recovery != null || declared != null || row.stringOrNull("recovery_saga") != null)
+            return if (expected != null || declared != null || row.stringOrNull("recovery_saga") != null)
                 AuthorityLookup.Unknown else AuthorityLookup.NotFound
         }
         val outcome = row.string("outcome")
         check(row.stringOrNull("audit_outcome") == outcome) { "Incomplete Saga management audit" }
         val receipt = CommandReceipt(row.string("receipt"), CommandDecision.valueOf(outcome))
-        val kind = row.stringOrNull("kind") ?: declared
+        val kind = row.stringOrNull("kind")?.let { SerialCommandKind.valueOf(it) } ?: declared
         if (declared != null && declared != kind) return AuthorityLookup.Unknown
-        val requiresProof = kind?.let { it == SerialCommandKind.RECOVERY.name }
-        if (recovery != null && requiresProof != null && recovery != requiresProof) return AuthorityLookup.Unknown
+        if (expected != null && kind != null && expected != kind) return AuthorityLookup.Unknown
+        // Unlike dynamic cancel/recovery domains, the archive domain is fixed by the writer scope.
+        if (kind == SerialCommandKind.ARCHIVE && declared != kind) return AuthorityLookup.Unknown
         if (row.stringOrNull("evidence_id") != null) {
-            if (recovery == false || requiresProof == false || serialSagaDigest(row.recoveryRequest()) != row.string("digest"))
+            if ((kind ?: expected ?: SerialCommandKind.RECOVERY) != SerialCommandKind.RECOVERY ||
+                serialSagaDigest(row.recoveryRequest()) != row.string("digest"))
                 return AuthorityLookup.Unknown
-        } else if (receipt.decision == CommandDecision.APPLIED && (recovery ?: requiresProof) != false)
-            return AuthorityLookup.Unknown
+        } else if (receipt.decision == CommandDecision.APPLIED) {
+            when (kind) {
+                SerialCommandKind.ARCHIVE -> verifyArchiveAudit(plan.scope, domain, row.string("command_id"), row.string("digest"))
+                SerialCommandKind.CANCEL -> Unit
+                SerialCommandKind.RECOVERY, null -> return AuthorityLookup.Unknown
+            }
+        }
         return AuthorityLookup.Found(SerialSagaManagementAudit(receipt, row.string("command_id"), row.long("decided")))
     }
 

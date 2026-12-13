@@ -394,8 +394,12 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
 
     internal suspend fun reconcileAt(operationId: String, targetId: String, access: OutboxReadAccess,
         localConflictAccess: () -> Boolean, readTrusted: suspend (InboxResultTarget) -> InboxTargetResult,
-        verifyAuthority: (suspend () -> Boolean)?): SenderResultReconciliation {
+        authority: MigrationAuthorityResolver?): SenderResultReconciliation {
         require(boundedKey(targetId))
+        var activation: MigrationActivationReceipt? = null
+        val verifyAuthority: (suspend () -> Boolean)? = if (authority == null) null else {
+            { activation = authority.resolve(); activation != null }
+        }
         val expected = when (val plan = statusAt(operationId, access, verifyAuthority)) {
             is SenderResultPlanStatus.Found -> requireNotNull(plan.targets.firstOrNull {
                 it.target.identity.target == targetId
@@ -407,11 +411,11 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
         val proof = uncertain(InboxTargetResult.Unknown) {
             withTimeoutOrNull(5_000) { readTrusted(expected) } ?: InboxTargetResult.Unknown
         }
-        if (verifyAuthority?.invoke() == false) return SenderResultReconciliation.UNKNOWN
+        if (authority?.resolve() != activation) return SenderResultReconciliation.UNKNOWN
         if (!access.allowed(scope, operationId)) return SenderResultReconciliation.FORBIDDEN
         if (proof == InboxTargetResult.Conflict) return SenderResultReconciliation.CONFLICT
         val receipt = (proof as? InboxTargetResult.Observed)?.receipt ?: return SenderResultReconciliation.UNKNOWN
-        return settle(operationId, expected, receipt, authorizeConflict = localConflictAccess)
+        return settle(operationId, expected, receipt, activation = activation, authorizeConflict = localConflictAccess)
     }
 
     /**
@@ -426,7 +430,12 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
 
     /** [localConflictAccess] is checked under the target lock and must not block or do I/O. */
     suspend fun observePushedResult(operationId: String, receipt: AsyncInboxReceipt,
-        localConflictAccess: () -> Boolean, access: SenderResultPushAccess): SenderResultReconciliation {
+        localConflictAccess: () -> Boolean, access: SenderResultPushAccess): SenderResultReconciliation =
+        observeAt(operationId, receipt, localConflictAccess, access, null)
+
+    internal suspend fun observeAt(operationId: String, receipt: AsyncInboxReceipt,
+        localConflictAccess: () -> Boolean, access: SenderResultPushAccess,
+        activation: MigrationActivationReceipt?): SenderResultReconciliation {
         val identity = receipt.identity
         require(boundedKey(identity.target))
         val expected = when (val plan = status(operationId) { scope, id -> access.allowed(scope, id, identity) }) {
@@ -436,7 +445,7 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
             SenderResultPlanStatus.Forbidden -> return SenderResultReconciliation.FORBIDDEN
             else -> return SenderResultReconciliation.UNKNOWN
         }
-        return settle(operationId, expected, receipt, authorizeConflict = localConflictAccess)
+        return settle(operationId, expected, receipt, activation = activation, authorizeConflict = localConflictAccess)
     }
 
     internal suspend fun settlePolled(operationId: String, expected: InboxResultTarget,
@@ -445,12 +454,13 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
 
     private suspend fun settle(operationId: String, expected: InboxResultTarget,
         receipt: AsyncInboxReceipt, claim: Map<String, String>? = null,
+        activation: MigrationActivationReceipt? = null,
         authorizeConflict: () -> Boolean = { true }): SenderResultReconciliation {
         if (!receipt.matchesAsyncInboxResult(expected.identity)) return SenderResultReconciliation.CONFLICT
         if (receipt.state == AsyncInboxState.RECEIVED) return SenderResultReconciliation.NON_TERMINAL
 
         return uncertain(SenderResultReconciliation.UNKNOWN, reportStoragePause = true) {
-            bridge.settleEvidence {
+            bridge.settleEvidence(activation) {
                 val targetId = expected.identity.target
                 val id = mapOf("id" to operationId, "target" to targetId)
                 val locked = fetchAll("""
@@ -504,6 +514,7 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
                                   AND $fenced
                             """.trimIndent(), proof + ("fingerprint" to fingerprint))
                             if (recorded != 1L) return@settleEvidence SenderResultReconciliation.UNKNOWN
+                            execute("SET CONSTRAINTS ALL IMMEDIATE")
                             check(fetchAll("""
                                 SELECT 1 FROM nd_result_target
                                 WHERE operation_id=$OP AND target_id=:target
@@ -524,6 +535,7 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
                     ON CONFLICT (operation_id,target_id) DO NOTHING
                 """.trimIndent(), outcome)
                 if (inserted != 1L) return@settleEvidence SenderResultReconciliation.UNKNOWN
+                execute("SET CONSTRAINTS ALL IMMEDIATE")
                 // AFTER triggers and insert-time waits run after the original WHERE fence.
                 // Throw inside the transaction so uncertain() cannot commit a substituted or late fact.
                 check(fetchAll("""

@@ -99,9 +99,19 @@ internal class DurableTransactionBridge(private val db: DbContext, private val w
     }
 
     /** Evidence may settle an existing delivery under the shared writer fence, including during drain. */
-    suspend fun <R> settleEvidence(block: suspend DbContext.() -> R): R {
+    suspend fun <R> settleEvidence(activation: MigrationActivationReceipt? = null, block: suspend DbContext.() -> R): R {
         check(db.transactionIdentity() == null) { "Evidence requires its own transaction boundary" }
-        return open(write = false, block = block, verifyWriter = true)
+        return open(write = false, verifyWriter = true, block = {
+            if (activation != null) {
+                val target = MigrationBatches(db, writer.resourceId)
+                target.requireCurrentActivation(activation)
+                // Evidence takes a shared gate, never grant enqueue rights to install the exit check.
+                checkNotNull(currentCoroutineContext()[Enlistment]).checks.add {
+                    target.requireCurrentActivation(activation)
+                }
+            }
+            block()
+        })
     }
 
     /** Only cutover maintenance may lock the exact binding even after writes have been disabled. */

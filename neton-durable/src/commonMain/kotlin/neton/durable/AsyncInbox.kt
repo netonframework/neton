@@ -181,7 +181,7 @@ class AsyncInbox private constructor(private val db: DbContext, private val scop
             }
             // Only a new canonical receipt owns this ingress. Replays may arrive on another trace.
             val verifyTrace = inserted != null && (trace != null || traceEffects)
-            val stored = find(id, verifyTrace, snapshot = inserted != null)
+            val stored = find(id, verifyTrace, snapshot = inserted != null || enlisted != null)
             if (inserted != null) {
                 if (stored == null || stored.string("rid") != inserted.string("rid") ||
                     !stored.boolean("pending_canonical") || stored.stringOrNull("result") != null ||
@@ -192,7 +192,7 @@ class AsyncInbox private constructor(private val db: DbContext, private val scop
             var fresh = inserted != null
             val row = stored ?: run {
                 val canonical = fetchAll("""
-                    SELECT message_id,digest,accept_until,payload FROM nd_async_inbox
+                    SELECT message_id,digest,accept_until,payload,receipt_id::text AS rid FROM nd_async_inbox
                     WHERE $where AND invocation_id=:inv AND canonical_message_id IS NULL
                 """.trimIndent(), scope.params() + ("inv" to id.invocationId)).singleOrNull() ?: throw DeliveryExpired()
                 if (canonical.string("digest") != id.requestDigest || canonical.long("accept_until") != acceptUntil ||
@@ -204,7 +204,8 @@ class AsyncInbox private constructor(private val db: DbContext, private val scop
                     RETURNING accept_until>extract(epoch FROM clock_timestamp()) AS in_window,receipt_id::text AS rid
                 """.trimIndent(), params - "payload" + ("canonical" to canonical.string("message_id"))).singleOrNull()
                 if (alias?.boolean("in_window") == false) throw DeliveryExpired()
-                val saved = find(id, snapshot = alias != null) ?: throw DeliveryExpired()
+                val saved = find(id, snapshot = alias != null || enlisted != null) ?: throw DeliveryExpired()
+                if (saved.string("canonical_rid") != canonical.string("rid")) throw InboxUnavailable()
                 if (alias != null) {
                     fresh = true
                     if (saved.string("rid") != alias.string("rid") ||
@@ -214,22 +215,20 @@ class AsyncInbox private constructor(private val db: DbContext, private val scop
             }
             if (row.string("payload") != canonicalPayload) throw DeliveryConflict()
             val receipt = row.receipt(id, acceptUntil)
-            if (fresh) {
+            if (fresh || enlisted != null) {
                 val fingerprint = row.string("fingerprint")
                 val canonical = inserted != null
-                atAsyncInboxExit(scope, acceptUntil.takeIf { enlisted != null }) {
+                val reserved = row.string("canonical_rid").takeIf { !canonical && row.boolean("bound") }
+                atAsyncInboxExit(scope, acceptUntil.takeIf { fresh && enlisted != null }, reserved) {
                     if (canonical && !resultChargesMatch(scope, receipt.receiptId, released = false))
                         throw ResultOutboxUnavailable()
                     val saved = find(id, snapshot = true) ?: throw InboxUnavailable()
                     if (saved.string("fingerprint") != fingerprint) throw InboxUnavailable()
-                    if (!saved.boolean("live")) throw DeliveryExpired()
-                }
-            } else if (enlisted != null) {
-                // A concurrent worker may advance a replay, but cannot replace its identity or payload.
-                atAsyncInboxExit(scope) {
-                    val saved = find(id) ?: throw InboxUnavailable()
-                    if (saved.receipt(id, acceptUntil).receiptId != receipt.receiptId ||
-                        saved.string("payload") != canonicalPayload) throw InboxUnavailable()
+                    // A worker may advance an existing RECEIVED row, never rewrite a terminal.
+                    if ((canonical || receipt.state != AsyncInboxState.RECEIVED) &&
+                        saved.receipt(id, acceptUntil) != receipt) throw InboxUnavailable()
+                    if (canonical && !saved.boolean("pending_canonical")) throw InboxUnavailable()
+                    if (fresh && !saved.boolean("live")) throw DeliveryExpired()
                 }
             }
             receipt
@@ -435,9 +434,12 @@ class AsyncInbox private constructor(private val db: DbContext, private val scop
     private suspend fun find(id: DeliveryIdentity, verifyTrace: Boolean = false, snapshot: Boolean = false): Row? = db.fetchAll("""
         SELECT a.invocation_id,a.digest,a.accept_until,a.receipt_id::text AS rid,c.payload,c.result,c.rejection,
                (a.canonical_message_id IS NULL AND a.owner_token IS NULL AND a.owner_until IS NULL) AS pending_canonical,
-               c.message_id IS NOT NULL AS valid_binding,a.canonical_message_id
+               c.message_id IS NOT NULL AS valid_binding,a.canonical_message_id,c.receipt_id::text AS canonical_rid
                ${if (snapshot) """,a.accept_until>extract(epoch FROM clock_timestamp()) AS live,
-               encode(sha256(convert_to(jsonb_build_array(to_jsonb(a),c.receipt_id,c.payload)::text,'UTF8')),'hex') AS fingerprint""" else ""}
+               to_jsonb(c)->>'result_operation_id' IS NOT NULL AS bound,
+               encode(sha256(convert_to(jsonb_build_array(
+                   CASE WHEN a.canonical_message_id IS NOT NULL THEN to_jsonb(a) END,
+                   to_jsonb(c)-'owner_token'-'owner_until'-'result'-'rejection')::text,'UTF8')),'hex') AS fingerprint""" else ""}
                ${if (verifyTrace) ",a.receiver_trace_id,a.receiver_parent_span_id" else ""}
         FROM nd_async_inbox a LEFT JOIN nd_async_inbox c ON c.namespace=a.namespace AND c.tenant=a.tenant
           AND c.source_id=a.source_id AND c.target_id=a.target_id AND c.message_id=coalesce(a.canonical_message_id,a.message_id)

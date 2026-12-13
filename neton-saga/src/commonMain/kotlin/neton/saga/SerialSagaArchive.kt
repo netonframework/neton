@@ -35,7 +35,7 @@ class SerialSagaArchive internal constructor(private val db: DbContext, private 
         var expected: String? = null
         val writer = SerialSagaWriterDb(db, scope, writerEpoch, domain, SerialCommandKind.ARCHIVE, runtime = runtime, verifyBeforeCommit = {
             if (expected != null && archiveProof(key, true) != expected) throw SerialSagaWriterFenced()
-            if (expected == null && it?.decision == CommandDecision.APPLIED) verifyArchived(command, domain)
+            if (expected == null && it?.decision == CommandDecision.APPLIED) verifyArchived(scope, command, domain)
         })
         return DurableCommands(writer, domain)
             .execute(actor, command.commandId, fingerprint, authorize) decide@{
@@ -98,18 +98,6 @@ class SerialSagaArchive internal constructor(private val db: DbContext, private 
         }
     }
 
-    // Keep the pre-wait identity: locking only surviving rows would miss a concurrent deletion.
-    private val identityProof = """
-        encode(sha256(convert_to(jsonb_build_array(to_jsonb(b),(
-            SELECT jsonb_agg(jsonb_build_array(e,c,a,m) ORDER BY e.receipt_id)
-            FROM ns_serial_saga_recovery_evidence e
-            JOIN nd_management_command c USING(receipt_id)
-            LEFT JOIN nd_management_audit a USING(receipt_id)
-            LEFT JOIN ns_serial_saga_command_scope m ON m.command_scope=c.scope
-            WHERE e.saga_id=b.saga_id
-        ))::text,'UTF8')),'hex')
-    """
-
     private suspend fun DbContext.pinArchiveIdentity(key: Map<String, String>, original: String) {
         val start = fetchAll("""
             SELECT b.input_digest=encode(sha256(convert_to('neton-serial-saga-start-v1:' || s.input_json,'UTF8')),'hex') AS valid
@@ -118,38 +106,6 @@ class SerialSagaArchive internal constructor(private val db: DbContext, private 
         """.trimIndent(), key).singleOrNull()
         if (start?.boolean("valid") != true) throw SerialSagaWriterFenced()
         verifyRecoveryHistory(key, original, pin = true)
-    }
-
-    // A stable but missing (or foreign) recovery registration is not valid evidence.
-    private suspend fun DbContext.verifyRecoveryHistory(key: Map<String, String>, original: String, pin: Boolean) {
-        val proofs = fetchAll("""
-            SELECT c.command_id,c.digest,c.outcome,$RECOVERY_COLUMNS
-            FROM ns_serial_saga_recovery_evidence e
-            JOIN nd_management_command c USING(receipt_id)
-            JOIN nd_management_audit a ON a.receipt_id=c.receipt_id AND a.outcome=c.outcome
-            JOIN ns_saga_start b ON b.saga_id=e.saga_id
-            JOIN ns_serial_saga_command_scope m ON m.command_scope=c.scope
-              AND (m.namespace,m.tenant,m.caller_scope)=(b.namespace,b.tenant,b.caller_scope)
-              AND coalesce(to_jsonb(m)->>'command_kind','RECOVERY')='RECOVERY'
-            JOIN ns_serial_saga_intent i ON i.saga_id=e.saga_id AND i.invocation_id=e.invocation_id
-            WHERE e.saga_id=CAST(:id AS uuid)
-            ORDER BY e.receipt_id ${if (pin) "FOR SHARE OF e,c,a,m" else ""}
-        """.trimIndent(), key)
-        val locked = fetchAll("""
-            SELECT $identityProof AS identity_proof,
-                (SELECT count(*) FROM ns_serial_saga_recovery_evidence e WHERE e.saga_id=b.saga_id) AS total
-            FROM ns_saga_start b WHERE b.saga_id=CAST(:id AS uuid)
-        """.trimIndent(), key).single()
-        if (locked.string("identity_proof") != original || locked.long("total") != proofs.size.toLong())
-            throw SerialSagaWriterFenced()
-        for (row in proofs) {
-            val request = try {
-                row.recoveryRequest()
-            } catch (_: CommandEvidenceUnavailable) {
-                throw SerialSagaWriterFenced()
-            }
-            if (serialSagaDigest(request) != row.string("digest")) throw SerialSagaWriterFenced()
-        }
     }
 
     // Compare the locked originals with the committed shape after audit triggers have run.
@@ -178,27 +134,9 @@ class SerialSagaArchive internal constructor(private val db: DbContext, private 
         val (domain, fingerprint) = binding(command, actor, authorize)
         return DurableCommands(SerialSagaWriterDb(db, scope, writerEpoch, kind = SerialCommandKind.ARCHIVE,
             receiptRead = true, runtime = runtime, verifyBeforeCommit = {
-                if (it?.decision == CommandDecision.APPLIED) verifyArchived(command, domain)
+                if (it?.decision == CommandDecision.APPLIED) verifyArchived(scope, command, domain)
             }), domain)
             .lookup(actor, command.commandId, fingerprint, authorize)
-    }
-
-    // Replay never redacts again. Require the archived checkpoint and its surviving recovery trail.
-    private suspend fun DbContext.verifyArchived(command: SerialSagaArchiveCommand, domain: String) {
-        val key = mapOf("id" to command.sagaId)
-        val row = fetchAll("""
-            SELECT $identityProof AS identity_proof
-            FROM ns_saga_start b JOIN ns_serial_saga s USING(saga_id)
-            JOIN ns_serial_saga_retention r USING(saga_id)
-            JOIN ns_serial_saga_command_scope m ON m.command_scope=:domain
-              AND (m.namespace,m.tenant,m.caller_scope)=(b.namespace,b.tenant,b.caller_scope)
-            WHERE b.saga_id=CAST(:id AS uuid) AND b.namespace=:ns AND b.tenant=:tenant AND b.caller_scope=:caller
-              AND coalesce(to_jsonb(m)->>'command_kind','ARCHIVE')='ARCHIVE'
-              AND s.revision=:revision AND s.state IN ('SUCCEEDED','COMPENSATED') AND r.archived_at IS NOT NULL
-              AND (${serialInputIntact(true)})
-        """.trimIndent(), scope.serialArgs + key + mapOf("domain" to domain,
-            "revision" to command.expectedRevision.toLong() + 1)).singleOrNull() ?: throw SerialSagaWriterFenced()
-        verifyRecoveryHistory(key, row.string("identity_proof"), pin = false)
     }
 
     private suspend fun binding(command: SerialSagaArchiveCommand, actor: String, authorize: suspend () -> Boolean): Pair<String, String> {
@@ -215,3 +153,85 @@ class SerialSagaArchive internal constructor(private val db: DbContext, private 
 
 internal suspend fun DbContext.serialSagaArchiveScope(scope: SagaStartScope): String = serialSagaDigest(
     JsonArray(listOf("neton-serial-saga-archive-v1", scope.namespace, scope.tenant, scope.caller).map(::JsonPrimitive)).toString())
+
+// Keep the pre-wait identity: locking only surviving rows would miss a concurrent deletion.
+private val identityProof = """
+    encode(sha256(convert_to(jsonb_build_array(to_jsonb(b),(
+        SELECT jsonb_agg(jsonb_build_array(e,c,a,m) ORDER BY e.receipt_id)
+        FROM ns_serial_saga_recovery_evidence e
+        JOIN nd_management_command c USING(receipt_id)
+        LEFT JOIN nd_management_audit a USING(receipt_id)
+        LEFT JOIN ns_serial_saga_command_scope m ON m.command_scope=c.scope
+        WHERE e.saga_id=b.saga_id
+    ))::text,'UTF8')),'hex')
+"""
+
+// A stable but missing (or foreign) recovery registration is not valid evidence.
+private suspend fun DbContext.verifyRecoveryHistory(key: Map<String, String>, original: String, pin: Boolean) {
+    val proofs = fetchAll("""
+        SELECT c.command_id,c.digest,c.outcome,$RECOVERY_COLUMNS
+        FROM ns_serial_saga_recovery_evidence e
+        JOIN nd_management_command c USING(receipt_id)
+        JOIN nd_management_audit a ON a.receipt_id=c.receipt_id AND a.outcome=c.outcome
+        JOIN ns_saga_start b ON b.saga_id=e.saga_id
+        JOIN ns_serial_saga_command_scope m ON m.command_scope=c.scope
+          AND (m.namespace,m.tenant,m.caller_scope)=(b.namespace,b.tenant,b.caller_scope)
+          AND coalesce(to_jsonb(m)->>'command_kind','RECOVERY')='RECOVERY'
+        JOIN ns_serial_saga_intent i ON i.saga_id=e.saga_id AND i.invocation_id=e.invocation_id
+        WHERE e.saga_id=CAST(:id AS uuid)
+        ORDER BY e.receipt_id ${if (pin) "FOR SHARE OF e,c,a,m" else ""}
+    """.trimIndent(), key)
+    val locked = fetchAll("""
+        SELECT $identityProof AS identity_proof,
+            (SELECT count(*) FROM ns_serial_saga_recovery_evidence e WHERE e.saga_id=b.saga_id) AS total
+        FROM ns_saga_start b WHERE b.saga_id=CAST(:id AS uuid)
+    """.trimIndent(), key).single()
+    if (locked.string("identity_proof") != original || locked.long("total") != proofs.size.toLong())
+        throw SerialSagaWriterFenced()
+    for (row in proofs) {
+        val request = try {
+            row.recoveryRequest()
+        } catch (_: CommandEvidenceUnavailable) {
+            throw SerialSagaWriterFenced()
+        }
+        if (serialSagaDigest(request) != row.string("digest")) throw SerialSagaWriterFenced()
+    }
+}
+
+// V014 has no receipt-to-Saga foreign key. Match the original compact Kotlin wire,
+// not jsonb::text or the newest archive in this scope. Redaction advances revision exactly once.
+internal suspend fun DbContext.verifyArchiveAudit(scope: SagaStartScope, domain: String, commandId: String, digest: String) {
+    val row = fetchAll("""
+        SELECT replace(b.saga_id::text,'-','') AS id,s.revision
+        FROM ns_saga_start b JOIN ns_serial_saga s USING(saga_id)
+        JOIN ns_serial_saga_retention r USING(saga_id)
+        WHERE b.namespace=:ns AND b.tenant=:tenant AND b.caller_scope=:caller
+          AND r.archived_at IS NOT NULL AND s.revision>0
+          AND encode(sha256(convert_to('{"sagaId":"' || replace(b.saga_id::text,'-','') ||
+              '","commandId":' || CAST(:quoted AS text) || ',"expectedRevision":' ||
+              (s.revision-1)::text || '}', 'UTF8')),'hex')=:digest
+        LIMIT 2
+    """.trimIndent(), scope.serialArgs + mapOf("quoted" to Json.encodeToString(commandId), "digest" to digest))
+        .singleOrNull() ?: throw SerialSagaWriterFenced()
+    val command = SerialSagaArchiveCommand(row.string("id"), commandId, row.int("revision") - 1)
+    if (serialSagaDigest(Json.encodeToString(command)) != digest) throw SerialSagaWriterFenced()
+    verifyArchived(scope, command, domain)
+}
+
+// Replay never redacts again. Require the archived checkpoint and its surviving recovery trail.
+private suspend fun DbContext.verifyArchived(scope: SagaStartScope, command: SerialSagaArchiveCommand, domain: String) {
+    val key = mapOf("id" to command.sagaId)
+    val row = fetchAll("""
+        SELECT $identityProof AS identity_proof
+        FROM ns_saga_start b JOIN ns_serial_saga s USING(saga_id)
+        JOIN ns_serial_saga_retention r USING(saga_id)
+        JOIN ns_serial_saga_command_scope m ON m.command_scope=:domain
+          AND (m.namespace,m.tenant,m.caller_scope)=(b.namespace,b.tenant,b.caller_scope)
+        WHERE b.saga_id=CAST(:id AS uuid) AND b.namespace=:ns AND b.tenant=:tenant AND b.caller_scope=:caller
+          AND coalesce(to_jsonb(m)->>'command_kind','ARCHIVE')='ARCHIVE'
+          AND s.revision=:revision AND s.state IN ('SUCCEEDED','COMPENSATED') AND r.archived_at IS NOT NULL
+          AND (${serialInputIntact(true)})
+    """.trimIndent(), scope.serialArgs + key + mapOf("domain" to domain,
+        "revision" to command.expectedRevision.toLong() + 1)).singleOrNull() ?: throw SerialSagaWriterFenced()
+    verifyRecoveryHistory(key, row.string("identity_proof"), pin = false)
+}

@@ -34,8 +34,16 @@ class OutboxAuthorityRead(
      */
     suspend fun submit(scope: OutboxScope, submission: Submission): SubmissionReceipt {
         check(!targetDb.inTransaction()) { "Outbox authority submit requires its own transaction boundary" }
-        if (boundedResolver.resolve() == null) throw OutboxWriterUnavailable()
-        return DurableClient(targetDb, scope, writer).submit(submission)
+        val activation = boundedResolver.resolve() ?: throw OutboxWriterUnavailable()
+        val target = MigrationBatches(targetDb, writer.resourceId)
+        // Keep shared EVENT admission; using the composite writer here would serialize independent keys.
+        val gate = DurableTransactionBridge(targetDb, writer, eventOnly = true)
+        val message = gate.standalone(write = true) {
+            target.requireCurrentActivation(activation)
+            gate.verifyAtOwnerExit { target.requireCurrentActivation(activation) }
+            DurableClient(targetDb, scope, writer).enqueueComposed(submission)
+        }
+        return SubmissionReceipt(message.operationId)
     }
 
     /** Observe the original key under the live target fence. Missing proof is Unknown, not NotFound. */
@@ -92,29 +100,26 @@ class OutboxAuthorityRead(
     /** Attach the original CALLBACK wires to the fixed operation without resending or changing the targets. */
     suspend fun enqueueCallbackCommands(scope: OutboxScope, operationId: String,
         commands: List<DurableCommand>): SubmissionReceipt = commandWrite(scope) {
-        enqueueCallbackCommands(operationId, commands)
+        enqueueCallback(operationId, commands)
     }
 
     /** Commit QUERY wires and an optional local database effect once under the same writer transaction. */
     suspend fun enqueueQueryCommands(scope: OutboxScope, key: String, commands: List<DurableQueryCommand>,
         retentionUntil: Long, effect: (suspend DbContext.(operationId: String) -> Unit)? = null): SubmissionReceipt =
-        commandWrite(scope) {
-            if (effect == null) enqueueQueryCommands(key, commands, retentionUntil)
-            else enqueueQueryCommands(key, commands, retentionUntil, effect)
-        }
+        commandWrite(scope) { enqueue(key, commands, retentionUntil, effect) }
 
     /** Query only the authenticated original receiver. Never send or replay from this callback. */
     suspend fun reconcileHandoff(scope: OutboxScope, operationId: String, access: OutboxReadAccess,
         readTrustedProof: suspend (OutboxEvent) -> DeliveryReceipt?): OutboxHandoffReconciliation =
         OutboxReader(targetDb, DurableTransactionBridge(targetDb, writer), scope, writer)
-            .reconcileHandoff(operationId, access, readTrustedProof, verifyAuthority = { boundedResolver.resolve() != null })
+            .reconcileHandoff(operationId, access, readTrustedProof, authority = boundedResolver)
 
     /** Query the pinned Inbox using the stored identity and deadline. The local conflict check must not block. */
     suspend fun reconcileSenderResult(scope: OutboxScope, operationId: String, targetId: String,
         access: OutboxReadAccess, localConflictAccess: () -> Boolean,
         readTrusted: suspend (InboxResultTarget) -> InboxTargetResult): SenderResultReconciliation =
         SenderTargetResults(targetDb, scope, writer)
-            .reconcileAt(operationId, targetId, access, localConflictAccess, readTrusted) { boundedResolver.resolve() != null }
+            .reconcileAt(operationId, targetId, access, localConflictAccess, readTrusted, boundedResolver)
 
     /** Return only an exact committed terminal at the proven target. Null never proves non-delivery. */
     suspend fun proveObservedResult(scope: OutboxScope, proof: SenderResultProofRequest,
@@ -127,9 +132,9 @@ class OutboxAuthorityRead(
         check(!targetDb.inTransaction()) { "Resolve RESULT authority outside the writer transaction" }
         require(push.operationId.matches(outboxUuid))
         if (!access.allowed(scope, push.operationId, push.receipt.identity)) return SenderResultReconciliation.FORBIDDEN
-        if (boundedResolver.resolve() == null) return SenderResultReconciliation.UNKNOWN
+        val activation = boundedResolver.resolve() ?: return SenderResultReconciliation.UNKNOWN
         return SenderTargetResults(targetDb, scope, writer)
-            .observePushedResult(push.operationId, push.receipt, localConflictAccess, access)
+            .observeAt(push.operationId, push.receipt, localConflictAccess, access, activation)
     }
 
     /** Resolve before running the command. A lost reply must be queried by the same key via [lookupRecoveryAudit]. */
@@ -138,16 +143,16 @@ class OutboxAuthorityRead(
         val recovery = OutboxRecovery(targetDb, scope, writer)
         recovery.validateLookup(command, actor)
         if (!authorize()) throw CommandDenied()
-        if (boundedResolver.resolve() == null) throw OutboxWriterUnavailable()
-        return recovery.replay(command, actor, authorize)
+        val activation = boundedResolver.resolve() ?: throw OutboxWriterUnavailable()
+        val target = MigrationBatches(targetDb, writer.resourceId)
+        return recovery.replayAt(command, actor, authorize) { target.requireCurrentActivation(activation) }
     }
 
     private suspend fun commandWrite(scope: OutboxScope,
-        write: suspend SenderTargetResults.() -> SubmissionReceipt): SubmissionReceipt {
+        write: suspend EnlistedSenderCommands.() -> EnlistedMessage): SubmissionReceipt {
         check(!targetDb.inTransaction()) { "Outbox authority write requires its own transaction boundary" }
-        if (boundedResolver.resolve() == null) throw OutboxWriterUnavailable()
-        // Do not apply the proof deadline to the commit or retry a write after an ambiguous outcome.
-        return SenderTargetResults(targetDb, scope, writer).write()
+        val message = prepareOutbox(targetDb, scope) { it.commands.write() }
+        return SubmissionReceipt(message.operationId)
     }
 
     internal suspend fun <R> prepareOutbox(context: DbContext, scope: OutboxScope,

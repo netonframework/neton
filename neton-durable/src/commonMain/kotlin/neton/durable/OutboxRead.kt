@@ -201,12 +201,13 @@ internal class OutboxReader(private val db: DbContext, private val bridge: Durab
 
     suspend fun reconcileHandoff(operationId: String, access: OutboxReadAccess,
         readTrustedProof: suspend (OutboxEvent) -> DeliveryReceipt?, restoredOnly: Boolean = false,
-        verifyAuthority: (suspend () -> Boolean)? = null): OutboxHandoffReconciliation {
+        authority: MigrationAuthorityResolver? = null): OutboxHandoffReconciliation {
         checkBoundary(operationId)
         if (!access.allowed(scope, operationId)) return OutboxHandoffReconciliation.FORBIDDEN
-        if (verifyAuthority?.invoke() == false) return OutboxHandoffReconciliation.UNKNOWN
+        val activation = authority?.resolve()
+        if (authority != null && activation == null) return OutboxHandoffReconciliation.UNKNOWN
         val event = try {
-            evidenceFence(restoredOnly) { delivery(operationId)?.outboxEvent(this) }
+            evidenceFence(restoredOnly, activation) { delivery(operationId)?.outboxEvent(this) }
         } catch (paused: DurableStoragePaused) {
             throw paused
         } catch (cancelled: CancellationException) {
@@ -226,10 +227,10 @@ internal class OutboxReader(private val db: DbContext, private val bridge: Durab
             null
         } ?: return OutboxHandoffReconciliation.UNKNOWN
         // The peer lookup can outlive the original proof. Never resolve inside the writer transaction.
-        if (verifyAuthority?.invoke() == false) return OutboxHandoffReconciliation.UNKNOWN
+        if (authority?.resolve() != activation) return OutboxHandoffReconciliation.UNKNOWN
         if (!access.allowed(scope, operationId)) return OutboxHandoffReconciliation.FORBIDDEN
         return try {
-            evidenceFence(restoredOnly) {
+            evidenceFence(restoredOnly, activation) {
                 if (!lockOutboxOperation(scope, operationId)) return@evidenceFence OutboxHandoffReconciliation.UNKNOWN
                 // The operator may lose access while waiting for the writer or the delivery row.
                 val authorized = withTimeoutOrNull(1_000) { access.allowed(scope, operationId) }
@@ -258,7 +259,12 @@ internal class OutboxReader(private val db: DbContext, private val bridge: Durab
                         AND EXISTS (SELECT 1 FROM nd_submission s WHERE s.operation_id=nd_outbox.operation_id
                           AND NOT s.details_compacted AND s.retention_until>extract(epoch FROM clock_timestamp()))
                 """.trimIndent(), mapOf("receipt" to proof.receiptId, "message" to event.identity.messageId))
-                if (settled == 1L) OutboxHandoffReconciliation.APPLIED else OutboxHandoffReconciliation.UNKNOWN
+                if (settled != 1L) return@evidenceFence OutboxHandoffReconciliation.UNKNOWN
+                execute("SET CONSTRAINTS ALL IMMEDIATE")
+                val saved = checkNotNull(delivery(operationId))
+                check(saved.outboxEvent(this) == event && saved.stringOrNull("receipt_id") == proof.receiptId &&
+                    saved.boolean("confirmed"))
+                OutboxHandoffReconciliation.APPLIED
             }
         } catch (paused: DurableStoragePaused) {
             throw paused
@@ -270,14 +276,17 @@ internal class OutboxReader(private val db: DbContext, private val bridge: Durab
         }
     }
 
-    private suspend fun <T> evidenceFence(restoredOnly: Boolean, block: suspend DbContext.() -> T): T =
-        if (restoredOnly) durableStorageBoundary { bridge.restoredEvidence(block) } else bridge.settleEvidence(block)
+    private suspend fun <T> evidenceFence(restoredOnly: Boolean, activation: MigrationActivationReceipt?,
+        block: suspend DbContext.() -> T): T =
+        if (restoredOnly) durableStorageBoundary { bridge.restoredEvidence(block) }
+        else bridge.settleEvidence(activation, block)
 
     private suspend fun DbContext.delivery(operationId: String): Row? = fetchAll("""
         SELECT o.namespace,o.tenant,o.caller_scope,o.target_id,o.message_id::text AS message_id,
           coalesce(o.fanout_invocation_id,o.operation_id)::text AS wire_invocation_id,
           o.destination,o.subscription_version,o.operation_type,o.schema_version,
-          o.payload,o.accept_until,o.execute_until,o.receipt_id
+          o.payload,o.accept_until,o.execute_until,o.receipt_id,
+          (o.delivery_state='HANDED_OFF' AND o.evidence_applied AND o.lease_token IS NULL AND o.lease_until IS NULL) AS confirmed
         FROM nd_outbox o JOIN nd_submission s USING(namespace,tenant,caller_scope,operation_id)
         WHERE o.namespace=:namespace AND o.tenant=:tenant AND o.caller_scope=:caller
           AND o.operation_id=CAST(CAST(:id AS text) AS uuid) AND NOT s.details_compacted

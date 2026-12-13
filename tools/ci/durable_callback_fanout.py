@@ -16,7 +16,7 @@ from unittest.mock import patch
 
 from durable_dc03 import ROOT, _hold_fixture_lock, database, expect, hold_table, request, start, stop
 from durable_outbox_backup import PREPARE, QUARANTINE
-from durable_outbox_copy import wait_for
+from durable_outbox_copy import reject_activation_drift, wait_for
 from durable_query_command import cutover_single_plan
 from saga_forward_cutover import unread_post
 from saga_recovery_capacity import process_log
@@ -274,6 +274,8 @@ def run(binary):
         expect(request(port, command_path + "query-transaction", json.dumps(dict(query_payload, rollBack=True)), auth),
                (409, b"ROLLED_BACK"))
         query_lookup = json.dumps(dict(key=query_key))
+        reject_activation_drift(target_sql, "fixture_query_effect",
+                                lambda: request(port, command_path + "query", json.dumps(query_payload), auth))
         expect(request(port, key_path, query_lookup, auth), (404, b"NOT_FOUND"))
         expect(target_sql("SELECT count(*) FROM fixture_query_effect;"), "0")
         with unread_post(port, command_path + "query-transaction", json.dumps(query_payload), auth):
@@ -298,11 +300,18 @@ def run(binary):
                         for name, id in identities.items()}
         registration = json.dumps(dict(key=callback_key, retentionUntil=expiry + 600,
                                       targets=[dict(identity=id, acceptUntil=expiry) for id in callback_ids.values()]))
+        reject_activation_drift(target_sql, "nd_result_target",
+                                lambda: request(port, command_path + "register", registration, auth))
+        expect(request(port, key_path, json.dumps(dict(key=callback_key)), auth), (404, b"NOT_FOUND"))
         status, callback_op = request(port, command_path + "register", registration, auth)
         expect(status, 200)
         new_commands = [dict(command, identity=callback_ids[command["identity"]["target"]],
                              callbackOperationId=callback_op.decode()) for command in commands]
         callback_wire = json.dumps(dict(operationId=callback_op.decode(), commands=new_commands, localEffect=True))
+        reject_activation_drift(target_sql, "nd_result_target",
+                                lambda: request(port, command_path + "callback",
+                                                json.dumps(dict(json.loads(callback_wire), localEffect=False)), auth),
+                                update=True)
         expect(request(port, command_path + "callback", json.dumps(dict(json.loads(callback_wire), rollBack=True)),
                        auth), (409, b"ROLLED_BACK"))
         expect(target_sql("SELECT count(*) FROM fixture_callback_effect;"), "0")
@@ -373,6 +382,7 @@ def run(binary):
         expect(request(port, observe, json.dumps(dict(late, operationId=joined_op.decode())), auth),
                (409, b"CONFLICT"))
         count = "SELECT count(*) FROM nd_remote_result WHERE operation_id=:'id';"
+        reject_activation_drift(target_sql, "nd_remote_result", lambda: request(port, observe, late_wire, auth))
         expect(target_sql(count, id=callback_op.decode()), "0")
         with unread_post(port, observe, late_wire, auth):
             wait_for(lambda: target_sql(count, id=callback_op.decode()), lambda value: value == "1",

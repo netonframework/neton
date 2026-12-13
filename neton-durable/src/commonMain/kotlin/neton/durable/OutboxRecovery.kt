@@ -22,15 +22,23 @@ class OutboxRecovery(private val db: DbContext, private val scope: OutboxScope, 
     private val commands = DurableCommands(db, outboxRecoveryCommandScope)
 
     /** The actor and scope must come from current trusted authentication, not from the command body. */
-    suspend fun replay(command: OutboxRecoveryCommand, actor: String, authorize: suspend () -> Boolean): CommandReceipt {
+    suspend fun replay(command: OutboxRecoveryCommand, actor: String, authorize: suspend () -> Boolean): CommandReceipt =
+        replayAt(command, actor, authorize) {}
+
+    internal suspend fun replayAt(command: OutboxRecoveryCommand, actor: String, authorize: suspend () -> Boolean,
+        verifyActivation: suspend () -> Unit): CommandReceipt {
         validateLookup(command, actor)
         if (!authorize()) throw CommandDenied()
         val digest = db.commandDigest(command)
         var planned: ReplayPlan? = null
         lateinit var writerTuple: String
-        return commands.executeGuarded(actor, command.commandId, digest, authorize, { writerTuple = gate.fenceManagementWrite() },
+        return commands.executeGuarded(actor, command.commandId, digest, authorize, {
+                writerTuple = gate.fenceManagementWrite()
+                verifyActivation()
+            },
             verifyEvidence = { original ->
                 verifyLockedOutboxWriter(writerTuple)
+                verifyActivation()
                 if (readAudit(command, actor)?.receipt != original) throw CommandEvidenceUnavailable()
                 // A later replay reads the immutable audit, not the delivery which may have advanced.
                 planned?.let { verifyReplay(command, it) }
