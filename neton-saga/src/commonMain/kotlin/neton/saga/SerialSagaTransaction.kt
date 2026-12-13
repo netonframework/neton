@@ -8,6 +8,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import neton.database.api.DbContext
 import neton.database.api.markTransactionRollbackOnly
+import neton.database.api.requireDurableOwnerExit
 import neton.database.api.requireTransactionCommittable
 import neton.database.api.transactionIdentity
 import neton.database.api.verifyTransactionBeforeCommit
@@ -80,7 +81,7 @@ internal suspend fun <T> prepareSagaStart(runtime: SerialSagaRuntime, db: DbCont
                 // Revoke JOIN rights before running any exit checks.
                 proof.owner = null
                 // The DB runner checks rollback-only after this block. Never flush a failed JOIN.
-                db.requireTransactionCommittable()
+                db.requireDurableOwnerExit()
                 // Admission itself can bind the scope even when no start was enqueued.
                 flushSagaWrites()
                 currentCoroutineContext().ensureActive()

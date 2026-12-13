@@ -8,6 +8,7 @@ import neton.core.annotations.InternalNetonApi
 import neton.database.adapter.sqlx.isPostgresLockUnavailable
 import neton.database.api.DbContext
 import neton.database.api.DbTransactionBridgeApi
+import neton.database.api.requireDurableOwnerExit
 import neton.database.api.transactionIdentity
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
@@ -157,9 +158,9 @@ internal class TimerTransaction(
                     val value = block(db, scope.capability)
                     scope.failure?.let { throw it }
                     scope.requireOwner()
+                    db.requireDurableOwnerExit()
                     // Command owners flush after inserting the audit, not before it.
                     if (commandEvidence == null) {
-                        db.requireDurableCommit()
                         db.flushDurableWrites()
                         scope.evidence.verify()
                         scope.requireOwner()

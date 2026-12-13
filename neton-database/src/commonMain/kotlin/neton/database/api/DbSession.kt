@@ -1,6 +1,7 @@
 package neton.database.api
 
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.job
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import neton.database.adapter.sqlx.SqlxDbContext
@@ -64,6 +65,14 @@ suspend fun DbContext.markTransactionRollbackOnly(cause: Throwable) {
 @DbTransactionBridgeApi
 suspend fun DbContext.verifyTransactionBeforeCommit(verify: suspend () -> Unit) {
     boundTransactionSession().addVerification(verify)
+}
+
+/** Call only at the owning bridge's exit, before flushing or verifying under its pinned Job. */
+@DbTransactionBridgeApi
+suspend fun DbContext.requireDurableOwnerExit() {
+    requireTransactionCommittable()
+    // Waiting here can deadlock a child that needs the writer lock held until commit.
+    check(currentCoroutineContext().job.children.none()) { "Durable transaction has unfinished child jobs" }
 }
 
 /** Check before flushing deferred effects. The runner still checks again before COMMIT. */

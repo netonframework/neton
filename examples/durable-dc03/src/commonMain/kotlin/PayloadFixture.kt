@@ -551,6 +551,18 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
                                             mapOf("id" to owner)) == 1L)
                                     }
                                 }.exceptionOrNull() === rollback)
+                                val unfinished = runCatching {
+                                    db.transaction<Unit>(catalog) {
+                                        check(fetchAll("SELECT 1 FROM fixture_payload_owner WHERE id=:id FOR UPDATE",
+                                            mapOf("id" to owner)).isNotEmpty())
+                                        check(catalog.attach(key, owner))
+                                        leavePendingBridgeChild()
+                                    }
+                                }.exceptionOrNull()
+                                check(unfinished is IllegalStateException &&
+                                    unfinished.message == "Durable transaction has unfinished child jobs") {
+                                    "Unexpected payload bridge exit: $unfinished"
+                                }
                                 "VERIFIED"
                             }
                             "read-in-transaction" -> db.transaction {

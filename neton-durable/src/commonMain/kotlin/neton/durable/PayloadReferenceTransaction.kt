@@ -6,6 +6,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import neton.database.api.DbContext
 import neton.database.api.DbTransactionBridgeApi
+import neton.database.api.requireDurableOwnerExit
 import neton.database.api.transactionIdentity
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
@@ -45,7 +46,7 @@ internal class PayloadReferenceTransaction(private val db: DbContext, private va
                     }
                     currentCoroutineContext().ensureActive()
                     // A caught JOIN failure must win before any deferred reference writes run.
-                    db.requireDurableCommit()
+                    db.requireDurableOwnerExit()
                     if (proof.checks.isNotEmpty()) {
                         db.flushDurableWrites()
                         proof.checks.values.forEach { it() }

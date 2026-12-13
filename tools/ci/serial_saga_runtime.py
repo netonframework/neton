@@ -1661,6 +1661,12 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             expect(coordinator("SELECT is_called FROM doomed_flush_seen;"), "f")
             expect(counts(), "0|0|0|0|0")
             expect(traffic, Counter())
+            unfinished = call("enqueue-child", start_wire)
+            expect(coordinator("SELECT last_value,is_called FROM caught_effect_seen;"), "3|t")
+            expect(coordinator("SELECT is_called FROM doomed_flush_seen;"), "f")
+            expect(unfinished, (409, b"UNFINISHED_CHILD"))
+            expect(counts(), "0|0|0|0|0")
+            expect(traffic, Counter())
             coordinator("""
                 DROP TRIGGER caught_effect ON fixture_start_effect;
                 DROP TRIGGER doomed_flush ON fixture_start_effect;

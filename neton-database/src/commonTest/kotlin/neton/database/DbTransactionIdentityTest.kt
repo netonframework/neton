@@ -16,6 +16,7 @@ import neton.database.api.DbTransactionBridgeApi
 import neton.database.api.DbTransactionRunner
 import neton.database.api.Row
 import neton.database.api.markTransactionRollbackOnly
+import neton.database.api.requireDurableOwnerExit
 import neton.database.api.requireTransactionCommittable
 import neton.database.api.transactionIdentity
 import neton.database.api.verifyTransactionBeforeCommit
@@ -30,6 +31,24 @@ import kotlin.test.assertSame
 
 @OptIn(DbTransactionBridgeApi::class)
 class DbTransactionIdentityTest {
+    @Test
+    fun ownerExitRejectsPendingChildrenButAllowsJoinedWork() = runTest {
+        val runner = BridgeRunner()
+        val db: DbContext = dbWith(runner)
+        val failure = assertFailsWith<IllegalStateException> {
+            db.transaction {
+                CoroutineScope(currentCoroutineContext()).launch { kotlinx.coroutines.awaitCancellation() }
+                requireDurableOwnerExit()
+            }
+        }
+        assertEquals("Durable transaction has unfinished child jobs", failure.message)
+        assertEquals(1, runner.rollbacks)
+        db.transaction {
+            CoroutineScope(currentCoroutineContext()).launch {}.join()
+            requireDurableOwnerExit()
+        }
+    }
+
     @Test
     fun joinedChecksBelongToTheOuterTransactionAndNeverFollowTheSession() = runTest {
         val runner = BridgeRunner()

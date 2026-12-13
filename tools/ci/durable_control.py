@@ -880,6 +880,29 @@ def prepared_timer(binary):
         expect(sql("SELECT last_value,is_called FROM fixture_timer_bridge_stale_caught;"), "1|t")
         expect(state(), unchanged)
 
+        # Sequences distinguish a real schedule rolled back before deferred flush
+        # from early rejection or a rollback after running deferred triggers.
+        sql("""
+            CREATE SEQUENCE fixture_timer_inserted;
+            CREATE SEQUENCE fixture_timer_deferred;
+            CREATE FUNCTION fixture_timer_witness() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                PERFORM nextval(TG_ARGV[0]::regclass);
+                RETURN NULL;
+            END $$;
+            CREATE TRIGGER fixture_timer_inserted AFTER INSERT ON nd_timer
+                FOR EACH ROW WHEN (NEW.scope='fixture' AND NEW.slot='prepared-timer')
+                EXECUTE FUNCTION fixture_timer_witness('fixture_timer_inserted');
+            CREATE CONSTRAINT TRIGGER fixture_timer_deferred AFTER INSERT ON nd_timer
+                DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.scope='fixture' AND NEW.slot='prepared-timer')
+                EXECUTE FUNCTION fixture_timer_witness('fixture_timer_deferred');
+        """)
+        expect(mutation("unfinished-child", owner), (409, b"UNFINISHED_CHILD"))
+        expect(sql("SELECT last_value FROM fixture_timer_bridge_entered;"), "3")
+        expect(sql("SELECT last_value,is_called FROM fixture_timer_inserted;"), "1|t")
+        expect(sql("SELECT is_called FROM fixture_timer_deferred;"), "f")
+        expect(state(), unchanged)
+
         def committed(mode, previous):
             status, raw = mutation(mode, previous)
             expect(status, 200)
@@ -892,6 +915,14 @@ def prepared_timer(binary):
 
         scheduled = committed("commit", owner)
         expect(state(), f"1|{owner['incarnation']}|{scheduled['generation']}|1")
+        expect(sql("SELECT last_value FROM fixture_timer_inserted;"), "2")
+        expect(sql("SELECT last_value,is_called FROM fixture_timer_deferred;"), "1|t")
+        sql("""
+            DROP TRIGGER fixture_timer_inserted ON nd_timer;
+            DROP TRIGGER fixture_timer_deferred ON nd_timer;
+            DROP FUNCTION fixture_timer_witness();
+            DROP SEQUENCE fixture_timer_inserted,fixture_timer_deferred;
+        """)
         timer = """
             SELECT state,due_ms FROM nd_timer WHERE scope='fixture' AND slot='prepared-timer' AND generation=:'generation';
         """

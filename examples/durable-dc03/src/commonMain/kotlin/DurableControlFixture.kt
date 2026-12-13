@@ -90,7 +90,7 @@ internal fun durableControlFixture(args: Array<String>, port: Int, auth: String,
                     mode = probe.mode
                     val direct = mode in setOf("plain-recreate", "plain-schedule", "plain-cancel", "plain-retire")
                     require(direct || mode in setOf("commit", "cancel", "recreate", "retire", "rollback", "catch-stale",
-                        "unprepared", "escaped", "foreign", "child"))
+                        "unprepared", "escaped", "foreign", "child", "unfinished-child"))
                     val result = when (mode) {
                         "plain-recreate", "plain-schedule", "plain-cancel", "plain-retire" -> db.transaction {
                             when (mode) {
@@ -158,6 +158,7 @@ internal fun durableControlFixture(args: Array<String>, port: Int, auth: String,
                                 PreparedTimerReply(next, outer, joinedSession)
                             }
                             if (mode == "rollback") throw PreparedTimerRollback()
+                            if (mode == "unfinished-child") leavePendingBridgeChild()
                             joinedReply
                         }
                     }
@@ -171,6 +172,8 @@ internal fun durableControlFixture(args: Array<String>, port: Int, auth: String,
                     ctx.response.text("ROLLBACK")
                 } catch (failure: Exception) {
                     val reason = when {
+                        mode == "unfinished-child" && failure is IllegalStateException &&
+                            failure.message == "Durable transaction has unfinished child jobs" -> "UNFINISHED_CHILD"
                         failure is IllegalStateException && failure.message?.startsWith("Timer owner writes require") == true -> "BAD_SCOPE"
                         caughtStale && (failure is TimerOwnerChanged || failure is IllegalStateException) -> "ROLLBACK_ONLY"
                         failure is IllegalStateException && mode in setOf("unprepared", "escaped", "foreign", "child") -> "BAD_SCOPE"

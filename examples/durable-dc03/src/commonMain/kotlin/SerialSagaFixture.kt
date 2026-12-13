@@ -194,7 +194,7 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
         }
         routing {
             get("/ready") { it.response.text(role) }
-            val routes = if (saga != null) listOf("enqueue", "enqueue-rollback", "enqueue-caught", "enqueue-invalid",
+            val routes = if (saga != null) listOf("enqueue", "enqueue-rollback", "enqueue-caught", "enqueue-invalid", "enqueue-child",
                 "start", "start-status", "status", "tick", "result", "cancel", "cancel-status", "recover", "recover-status", "archive", "archive-status")
             else listOf("dispatch", "query")
             val cutoverRoutes = if (migration != null) listOf("move-prepare", "move-next", "move-reserve", "move-reservation", "move-freeze",
@@ -243,7 +243,7 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
                     return@post ctx.response.text(reply ?: "FENCED", "application/json")
                 }
                 val reply = try { when (operation) {
-                    "enqueue", "enqueue-rollback", "enqueue-caught", "enqueue-invalid" -> {
+                    "enqueue", "enqueue-rollback", "enqueue-caught", "enqueue-invalid", "enqueue-child" -> {
                         val runtime = checkNotNull(saga)
                         val start = json.decodeFromString<SerialStart>(raw)
                         suspend fun enqueue() = runtime.enqueueStart("checkout", start.key, start.version, start.input)
@@ -271,6 +271,7 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
                                 execute("INSERT INTO fixture_start_effect VALUES (CAST(:id AS uuid))", args)
                             }
                             when (operation) {
+                                "enqueue-child" -> leavePendingBridgeChild()
                                 "enqueue-rollback" -> throw SagaStartConflict()
                                 "enqueue-caught" -> try {
                                     runtime.enqueueStart("checkout", start.key, start.version, JsonPrimitive("changed"))
@@ -463,6 +464,11 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
                 } catch (_: SagaStartConflict) {
                     ctx.response.status = HttpStatus.CONFLICT
                     return@post ctx.response.text("CONFLICT")
+                } catch (failure: IllegalStateException) {
+                    if (operation != "enqueue-child" || failure.message != "Durable transaction has unfinished child jobs")
+                        throw failure
+                    ctx.response.status = HttpStatus.CONFLICT
+                    return@post ctx.response.text("UNFINISHED_CHILD")
                 } catch (_: IllegalArgumentException) {
                     ctx.response.status = HttpStatus.BAD_REQUEST
                     return@post ctx.response.text("INVALID")
@@ -476,5 +482,12 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
             worker?.cancelAndJoin()
             client.close()
         }
+    }
+}
+
+// The child is already suspended when the owner returns. Only rollback should cancel it.
+internal suspend fun leavePendingBridgeChild() {
+    CoroutineScope(kotlinx.coroutines.currentCoroutineContext()).launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+        kotlinx.coroutines.awaitCancellation()
     }
 }
