@@ -661,13 +661,17 @@ internal class HttpSaga(private val db: DbContext, private val role: String, pri
                 is CompensationClaim.Unavailable -> lease.name
                 is CompensationClaim.Acquired -> {
                     val (receipt, resultWire) = sendClaimed(lease, raw, msg)
-                    val result = compensation.finish(lease, receipt != null, {
+                    val recordHandoff: suspend DbContext.() -> Unit = {
                         check(execute("UPDATE saga_queue SET receipt=:receipt WHERE message_id=:id AND receipt IS NULL",
                             key + ("receipt" to checkNotNull(receipt).receiptId)) == 1L)
-                        if (resultWire != null) {
-                            inbox.applyInTransaction(resultWire.identity, resultWire.expiry) { applyMessage(resultWire) }
+                    }
+                    val result = if (resultWire != null) {
+                        checkNotNull(receipt)
+                        compensation.finishWithDelivery(lease, inbox, resultWire.identity, resultWire.expiry, recordHandoff) {
+                            applyMessage(resultWire)
                         }
-                    }, onAttention, if (scheduled || auto) backoff.delayMillis(lease.generation) else 0)
+                    } else compensation.finish(lease, receipt != null, recordHandoff, onAttention,
+                        if (scheduled || auto) backoff.delayMillis(lease.generation) else 0)
                     if (result == CompensationFinish.RETRY_READY) "UNKNOWN" else result.name
                 }
             }

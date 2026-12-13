@@ -34,6 +34,10 @@ class InboxTransactionPostgresTest {
         val inbox = CommittedDelivery(db)
         val read = CommittedDelivery(observer)
         val id = identity("committed")
+        val scope = InboxScope(id.namespace, id.tenant, id.source, id.target)
+        db.transaction {
+            assertFailsWith<IllegalStateException> { inbox.applyInTransaction(id, deadline) { fail("unprepared") } }
+        }
         val before = observer.applies()
         var escaped: CoroutineContext? = null
         assertFailsWith<IllegalStateException> { inbox.applyInTransaction(id, deadline) { fail("not enlisted") } }
@@ -46,7 +50,7 @@ class InboxTransactionPostgresTest {
             val release = CompletableDeferred<Unit>()
             val outer = async {
                 assertFailsWith<Rollback> {
-                    db.transaction {
+                    db.transaction(inbox, scope) {
                         assertFailsWith<IllegalStateException> { inbox.receive(id, deadline) { fail("nested ACK") } }
                         transaction {
                             val owner = currentCoroutineContext()[Job]

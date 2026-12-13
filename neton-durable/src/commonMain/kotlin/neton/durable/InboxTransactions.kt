@@ -40,10 +40,7 @@ class EnlistedCommittedDelivery internal constructor(internal val delivery: Comm
 }
 
 internal suspend fun DbContext.atCommittedInboxExit(scope: InboxScope, verify: suspend () -> Unit) {
-    // The legacy caller-owned transaction has no Inbox exit hook.
-    if (currentCoroutineContext()[InboxTransaction] != null) {
-        inboxOwner(scope, InboxProfile.COMMITTED).checks.add(verify)
-    }
+    inboxOwner(scope, InboxProfile.COMMITTED).checks.add(verify)
 }
 
 /** Prepare admission before business locks. Only an identical nested enlistment may JOIN. */
@@ -153,21 +150,22 @@ internal suspend fun <R> DbContext.inboxTransaction(
     }
 }
 
-/** The existing receipt-free synchronous entry may join; the caller still owns commit and rollback. */
-@OptIn(DbTransactionBridgeApi::class)
+/** Never acquire a migration gate after the caller has taken business locks. */
 internal suspend fun DbContext.joinCommittedInbox(scope: InboxScope, delivery: CommittedDelivery,
     block: suspend DbContext.() -> Unit) {
-    val context = currentCoroutineContext()
-    context.ensureActive()
-    if (context[InboxTransaction] != null) {
-        val prepared = inboxOwner(scope, InboxProfile.COMMITTED).committed
-        check(prepared == null || prepared.delivery === delivery) { "Different committed delivery writer" }
-        return joinedMutation(block)
+    val prepared = inboxOwner(scope, InboxProfile.COMMITTED).committed
+    check(prepared?.delivery === delivery) { "Different committed delivery writer" }
+    val expired = joinedMutation {
+        try {
+            block()
+            null
+        } catch (failure: DeliveryExpired) {
+            // Admission removes a late insert. A failed business effect has
+            // already marked the owning transaction rollback-only.
+            failure
+        }
     }
-    checkNotNull(transactionIdentity()) { "applyInTransaction requires a caller transaction" }
-    // Do not replace the caller's Job: other prepared participants can be bound to it.
-    inboxAdmission(scope, InboxProfile.COMMITTED)
-    block()
+    if (expired != null) throw expired
 }
 
 /** Bind an enqueue to the exact terminal sink, not merely any active transaction from this database. */

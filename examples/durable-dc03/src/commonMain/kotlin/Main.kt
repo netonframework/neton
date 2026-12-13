@@ -953,7 +953,7 @@ fun main(args: Array<String>) {
                     }
                 }
                 if (role == "receiver" && async == null) for (operation in listOf("receive", "lookup", "nested",
-                    "nested-ack", "nested-expiry", "caught-effect", "caught-receipt", "no-transaction", "foreign-transaction", "different-session")) post("/$operation") { ctx ->
+                    "nested-ack", "nested-expiry", "caught-effect", "caught-receipt", "no-transaction", "unprepared", "foreign-transaction", "different-session")) post("/$operation") { ctx ->
                     if (ctx.request.headers["Authorization"] != auth) {
                         ctx.response.status = HttpStatus.UNAUTHORIZED
                         ctx.response.text("unauthorized")
@@ -961,10 +961,11 @@ fun main(args: Array<String>) {
                         val msg = Json.decodeFromString<Credit>(ctx.request.text())
                         validateCredit(db, msg, env("TARGET"), receiptTenant ?: "local")
                         val delivery = CommittedDelivery(db)
+                        val scope = with(msg.identity) { InboxScope(namespace, tenant, source, target) }
                         val receipt = when (operation) {
                             "lookup" -> delivery.lookup(msg.identity, msg.expiresAt)
                             "caught-effect", "caught-receipt" -> {
-                                db.transaction {
+                                db.transaction(delivery, scope) {
                                     try {
                                         transaction {
                                             delivery.applyInTransaction(msg.identity, msg.expiresAt) {
@@ -982,7 +983,7 @@ fun main(args: Array<String>) {
                                 }
                                 error("Joined effect failure escaped rollback")
                             }
-                            "nested" -> db.transaction {
+                            "nested" -> db.transaction(delivery, scope) {
                                 transaction {
                                     delivery.applyInTransaction(msg.identity, msg.expiresAt) {
                                         applyCredit(msg, receiptTenant)
@@ -998,7 +999,7 @@ fun main(args: Array<String>) {
                                 wrongTransaction { delivery.receive(msg.identity, msg.expiresAt) { applyCredit(msg, receiptTenant) } }
                             }
                             "nested-expiry" -> {
-                                db.transaction {
+                                db.transaction(delivery, scope) {
                                     try {
                                         delivery.applyInTransaction(msg.identity, msg.expiresAt) { applyCredit(msg, receiptTenant) }
                                         error("Joined inbox unexpectedly admitted an expired message")
@@ -1020,6 +1021,15 @@ fun main(args: Array<String>) {
                                     }
                                 }
                                 error("applyInTransaction accepted a different database session")
+                            }
+                            "unprepared" -> {
+                                db.transaction {
+                                    fetchAll("SELECT id FROM receipt_gate WHERE id=1 FOR UPDATE")
+                                    wrongTransaction {
+                                        delivery.applyInTransaction(msg.identity, msg.expiresAt) { applyCredit(msg, receiptTenant) }
+                                    }
+                                }
+                                error("applyInTransaction accepted an unprepared caller")
                             }
                             "no-transaction" -> {
                                 wrongTransaction { delivery.applyInTransaction(msg.identity, msg.expiresAt) { applyCredit(msg, receiptTenant) } }
@@ -1097,7 +1107,7 @@ private suspend fun <T> wrongTransaction(call: suspend () -> T): T = try {
     call()
 } catch (error: IllegalStateException) {
     if (error.message != "A receipt cannot escape an uncommitted outer transaction" &&
-        error.message != "applyInTransaction requires a caller transaction" &&
+        error.message != "Inbox requires its exact owner transaction, scope and coroutine" &&
         error.message != "Cannot use another database resource inside an active transaction") throw error
     throw WrongTransaction()
 }

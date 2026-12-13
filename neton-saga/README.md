@@ -257,6 +257,21 @@ command. A top-level claim consumes one persisted attempt and returns a generati
 Send outside the database transaction with the original wire identity. Only the
 current, unexpired generation may record a matching receipt or an uncertain delivery.
 
+When reconciliation also returns a validated result message, use
+`finishWithDelivery` instead of opening an Inbox inside a `finish` callback.
+It prepares the result's Inbox gate before acquiring the compensation row,
+then commits the handoff, deduplicated local effect and lease settlement together.
+Outside compensation, use `db.transaction(delivery, scope) { staged -> ... }`
+and `staged.apply(id, expiresAt, effect)`. Direct `applyInTransaction` calls
+require that same prepared delivery, scope and owning coroutine; an ordinary
+`db.transaction { ... }` no longer suffices. Neither staged operation returns
+a committed acknowledgement.
+
+If the admission or lease lock times out before settlement, renewal returns
+`false` and finish returns `FENCED`. Stop using that claim. This does not
+prove that the remote effect failed or authorize resending the command.
+Errors in the business callback or at commit are not translated into lock loss.
+
 An expired generation is never resurrected. Exhausting the attempt limit atomically
 records `NEEDS_ATTENTION` and an audit row; the application can update the workflow
 checkpoint in that transaction. Keep the pending command and its identity for

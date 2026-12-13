@@ -1,9 +1,15 @@
 package neton.saga
 
 import kotlinx.serialization.Serializable
+import neton.core.annotations.InternalNetonApi
+import neton.database.adapter.sqlx.isPostgresLockUnavailable
 import neton.database.api.DbContext
 import neton.database.sql.PostgresDialect
 import neton.durable.CommandEvidenceUnavailable
+import neton.durable.CommittedDelivery
+import neton.durable.DeliveryIdentity
+import neton.durable.InboxScope
+import neton.durable.transaction
 
 sealed interface CompensationClaim {
     class Acquired internal constructor(val id: String, val generation: Int) : CompensationClaim
@@ -82,9 +88,7 @@ class CompensationStore(private val db: DbContext) {
         check(!db.inTransaction())
         return try { db.transaction {
             limitSerialSagaWaits(lockMillis = 3_000, statementMillis = 8_000)
-            // An admission scan cannot miss a concurrently extended lease.
-            admission()
-            val row = lock(claim.id)
+            val row = lockForSettlement(claim.id, renewing = true)
             if (row.retired || draining(claim.id) || row.state != "LEASED" || row.generation != claim.generation) return@transaction false
             val cutoff = fetchAll("""
                 UPDATE ns_compensation SET lease_until=GREATEST(lease_until,clock_timestamp()+CAST(:ms AS bigint)*interval '1 millisecond')
@@ -181,13 +185,42 @@ class CompensationStore(private val db: DbContext) {
         onHandoff: suspend DbContext.() -> Unit,
         onAttention: suspend DbContext.() -> Unit,
         retryDelayMillis: Int = 0,
+    ): CompensationFinish = settle(claim, confirmed, onHandoff, onAttention, retryDelayMillis) { work ->
+        db.transaction { work() }
+    }
+
+    /** Prepare the synchronous result Inbox before locking the compensation or any business rows. */
+    suspend fun finishWithDelivery(
+        claim: CompensationClaim.Acquired,
+        delivery: CommittedDelivery,
+        id: DeliveryIdentity,
+        expiresAt: Long,
+        onHandoff: suspend DbContext.() -> Unit,
+        effect: suspend DbContext.() -> Unit,
+    ): CompensationFinish {
+        val scope = InboxScope(id.namespace, id.tenant, id.source, id.target)
+        return settle(claim, true, {
+            onHandoff()
+            delivery.applyInTransaction(id, expiresAt, effect)
+        }, {}, 0) { work ->
+            db.transaction(delivery, scope) { work() }
+        }
+    }
+
+    private suspend fun settle(
+        claim: CompensationClaim.Acquired,
+        confirmed: Boolean,
+        onHandoff: suspend DbContext.() -> Unit,
+        onAttention: suspend DbContext.() -> Unit,
+        retryDelayMillis: Int,
+        transaction: suspend (suspend DbContext.() -> CompensationFinish) -> CompensationFinish,
     ): CompensationFinish {
         require(retryDelayMillis >= 0)
         check(!db.inTransaction())
-        return try { db.transaction {
+        return try { transaction {
             limitSerialSagaWaits(lockMillis = 3_000, statementMillis = 8_000)
             val id = claim.id
-            val row = lock(id)
+            val row = lockForSettlement(id, renewing = false)
             if (row.retired || row.state != "LEASED" || row.generation != claim.generation || !unexpired(id) || drainExpired(id)) {
                 return@transaction CompensationFinish.FENCED
             }
@@ -481,6 +514,17 @@ class CompensationStore(private val db: DbContext) {
         fetchAll("SELECT capacity FROM ns_compensation_admission WHERE singleton FOR UPDATE").single().int("capacity")
 
     private suspend fun DbContext.lock(id: String): Row = checkNotNull(lockOrNull(id))
+
+    // No permission to settle without the lease lock. Never translate a
+    // business callback or a commit failure into a fenced response.
+    @OptIn(InternalNetonApi::class)
+    private suspend fun DbContext.lockForSettlement(id: String, renewing: Boolean): Row = try {
+        if (renewing) admission()
+        lock(id)
+    } catch (failure: Exception) {
+        if (failure.isPostgresLockUnavailable()) throw FinishFenced()
+        throw failure
+    }
 
     private suspend fun DbContext.lockOrNull(id: String): Row? =
         fetchAll("""

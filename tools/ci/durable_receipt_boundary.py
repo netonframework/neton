@@ -145,6 +145,8 @@ def run(binary):
             print(f"DC-54 Inbox {phase} PASS: replaced, removed and changed receipts abort standalone and caught JOIN")
         sql("DROP TRIGGER witness_outer ON receipt_outbox;")
         expect(call("/nested-ack", wire), (409, b"WRONG_TRANSACTION"))
+        expect(call("/unprepared", wire), (409, b"WRONG_TRANSACTION"))
+        untouched()
         expect(call("/no-transaction", wire), (409, b"WRONG_TRANSACTION"))
         expect(call("/foreign-transaction", wire), (409, b"WRONG_TRANSACTION"))
         expect(call("/different-session", wire), (409, b"WRONG_TRANSACTION"))

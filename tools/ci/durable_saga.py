@@ -14,7 +14,7 @@ from pathlib import Path
 from durable_dc03 import _hold_fixture_lock, database, expect, hold_table, request, start
 
 
-def run(binary, scenario):
+def run(binary, scenario, *, short_lease=False):
     with ExitStack() as stack:
         roles = ("coordinator", "stock", "payment")
         token = secrets.token_hex(32)
@@ -514,7 +514,26 @@ def run(binary, scenario):
             expect(queried.get(cid), None)
             # Force the persisted due date; no dependency on a sleep or scheduler speed.
             coordinator_sql("UPDATE ns_compensation SET next_attempt_at=clock_timestamp()-interval '1 second' WHERE id=:'id';", id=cid)
+            coordinator_sql("""
+                CREATE SEQUENCE prepared_handoff;
+                CREATE FUNCTION require_prepared_handoff() RETURNS trigger LANGUAGE plpgsql AS $$
+                DECLARE gate bigint := hashtextextended(jsonb_build_array(
+                    'neton-inbox-v1','checkout','local','stock','coordinator')::text,0);
+                BEGIN
+                    IF NOT EXISTS (SELECT FROM pg_locks WHERE pid=pg_backend_pid() AND locktype='advisory'
+                        AND granted AND mode='ShareLock' AND objsubid=1
+                        AND classid::bigint=((gate >> 32) & 4294967295)
+                        AND objid::bigint=(gate & 4294967295)) THEN
+                        RAISE EXCEPTION 'missing result Inbox gate before handoff';
+                    END IF;
+                    PERFORM nextval('prepared_handoff');
+                    RETURN NEW;
+                END $$;
+                CREATE TRIGGER require_prepared_handoff BEFORE UPDATE OF receipt ON saga_queue
+                    FOR EACH ROW WHEN (NEW.message_id=:'cid') EXECUTE FUNCTION require_prepared_handoff();
+            """, cid=cid)
             dispatch("coordinator", "release:command")
+            expect(coordinator_sql("SELECT last_value,is_called FROM prepared_handoff;"), "1|t")
             expect(len(seen[cid]), 1)
             expect(queried[cid][0][0], 200)
             expect(coordinator_sql("SELECT state,version FROM saga_state WHERE id=:'id';", id=saga), "COMPENSATED|3")
@@ -724,7 +743,9 @@ def run(binary, scenario):
                     expect(state(), "COMPENSATED|3")
                     expect(stored_receipt("coordinator", "release:command"), "")
 
-                    coordinator_sql("UPDATE ns_compensation SET lease_until=clock_timestamp()+interval '4 seconds';")
+                    # Exercise both expiry before the 3s lock cap and failure to acquire the lock.
+                    coordinator_sql("UPDATE ns_compensation SET lease_until=clock_timestamp()+CAST(:'ttl' AS interval);",
+                                    ttl="2 seconds" if short_lease else "4 seconds")
                     with hold_table(coordinator_sql, "ns_compensation") as blocked:
                         renewal = pool.submit(request, port, "/saga/renew", command, token)
                         blocked(1)  # The old worker must have acquired its in-memory claim.
@@ -737,6 +758,9 @@ def run(binary, scenario):
                             if time.monotonic() >= deadline:
                                 raise AssertionError("database lease did not expire behind the lock")
                             time.sleep(.02)
+                        if short_lease:
+                            expect(renewal.done(), False)
+                            expect(pending.done(), False)
                     expect(renewal.result(), (200, b"FENCED"))
                     expect(pending.result(), (200, b"FENCED"))
                 finally:
@@ -857,6 +881,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("binary", type=Path)
     binary = parser.parse_args().binary.resolve(strict=True)
+    run(binary, "deadline-race", short_lease=True)
     for scenario in ("forward-loss", "replay", "exhaustion", "takeover", "expired", "deadline-race", "finish-expiry",
                      "recovery", "schedule", "transfer", "migration", "drain-finish-expiry",
                      "renew-write", "handoff-write", "retry-write", "attention-write", "drain-write"):
