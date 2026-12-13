@@ -19,7 +19,7 @@ from durable_payload_external_closure import Minio
 from saga_forward_cutover import kill, unread_post
 
 
-def run(binary, grouped_outbox=None, *, mixed=False, grouped_pool=None, onward=None):
+def run(binary, grouped_outbox=None, *, mixed=False, grouped_pool=None, onward=None, reclaim_middle=False):
     if grouped_pool is not None and grouped_outbox is None:
         raise ValueError("the pool contract requires a grouped Outbox")
     with ExitStack() as stack:
@@ -445,6 +445,7 @@ def run(binary, grouped_outbox=None, *, mixed=False, grouped_pool=None, onward=N
             from serial_saga_runtime import run as serial_saga
 
             verify_collection = None
+            reclaimed = {}
 
             def prepare_next():
                 from frozen_payload_successor import prepare
@@ -463,6 +464,18 @@ def run(binary, grouped_outbox=None, *, mixed=False, grouped_pool=None, onward=N
                 expect(ok("frozen-versions/cleanup"), "1")
                 expect(target.call("exists", orphan), "missing")
                 expect(dest("SELECT count(*) FROM fixture_installed_payload_owner;"), str(count))
+                if reclaim_middle:
+                    entry, _, _, _, binding = copied[-1]
+                    key = binding["bindings"][0]["objectKey"]
+                    batch = entry["batch"]["id"]
+                    req = dict(batch=batch, slot="body", token=str(uuid.uuid4()),
+                               owner=entry["targetOwner"], expectedGroup=expected_group)
+                    dest("UPDATE nd_payload SET upload_until=now(),retain_until=now() WHERE object_key=:'key';", key=key)
+                    expect(command("collect", req), refused)
+                    expect(command("detach", req), (200, b"DETACHED"))
+                    expect(command("collect", req), (200, b"COLLECTED"))
+                    expect(target.call("exists", key), "missing")
+                    reclaimed[key] = batch
 
                 def drain(channel):
                     key = copied[0][-1]["bindings"][0]["objectKey"]
@@ -484,7 +497,7 @@ def run(binary, grouped_outbox=None, *, mixed=False, grouped_pool=None, onward=N
                     nonlocal verify_collection
                     resource, url, bind, verify_collection = prepare(
                         stack, binary, work, auth, target_uri, dest, target, target_endpoint,
-                        previous, proof, next_peer, peer_url, pool_url, next_pool, drain)
+                        previous, proof, next_peer, peer_url, pool_url, next_pool, drain, reclaimed)
                     return resource, url, bind
                 return onward(previous, json.loads(raw), forward)
 
@@ -500,9 +513,10 @@ def run(binary, grouped_outbox=None, *, mixed=False, grouped_pool=None, onward=N
                     req = dict(batch=entry["batch"]["id"], slot="body", token=str(uuid.uuid4()),
                                owner=entry["targetOwner"], expectedGroup=expected_group)
                     expect(command("lookup", req), (200, b"UNKNOWN"))
-                    expect(target.call("exists", receipt["bindings"][0]["objectKey"]), "present")
+                    key = receipt["bindings"][0]["objectKey"]
+                    expect(target.call("exists", key), "missing" if key in reclaimed else "present")
                 expect(len(target_wire), before_old_reads)
-                expect(dest("SELECT count(*) FROM fixture_installed_payload_owner;"), str(count))
+                expect(dest("SELECT count(*) FROM fixture_installed_payload_owner;"), str(count - len(reclaimed)))
                 expect(dest("SELECT count(*) FROM nd_frozen_payload_successor;"), "1")
                 archive = work / "middle.pgdump"
                 archive_target(target_uri, dest, archive, profile="payload")

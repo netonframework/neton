@@ -75,3 +75,20 @@ External entries still use the original provider version, never that reader
 or the latest key. The ordinary batch and owner transaction bind both entry
 kinds to the same manifest. A lost reply uses the original batch receipt,
 without reading or staging another object.
+
+## Moving a Grouped Target Again
+
+Install V073 and V074 on the intermediate database before preparing a
+successor. Keep the inbound activation, batch bindings and group receipts.
+Use `prepareSuccessor` with the completed group and the original activation,
+then drain the tenant and fence its old storage credentials before publication.
+Resume an interrupted operation with that same plan and activation, not a
+fresh reservation. The new inventory is over the managed copies, not the
+original provider versions.
+
+V074 permits omission only for a matching final `DELETED` tombstone with
+settled upload, original digest and bound owner, no pending handoff, integrity
+fault, remaining reference or active reader. Retain these rows for lineage;
+neither a missing key nor a detached owner proves collection. The original
+batch remains auditable on the intermediate database and is not copied as a
+live batch. V066 still requires at least one eligible live entry.

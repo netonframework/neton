@@ -26,6 +26,7 @@ test -x "$binary"
     python3 -B -u tools/ci/durable_result_pool_group.py "$binary" --mixed
     python3 -B -u tools/ci/durable_result_pool_group.py "$binary" --mixed-continuations
     python3 -B -u tools/ci/durable_result_pool_group.py "$binary" --regroup-mixed
+    python3 -B -u tools/ci/durable_result_pool_group.py "$binary" --reclaim-middle
 } 2>&1 | tee "$log"
 
 grep -Fq 'DC-27 payload subset PASS:' "$log"
@@ -69,6 +70,7 @@ grep -Fq 'DC-51 frozen owner PASS:' "$log"
 grep -Fq 'DC-18/DC-51 full reservation group PASS:' "$log"
 grep -Fq 'DC-41/DC-51 payload successor PASS:' "$log"
 grep -Fq 'DC-33/DC-51 successor GC PASS:' "$log"
+grep -Fq 'DC-33/DC-41 finalized lineage PASS:' "$log"
 grep -Fq 'DC-21/DC-38 direct restore PASS:' "$log"
 grep -Fq 'DC-39/DC-41 joint Saga PASS:' "$log"
 grep -Fq 'DC-49 serial Saga maintenance PASS:' "$log"

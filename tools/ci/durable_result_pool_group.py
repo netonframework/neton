@@ -314,7 +314,9 @@ def prepare_outbox(stack, binary, auth, deadline, migration, *, prior=None, cont
 
 
 def run(binary, *, mixed=False, successor=False, regroup=False, regroup_continuations=False, mixed_continuations=False,
-        regroup_mixed=False):
+        regroup_mixed=False, reclaim_middle=False):
+    if reclaim_middle:
+        regroup_mixed = True
     if regroup_mixed:
         mixed = regroup_continuations = True
     if mixed_continuations:
@@ -756,7 +758,7 @@ def run(binary, *, mixed=False, successor=False, regroup=False, regroup_continua
             from durable_frozen_version_copy import run as frozen_versions
             frozen_versions(binary, grouped_outbox=(peer, f"http://127.0.0.1:{peer_port}", auth, prepare),
                             mixed=True, grouped_pool=(member, retirement_origin),
-                            onward=prepare_successor if regroup_mixed else None)
+                            onward=prepare_successor if regroup_mixed else None, reclaim_middle=reclaim_middle)
         else:
             retire_peer, lookup_peer, open_peer, pool_dependency = prepare()
             retire_peer()
@@ -854,6 +856,7 @@ if __name__ == "__main__":
     parser.add_argument("--mixed", action="store_true")
     parser.add_argument("--mixed-continuations", action="store_true")
     parser.add_argument("--regroup-mixed", action="store_true")
+    parser.add_argument("--reclaim-middle", action="store_true")
     parser.add_argument("--successor", action="store_true")
     parser.add_argument("--regroup", action="store_true")
     parser.add_argument("--regroup-continuations", action="store_true",
@@ -861,4 +864,4 @@ if __name__ == "__main__":
     args = parser.parse_args()
     run(args.binary.resolve(strict=True), mixed=args.mixed, successor=args.successor or args.regroup,
         regroup=args.regroup, regroup_continuations=args.regroup_continuations, mixed_continuations=args.mixed_continuations,
-        regroup_mixed=args.regroup_mixed)
+        regroup_mixed=args.regroup_mixed, reclaim_middle=args.reclaim_middle)

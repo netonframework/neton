@@ -14,7 +14,7 @@ from saga_forward_cutover import kill, unread_post
 
 
 def prepare(stack, binary, work, auth, middle_uri, middle, middle_store, middle_endpoint,
-            previous, proof, next_peer, next_peer_origin, pool_origin, next_pool, drain):
+            previous, proof, next_peer, next_peer_origin, pool_origin, next_pool, drain, reclaimed):
     tenant = "migration-target"
     bucket = "neton-payload-proof"
     receipt = previous["receiptId"]
@@ -43,7 +43,14 @@ def prepare(stack, binary, work, auth, middle_uri, middle, middle_store, middle_
         key, owner, digest, batch_id = row.split("|")
         facts[key] = (owner, digest)
         original_batches[key] = batch_id
-    expect(len(facts), previous["manifestVersion"])
+    expect(len(facts) + len(reclaimed), previous["manifestVersion"])
+    for key, batch in reclaimed.items():
+        expect(middle("""
+            SELECT b.batch_id FROM nd_migration_batch_payload b JOIN nd_payload p USING(tenant,object_key)
+            JOIN nd_migration_activation a USING(resource_id,migration_id)
+            WHERE a.receipt_id=:'receipt' AND b.object_key=:'key' AND p.cleanup_final AND p.state='DELETED'
+              AND p.migration_bound_owner=b.target_owner AND p.digest=b.digest;
+        """, key=key, receipt=receipt), batch)
     keys = middle("""
         SELECT object_key FROM nd_payload WHERE tenant=:'tenant' AND NOT cleanup_final ORDER BY object_key;
     """, tenant=tenant).splitlines()
@@ -54,6 +61,7 @@ def prepare(stack, binary, work, auth, middle_uri, middle, middle_store, middle_
     version_delete, = migrations.glob("V061__*.sql")
     middle(version_delete.read_text())
     middle((migrations / "V073__frozen_payload_successor.sql").read_text())
+    middle((migrations / "V074__frozen_payload_finalized_lineage.sql").read_text())
     third_uri, third = stack.enter_context(database("migration"))
     third((ROOT / "examples/durable-dc03/sql/payload.sql").read_text())
     for number in (27, 31, 38, 40, 41, 42, 43, 51, 52, 53, 54, 58, 60, 62, 63, 64, 66, 67):
@@ -158,6 +166,18 @@ def prepare(stack, binary, work, auth, middle_uri, middle, middle_store, middle_
     isolated = True
     proc, port = boot()
     published = json.loads(ok("publish", source))
+    middle("""
+        CREATE TEMP TABLE lineage_probe(resource_id text, document jsonb);
+        CREATE TRIGGER verify_binding BEFORE INSERT ON lineage_probe
+            FOR EACH ROW EXECUTE FUNCTION nd_check_frozen_payload_lineage();
+        DO $$ BEGIN
+            INSERT INTO lineage_probe SELECT resource_id,document #- '{entries,0}'
+                FROM nd_frozen_version_inventory WHERE resource_id LIKE 'payload-next:%';
+            RAISE EXCEPTION 'accepted missing live predecessor';
+        EXCEPTION WHEN check_violation THEN
+            IF SQLERRM <> 'Frozen successor lost an activated payload binding' THEN RAISE; END IF;
+        END $$;
+    """)
     expect(published["isolationEvidenceId"], "revoked-middle-writer")
     expect(json.loads(ok("target-pin", target)), published)
     inventory = published["inventory"]["inventoryDigest"]
@@ -266,6 +286,12 @@ def prepare(stack, binary, work, auth, middle_uri, middle, middle_store, middle_
         expect(third(audit), saved)
         expect(third("SELECT count(*) FROM fixture_installed_payload_owner;"), "0")
         expect(third("SELECT count(*) FROM nd_payload_ref;"), "0")
+        for key, batch in reclaimed.items():
+            expect(middle_store.call("exists", key), "missing")
+            expect(third("SELECT count(*) FROM nd_migration_batch WHERE batch_id=:'id';", id=batch), "0")
+            expect(middle("SELECT batch_id FROM nd_migration_batch_payload WHERE object_key=:'key';", key=key), batch)
+        if reclaimed:
+            print("DC-33/DC-41 finalized lineage PASS: original audit retained, no resurrection or live omission")
         print("DC-33/DC-51 successor GC PASS: leased reads fenced, only third copies deleted, audit survives restart")
 
     return member, f"http://127.0.0.1:{origin}", bind, verify_collection
