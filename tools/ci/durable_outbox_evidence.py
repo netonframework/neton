@@ -374,6 +374,22 @@ def run_case(binary, manual_first):
         expect(len(fingerprint), 64)
         mode = "normal"
         if manual_first:
+            original = send_sql("SELECT delivery_state,attempts,replay_limit,evidence_conflict FROM nd_outbox;")
+            send_sql("""
+                CREATE FUNCTION replace_reason() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN NEW.reason_code='WRONG_REASON'; RETURN NEW; END $$;
+                CREATE TRIGGER replace_reason BEFORE INSERT ON nd_outbox_recovery_audit
+                    FOR EACH ROW EXECUTE FUNCTION replace_reason();
+            """)
+            expect(request(sender, "/outbox/recover", command, token), (503, b"UNKNOWN"))
+            expect(request(sender, "/outbox/recover-status", command, token), (404, b"UNKNOWN"))
+            expect(send_sql("SELECT delivery_state,attempts,replay_limit,evidence_conflict FROM nd_outbox;"), original)
+            expect(send_sql("""
+                SELECT (SELECT count(*) FROM nd_management_command),
+                       (SELECT count(*) FROM nd_management_audit),
+                       (SELECT count(*) FROM nd_outbox_recovery_audit);
+            """), "0|0|0")
+            send_sql("DROP TRIGGER replace_reason ON nd_outbox_recovery_audit; DROP FUNCTION replace_reason();")
             admin, admin_port = start(stack, binary, "outbox", send_uri, token, outbox_drain=True,
                                       outbox_binding=binding)
             mode = "hold"

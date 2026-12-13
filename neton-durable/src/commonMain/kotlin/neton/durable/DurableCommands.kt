@@ -3,6 +3,7 @@ package neton.durable
 import kotlinx.serialization.Serializable
 import neton.core.annotations.InternalNetonApi
 import neton.database.adapter.sqlx.isPostgresLockUnavailable
+import neton.database.adapter.sqlx.isPostgresManagementEvidenceRejected
 import neton.database.api.DbContext
 import neton.database.sql.PostgresDialect
 
@@ -42,17 +43,24 @@ class DurableCommands(private val db: DbContext, private val scope: String) {
         }
     }
 
+    @OptIn(InternalNetonApi::class)
     internal suspend fun executeGuarded(actor: String, commandId: String, digest: String, authorize: suspend () -> Boolean,
-        fence: suspend DbContext.() -> Unit, verifyReplay: suspend DbContext.(CommandReceipt) -> Unit = {},
+        fence: suspend DbContext.() -> Unit, verifyEvidence: suspend DbContext.(CommandReceipt) -> Unit = {},
         decide: suspend DbContext.(String) -> CommandDecision): CommandReceipt {
         val key = preflight(actor, commandId, digest, authorize)
         return deliverAuthorized(authorize) {
-            durableStorageBoundary { commit(key, digest, authorize, fence, verifyReplay, decide) }
+            // The completeness guards can also reject a deferred check at commit.
+            try {
+                durableStorageBoundary { commit(key, digest, authorize, fence, verifyEvidence, decide) }
+            } catch (failure: Exception) {
+                if (failure.isPostgresManagementEvidenceRejected()) throw CommandEvidenceUnavailable()
+                throw failure
+            }
         }
     }
 
     private suspend fun commit(key: Map<String, String>, digest: String, authorize: suspend () -> Boolean, fence: suspend DbContext.() -> Unit,
-        verifyReplay: suspend DbContext.(CommandReceipt) -> Unit,
+        verifyEvidence: suspend DbContext.(CommandReceipt) -> Unit,
         decide: suspend DbContext.(String) -> CommandDecision): CommandReceipt = db.transaction {
         limitDurableWaits(requireReadCommitted = true)
         fence()
@@ -63,18 +71,27 @@ class DurableCommands(private val db: DbContext, private val scope: String) {
         """.trimIndent(), key + ("digest" to digest)).singleOrNull()
         if (inserted == null) {
             val original = find(key, digest) ?: throw CommandEvidenceUnavailable()
-            verifyReplay(original)
+            verifyEvidence(original)
             return@transaction original
         }
         val receipt = inserted.string("receipt")
         if (!authorize()) throw CommandDenied()
         val decision = decide(receipt)
-        check(execute("UPDATE nd_management_command SET outcome=:outcome WHERE $where AND outcome IS NULL",
-            key + ("outcome" to decision.name)) == 1L)
-        check(execute("INSERT INTO nd_management_audit(receipt_id,outcome) VALUES (CAST(:receipt AS uuid),:outcome)",
-            mapOf("receipt" to receipt, "outcome" to decision.name)) == 1L)
+        if (execute("UPDATE nd_management_command SET outcome=:outcome WHERE $where AND outcome IS NULL",
+            key + ("outcome" to decision.name)) != 1L) throw CommandEvidenceUnavailable()
+        if (execute("INSERT INTO nd_management_audit(receipt_id,outcome) VALUES (CAST(:receipt AS uuid),:outcome)",
+            mapOf("receipt" to receipt, "outcome" to decision.name)) != 1L) throw CommandEvidenceUnavailable()
+        // Affected-row counts cannot prove that the first response will match a later lookup.
+        val expected = CommandReceipt(receipt, decision)
+        val persisted = try {
+            find(key, digest)
+        } catch (_: CommandIdentityConflict) {
+            throw CommandEvidenceUnavailable()
+        }
+        if (persisted != expected) throw CommandEvidenceUnavailable()
+        verifyEvidence(expected)
         if (!authorize()) throw CommandDenied()
-        CommandReceipt(receipt, decision)
+        expected
     }
 
     @OptIn(InternalNetonApi::class)

@@ -109,6 +109,29 @@ def run(binary):
         queued = value("claim")
         cancel = dict(id="cancel-1", owner=scheduled, reason="operator requested cancellation")
         _, other = start(stack, binary, "control", uri, auth)
+        # Both statements can report one affected row even if a trigger substituted the decision.
+        sql("""
+            CREATE FUNCTION substitute_decision() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN NEW.outcome='CONFLICT'; RETURN NEW; END $$;
+            CREATE TRIGGER substitute_audit BEFORE INSERT ON nd_management_audit
+                FOR EACH ROW EXECUTE FUNCTION substitute_decision();
+        """)
+        for paired in (False, True):
+            if paired:
+                sql("""
+                    CREATE TRIGGER substitute_command BEFORE UPDATE ON nd_management_command
+                        FOR EACH ROW EXECUTE FUNCTION substitute_decision();
+                """)
+            expect(call("command", cancel), (503, b"UNKNOWN"))
+            expect(call("lookup", cancel, other), (404, b"UNKNOWN"))
+            expect(timer_state(scheduled), f"LEASED|{queued['version']}")
+            expect(sql("SELECT count(*) FROM nd_management_command;"), "0")
+            expect(sql("SELECT count(*) FROM nd_management_audit;"), "0")
+        sql("""
+            DROP TRIGGER substitute_command ON nd_management_command;
+            DROP TRIGGER substitute_audit ON nd_management_audit;
+            DROP FUNCTION substitute_decision();
+        """)
         with ThreadPoolExecutor(max_workers=4) as pool:
             with hold_table(sql, "command_commit_gate") as blocked:
                 first = pool.submit(call, "command", cancel, port)
@@ -282,11 +305,29 @@ def run(binary):
             expect(witness(), "1|f")
             sql("DELETE FROM nd_management_audit; INSERT INTO nd_management_audit SELECT * FROM fixture_saved_audit;")
         sql(migration)
+        # The in-transaction readback succeeds; only COMMIT runs this forbidden V077 mutation.
+        sql("""
+            CREATE FUNCTION late_audit_mutation() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                DELETE FROM nd_management_audit WHERE receipt_id=NEW.receipt_id;
+                RETURN NULL;
+            END $$;
+            CREATE CONSTRAINT TRIGGER late_audit_mutation AFTER INSERT ON nd_management_audit
+                DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION late_audit_mutation();
+        """)
+        expect(call("command", gate_command, other), (503, b"UNKNOWN"))
+        # nextval survives the rollback: one owner mutation attempted but none committed.
+        expect(witness(), "1|t")
+        expect(call("lookup", gate_command, other), (404, b"UNKNOWN"))
+        expect(timer_state(gate_owner), old_state)
+        expect(command_counts(), "4|0")
+        expect(sql("SELECT count(*) FROM nd_management_audit;"), "4")
+        sql("DROP TRIGGER late_audit_mutation ON nd_management_audit; DROP FUNCTION late_audit_mutation();")
         committed = call("command", gate_command, other)
         expect(committed[0], 200)
         gate_receipt = json.loads(committed[1])
         expect(gate_receipt["decision"], "APPLIED")
-        expect(witness(), "1|t")
+        expect(witness(), "2|t")
         cancelled_state = timer_state(gate_owner)
         expect(cancelled_state.split("|")[0], "CANCELLED")
         expect(sql("SELECT count(*) FROM nd_management_audit WHERE receipt_id=:'receipt';",
@@ -297,7 +338,7 @@ def run(binary):
             sql("UPDATE fixture_operator SET allowed=false;")
             expect(call("command", gate_command, other), (403, b"FORBIDDEN"))
             sql("UPDATE fixture_operator SET allowed=true;")
-            expect(witness(), "1|t")
+            expect(witness(), "2|t")
             expect(timer_state(gate_owner), cancelled_state)
             expect(command_counts(), "5|0")
             expect(sql("SELECT count(*) FROM nd_management_audit;"), "5")
@@ -311,7 +352,7 @@ def run(binary):
         expect(call("lookup", gate_command, other), committed)
         expect(call("lookup", missing, other), (404, b"UNKNOWN"))
         expect(command_counts(), "5|0")
-        expect(witness(), "1|t")
+        expect(witness(), "2|t")
         print("DC-31/DC-36/DC-42 management integrity PASS: immutable decisions and bounded audit lookup")
         print("DC-42/DC-54 timer command PASS: pause rolls back key reservation without an owner write; existing receipt replays under gate")
         print("DC-36 authorization PASS: revocation rolls back the action and audit; a newly authorized retry commits once")

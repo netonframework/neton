@@ -27,7 +27,7 @@ class OutboxRecovery(private val db: DbContext, private val scope: OutboxScope, 
         if (!authorize()) throw CommandDenied()
         val digest = db.commandDigest(command)
         return commands.executeGuarded(actor, command.commandId, digest, authorize, { gate.fenceManagementWrite() },
-            verifyReplay = { original ->
+            verifyEvidence = { original ->
                 if (readAudit(command, actor)?.receipt != original) throw CommandEvidenceUnavailable()
             }) { receipt ->
             // The writer lock serializes this check. Include the new command's uncommitted reservation.
@@ -45,10 +45,11 @@ class OutboxRecovery(private val db: DbContext, private val scope: OutboxScope, 
                   AND o.accept_until>extract(epoch FROM clock_timestamp())
                   AND o.delivery_state='QUARANTINED' AND o.attempts=:attempts AND o.replay_limit=0
             """.trimIndent(), args)
-            check(execute("""
+            if (execute("""
                 INSERT INTO nd_outbox_recovery_audit(receipt_id,namespace,tenant,caller_scope,operation_id,expected_attempts,reason_code)
                 VALUES (CAST(CAST(:receipt AS text) AS uuid),:namespace,:tenant,:caller,CAST(CAST(:id AS text) AS uuid),:attempts,:reason)
-            """.trimIndent(), args + mapOf("receipt" to receipt, "reason" to command.reasonCode)) == 1L)
+            """.trimIndent(), args + mapOf("receipt" to receipt, "reason" to command.reasonCode)) != 1L)
+                throw CommandEvidenceUnavailable()
             if (updated == 1L) CommandDecision.APPLIED else CommandDecision.CONFLICT
         }
     }
