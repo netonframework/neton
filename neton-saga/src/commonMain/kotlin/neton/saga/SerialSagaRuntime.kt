@@ -39,7 +39,9 @@ suspend fun currentSagaDeliveryTrace(): SagaDeliveryTrace? =
  * Migration requires Saga V013. Bind a new runtime to the activated writer epoch after cutover.
  */
 class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, definitions: List<SerialSagaDefinition>,
-    private val writerEpoch: Long, capacity: SerialSagaCapacity?) {
+    private val writerEpoch: Long, capacity: SerialSagaCapacity?, businessTables: List<String>) {
+    constructor(db: DbContext, scope: SagaStartScope, definitions: List<SerialSagaDefinition>, writerEpoch: Long,
+        capacity: SerialSagaCapacity?) : this(db, scope, definitions, writerEpoch, capacity, emptyList())
     constructor(db: DbContext, scope: SagaStartScope, definitions: List<SerialSagaDefinition>) :
         this(db, scope, definitions, 0, null)
     constructor(db: DbContext, scope: SagaStartScope, definitions: List<SerialSagaDefinition>, writerEpoch: Long) :
@@ -51,7 +53,14 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
 
     private val db = db
     private val capacityEnabled = capacity != null
-    private val writeDb = SerialSagaCapacityDb(db, capacity)
+    private val writeDb = SerialSagaCapacityDb(db, capacity, businessTables.toList())
+    private val effects = serialBusinessPredicate(writeDb.businessTables)
+    private val checkpointSql = """
+        SELECT replace(s.saga_id::text,'-','') AS id,b.flow_name,b.flow_version,s.input_json,s.revision,
+               s.state,s.current_invocation,s.stop_reason,s.attention_reason,s.trace_id,s.start_span_id,
+               (true $effects) AS business_ready
+        FROM ns_serial_saga s JOIN ns_saga_start b ON b.saga_id=s.saga_id
+    """.trimIndent()
     private val startWriter = SerialSagaWriterDb(writeDb, scope, writerEpoch)
     private val starts = SagaStarts(startWriter, scope)
     private val scopeArgs = scope.serialArgs
@@ -97,7 +106,7 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
             val expected = saga.copy(current = first.ref.invocationId, traceId = trace?.traceId, startSpanId = trace?.spanId)
             verifyNewSagaBeforeCommit {
                 val stored = fetchAll("""
-                    $CHECKPOINT WHERE $SCOPE AND s.saga_id=CAST(:id AS uuid)
+                    $checkpointSql WHERE $SCOPE AND s.saga_id=CAST(:id AS uuid)
                         AND b.start_key=:key AND b.input_digest=:digest FOR UPDATE OF s
                 """.trimIndent(), scopeArgs + saga.args + mapOf("key" to key, "digest" to digest)).singleOrNull()
                 check(stored?.checkpoint() == expected && stored.string("input_json") == payload) {
@@ -117,12 +126,14 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
         boundary()
         require(serialKey(flow) && serialKey(key))
         return db.transaction {
-            requireSerialSagaLocalRead(scope, writerEpoch)
+            requireSerialSagaLocalRead(scope, writerEpoch, writeDb)
             fetchAll("""
-                SELECT replace(b.saga_id::text,'-','') AS saga_id,b.flow_version
-                FROM ns_saga_start b JOIN ns_serial_saga s USING (saga_id)
+                SELECT replace(b.saga_id::text,'-','') AS saga_id,b.flow_version,
+                       (s.saga_id IS NOT NULL $effects) AS business_ready
+                FROM ns_saga_start b LEFT JOIN ns_serial_saga s USING (saga_id)
                 WHERE $SCOPE AND b.flow_name=:flow AND b.start_key=:key
             """.trimIndent(), scopeArgs + mapOf("flow" to flow, "key" to key)).singleOrNull()?.let {
+                if (!it.boolean("business_ready")) throw SerialSagaWriterFenced()
                 SagaStartReceipt(it.string("saga_id"), it.int("flow_version"))
             }
         }
@@ -131,7 +142,7 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
     suspend fun status(sagaId: String): SerialSagaStatus? {
         boundary()
         return db.transaction {
-            requireSerialSagaLocalRead(scope, writerEpoch)
+            requireSerialSagaLocalRead(scope, writerEpoch, writeDb)
             val saga = lock(sagaId) ?: return@transaction null
             SerialSagaStatus(saga.id, saga.flow, saga.version, saga.revision, saga.state,
                 saga.current?.let { invocation(saga, it).intent }, saga.stop, saga.attention)
@@ -165,7 +176,7 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
     suspend fun history(sagaId: String): List<SerialSagaInvocation>? {
         boundary()
         return db.transaction {
-            requireSerialSagaLocalRead(scope, writerEpoch)
+            requireSerialSagaLocalRead(scope, writerEpoch, writeDb)
             val saga = lock(sagaId) ?: return@transaction null
             fetchAll("$INTENT WHERE saga_id=CAST(:id AS uuid) ORDER BY direction DESC, " +
                 "CASE WHEN direction='FORWARD' THEN ordinal ELSE -ordinal END", saga.args).map {
@@ -319,8 +330,9 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
             SELECT LEAST(i.lease_until_ms,i.deadline_ms)-floor(extract(epoch FROM clock_timestamp())*1000)::bigint AS millis,
                 s.trace_id,s.start_span_id,i.*,to_jsonb(i)->>'drain_result_json' AS drain_result
             FROM ns_serial_saga_intent i JOIN ns_serial_saga s ON s.current_invocation=i.invocation_id
+            JOIN ns_saga_start b ON b.saga_id=s.saga_id
             WHERE i.invocation_id=:inv AND i.attempt=:attempt AND i.lease_until_ms IS NOT NULL
-              AND i.saga_id=s.saga_id AND s.saga_id=CAST(:id AS uuid) $owned
+              AND i.saga_id=s.saga_id AND s.saga_id=CAST(:id AS uuid) $owned $effects
               AND i.result_json IS NULL AND NOT i.abandoned AND s.state IN ('WAITING','COMPENSATING')
         """.trimIndent(), call.saga.args + (permit?.binding ?: call.invocation.args)).singleOrNull()?.takeIf {
             it.stringOrNull("trace_id") == call.saga.traceId && it.stringOrNull("start_span_id") == call.saga.startSpanId &&
@@ -467,7 +479,7 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
             "compensationLane" to (RecoveryQueueLane.COMPENSATION in lanes),
         )
         val saga = fetchAll("""
-            $CHECKPOINT
+            $checkpointSql
             JOIN ns_serial_saga_intent i ON i.invocation_id=s.current_invocation
             WHERE $SCOPE AND (s.state IN ('WAITING','COMPENSATING') $attentionEligible)
               AND i.result_json IS NULL AND NOT i.abandoned
@@ -537,7 +549,7 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
             ?: if (serialCapacityGate != null) mapOf("pool" to writeDb.poolKey) else emptyMap())
         val stored = fetchAll("""
             SELECT c.*,i.*,to_jsonb(i)->>'drain_result_json' AS drain_result
-            FROM ($CHECKPOINT WHERE $SCOPE AND s.saga_id=CAST(:id AS uuid)) c
+            FROM ($checkpointSql WHERE $SCOPE AND s.saga_id=CAST(:id AS uuid)) c
             JOIN ns_serial_saga_intent i ON i.invocation_id=c.current_invocation
             WHERE i.saga_id=CAST(:id AS uuid) AND i.invocation_id=:inv AND i.attempt=:attempt
               $ownership $released
@@ -787,7 +799,7 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
     private suspend fun DbContext.lock(id: String, skipLocked: Boolean = false): Checkpoint? {
         if (id.length != 32 || id.any { it !in '0'..'9' && it !in 'a'..'f' }) return null
         val policy = if (skipLocked) " SKIP LOCKED" else ""
-        return fetchAll("$CHECKPOINT WHERE $SCOPE AND s.saga_id=CAST(:id AS uuid) FOR UPDATE OF s$policy",
+        return fetchAll("$checkpointSql WHERE $SCOPE AND s.saga_id=CAST(:id AS uuid) FOR UPDATE OF s$policy",
             scopeArgs + ("id" to id)).singleOrNull()?.checkpoint()
     }
 
@@ -802,10 +814,13 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
     private suspend fun DbContext.invocation(saga: Checkpoint, id: String): Invocation =
         checkNotNull(findInvocation(saga, id))
 
-    private fun Row.checkpoint() = Checkpoint(string("id"), string("flow_name"), int("flow_version"), int("revision"),
+    private fun Row.checkpoint(): Checkpoint {
+        if (!boolean("business_ready")) throw SerialSagaWriterFenced()
+        return Checkpoint(string("id"), string("flow_name"), int("flow_version"), int("revision"),
         SerialSagaState.valueOf(string("state")), stringOrNull("current_invocation"), stringOrNull("stop_reason"),
         stringOrNull("attention_reason"), Json.parseToJsonElement(string("input_json")),
         stringOrNull("trace_id"), stringOrNull("start_span_id"))
+    }
 
     private fun Row.invocation(saga: Checkpoint, includeDrain: Boolean = false): Invocation {
         val ref = SagaInvocationRef(saga.id, saga.version, string("step_id"),
@@ -855,11 +870,6 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
 
 private const val CLOCK = "floor(extract(epoch FROM clock_timestamp())*1000)::bigint"
 private const val SCOPE = "b.namespace=:ns AND b.tenant=:tenant AND b.caller_scope=:caller"
-private const val CHECKPOINT = """
-    SELECT replace(s.saga_id::text,'-','') AS id,b.flow_name,b.flow_version,s.input_json,s.revision,
-           s.state,s.current_invocation,s.stop_reason,s.attention_reason,s.trace_id,s.start_span_id
-    FROM ns_serial_saga s JOIN ns_saga_start b ON b.saga_id=s.saga_id
-"""
 private const val INTENT_COLUMNS = """
     invocation_id,ordinal,step_id,direction,participant,operation,input_schema,result_schema,payload_json,compensation_contract,
            deadline_ms,due_ms,attempt,attempt_limit,retry_ms,lease_ms,lease_until_ms,abandoned,result_json,conflicting_result_seen

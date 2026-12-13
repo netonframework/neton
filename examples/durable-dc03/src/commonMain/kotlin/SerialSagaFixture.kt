@@ -91,7 +91,8 @@ private data class SerialEvidence(val ref: SagaInvocationRef, val result: SagaSt
 private data class SerialCancel(val sagaId: String, val commandId: String, val expectedVersion: Int, val reason: String)
 
 @Serializable
-private data class SerialWait(val sagaId: String, val waitMillis: Long, val plan: SerialSagaMigrationPlan? = null)
+private data class SerialWait(val sagaId: String, val waitMillis: Long, val plan: SerialSagaMigrationPlan? = null,
+    val startKey: String? = null)
 
 @Serializable
 private data class SerialAuditQuery(val plan: SerialSagaMigrationPlan, val receiptId: String? = null,
@@ -121,6 +122,7 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
         "disabled" -> null
         else -> SerialSagaCapacity(pool ?: "serial-fixture", limits, limits)
     }
+    val businessTables = if (getEnv("DC03_TRACE_SERIAL_BUSINESS") == "1") listOf("fixture_start_effect") else emptyList()
     val saga = client?.let {
         val versions = getEnv("DC03_TRACE_SERIAL_VERSIONS") ?: "1"
         val v1 = SerialSagaDefinition("checkout", 1, schema, steps)
@@ -132,10 +134,9 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
             "1,2" -> listOf(v1, v2)
             else -> error("Unsupported fixture version set")
         }
-        SerialSagaRuntime(db, scope, definitions, epoch, capacity)
+        SerialSagaRuntime(db, scope, definitions, epoch, capacity, businessTables)
     }
     val archive = client?.let { SerialSagaArchive(db, scope, 60_000, epoch) }
-    val businessTables = if (getEnv("DC03_TRACE_SERIAL_BUSINESS") == "1") listOf("fixture_start_effect") else emptyList()
     val migration = endpoint?.let { SerialSagaMigration(db, it, capacity, businessTables) }
     val controlOrigin = getEnv("DC03_TRACE_MIGRATION_PEER")
 
@@ -314,9 +315,12 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
                         val result = when {
                             plan == null -> checkNotNull(saga).awaitTerminal(query.sagaId, query.waitMillis, allowed)
                             plan.scope != scope || plan.target != endpoint -> SerialSagaAuthorityStatus.Unknown
-                            else -> SerialSagaAuthorityRead(db, plan) { pinned ->
+                            else -> SerialSagaAuthorityRead(db, plan, businessTables) { pinned ->
                                 proof("move-retirement", pinned)?.let { json.decodeFromString<SerialSagaRetirement>(it).authorityProof() }
-                            }.awaitTerminal(query.sagaId, query.waitMillis, allowed)
+                            }.let { reader ->
+                                if (query.startKey != null) reader.findStart("checkout", query.startKey, allowed)
+                                else reader.awaitTerminal(query.sagaId, query.waitMillis, allowed)
+                            }
                         }
                         when (result) {
                             is SerialSagaAuthorityStatus.Found -> "${result.view.sagaId}|${result.view.state}|${result.view.revision}"
@@ -334,7 +338,7 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
                             ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
                             return@post ctx.response.text("UNKNOWN")
                         }
-                        val reader = SerialSagaAuthorityRead(db, query.plan) { plan ->
+                        val reader = SerialSagaAuthorityRead(db, query.plan, businessTables) { plan ->
                             proof("move-retirement", plan)?.let { json.decodeFromString<SerialSagaRetirement>(it).authorityProof() }
                         }
                         val allowed: suspend () -> Boolean = {

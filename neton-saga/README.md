@@ -139,15 +139,22 @@ on activation, without changing attempts, ordinary due times or invocation ident
 The move admits up to 4,096 records and 2 MB per scope.
 
 For same-database business effects, pass the same sorted `businessTables`
-list to both `SerialSagaMigration` instances and the plan. Keep it unchanged
-on successor moves. Register at most eight ordinary public tables with
+list to `SerialSagaRuntime`, `SerialSagaAuthorityRead`, both
+`SerialSagaMigration` instances and the plan. Configure identifiers locally,
+not from inbound requests. Keep the list unchanged on successor moves.
+Register at most eight ordinary public tables with
 lowercase identifiers outside the `ns_`, `nd_` and `pg_` prefixes. Each
 must have `saga_id uuid PRIMARY KEY REFERENCES ns_saga_start(saga_id)`.
 Create exactly one immutable row per scoped start in `db.transaction(runtime)`
 when `enqueueStart` returns `created=true`. Do not mix in standalone new starts
 without these rows. Install matching schemas before reserving the target.
 Rows count toward the same snapshot limits and are checked by re-export
-before activation. This is not replication of mutable application tables.
+before activation. Missing effects fence checkpoint access and prevent a new
+start from committing. On an activated target, both original-key and ID
+lookups return `Unknown` for incomplete checkpoints, missing registered rows
+or inconsistent pending reservations. A missing key is distinct from an
+incomplete record. This checks row presence, not arbitrary business values,
+and does not replicate mutable application tables.
 
 Apply V020 on both databases before allowing late RESULT intake during cutover.
 Once the pinned drain deadline has elapsed, authenticated `recordResult` can

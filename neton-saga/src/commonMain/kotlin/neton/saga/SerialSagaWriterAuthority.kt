@@ -48,7 +48,8 @@ internal suspend fun DbContext.requireSerialSagaLiveRestoreBoundary() {
 }
 
 internal suspend fun DbContext.serialSagaCutover(scope: SagaStartScope) = fetchAll("""
-    SELECT plan,plan::jsonb->>'capacityPool' AS capacity_pool,phase,writer_epoch,retention_enabled,
+    SELECT plan,plan::jsonb->>'capacityPool' AS capacity_pool,plan::jsonb->>'businessTables' AS business_tables,
+           phase,writer_epoch,retention_enabled,
            receipt_id::text AS receipt,source_receipt_id::text AS source_receipt,
            digest,coalesce(drain_deadline>clock_timestamp(),false) AS drain_live
     FROM ns_serial_saga_cutover WHERE $SERIAL_SCOPE
@@ -61,7 +62,11 @@ internal suspend fun DbContext.serialSagaWriterAuthorized(scope: SagaStartScope,
     return serialSagaWriterAuthorizedUnderLock(scope, writerEpoch, installed, settling, runtime)
 }
 
-internal suspend fun DbContext.requireSerialSagaLocalRead(scope: SagaStartScope, epoch: Long) {
+private fun neton.database.api.Row.matchesTables(runtime: SerialSagaCapacityDb): Boolean =
+    stringOrNull("business_tables")?.let { Json.decodeFromString<List<String>>(it) == runtime.businessTables }
+        ?: runtime.businessTables.isEmpty()
+
+internal suspend fun DbContext.requireSerialSagaLocalRead(scope: SagaStartScope, epoch: Long, runtime: SerialSagaCapacityDb) {
     limitSerialSagaWaits()
     val installed = try {
         serialSagaScopeLock(scope, exclusive = false, tryShared = true)
@@ -71,7 +76,7 @@ internal suspend fun DbContext.requireSerialSagaLocalRead(scope: SagaStartScope,
     val row = if (installed) serialSagaCutover(scope) else null
     val allowed = if (row == null) epoch == 0L
         else row.long("writer_epoch") == epoch && row.string("phase") in setOf("SOURCE", "DRAINING", "ACTIVE")
-    if (!allowed) throw SerialSagaWriterFenced()
+    if (!allowed || (row != null && !row.matchesTables(runtime))) throw SerialSagaWriterFenced()
 }
 
 @OptIn(neton.core.annotations.InternalNetonApi::class)
@@ -113,7 +118,9 @@ internal suspend fun DbContext.serialSagaResultAdmission(scope: SagaStartScope, 
     val cutover = if (installed) serialSagaCutover(scope) else null
     if (cutover == null) return if (writerEpoch == 0L && serialSagaPoolMatches(scope, runtime.poolKey) == true)
         SerialSagaResultAdmission.ACTIVE else SerialSagaResultAdmission.FENCED
-    if (cutover.long("writer_epoch") != writerEpoch || cutover.stringOrNull("capacity_pool") != runtime.poolKey)
+    if (cutover.long("writer_epoch") != writerEpoch || !cutover.matchesTables(runtime) ||
+        cutover.stringOrNull("capacity_pool") != runtime.poolKey ||
+        serialSagaPoolMatches(scope, runtime.poolKey) != true)
         return SerialSagaResultAdmission.FENCED
     return when (cutover.string("phase")) {
         "SOURCE", "ACTIVE" -> SerialSagaResultAdmission.ACTIVE
@@ -139,7 +146,8 @@ private suspend fun DbContext.serialSagaWriterAuthorizedUnderLock(
     }
     if (authority.long("writer_epoch") != writerEpoch) return false
     // Archive and receipt lookups do not schedule work. A runtime without a pool is still a binding.
-    if (runtime != null && authority.stringOrNull("capacity_pool") != runtime.poolKey) throw SerialSagaWriterFenced()
+    if (runtime != null && (!authority.matchesTables(runtime) || authority.stringOrNull("capacity_pool") != runtime.poolKey ||
+        serialSagaPoolMatches(scope, runtime.poolKey) != true)) throw SerialSagaWriterFenced()
     return when (authority.string("phase")) {
         "SOURCE", "ACTIVE" -> true
         "DRAINING" -> settling && authority.boolean("drain_live")

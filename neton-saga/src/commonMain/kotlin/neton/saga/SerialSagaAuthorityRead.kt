@@ -65,12 +65,19 @@ sealed interface SerialSagaCommandKey {
 
 /** Resolve only a plan's activated destination. Read historical source data separately, never as fallback. */
 class SerialSagaAuthorityRead(private val target: DbContext, private val plan: SerialSagaMigrationPlan,
+    businessTables: List<String>,
     private val readTrustedProof: suspend (SerialSagaMigrationPlan) -> SerialSagaRetirementProof?) {
+    constructor(target: DbContext, plan: SerialSagaMigrationPlan,
+        readTrustedProof: suspend (SerialSagaMigrationPlan) -> SerialSagaRetirementProof?) :
+        this(target, plan, emptyList(), readTrustedProof)
+
+    private val registered = businessTables.toList()
+    private val effects = serialBusinessPredicate(registered)
     init { require(target.dialect is PostgresDialect) }
 
     suspend fun status(sagaId: String, authorize: suspend () -> Boolean): SerialSagaAuthorityStatus {
         require(sagaId.matches(Regex("[0-9a-f]{32}")))
-        return observe("s.saga_id=CAST(:id AS uuid)", mapOf("id" to sagaId), authorize)
+        return observe("b.saga_id=CAST(:id AS uuid)", mapOf("id" to sagaId), authorize)
     }
 
     /** Zero requests one snapshot. Positive waits recheck proof and authorization on every poll;
@@ -140,11 +147,31 @@ class SerialSagaAuthorityRead(private val target: DbContext, private val plan: S
     private suspend fun observe(predicate: String, args: Map<String, String>,
         authorize: suspend () -> Boolean): SerialSagaAuthorityStatus =
         atTarget({ SerialSagaAuthorityStatus.Forbidden }, SerialSagaAuthorityStatus.Unknown, authorize) {
+            // Only the host supplies SQL identifiers. Keep every per-start check in
+            // the same snapshot as the state, including a concurrently consumed slot.
+            val capacity = if (plan.capacityPool == null) "" else """
+                AND CASE WHEN s.state IN ('WAITING','COMPENSATING') AND i.attempt=0 THEN
+                    EXISTS (SELECT 1 FROM ns_serial_saga_pending_capacity p
+                        WHERE p.scope=:pool AND p.invocation_id=i.invocation_id
+                          AND p.lane=CASE WHEN i.direction='COMPENSATION' THEN 'COMPENSATION'
+                              WHEN i.ordinal=0 THEN 'NORMAL' ELSE 'RESULT' END)
+                ELSE NOT EXISTS (SELECT 1 FROM ns_serial_saga_pending_capacity p
+                    WHERE p.scope=:pool AND p.invocation_id=i.invocation_id) END
+            """
+            val poolArgs = plan.capacityPool?.let { mapOf("pool" to it) }.orEmpty()
             val row = fetchAll("""
-                SELECT replace(s.saga_id::text,'-','') AS saga_id,b.flow_name,b.flow_version,s.revision,s.state,s.current_invocation
-                FROM ns_serial_saga s JOIN ns_saga_start b USING(saga_id)
+                SELECT replace(b.saga_id::text,'-','') AS saga_id,b.flow_name,b.flow_version,s.revision,s.state,s.current_invocation,
+                    (s.saga_id IS NOT NULL AND (s.current_invocation IS NULL OR i.invocation_id IS NOT NULL)
+                     AND (s.state NOT IN ('WAITING','COMPENSATING') OR
+                        (i.result_json IS NULL AND NOT i.abandoned AND
+                         i.direction=CASE WHEN s.state='WAITING' THEN 'FORWARD' ELSE 'COMPENSATION' END))
+                     $effects $capacity) AS complete
+                FROM ns_saga_start b LEFT JOIN ns_serial_saga s USING(saga_id)
+                LEFT JOIN ns_serial_saga_intent i ON i.saga_id=b.saga_id AND i.invocation_id=s.current_invocation
                 WHERE $SERIAL_SCOPE AND $predicate
-            """.trimIndent(), plan.scope.serialArgs + args).singleOrNull() ?: return@atTarget SerialSagaAuthorityStatus.NotFound
+            """.trimIndent(), plan.scope.serialArgs + args + poolArgs).singleOrNull()
+                ?: return@atTarget SerialSagaAuthorityStatus.NotFound
+            if (!row.boolean("complete")) return@atTarget SerialSagaAuthorityStatus.Unknown
             SerialSagaAuthorityStatus.Found(SerialSagaAuthorityView(row.string("saga_id"), row.string("flow_name"),
                 row.int("flow_version"), row.int("revision"), SerialSagaState.valueOf(row.string("state")),
                 row.stringOrNull("current_invocation"), plan.target.epoch))
@@ -155,6 +182,7 @@ class SerialSagaAuthorityRead(private val target: DbContext, private val plan: S
         check(!target.inTransaction()) { "Authoritative Saga reads require their own transaction" }
         return withTimeoutOrNull(5_000) {
             if (!authorize()) return@withTimeoutOrNull denied()
+            if (registered != plan.businessTables) return@withTimeoutOrNull unknown
             val value = try {
                 target.transaction {
                     execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
@@ -170,6 +198,7 @@ class SerialSagaAuthorityRead(private val target: DbContext, private val plan: S
                     if (live.string("phase") != "ACTIVE" || live.long("writer_epoch") != plan.target.epoch ||
                         live.string("plan") != Json.encodeToString(plan) || live.string("source_receipt") != proof.receiptId ||
                         live.string("digest") != proof.digest) return@transaction unknown
+                    if (serialSagaPoolMatches(plan.scope, plan.capacityPool) != true) return@transaction unknown
                     read()
                 }
             } catch (cancelled: CancellationException) {

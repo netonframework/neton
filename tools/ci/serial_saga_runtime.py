@@ -60,12 +60,16 @@ def verify_restore_seals(sql):
     """)
 
 
-def verify_terminal_wait(sql, call, operator, saga, plan, control_reads, progress):
+def install_wait_access(sql):
     sql("""
         CREATE TABLE serial_fixture_wait_access(lane text PRIMARY KEY, granted boolean NOT NULL,
                                                 checks int NOT NULL, grant_limit int);
         INSERT INTO serial_fixture_wait_access(lane,granted,checks) VALUES ('local',true,0),('authority',true,0);
     """)
+
+
+def verify_terminal_wait(sql, call, operator, saga, plan, control_reads, progress):
+    install_wait_access(sql)
     lanes = ("local", "authority")
 
     def observe(lane, millis):
@@ -363,10 +367,11 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
         stock_url, stock = peer("stock")
         payment_url, payment = peer("payment")
 
-        def boot(database_uri=uri, endpoint=source_endpoint, auto=False, versions=None, capacity_pool=None):
+        def boot(database_uri=uri, endpoint=source_endpoint, auto=False, versions=None, capacity_pool=None,
+                 registered=business_start):
             proc, started_port = start(stack, binary, "coordinator", database_uri, token, operator=operator, trace={
                 "SERIAL_SAGA": "1", "STOCK": stock_url, "PAYMENT": payment_url,
-                **({"SERIAL_BUSINESS": "1"} if business_start else {}),
+                **({"SERIAL_BUSINESS": "1"} if registered else {}),
                 **({"SERIAL_VERSIONS": versions} if versions else {}),
                 **({"SERIAL_PROPAGATE": "1", "SERIAL_ATTEMPTS": "1", "SERIAL_STOP_CONTROL": "1"}
                    if nested_trace and versions else {}),
@@ -1181,6 +1186,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
         saga = first[1].decode()
         if business_start:
             expect(coordinator(effects), f"{saga}|7")
+            expect(call("start", start_wire.replace("original", "without-effect")), (503, b"CAPACITY"))
         if backup:
             command = json.dumps(dict(sagaId=saga, commandId="archived-conflict", expectedRevision=0))
             archived_receipt = call("archive", command, operator)
@@ -1972,6 +1978,54 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             expect(call("start", start_wire, traceparent=f"00-{'c' * 32}-{'d' * 16}-01"), first)
             if business_start:
                 expect(target(effects), f"{saga}|7")
+                install_wait_access(target)
+
+                def authority(at, move, key=None):
+                    query = dict(sagaId=saga, waitMillis=0, plan=move, startKey=key)
+                    return request(at, "/serial/await-terminal", json.dumps(query), operator)
+
+                pinned = json.loads(plan)
+                found = authority(port, pinned)
+                expect(found, (200, f"{saga}|WAITING|{target('SELECT revision FROM ns_serial_saga;')}".encode()))
+                expect(authority(port, pinned, "original"), found)
+                expect(authority(port, pinned, "missing"), (404, b"UNKNOWN"))
+                unknown = (503, b"UNKNOWN")
+                target("""
+                    INSERT INTO ns_saga_start(namespace,tenant,caller_scope,flow_name,start_key,flow_version,input_digest)
+                    SELECT namespace,tenant,caller_scope,flow_name,'orphan',flow_version,input_digest FROM ns_saga_start;
+                """)
+                expect(authority(port, pinned, "orphan"), unknown)
+                expect(call("start-status", "orphan"), (409, b"FENCED"))
+                target("DELETE FROM ns_saga_start WHERE start_key='orphan';")
+                expect(call("start", start_wire.replace("original", "without-effect")), (409, b"FENCED"))
+                expect(call("start-status", "without-effect"), (404, b"UNKNOWN"))
+                expect(target(pending), source_pending)
+                incompatible, other = boot(target_uri, target_endpoint, registered=False)
+                expect(request(other, "/serial/start-status", "original", token), (409, b"FENCED"))
+                expect(request(other, "/serial/start", start_wire, token), (409, b"FENCED"))
+                expect(request(other, "/serial/tick", "", token), (409, b"FENCED"))
+                expect(authority(other, pinned, "original"), unknown)
+                kill(incompatible)
+                ports["target"] = port
+                target("DELETE FROM fixture_start_effect;")
+                expect(authority(port, pinned), unknown)
+                expect(authority(port, pinned, "original"), unknown)
+                expect(call("enqueue", start_wire), (409, b"FENCED"))
+                expect(call("start-status", "original"), (409, b"FENCED"))
+                expect(call("status", saga), (409, b"FENCED"))
+                target("INSERT INTO fixture_start_effect SELECT saga_id,7 FROM ns_saga_start;")
+                target("UPDATE ns_serial_saga_scope_capacity SET pool=NULL;")
+                before_drift = traffic.copy()
+                expect(authority(port, pinned), unknown)
+                expect(call("management-audit", audit_key, operator), unknown)
+                expect(call("tick"), (409, b"FENCED"))
+                expect(call("enqueue", start_wire), (409, b"FENCED"))
+                expect(call("result", conflicting_reserve), (503, b"RETRY_AUTHORITY"))
+                expect(traffic, before_drift)
+                target("UPDATE ns_serial_saga_scope_capacity SET pool='serial-fixture';")
+                expect(authority(port, pinned, "original"), found)
+                expect(call("management-audit", audit_key, operator),
+                       (200, f"{pre_terminal['receiptId']}|pre-terminal|CONFLICT".encode()))
                 expect(call("enqueue", start_wire), first)
                 expect(call("start-status", "original"), first)
                 expect(target(effects), f"{saga}|7")
@@ -2221,6 +2275,21 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 expect(target("SELECT phase FROM ns_serial_saga_cutover;"), "RETIRED")
                 expect(request(third_port, "/serial/start", start_wire, token), first)
                 if business_start:
+                    install_wait_access(third)
+                    active = authority(third_port, successor, "original")
+                    expect(active, (200, f"{saga}|COMPENSATING|{third('SELECT revision FROM ns_serial_saga;')}".encode()))
+                    third("UPDATE ns_serial_saga_pending_capacity SET lane='NORMAL';")
+                    expect(authority(third_port, successor), unknown)
+                    expect(authority(third_port, successor, "original"), unknown)
+                    third("UPDATE ns_serial_saga_pending_capacity SET lane='COMPENSATION';")
+                    expect(authority(third_port, successor), active)
+                    expect(authority(port, pinned, "original"), unknown)
+                    third("DELETE FROM fixture_start_effect;")
+                    expect(request(third_port, "/serial/tick", "", token), fenced)
+                    expect(third(pending), original)
+                    expect(third("SELECT count(*) FROM ns_serial_saga_worker_capacity;"), "0")
+                    expect(traffic[("/serial/dispatch", "release")], 0)
+                    third("INSERT INTO fixture_start_effect SELECT saga_id,7 FROM ns_saga_start;")
                     expect(request(third_port, "/serial/enqueue", start_wire, token), first)
                     expect(third(effects), f"{saga}|7")
                     expect(call("enqueue", start_wire), fenced)
@@ -2230,6 +2299,11 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 expect(request(third_port, "/serial/tick", "", token), (200, b"PROGRESSED"))
                 expect(request(third_port, "/serial/tick", "", token), (200, b"IDLE"))
                 expect(request(third_port, "/serial/status", saga, token), (200, b"COMPENSATED|1|"))
+                if business_start:
+                    terminal = authority(third_port, successor, "original")
+                    expect(terminal, (200, f"{saga}|COMPENSATED|{third('SELECT revision FROM ns_serial_saga;')}".encode()))
+                    expect(authority(third_port, successor), terminal)
+                    print("DC-35/40 Saga authority PASS: incomplete business, checkpoint, pool or lane never reports valid status")
                 expect(third(pending), "")
                 expect(stock("SELECT count(*) FROM serial_fixture_effect WHERE operation='release';"), "1")
                 expect(traffic[("/serial/dispatch", "release")], 1)

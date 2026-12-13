@@ -6,7 +6,8 @@ import neton.durable.withDurableStorageBoundary
 
 // Decorate the actual transaction receiver; never switch the coroutine or open another session.
 @OptIn(InternalNetonApi::class)
-internal class SerialSagaCapacityDb(private val db: DbContext, private val capacity: SerialSagaCapacity?) : DbContext by db {
+internal class SerialSagaCapacityDb(private val db: DbContext, private val capacity: SerialSagaCapacity?,
+    val businessTables: List<String> = emptyList()) : DbContext by db {
     val poolKey get() = capacity?.poolKey
 
     suspend fun <R> evidenceTransaction(block: suspend DbContext.() -> R): R =

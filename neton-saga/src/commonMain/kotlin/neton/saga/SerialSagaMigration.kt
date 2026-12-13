@@ -545,7 +545,15 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
     }
 }
 
-private fun validateBusinessTables(names: List<String>) {
+// Correlated with the scoped start row b, never with a caller-supplied table name.
+internal fun serialBusinessPredicate(names: List<String>): String {
+    validateBusinessTables(names)
+    return names.joinToString("") {
+        " AND (SELECT count(*) FROM public.\"$it\" e WHERE e.saga_id=b.saga_id)=1"
+    }
+}
+
+internal fun validateBusinessTables(names: List<String>) {
     require(names.size <= 8 && names == names.distinct().sorted())
     require(names.all { name ->
         name.matches(Regex("[a-z][a-z0-9_]{0,62}")) &&
