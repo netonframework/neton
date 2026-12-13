@@ -151,6 +151,16 @@ identify recovery commands. An unclassified applied command blocks transfer
 instead of silently dropping its evidence. After activation, a missing recovery
 record makes the corresponding audit unavailable, even by receipt UUID.
 
+For cancellation audit by receipt or command key with registered business
+tables, install V024 on the standby before the source, with upgraded writers.
+It binds each newly applied cancellation to its checkpoint and command digest
+without storing the reason. A V024 source refuses to drain into an older target.
+Before upgrading a populated scope, reconcile legacy cancellations against
+trusted original requests: the opaque digest alone cannot establish the binding.
+Missing bindings block transfer to V024 and cannot be recreated from timestamps.
+Legacy scopes without business tables can still read historical command audits
+on the original schema.
+
 For same-database business effects, pass the same sorted `businessTables`
 list to `SerialSagaRuntime`, `SerialSagaAuthorityRead`, both
 `SerialSagaMigration` instances and the plan. Configure identifiers locally,

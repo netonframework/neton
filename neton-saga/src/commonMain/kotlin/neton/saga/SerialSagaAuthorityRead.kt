@@ -163,7 +163,8 @@ class SerialSagaAuthorityRead(private val target: DbContext, private val plan: S
             when (kind) {
                 SerialCommandKind.ARCHIVE -> verifyArchiveAudit(plan.scope, domain, row.string("command_id"),
                     row.string("digest"), effects)
-                SerialCommandKind.CANCEL -> Unit
+                SerialCommandKind.CANCEL -> if (!serialCancellationIntact(plan.scope, receipt.receiptId, effects))
+                    return AuthorityLookup.Unknown
                 SerialCommandKind.RECOVERY, null -> return AuthorityLookup.Unknown
             }
         }

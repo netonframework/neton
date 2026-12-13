@@ -157,7 +157,8 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
     assert not cancellation_drift or interruption == "CANCELLED"
     assert not late_after_stop or interruption == "CANCELLED"
     assert not dynamic_commands or manual
-    assert not business_start or manual or (migrate and (dependencies or next_hop))
+    cancel_migration = automatic and migrate and linked_business
+    assert not business_start or manual or cancel_migration or (migrate and (dependencies or next_hop))
     assert not terminal_wait or migrate
     assert not next_hop or migrate
     assert not settlement_lock or (migrate and settlement_lock in ("checkpoint", "intent", "live", "write", "lease", "deferred-lease"))
@@ -175,7 +176,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
         token = secrets.token_hex(32)
         operator = secrets.token_hex(32)
         uri, coordinator = stack.enter_context(database("coordinator"))
-        install(coordinator, dynamic_commands)
+        install(coordinator, dynamic_commands or cancel_migration)
         ports = {}
         source_endpoint = {"resource": "source", "incarnation": "source-db", "epoch": 0}
         target_endpoint = {"resource": "target", "incarnation": "target-db", "epoch": 1}
@@ -191,7 +192,11 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
         control = {}
         if migrate or manual:
             target_uri, target = stack.enter_context(database("coordinator"))
-            install(target)
+            install(target, cancel_migration)
+            if cancel_migration:
+                binding_sql = (ROOT / "neton-saga/sql/postgresql/V024__serial_saga_cancel_binding.sql").read_text()
+                target(binding_sql)
+                coordinator(binding_sql)
             if business_start:
                 tables_in_plan = ["fixture_start_effect"]
                 effect_schema = """CREATE TABLE fixture_start_effect(
@@ -2251,6 +2256,90 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 expect(coordinator("SELECT pool FROM ns_serial_saga_scope_capacity;"), "serial-fixture")
             expect(call("move-prepare", plan, operator), (200, b"PREPARED"))
             expect(request(target_port, "/serial/move-reserve", plan, operator), (200, b"RESERVED"))
+            if cancel_migration:
+                # Payment committed, but the mismatched reply left capture awaiting proof.
+                command_id = "cancel-after-capture"
+                cancel = json.dumps(dict(sagaId=saga, commandId=command_id, reason="customer cancelled",
+                                         expectedVersion=int(coordinator("SELECT revision FROM ns_serial_saga;"))))
+                applied = call("cancel", cancel, operator)
+                expect(applied[0], 200)
+                decision = json.loads(applied[1])
+                expect(decision["decision"], "APPLIED")
+                rid = decision["receiptId"]
+                binding_query = "SELECT cancel_binding FROM ns_serial_saga WHERE stop_reason='CANCELLED';"
+                binding = coordinator(binding_query)
+                expect(json.loads(binding)["receiptId"], rid)
+                expect("customer cancelled" in binding, False)
+                target("ALTER TABLE ns_serial_saga RENAME COLUMN cancel_binding TO absent_binding;")
+                expect(call("move-freeze", plan, operator), (409, b"FENCED"))
+                expect(coordinator("SELECT phase,drain_deadline IS NULL FROM ns_serial_saga_cutover;"), "SOURCE|t")
+                target("ALTER TABLE ns_serial_saga RENAME COLUMN absent_binding TO cancel_binding;")
+                coordinator("UPDATE ns_serial_saga SET cancel_binding=NULL WHERE stop_reason='CANCELLED';")
+                expect(call("move-freeze", plan, operator), (503, b"UNKNOWN"))
+                coordinator("UPDATE ns_serial_saga SET cancel_binding=:'saved'::jsonb WHERE stop_reason='CANCELLED';",
+                            saved=binding)
+                retired = call("move-freeze", plan, operator)
+                expect(retired[0], 200)
+                expect(call("cancel", cancel, operator), (409, b"FENCED"))
+                target("""
+                    CREATE FUNCTION break_binding() RETURNS trigger LANGUAGE plpgsql AS $$
+                    BEGIN
+                        NEW.cancel_binding := jsonb_set(NEW.cancel_binding,'{proof}',to_jsonb(repeat('0',64)));
+                        RETURN NEW;
+                    END $$;
+                    CREATE TRIGGER break_binding BEFORE INSERT ON ns_serial_saga
+                        FOR EACH ROW EXECUTE FUNCTION break_binding();
+                """)
+                expect(request(target_port, "/serial/move-activate", plan, operator), (503, b"UNKNOWN"))
+                expect(target("SELECT phase,(SELECT count(*) FROM ns_serial_saga),"
+                              "(SELECT count(*) FROM nd_management_command),(SELECT count(*) FROM fixture_start_effect)"
+                              " FROM ns_serial_saga_cutover;"), "STANDBY|0|0|0")
+                kill(target_proc)
+                target("DROP TRIGGER break_binding ON ns_serial_saga; DROP FUNCTION break_binding();")
+                target_proc, target_port = boot(target_uri, target_endpoint)
+                expect(call("move-freeze", plan, operator), retired)
+                port = target_port
+                activated = call("move-activate", plan, operator)
+                expect(activated[0], 200)
+                expect(call("move-activate", plan, operator), activated)
+                expect(target(binding_query), binding)
+                expect(target(orders), f"{saga}|order-7")
+                expect(target(effects), f"{saga}|7")
+                audits = (json.dumps(dict(plan=json.loads(plan), receiptId=rid)),
+                          json.dumps(dict(plan=json.loads(plan), kind="cancel", commandId=command_id)))
+
+                def verify_cancel():
+                    expect(call("cancel", cancel, operator), applied)
+                    expect(call("cancel-status", cancel, operator), applied)
+                    for query in audits:
+                        expect(call("management-audit", query, operator),
+                               (200, f"{rid}|{command_id}|APPLIED".encode()))
+
+                verify_cancel()
+                target("UPDATE ns_serial_saga SET cancel_binding=jsonb_set(cancel_binding,'{proof}',to_jsonb(repeat('0',64)));")
+                for route in ("cancel", "cancel-status"):
+                    expect(call(route, cancel, operator), (409, b"FENCED"))
+                for query in audits:
+                    expect(call("management-audit", query, operator), (503, b"UNKNOWN"))
+                target("UPDATE ns_serial_saga SET cancel_binding=:'saved'::jsonb;", saved=binding)
+                target("DELETE FROM fixture_start_effect;")
+                for query in audits:
+                    expect(call("management-audit", query, operator), (503, b"UNKNOWN"))
+                target("INSERT INTO fixture_start_effect SELECT saga_id,7 FROM ns_saga_start;")
+                verify_cancel()
+
+                stop(target_proc)
+                release_old_reply.set()  # Drop the refund reply without blocking the automatic worker.
+                proc, port = boot(target_uri, target_endpoint, auto=True)
+                deadline = time.monotonic() + 16
+                while call("status", saga) != (200, b"COMPENSATED|1|"):
+                    assert time.monotonic() < deadline, "target did not finish cancellation"
+                    time.sleep(.05)
+                verify_cancel()
+                expect(traffic[("/serial/dispatch", "refund")], 1)
+                expect(payment("SELECT count(*) FROM serial_fixture_effect WHERE operation='refund';"), "1")
+                print("Serial Saga cancel migration PASS: bound receipt, both business-fenced audits, one refund")
+                return
             if not members and not late_drain and not settlement_lock:
                 # Upgrade a V020 standby using only its durable plan, without a live process choosing the pool.
                 target("DROP TABLE ns_serial_saga_scope_capacity;")
@@ -4356,8 +4445,12 @@ if __name__ == "__main__":
     parser.add_argument("--enlisted-start-only", action="store_true")
     parser.add_argument("--transition-integrity-only", action="store_true")
     parser.add_argument("--recovery-proof-only", action="store_true")
+    parser.add_argument("--cancel-migration-only", action="store_true")
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
+    if args.cancel_migration_only:
+        run(binary, automatic=True, migrate=True, business_start=True, linked_business=True)
+        raise SystemExit(0)
     if args.startup_only:
         verify_startup(binary)
         raise SystemExit(0)
@@ -4421,6 +4514,7 @@ if __name__ == "__main__":
         run(binary, migrate=True, settlement_lock=relation)
     run(binary, takeover=True)
     run(binary, automatic=True)
+    run(binary, automatic=True, migrate=True, business_start=True, linked_business=True)
     run(binary, claim_expiry=True)
     for fault in ("deferred", "suppressed"):
         run(binary, interruption="CANCELLED", cancellation_drift=fault)

@@ -59,8 +59,12 @@ data class SerialSagaMigrationPlan(
 }
 
 @Serializable
+@OptIn(ExperimentalSerializationApi::class)
 data class SerialSagaReservation(val plan: SerialSagaMigrationPlan, val retentionEnabled: Boolean,
-    val typedCommands: Boolean = false) {
+    val typedCommands: Boolean = false,
+    @EncodeDefault(EncodeDefault.Mode.NEVER) val cancelBindings: Boolean = false) {
+    constructor(plan: SerialSagaMigrationPlan, retentionEnabled: Boolean, typedCommands: Boolean) :
+        this(plan, retentionEnabled, typedCommands, false)
     constructor(plan: SerialSagaMigrationPlan, retentionEnabled: Boolean) : this(plan, retentionEnabled, false)
 }
 
@@ -177,6 +181,7 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
             readRetirement(plan)?.let { return@maintenance it }
             if (pinnedRetention(plan) != reservation.retentionEnabled || hasNonSerialStarts(plan)) return@maintenance null
             if (!reservation.typedCommands && hasCommandKind()) return@maintenance null
+            if (hasSerialCancelBinding() && !reservation.cancelBindings) return@maintenance null
             if (phase(plan, "SOURCE")) check(execute("""
                 UPDATE ns_serial_saga_cutover SET phase='DRAINING',drain_deadline=clock_timestamp()+interval '60 seconds'
                 WHERE $SERIAL_SCOPE AND phase='SOURCE'
@@ -186,7 +191,7 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
             registerLegacyScopes(plan)
             val parts = snapshotParts(plan, reservation.retentionEnabled)
             val snapshot = snapshot(plan, parts)
-            if (!completeManagement(plan)) throw CommandEvidenceUnavailable()
+            if (!completeManagement(plan, reservation.cancelBindings)) throw CommandEvidenceUnavailable()
             val receipt = fetchAll("SELECT gen_random_uuid()::text AS id").single().string("id")
             val digest = transferDigest(plan, receipt, snapshot)
             check(execute("""
@@ -394,7 +399,7 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
         if (row.string("plan") != canonical(plan) || row.long("writer_epoch") != endpoint.epoch ||
             row.string("phase") != "STANDBY") return null
         val enabled = row.boolean("retention_enabled")
-        return SerialSagaReservation(plan, enabled, hasCommandKind()).takeIf {
+        return SerialSagaReservation(plan, enabled, hasCommandKind(), hasSerialCancelBinding()).takeIf {
             enabled == retentionInstalled() && plan.businessTables == registered && businessReady(plan)
         }
     }
@@ -544,7 +549,7 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
         """.trimIndent(), plan.scope.serialArgs + ("domains" to Json.encodeToString(legacyKinds(plan))))
     }
 
-    private suspend fun DbContext.completeManagement(plan: SerialSagaMigrationPlan): Boolean {
+    private suspend fun DbContext.completeManagement(plan: SerialSagaMigrationPlan, requireBindings: Boolean = false): Boolean {
         if (hasRows("""
             SELECT 1 FROM ($commands) c LEFT JOIN nd_management_audit a USING (receipt_id)
             WHERE c.outcome IS NULL OR a.outcome IS DISTINCT FROM c.outcome
@@ -555,13 +560,15 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
 
         val domains = legacyKinds(plan)
         val rows = fetchAll("""
-            SELECT c.command_id,c.outcome,c.digest,c.scope,to_jsonb(m)->>'command_kind' AS kind,${recoveryColumns(retentionInstalled())}
+            SELECT c.receipt_id::text AS receipt,c.command_id,c.outcome,c.digest,c.scope,
+                to_jsonb(m)->>'command_kind' AS kind,${recoveryColumns(retentionInstalled())}
             FROM ($commands) c $RECOVERY_JOINS
             JOIN ($registry) m ON m.command_scope=c.scope
             WHERE e.receipt_id IS NOT NULL OR c.outcome='APPLIED'
         """.trimIndent(), plan.scope.serialArgs)
         // Reconstruct the original Kotlin wire format, not a reordered jsonb representation.
         val archives = mutableListOf<List<String>>()
+        val cancellations = mutableListOf<String>()
         val requests = rows.mapNotNull { row ->
             val declared = domains[row.string("scope")]?.name
             val kind = row.stringOrNull("kind") ?: declared ?: return false
@@ -569,6 +576,7 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
             if (kind == SerialCommandKind.RECOVERY.name) listOf(row.string("digest"), row.recoveryRequest())
             else {
                 if (row.stringOrNull("evidence_id") != null) return false
+                if (kind == SerialCommandKind.CANCEL.name) cancellations.add(row.string("receipt"))
                 if (kind == SerialCommandKind.ARCHIVE.name) {
                     if (declared != kind) return false
                     archives.add(listOf(Json.encodeToString(row.string("command_id")), row.string("digest")))
@@ -577,11 +585,32 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
             }
         }
         if (!completeArchives(plan, archives)) return false
+        if (!completeCancellations(plan, cancellations, requireBindings)) return false
         if (requests.isEmpty()) return true
         return fetchAll("""
             SELECT 1 FROM jsonb_array_elements(CAST(CAST(:requests AS text) AS jsonb)) AS r(pair)
             WHERE (pair->>0) <> encode(sha256(convert_to(pair->>1,'UTF8')),'hex') LIMIT 1
         """.trimIndent(), mapOf("requests" to Json.encodeToString(requests))).isEmpty()
+    }
+
+    private suspend fun DbContext.completeCancellations(plan: SerialSagaMigrationPlan, ids: List<String>,
+        requireBindings: Boolean): Boolean {
+        if (!hasSerialCancelBinding()) return !requireBindings || ids.isEmpty()
+        // A bijection: neither an orphan receipt nor an orphan stopped checkpoint can migrate.
+        return fetchAll("""
+            WITH stopped AS (
+                SELECT s.* FROM ns_serial_saga s JOIN ($starts) b USING(saga_id)
+                WHERE s.stop_reason='CANCELLED' OR s.cancel_binding IS NOT NULL
+            ), matched AS (
+                SELECT s.saga_id,c.receipt_id FROM stopped s JOIN nd_management_command c
+                  ON s.cancel_binding->>'receiptId'=c.receipt_id::text
+                WHERE c.receipt_id IN (SELECT value::uuid FROM jsonb_array_elements_text(CAST(CAST(:ids AS text) AS jsonb)))
+                  AND s.stop_reason='CANCELLED' AND s.revision>0 AND s.cancel_binding=$SERIAL_CANCEL_BINDING
+            )
+            SELECT count(*)=(SELECT count(*) FROM stopped) AND count(DISTINCT receipt_id)=:size AS intact
+            FROM matched
+        """.trimIndent(), plan.scope.serialArgs + mapOf("ids" to Json.encodeToString(ids), "size" to ids.size))
+            .single().boolean("intact")
     }
 
     // A valid redaction and a valid audit considered separately do not prove that the
@@ -649,8 +678,9 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
             Part("starts", "ns_saga_start", starts, "r.saga_id"),
             Part("checkpoints", "ns_serial_saga", "SELECT s.* FROM ns_serial_saga s JOIN ($starts) b USING (saga_id)",
                 "r.saga_id", """
-                    CASE WHEN to_jsonb(r)->>'trace_id' IS NULL
-                    THEN to_jsonb(r)-ARRAY['trace_id','start_span_id'] ELSE to_jsonb(r) END
+                    (CASE WHEN to_jsonb(r)->>'trace_id' IS NULL
+                    THEN to_jsonb(r)-ARRAY['trace_id','start_span_id'] ELSE to_jsonb(r) END)
+                    - CASE WHEN to_jsonb(r)->>'cancel_binding' IS NULL THEN ARRAY['cancel_binding'] ELSE ARRAY[]::text[] END
                 """.trimIndent()),
             Part("intents", "ns_serial_saga_intent", "SELECT i.* FROM ns_serial_saga_intent i JOIN ($starts) b USING (saga_id)",
                 "r.invocation_id COLLATE \"C\"", """

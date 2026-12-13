@@ -510,6 +510,7 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
                 saga.stop != null) return@decide CommandDecision.CONFLICT
             val pending = invocation(saga, checkNotNull(saga.current))
             stopForward(saga, pending, "CANCELLED", now())
+            bindSerialCancellation(saga.id, serialSagaCommandScope(scope, "cancel", commandScope), actor, command.commandId)
             expected = serialDecisionProof(saga.id, cancellation = true)
             CommandDecision.APPLIED
         }
@@ -589,6 +590,8 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
             commandSagaId = command.sagaId, verifyBeforeCommit = { receipt ->
                 if (receipt?.decision == CommandDecision.APPLIED) {
                     verify()
+                    if (!serialCancellationIntact(scope, receipt.receiptId, effects, command.sagaId))
+                        throw SerialSagaWriterFenced()
                     if (fetchAll("""
                         SELECT 1 FROM ns_serial_saga s JOIN ns_saga_start b USING(saga_id)
                         WHERE $SCOPE AND s.saga_id=CAST(:id AS uuid) AND s.stop_reason='CANCELLED'
