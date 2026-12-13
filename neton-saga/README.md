@@ -19,6 +19,25 @@ input, command payloads and result envelopes are each limited to 16 KiB.
   together. Retry with the same key, version and exact serialized JSON input,
   or call `findStart` after an ambiguous commit. `status` and `history` show
   the checkpoint revision, stable invocation identities and accepted results.
+- To include local business writes in that commit, import `neton.saga.transaction`
+  and prepare the same database and runtime before taking business locks:
+
+  ```kotlin
+  val id = db.transaction(runtime) {
+      val pending = runtime.enqueueStart("checkout", key, 1, input)
+      if (pending.created) {
+          execute("INSERT INTO orders(saga_id) VALUES (CAST(:id AS uuid))",
+              mapOf("id" to pending.sagaId))
+      }
+      pending.sagaId
+  }
+  ```
+
+  `EnlistedSaga` is a local handle, not a commit receipt. Use the same start
+  key to recover an uncertain commit. A nested prepared transaction joins the
+  same writer and capacity gate. An ordinary outer transaction, another runtime
+  or a child coroutine cannot enlist. A failed enqueue marks the transaction
+  rollback-only even if caught. Never perform remote work inside the block.
 - Run `runWorker(transport)` in an application-owned lifecycle coroutine and
   cancel and join it before closing the client or database. It polls persisted
   due times, backs off on infrastructure exceptions, and exposes a non-blocking

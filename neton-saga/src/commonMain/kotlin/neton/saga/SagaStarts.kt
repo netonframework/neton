@@ -27,23 +27,33 @@ class SagaStarts(private val db: DbContext, private val scope: SagaStartScope) {
         create: suspend DbContext.(SagaStartReceipt) -> Unit): SagaStartReceipt {
         check(!db.inTransaction()) { "A Saga start receipt requires its own transaction boundary" }
         require(version > 0 && digest.length == 64 && digest.all { it in '0'..'9' || it in 'a'..'f' })
-        val params = args(flow, key)
         return db.transaction {
             limitSerialSagaWaits(lockMillis = 3_000, statementMillis = 8_000)
+            bind(this, flow, key, version, digest, create)
+        }
+    }
+
+    internal suspend fun bind(tx: DbContext, flow: String, key: String, version: Int, digest: String,
+        create: suspend DbContext.(SagaStartReceipt) -> Unit): SagaStartReceipt =
+        with(tx) {
+            val params = args(flow, key)
             val inserted = fetchAll("""
                 INSERT INTO ns_saga_start(namespace,tenant,caller_scope,flow_name,start_key,flow_version,input_digest)
                 VALUES (:ns,:tenant,:caller,:flow,:key,:version,:digest)
                 ON CONFLICT DO NOTHING RETURNING replace(saga_id::text,'-','') AS saga_id,flow_version
             """.trimIndent(), params + mapOf("version" to version, "digest" to digest)).singleOrNull()
             if (inserted != null) {
-                receipt(inserted).also { create(it) }
+                receipt(inserted).also {
+                    create(it)
+                    val stored = checkNotNull(read(params))
+                    check(receipt(stored) == it && it.flowVersion == version && stored.string("input_digest") == digest)
+                }
             } else {
                 val prior = checkNotNull(read(params))
                 if (prior.int("flow_version") != version || prior.string("input_digest") != digest) throw SagaStartConflict()
                 receipt(prior)
             }
         }
-    }
 
     /** An empty authoritative read is different from a storage error. Errors propagate. */
     suspend fun findStart(flow: String, key: String): SagaStartReceipt? {

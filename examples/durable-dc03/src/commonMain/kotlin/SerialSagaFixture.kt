@@ -1,6 +1,8 @@
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -64,6 +66,7 @@ import neton.saga.SerialSagaDefinition
 import neton.saga.SerialSagaPendingCapacityPaused
 import neton.saga.SerialSagaRecoveryCommand
 import neton.saga.SerialSagaRuntime
+import neton.saga.transaction
 import neton.saga.SerialSagaStep
 import neton.saga.SerialSagaWriterFenced
 import neton.saga.SerialSagaMaintenanceBusy
@@ -181,7 +184,8 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
         }
         routing {
             get("/ready") { it.response.text(role) }
-            val routes = if (saga != null) listOf("start", "start-status", "status", "tick", "result", "cancel", "cancel-status", "recover", "recover-status", "archive", "archive-status")
+            val routes = if (saga != null) listOf("enqueue", "enqueue-rollback", "enqueue-caught", "enqueue-invalid",
+                "start", "start-status", "status", "tick", "result", "cancel", "cancel-status", "recover", "recover-status", "archive", "archive-status")
             else listOf("dispatch", "query")
             val cutoverRoutes = if (migration != null) listOf("move-prepare", "move-next", "move-reserve", "move-reservation", "move-freeze",
                 "move-retirement", "move-activate", "move-activation") else emptyList()
@@ -226,6 +230,41 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
                     return@post ctx.response.text(reply ?: "FENCED", "application/json")
                 }
                 val reply = try { when (operation) {
+                    "enqueue", "enqueue-rollback", "enqueue-caught", "enqueue-invalid" -> {
+                        val runtime = checkNotNull(saga)
+                        val start = json.decodeFromString<SerialStart>(raw)
+                        suspend fun enqueue() = runtime.enqueueStart("checkout", start.key, start.version, start.input)
+                        if (operation == "enqueue-invalid") {
+                            suspend fun reject(block: suspend () -> Unit) {
+                                try { block() } catch (_: IllegalStateException) { return }
+                                error("Unprepared Saga start accepted")
+                            }
+                            reject { enqueue() }
+                            db.transaction {
+                                reject { enqueue() }
+                                reject { db.transaction(runtime) { enqueue() } }
+                            }
+                            db.transaction(runtime) {
+                                coroutineScope { async { reject { enqueue() } }.await() }
+                                reject { runtime.start("checkout", start.key, start.version, start.input) }
+                            }
+                            "REJECTED"
+                        } else db.transaction(runtime) {
+                            val pending = transaction(runtime) { enqueue() }
+                            if (pending.created) execute("INSERT INTO fixture_start_effect VALUES (CAST(:id AS uuid))",
+                                mapOf("id" to pending.sagaId))
+                            when (operation) {
+                                "enqueue-rollback" -> throw SagaStartConflict()
+                                "enqueue-caught" -> try {
+                                    runtime.enqueueStart("checkout", start.key, start.version, JsonPrimitive("changed"))
+                                    error("Inconsistent replay accepted")
+                                } catch (_: SagaStartConflict) {
+                                    execute("INSERT INTO fixture_start_effect VALUES (gen_random_uuid())")
+                                }
+                            }
+                            pending.sagaId
+                        }
+                    }
                     "start" -> {
                         val start = json.decodeFromString<SerialStart>(raw)
                         checkNotNull(saga).start("checkout", start.key, start.version, start.input).sagaId

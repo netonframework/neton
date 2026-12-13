@@ -116,7 +116,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
         capacity_expiry=False, result_race=None, backup=False, interruption=None, dependencies=(), timer_dependency=None,
         late_drain=None, version_rollout=False, compensation_query_reserve=False, dependency_group=None,
         first_dependency_status=409, settlement_lock=None, sustained=False, pool_race=False, nested_trace=False,
-        terminal_wait=False, next_hop=False, prepare_successor=None, worker_fencing=False):
+        terminal_wait=False, next_hop=False, prepare_successor=None, worker_fencing=False, enlisted_start=False):
     assert not terminal_wait or migrate
     assert not next_hop or migrate
     assert not settlement_lock or (migrate and settlement_lock in ("checkpoint", "intent", "live", "write", "lease"))
@@ -965,6 +965,43 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             return
 
         start_wire = json.dumps({"key": "original", "version": 1, "input": "order-7"})
+        if enlisted_start:
+            coordinator("CREATE TABLE fixture_start_effect(saga_id uuid PRIMARY KEY);")
+            def counts():
+                return coordinator("""
+                    SELECT (SELECT count(*) FROM ns_saga_start),(SELECT count(*) FROM ns_serial_saga),
+                        (SELECT count(*) FROM ns_serial_saga_intent),
+                        (SELECT count(*) FROM ns_serial_saga_pending_capacity),
+                        (SELECT count(*) FROM fixture_start_effect);
+                """)
+
+            expect(call("enqueue-invalid", start_wire), (200, b"REJECTED"))
+            for action in ("enqueue-rollback", "enqueue-caught"):
+                expect(call(action, start_wire), (409, b"CONFLICT"))
+                expect(counts(), "0|0|0|0|0")
+            with ThreadPoolExecutor(1) as pool:
+                with _hold_fixture_lock(coordinator, """
+                    LOCK TABLE fixture_start_effect IN SHARE MODE; SELECT pg_backend_pid();
+                """.strip(), "local Saga start effect") as blocked:
+                    pending = pool.submit(call, "enqueue", start_wire)
+                    blocked(1)
+                    expect(counts(), "0|0|0|0|0")
+                    expect(pending.done(), False)
+                original = pending.result(timeout=10)
+            expect(original[0], 200)
+            expect(coordinator("SELECT replace(saga_id::text,'-','') FROM fixture_start_effect;"), original[1].decode())
+            expect(counts(), "1|1|1|1|1")
+            expect(call("enqueue", start_wire.replace("original", "other")), (503, b"CAPACITY"))
+            stop(proc)
+            proc, port = boot()
+            for action in ("enqueue", "start"):
+                expect(call(action, start_wire), original)
+            expect(call("start-status", "original"), original)
+            expect(counts(), "1|1|1|1|1")
+            progress()
+            expect(stock("SELECT count(*) FROM serial_fixture_effect WHERE operation='reserve';"), "1")
+            print("DC-18/DC-54 Saga enqueue PASS: isolated JOIN, caught conflict, capacity and restart retain one start")
+            return
         trace_headers = {"traceparent": f"00-{trace_id}-{'b' * 16}-01"} if migrate else {}
         with ThreadPoolExecutor(2) as pool:
             first, second = [job.result(timeout=10) for job in (
@@ -2300,8 +2337,12 @@ if __name__ == "__main__":
     parser.add_argument("--version-rollout-only", action="store_true")
     parser.add_argument("--compensation-query-reserve-only", action="store_true")
     parser.add_argument("--worker-fencing-only", action="store_true")
+    parser.add_argument("--enlisted-start-only", action="store_true")
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
+    if args.enlisted_start_only:
+        run(binary, enlisted_start=True)
+        raise SystemExit(0)
     if args.worker_fencing_only:
         run(binary, worker_fencing=True)
         raise SystemExit(0)
@@ -2324,6 +2365,7 @@ if __name__ == "__main__":
         raise SystemExit(0)
     run(binary)
     run(binary, pool_race=True)
+    run(binary, enlisted_start=True)
     run(binary, version_rollout=True)
     run(binary, manual=True)
     run(binary, migrate=True, terminal_wait=True)

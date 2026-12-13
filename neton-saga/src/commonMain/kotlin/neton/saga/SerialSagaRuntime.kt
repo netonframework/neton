@@ -52,7 +52,8 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
     private val db = db
     private val capacityEnabled = capacity != null
     private val writeDb = SerialSagaCapacityDb(db, capacity)
-    private val starts = SagaStarts(SerialSagaWriterDb(writeDb, scope, writerEpoch), scope)
+    private val startWriter = SerialSagaWriterDb(writeDb, scope, writerEpoch)
+    private val starts = SagaStarts(startWriter, scope)
     private val scopeArgs = scope.serialArgs
     private val definitions = definitions.associateBy { it.flow to it.version }.also {
         require(it.size == definitions.size) { "Duplicate Saga flow/version" }
@@ -60,10 +61,28 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
 
     suspend fun start(flow: String, key: String, version: Int, input: JsonElement): SagaStartReceipt {
         boundary()
+        val pending = db.transaction(this) { enqueueStart(flow, key, version, input) }
+        if (status(pending.sagaId) == null) throw SagaStartConflict()
+        return SagaStartReceipt(pending.sagaId, pending.flowVersion)
+    }
+
+    internal suspend fun <T> prepareStart(context: DbContext, block: suspend DbContext.() -> T): T {
+        check(context === db) { "Saga start requires its bound DbContext" }
+        return prepareSagaStart(this, db, startWriter, block)
+    }
+
+    /** Requires db.transaction(runtime). The returned handle is not a committed receipt. */
+    suspend fun enqueueStart(flow: String, key: String, version: Int, input: JsonElement): EnlistedSaga =
+        enlistedSagaStart(this, db) { persistStart(flow, key, version, input) }
+
+    private suspend fun DbContext.persistStart(flow: String, key: String, version: Int, input: JsonElement): EnlistedSaga {
         require(serialKey(flow) && serialKey(key) && version > 0)
         val payload = jsonText(input)
         val trace = currentHttpTrace()
-        val receipt = starts.start(flow, key, version, db.serialSagaDigest("neton-serial-saga-start-v1:$payload")) { receipt ->
+        var created = false
+        val digest = serialSagaDigest("neton-serial-saga-start-v1:$payload")
+        val receipt = starts.bind(this, flow, key, version, digest) { receipt ->
+            created = true
             val definition = requireNotNull(definitions[flow to version]) { "Unsupported Saga flow/version" }
             require(definition.inputSchema.accepts(input)) { "Saga input schema rejected payload" }
             val saga = Checkpoint(receipt.sagaId, flow, version, 0, SerialSagaState.WAITING, null, null, null, input)
@@ -75,8 +94,9 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
                 "trace" to trace?.traceId, "span" to trace?.spanId)) == 1L)
             insert(first, definition.ordered.first().forward.policy, 0)
         }
-        if (status(receipt.sagaId) == null) throw SagaStartConflict()
-        return receipt
+        val saved = lock(receipt.sagaId) ?: throw SagaStartConflict()
+        saved.current?.let { invocation(saved, it) }
+        return EnlistedSaga(receipt.sagaId, receipt.flowVersion, created)
     }
 
     suspend fun findStart(flow: String, key: String): SagaStartReceipt? {
