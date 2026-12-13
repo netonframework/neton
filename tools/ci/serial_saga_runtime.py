@@ -117,7 +117,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
         late_drain=None, version_rollout=False, compensation_query_reserve=False, dependency_group=None,
         first_dependency_status=409, settlement_lock=None, sustained=False, pool_race=False, nested_trace=False,
         terminal_wait=False, next_hop=False, prepare_successor=None, worker_fencing=False, enlisted_start=False,
-        business_start=False, transition_integrity=False):
+        business_start=False, transition_integrity=False, retry_integrity=False):
     assert not business_start or (migrate and (dependencies or next_hop))
     assert not terminal_wait or migrate
     assert not next_hop or migrate
@@ -268,7 +268,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                     if capacity_pressure and operation == "capture":
                         capture_lanes.append(coordinator("SELECT lane FROM ns_serial_saga_worker_capacity ORDER BY lane;"))
                     with lock:
-                        if migrate or interruption or nested_trace or enlisted_start or transition_integrity:
+                        if migrate or interruption or nested_trace or enlisted_start or transition_integrity or retry_integrity:
                             delivery_traces.append((self.path, operation, dict(self.headers)))
                         key = (self.path, operation)
                         traffic[key] += 1
@@ -278,6 +278,9 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                             evidence[operation] = {"ref": intent["ref"], "result": json.loads(result)["result"]}
                         order.append(key)
                     if transition_integrity and self.path == "/serial/dispatch":
+                        self.send_error(503)
+                        return
+                    if retry_integrity and operation == "capture" and drop_receipt.is_set():
                         self.send_error(503)
                         return
                     if (settlement_lock or worker_fencing) and key == ("/serial/dispatch", "reserve"):
@@ -370,13 +373,13 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 **({"SERIAL_CAPACITY_POOL": capacity_pool} if capacity_pool else {}),
                 **({"SERIAL_AUTO": "1"} if auto else {}),
                 **({"SERIAL_PROPAGATE": "1", "SERIAL_ATTEMPTS": "1"}
-                   if migrate or interruption or enlisted_start or transition_integrity else {}),
+                   if migrate or interruption or enlisted_start or transition_integrity or retry_integrity else {}),
                 **({"SERIAL_LEASE_MS": "2000" if interruption == "TIMEOUT" else "30000",
                     "SERIAL_STOP_CONTROL": "1"} if interruption else {}),
                 **({"SERIAL_HTTP_TIMEOUT_MS": "2000"} if interruption == "CLIENT_TIMEOUT" else {}),
                 **({"SERIAL_LEASE_MS": "1000"} if claim_expiry else {}),
                 **({"SERIAL_LEASE_MS": "30000", "SERIAL_HTTP_TIMEOUT_MS": "10000"}
-                   if compensation_query_reserve or worker_fencing else {}),
+                   if compensation_query_reserve or worker_fencing or retry_integrity else {}),
                 **(dict(control, MIGRATION_ENDPOINT=json.dumps(endpoint)) if migrate or manual or backup else {}),
             })
             if (migrate or manual) and capacity_pool is None:
@@ -979,6 +982,59 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             return
 
         start_wire = json.dumps({"key": "original", "version": 1, "input": "order-7"})
+        if retry_integrity:
+            drop_receipt = threading.Event()
+            drop_receipt.set()
+            original = call("start", start_wire, traceparent=f"00-{trace_id}-{'b' * 16}-01")
+            expect(original[0], 200)
+            progress()
+            checkpoint = "SELECT row_to_json(s) FROM ns_serial_saga s;"
+            saved = coordinator(checkpoint)
+            coordinator("CREATE SEQUENCE retry_witness;")
+            for attempt, mutation in enumerate((
+                "NEW.attempt := 0",
+                "NEW.due_ms := 0",
+                "UPDATE ns_serial_saga SET trace_id=repeat('c',32)",
+                "NEW.operation := 'different'",
+            ), 1):
+                coordinator(f"""
+                    CREATE FUNCTION alter_retry() RETURNS trigger LANGUAGE plpgsql AS $$
+                    BEGIN {mutation}; PERFORM nextval('retry_witness'); RETURN NEW; END $$;
+                    CREATE TRIGGER alter_retry BEFORE UPDATE OF due_ms ON ns_serial_saga_intent
+                    FOR EACH ROW WHEN (NEW.lease_until_ms IS NULL AND NEW.operation='capture')
+                    EXECUTE FUNCTION alter_retry();
+                """)
+                expect(call("tick")[0], 500)
+                expect(coordinator("SELECT last_value,is_called FROM retry_witness;"), f"{attempt}|t")
+                expect(coordinator(checkpoint), saved)
+                expect(coordinator("""
+                    SELECT i.attempt,i.result_json IS NULL,i.due_ms=i.lease_until_ms,w.lane
+                    FROM ns_serial_saga_intent i JOIN ns_serial_saga_worker_capacity w
+                      USING(invocation_id,attempt,lease_until_ms) WHERE i.operation='capture';
+                """), f"{attempt}|t|t|RESULT")
+                expect(payment("SELECT count(*) FROM serial_fixture_effect WHERE operation='capture';"), "1")
+                kill(proc)
+                coordinator("""
+                    DROP TRIGGER alter_retry ON ns_serial_saga_intent;
+                    DROP FUNCTION alter_retry();
+                    UPDATE ns_serial_saga_worker_capacity SET lease_until_ms=1;
+                    UPDATE ns_serial_saga_intent SET lease_until_ms=1,due_ms=0 WHERE operation='capture';
+                """)
+                proc, port = boot()
+                expect(call("start", start_wire), original)
+            drop_receipt.clear()
+            progress()
+            expect(order, [("/serial/dispatch", "reserve"), ("/serial/dispatch", "capture")] +
+                   [("/serial/query", "capture")] * 4)
+            expect(call("status", original[1].decode()), (200, b"WAITING|1|reject-shipment"))
+            expect(coordinator("SELECT count(*) FROM ns_serial_saga_worker_capacity;"), "0")
+            expect(coordinator("SELECT lane FROM ns_serial_saga_pending_capacity;"), "RESULT")
+            spans = [dict((k.lower(), v) for k, v in headers.items())["traceparent"].split("-")
+                     for _, _, headers in delivery_traces]
+            expect({parts[1] for parts in spans}, {trace_id})
+            expect(len({parts[2] for parts in spans}), len(order))
+            print("DC-05/18 retry integrity PASS: four rollbacks, one capture, query-only recovery with original trace")
+            return
         if transition_integrity:
             original = call("start", start_wire, traceparent=f"00-{trace_id}-{'b' * 16}-01")
             expect(original[0], 200)
@@ -1301,6 +1357,18 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             """)
             rejected_claim(2)
             coordinator("DROP TRIGGER extend_claim ON ns_serial_saga_intent;")
+            coordinator("""
+                CREATE FUNCTION lose_grant() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    DELETE FROM ns_serial_saga_worker_capacity WHERE invocation_id=NEW.invocation_id;
+                    IF FOUND THEN PERFORM nextval('corrupted_claim'); END IF;
+                    RETURN NEW;
+                END $$;
+                CREATE TRIGGER lose_grant AFTER UPDATE OF attempt ON ns_serial_saga_intent
+                    FOR EACH ROW EXECUTE FUNCTION lose_grant();
+            """)
+            rejected_claim(3)
+            coordinator("DROP TRIGGER lose_grant ON ns_serial_saga_intent;")
 
             replacement = str(uuid.uuid4())
             live = """
@@ -1363,7 +1431,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                     DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION replace_grant();
             """)
             progress()
-            expect(coordinator("SELECT last_value FROM corrupted_claim;"), "3")
+            expect(coordinator("SELECT last_value FROM corrupted_claim;"), "4")
             expect(permit_requests, [("stock", "/serial/dispatch"), ("stock", "/serial/query")])
             expect(payment(effect), "")
             expect(coordinator("""
@@ -1641,6 +1709,29 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                     expect(call("result", capture_wire), (503, b"RETRY_AUTHORITY"))
                 with _hold_fixture_lock(coordinator, "SELECT pg_backend_pid() FROM ns_serial_saga FOR UPDATE;", "saga checkpoint"):
                     expect(call("result", capture_wire), (503, b"RETRY_AUTHORITY"))
+                if late_drain == "evidence-first":
+                    snapshot = """
+                        SELECT row_to_json(s),row_to_json(i) FROM ns_serial_saga s
+                        JOIN ns_serial_saga_intent i ON s.current_invocation=i.invocation_id;
+                    """
+                    saved = coordinator(snapshot)
+                    coordinator("CREATE SEQUENCE evidence_witness;")
+                    for count, mutation in enumerate((
+                        "NEW.drain_result_json := NULL",
+                        "NEW.drain_result_json := jsonb_set(NEW.drain_result_json::jsonb,'{succeeded}','false')::text",
+                        "UPDATE ns_serial_saga SET trace_id=repeat('d',32)",
+                    ), 1):
+                        coordinator(f"""
+                            CREATE FUNCTION alter_evidence() RETURNS trigger LANGUAGE plpgsql AS $$
+                            BEGIN {mutation}; PERFORM nextval('evidence_witness'); RETURN NEW; END $$;
+                            CREATE TRIGGER alter_evidence BEFORE UPDATE OF drain_result_json ON ns_serial_saga_intent
+                            FOR EACH ROW EXECUTE FUNCTION alter_evidence();
+                        """)
+                        expect(call("result", capture_wire)[0], 500)
+                        expect(coordinator("SELECT last_value,is_called FROM evidence_witness;"), f"{count}|t")
+                        expect(coordinator(snapshot), saved)
+                        coordinator("DROP TRIGGER alter_evidence ON ns_serial_saga_intent; DROP FUNCTION alter_evidence();")
+                    print("DC-49 drain evidence PASS: no RECORDED on dropped, replaced or misattributed result")
                 coordinator("""
                     CREATE TABLE fixture_serial_drain_commit (id int PRIMARY KEY);
                     INSERT INTO fixture_serial_drain_commit VALUES(1);
@@ -2551,6 +2642,7 @@ if __name__ == "__main__":
         raise SystemExit(0)
     if args.worker_fencing_only:
         run(binary, worker_fencing=True)
+        run(binary, retry_integrity=True)
         raise SystemExit(0)
     if args.next_hop_only:
         run(binary, migrate=True, next_hop=True)
@@ -2585,6 +2677,7 @@ if __name__ == "__main__":
     run(binary, automatic=True)
     run(binary, claim_expiry=True)
     run(binary, worker_fencing=True)
+    run(binary, retry_integrity=True)
     run(binary, capacity_pressure=True)
     run(binary, compensation_query_reserve=True)
     run(binary, capacity_expiry=True)

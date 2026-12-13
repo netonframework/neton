@@ -248,6 +248,7 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
             UPDATE ns_serial_saga_intent SET drain_result_json=:evidence
             WHERE invocation_id=:inv AND attempt=:attempt AND drain_result_json IS NULL AND result_json IS NULL
         """.trimIndent(), row.args + ("evidence" to body)) == 1L)
+        verifyDelivery(saga, row.copy(drainResult = result))
         return SagaResultDisposition.RECORDED
     }
 
@@ -514,8 +515,36 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
             WHERE invocation_id=:inv AND attempt=:attempt AND result_json IS NULL AND NOT abandoned
         """.trimIndent(), pending.args + ("lease" to lease)) == 1L)
         val claimed = pending.copy(attempt = pending.attempt + 1, leaseUntil = lease, due = lease)
-        check(invocation(saga, pending.intent.ref.invocationId) == claimed) { "Serial Saga claim changed" }
+        verifyDelivery(saga, claimed, permit)
         return Work.Call(saga, claimed, permit)
+    }
+
+    // Re-read after all claim, retry or evidence writes. A successful row count
+    // alone does not establish that a lost reply remains query-only.
+    private suspend fun DbContext.verifyDelivery(saga: Checkpoint, expected: Invocation,
+        permit: SerialSagaWorkerPermit? = null) {
+        val ownership = when {
+            permit != null -> "AND EXISTS (SELECT 1 FROM ns_serial_saga_worker_capacity WHERE $WORKER_BINDING)"
+            serialCapacityGate != null -> """
+                AND NOT EXISTS (SELECT 1 FROM ns_serial_saga_worker_capacity WHERE scope=:pool AND invocation_id=:inv)
+            """
+            else -> ""
+        }
+        val released = if (serialCapacityGate == null) "" else """
+            AND NOT EXISTS (SELECT 1 FROM ns_serial_saga_pending_capacity WHERE scope=:pool AND invocation_id=:inv)
+        """
+        val args = scopeArgs + saga.args + expected.args + (permit?.binding
+            ?: if (serialCapacityGate != null) mapOf("pool" to writeDb.poolKey) else emptyMap())
+        val stored = fetchAll("""
+            SELECT c.*,i.*,to_jsonb(i)->>'drain_result_json' AS drain_result
+            FROM ($CHECKPOINT WHERE $SCOPE AND s.saga_id=CAST(:id AS uuid)) c
+            JOIN ns_serial_saga_intent i ON i.invocation_id=c.current_invocation
+            WHERE i.saga_id=CAST(:id AS uuid) AND i.invocation_id=:inv AND i.attempt=:attempt
+              $ownership $released
+        """.trimIndent(), args).singleOrNull()
+        check(stored != null && stored.checkpoint() == saga && stored.invocation(saga, includeDrain = true) == expected) {
+            "Serial Saga delivery binding changed before commit"
+        }
     }
 
     private class LateSettlement(val reason: SagaDiscardedReplyReason) : RuntimeException()
@@ -537,10 +566,12 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
             return stale
         val applied = result?.let { applyResult(saga, current, it, time) }
         if (applied != SagaResultDisposition.APPLIED && applied != SagaResultDisposition.DEFINITION_UNAVAILABLE) {
+            val due = minOf(time + current.retryMillis, current.intent.deadlineEpochMillis)
             check(execute("""
                 UPDATE ns_serial_saga_intent SET lease_until_ms=NULL,due_ms=:due
                 WHERE invocation_id=:inv AND attempt=:attempt
-            """.trimIndent(), current.args + ("due" to minOf(time + current.retryMillis, current.intent.deadlineEpochMillis))) == 1L)
+            """.trimIndent(), current.args + ("due" to due)) == 1L)
+            verifyDelivery(saga, current.copy(leaseUntil = null, due = due))
         }
         // A transition can block on successor capacity or checkpoint writes after both row locks.
         if (!serialSagaWriterAuthorized(scope, writerEpoch, runtime = writeDb, settling = true))
