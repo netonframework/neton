@@ -8,6 +8,7 @@ import neton.core.annotations.InternalNetonApi
 import neton.database.adapter.sqlx.isPostgresLockUnavailable
 import neton.database.api.DbContext
 import neton.database.api.DbTransactionBridgeApi
+import neton.database.api.markTransactionRollbackOnly
 import neton.database.api.transactionIdentity
 import neton.database.sql.PostgresDialect
 
@@ -203,7 +204,7 @@ class SerialSagaCapacity(
         }
     }
 
-    @OptIn(InternalNetonApi::class)
+    @OptIn(InternalNetonApi::class, DbTransactionBridgeApi::class)
     private suspend fun bind(tx: DbContext) {
         check(tx.dialect is PostgresDialect && tx.inTransaction())
         // Restoring an unlimited timeout after admission lets a blocked checkpoint starve the entire pool.
@@ -214,23 +215,31 @@ class SerialSagaCapacity(
             tx.fetchAll("""
                 SELECT pg_advisory_xact_lock(hashtextextended('neton-saga:serial-capacity:'||:scope,0))::text AS locked
             """.trimIndent(), key)
-            val pinned = tx.fetchAll("""
+            val readProfile = """
                 SELECT pending_limit,pending_compensation,pending_result,worker_limit,worker_compensation,worker_result
                 FROM ns_serial_saga_capacity_profile WHERE scope=:scope
-            """.trimIndent(), key).singleOrNull()
-            if (pinned == null) {
-                check(tx.execute("""
+            """.trimIndent()
+            suspend fun matches() = tx.fetchAll(readProfile, key).singleOrNull()?.let { pinned ->
+                pinned.int("pending_limit") == pending.physical &&
+                    pinned.int("pending_compensation") == pending.compensationReserve &&
+                    pinned.int("pending_result") == pending.resultReserve &&
+                    pinned.int("worker_limit") == workers.physical &&
+                    pinned.int("worker_compensation") == workers.compensationReserve &&
+                    pinned.int("worker_result") == workers.resultReserve
+            }
+            matches()?.let {
+                if (!it) throw SerialSagaCapacityProfileMismatch()
+                return
+            }
+            val inserted = tx.execute("""
                     INSERT INTO ns_serial_saga_capacity_profile
                         (scope,pending_limit,pending_compensation,pending_result,worker_limit,worker_compensation,worker_result)
                     VALUES (:scope,:pl,:pc,:pr,:wl,:wc,:wr)
-                """.trimIndent(), key + limits) == 1L)
-            } else if (pinned.int("pending_limit") != pending.physical ||
-                pinned.int("pending_compensation") != pending.compensationReserve ||
-                pinned.int("pending_result") != pending.resultReserve ||
-                pinned.int("worker_limit") != workers.physical ||
-                pinned.int("worker_compensation") != workers.compensationReserve ||
-                pinned.int("worker_result") != workers.resultReserve) {
-                throw SerialSagaCapacityProfileMismatch()
+                """.trimIndent(), key + limits)
+            if (inserted != 1L || matches() != true) {
+                val failure = SerialSagaCapacityProfileMismatch()
+                tx.markTransactionRollbackOnly(failure)
+                throw failure
             }
         } catch (failure: Exception) {
             if (failure.isPostgresLockUnavailable()) throw RecoveryQueueGateBusy(failure)

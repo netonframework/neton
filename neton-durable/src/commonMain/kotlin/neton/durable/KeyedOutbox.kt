@@ -231,7 +231,13 @@ class DurableClient(
         ) AS fingerprint"""
         suspend fun read() = db.fetchAll("""
             SELECT operation_id::text AS id, request_digest = $OUTBOX_SUBMISSION_DIGEST AS matches,
-                $HAS_EVENT AS published,
+                EXISTS (
+                    SELECT FROM nd_outbox o WHERE o.operation_id=nd_submission.operation_id
+                      AND o.namespace=nd_submission.namespace AND o.tenant=nd_submission.tenant
+                      AND o.caller_scope=nd_submission.caller_scope
+                      AND to_jsonb(o)->>'fanout_invocation_id' IS NULL
+                      AND ${singleEventMatches("o", "nd_submission")}
+                ) AS published,
                 (details_compacted OR retention_until <= extract(epoch FROM clock_timestamp())) AS expired
                 $envelope
             FROM nd_submission WHERE $SCOPED_KEY
@@ -245,7 +251,7 @@ class DurableClient(
             val fingerprint = prior.stringOrNull("fingerprint") ?: throw OutboxWriterUnavailable()
             bridge.verifyAtOwnerExit {
                 val saved = read() ?: throw OutboxAdmissionRejected()
-                if (!saved.boolean("matches") || saved.boolean("expired") || saved.string("id") != id ||
+                if (!saved.boolean("matches") || !saved.boolean("published") || saved.boolean("expired") || saved.string("id") != id ||
                     saved.stringOrNull("fingerprint") != fingerprint) throw OutboxAdmissionRejected()
             }
         }
@@ -380,7 +386,6 @@ private fun requireOutboxKeys(vararg values: String) {
 }
 
 private const val MAX_PAYLOAD = 16_384
-private const val HAS_EVENT = "EXISTS (SELECT 1 FROM nd_outbox o WHERE o.operation_id=nd_submission.operation_id)"
 internal const val MAX_OUTBOX_SUBMISSIONS = 4096L
 private const val SCOPED_KEY = "namespace=:ns AND tenant=:tenant AND caller_scope=:caller AND submission_key=:key"
 internal const val OUTBOX_SUBMISSION_DIGEST = "'v1:sha256:' || encode(sha256(convert_to(:input, 'UTF8')), 'hex')"

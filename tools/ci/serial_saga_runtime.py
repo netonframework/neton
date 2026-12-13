@@ -4226,7 +4226,7 @@ def native(binary):
         if result.returncode:
             print(result.stderr, file=sys.stderr, end="")
         result.check_returncode()
-        expect("[  PASSED  ] 15 tests." in result.stdout.splitlines(), True)
+        expect("[  PASSED  ] 17 tests." in result.stdout.splitlines(), True)
 
 
 if __name__ == "__main__":

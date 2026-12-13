@@ -123,6 +123,8 @@ def mixed_deadlines(binary):
     with ExitStack() as stack:
         uri, sql = stack.enter_context(database("outbox"))
         token = secrets.token_hex(32)
+        # Validate the real schema at boot, then install the read-delay probe.
+        _, port = start(stack, binary, "outbox", uri, token)
         # Only stall the last envelope read after deferred writes have run.
         # The sequence survives rollback and proves the first check was in time.
         sql("""
@@ -153,7 +155,6 @@ def mixed_deadlines(binary):
             END $$;
             CREATE VIEW nd_outbox AS SELECT * FROM fixture_envelopes WHERE hold_exit(operation_id,accept_until);
         """)
-        _, port = start(stack, binary, "outbox", uri, token)
         for index, route in enumerate(("batch", "batch-join"), 1):
             cutoff = int(sql("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint+2;"))
             wire = json.dumps(dict(key=route, deadline=cutoff+600, firstDeadline=cutoff))
@@ -310,6 +311,15 @@ def run(binary):
             for future in futures[1:]:
                 expect(future.result(), (200, result))
         expect(counts(), "1|3|3")
+        # The original key and request digest still match; the stored envelope no longer does.
+        sql("UPDATE nd_outbox SET payload='substituted' WHERE operation_id=:'id';", id=result.decode())
+        expect(call("find", body("race")), (200, b"UNKNOWN"))
+        for op in ("submit", "join"):
+            expect(call(op, race, second), (503, b"UNKNOWN"))
+            expect(counts(), "1|3|3")
+        sql("UPDATE nd_outbox SET payload='raced' WHERE operation_id=:'id';", id=result.decode())
+        expect(call("find", body("race")), (200, result))
+        expect(call("submit", race, second), (200, result))
         expect(sql("""
             SELECT destination,target_id,subscription_version,schema_version,kind,reply_mode,payload,delivery_state
             FROM nd_outbox JOIN nd_submission USING (operation_id,namespace,tenant,caller_scope)

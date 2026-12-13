@@ -5,6 +5,8 @@ import kotlinx.coroutines.sync.withLock
 import neton.core.annotations.InternalNetonApi
 import neton.database.adapter.sqlx.isPostgresLockUnavailable
 import neton.database.api.DbContext
+import neton.database.api.DbTransactionBridgeApi
+import neton.database.api.markTransactionRollbackOnly
 import neton.database.sql.PostgresDialect
 
 enum class RecoveryQueueLane { NORMAL, COMPENSATION, RESULT }
@@ -128,19 +130,25 @@ class PostgresRecoveryQueueGate(private val scope: String, private val physical:
         return result
     }
 
+    @OptIn(DbTransactionBridgeApi::class)
     private suspend fun DbContext.bindProfile(): Boolean {
         val key = mapOf("scope" to scope)
         fetchAll("SELECT pg_advisory_xact_lock(hashtextextended('neton-saga:recovery-queue:'||:scope,0))::text AS locked", key)
-        val pinned = fetchAll("""
+        suspend fun matches() = fetchAll("""
             SELECT physical_limit,compensation_reserve,result_reserve FROM ns_recovery_queue_profile WHERE scope=:scope
-        """.trimIndent(), key).singleOrNull()
-        if (pinned != null) return pinned.int("physical_limit") == physical &&
-            pinned.int("compensation_reserve") == compensationReserve && pinned.int("result_reserve") == resultReserve
-        check(execute("""
+        """.trimIndent(), key).singleOrNull()?.let { pinned ->
+            pinned.int("physical_limit") == physical && pinned.int("compensation_reserve") == compensationReserve &&
+                pinned.int("result_reserve") == resultReserve
+        }
+        matches()?.let { return it }
+        val inserted = execute("""
             INSERT INTO ns_recovery_queue_profile(scope,physical_limit,compensation_reserve,result_reserve)
             VALUES (:scope,:physical,:compensation,:result)
-        """.trimIndent(), key + mapOf("physical" to physical, "compensation" to compensationReserve, "result" to resultReserve)) == 1L)
-        return true
+        """.trimIndent(), key + mapOf("physical" to physical, "compensation" to compensationReserve, "result" to resultReserve))
+        if (inserted == 1L && matches() == true) return true
+        // A caller can handle a denial locally. Never commit a failed first binding or its trigger effects.
+        markTransactionRollbackOnly(IllegalStateException("Recovery queue profile was not persisted as requested"))
+        return false
     }
 }
 

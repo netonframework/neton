@@ -140,11 +140,12 @@ internal class OutboxReader(private val db: DbContext, private val bridge: Durab
             db.transaction {
                 val profile = lockReadWriter() ?: return@transaction SubmissionLookup.Unknown
                 // A detached anchor must not silently become a single EVENT while siblings still reference it.
-                val bound = if (!profile.boolean("groups_enabled")) "TRUE" else """
+                val single = """(o.operation_id IS NULL OR s.details_compacted OR
+                    s.retention_until<=extract(epoch FROM statement_timestamp()) OR ${singleEventMatches("o", "s")})"""
+                val bound = if (!profile.boolean("groups_enabled")) single else """
                     CASE WHEN o.fanout_invocation_id IS NULL THEN NOT EXISTS (
                         SELECT FROM nd_outbox sibling WHERE sibling.fanout_invocation_id=s.operation_id
-                    ) AND (o.operation_id IS NULL OR s.details_compacted OR
-                        s.retention_until<=extract(epoch FROM statement_timestamp()) OR ${singleEventMatches("o", "s")})
+                    ) AND $single
                     ELSE ${outboxGroupIntact("o.fanout_invocation_id")} IS TRUE END
                 """
                 val row = fetchAll("""

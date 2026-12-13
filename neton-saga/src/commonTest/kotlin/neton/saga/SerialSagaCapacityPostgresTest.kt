@@ -251,6 +251,77 @@ class SerialSagaCapacityPostgresTest {
         }
     }
 
+    @Test
+    fun rewrittenFirstProfileRollsBackBeforeAdmission() = postgres { left, right, scope ->
+        val key = mapOf("scope" to scope)
+        val marker = "$scope-marker"
+        assertFailsWith<SerialSagaCapacityProfileMismatch> {
+            left.transaction {
+                capacity(marker).withGate(this) {}
+                execute("""
+                    CREATE TEMP TABLE ns_serial_saga_capacity_profile
+                    (LIKE ns_serial_saga_capacity_profile INCLUDING ALL) ON COMMIT DROP
+                """.trimIndent())
+                execute("""
+                    CREATE FUNCTION pg_temp.rewrite_capacity() RETURNS trigger LANGUAGE plpgsql AS $$
+                    BEGIN
+                        UPDATE ns_serial_saga_capacity_profile SET worker_limit = NEW.worker_limit + 1
+                        WHERE scope = NEW.scope;
+                        RETURN NEW;
+                    END;
+                    $$
+                """.trimIndent())
+                execute("""
+                    CREATE TRIGGER rewrite_capacity AFTER INSERT ON ns_serial_saga_capacity_profile
+                    FOR EACH ROW EXECUTE FUNCTION pg_temp.rewrite_capacity()
+                """.trimIndent())
+                assertFailsWith<SerialSagaCapacityProfileMismatch> {
+                    capacity(scope).withGate(this) { error("rewritten profile reached admission") }
+                }
+            }
+        }
+        right.transaction {
+            assertTrue(fetchAll("SELECT 1 FROM ns_serial_saga_capacity_profile WHERE scope=:scope",
+                mapOf("scope" to marker)).isEmpty())
+            capacity(scope).withGate(this) { reservePending("retry", NORMAL) }
+            assertEquals(limits.physical, fetchAll("""
+                SELECT worker_limit FROM ns_serial_saga_capacity_profile WHERE scope=:scope
+            """.trimIndent(), key).single().int("worker_limit"))
+        }
+    }
+
+    @Test
+    fun handledFirstQueueDenialCannotCommitTriggerWrites() = postgres { left, right, scope ->
+        val gate = PostgresRecoveryQueueGate(scope, 3, 1, 1)
+        val failure = assertFailsWith<IllegalStateException> {
+            left.transaction {
+                execute("""
+                    CREATE TEMP TABLE ns_recovery_queue_profile
+                    (LIKE ns_recovery_queue_profile INCLUDING ALL) ON COMMIT DROP
+                """.trimIndent())
+                execute("""
+                    CREATE FUNCTION pg_temp.suppress_profile() RETURNS trigger LANGUAGE plpgsql AS $$
+                    BEGIN
+                        INSERT INTO public.ns_recovery_queue_profile VALUES (NEW.scope,4,1,1);
+                        RETURN NULL;
+                    END;
+                    $$
+                """.trimIndent())
+                execute("""
+                    CREATE TRIGGER suppress_profile BEFORE INSERT ON ns_recovery_queue_profile
+                    FOR EACH ROW EXECUTE FUNCTION pg_temp.suppress_profile()
+                """.trimIndent())
+                assertFalse(gate.enter(this))
+            }
+        }
+        assertEquals("Recovery queue profile was not persisted as requested", failure.message)
+        right.transaction {
+            assertTrue(fetchAll("SELECT 1 FROM ns_recovery_queue_profile WHERE scope=:scope",
+                mapOf("scope" to scope)).isEmpty())
+            assertTrue(gate.enter(this))
+        }
+    }
+
     private val limits = SerialSagaCapacityLimits(3, 1, 1)
     private fun capacity(scope: String) = SerialSagaCapacity(scope, limits, limits)
 

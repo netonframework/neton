@@ -78,6 +78,24 @@ def run(binary):
                 expect(call("start-status", "dc18-payment")[0], 404)
                 expect(pending(), "0")
 
+        coordinator("""
+            CREATE SEQUENCE fixture_capacity_rewrites;
+            CREATE FUNCTION fixture_rewrite_profile() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                PERFORM nextval('fixture_capacity_rewrites');
+                UPDATE ns_recovery_queue_profile SET physical_limit=physical_limit+1 WHERE scope=NEW.scope;
+                RETURN NEW;
+            END $$;
+            CREATE TRIGGER rewrite_profile AFTER INSERT ON ns_recovery_queue_profile
+                FOR EACH ROW EXECUTE FUNCTION fixture_rewrite_profile();
+        """)
+        expect(call("start", f"dc18-payment|1|{expiry}", instance=other_port),
+               (503, b"RECOVERY_QUEUE_PAUSED:PROFILE_MISMATCH"))
+        expect(coordinator("SELECT is_called FROM fixture_capacity_rewrites;"), "t")
+        expect(coordinator("SELECT count(*) FROM ns_recovery_queue_profile;"), "0")
+        expect(call("start-status", "dc18-payment")[0], 404)
+        expect(pending(), "0")
+        coordinator("DROP TRIGGER rewrite_profile ON ns_recovery_queue_profile;")
         # Retry the original key and prepare three in-flight workflows using actual participant decisions.
         charging = begin("dc18-payment")
         expect(call("start", f"dc18-blocked|1|{expiry}")[0], 503)
