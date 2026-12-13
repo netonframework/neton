@@ -26,7 +26,16 @@ class SerialSagaWorkerPermit internal constructor(
     val leaseUntilMillis: Long,
     internal val scope: String,
     internal val token: String,
-)
+    internal val lane: RecoveryQueueLane,
+) {
+    internal val binding get() = mapOf("pool" to scope, "inv" to invocationId, "attempt" to attempt,
+        "token" to token, "lane" to lane.name, "grant" to leaseUntilMillis)
+}
+
+internal const val WORKER_BINDING = """
+    scope=:pool AND invocation_id=:inv AND attempt=:attempt AND token=CAST(:token AS uuid)
+    AND lane=:lane AND lease_until_ms=:grant
+"""
 
 /**
  * V015 capacity for all cooperating runtimes on one authoritative PostgreSQL writer. Use the same
@@ -89,6 +98,7 @@ class SerialSagaCapacity(
                 INSERT INTO ns_serial_saga_pending_capacity(scope,invocation_id,lane)
                 VALUES (:scope,:inv,:lane)
             """.trimIndent(), args + ("lane" to lane.name)) == 1L)
+            check(pendingLane(invocationId) == lane) { "Serial Saga pending reservation changed" }
         }
 
         suspend fun pendingLane(invocationId: String): RecoveryQueueLane? =
@@ -118,22 +128,26 @@ class SerialSagaCapacity(
             reapExpired()
             if (pause(workers, usage(WORKER), lane) != null) return null
             val row = tx.fetchAll("""
-                INSERT INTO ns_serial_saga_worker_capacity(scope,invocation_id,lane,attempt,lease_until_ms)
-                SELECT :scope,:inv,:lane,:attempt,:lease WHERE :lease > $CLOCK
-                ON CONFLICT (scope,invocation_id) DO NOTHING RETURNING token::text AS token
+                WITH grant_token AS MATERIALIZED (SELECT gen_random_uuid() AS token),
+                admitted AS (
+                    INSERT INTO ns_serial_saga_worker_capacity(scope,invocation_id,lane,attempt,lease_until_ms,token)
+                    SELECT :scope,:inv,:lane,:attempt,:lease,token FROM grant_token WHERE :lease > $CLOCK
+                    ON CONFLICT (scope,invocation_id) DO NOTHING RETURNING token
+                ) SELECT g.token::text AS token FROM grant_token g CROSS JOIN admitted
             """.trimIndent(), args + mapOf("lane" to lane.name, "attempt" to attempt, "lease" to leaseUntilMillis))
                 .singleOrNull() ?: return null
-            return SerialSagaWorkerPermit(invocationId, attempt, leaseUntilMillis, scope, row.string("token"))
+            val permit = SerialSagaWorkerPermit(invocationId, attempt, leaseUntilMillis, scope, row.string("token"), lane)
+            check(tx.fetchAll("SELECT 1 FROM $WORKER WHERE $WORKER_BINDING", permit.binding).size == 1) {
+                "Serial Saga worker reservation changed"
+            }
+            return permit
         }
 
         /** Called after transport returns, including a stale finish; never remove a newer lease. */
         suspend fun releaseWorker(permit: SerialSagaWorkerPermit): Boolean {
+            requireOwner()
             require(permit.scope == scope)
-            return tx.execute("""
-                DELETE FROM ns_serial_saga_worker_capacity
-                WHERE scope=:scope AND invocation_id=:inv AND attempt=:attempt AND token=CAST(:token AS uuid)
-            """.trimIndent(), invocationKey(permit.invocationId) +
-                mapOf("attempt" to permit.attempt, "token" to permit.token)) == 1L
+            return tx.execute("DELETE FROM $WORKER WHERE $WORKER_BINDING", permit.binding) == 1L
         }
 
         /** Migration must not copy a live transport permit to another writer. */

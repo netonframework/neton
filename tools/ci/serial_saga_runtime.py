@@ -116,7 +116,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
         capacity_expiry=False, result_race=None, backup=False, interruption=None, dependencies=(), timer_dependency=None,
         late_drain=None, version_rollout=False, compensation_query_reserve=False, dependency_group=None,
         first_dependency_status=409, settlement_lock=None, sustained=False, pool_race=False, nested_trace=False,
-        terminal_wait=False, next_hop=False, prepare_successor=None):
+        terminal_wait=False, next_hop=False, prepare_successor=None, worker_fencing=False):
     assert not terminal_wait or migrate
     assert not next_hop or migrate
     assert not settlement_lock or (migrate and settlement_lock in ("checkpoint", "intent", "live", "write", "lease"))
@@ -209,6 +209,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
         attempt_logs = []
         trace_id = "a" * 32
         order = []
+        permit_requests = []
         lock = threading.Lock()
         refund_committed = threading.Event()
         release_old_reply = threading.Event()
@@ -238,6 +239,8 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                     pass
 
                 def do_POST(self):
+                    if worker_fencing:
+                        permit_requests.append((role, self.path))
                     expect(self.headers["Authorization"], "Bearer " + token)
                     raw = self.rfile.read(int(self.headers["Content-Length"]))
                     intent = json.loads(raw)
@@ -265,7 +268,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                         if status == 200:
                             evidence[operation] = {"ref": intent["ref"], "result": json.loads(result)["result"]}
                         order.append(key)
-                    if settlement_lock and key == ("/serial/dispatch", "reserve"):
+                    if (settlement_lock or worker_fencing) and key == ("/serial/dispatch", "reserve"):
                         normal_committed.set()
                         expect(release_normal_reply.wait(timeout=8), True)
                     if (lost_release is not None and intent["ref"]["sagaId"] == lost_release
@@ -359,7 +362,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 **({"SERIAL_HTTP_TIMEOUT_MS": "2000"} if interruption == "CLIENT_TIMEOUT" else {}),
                 **({"SERIAL_LEASE_MS": "1000"} if claim_expiry else {}),
                 **({"SERIAL_LEASE_MS": "30000", "SERIAL_HTTP_TIMEOUT_MS": "10000"}
-                   if compensation_query_reserve else {}),
+                   if compensation_query_reserve or worker_fencing else {}),
                 **(dict(control, MIGRATION_ENDPOINT=json.dumps(endpoint)) if migrate or manual or backup else {}),
             })
             if (migrate or manual) and capacity_pool is None:
@@ -1099,6 +1102,126 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
         pre_terminal = json.loads(call("archive", json.dumps(archived), operator)[1])
         expect(pre_terminal["decision"], "CONFLICT")
         expect(call("status", saga), (200, b"WAITING|1|reserve"))
+        if worker_fencing:
+            invocation = coordinator("SELECT invocation_id FROM ns_serial_saga_intent WHERE operation='reserve';")
+            pending = "SELECT scope,invocation_id,lane FROM ns_serial_saga_pending_capacity;"
+            workers = "SELECT count(*) FROM ns_serial_saga_worker_capacity;"
+            effect = "SELECT invocation_id,saga_id,operation FROM serial_fixture_effect;"
+            checkpoint = "SELECT row_to_json(s) FROM ns_serial_saga s;"
+            original = coordinator(checkpoint)
+            expect(coordinator(pending), f"serial-fixture|{invocation}|NORMAL")
+            # Sequence advancement survives rollback, so an unrelated 500 cannot pass this check.
+            coordinator("""
+                CREATE SEQUENCE corrupted_claim;
+                CREATE FUNCTION corrupt_worker_lane() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    UPDATE ns_serial_saga_worker_capacity SET lane='RESULT'
+                    WHERE scope=NEW.scope AND invocation_id=NEW.invocation_id AND lane='NORMAL';
+                    IF FOUND THEN PERFORM nextval('corrupted_claim'); END IF;
+                    RETURN NEW;
+                END $$;
+                CREATE TRIGGER corrupt_claim AFTER INSERT ON ns_serial_saga_worker_capacity
+                    FOR EACH ROW EXECUTE FUNCTION corrupt_worker_lane();
+            """)
+            def rejected_claim(index):
+                expect(call("tick")[0], 500)
+                expect(coordinator("SELECT last_value,is_called FROM corrupted_claim;"), f"{index}|t")
+                expect(coordinator("""
+                    SELECT invocation_id,attempt,lease_until_ms IS NULL,result_json IS NULL
+                    FROM ns_serial_saga_intent;
+                """), f"{invocation}|0|t|t")
+                expect(coordinator(checkpoint), original)
+                expect(coordinator(pending), f"serial-fixture|{invocation}|NORMAL")
+                expect(coordinator(workers), "0")
+                expect(permit_requests, [])
+                expect(stock(effect), "")
+
+            rejected_claim(1)
+            coordinator("""
+                DROP TRIGGER corrupt_claim ON ns_serial_saga_worker_capacity;
+                CREATE FUNCTION extend_claim() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    NEW.lease_until_ms := NEW.lease_until_ms + 1000;
+                    PERFORM nextval('corrupted_claim');
+                    RETURN NEW;
+                END $$;
+                CREATE TRIGGER extend_claim BEFORE UPDATE OF attempt ON ns_serial_saga_intent
+                    FOR EACH ROW EXECUTE FUNCTION extend_claim();
+            """)
+            rejected_claim(2)
+            coordinator("DROP TRIGGER extend_claim ON ns_serial_saga_intent;")
+
+            replacement = str(uuid.uuid4())
+            live = """
+                SELECT row_to_json(i),row_to_json(w) FROM ns_serial_saga_intent i
+                JOIN ns_serial_saga_worker_capacity w USING (invocation_id,attempt,lease_until_ms)
+                WHERE i.invocation_id=:'id' AND i.attempt=1 AND i.result_json IS NULL
+                  AND w.scope='serial-fixture' AND w.lane='NORMAL' AND w.token=CAST(:'token' AS uuid)
+                  AND i.lease_until_ms > extract(epoch FROM clock_timestamp())*1000;
+            """
+            with ThreadPoolExecutor(1) as pool:
+                tick = pool.submit(progress)
+                try:
+                    expect(normal_committed.wait(timeout=6), True)
+                    expect(stock(effect), f"{invocation}|{saga}|reserve")
+                    expect(json.loads(wires["reserve"])["ref"]["invocationId"], invocation)
+                    expect(coordinator("""
+                        UPDATE ns_serial_saga_worker_capacity SET token=CAST(:'token' AS uuid)
+                        WHERE invocation_id=:'id' AND token<>CAST(:'token' AS uuid)
+                          AND lease_until_ms > extract(epoch FROM clock_timestamp())*1000
+                        RETURNING invocation_id;
+                    """, id=invocation, token=replacement), invocation)
+                    held = coordinator(live, id=invocation, token=replacement)
+                    expect(bool(held), True)
+                    expect(tick.done(), False)
+                finally:
+                    release_normal_reply.set()
+                tick.result(timeout=8)
+
+            expect(coordinator(live, id=invocation, token=replacement), held)
+            expect(coordinator(checkpoint), original)
+            expect(coordinator(pending), "")
+            expect(call("status", saga), (200, b"WAITING|1|reserve"))
+            expect(permit_requests, [("stock", "/serial/dispatch")])
+            stop(proc)
+            coordinator("""
+                UPDATE ns_serial_saga_worker_capacity SET lease_until_ms=1 WHERE invocation_id=:'id';
+                UPDATE ns_serial_saga_intent SET lease_until_ms=1,due_ms=0 WHERE invocation_id=:'id';
+            """, id=invocation)
+            proc, port = boot()
+            progress()
+            expect(permit_requests, [("stock", "/serial/dispatch"), ("stock", "/serial/query")])
+            expect(order, [("/serial/dispatch", "reserve"), ("/serial/query", "reserve")])
+            expect(stock(effect), f"{invocation}|{saga}|reserve")
+            expect(coordinator("""
+                SELECT invocation_id,attempt,succeeded,lease_until_ms IS NULL,result_json IS NOT NULL
+                FROM ns_serial_saga_intent WHERE operation='reserve';
+            """), f"{invocation}|2|t|t|t")
+            expect(coordinator(workers), "0")
+            expect(call("status", saga), (200, b"WAITING|1|capture"))
+            # Change the grant at COMMIT, after all claim-side checks but before transport admission.
+            coordinator("""
+                CREATE FUNCTION replace_grant() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    UPDATE ns_serial_saga_worker_capacity SET token=gen_random_uuid()
+                    WHERE invocation_id=NEW.invocation_id AND token=NEW.token;
+                    IF FOUND THEN PERFORM nextval('corrupted_claim'); END IF;
+                    RETURN NULL;
+                END $$;
+                CREATE CONSTRAINT TRIGGER replace_grant AFTER INSERT ON ns_serial_saga_worker_capacity
+                    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION replace_grant();
+            """)
+            progress()
+            expect(coordinator("SELECT last_value FROM corrupted_claim;"), "3")
+            expect(permit_requests, [("stock", "/serial/dispatch"), ("stock", "/serial/query")])
+            expect(payment(effect), "")
+            expect(coordinator("""
+                SELECT i.operation,i.attempt,w.lane,i.result_json IS NULL
+                FROM ns_serial_saga_intent i JOIN ns_serial_saga_worker_capacity w
+                  USING(invocation_id,attempt,lease_until_ms);
+            """), "capture|1|RESULT|t")
+            print("Serial Saga worker fencing PASS: corrupt claim rolled back, stale ACK discarded, original queried once")
+            return
         if settlement_lock:
             plan = json.dumps(dict(migrationId="settlement-drain", source=source_endpoint, target=target_endpoint,
                                    scope=dict(namespace="serial-fixture", tenant="local", caller="checkout"),
@@ -2176,8 +2299,12 @@ if __name__ == "__main__":
     parser.add_argument("--next-hop-only", action="store_true")
     parser.add_argument("--version-rollout-only", action="store_true")
     parser.add_argument("--compensation-query-reserve-only", action="store_true")
+    parser.add_argument("--worker-fencing-only", action="store_true")
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
+    if args.worker_fencing_only:
+        run(binary, worker_fencing=True)
+        raise SystemExit(0)
     if args.next_hop_only:
         run(binary, migrate=True, next_hop=True)
         raise SystemExit(0)
@@ -2206,6 +2333,7 @@ if __name__ == "__main__":
     run(binary, takeover=True)
     run(binary, automatic=True)
     run(binary, claim_expiry=True)
+    run(binary, worker_fencing=True)
     run(binary, capacity_pressure=True)
     run(binary, compensation_query_reserve=True)
     run(binary, capacity_expiry=True)

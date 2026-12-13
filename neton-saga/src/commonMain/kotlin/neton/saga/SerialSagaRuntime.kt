@@ -277,13 +277,20 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
     private suspend fun transportState(call: Work.Call): Row? = db.transaction {
         limitSerialSagaWaits()
         if (!serialSagaWriterAuthorized(scope, writerEpoch, runtime = writeDb)) return@transaction null
+        val permit = call.permit
+        val owned = if (permit == null) "" else
+            "AND EXISTS (SELECT 1 FROM ns_serial_saga_worker_capacity WHERE $WORKER_BINDING)"
         fetchAll("""
             SELECT LEAST(i.lease_until_ms,i.deadline_ms)-floor(extract(epoch FROM clock_timestamp())*1000)::bigint AS millis,
-                s.trace_id,s.start_span_id
+                s.trace_id,s.start_span_id,i.*,to_jsonb(i)->>'drain_result_json' AS drain_result
             FROM ns_serial_saga_intent i JOIN ns_serial_saga s ON s.current_invocation=i.invocation_id
             WHERE i.invocation_id=:inv AND i.attempt=:attempt AND i.lease_until_ms IS NOT NULL
+              AND i.saga_id=s.saga_id AND s.saga_id=CAST(:id AS uuid) $owned
               AND i.result_json IS NULL AND NOT i.abandoned AND s.state IN ('WAITING','COMPENSATING')
-        """.trimIndent(), call.invocation.args).singleOrNull()
+        """.trimIndent(), call.saga.args + (permit?.binding ?: call.invocation.args)).singleOrNull()?.takeIf {
+            it.stringOrNull("trace_id") == call.saga.traceId && it.stringOrNull("start_span_id") == call.saga.startSpanId &&
+                call.matches(it.invocation(call.saga, writerEpoch != 0L))
+        }
     }
 
     /** Run in an application-owned lifecycle. Cancel and join before closing the transport or database.
@@ -472,15 +479,17 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
             UPDATE ns_serial_saga_intent SET attempt=attempt+1,lease_until_ms=:lease,due_ms=:lease
             WHERE invocation_id=:inv AND attempt=:attempt AND result_json IS NULL AND NOT abandoned
         """.trimIndent(), pending.args + ("lease" to lease)) == 1L)
-        return Work.Call(pending.copy(attempt = pending.attempt + 1, leaseUntil = lease), permit)
+        val claimed = pending.copy(attempt = pending.attempt + 1, leaseUntil = lease, due = lease)
+        check(invocation(saga, pending.intent.ref.invocationId) == claimed) { "Serial Saga claim changed" }
+        return Work.Call(saga, claimed, permit)
     }
 
     private class LateSettlement(val reason: SagaDiscardedReplyReason) : RuntimeException()
 
     private suspend fun DbContext.finish(call: Work.Call, result: SagaStepResult?): SagaDiscardedReplyReason? {
-        call.permit?.let { checkNotNull(serialCapacityGate).releaseWorker(it) }
         val ref = call.invocation.intent.ref
         val stale = SagaDiscardedReplyReason.STALE_CLAIM.takeIf { result != null }
+        call.permit?.let { if (!checkNotNull(serialCapacityGate).releaseWorker(it)) return stale }
         val saga = lock(ref.sagaId) ?: return stale
         val current = checkNotNull(findInvocation(saga, ref.invocationId, forUpdate = true))
         // The writer fence stabilizes the phase, not the clock. Either row lock may
@@ -488,7 +497,8 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
         if (!serialSagaWriterAuthorized(scope, writerEpoch, runtime = writeDb, settling = true))
             return SagaDiscardedReplyReason.FENCED_WRITER.takeIf { result != null }
         val time = now()
-        if (saga.current != ref.invocationId || current.attempt != call.invocation.attempt ||
+        if (saga.current != ref.invocationId || !call.matches(current) ||
+            saga.traceId != call.saga.traceId || saga.startSpanId != call.saga.startSpanId ||
             (current.leaseUntil ?: 0) <= time || saga.state == SerialSagaState.NEEDS_ATTENTION)
             return stale
         val applied = result?.let { applyResult(saga, current, it, time) }
@@ -696,7 +706,8 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
 
     private fun Row.checkpoint() = Checkpoint(string("id"), string("flow_name"), int("flow_version"), int("revision"),
         SerialSagaState.valueOf(string("state")), stringOrNull("current_invocation"), stringOrNull("stop_reason"),
-        stringOrNull("attention_reason"), Json.parseToJsonElement(string("input_json")))
+        stringOrNull("attention_reason"), Json.parseToJsonElement(string("input_json")),
+        stringOrNull("trace_id"), stringOrNull("start_span_id"))
 
     private fun Row.invocation(saga: Checkpoint, includeDrain: Boolean = false): Invocation {
         val ref = SagaInvocationRef(saga.id, saga.version, string("step_id"),
@@ -722,7 +733,8 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
     private suspend fun boundary() = check(!db.inTransaction()) { "Saga API requires its own transaction boundary" }
 
     private data class Checkpoint(val id: String, val flow: String, val version: Int, val revision: Int,
-        val state: SerialSagaState, val current: String?, val stop: String?, val attention: String?, val input: JsonElement) {
+        val state: SerialSagaState, val current: String?, val stop: String?, val attention: String?, val input: JsonElement,
+        val traceId: String? = null, val startSpanId: String? = null) {
         val args get() = mapOf("id" to id)
     }
 
@@ -734,7 +746,12 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
 
     private sealed interface Work {
         data object Advanced : Work
-        data class Call(val invocation: Invocation, val permit: SerialSagaWorkerPermit?) : Work
+        data class Call(val saga: Checkpoint, val invocation: Invocation, val permit: SerialSagaWorkerPermit?) : Work {
+            // A scheduler can move due time or shorten a lease, never extend the original grant.
+            fun matches(current: Invocation): Boolean = current.leaseUntil != null &&
+                current.leaseUntil <= checkNotNull(invocation.leaseUntil) &&
+                current == invocation.copy(due = current.due, leaseUntil = current.leaseUntil)
+        }
     }
 }
 
@@ -742,7 +759,7 @@ private const val CLOCK = "floor(extract(epoch FROM clock_timestamp())*1000)::bi
 private const val SCOPE = "b.namespace=:ns AND b.tenant=:tenant AND b.caller_scope=:caller"
 private const val CHECKPOINT = """
     SELECT replace(s.saga_id::text,'-','') AS id,b.flow_name,b.flow_version,s.input_json,s.revision,
-           s.state,s.current_invocation,s.stop_reason,s.attention_reason
+           s.state,s.current_invocation,s.stop_reason,s.attention_reason,s.trace_id,s.start_span_id
     FROM ns_serial_saga s JOIN ns_saga_start b ON b.saga_id=s.saga_id
 """
 private const val INTENT_COLUMNS = """
