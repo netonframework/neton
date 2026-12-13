@@ -131,6 +131,23 @@ def verify_member_recovery(binary):
         sql("INSERT INTO nd_outbox SELECT * FROM missing_peer;")
         siblings = "SELECT to_jsonb(o) FROM nd_outbox o WHERE target_id<>'ledger' ORDER BY target_id;"
         before = sql(siblings)
+        sql("""
+            CREATE SEQUENCE peer_fault;
+            CREATE FUNCTION change_peer() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                UPDATE nd_outbox SET delivery_state='READY', replay_limit=attempts+1 WHERE target_id='warehouse';
+                IF FOUND THEN PERFORM nextval('peer_fault'); END IF;
+                RETURN NULL;
+            END $$;
+            CREATE CONSTRAINT TRIGGER change_peer AFTER INSERT ON nd_management_audit
+                DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION change_peer();
+        """)
+        expect(request(port, "/outbox/recover", command, token), (503, b"UNKNOWN"))
+        expect(sql("SELECT is_called FROM peer_fault;"), "t")
+        expect(sql(siblings), before)
+        expect(sql("SELECT count(*) FROM nd_outbox WHERE delivery_state='QUARANTINED' AND replay_limit=0;"), "3")
+        expect(sql("SELECT count(*) FROM nd_management_command;"), "0")
+        sql("DROP TRIGGER change_peer ON nd_management_audit; DROP FUNCTION change_peer(); DROP SEQUENCE peer_fault;")
         decision = request(port, "/outbox/recover", command, token)
         expect(decision[0], 200)
         expect(json.loads(decision[1])["decision"], "APPLIED")

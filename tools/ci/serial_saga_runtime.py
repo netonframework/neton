@@ -3981,11 +3981,12 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                     expect(call("management-audit", query, operator), (503, b"UNKNOWN"))
                 expect((target(audit_sql), target(archived_sql)), before)
 
-            # Neither fault changes the request digest, result body, receipt or audit.
-            # A recovery could not have applied before dispatch or without advancing the CAS.
+            # Keep the original request, result and audit. Even expectedRevision + 1
+            # is insufficient after archive, which consumes a revision of its own.
             for table, column, predicate, invalid in (
                     ("ns_serial_saga_intent", "attempt", "operation='refund'", 0),
-                    ("ns_serial_saga", "revision", "true", command["expectedRevision"])):
+                    ("ns_serial_saga", "revision", "true", command["expectedRevision"]),
+                    ("ns_serial_saga", "revision", "true", command["expectedRevision"] + 1)):
                 saved = int(target(f"SELECT {column} FROM {table} WHERE {predicate};"))
                 expect(saved > invalid, True)
                 target(f"UPDATE {table} SET {column}={invalid} WHERE {predicate};")

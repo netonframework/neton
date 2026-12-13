@@ -242,20 +242,24 @@ internal class OutboxReader(private val db: DbContext, private val bridge: Durab
                 val authorized = withTimeoutOrNull(1_000) { access.allowed(scope, operationId) }
                     ?: return@evidenceFence OutboxHandoffReconciliation.UNKNOWN
                 if (!authorized) return@evidenceFence OutboxHandoffReconciliation.FORBIDDEN
-                val current = delivery(operationId) ?: return@evidenceFence OutboxHandoffReconciliation.UNKNOWN
+                val matches = proof.confirmsHandoff(event.identity)
+                val fingerprint = (if (matches) "receipt:" else "identity:") +
+                    proof.receiptId.filter { it in '!'..'~' }.take(128)
+                val current = delivery(operationId, proof, matches, fingerprint)
+                    ?: return@evidenceFence OutboxHandoffReconciliation.UNKNOWN
                 if (current.outboxEvent(this) != event) return@evidenceFence OutboxHandoffReconciliation.CONFLICT
                 val receiptId = current.stringOrNull("receipt_id")
-                val matches = proof.confirmsHandoff(event.identity)
                 if (!matches || (receiptId != null && receiptId != proof.receiptId)) {
+                    if (current.stringOrNull("evidence_conflict") != null)
+                        return@evidenceFence OutboxHandoffReconciliation.CONFLICT
                     val recorded = execute("""
                         UPDATE nd_outbox SET evidence_conflict=encode(sha256(convert_to(:fingerprint,'UTF8')),'hex')
                         WHERE message_id=CAST(CAST(:message AS text) AS uuid) AND evidence_conflict IS NULL
                         AND EXISTS (SELECT 1 FROM nd_submission s WHERE s.operation_id=nd_outbox.operation_id
                           AND NOT s.details_compacted AND s.retention_until>extract(epoch FROM clock_timestamp()))
-                    """.trimIndent(), mapOf("message" to event.identity.messageId, "fingerprint" to
-                        (if (matches) "receipt:" else "identity:") + proof.receiptId.filter { it in '!'..'~' }.take(128)))
-                    if (recorded == 0L && delivery(operationId) == null)
-                        return@evidenceFence OutboxHandoffReconciliation.UNKNOWN
+                    """.trimIndent(), mapOf("message" to event.identity.messageId, "fingerprint" to fingerprint))
+                    check(recorded == 1L)
+                    verifySettlement(operationId, current)
                     return@evidenceFence OutboxHandoffReconciliation.CONFLICT
                 }
                 if (receiptId != null) return@evidenceFence OutboxHandoffReconciliation.ALREADY_APPLIED
@@ -265,9 +269,8 @@ internal class OutboxReader(private val db: DbContext, private val bridge: Durab
                         AND EXISTS (SELECT 1 FROM nd_submission s WHERE s.operation_id=nd_outbox.operation_id
                           AND NOT s.details_compacted AND s.retention_until>extract(epoch FROM clock_timestamp()))
                 """.trimIndent(), mapOf("receipt" to proof.receiptId, "message" to event.identity.messageId))
-                if (settled != 1L) return@evidenceFence OutboxHandoffReconciliation.UNKNOWN
-                execute("SET CONSTRAINTS ALL IMMEDIATE")
-                val saved = checkNotNull(delivery(operationId))
+                check(settled == 1L)
+                val saved = verifySettlement(operationId, current)
                 check(saved.outboxEvent(this) == event && saved.stringOrNull("receipt_id") == proof.receiptId &&
                     saved.boolean("confirmed"))
                 OutboxHandoffReconciliation.APPLIED
@@ -287,18 +290,39 @@ internal class OutboxReader(private val db: DbContext, private val bridge: Durab
         if (restoredOnly) durableStorageBoundary { bridge.restoredEvidence(block) }
         else bridge.settleEvidence(activation, block)
 
-    private suspend fun DbContext.delivery(operationId: String): Row? = fetchAll("""
+    private suspend fun DbContext.verifySettlement(operationId: String, planned: Row): Row {
+        execute("SET CONSTRAINTS ALL IMMEDIATE")
+        val saved = checkNotNull(delivery(operationId))
+        check(saved.string("image") == planned.string("image"))
+        return saved
+    }
+
+    // Compute the exact allowed post-image from the locked delivery, before any trigger fires.
+    private suspend fun DbContext.delivery(operationId: String, proof: DeliveryReceipt? = null,
+        matches: Boolean = false, fingerprint: String = ""): Row? {
+        val image = if (proof == null) "to_jsonb(o)" else """
+            to_jsonb(o) || CASE WHEN :matches AND o.receipt_id IS NULL THEN
+                jsonb_build_object('delivery_state','HANDED_OFF','receipt_id',CAST(:receipt AS text),
+                    'last_outcome',NULL,'evidence_applied',true,'lease_token',NULL,'lease_until',NULL)
+            ELSE jsonb_build_object('evidence_conflict',coalesce(o.evidence_conflict,
+                encode(sha256(convert_to(:fingerprint,'UTF8')),'hex'))) END
+        """.trimIndent()
+        val args = outboxOperationKey(scope, operationId)
+        return fetchAll("""
         SELECT o.namespace,o.tenant,o.caller_scope,o.target_id,o.message_id::text AS message_id,
           coalesce(o.fanout_invocation_id,o.operation_id)::text AS wire_invocation_id,
           o.destination,o.subscription_version,o.operation_type,o.schema_version,
           o.payload,o.accept_until,o.execute_until,o.receipt_id,
+          o.evidence_conflict,encode(sha256(convert_to(jsonb_build_array(s,$image)::text,'UTF8')),'hex') AS image,
           (o.delivery_state='HANDED_OFF' AND o.evidence_applied AND o.lease_token IS NULL AND o.lease_until IS NULL) AS confirmed
         FROM nd_outbox o JOIN nd_submission s USING(namespace,tenant,caller_scope,operation_id)
         WHERE o.namespace=:namespace AND o.tenant=:tenant AND o.caller_scope=:caller
           AND o.operation_id=CAST(CAST(:id AS text) AS uuid) AND NOT s.details_compacted
           AND ${outboxDeliveryIntact("o")}
           AND s.retention_until>extract(epoch FROM clock_timestamp())
-    """.trimIndent(), outboxOperationKey(scope, operationId)).singleOrNull()
+        """.trimIndent(), if (proof == null) args else args + mapOf(
+            "matches" to matches, "receipt" to proof.receiptId, "fingerprint" to fingerprint)).singleOrNull()
+    }
 
     private suspend fun checkBoundary(operationId: String) {
         require(operationId.matches(outboxUuid))

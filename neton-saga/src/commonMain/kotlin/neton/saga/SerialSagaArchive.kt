@@ -185,8 +185,9 @@ private suspend fun DbContext.verifyRecoveryHistory(scope: SagaStartScope, key: 
         LIMIT 1
     """.trimIndent(), scope.serialArgs + ("legacy" to Json.encodeToString(legacy))).isNotEmpty())
         throw SerialSagaWriterFenced()
+    // During pinning archived_at is set, but the archive revision is still pending.
     val proofs = fetchAll("""
-        SELECT c.command_id,c.digest,c.outcome,$RECOVERY_COLUMNS
+        SELECT c.command_id,c.digest,c.outcome,${recoveryColumns(countArchive = !pin)}
         FROM ns_serial_saga_recovery_evidence e
         JOIN nd_management_command c USING(receipt_id)
         JOIN nd_management_audit a ON a.receipt_id=c.receipt_id AND a.outcome=c.outcome

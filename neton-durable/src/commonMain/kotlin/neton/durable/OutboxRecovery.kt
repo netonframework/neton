@@ -66,7 +66,22 @@ class OutboxRecovery(private val db: DbContext, private val scope: OutboxScope, 
         }
     }
 
-    private data class ReplayPlan(val eligible: Boolean, val due: String, val expected: String, val invocation: String?)
+    private data class ReplayPlan(val eligible: Boolean, val due: String, val expected: String,
+        val invocation: String?, val peers: List<String>)
+
+    // The management writer gate serializes the group. A retry grant belongs to one
+    // delivery only, even when a peer's state change would preserve the roster digest.
+    private suspend fun DbContext.peerImages(operation: String, invocation: String?): List<String> {
+        if (invocation == null) return emptyList()
+        val rows = fetchAll("""
+            SELECT encode(sha256(convert_to(jsonb_build_array(s,o)::text,'UTF8')),'hex') AS image
+            FROM nd_outbox o JOIN nd_submission s USING(operation_id)
+            WHERE o.fanout_invocation_id=CAST(:invocation AS uuid) AND o.operation_id<>CAST(:operation AS uuid)
+            ORDER BY o.operation_id LIMIT $MAX_OUTBOX_FANOUT_TARGETS
+        """.trimIndent(), mapOf("operation" to operation, "invocation" to invocation))
+        if (rows.size !in 1 until MAX_OUTBOX_FANOUT_TARGETS) throw CommandEvidenceUnavailable()
+        return rows.map { it.string("image") }
+    }
 
     private val operation = """
         o.operation_id=CAST(CAST(:id AS text) AS uuid) AND o.namespace=:namespace
@@ -89,10 +104,13 @@ class OutboxRecovery(private val db: DbContext, private val scope: OutboxScope, 
             FROM candidate
         """.trimIndent(), outboxOperationKey(scope, command.operationId) + ("attempts" to command.expectedAttempts))
             .singleOrNull() ?: throw CommandEvidenceUnavailable()
-        return ReplayPlan(row.boolean("eligible"), row.string("due"), row.string("expected"), row.stringOrNull("invocation"))
+        val invocation = row.stringOrNull("invocation")
+        return ReplayPlan(row.boolean("eligible"), row.string("due"), row.string("expected"), invocation,
+            peerImages(command.operationId, invocation))
     }
 
     private suspend fun DbContext.verifyReplay(command: OutboxRecoveryCommand, plan: ReplayPlan) {
+        if (peerImages(command.operationId, plan.invocation) != plan.peers) throw CommandEvidenceUnavailable()
         val single = if (plan.eligible && plan.invocation == null) singleEventMatches("o", "s") else "TRUE"
         if (!intactMembership(command.operationId, plan.invocation) || fetchAll("""
             SELECT 1 FROM nd_outbox o JOIN nd_submission s USING(operation_id)

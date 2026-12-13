@@ -533,7 +533,7 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
 
         val domains = legacyKinds(plan)
         val rows = fetchAll("""
-            SELECT c.command_id,c.outcome,c.digest,c.scope,to_jsonb(m)->>'command_kind' AS kind,$RECOVERY_COLUMNS
+            SELECT c.command_id,c.outcome,c.digest,c.scope,to_jsonb(m)->>'command_kind' AS kind,${recoveryColumns(retentionInstalled())}
             FROM ($commands) c $RECOVERY_JOINS
             JOIN ($registry) m ON m.command_scope=c.scope
             WHERE e.receipt_id IS NOT NULL OR c.outcome='APPLIED'

@@ -426,6 +426,27 @@ def run_case(binary, manual_first, late=False, activation_drift=False):
         expect(recv_sql("SELECT balance,applies FROM ledger;"), "7|1")
 
         mode = "identity"
+        if not manual_first:
+            snapshot = "SELECT to_jsonb(o),to_jsonb(s) FROM nd_outbox o JOIN nd_submission s USING(operation_id);"
+            before = send_sql(snapshot)
+            for mode, change in (("normal", "attempts=attempts+1"), ("identity", "evidence_conflict=repeat('0',64)")):
+                send_sql(f"""
+                    CREATE SEQUENCE settlement_fault;
+                    CREATE FUNCTION corrupt_settlement() RETURNS trigger LANGUAGE plpgsql AS $$
+                    BEGIN
+                        IF nextval('settlement_fault')=1 THEN
+                            UPDATE nd_outbox SET {change} WHERE operation_id=NEW.operation_id;
+                        END IF;
+                        RETURN NULL;
+                    END $$;
+                    CREATE CONSTRAINT TRIGGER corrupt_settlement AFTER UPDATE ON nd_outbox
+                        DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION corrupt_settlement();
+                """)
+                reconcile("UNKNOWN")
+                expect(send_sql("SELECT is_called FROM settlement_fault;"), "t")
+                expect(send_sql(snapshot), before)
+                send_sql("DROP TRIGGER corrupt_settlement ON nd_outbox; DROP FUNCTION corrupt_settlement(); DROP SEQUENCE settlement_fault;")
+            expect(len(traces), 3)
         reconcile("CONFLICT")
         expect(send_sql("SELECT delivery_state,attempts,receipt_id IS NULL FROM nd_outbox;"), "QUARANTINED|3|t")
         fingerprint = send_sql("SELECT evidence_conflict FROM nd_outbox;")
@@ -572,7 +593,7 @@ def run_case(binary, manual_first, late=False, activation_drift=False):
                f"HANDED_OFF|3|{receipt['receiptId']}|t|{fingerprint}")
         expect(request(sender, "/outbox/freeze", "", token), (200, b"true"))
         reconcile("UNKNOWN")
-        expect(len(traces), 5 if manual_first else 6)
+        expect(len(traces), 5 if manual_first else 8)
         expect(len(set(traces)), 1)
         expect(recv_sql("SELECT balance,applies FROM ledger;"), "7|1")
         if manual_first:
