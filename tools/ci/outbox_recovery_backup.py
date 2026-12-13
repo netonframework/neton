@@ -103,6 +103,9 @@ def run(binary, *, slots=False):
             ("nd_outbox_recovery_audit", "DELETE FROM public.nd_outbox_recovery_audit"),
             ("nd_outbox_recovery_audit", "UPDATE public.nd_outbox_recovery_audit SET reason_code='CHANGED'"),
             ("nd_management_audit", "DELETE FROM public.nd_management_audit"),
+            ("nd_management_audit", "UPDATE public.nd_management_audit SET decided_at='0001-01-01 00:00:00+00 BC'"),
+            ("nd_management_audit", "UPDATE public.nd_management_audit SET decided_at='10000-01-01 00:00:00+00'"),
+            ("nd_management_audit", "UPDATE public.nd_management_audit SET decided_at='infinity'"),
         ):
             fault = f"""
                 ALTER TABLE public.{table} DISABLE TRIGGER USER;

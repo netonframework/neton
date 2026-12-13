@@ -236,11 +236,10 @@ class TimerMigration(private val db: DbContext, private val resource: String) {
     private suspend fun DbContext.newReceipt() =
         fetchAll("SELECT gen_random_uuid()::text AS receipt").single().string("receipt")
 
+    @OptIn(neton.core.annotations.InternalNetonApi::class)
     private suspend fun DbContext.validCommands(move: TimerMove): Boolean = !move.includeCommands || fetchAll("""
         SELECT 1 FROM nd_management_command c LEFT JOIN nd_management_audit a USING(receipt_id)
-        WHERE c.scope=:scope AND (c.outcome IS NULL OR c.outcome IS DISTINCT FROM a.outcome
-            OR c.digest !~ '^[0-9a-f]{64}$' OR (${auditTimeSql("a")}) IS NOT TRUE
-            OR length(c.actor) NOT BETWEEN 1 AND 128 OR length(c.command_id) NOT BETWEEN 1 AND 128)
+        WHERE c.scope=:scope AND ${managementEvidenceSql()} IS NOT TRUE
         LIMIT 1
     """.trimIndent(), mapOf("scope" to move.scope)).isEmpty()
 

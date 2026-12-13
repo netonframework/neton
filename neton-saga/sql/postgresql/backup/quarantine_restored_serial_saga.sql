@@ -73,7 +73,7 @@ BEGIN
                 LEFT JOIN public.ns_saga_start b ON b.saga_id=s.saga_id
                     AND (b.namespace,b.tenant,b.caller_scope)=(c.namespace,c.tenant,c.caller_scope)
                 LEFT JOIN public.nd_management_audit a ON a.receipt_id=c.receipt_id AND a.outcome=c.outcome
-                WHERE b.saga_id IS NULL OR a.receipt_id IS NULL OR NOT isfinite(a.decided_at)
+                WHERE b.saga_id IS NULL OR a.receipt_id IS NULL
                    OR EXISTS (SELECT FROM public.ns_serial_saga_recovery_evidence e WHERE e.receipt_id=c.receipt_id)
                    OR s.stop_reason IS DISTINCT FROM 'CANCELLED' OR s.revision<=0
                    -- Keep the proof identical to SERIAL_CANCEL_BINDING.
@@ -87,6 +87,19 @@ BEGIN
         EXCEPTION WHEN undefined_table OR undefined_column THEN
             RAISE EXCEPTION 'Serial Saga restore cancellation evidence schema incomplete: %', SQLERRM;
         END;
+    END IF;
+    -- Include conflict receipts without a checkpoint binding, but not unrelated Durable domains.
+    IF EXISTS (
+        SELECT FROM public.ns_serial_saga_command_scope m
+        JOIN public.nd_management_command c ON c.scope=m.command_scope
+        LEFT JOIN public.nd_management_audit a USING (receipt_id)
+        WHERE (c.outcome IN ('APPLIED','CONFLICT') AND c.outcome=a.outcome
+           AND a.decided_at >= TIMESTAMPTZ '0001-01-01 00:00:00+00'
+           AND a.decided_at < TIMESTAMPTZ '10000-01-01 00:00:00+00'
+           AND c.digest ~ '^[0-9a-f]{64}$'
+           AND length(c.actor) BETWEEN 1 AND 128 AND length(c.command_id) BETWEEN 1 AND 128) IS NOT TRUE
+    ) THEN
+        RAISE EXCEPTION 'Serial Saga restore management audit missing or inconsistent';
     END IF;
     -- V013 backups predate retention and capacity. Never silently accept part of V015.
     IF to_regclass('public.ns_serial_saga_retention') IS NOT NULL THEN

@@ -14,6 +14,14 @@ import neton.database.sql.PostgresDialect
 internal fun auditTimeSql(alias: String) =
     """$alias.decided_at >= TIMESTAMPTZ '0001-01-01 00:00:00+00' AND $alias.decided_at < TIMESTAMPTZ '10000-01-01 00:00:00+00'"""
 
+/** Snapshot and authority queries use c for the command and a for its optional audit row. */
+@InternalNetonApi
+fun managementEvidenceSql(): String = """
+    (c.outcome IN ('APPLIED','CONFLICT') AND a.outcome=c.outcome
+     AND c.digest ~ '^[0-9a-f]{64}$' AND ${auditTimeSql("a")}
+     AND length(c.actor) BETWEEN 1 AND 128 AND length(c.command_id) BETWEEN 1 AND 128)
+""".trimIndent()
+
 @Serializable
 enum class CommandDecision { APPLIED, CONFLICT }
 

@@ -30,7 +30,9 @@ BEGIN
     JOIN public.ns_serial_saga_command_scope m ON m.command_scope=c.scope
         AND (m.namespace,m.tenant,m.caller_scope)=(b.namespace,b.tenant,b.caller_scope)
     WHERE s.stop_reason='CANCELLED' AND s.revision>i.expected_version AND i.expected_version>=0
-      AND isfinite(a.decided_at)
+      AND a.decided_at >= TIMESTAMPTZ '0001-01-01 00:00:00+00'
+      AND a.decided_at < TIMESTAMPTZ '10000-01-01 00:00:00+00'
+      AND length(c.actor) BETWEEN 1 AND 128 AND length(c.command_id) BETWEEN 1 AND 128
       AND (p.phase IS NULL OR p.phase IN ('SOURCE','ACTIVE'))
       AND (m.command_kind IS NULL OR m.command_kind='CANCEL')
       AND NOT EXISTS (SELECT FROM public.ns_serial_saga_recovery_evidence WHERE receipt_id=c.receipt_id)

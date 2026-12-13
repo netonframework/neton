@@ -223,13 +223,14 @@ internal suspend fun DbContext.readSerialCommand(scope: SagaStartScope, effects:
         mapOf("domain" to domain, "cmd" to key.commandId), kind, plan)
 }
 
+@OptIn(neton.core.annotations.InternalNetonApi::class)
 internal suspend fun DbContext.readSerialAudit(scope: SagaStartScope, effects: String, actor: String, predicate: String,
     args: Map<String, String>, expected: SerialCommandKind? = null, plan: SerialSagaMigrationPlan? = null): AuthorityLookup<SerialSagaManagementAudit> {
     val row = fetchAll("""
         SELECT c.receipt_id::text AS receipt,c.command_id,c.outcome,c.scope,c.digest,${recoveryColumns(serialRetentionInstalled(), effects)},
-               a.outcome AS audit_outcome,
                m.command_scope IS NOT NULL AS registered,to_jsonb(m)->>'command_kind' AS kind,
-               floor(extract(epoch FROM a.decided_at)*1000)::bigint AS decided
+               CASE WHEN ${neton.durable.managementEvidenceSql()} THEN
+                   floor(extract(epoch FROM a.decided_at)*1000)::bigint END AS decided
         FROM nd_management_command c LEFT JOIN nd_management_audit a USING (receipt_id)
         $RECOVERY_JOINS
         LEFT JOIN ns_serial_saga_command_scope m ON m.command_scope=c.scope
@@ -246,8 +247,8 @@ internal suspend fun DbContext.readSerialAudit(scope: SagaStartScope, effects: S
         return if (expected != null || declared != null || row.stringOrNull("recovery_saga") != null)
             AuthorityLookup.Unknown else AuthorityLookup.NotFound
     }
+    val decided = row.longOrNull("decided") ?: return AuthorityLookup.Unknown
     val outcome = row.string("outcome")
-    check(row.stringOrNull("audit_outcome") == outcome) { "Incomplete Saga management audit" }
     val receipt = CommandReceipt(row.string("receipt"), CommandDecision.valueOf(outcome))
     val kind = row.stringOrNull("kind")?.let { SerialCommandKind.valueOf(it) } ?: declared
     if (declared != null && declared != kind) return AuthorityLookup.Unknown
@@ -267,7 +268,7 @@ internal suspend fun DbContext.readSerialAudit(scope: SagaStartScope, effects: S
             SerialCommandKind.RECOVERY, null -> return AuthorityLookup.Unknown
         }
     }
-    return AuthorityLookup.Found(SerialSagaManagementAudit(receipt, row.string("command_id"), row.long("decided")))
+    return AuthorityLookup.Found(SerialSagaManagementAudit(receipt, row.string("command_id"), decided))
 }
 
 internal suspend fun DbContext.serialRetentionInstalled(): Boolean =

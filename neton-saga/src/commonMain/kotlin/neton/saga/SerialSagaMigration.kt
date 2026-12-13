@@ -551,10 +551,11 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
         """.trimIndent(), plan.scope.serialArgs + ("domains" to Json.encodeToString(legacyKinds(plan))))
     }
 
+    @OptIn(neton.core.annotations.InternalNetonApi::class)
     private suspend fun DbContext.completeManagement(plan: SerialSagaMigrationPlan, requireBindings: Boolean = false): Boolean {
         if (hasRows("""
             SELECT 1 FROM ($commands) c LEFT JOIN nd_management_audit a USING (receipt_id)
-            WHERE c.outcome IS NULL OR a.outcome IS DISTINCT FROM c.outcome
+            WHERE ${neton.durable.managementEvidenceSql()} IS NOT TRUE
         """.trimIndent(), plan) || hasRows("""
             SELECT 1 FROM ns_serial_saga_recovery_evidence e JOIN ($starts) b USING (saga_id)
             WHERE NOT EXISTS (SELECT 1 FROM ($commands) c WHERE c.receipt_id=e.receipt_id AND c.outcome='APPLIED')

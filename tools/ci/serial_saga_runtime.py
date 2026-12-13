@@ -60,18 +60,28 @@ def verify_startup(binary):
     print("Serial Saga startup PASS: required intent uniqueness, migrated and core-only coordinators")
 
 
+CANCEL_AUDIT_DAMAGE = (
+    "UPDATE public.nd_management_audit SET decided_at='10000-01-01 00:00:00+00'",
+    "UPDATE public.nd_management_audit SET decided_at='0001-01-01 00:00:00+00 BC'",
+    "UPDATE public.nd_management_audit SET decided_at='infinity'",
+    "UPDATE public.nd_management_command SET digest=repeat('z',64)",
+)
+
+
 def reconcile_cancel(uri, sql, command, rid, query):
     script = ROOT / "neton-saga/sql/postgresql/maintenance/reconcile_serial_cancellations.sql"
     row = [command["sagaId"], rid, "operator", command["commandId"], "checkout",
            str(command["expectedVersion"]), command["reason"]]
 
-    def apply(rows, failure=None):
+    def apply(rows, failure=None, damage=None):
         source = """CREATE TEMP TABLE cancel_requests(saga_id uuid PRIMARY KEY, receipt_id uuid UNIQUE NOT NULL,
             actor text NOT NULL, command_id text NOT NULL, command_scope text NOT NULL,
             expected_version integer NOT NULL, reason text NOT NULL) ON COMMIT DROP;
             COPY cancel_requests FROM STDIN;
 """
         source += "".join("\t".join(values) + "\n" for values in rows) + "\\.\n"
+        if damage:
+            source += damage + ";\n"
         result = subprocess.run(["psql", "-Xq", "-v", "ON_ERROR_STOP=1", "--single-transaction",
                                  "-d", uri, "-f", "-", "-f", script], input=source, text=True, capture_output=True)
         if failure:
@@ -84,6 +94,9 @@ def reconcile_cancel(uri, sql, command, rid, query):
         wrong[index] += "1"
         apply([wrong], "Unverified cancellation")
     apply([row, [secrets.token_hex(16), secrets.token_hex(16), *row[2:]]], "Unverified cancellation")
+    for damage in CANCEL_AUDIT_DAMAGE:
+        apply([row], "Unverified cancellation", damage)
+        expect(sql(query), "")
     sql("""
         CREATE FUNCTION drift_cancel() RETURNS trigger LANGUAGE plpgsql AS $$
         BEGIN
@@ -115,7 +128,8 @@ def restore_cancel(stack, uri, query, binding):
     for damage in (None, "UPDATE public.ns_serial_saga SET cancel_binding=NULL",
                    "UPDATE public.ns_serial_saga SET stop_reason=NULL,cancel_binding=NULL",
                    "UPDATE public.ns_serial_saga SET cancel_binding=jsonb_set(cancel_binding,'{proof}',to_jsonb(repeat('0',64)))",
-                   "UPDATE public.nd_management_audit SET decided_at='infinity'",
+                   *(fault + " WHERE outcome='APPLIED'" for fault in CANCEL_AUDIT_DAMAGE),
+                   *(fault + " WHERE outcome='CONFLICT'" for fault in CANCEL_AUDIT_DAMAGE),
                    "DELETE FROM public.nd_management_audit", "DELETE FROM public.ns_serial_saga_command_scope"):
         result = subprocess.run(["psql", "-Xq", "-v", "ON_ERROR_STOP=1", "--single-transaction", "-d", replica_uri,
                                  "-v", f"restored_database={name}", "-v", f"restored_epoch={3 if damage else 2}",
@@ -123,12 +137,16 @@ def restore_cancel(stack, uri, query, binding):
                                  "-c", damage or "SELECT 1", "-f", scripts / "quarantine_restored_serial_saga.sql"],
                                 capture_output=True, text=True)
         if damage:
-            assert result.returncode and "cancellation" in result.stderr, result.stderr
+            reason = "cancellation"
+            if damage.endswith("WHERE outcome='CONFLICT'") or "SET decided_at=" in damage:
+                reason = "management audit missing or inconsistent"
+            assert result.returncode and reason in result.stderr, (damage, result.stderr)
         else:
             assert not result.returncode, result.stderr
         expect(sql("SELECT restore_epoch FROM ns_serial_saga_restore_quarantine;"), "2")
         expect(sql(query), binding)
         expect(sql("SELECT count(*) FROM nd_management_audit WHERE outcome='APPLIED';"), "1")
+        expect(sql("SELECT count(*) FROM nd_management_audit WHERE outcome='CONFLICT';"), "1")
         verify_restore_seals(sql)
     return replica_uri
 
@@ -2386,12 +2404,34 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 expect(call("move-freeze", plan, operator), (409, b"FENCED"))
                 expect(coordinator("SELECT phase,drain_deadline IS NULL FROM ns_serial_saga_cutover;"), "SOURCE|t")
                 target("ALTER TABLE ns_serial_saga RENAME COLUMN absent_binding TO cancel_binding;")
+                if not legacy_cancel:
+                    saved = coordinator("SELECT decided_at::text FROM nd_management_audit WHERE receipt_id=:'rid'::uuid;", rid=rid)
+                    coordinator(CANCEL_AUDIT_DAMAGE[0] + " WHERE receipt_id=:'rid'::uuid;", rid=rid)
+                    expect(call("move-freeze", plan, operator), (503, b"UNKNOWN"))
+                    expect(coordinator("SELECT phase,drain_deadline IS NULL FROM ns_serial_saga_cutover;"), "SOURCE|t")
+                    coordinator("UPDATE nd_management_audit SET decided_at=:'saved'::timestamptz WHERE receipt_id=:'rid'::uuid;",
+                                saved=saved, rid=rid)
                 coordinator("UPDATE ns_serial_saga SET cancel_binding=NULL WHERE stop_reason='CANCELLED';")
                 expect(call("move-freeze", plan, operator), (503, b"UNKNOWN"))
                 expect(reconcile_cancel(uri, coordinator, json.loads(cancel), rid, binding_query), binding)
                 retired = call("move-freeze", plan, operator)
                 expect(retired[0], 200)
                 expect(call("cancel", cancel, operator), (409, b"FENCED"))
+                if not legacy_cancel:
+                    target("""
+                        CREATE FUNCTION break_audit() RETURNS trigger LANGUAGE plpgsql AS $$
+                        BEGIN
+                            NEW.decided_at := '0001-01-01 00:00:00+00 BC';
+                            RETURN NEW;
+                        END $$;
+                        CREATE TRIGGER break_audit BEFORE INSERT ON nd_management_audit
+                            FOR EACH ROW EXECUTE FUNCTION break_audit();
+                    """)
+                    expect(request(target_port, "/serial/move-activate", plan, operator), (503, b"UNKNOWN"))
+                    expect(target("SELECT phase,(SELECT count(*) FROM ns_serial_saga),"
+                                  "(SELECT count(*) FROM nd_management_command),(SELECT count(*) FROM nd_management_audit),"
+                                  "(SELECT count(*) FROM fixture_start_effect) FROM ns_serial_saga_cutover;"), "STANDBY|0|0|0|0")
+                    target("DROP TRIGGER break_audit ON nd_management_audit; DROP FUNCTION break_audit();")
                 target("""
                     CREATE FUNCTION break_binding() RETURNS trigger LANGUAGE plpgsql AS $$
                     BEGIN
@@ -2429,6 +2469,34 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                                (200, f"{rid}|{command_id}|APPLIED".encode()))
 
                 verify_cancel()
+                if not legacy_cancel:
+                    cancel_evidence_sql = """
+                        SELECT a.decided_at::text,c.digest FROM nd_management_command c
+                        JOIN nd_management_audit a USING(receipt_id) WHERE c.receipt_id=:'rid'::uuid;
+                    """
+                    original_cancel = target(cancel_evidence_sql, rid=rid)
+                    decided_at, cancel_digest = original_cancel.split("|")
+                    for damage in CANCEL_AUDIT_DAMAGE:
+                        target(damage + " WHERE receipt_id=:'rid'::uuid;", rid=rid)
+                        expect(call("cancel-status", cancel, operator), (503, b"UNKNOWN"))
+                        expect(call("cancel", cancel, operator), (503, b"UNKNOWN"))
+                        for route, selectors in (("local-management-audit", local_cancel),
+                                                 ("management-audit", audits)):
+                            for query in selectors:
+                                expect(call(route, query, operator), (503, b"UNKNOWN"))
+                        target("""
+                            BEGIN;
+                            UPDATE nd_management_audit SET decided_at=:'saved_at'::timestamptz WHERE receipt_id=:'rid'::uuid;
+                            UPDATE nd_management_command SET digest=:'digest' WHERE receipt_id=:'rid'::uuid;
+                            COMMIT;
+                        """, rid=rid, saved_at=decided_at, digest=cancel_digest)
+                        expect(target(cancel_evidence_sql, rid=rid), original_cancel)
+                        verify_cancel()
+                        expect(target(binding_query), binding)
+                        expect(target("""
+                            SELECT c.command_id,receipt_id,c.outcome,a.outcome FROM nd_management_command c
+                            FULL JOIN nd_management_audit a USING(receipt_id) ORDER BY c.command_id COLLATE "C";
+                        """), f"{command_id}|{rid}|APPLIED|APPLIED\npre-terminal|{pre_terminal['receiptId']}|CONFLICT|CONFLICT")
                 target("UPDATE ns_serial_saga SET cancel_binding=jsonb_set(cancel_binding,'{proof}',to_jsonb(repeat('0',64)));")
                 for query in local_cancel:
                     expect(call("local-management-audit", query, operator), (503, b"UNKNOWN"))

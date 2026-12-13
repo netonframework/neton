@@ -113,6 +113,9 @@ BEGIN
         WHERE (c.scope='outbox-recovery-v1' OR a.receipt_id IS NOT NULL)
           AND (c.scope IS DISTINCT FROM 'outbox-recovery-v1' OR a.receipt_id IS NULL
                OR c.outcome IS NULL OR m.outcome IS DISTINCT FROM c.outcome
+               OR (m.decided_at >= TIMESTAMPTZ '0001-01-01 00:00:00+00'
+                   AND m.decided_at < TIMESTAMPTZ '10000-01-01 00:00:00+00'
+                   AND length(c.actor) BETWEEN 1 AND 128 AND length(c.command_id) BETWEEN 1 AND 128) IS NOT TRUE
                OR c.digest IS DISTINCT FROM encode(sha256(convert_to(
                    '[' || to_json(a.namespace)::text || ',' || to_json(a.tenant)::text ||
                    ',' || to_json(a.caller_scope)::text || ',' || to_json(a.operation_id::text)::text ||

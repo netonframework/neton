@@ -89,6 +89,12 @@ def restore_timer_archive(entry, env, live_uri, side):
                 UPDATE public.nd_timer SET due_ms=due_ms+1
                 WHERE scope='transfer' AND slot='pending' AND state='SCHEDULED';
             """, "Invalid restored timer retirement")
+        for instant in ("0001-01-01 00:00:00+00 BC", "10000-01-01 00:00:00+00", "infinity"):
+            reject_corruption(f"""
+                ALTER TABLE public.nd_management_audit DISABLE TRIGGER USER;
+                UPDATE public.nd_management_audit SET decided_at='{instant}';
+                ALTER TABLE public.nd_management_audit ENABLE TRIGGER USER;
+            """, "Invalid restored timer decision")
         # V077 checks completeness at commit; quarantine must reject the decision first.
         reject_corruption("""
             INSERT INTO public.nd_management_command(scope,actor,command_id,digest,outcome)

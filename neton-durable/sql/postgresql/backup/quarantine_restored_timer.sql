@@ -27,6 +27,9 @@ BEGIN
     IF EXISTS (
         SELECT FROM public.nd_management_command c FULL JOIN public.nd_management_audit a USING (receipt_id)
         WHERE c.outcome IS NULL OR c.outcome IS DISTINCT FROM a.outcome OR c.digest !~ '^[0-9a-f]{64}$'
+           OR (a.decided_at >= TIMESTAMPTZ '0001-01-01 00:00:00+00'
+               AND a.decided_at < TIMESTAMPTZ '10000-01-01 00:00:00+00'
+               AND length(c.actor) BETWEEN 1 AND 128 AND length(c.command_id) BETWEEN 1 AND 128) IS NOT TRUE
     ) THEN
         RAISE EXCEPTION 'Invalid restored timer decision';
     END IF;
