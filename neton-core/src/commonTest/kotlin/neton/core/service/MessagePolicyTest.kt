@@ -13,6 +13,7 @@ class MessagePolicyTest {
     @Test
     fun queueAndExecutionHaveSeparateDeadlines() = runTest {
         val results = mutableListOf<MessageOutcome>()
+        val counters = MessageCounters()
         val calls = mutableListOf<Int>()
         val pipeline = MessagePipeline(
             MessageDispatcher<Unit, Int, String?> { _, id ->
@@ -29,7 +30,7 @@ class MessagePolicyTest {
                         else -> throw failure
                     }
                 },
-                observe = { results += it.outcome },
+                observe = { results += it.outcome; counters(it) },
             ),
         )
         val active = async { pipeline.dispatch(Unit, 1) }
@@ -45,6 +46,8 @@ class MessagePolicyTest {
         assertEquals(50L, currentTime)
         assertNull(pipeline.dispatch(Unit, 4))
         assertEquals(listOf(1, 4), calls)
+        assertEquals(0.25, counters.rejectionRate)
+        assertEquals(1L, counters[MessageOutcome.EXECUTION_TIMEOUT])
         assertEquals(0, pipeline.inFlight)
         assertEquals(0, pipeline.queued)
         assertEquals(listOf(MessageOutcome.OVERLOADED, MessageOutcome.QUEUE_TIMEOUT,

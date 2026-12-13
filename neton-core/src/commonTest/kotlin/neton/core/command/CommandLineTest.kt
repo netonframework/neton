@@ -2,6 +2,8 @@ package neton.core.command
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.async
+import kotlinx.coroutines.CompletableDeferred
 import neton.core.component.NetonComponent
 import neton.core.component.NetonContext
 import kotlin.reflect.KClass
@@ -94,6 +96,28 @@ class CommandLineTest {
             else assertEquals(1, runOnce())
             assertEquals("stop", events.last())
         }
+    }
+
+    @Test fun overlappingInvocationsCannotReconfigureOrCloseTheOwner() = runBlocking {
+        val started = CompletableDeferred<Unit>()
+        val finish = CompletableDeferred<Unit>()
+        val line = CommandLine(listOf(CommandSpec("once", "", emptyList(), emptyList()) { _, _ ->
+            object : NetonCommand {
+                override suspend fun execute(): Int {
+                    started.complete(Unit)
+                    finish.await()
+                    return 0
+                }
+            }
+        }))
+        val first = async { line.execute(arrayOf("once")) }
+        started.await()
+        try {
+            assertEquals(1, line.execute(arrayOf("once")) { fail("competing builder") })
+            assertEquals(0, line.execute(arrayOf("--help")) { fail("help builder") })
+        } finally { finish.complete(Unit) }
+        assertEquals(0, first.await())
+        assertEquals(0, line.execute(arrayOf("once")))
     }
 
     @Test fun preboundInstancesWin() = runBlocking {

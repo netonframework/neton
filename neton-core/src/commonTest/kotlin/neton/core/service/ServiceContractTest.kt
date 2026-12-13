@@ -110,23 +110,32 @@ class ServiceContractTest {
 
     @Test
     fun optionalFailureAndObserverDoNotCancelSibling() {
-        val finish = CompletableDeferred<Unit>()
+        val failOptional = CompletableDeferred<Unit>()
+        val failureReported = CompletableDeferred<Unit>()
         val reasons = mutableListOf<ServiceExit>()
         Neton.run(emptyArray()) {
             modules(module { ctx ->
                 ctx.get<DomainEventBus>().register(listen {
                     reasons += it.reason
+                    if (it.name == "optional") failureReported.complete(Unit)
                     error("observer")
                 })
                 val services = ctx.get<ServiceRegistry>()
                 services.register("optional", required = false) {
-                    object : NetonService { override suspend fun run() = error("unavailable") }
+                    object : NetonService {
+                        override suspend fun run() {
+                            failOptional.await()
+                            error("unavailable")
+                        }
+                    }
                 }
                 services.register("worker") {
-                    object : NetonService { override suspend fun run() = finish.await() }
+                    object : NetonService {
+                        override suspend fun run() = withTimeout(5000) { failureReported.await() }
+                    }
                 }
             })
-            onReady { finish.complete(Unit) }
+            onReady { failOptional.complete(Unit) }
         }
         assertEquals(listOf(ServiceExit.FAILED, ServiceExit.COMPLETED), reasons)
     }

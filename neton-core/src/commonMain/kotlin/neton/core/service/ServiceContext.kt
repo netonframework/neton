@@ -2,6 +2,10 @@ package neton.core.service
 
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.DisposableHandle
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.job
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.flow.StateFlow
@@ -39,6 +43,24 @@ class ServiceContext internal constructor(
         if (!accepting.value) throw ServiceUnavailableException(name)
     }
 
+    // A connection owned by an external transport may outlive this generation. Cancel only
+    // the individual invocation, never the caller's parent or another generation.
+    internal suspend fun <T> inGeneration(block: suspend () -> T): T {
+        enterMessage()
+        var hook: DisposableHandle? = null
+        try {
+            return coroutineScope {
+                val job = coroutineContext.job
+                hook = readiness.retired.invokeOnCompletion { job.cancel() }
+                coroutineContext.ensureActive()
+                block()
+            }
+        } finally {
+            hook?.dispose()
+            leaveMessage()
+        }
+    }
+
     internal fun enterMessage() {
         // Register before checking admission, so shutdown either sees us or rejects us.
         readiness.active.update { it + 1 }
@@ -52,7 +74,9 @@ class ServiceContext internal constructor(
         readiness.active.update { it - 1 }
     }
 
-    val execution: NetonExecution = application.get()
+    internal val applicationBudget = application.getOrNull<ConcurrencyPolicy>()?.application
+    internal val serviceBudget = readiness.budget
+    val execution: NetonExecution = readiness.execution ?: application.get()
     val worker: CoroutineDispatcher get() = execution.worker
     val logger: Logger = application.get<LoggerFactory>().get(name)
 }

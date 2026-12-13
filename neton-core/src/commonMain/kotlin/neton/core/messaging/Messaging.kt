@@ -1,15 +1,20 @@
 package neton.core.messaging
 
-import kotlinx.coroutines.CoroutineDispatcher
-import kotlinx.coroutines.sync.Semaphore
+import kotlin.time.TimeSource
+import kotlin.time.TimeSource.Monotonic.ValueTimeMark
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.withTimeoutOrNull
-import kotlin.time.TimeSource
-import neton.core.service.ServiceUnavailableException
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import neton.core.service.CapacityExceeded
+import neton.core.service.NetonExecution
 import neton.core.service.ServiceContext
+import neton.core.service.ServiceUnavailableException
+import neton.core.service.WorkDeadline
+import neton.core.service.dispatcher
 
 /** Optional application-owned session. Identity may be absent or revoked. */
 interface SessionContext<out U : Any> {
@@ -36,7 +41,21 @@ fun interface MessageInterceptor<C, M, R> {
     suspend fun intercept(context: C, message: M, next: suspend (C, M) -> R): R
 }
 
-enum class MessageExecution { DIRECT, WORKER }
+enum class MessageExecution { DIRECT, WORKER, CPU, BLOCKING }
+
+private val fallback by lazy { NetonExecution() }
+private class Timing(val start: ValueTimeMark) {
+    var scheduled: ValueTimeMark? = null
+    var started: ValueTimeMark? = null
+    fun complete(outcome: MessageOutcome) = MessageCompletion(outcome, start.elapsedNow()).also {
+        val acquired = scheduled
+        val running = started
+        if (acquired != null) {
+            it.queueWait = acquired - start
+            if (running != null) it.dispatchWait = running - acquired
+        }
+    }
+}
 
 class MessageOverloadedException : IllegalStateException("Message pipeline at capacity")
 
@@ -82,11 +101,11 @@ class MessagePipeline<C, M, R>(
         .coerceIn(0, queueCapacity)
 
     override suspend fun dispatch(context: C, message: M): R {
-        val start = policy.observe?.let { TimeSource.Monotonic.markNow() }
+        val timing = policy.observe?.let { Timing(TimeSource.Monotonic.markNow()) }
         var outcome = MessageOutcome.FAILED
         try {
             currentCoroutineContext().ensureActive()
-            val response = dispatchAdmitted(context, message)
+            val response = dispatchAdmitted(context, message, timing)
             outcome = MessageOutcome.SUCCESS
             return response
         } catch (cancel: CancellationException) {
@@ -94,7 +113,7 @@ class MessagePipeline<C, M, R>(
             throw cancel
         } catch (failure: Exception) {
             outcome = when (failure) {
-                is MessageOverloadedException -> MessageOutcome.OVERLOADED
+                is MessageOverloadedException, is CapacityExceeded -> MessageOutcome.OVERLOADED
                 is ServiceUnavailableException -> MessageOutcome.UNAVAILABLE
                 is MessageTimeoutException -> when (failure.phase) {
                     MessagePhase.QUEUE -> MessageOutcome.QUEUE_TIMEOUT
@@ -106,13 +125,13 @@ class MessagePipeline<C, M, R>(
             val map = policy.mapFailure ?: throw failure
             return map(failure)
         } finally {
-            if (start != null) {
-                runCatching { policy.observe?.invoke(MessageCompletion(outcome, start.elapsedNow())) }
+            if (timing != null) {
+                runCatching { policy.observe?.invoke(timing.complete(outcome)) }
             }
         }
     }
 
-    private suspend fun dispatchAdmitted(context: C, message: M): R {
+    private suspend fun dispatchAdmitted(context: C, message: M, timing: Timing?): R {
         val service = when (context) {
             is ServiceContext -> context
             is SessionContext<*> -> context.service
@@ -136,11 +155,12 @@ class MessagePipeline<C, M, R>(
                     true
                 } ?: throw MessageTimeoutException(MessagePhase.QUEUE)
             }
+            timing?.scheduled = TimeSource.Monotonic.markNow()
             val limit = policy.executionTimeout
-            if (limit == null) return execute(service, context, message)
+            if (limit == null) return bounded(service, context, message, timing)
             // Box a successful null. withTimeoutOrNull only absorbs its own timeout.
             val result = withTimeoutOrNull(limit) {
-                Result.success(execute(service, context, message))
+                WorkDeadline.propagate(limit) { Result.success(bounded(service, context, message, timing)) }
             } ?: throw MessageTimeoutException(MessagePhase.EXECUTION)
             return result.getOrThrow()
         } finally {
@@ -149,19 +169,32 @@ class MessagePipeline<C, M, R>(
         }
     }
 
-    private suspend fun execute(service: ServiceContext?, context: C, message: M): R =
-        when (execution) {
-            MessageExecution.DIRECT -> invokeChain(service, context, message)
-            MessageExecution.WORKER -> withContext(worker) { invokeChain(service, context, message) }
+    private suspend fun bounded(service: ServiceContext?, context: C, message: M, timing: Timing?): R {
+        val local = service?.serviceBudget
+        val app = service?.applicationBudget
+        suspend fun runLocal(): R = if (local == null) execute(service, context, message, timing)
+            else local.run { execute(service, context, message, timing) }
+        return try {
+            if (app == null) runLocal() else app.run { runLocal() }
+        } catch (busy: CapacityExceeded) {
+            throw MessageOverloadedException().also { it.addSuppressed(busy) }
         }
+    }
 
-    private suspend fun invokeChain(service: ServiceContext?, context: C, message: M): R {
-        currentCoroutineContext().ensureActive()
-        service?.enterMessage()
-        try {
-            return chain(context, message)
-        } finally {
-            service?.leaveMessage()
+    private suspend fun execute(service: ServiceContext?, context: C, message: M, timing: Timing?): R {
+        val target = when (execution) {
+            MessageExecution.DIRECT -> null
+            MessageExecution.WORKER -> worker
+            else -> (service?.execution ?: fallback).dispatcher(execution)
         }
+        if (target == null) return invokeChain(service, context, message, timing)
+        return withContext(target) { invokeChain(service, context, message, timing) }
+    }
+
+    private suspend fun invokeChain(service: ServiceContext?, context: C, message: M, timing: Timing?): R {
+        currentCoroutineContext().ensureActive()
+        timing?.started = TimeSource.Monotonic.markNow()
+        if (service == null) return chain(context, message)
+        return service.inGeneration { chain(context, message) }
     }
 }

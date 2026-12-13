@@ -1,19 +1,25 @@
 package neton.core.service
 
 import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.MutableStateFlow
 import neton.core.component.NetonLifecycle
 import neton.core.event.DomainEventBus
+import kotlin.coroutines.ContinuationInterceptor
+import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.time.TimeMark
 import kotlin.time.TimeSource
 
-/** All bookkeeping runs on the application event loop. Only readiness may cross threads. */
+/** Slot transitions stay on the application event loop. Workers publish through synchronized handles. */
 internal class ServiceSupervisor(
     private val scope: CoroutineScope,
     private val plan: List<Pair<Definition, ServiceOptions>>,
     private val events: DomainEventBus,
     private val clock: TimeSource = TimeSource.Monotonic,
     private val registry: ServiceRegistry? = null,
+    private val execution: NetonExecution? = null,
     private val onError: (String, Throwable) -> Unit,
 ) : NetonLifecycle {
     private class Slot(val definition: Definition, val options: ServiceOptions) {
@@ -22,7 +28,10 @@ internal class ServiceSupervisor(
         var ready = false
         var healthy = false
         var current: ServiceReadiness? = null
-        var instance: NetonService? = null
+        val cleanup = Mutex()
+        val instance = MutableStateFlow<NetonService?>(null)
+        var execution: NetonExecution? = null
+        val worker get() = execution?.worker ?: EmptyCoroutineContext
         lateinit var job: Job
     }
 
@@ -94,6 +103,13 @@ internal class ServiceSupervisor(
                     continue
                 }
                 val slot = Slot(definition, options)
+                slot.execution = execution?.let { shared ->
+                    val parallelism = options.parallelism
+                    if (parallelism == null) shared else {
+                        val worker = shared.worker.limitedParallelism(parallelism)
+                        NetonExecution(worker, shared.blocking, if (shared.cpu === shared.worker) worker else shared.cpu)
+                    }
+                }
                 slots += slot
                 byName[definition.name] = slot
                 slot.job = scope.launch {
@@ -160,13 +176,17 @@ internal class ServiceSupervisor(
 
     private suspend fun runGeneration(slot: Slot, generation: Int): Result {
         val definition = slot.definition
-        val readiness = ServiceReadiness()
+        val readiness = ServiceReadiness().also {
+            it.execution = slot.execution
+            it.budget = registry?.budgets?.get(definition.name)
+        }
         slot.current = readiness
         slot.generation = generation
         record(slot, ServiceState.STARTING)
         val since = clock.markNow()
-        var entered = false
-        var exited = false
+        val entered = CompletableDeferred<Unit>()
+        val exited = CompletableDeferred<Unit>()
+        val control = checkNotNull(currentCoroutineContext()[ContinuationInterceptor])
         var readyAt: TimeMark? = null
         val readyMillis: Long
         var error: Throwable? = null
@@ -174,20 +194,20 @@ internal class ServiceSupervisor(
         var cleanupFailed = false
         try {
             coroutineScope {
-                val task = async {
+                val task = async(slot.worker) {
                     val children = Job(coroutineContext.job)
                     try {
                         val serviceScope = CoroutineScope(coroutineContext + children)
                         val instance = definition.factory(readiness, generation, serviceScope)
-                        slot.instance = instance
+                        slot.instance.value = instance
                         instance.init()
-                        entered = true
+                        entered.complete(Unit)
                         if (!definition.explicitReady) readiness.ready()
                         instance.run()
                         check(readiness.signal.isCompleted) { "Service ${definition.name} exited before readiness" }
                     } finally {
-                        exited = true
-                        retire(slot)
+                        exited.complete(Unit)
+                        withContext(NonCancellable + control) { retire(slot) }
                         // The parent task waits for the child job and its descendants even on cancellation.
                         children.cancel()
                     }
@@ -197,7 +217,7 @@ internal class ServiceSupervisor(
                     if (cause != null) readiness.signal.completeExceptionally(cause)
                 }
                 withTimeout(slot.options.startupTimeoutMs) { readiness.signal.await() }
-                if (exited || !task.isActive) {
+                if (exited.isCompleted || !task.isActive) {
                     task.await()
                     return@coroutineScope
                 }
@@ -213,18 +233,23 @@ internal class ServiceSupervisor(
                 stopping -> ServiceExit.APPLICATION_SHUTDOWN
                 cause is TimeoutCancellationException -> ServiceExit.FAILED
                 cause is CancellationException -> ServiceExit.CANCELLED
-                !entered -> ServiceExit.INIT_FAILED
+                !entered.isCompleted -> ServiceExit.INIT_FAILED
                 else -> ServiceExit.FAILED
             }
         } finally {
-            if (!exited) retire(slot)
+            if (!exited.isCompleted) retire(slot)
             slot.current = null
             readyMillis = readyAt?.elapsedNow()?.inWholeMilliseconds ?: 0L
-            val instance = slot.instance
-            slot.instance = null
+            val instance = slot.instance.value
+            slot.instance.value = null
             withContext(NonCancellable) {
                 try {
-                    if (instance != null) withTimeout(cleanupShare(30_000)) { instance.stop() }
+                    readiness.retired.complete(Unit)
+                    // Never replace a generation or close its resources under a still-live invocation.
+                    if (readiness.active.value != 0) readiness.active.first { it == 0 }
+                    if (instance != null) slot.cleanup.withLock {
+                        withTimeout(cleanupShare(30_000)) { withContext(slot.worker) { instance.stop() } }
+                    }
                 } catch (cause: Throwable) {
                     cleanupFailed = true
                     if (error == null) error = cause
@@ -263,14 +288,18 @@ internal class ServiceSupervisor(
     private suspend fun drain(start: TimeMark) {
         fun remaining() = 5_000L - start.elapsedNow().inWholeMilliseconds
         val draining = slots.asReversed().mapNotNull { slot ->
-            (slot.instance as? DrainableService)?.let { slot to it }
+            (slot.instance.value as? DrainableService)?.let { slot to it }
         }
         for ((index, pair) in draining.withIndex()) {
             val (slot, service) = pair
-            if (slot.instance !== service) continue
+            if (slot.instance.value !== service) continue
             try {
                 val share = remaining() / (draining.size - index)
-                withTimeout(share.coerceAtLeast(1)) { service.beforeDrain() }
+                withTimeout(share.coerceAtLeast(1)) {
+                    slot.cleanup.withLock {
+                        if (slot.instance.value === service) withContext(slot.worker) { service.beforeDrain() }
+                    }
+                }
             } catch (error: Throwable) {
                 report("drain:${slot.definition.name}", error)
             }

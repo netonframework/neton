@@ -60,9 +60,12 @@ class CommandLine(
         }
         return try {
             val call = CommandCall(spec, bindings, parser.values)
-            Neton.LaunchBuilder().apply(block).runCommand(overrides.toTypedArray(), call)
+            Neton.LaunchBuilder().runCommand(overrides.toTypedArray(), call, block)
         } catch (cancelled: CancellationException) {
             throw cancelled
+        } catch (busy: Neton.RuntimeActive) {
+            println(busy.message)
+            1
         } catch (_: ConfigOverrideException) {
             usage("Unknown configuration override.")
         } catch (failure: Exception) {

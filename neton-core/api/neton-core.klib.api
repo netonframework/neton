@@ -461,6 +461,8 @@ final enum class neton.core.http/RouteResult : kotlin/Enum<neton.core.http/Route
 }
 
 final enum class neton.core.messaging/MessageExecution : kotlin/Enum<neton.core.messaging/MessageExecution> { // neton.core.messaging/MessageExecution|null[0]
+    enum entry BLOCKING // neton.core.messaging/MessageExecution.BLOCKING|null[0]
+    enum entry CPU // neton.core.messaging/MessageExecution.CPU|null[0]
     enum entry DIRECT // neton.core.messaging/MessageExecution.DIRECT|null[0]
     enum entry WORKER // neton.core.messaging/MessageExecution.WORKER|null[0]
 
@@ -2461,12 +2463,27 @@ final class neton.core.messaging/MessageCompletion { // neton.core.messaging/Mes
     final val outcome // neton.core.messaging/MessageCompletion.outcome|{}outcome[0]
         final fun <get-outcome>(): neton.core.messaging/MessageOutcome // neton.core.messaging/MessageCompletion.outcome.<get-outcome>|<get-outcome>(){}[0]
 
+    final var dispatchWait // neton.core.messaging/MessageCompletion.dispatchWait|{}dispatchWait[0]
+        final fun <get-dispatchWait>(): kotlin.time/Duration? // neton.core.messaging/MessageCompletion.dispatchWait.<get-dispatchWait>|<get-dispatchWait>(){}[0]
+    final var queueWait // neton.core.messaging/MessageCompletion.queueWait|{}queueWait[0]
+        final fun <get-queueWait>(): kotlin.time/Duration? // neton.core.messaging/MessageCompletion.queueWait.<get-queueWait>|<get-queueWait>(){}[0]
+
     final fun component1(): neton.core.messaging/MessageOutcome // neton.core.messaging/MessageCompletion.component1|component1(){}[0]
     final fun component2(): kotlin.time/Duration // neton.core.messaging/MessageCompletion.component2|component2(){}[0]
     final fun copy(neton.core.messaging/MessageOutcome = ..., kotlin.time/Duration = ...): neton.core.messaging/MessageCompletion // neton.core.messaging/MessageCompletion.copy|copy(neton.core.messaging.MessageOutcome;kotlin.time.Duration){}[0]
     final fun equals(kotlin/Any?): kotlin/Boolean // neton.core.messaging/MessageCompletion.equals|equals(kotlin.Any?){}[0]
     final fun hashCode(): kotlin/Int // neton.core.messaging/MessageCompletion.hashCode|hashCode(){}[0]
     final fun toString(): kotlin/String // neton.core.messaging/MessageCompletion.toString|toString(){}[0]
+}
+
+final class neton.core.messaging/MessageCounters : kotlin/Function1<neton.core.messaging/MessageCompletion, kotlin/Unit> { // neton.core.messaging/MessageCounters|null[0]
+    constructor <init>() // neton.core.messaging/MessageCounters.<init>|<init>(){}[0]
+
+    final val rejectionRate // neton.core.messaging/MessageCounters.rejectionRate|{}rejectionRate[0]
+        final fun <get-rejectionRate>(): kotlin/Double // neton.core.messaging/MessageCounters.rejectionRate.<get-rejectionRate>|<get-rejectionRate>(){}[0]
+
+    final fun get(neton.core.messaging/MessageOutcome): kotlin/Long // neton.core.messaging/MessageCounters.get|get(neton.core.messaging.MessageOutcome){}[0]
+    final fun invoke(neton.core.messaging/MessageCompletion) // neton.core.messaging/MessageCounters.invoke|invoke(neton.core.messaging.MessageCompletion){}[0]
 }
 
 final class neton.core.messaging/MessageOverloadedException : kotlin/IllegalStateException { // neton.core.messaging/MessageOverloadedException|null[0]
@@ -2651,6 +2668,48 @@ final class neton.core.security/SecurityContext : neton.core.security/Authentica
     final fun userRoles(): kotlin.collections/Set<kotlin/String> // neton.core.security/SecurityContext.userRoles|userRoles(){}[0]
 }
 
+final class neton.core.service/BudgetSnapshot { // neton.core.service/BudgetSnapshot|null[0]
+    constructor <init>(kotlin/Int, kotlin/Int, kotlin/Long, kotlin/Long) // neton.core.service/BudgetSnapshot.<init>|<init>(kotlin.Int;kotlin.Int;kotlin.Long;kotlin.Long){}[0]
+
+    final val active // neton.core.service/BudgetSnapshot.active|{}active[0]
+        final fun <get-active>(): kotlin/Int // neton.core.service/BudgetSnapshot.active.<get-active>|<get-active>(){}[0]
+    final val admitted // neton.core.service/BudgetSnapshot.admitted|{}admitted[0]
+        final fun <get-admitted>(): kotlin/Long // neton.core.service/BudgetSnapshot.admitted.<get-admitted>|<get-admitted>(){}[0]
+    final val limit // neton.core.service/BudgetSnapshot.limit|{}limit[0]
+        final fun <get-limit>(): kotlin/Int // neton.core.service/BudgetSnapshot.limit.<get-limit>|<get-limit>(){}[0]
+    final val rejected // neton.core.service/BudgetSnapshot.rejected|{}rejected[0]
+        final fun <get-rejected>(): kotlin/Long // neton.core.service/BudgetSnapshot.rejected.<get-rejected>|<get-rejected>(){}[0]
+    final val rejectionRate // neton.core.service/BudgetSnapshot.rejectionRate|{}rejectionRate[0]
+        final fun <get-rejectionRate>(): kotlin/Double // neton.core.service/BudgetSnapshot.rejectionRate.<get-rejectionRate>|<get-rejectionRate>(){}[0]
+
+    final fun component1(): kotlin/Int // neton.core.service/BudgetSnapshot.component1|component1(){}[0]
+    final fun component2(): kotlin/Int // neton.core.service/BudgetSnapshot.component2|component2(){}[0]
+    final fun component3(): kotlin/Long // neton.core.service/BudgetSnapshot.component3|component3(){}[0]
+    final fun component4(): kotlin/Long // neton.core.service/BudgetSnapshot.component4|component4(){}[0]
+    final fun copy(kotlin/Int = ..., kotlin/Int = ..., kotlin/Long = ..., kotlin/Long = ...): neton.core.service/BudgetSnapshot // neton.core.service/BudgetSnapshot.copy|copy(kotlin.Int;kotlin.Int;kotlin.Long;kotlin.Long){}[0]
+    final fun equals(kotlin/Any?): kotlin/Boolean // neton.core.service/BudgetSnapshot.equals|equals(kotlin.Any?){}[0]
+    final fun hashCode(): kotlin/Int // neton.core.service/BudgetSnapshot.hashCode|hashCode(){}[0]
+    final fun toString(): kotlin/String // neton.core.service/BudgetSnapshot.toString|toString(){}[0]
+}
+
+final class neton.core.service/CapacityExceeded : kotlin/IllegalStateException { // neton.core.service/CapacityExceeded|null[0]
+    constructor <init>(kotlin/String) // neton.core.service/CapacityExceeded.<init>|<init>(kotlin.String){}[0]
+
+    final val resource // neton.core.service/CapacityExceeded.resource|{}resource[0]
+        final fun <get-resource>(): kotlin/String // neton.core.service/CapacityExceeded.resource.<get-resource>|<get-resource>(){}[0]
+}
+
+final class neton.core.service/ConcurrencyPolicy { // neton.core.service/ConcurrencyPolicy|null[0]
+    constructor <init>(neton.core.messaging/MessageExecution = ..., neton.core.service/WorkBudget? = ..., kotlin/Function1<kotlin.time/Duration, kotlin/Unit>? = ...) // neton.core.service/ConcurrencyPolicy.<init>|<init>(neton.core.messaging.MessageExecution;neton.core.service.WorkBudget?;kotlin.Function1<kotlin.time.Duration,kotlin.Unit>?){}[0]
+
+    final val application // neton.core.service/ConcurrencyPolicy.application|{}application[0]
+        final fun <get-application>(): neton.core.service/WorkBudget? // neton.core.service/ConcurrencyPolicy.application.<get-application>|<get-application>(){}[0]
+    final val http // neton.core.service/ConcurrencyPolicy.http|{}http[0]
+        final fun <get-http>(): neton.core.messaging/MessageExecution // neton.core.service/ConcurrencyPolicy.http.<get-http>|<get-http>(){}[0]
+    final val observeHttpDispatch // neton.core.service/ConcurrencyPolicy.observeHttpDispatch|{}observeHttpDispatch[0]
+        final fun <get-observeHttpDispatch>(): kotlin/Function1<kotlin.time/Duration, kotlin/Unit>? // neton.core.service/ConcurrencyPolicy.observeHttpDispatch.<get-observeHttpDispatch>|<get-observeHttpDispatch>(){}[0]
+}
+
 final class neton.core.service/NetonExecution { // neton.core.service/NetonExecution|null[0]
     constructor <init>(kotlinx.coroutines/CoroutineDispatcher = ..., kotlinx.coroutines/CoroutineDispatcher = ...) // neton.core.service/NetonExecution.<init>|<init>(kotlinx.coroutines.CoroutineDispatcher;kotlinx.coroutines.CoroutineDispatcher){}[0]
     constructor <init>(kotlinx.coroutines/CoroutineDispatcher = ..., kotlinx.coroutines/CoroutineDispatcher = ..., kotlinx.coroutines/CoroutineDispatcher) // neton.core.service/NetonExecution.<init>|<init>(kotlinx.coroutines.CoroutineDispatcher;kotlinx.coroutines.CoroutineDispatcher;kotlinx.coroutines.CoroutineDispatcher){}[0]
@@ -2692,6 +2751,7 @@ final class neton.core.service/ServiceRegistry { // neton.core.service/ServiceRe
     final val status // neton.core.service/ServiceRegistry.status|{}status[0]
         final fun <get-status>(): kotlinx.coroutines.flow/StateFlow<kotlin.collections/Map<kotlin/String, neton.core.service/ServiceStatus>> // neton.core.service/ServiceRegistry.status.<get-status>|<get-status>(){}[0]
 
+    final fun budget(kotlin/String): neton.core.service/BudgetSnapshot? // neton.core.service/ServiceRegistry.budget|budget(kotlin.String){}[0]
     final fun register(kotlin/String, kotlin.collections/List<kotlin/String> = ..., kotlin/Boolean = ..., kotlin/Boolean = ..., kotlin/Function1<neton.core.service/ServiceReadiness, neton.core.service/NetonService>) // neton.core.service/ServiceRegistry.register|register(kotlin.String;kotlin.collections.List<kotlin.String>;kotlin.Boolean;kotlin.Boolean;kotlin.Function1<neton.core.service.ServiceReadiness,neton.core.service.NetonService>){}[0]
     final fun registerWithContext(kotlin/String, kotlin.collections/List<kotlin/String> = ..., kotlin/Boolean = ..., kotlin/Boolean = ..., kotlin/Function2<neton.core.service/ServiceReadiness, neton.core.service/ServiceContext, neton.core.service/NetonService>) // neton.core.service/ServiceRegistry.registerWithContext|registerWithContext(kotlin.String;kotlin.collections.List<kotlin.String>;kotlin.Boolean;kotlin.Boolean;kotlin.Function2<neton.core.service.ServiceReadiness,neton.core.service.ServiceContext,neton.core.service.NetonService>){}[0]
 }
@@ -2750,6 +2810,26 @@ final class neton.core.service/ServiceUnavailableException : kotlin/IllegalState
 
     final val service // neton.core.service/ServiceUnavailableException.service|{}service[0]
         final fun <get-service>(): kotlin/String // neton.core.service/ServiceUnavailableException.service.<get-service>|<get-service>(){}[0]
+}
+
+final class neton.core.service/WorkBudget { // neton.core.service/WorkBudget|null[0]
+    constructor <init>(kotlin/String, kotlin/Int) // neton.core.service/WorkBudget.<init>|<init>(kotlin.String;kotlin.Int){}[0]
+
+    final val name // neton.core.service/WorkBudget.name|{}name[0]
+        final fun <get-name>(): kotlin/String // neton.core.service/WorkBudget.name.<get-name>|<get-name>(){}[0]
+
+    final fun snapshot(): neton.core.service/BudgetSnapshot // neton.core.service/WorkBudget.snapshot|snapshot(){}[0]
+    final suspend fun <#A1: kotlin/Any?> run(kotlin.coroutines/SuspendFunction0<#A1>): #A1 // neton.core.service/WorkBudget.run|run(kotlin.coroutines.SuspendFunction0<0:0>){0§<kotlin.Any?>}[0]
+}
+
+final class neton.core.service/WorkDeadline : kotlin.coroutines/AbstractCoroutineContextElement { // neton.core.service/WorkDeadline|null[0]
+    final val remaining // neton.core.service/WorkDeadline.remaining|{}remaining[0]
+        final fun <get-remaining>(): kotlin.time/Duration // neton.core.service/WorkDeadline.remaining.<get-remaining>|<get-remaining>(){}[0]
+
+    final object Key : kotlin.coroutines/CoroutineContext.Key<neton.core.service/WorkDeadline> { // neton.core.service/WorkDeadline.Key|null[0]
+        final suspend fun <#A2: kotlin/Any?> within(kotlin.time/Duration, kotlin.coroutines/SuspendFunction0<#A2>): #A2 // neton.core.service/WorkDeadline.Key.within|within(kotlin.time.Duration;kotlin.coroutines.SuspendFunction0<0:0>){0§<kotlin.Any?>}[0]
+        final suspend fun remainingOrNull(): kotlin.time/Duration? // neton.core.service/WorkDeadline.Key.remainingOrNull|remainingOrNull(){}[0]
+    }
 }
 
 final class neton.core/KotlinApplication { // neton.core/KotlinApplication|null[0]
@@ -3169,6 +3249,7 @@ final fun (neton.core.component/HttpConfig).neton.core.component/cors(kotlin/Fun
 final fun (neton.core.component/HttpConfig).neton.core.component/tls(kotlin/Function1<neton.core.component/TlsConfigBuilder, kotlin/Unit>) // neton.core.component/tls|tls@neton.core.component.HttpConfig(kotlin.Function1<neton.core.component.TlsConfigBuilder,kotlin.Unit>){}[0]
 final fun (neton.core.component/NetonContext).neton.core.http/routeLifecycle(): neton.core.http/RouteLifecycle // neton.core.http/routeLifecycle|routeLifecycle@neton.core.component.NetonContext(){}[0]
 final fun (neton.core.event/DomainEvent).neton.core.event/eventTypeKey(): kotlin/String // neton.core.event/eventTypeKey|eventTypeKey@neton.core.event.DomainEvent(){}[0]
+final fun (neton.core.service/NetonExecution).neton.core.service/dispatcher(neton.core.messaging/MessageExecution): kotlinx.coroutines/CoroutineDispatcher? // neton.core.service/dispatcher|dispatcher@neton.core.service.NetonExecution(neton.core.messaging.MessageExecution){}[0]
 final fun neton.core.config/getEnv(kotlin/String): kotlin/String? // neton.core.config/getEnv|getEnv(kotlin.String){}[0]
 final fun neton.core.config/getEnvMap(): kotlin.collections/Map<kotlin/String, kotlin/String> // neton.core.config/getEnvMap|getEnvMap(){}[0]
 final fun neton.core.config/getProcessId(): kotlin/Int // neton.core.config/getProcessId|getProcessId(){}[0]
@@ -3184,3 +3265,4 @@ final suspend fun (neton.core.http/HttpResponse).neton.core.http/noContent() // 
 final suspend fun (neton.core.http/HttpResponse).neton.core.http/ok(kotlin/String = ...) // neton.core.http/ok|ok@neton.core.http.HttpResponse(kotlin.String){}[0]
 final suspend fun (neton.core.http/HttpResponse).neton.core.http/sse(kotlin.coroutines/SuspendFunction1<neton.core.http/SseWriter, kotlin/Unit>) // neton.core.http/sse|sse@neton.core.http.HttpResponse(kotlin.coroutines.SuspendFunction1<neton.core.http.SseWriter,kotlin.Unit>){}[0]
 final suspend fun (neton.core.http/HttpResponse).neton.core.http/text(kotlin/String, neton.core.http/HttpStatus = ..., kotlin/String = ...) // neton.core.http/text|text@neton.core.http.HttpResponse(kotlin.String;neton.core.http.HttpStatus;kotlin.String){}[0]
+final suspend fun <#A: kotlin/Any?> (neton.core.service/NetonExecution).neton.core.service/run(neton.core.messaging/MessageExecution, kotlin.coroutines/SuspendFunction0<#A>): #A // neton.core.service/run|run@neton.core.service.NetonExecution(neton.core.messaging.MessageExecution;kotlin.coroutines.SuspendFunction0<0:0>){0§<kotlin.Any?>}[0]

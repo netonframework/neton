@@ -96,6 +96,7 @@ internal suspend fun startServer(
     options: DefaultHttpOptions = DefaultHttpOptions(reactors = 2),
     cors: CorsConfig? = null,
     host: String = "127.0.0.1",
+    setup: NetonContext.() -> Unit = {},
     config: (port: Int) -> HttpServerConfig = { HttpServerConfig(port = it) },
 ): TestServer {
     ignoreSigpipe()
@@ -103,7 +104,7 @@ internal suspend fun startServer(
     val adapter = DefaultHttpAdapter(config(port).copy(host = host), options)
     val started = CompletableDeferred<Unit>()
     val job = CoroutineScope(Dispatchers.Default).launch {
-        adapter.start(fixtureContext(routes, cors)) { started.complete(Unit) }
+        adapter.start(fixtureContext(routes, cors).apply(setup)) { started.complete(Unit) }
     }
     job.invokeOnCompletion { e -> if (e != null) started.completeExceptionally(e) else started.complete(Unit) }
     withTimeout(10_000) { started.await() }

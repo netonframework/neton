@@ -593,6 +593,13 @@ public class BufferedHttpDispatcher(
                 matched.compiled.fullPattern,
                 context,
             )
+        } catch (_: neton.core.service.CapacityExceeded) {
+            call?.result = RouteResult.REJECTED
+            call?.errorCode = NetonErrorCode.SERVICE_UNAVAILABLE
+            val response = if (context.response.isCommitted) snapshotResponse(context) else errorResponse(
+                HttpStatus.SERVICE_UNAVAILABLE, NetonErrorCode.SERVICE_UNAVAILABLE, NetonErrorMessage.SERVICE_UNAVAILABLE,
+            )
+            DispatchOutcome(response, matched.compiled.fullPattern, context)
         } catch (e: CancellationException) {
             // 客户端断连/协程取消：不是业务错误，向上冒泡由引擎收尾（流式响应已提交时不可再写）
             throw e

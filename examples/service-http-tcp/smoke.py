@@ -33,12 +33,14 @@ def exercise(process, tcp, web, redis, seconds):
     def connect():
         return socket.create_connection(tcp, timeout=5)
 
-    def status():
+    def status(path="/status", allow_busy=False):
         conn = http.client.HTTPConnection(*web, timeout=5)
         try:
-            conn.request("GET", "/status")
+            conn.request("GET", path)
             response = conn.getresponse()
             body = response.read().decode()
+            if allow_busy and response.status == 503:
+                return None
             assert response.status == 200, (response.status, body)
             envelope = json.loads(body)
             assert envelope["code"] == 0, body
@@ -85,6 +87,20 @@ def exercise(process, tcp, web, redis, seconds):
     count = 48
     barrier = threading.Barrier(count, timeout=8)
 
+    http_count = 4
+    mixed = threading.Barrier(count + http_count, timeout=12)
+
+    def http_sample(_):
+        mixed.wait()
+        times = []
+        for _ in range(12):
+            start = time.monotonic_ns()
+            reply = status("/stored" if redis else "/status", allow_busy=True)
+            if reply is not None:
+                assert reply == "neton", reply
+                times.append((time.monotonic_ns() - start) / 1e6)
+        return times
+
     def sample(_):
         with connect() as client:
             client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -98,6 +114,7 @@ def exercise(process, tcp, web, redis, seconds):
                 client.sendall(frame("HELLO"))
                 reply = receive(client)
             assert reply == "OK"
+            mixed.wait()
             times = []
             busy = 0
             for _ in range(50):
@@ -117,8 +134,16 @@ def exercise(process, tcp, web, redis, seconds):
     deadline = time.monotonic() + seconds
     while True:
         before = rss()
-        with ThreadPoolExecutor(count) as pool:
+        with ThreadPoolExecutor(count + http_count) as pool:
+            http_jobs = [pool.submit(http_sample, i) for i in range(http_count)]
             samples = list(pool.map(sample, range(count)))
+            web_times = sorted(t for job in http_jobs for t in job.result())
+        assert web_times, "no successful HTTP calls during TCP load"
+        assert status() == "neton"
+        if redis:
+            assert status("/stored") == "neton"
+        print("http_ok=%d http_busy=%d http_p99=%.3fms" %
+              (len(web_times), 12 * http_count - len(web_times), web_times[len(web_times)*99//100]))
         times = sorted(t for batch, _ in samples for t in batch)
         assert times
         print("clients=%d ok=%d busy=%d p50=%.3fms p99=%.3fms rssKiB=%d->%d" %
@@ -142,6 +167,7 @@ def main(binary, cwd, redis, seconds):
             sock.bind(("127.0.0.1", 0))
         tcp, web = a.getsockname(), b.getsockname()
     (cwd / "config").mkdir()
+    (cwd / "config/service.conf").write_text("[demo]\nparallelism = 2\nmaxInFlight = 2\n")
     (cwd / "config/demo.conf").write_text(f"port = {tcp[1]}\nmaxInFlight = 2\nqueueCapacity = 1\n")
     (cwd / "config/application.conf").write_text(f'[server]\nhost = "127.0.0.1"\nport = {web[1]}\n')
     if redis:

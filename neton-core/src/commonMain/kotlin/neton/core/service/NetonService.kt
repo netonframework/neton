@@ -22,6 +22,9 @@ interface DrainableService : NetonService {
 
 /** Inject this into a service that can only report readiness from inside run, e.g. after bind. */
 class ServiceReadiness internal constructor() {
+    internal var execution: NetonExecution? = null
+    internal var budget: WorkBudget? = null
+    internal val retired = CompletableDeferred<Unit>()
     internal val active = MutableStateFlow(0)
     internal val admission = MutableStateFlow(false)
     internal val signal = CompletableDeferred<Unit>()
@@ -62,6 +65,9 @@ class ServiceRegistry internal constructor(private val context: NetonContext) {
     internal fun record(name: String, status: ServiceStatus) {
         if (snapshots.value[name] != status) snapshots.value = snapshots.value + (name to status)
     }
+
+    internal val budgets = mutableMapOf<String, WorkBudget>()
+    fun budget(name: String): BudgetSnapshot? = budgets[name]?.snapshot()
 
     private val definitions = linkedMapOf<String, Definition>()
 
@@ -114,6 +120,9 @@ class ServiceRegistry internal constructor(private val context: NetonContext) {
             ordered += definition to setting
         }
         definitions.keys.filter { options.getValue(it).enabled }.forEach(::visit)
+        for ((definition, setting) in ordered) {
+            setting.maxInFlight?.let { budgets[definition.name] = WorkBudget(definition.name, it) }
+        }
         return ordered
     }
 

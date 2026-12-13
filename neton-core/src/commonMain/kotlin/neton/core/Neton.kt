@@ -34,6 +34,8 @@ import kotlin.reflect.KClass
  * 使用 Neton.run(args) { http { }; routing { }; onStart { } } 启动应用
  */
 class Neton private constructor() {
+    internal class RuntimeActive : IllegalStateException("A Neton runtime is already active in this process")
+
 
     companion object {
         /** 框架版本，用于启动 banner。由构建从 gradle.properties 的 netonVersion 生成。 */
@@ -178,6 +180,11 @@ class Neton private constructor() {
      * 简化的 API，将复杂的链式调用封装成更清晰的配置块
      */
     class LaunchBuilder {
+        private companion object {
+            // Configuration overlays, native shutdown handlers and the log bridge are process-wide.
+            val runtime = kotlinx.coroutines.sync.Mutex()
+        }
+
         private val app = Neton()
         private var userBlock: (suspend KotlinApplication.() -> Unit)? = null
         private var readyBlock: (suspend KotlinApplication.() -> Unit)? = null
@@ -310,15 +317,28 @@ class Neton private constructor() {
         }
 
         /** Return only after the shared shutdown path completes. */
-        internal suspend fun runCommand(args: Array<String>, call: neton.core.command.CommandCall): Int {
-            startSyncWithInstalls(args, call)
+        internal suspend fun runCommand(
+            args: Array<String>, call: neton.core.command.CommandCall, block: LaunchBuilder.() -> Unit,
+        ): Int {
+            startSyncWithInstalls(args, call, block)
             return if (call.cleanupFailed && call.result == 0) 1 else call.result
         }
 
         private suspend fun startSyncWithInstalls(
             args: Array<String>,
             command: neton.core.command.CommandCall? = null,
+            configure: (LaunchBuilder.() -> Unit)? = null,
         ) {
+            if (!runtime.tryLock()) throw RuntimeActive()
+            try {
+                configure?.invoke(this)
+                runOwned(args, command)
+            } finally {
+                runtime.unlock()
+            }
+        }
+
+        private suspend fun runOwned(args: Array<String>, command: neton.core.command.CommandCall?) {
             val ctx = NetonContext(args)
             val initialized = mutableListOf<NetonComponent<Any>>()
             var log: Logger? = null
@@ -410,7 +430,7 @@ class Neton private constructor() {
                 val plan = services.plan(config)
                 check(adapter != null || plan.isNotEmpty()) { "No HTTP adapter or enabled service" }
                 if (plan.isNotEmpty()) {
-                    supervisor = ServiceSupervisor(scope, plan, ctx.get(), registry = services) { name, error ->
+                    supervisor = ServiceSupervisor(scope, plan, ctx.get(), registry = services, execution = ctx.get()) { name, error ->
                         (log ?: CoreLog.logOrBootstrap()).error(
                             "service.failed", mapOf("service" to name, "type" to error::class.simpleName.orEmpty())
                         )

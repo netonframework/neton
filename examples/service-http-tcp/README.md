@@ -47,7 +47,7 @@ python3 smoke.py build/bin/macosArm64/debugExecutable/service-http-tcp.kexe
 
 脚本使用临时配置和端口，覆盖半包、粘包、非法长度、匿名拒绝、会话隔离、跨入口读取、过载后恢复、SIGTERM 和端口重绑。非法长度会触发一条预期的连接关闭日志。
 
-并发阶段故意收紧至 2 个在途和 1 个排队，48 个客户端各读 50 次。仅成功请求参与延迟统计。BUSY 数量随调度变化，确定性的拒绝和取消测试见 Core 的 MessagePipelineTest。进程 RSS 是并发前后的采样值。
+并发阶段故意收紧至 2 个在途和 1 个排队，48 个 TCP 客户端各读 50 次，同时 4 个 HTTP 客户端各读 12 次。脚本写入临时 `service.conf`，设置 `[demo]` 下的 `parallelism = 2` 和 `maxInFlight = 2`。仅成功请求参与延迟统计。BUSY 数量随调度变化，确定性的拒绝和取消测试见 Core 的 MessagePipelineTest。进程 RSS 是并发前后的采样值。
 
 ## Redis 与 SQLite 集成夹具
 
@@ -58,4 +58,4 @@ python3 smoke.py build/bin/macosArm64/debugExecutable/service-http-tcp.kexe
 python3 examples/service-http-tcp/smoke.py examples/service-http-tcp/build/bin/macosArm64/debugExecutable/service-http-tcp.kexe --redis-server redis-server --seconds 120
 ```
 
-脚本分别占用两个端口验证启动回滚。TCP 写入后清理缓存，HTTP 从数据库读取并填充 Redis。脚本通过独立 Redis 连接核对并删除缓存，再次通过 HTTP 验证回源。并发阶段重复采样成功响应、BUSY、延迟和进程 RSS。还原默认入口时去掉两个存储参数重新编译。
+脚本分别占用两个端口验证启动回滚。TCP 写入后清理缓存，HTTP 从数据库读取并填充 Redis。脚本通过独立 Redis 连接核对并删除缓存，再次通过 HTTP 验证回源。并发阶段 HTTP 通过 `GET /stored` 每次读取 SQLite，TCP 经共享 Logic 读取 Redis。全应用最多 8 个业务调用，数据库预算为 1。输出成功数、BUSY、HTTP 503、成功请求延迟和进程 RSS，每轮结束检查两个入口恢复。还原默认入口时去掉两个存储参数重新编译。

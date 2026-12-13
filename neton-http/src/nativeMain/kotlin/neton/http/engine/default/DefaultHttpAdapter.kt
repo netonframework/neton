@@ -10,7 +10,13 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.TimeoutCancellationException
-import kotlinx.coroutines.async
+import kotlinx.coroutines.yield
+import kotlin.time.Duration.Companion.milliseconds
+import neton.core.service.ConcurrencyPolicy
+import neton.core.service.CapacityExceeded
+import neton.core.service.WorkDeadline
+import neton.core.service.NetonExecution
+import neton.core.service.dispatcher
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -113,9 +119,8 @@ public class DefaultHttpOptions(
  * → 504, over [HttpServerConfig.maxConnections] concurrent requests → 503, bodies over 16 MiB → 413,
  * gzip by the same policy, graceful stop within min(timeout, 5 s).
  *
- * Handlers start inline on the connection's reactor thread and continue on [Dispatchers.Default]
- * once they suspend (hyper4k starts them inline on the Tokio worker and continues on the same
- * dispatcher). Blocking/non-suspending work still occupies the reactor and must be moved off it.
+ * Ordinary handlers yield to the application worker before business code. DIRECT opts into
+ * inline execution. Upgrade acceptance and socket operations always stay on the reactor.
  */
 @OptIn(ExperimentalAtomicApi::class, ObsoleteWorkersApi::class)
 public class DefaultHttpAdapter(
@@ -129,6 +134,8 @@ public class DefaultHttpAdapter(
 
     private val dispatcher = BufferedHttpDispatcher(serverConfig)
     private var appContext: NetonContext? = null
+    private var policy = ConcurrencyPolicy()
+    private var target: kotlinx.coroutines.CoroutineDispatcher? = Dispatchers.Default
     private var running: ServerRun? = null
     private val lifecycle = Mutex()
     private val bufferedBytes = AtomicLong(0)
@@ -240,6 +247,8 @@ public class DefaultHttpAdapter(
 
     internal fun bindContext(ctx: NetonContext) {
         appContext = ctx
+        policy = ctx.getOrNull<ConcurrencyPolicy>() ?: ConcurrencyPolicy()
+        target = (ctx.getOrNull<NetonExecution>() ?: NetonExecution()).dispatcher(policy.http)
         dispatcher.bind(ctx)
     }
 
@@ -406,18 +415,28 @@ public class DefaultHttpAdapter(
                 channelCapacity = options.streamQueueCapacity,
                 onStreamStart = { ready.complete(it) },
             )
-            // UNDISPATCHED: a handler that does not suspend completes right here, on the reactor, and
-            // `ready` is already complete below; one that suspends continues on Dispatchers.Default.
+            // Enter the release guard inline even if cancellation races submission. The timeout
+            // and shared permit cover the dispatcher wait as well as suspended business work.
             val reserved = reservation
-            val handler = handlerScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            val scheduler = target
+            val budget = policy.application
+            val observeDispatch = policy.observeHttpDispatch
+            val handler = handlerScope.launch(scheduler ?: Dispatchers.Default, start = CoroutineStart.UNDISPATCHED) {
                 try {
                     currentCoroutineContext().ensureActive()
-                    val response = if (serverConfig.timeout > 0) {
-                        lazyTimeout(serverConfig.timeout) { respond(buffered, live, acceptEncoding) }
-                    } else {
-                        respond(buffered, live, acceptEncoding)
+                    suspend fun dispatch(): EngineResponse? {
+                        val start = observeDispatch?.let { kotlin.time.TimeSource.Monotonic.markNow() }
+                        if (scheduler != null) yield()
+                        if (start != null) runCatching { observeDispatch(start.elapsedNow()) }
+                        return respond(buffered, live, acceptEncoding)
                     }
+                    suspend fun timed(): EngineResponse? = if (serverConfig.timeout > 0) {
+                        WorkDeadline.within(serverConfig.timeout.milliseconds) { dispatch() }
+                    } else dispatch()
+                    val response = if (budget == null) timed() else budget.run { timed() }
                     if (response != null) ready.complete(response)
+                } catch (_: CapacityExceeded) {
+                    if (!live.isStreaming) ready.complete(failure(503))
                 } catch (_: TimeoutCancellationException) {
                     // Once streaming, the head is out: nothing can be sent but the end of the body.
                     if (!live.isStreaming) ready.complete(failure(504))
@@ -709,18 +728,3 @@ private fun headerString(request: StreamRequest<*>, name: String): String? = req
 private fun headerText(value: StreamHeaderValue): String = value.tryToStr() ?: value.asBytes().decodeToString()
 
 private fun BufferedHttpResponse.toEngine(): EngineResponse = EngineResponse(status, headers, body, upgrade = upgrade)
-
-/**
- * Runs [block] without arming a timer unless it actually suspends (hyper4k's `lazyTimeout`):
- * a handler that never suspends cannot be interrupted by a timeout anyway, and arming one for
- * every request costs two coroutine objects per request.
- */
-private suspend fun <R> lazyTimeout(timeoutMillis: Long, block: suspend () -> R): R = coroutineScope {
-    var completedInline = false
-    val worker = async(start = CoroutineStart.UNDISPATCHED) {
-        val result = block()
-        completedInline = true
-        result
-    }
-    if (completedInline) worker.await() else withTimeout(timeoutMillis) { worker.await() }
-}

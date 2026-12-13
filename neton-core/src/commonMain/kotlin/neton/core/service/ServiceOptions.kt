@@ -12,6 +12,8 @@ internal data class ServiceOptions(
     val maxDelayMs: Long = 60_000,
     val maxAttempts: Int = 5,
     val resetAfterMs: Long = 300_000,
+    val parallelism: Int? = null,
+    val maxInFlight: Int? = null,
 ) {
     companion object {
         fun read(name: String, config: Map<String, Any?>): ServiceOptions {
@@ -20,6 +22,8 @@ internal data class ServiceOptions(
                 if (!ConfigLoader.hasConfig(config, path)) return default
                 return ConfigLoader.getInt(config, path).also { require(it >= min) { "Invalid service.$path" } }
             }
+            fun optional(key: String): Int? =
+                if (ConfigLoader.hasConfig(config, "$name.$key")) int(key, 1) else null
             val policy = when (ConfigLoader.getString(config, "$name.restart.policy")) {
                 null, "never" -> Restart.NEVER
                 "on-failure" -> Restart.ON_FAILURE
@@ -32,6 +36,7 @@ internal data class ServiceOptions(
                 int("startupTimeoutMs", 30_000).toLong(), policy, delay.toLong(),
                 int("restart.maxDelayMs", 60_000, delay).toLong(),
                 int("restart.maxAttempts", 5, 0), int("restart.resetAfterMs", 300_000).toLong(),
+                optional("parallelism"), optional("maxInFlight"),
             )
         }
     }
