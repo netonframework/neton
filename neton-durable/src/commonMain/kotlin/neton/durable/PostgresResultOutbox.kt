@@ -202,14 +202,17 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
                           <=p.outstanding_limit)
             """
             val params = if (poolId == null) binding else binding + ("pool" to poolId)
+            val quota = if (poolId == null) "" else
+                ",(SELECT outstanding_limit FROM public.nd_async_result_pool WHERE pool_id=:pool) AS pool_limit"
             val stored = transaction.fetchAll("""
-                SELECT accept_until>extract(epoch FROM clock_timestamp()) AS live
+                SELECT accept_until>extract(epoch FROM clock_timestamp()) AS live $quota
                 FROM nd_async_inbox i WHERE $inboxWhere AND receipt_id=CAST(:receipt AS uuid)
                   AND $awaitingResultPredicate AND accept_until=:accept
                   AND result_operation_id=CAST(:operation AS uuid) AND result_send_until=:deadline
                   $charge
             """.trimIndent(), params + ("accept" to acceptUntil)).singleOrNull() ?: throw ResultOutboxUnavailable()
             if (!stored.boolean("live")) throw DeliveryExpired()
+            if (poolId != null) transaction.pinResultPool(scope, poolId, stored.int("pool_limit"))
         }
 
         override suspend fun enqueue(transaction: DbContext, receipt: AsyncInboxReceipt) {

@@ -61,6 +61,28 @@ def run(binary, slots=False):
 
         expect(call(first, "beta", "parent-rollback", key="order"), rolled_back)
         expect(counts(), "1|1|0|0|0")
+        # Run after the production BEFORE guard. The nested insert sees the same free
+        # reserve as the outer one, while both parents fit the ordinary lane.
+        sql("""
+            CREATE SEQUENCE nested_reservation;
+            CREATE FUNCTION consume_reserve() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                INSERT INTO nd_outbox_continuation(parent_operation_id,namespace,tenant,caller_scope,
+                                                   child_key,child_digest)
+                SELECT operation_id,namespace,tenant,caller_scope,'nested:next',NEW.child_digest
+                FROM nd_submission WHERE operation_id=TG_ARGV[0]::uuid;
+                IF NOT FOUND THEN RAISE EXCEPTION 'missing nested reservation'; END IF;
+                PERFORM nextval('nested_reservation');
+                RETURN NEW;
+            END $$;
+            CREATE TRIGGER zz_consume_reserve BEFORE INSERT ON nd_outbox_continuation
+                FOR EACH ROW WHEN (NEW.namespace='beta') EXECUTE FUNCTION consume_reserve(:'parent');
+        """, parent=ordinary)
+        expect(call(second, "beta", "begin", key="order"), paused)
+        expect(sql("SELECT last_value,is_called FROM nested_reservation;"), "1|t")
+        expect(counts(), "1|1|0|0|0")
+        expect(accepted(first, "beta", "find", key="order"), "NOT_FOUND")
+        sql("DROP TRIGGER zz_consume_reserve ON nd_outbox_continuation;")
         parent = accepted(second, "beta", "begin", key="order")
         child = sql("""
             SELECT child_operation_id FROM nd_outbox_continuation

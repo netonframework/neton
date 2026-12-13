@@ -133,14 +133,18 @@ class SerialSagaCapacity(
             reapExpired()
             if (pause(workers, usage(WORKER), lane) != null) return null
             val row = tx.fetchAll("""
-                WITH grant_token AS MATERIALIZED (SELECT gen_random_uuid() AS token),
-                admitted AS (
+                WITH grant_token AS MATERIALIZED (
+                    SELECT gen_random_uuid() AS token WHERE :lease > $CLOCK
+                      AND NOT EXISTS (SELECT 1 FROM $WORKER WHERE scope=:scope AND invocation_id=:inv)
+                ), admitted AS (
                     INSERT INTO ns_serial_saga_worker_capacity(scope,invocation_id,lane,attempt,lease_until_ms,token)
-                    SELECT :scope,:inv,:lane,:attempt,:lease,token FROM grant_token WHERE :lease > $CLOCK
+                    SELECT :scope,:inv,:lane,:attempt,:lease,token FROM grant_token
                     ON CONFLICT (scope,invocation_id) DO NOTHING RETURNING token
-                ) SELECT g.token::text AS token FROM grant_token g CROSS JOIN admitted
+                ) SELECT g.token::text AS token, EXISTS (SELECT FROM admitted) AS installed FROM grant_token g
             """.trimIndent(), args + mapOf("lane" to lane.name, "attempt" to attempt, "lease" to leaseUntilMillis))
                 .singleOrNull() ?: return null
+            // The capacity gate serializes owners. A suppressed eligible INSERT may have side effects.
+            check(row.boolean("installed")) { "Serial Saga worker reservation suppressed" }
             val permit = SerialSagaWorkerPermit(invocationId, attempt, leaseUntilMillis, scope, row.string("token"), lane)
             check(tx.fetchAll("SELECT 1 FROM $WORKER WHERE $WORKER_BINDING", permit.binding).size == 1) {
                 "Serial Saga worker reservation changed"

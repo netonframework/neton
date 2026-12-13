@@ -81,6 +81,38 @@ internal suspend fun DbContext.atAsyncInboxExit(scope: InboxScope, freshDeadline
     owner.checks.add(verify)
 }
 
+internal suspend fun DbContext.pinResultPool(scope: InboxScope, pool: String, limit: Int) {
+    val owner = asyncInboxOwner(scope)
+    val quota = pool to limit
+    if (owner.poolQuota != null && owner.poolQuota != quota) throw ResultOutboxUnavailable()
+    owner.poolQuota = quota
+}
+
+// Only a fresh pooled acceptance holds the pool gate. Reconcile once per owner,
+// after deferred writes, using one snapshot even if another scope confirms concurrently.
+private suspend fun DbContext.verifyPoolQuota(pool: String, limit: Int) {
+    if (fetchAll("""
+        WITH required AS (
+            SELECT i.receipt_id, i.result_operation_id IS NOT NULL AND
+                ((i.result IS NULL AND i.rejection IS NULL) = (q.receipt_id IS NULL)) AS valid
+            FROM public.nd_async_result_pool_member m
+            JOIN public.nd_async_inbox i USING (namespace,tenant,source_id,target_id)
+            LEFT JOIN public.nd_async_result_outbox q ON q.receipt_id=i.receipt_id
+            WHERE m.pool_id=:pool AND i.canonical_message_id IS NULL
+              AND ((i.result IS NULL AND i.rejection IS NULL)
+                   OR (i.result_operation_id IS NOT NULL AND q.state IS DISTINCT FROM 'CONFIRMED'))
+            LIMIT (CAST(:bound AS integer)+1)
+        ), charged AS (
+            SELECT receipt_id FROM public.nd_async_result_pool_charge WHERE pool_id=:pool
+            LIMIT (CAST(:bound AS integer)+1)
+        )
+        SELECT 1 FROM public.nd_async_result_pool WHERE pool_id=:pool AND outstanding_limit=:bound
+          AND (SELECT count(*) FROM charged)<=:bound
+          AND NOT EXISTS (SELECT FROM required r FULL JOIN charged c USING (receipt_id)
+                          WHERE r.valid IS NOT TRUE OR c.receipt_id IS NULL)
+    """.trimIndent(), mapOf("pool" to pool, "bound" to limit)).isEmpty()) throw ResultOutboxUnavailable()
+}
+
 // Replays and aliases do not acquire capacity. Observe the canonical reservation, delivery and
 // charge together, so a concurrent worker or confirmation cannot split the evidence across reads.
 private suspend fun DbContext.verifyInboxReservations(scope: InboxScope, receipts: Set<String>) {
@@ -263,6 +295,7 @@ private suspend fun <R> DbContext.inInboxTransaction(identity: Any, scope: Inbox
     // Check the owning session before firing deferred triggers or reading exit evidence.
     requireDurableCommit()
     if (boundary.checks.isNotEmpty()) flushDurableWrites { throw InboxUnavailable() }
+    boundary.poolQuota?.let { (pool, limit) -> verifyPoolQuota(pool, limit) }
     for (verify in boundary.checks) {
         currentCoroutineContext().ensureActive()
         verify()
@@ -284,6 +317,7 @@ private class InboxTransaction(val db: DbContext, val identity: Any, val scope: 
     var committed: EnlistedCommittedDelivery? = null
     val checks = mutableListOf<suspend () -> Unit>()
     val reservations = mutableSetOf<String>()
+    var poolQuota: Pair<String, Int>? = null
     var acceptUntil: Long? = null
     var terminal: AsyncInboxReceipt? = null
     var verifyResult: (suspend () -> Unit)? = null

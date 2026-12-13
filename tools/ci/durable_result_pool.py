@@ -315,6 +315,29 @@ def run(binary, cancel_effect=False, fault=None, migrate=False):
                 expect(charges(), "")
                 expect(receiver("SELECT balance,applies FROM ledger;"), "0|0")
             print("DC-18 admission PASS: skipped charge, changed binding and missing pool guard reject without effects")
+            receiver("""
+                ALTER TABLE nd_async_result_pool DISABLE TRIGGER nd_keep_async_result_pool;
+                ALTER SEQUENCE admission_witness RESTART;
+                CREATE FUNCTION change_pool_limit() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    UPDATE nd_async_result_pool SET outstanding_limit=2 WHERE pool_id=NEW.pool_id;
+                    PERFORM nextval('admission_witness');
+                    RETURN NULL;
+                END $$;
+                CREATE CONSTRAINT TRIGGER change_pool_limit AFTER INSERT ON nd_async_result_pool_charge
+                    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION change_pool_limit();
+            """)
+            expect(accept("dc03", workers["dc03"][1]), paused)
+            expect(receiver("SELECT last_value,is_called FROM admission_witness;"), "1|t")
+            expect(receiver("SELECT outstanding_limit FROM nd_async_result_pool;"), "1")
+            no_acceptance("dc03")
+            expect(charges(), "")
+            receiver("""
+                DROP TRIGGER change_pool_limit ON nd_async_result_pool_charge;
+                DROP FUNCTION change_pool_limit();
+                ALTER TABLE nd_async_result_pool ENABLE TRIGGER nd_keep_async_result_pool;
+            """)
+            print("DC-18 PASS: deferred quota drift rolls back both the receipt and the pool charge")
         barrier = threading.Barrier(2, timeout=5)
         with _hold_fixture_lock(receiver, "SELECT pg_backend_pid() FROM ledger FOR UPDATE;",
                                 "hold both business workers until the winning alias is inspected"):
@@ -357,6 +380,24 @@ def run(binary, cancel_effect=False, fault=None, migrate=False):
             for process, _ in workers.values():
                 kill(process)
             expect(charges(), winner_receipt)
+            # Simulate a damaged restore: the pending canonical receipt survived, its
+            # charge did not. Re-enable every guard before trying the fresh writer.
+            receiver("""
+                ALTER TABLE nd_async_result_pool_charge DISABLE TRIGGER nd_guard_async_result_pool_charge;
+                DELETE FROM nd_async_result_pool_charge WHERE receipt_id=:'original';
+                ALTER TABLE nd_async_result_pool_charge ENABLE TRIGGER nd_guard_async_result_pool_charge;
+            """, original=winner_receipt)
+            expect(charges(), "")
+            probe_process, probe_port = boot(loser)
+            expect(accept(loser, probe_port), paused)
+            no_acceptance(loser)
+            expect(charges(), "")
+            expect(receiver("SELECT balance,applies FROM ledger;"), "0|0")
+            kill(probe_process)
+            receiver("INSERT INTO nd_async_result_pool_charge VALUES (:'original','outcomes');",
+                     original=winner_receipt)
+            expect(charges(), winner_receipt)
+            print("DC-18 PASS: missing peer charge cannot create a spare permit after restart")
             if migrate:
                 source_uri, source = receiver_uri, receiver
 

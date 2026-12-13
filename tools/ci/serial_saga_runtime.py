@@ -2033,7 +2033,20 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                     EXECUTE FUNCTION lose_grant();
             """)
             rejected_claim(4)
-            coordinator("DROP TRIGGER lose_grant ON ns_serial_saga_intent;")
+            coordinator("""
+                DROP TRIGGER lose_grant ON ns_serial_saga_intent;
+                CREATE FUNCTION suppress_worker_grant() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    DELETE FROM ns_serial_saga_pending_capacity
+                    WHERE scope=NEW.scope AND invocation_id=NEW.invocation_id AND lane=NEW.lane;
+                    IF FOUND THEN PERFORM nextval('corrupted_claim'); END IF;
+                    RETURN NULL;
+                END $$;
+                CREATE TRIGGER suppress_worker_grant BEFORE INSERT ON ns_serial_saga_worker_capacity
+                    FOR EACH ROW EXECUTE FUNCTION suppress_worker_grant();
+            """)
+            rejected_claim(5)
+            coordinator("DROP TRIGGER suppress_worker_grant ON ns_serial_saga_worker_capacity;")
 
             replacement = str(uuid.uuid4())
             live = """
@@ -2098,7 +2111,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                     DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION replace_grant();
             """)
             expect(call("tick")[0], 500)
-            expect(coordinator("SELECT last_value FROM corrupted_claim;"), "5")
+            expect(coordinator("SELECT last_value FROM corrupted_claim;"), "6")
             expect(permit_requests, [("stock", "/serial/dispatch"), ("stock", "/serial/query")])
             expect(payment(effect), "")
             expect(coordinator(checkpoint), before_capture)
