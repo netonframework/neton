@@ -787,18 +787,23 @@ class PayloadCatalog private constructor(
         if (row.string("multipart_step") != step) return false
         val attempt = PayloadMultipartMutationAttempt(tenant, params.getValue("key"), params.getValue("store"),
             row.string("nonce"), mutation, row.stringOrNull("multipart_id"))
-        return externalProbe("MULTIPART_LIFECYCLE_${mutation.name}", params, "$scope AND multipart_step='$step'") {
+        val token = acquireExternalProbe("MULTIPART_LIFECYCLE_${mutation.name}", params, "$scope AND multipart_step='$step'")
+            ?: return false
+        val settled = run {
             val evidence = withTimeoutOrNull(EXTERNAL_PROOF_TIMEOUT_MILLIS) { quiescence.verify(attempt) }
-                ?: return@externalProbe false
-            if (evidence.length !in 1..128 || evidence.any { it !in '!'..'~' }) return@externalProbe false
-            val observed = observe(attempt) ?: return@externalProbe false
-            if (mutation == PayloadMultipartMutation.ABORT && observed != MultipartMutationObservation.Absent) return@externalProbe false
-            settleMultipartLifecycle(params, scope, step, attempt, evidence, observed)
-        } == true
+                ?: return@run false
+            if (evidence.length !in 1..128 || evidence.any { it !in '!'..'~' }) return@run false
+            val observed = observe(attempt) ?: return@run false
+            if (mutation == PayloadMultipartMutation.ABORT && observed != MultipartMutationObservation.Absent) return@run false
+            settleMultipartLifecycle(params, scope, step, attempt, evidence, observed, token)
+        }
+        if (!settled) releaseExternalProbe(params, token)
+        return settled
     }
 
     private suspend fun settleMultipartLifecycle(params: Map<String, String>, scope: String, step: String,
-        attempt: PayloadMultipartMutationAttempt, evidence: String, observed: MultipartMutationObservation): Boolean = storageTransaction {
+        attempt: PayloadMultipartMutationAttempt, evidence: String, observed: MultipartMutationObservation,
+        token: String): Boolean = storageTransaction {
         execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
         limitDurableWaits(statementMillis = 5_000)
         if (!checkNotNull(ioDrain).admit(this)) return@storageTransaction false
@@ -822,6 +827,8 @@ class PayloadCatalog private constructor(
         check(execute("""
             UPDATE nd_payload SET $assignment,next_cleanup_at=clock_timestamp() WHERE $scope AND multipart_step='$step'
         """.trimIndent(), if (observed is MultipartMutationObservation.Open) params + ("id" to observed.uploadId) else params) == 1L)
+        // Publishing OPEN must not leave a prior INITIATE probe blocking a subsequent Abort.
+        deleteExternalProbe(params, token)
         true
     }
 
@@ -1034,7 +1041,15 @@ class PayloadCatalog private constructor(
     private suspend fun <T : Any> externalProbe(kind: String, params: Map<String, String>, eligible: String,
         work: suspend () -> T?): T? {
         if (!closedExternal) return work()
-        val token = storageTransaction {
+        val token = acquireExternalProbe(kind, params, eligible) ?: return null
+        // A timeout, cancellation, process loss or ambiguous commit leaves its durable witness.
+        val value = work() ?: return null
+        releaseExternalProbe(params, token)
+        return value
+    }
+
+    private suspend fun acquireExternalProbe(kind: String, params: Map<String, String>, eligible: String): String? =
+        storageTransaction {
             execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
             limitDurableWaits(statementMillis = 5_000)
             if (!checkNotNull(ioDrain).admit(this)) return@storageTransaction null
@@ -1046,17 +1061,20 @@ class PayloadCatalog private constructor(
                 ON CONFLICT DO NOTHING RETURNING token::text AS token
             """.trimIndent(), mapOf("tenant" to tenant, "key" to params.getValue("key"), "kind" to kind))
                 .singleOrNull()?.string("token")
-        } ?: return null
-        // A timeout, cancellation, process loss or ambiguous commit leaves its durable witness.
-        val value = work() ?: return null
+        }
+
+    private suspend fun releaseExternalProbe(params: Map<String, String>, token: String) {
         storageTransaction {
             limitDurableWaits(statementMillis = 5_000)
-            check(execute("""
-                DELETE FROM nd_payload_external_probe WHERE $predicate AND token=CAST(:token AS uuid)
-                  AND $migrationRestoreOpen
-            """.trimIndent(), mapOf("tenant" to tenant, "key" to params.getValue("key"), "token" to token)) == 1L)
+            deleteExternalProbe(params, token)
         }
-        return value
+    }
+
+    private suspend fun DbContext.deleteExternalProbe(params: Map<String, String>, token: String) {
+        check(execute("""
+            DELETE FROM nd_payload_external_probe WHERE $predicate AND token=CAST(:token AS uuid)
+              AND $migrationRestoreOpen
+        """.trimIndent(), mapOf("tenant" to tenant, "key" to params.getValue("key"), "token" to token)) == 1L)
     }
 
     private suspend fun <T : Any> readWithLease(objectKey: String, params: Map<String, String>, digest: String,

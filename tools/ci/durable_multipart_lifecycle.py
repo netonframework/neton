@@ -60,7 +60,7 @@ def run(binary):
         uri, sql = stack.enter_context(database("migration"))
         sql((ROOT / "examples/durable-dc03/sql/payload.sql").read_text())
         migrations = ROOT / "neton-durable/sql/postgresql"
-        for number in (27, 31, 38, 40, 41, 42, 43, 52, 58, 60, 65):
+        for number in (27, 31, 38, 40, 41, 42, 43, 52, 58, 60, 65, 80):
             file, = migrations.glob(f"V{number:03d}__*.sql")
             sql(file.read_text())
         sql("""
@@ -133,6 +133,10 @@ def run(binary):
         expect(sql("SELECT multipart_id FROM nd_payload WHERE object_key=:'key';", key=key), original_id)
         expect(ok("multipart-recover-init", upload), "RECOVERED")
         expect([x for x, _ in activities].count("INITIATE"), 1)
+        expect(sql("SELECT count(*) FROM nd_payload_external_probe;"), "0")
+        # Isolate the lost Abort from a concurrent probe crash, injected separately below.
+        kill(proc)
+        proc, port = boot()
 
         held_kind = "ABORT"
         committed.clear()
@@ -158,9 +162,55 @@ def run(binary):
         unrelated = ok("multipart-begin")
         expect(ok("multipart-abort", unrelated), "ABORTED")
         expect(step(key), "ABORTING")
+        sql("""
+            CREATE SEQUENCE delete_witness;
+            CREATE FUNCTION suppress_probe_release() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                IF EXISTS (SELECT FROM nd_payload WHERE object_key=OLD.object_key AND multipart_step='ABORTED') THEN
+                    PERFORM nextval('delete_witness');
+                    RETURN NULL;
+                END IF;
+                RETURN OLD;
+            END $$;
+            CREATE TRIGGER suppress_probe_release BEFORE DELETE ON nd_payload_external_probe
+                FOR EACH ROW EXECUTE FUNCTION suppress_probe_release();
+        """)
+        expect(call("multipart-recover-abort", upload)[0], 500)
+        expect(sql("SELECT is_called FROM delete_witness;"), "t")
+        expect(step(key), "ABORTING")
+        expect(sql("SELECT count(*) FROM nd_payload_multipart_lifecycle_proof WHERE operation='ABORT';"), "0")
+        token = sql("SELECT token FROM nd_payload_external_probe WHERE object_key=:'key' "
+                    "AND kind='MULTIPART_LIFECYCLE_ABORT';", key=key)
+        uuid.UUID(token)
+        kill(proc)
+        proc, port = boot()
+        before = len(activities)
+        expect(call("multipart-recover-abort", upload), refused)
+        expect(len(activities), before)
+        unlock = "SELECT nd_release_multipart_probe('payload-external-proof',:'key',:'token');"
+        expect(sql(unlock, key=key, token=token), "f")
+        # The old process exited after the relay completed the lookup. Its exact
+        # probe can now be attested independently of the original Abort proof.
+        sql("""
+            DROP TRIGGER suppress_probe_release ON nd_payload_external_probe;
+            INSERT INTO nd_multipart_probe_drain(tenant,object_key,store,nonce,kind,token,evidence_id)
+            SELECT p.tenant,p.object_key,p.multipart_store,p.multipart_nonce,x.kind,x.token,'lookup-drained'
+            FROM nd_payload p JOIN nd_payload_external_probe x USING(tenant,object_key)
+            WHERE x.token=:'token';
+        """, token=token)
+        expect(sql(unlock, key=key, token=uuid.uuid4()), "f")
+        expect(sql(unlock.replace("payload-external-proof", "local"), key=key, token=token), "f")
+        expect(sql("BEGIN; CREATE TABLE nd_payload_restore_quarantine(id int); " + unlock + " ROLLBACK;",
+                   key=key, token=token), "f")
+        expect(sql(unlock, key=key, token=token), "t")
+        expect(sql(unlock, key=key, token=token), "f")
+        expect(step(key), "ABORTING")
         kill(proc)
         proc, port = boot(auto=True)
         wait_for(lambda: step(key), lambda phase: phase == "ABORTED", "boot worker recognizes exact upload absence")
+        expect(sql("SELECT evidence_id FROM nd_multipart_probe_drain WHERE token=:'token';", token=token), "lookup-drained")
+        expect(sql("SELECT count(*) FROM nd_payload_external_probe;"), "0")
+        print("DC-38 multipart probe PASS: atomic settlement, isolated restart and exact audited release")
         expect(ok("multipart-recover-abort", upload), "RECOVERED")
         expect(sql("SELECT operation,upload_id FROM nd_payload_multipart_lifecycle_proof WHERE object_key=:'key' ORDER BY operation;",
                    key=key), f"ABORT|{original_id}\nINITIATE|{original_id}")

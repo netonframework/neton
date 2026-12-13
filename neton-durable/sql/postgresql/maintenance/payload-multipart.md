@@ -101,9 +101,19 @@ authenticated exact-key scan. Multiple IDs or incomplete evidence leave the
 row unresolved. A complete empty scan closes the reservation without creating
 an upload ID. Abort recovery requires a provider-confirmed absence for the exact
 upload ID on the existing ABORTING fence; a bare 404 does not count. The broker
-commits the evidence and state transition together and never replays Create or
-Abort. A crash during proof collection may leave a drain witness requiring
-independent reconciliation. Without V068 an unresolved part remains fail-closed.
+commits the evidence, state transition and probe removal together and never
+replays Create or Abort. Without V068 an unresolved part remains fail-closed.
+
+For a crash during lifecycle proof collection, optionally install V080 after
+V065. Keep application workers off the attestation table and release function.
+An independent operator must isolate the old executor and verify its requests
+have drained. Record the exact tenant, key, store, nonce, probe kind, token and
+external evidence ID in `nd_multipart_probe_drain`. Never derive this evidence
+from age or a restart. In a bounded READ COMMITTED maintenance transaction call
+`nd_release_multipart_probe(tenant, object_key, token)` as a maintenance role
+with the underlying table privileges. False means no witness was removed.
+Retain the immutable local audit with the source catalog. A successful release
+only permits a fresh lookup; it cannot certify the mutation or bypass MinIO.
 
 The object contract suite runs `tools/ci/durable_multipart_lifecycle.py`
 against real Neton HTTP, PostgreSQL and MinIO.
