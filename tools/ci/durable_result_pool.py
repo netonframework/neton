@@ -182,6 +182,41 @@ def run(binary, cancel_effect=False, fault=None):
         expect(accept(loser, workers[loser][1]), paused)
         no_acceptance(loser)
         expect(charges(), winner_receipt)
+        if not fault and not cancel_effect:
+            for timing in ("BEFORE", "AFTER"):
+                receiver(f"""
+                    CREATE SEQUENCE result_claim_witness;
+                    CREATE FUNCTION damage_claim() RETURNS trigger LANGUAGE plpgsql AS $$
+                    BEGIN
+                        IF TG_WHEN='BEFORE' THEN
+                            NEW.attempts := 7;
+                        ELSE
+                            UPDATE nd_async_inbox SET receiver_trace_id=repeat('c',32),
+                                receiver_parent_span_id=repeat('d',16) WHERE receipt_id=NEW.receipt_id;
+                        END IF;
+                        PERFORM nextval('result_claim_witness');
+                        RETURN NEW;
+                    END $$;
+                    CREATE TRIGGER zz_damage_claim {timing} UPDATE OF state ON nd_async_result_outbox
+                        FOR EACH ROW WHEN (OLD.state='LEASED' AND NEW.state='LEASED' AND OLD.attempts=1)
+                        EXECUTE FUNCTION damage_claim();
+                    UPDATE nd_async_result_outbox SET lease_until=clock_timestamp()-interval '1 second'
+                        WHERE receipt_id=:'id';
+                """, id=winner_receipt)
+                snapshot = ("SELECT to_jsonb(o),i.receiver_trace_id,i.receiver_parent_span_id "
+                            "FROM nd_async_result_outbox o JOIN nd_async_inbox i USING(receipt_id) FOR UPDATE OF o;")
+                original = receiver(snapshot)
+                damaged, _ = boot(winner)
+                wait_for(lambda: receiver("SELECT is_called FROM result_claim_witness;"), lambda seen: seen == "t",
+                         f"{timing} RESULT claim fault reached")
+                expect(receiver(snapshot), original)
+                kill(damaged)
+                expect(wire_count, 1)
+                expect(charges(), winner_receipt)
+                expect(accept(loser, workers[loser][1]), paused)
+                no_acceptance(loser)
+                receiver("DROP TRIGGER zz_damage_claim ON nd_async_result_outbox; "
+                         "DROP FUNCTION damage_claim(); DROP SEQUENCE result_claim_witness;")
         if fault:
             # AFTER triggers run in name order. Witness the release inside the transaction,
             # then corrupt one independent field before the worker can verify its decision.

@@ -455,6 +455,19 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
         invalidFailure: String?): Boolean {
         var swept = 0L
         val binding = if (bound) ",i.result_operation_id::text AS bound_operation,i.result_send_until AS bound_deadline" else ""
+        val owned = "receipt_id=CAST(:receipt AS uuid) AND lease_token=CAST(:token AS uuid)"
+        val intact = """
+            $owned AND $inboxWhere AND state='LEASED' AND attempts=:attempts AND send_until=:deadline
+            AND lease_until<=CAST(:cutoff AS timestamptz)
+            AND encode(sha256(convert_to(wire,'UTF8')),'hex')=:digest
+            AND EXISTS (SELECT 1 FROM nd_async_inbox WHERE $inboxWhere AND receipt_id=CAST(:receipt AS uuid)
+                AND receiver_trace_id IS NOT DISTINCT FROM CAST(:trace AS text)
+                AND receiver_parent_span_id IS NOT DISTINCT FROM CAST(:parent AS text))
+        """.trimIndent()
+        fun Row.claimArgs() = args + mapOf("receipt" to string("id"), "token" to string("token"),
+            "attempts" to int("attempts"), "deadline" to long("send_until"), "cutoff" to string("cutoff"),
+            "digest" to string("wire_digest"), "trace" to stringOrNull("receiver_trace_id"),
+            "parent" to stringOrNull("receiver_parent_span_id"))
         val row = dispatchTransaction {
             inboxAdmission(scope, InboxProfile.ASYNC)
             // V057 charges a new canonical receipt with a nonblocking scope lock. An idle
@@ -487,25 +500,28 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
             """.trimIndent(), args).isNotEmpty()) return@dispatchTransaction null
             fetchAll("""
                 WITH due AS (
-                    SELECT receipt_id FROM nd_async_result_outbox WHERE $inboxWhere AND attempts<8
+                    SELECT receipt_id,wire,send_until,attempts+1 AS attempt,gen_random_uuid() AS token,
+                        LEAST(clock_timestamp()+interval '10 seconds',to_timestamp(send_until)) AS cutoff
+                    FROM nd_async_result_outbox WHERE $inboxWhere AND attempts<8
                       AND send_until>extract(epoch FROM clock_timestamp())
                       AND ((state='PENDING' AND next_attempt_at<=clock_timestamp())
                         OR (state='LEASED' AND lease_until<=clock_timestamp()))
                     ORDER BY next_attempt_at,receipt_id LIMIT 1 FOR UPDATE SKIP LOCKED
-                ) UPDATE nd_async_result_outbox o SET state='LEASED',lease_token=gen_random_uuid(),
-                    lease_until=LEAST(clock_timestamp()+interval '10 seconds',to_timestamp(o.send_until)),
-                    attempts=o.attempts+1
+                ) UPDATE nd_async_result_outbox o SET state='LEASED',lease_token=due.token,
+                    lease_until=due.cutoff,attempts=due.attempt
                 FROM due JOIN nd_async_inbox i USING (receipt_id) WHERE o.receipt_id=due.receipt_id
-                RETURNING o.receipt_id::text AS id,o.lease_token::text AS token,o.wire,o.attempts,
-                    encode(sha256(convert_to(o.wire,'UTF8')),'hex') AS wire_digest,
+                RETURNING due.receipt_id::text AS id,due.token::text AS token,due.wire,due.attempt AS attempts,
+                    due.cutoff::text AS cutoff,encode(sha256(convert_to(due.wire,'UTF8')),'hex') AS wire_digest,
                     i.receiver_trace_id,i.receiver_parent_span_id,i.message_id,i.invocation_id,
-                    i.digest,i.result,i.rejection,o.send_until$binding
-            """.trimIndent(), args).singleOrNull()
+                    i.digest,i.result,i.rejection,due.send_until$binding
+            """.trimIndent(), args).singleOrNull()?.also { claim ->
+                // Check the locked selection against the stored row after all statement triggers.
+                check(fetchAll("SELECT 1 FROM nd_async_result_outbox WHERE $intact", claim.claimArgs()).size == 1)
+            }
         }
         if (swept > 0) reportWorkerFailure(onAttention)
         if (row == null) return false
         val key = mapOf("receipt" to row.string("id"), "token" to row.string("token"))
-        val owned = "receipt_id=CAST(:receipt AS uuid) AND lease_token=CAST(:token AS uuid)"
         suspend fun DbContext.lockCutoff(): String? = fetchAll("""
             SELECT LEAST(lease_until,to_timestamp(send_until))::text AS cutoff
             FROM nd_async_result_outbox WHERE $owned FOR UPDATE
@@ -553,8 +569,8 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
             inboxAdmission(scope, InboxProfile.ASYNC)
             fetchAll("""
                 SELECT floor(extract(epoch FROM LEAST(lease_until,to_timestamp(send_until))-clock_timestamp())*1000)::bigint AS millis
-                FROM nd_async_result_outbox WHERE $owned
-            """.trimIndent(), key).singleOrNull()?.long("millis")
+                FROM nd_async_result_outbox WHERE $intact
+            """.trimIndent(), row.claimArgs()).singleOrNull()?.long("millis")
         } ?: return true
         val remaining = (budget - clock.elapsedNow().inWholeMilliseconds).coerceAtMost(5_000)
         val confirmed = remaining > 0 && withTimeoutOrNull(remaining) {

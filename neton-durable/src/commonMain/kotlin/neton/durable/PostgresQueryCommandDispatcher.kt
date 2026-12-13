@@ -49,11 +49,15 @@ class PostgresQueryCommandDispatcher(private val db: DbContext, private val scop
         }
     }
 
+    private fun Row.claimKey() = mapOf("id" to string("id"), "target" to string("target_id"),
+        "token" to string("token"), "dispatch" to string("expected"), "envelope" to string("envelope"))
+
     private suspend fun claim(onWorkerFailure: () -> Unit, acquire: suspend DbContext.() -> Row?): Row? {
         var isolated = false
         val claimed = bridge.standalone(write = true) {
             val row = acquire() ?: return@standalone null
             val id = row.string("id")
+            check(fetchAll("SELECT 1 FROM nd_result_target t WHERE $intact", row.claimKey()).size == 1)
             if (hasCompleteSenderPlan(id)) return@standalone row
             // No wire left the process. Undo the provisional send attempt, never a prior handoff.
             check(execute("""
@@ -90,7 +94,11 @@ class PostgresQueryCommandDispatcher(private val db: DbContext, private val scop
             """.trimIndent(), args)
             fetchAll("""
                 WITH due AS (
-                    SELECT t.operation_id,t.target_id,t.message_id,t.request_digest,p.invocation_id
+                    SELECT t.operation_id,t.target_id,t.message_id,t.request_digest,p.invocation_id,$envelope AS envelope,
+                        t.query_wire,t.accept_until,t.command_trace_id,t.command_parent_span_id,
+                        jsonb_build_object('state','LEASED',
+                            'attempts',coalesce((t.query_dispatch->>'attempts')::integer,0)+1,
+                            'token',gen_random_uuid(),'leaseUntil',LEAST($now+10000,t.accept_until*1000)) AS claim
                     FROM nd_result_target t JOIN nd_result_plan p USING (operation_id)
                     WHERE $scopeSql AND t.query_wire IS NOT NULL AND t.accept_until*1000>$now
                       AND coalesce((t.query_dispatch->>'attempts')::integer,0)<8
@@ -103,12 +111,12 @@ class PostgresQueryCommandDispatcher(private val db: DbContext, private val scop
                           WHERE $scopeSql AND (live.query_dispatch->>'leaseUntil')::bigint>$now)
                     ORDER BY coalesce((t.query_dispatch->>'nextAt')::bigint,0),t.operation_id,t.target_id
                     LIMIT 1 FOR UPDATE OF t SKIP LOCKED
-                ) UPDATE nd_result_target t SET query_dispatch=jsonb_build_object('state','LEASED',
-                    'attempts',coalesce((t.query_dispatch->>'attempts')::integer,0)+1,
-                    'token',gen_random_uuid(),'leaseUntil',LEAST($now+10000,t.accept_until*1000))
+                ) UPDATE nd_result_target t SET query_dispatch=due.claim
                 FROM due WHERE t.operation_id=due.operation_id AND t.target_id=due.target_id
-                RETURNING t.operation_id::text AS id,t.target_id,t.query_wire,t.accept_until,t.command_trace_id,t.command_parent_span_id,
-                    t.query_dispatch->>'token' AS token,(t.query_dispatch->>'attempts')::integer AS attempts,
+                RETURNING due.operation_id::text AS id,due.target_id,due.query_wire,due.accept_until,
+                    due.command_trace_id,due.command_parent_span_id,
+                    due.claim::text AS expected,due.envelope,due.claim->>'token' AS token,
+                    (due.claim->>'attempts')::integer AS attempts,
                     due.message_id,due.request_digest,due.invocation_id
             """.trimIndent(), args).singleOrNull()
         } ?: return false
@@ -123,9 +131,9 @@ class PostgresQueryCommandDispatcher(private val db: DbContext, private val scop
             fetchAll("""
                 SELECT LEAST(t.accept_until*1000,(t.query_dispatch->>'leaseUntil')::bigint,
                     floor(extract(epoch FROM w.drain_deadline)*1000)::bigint)-$now AS millis
-                FROM nd_result_target t CROSS JOIN nd_outbox_writer w WHERE w.singleton AND $owned
+                FROM nd_result_target t CROSS JOIN nd_outbox_writer w WHERE w.singleton AND $intact
                   AND NOT EXISTS(SELECT 1 FROM nd_remote_result r WHERE r.operation_id=t.operation_id AND r.target_id=t.target_id)
-            """.trimIndent(), key).singleOrNull()?.long("millis")
+            """.trimIndent(), row.claimKey()).singleOrNull()?.long("millis")
         } ?: return true
         val remaining = (budget - mark.elapsedNow().inWholeMilliseconds).coerceAtMost(5_000)
         val receipt = if (remaining > 0) withTimeoutOrNull(remaining) { row.withTrace { transport.deliver(command) } } else null
@@ -149,7 +157,11 @@ class PostgresQueryCommandDispatcher(private val db: DbContext, private val scop
         val row = claim(onWorkerFailure) {
             fetchAll("""
                 WITH due AS (
-                    SELECT t.operation_id,t.target_id,s.retention_until,t.message_id,t.request_digest,p.invocation_id
+                    SELECT t.operation_id,t.target_id,t.message_id,t.request_digest,p.invocation_id,$envelope AS envelope,
+                        t.query_wire,t.accept_until,t.command_trace_id,t.command_parent_span_id,
+                        t.query_dispatch||jsonb_build_object(
+                            'token',gen_random_uuid(),'leaseUntil',LEAST($now+10000,s.retention_until*1000),
+                            'nextPollAt',LEAST($now+10000,s.retention_until*1000)) AS claim
                     FROM nd_result_target t JOIN nd_result_plan p USING (operation_id) JOIN nd_submission s USING (operation_id)
                     WHERE $scopeSql AND t.query_dispatch->>'state'='HANDED_OFF' AND t.query_wire IS NOT NULL
                       AND t.target_id IN (SELECT jsonb_array_elements_text(CAST(:lookups AS jsonb)))
@@ -160,12 +172,11 @@ class PostgresQueryCommandDispatcher(private val db: DbContext, private val scop
                         WHERE $scopeSql AND (live.query_dispatch->>'leaseUntil')::bigint>$now)
                     ORDER BY coalesce((t.query_dispatch->>'nextPollAt')::bigint,0),t.operation_id,t.target_id
                     LIMIT 1 FOR UPDATE OF t SKIP LOCKED
-                ) UPDATE nd_result_target t SET query_dispatch=t.query_dispatch||jsonb_build_object(
-                    'token',gen_random_uuid(),'leaseUntil',LEAST($now+10000,due.retention_until*1000),
-                    'nextPollAt',LEAST($now+10000,due.retention_until*1000))
+                ) UPDATE nd_result_target t SET query_dispatch=due.claim
                 FROM due WHERE t.operation_id=due.operation_id AND t.target_id=due.target_id
-                RETURNING t.operation_id::text AS id,t.target_id,t.query_wire,t.accept_until,t.command_trace_id,t.command_parent_span_id,
-                    t.query_dispatch->>'token' AS token,t.query_dispatch->>'receiptId' AS receipt_id,
+                RETURNING due.operation_id::text AS id,due.target_id,due.query_wire,due.accept_until,
+                    due.command_trace_id,due.command_parent_span_id,
+                    due.claim::text AS expected,due.envelope,due.claim->>'token' AS token,due.claim->>'receiptId' AS receipt_id,
                     due.message_id,due.request_digest,due.invocation_id
             """.trimIndent(), args + ("lookups" to lookups)).singleOrNull()
         } ?: return false
@@ -181,8 +192,8 @@ class PostgresQueryCommandDispatcher(private val db: DbContext, private val scop
                 SELECT LEAST(s.retention_until*1000,(t.query_dispatch->>'leaseUntil')::bigint,
                     floor(extract(epoch FROM w.drain_deadline)*1000)::bigint)-$now AS millis
                 FROM nd_result_target t JOIN nd_submission s USING (operation_id)
-                CROSS JOIN nd_outbox_writer w WHERE w.singleton AND $owned
-            """.trimIndent(), key).singleOrNull()?.long("millis")
+                CROSS JOIN nd_outbox_writer w WHERE w.singleton AND $intact
+            """.trimIndent(), row.claimKey()).singleOrNull()?.long("millis")
         } ?: return true
         val remaining = (budget - mark.elapsedNow().inWholeMilliseconds).coerceAtMost(5_000)
         val receipt = if (remaining > 0) withTimeoutOrNull(remaining) { row.withTrace { transport.query(command) } } else null
@@ -236,5 +247,8 @@ class PostgresQueryCommandDispatcher(private val db: DbContext, private val scop
         const val scopeSql = "p.namespace=:ns AND p.tenant=:tenant AND p.caller_scope=:caller"
         const val now = "floor(extract(epoch FROM clock_timestamp())*1000)::bigint"
         const val owned = "t.operation_id=CAST(:id AS uuid) AND t.target_id=:target AND t.query_dispatch->>'token'=:token"
+        const val envelope = """encode(sha256(convert_to(jsonb_build_array(t.operation_id,t.target_id,t.message_id,
+            t.request_digest,t.query_wire,t.accept_until,t.command_trace_id,t.command_parent_span_id)::text,'UTF8')),'hex')"""
+        const val intact = "$owned AND t.query_dispatch=CAST(:dispatch AS jsonb) AND $envelope=:envelope"
     }
 }

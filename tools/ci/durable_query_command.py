@@ -285,7 +285,7 @@ def cutover_single_plan(stack, binary, source, target, src, target_sql, origin, 
 
 
 def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=False, interrupt=None, restore=False,
-                    accept_cutoff=False, retention_cutoff=False, integrity=False):
+                    accept_cutoff=False, retention_cutoff=False, integrity=False, claim_fault=False):
     with ExitStack() as stack:
         sender_db, src = stack.enter_context(database("outbox_migration" if migrate else "outbox"))
         receiver_db, dst = stack.enter_context(database("receiver"))
@@ -336,7 +336,7 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
                     if len(wires) == 1:
                         accepted.set()
                         expect(release.wait(8), True)
-                        if not settle_wait and not locked_expired and not accept_cutoff and not retention_cutoff and not integrity:
+                        if not any((claim_fault, settle_wait, locked_expired, accept_cutoff, retention_cutoff, integrity)):
                             self.close_connection = True
                             return
                     elif settle_wait or interrupt:
@@ -384,12 +384,13 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
                                            "DC03_RESULT_PEER_AUDIT": f"http://127.0.0.1:{relay.server_port}",
                                            "DC03_RESULT_PUSH_TOKEN_LEDGER": evidence_token}
                             | ({"DC03_QUERY_DISPATCH_URL": f"http://127.0.0.1:{relay.server_port}/command/accept"} if dispatch else {})
+                            | ({"DC03_EXPORT_RESULT_TRACE": "1"} if claim_fault and not dispatch else {})
                             | ({"DC03_COMMAND_STOP_TOKEN": stop_token} if interrupt == "CANCELLED" or integrity else {})
                             | ({"DC03_COMMAND_HTTP_TIMEOUT_MS": "2500"} if interrupt == "CLIENT_TIMEOUT" else {})):
                 return start(stack, binary, "outbox", uri, send_token, outbox_drain=migrate, outbox_binding=binding,
                              trace={"COMMAND_LOG": "1"})
 
-        sender, sender_port = boot_sender(dispatch=not locked_expired)
+        sender, sender_port = boot_sender(dispatch=not locked_expired and not claim_fault)
         deadline = int(src("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint+:'seconds';",
                            seconds=6 if accept_cutoff or retention_cutoff else 600))
         digest = hashlib.sha256(b'["neton-command-query-v1", "credit", 1, "7"]').hexdigest()
@@ -408,6 +409,62 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
             return re.findall(r"^COMMAND_HTTP_END (attempt|lookup) (\w+) (\d+) ([0-9a-f]{32}) ([0-9a-f]{16})$",
                               process_log(worker.pid), re.MULTILINE)
 
+        if claim_fault:
+            src("""
+                CREATE SEQUENCE query_claim_witness;
+                CREATE SEQUENCE query_poll_witness;
+                CREATE FUNCTION damage_query_claim() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    IF TG_WHEN='BEFORE' THEN
+                        NEW.command_trace_id := NULL;
+                        NEW.command_parent_span_id := NULL;
+                        PERFORM nextval('query_claim_witness');
+                    ELSE
+                        UPDATE nd_result_target SET query_dispatch=jsonb_set(query_dispatch,'{receiptId}',
+                            to_jsonb(gen_random_uuid()))
+                            WHERE operation_id=NEW.operation_id AND target_id=NEW.target_id;
+                        PERFORM nextval('query_poll_witness');
+                    END IF;
+                    RETURN NEW;
+                END $$;
+                CREATE TRIGGER damage_send BEFORE UPDATE OF query_dispatch ON nd_result_target
+                    FOR EACH ROW WHEN (NEW.query_dispatch->>'state'='LEASED') EXECUTE FUNCTION damage_query_claim();
+                CREATE TRIGGER damage_poll AFTER UPDATE OF query_dispatch ON nd_result_target
+                    FOR EACH ROW WHEN (OLD.query_dispatch->>'state'='HANDED_OFF'
+                        AND OLD.query_dispatch->>'token' IS NULL AND NEW.query_dispatch->>'token' IS NOT NULL)
+                    EXECUTE FUNCTION damage_query_claim();
+            """)
+            snapshot = "SELECT query_dispatch,command_trace_id,command_parent_span_id FROM nd_result_target FOR UPDATE;"
+            original = src(snapshot)
+            expect(original.split("|")[1], trace_id)
+            damaged, _ = boot_sender()
+            wait_for(lambda: src("SELECT is_called FROM query_claim_witness;"), lambda seen: seen == "t",
+                     "QUERY send claim trace changed")
+            expect(src(snapshot), original)
+            stop(damaged)
+            expect((wires, lookups), ([], []))
+            src("DROP TRIGGER damage_send ON nd_result_target;")
+            release.set()
+            worker, _ = boot_sender()
+            wait_for(lambda: src("SELECT is_called FROM query_poll_witness;"), lambda seen: seen == "t",
+                     "QUERY poll claim receipt changed")
+            expect(src("SELECT query_dispatch->>'state',query_dispatch->>'receiptId',"
+                       "query_dispatch->>'token' IS NULL,command_trace_id FROM nd_result_target FOR UPDATE;"),
+                   f"HANDED_OFF|{receipts[0]}|t|{trace_id}")
+            stop(worker)
+            expect(lookups, [])
+            expect(len(wires), 1)
+            src("DROP TRIGGER damage_poll ON nd_result_target;")
+            stop(receiver)
+            _, receiver_port = boot_receiver(worker=True)
+            allow_terminal.set()
+            boot_sender()
+            wait_for(lambda: src("SELECT state FROM nd_remote_result;"), lambda state: state == "SUCCEEDED",
+                     "original QUERY handoff recovered")
+            expect(len(wires), 1)
+            expect(dst("SELECT balance,applies FROM ledger;"), "7|1")
+            print("QUERY claim rollback PASS: original trace and receipt, one send and effect")
+            return
         if locked_expired:
             live = dict(command, identity=dict(identity, messageId="unblocked", invocationId="unblocked"))
             body = json.dumps(dict(key="live", commands=[live], retentionUntil=deadline + 600))
@@ -829,6 +886,7 @@ if __name__ == "__main__":
     run(executable, trace=True)
     verify_intent(executable)
     verify_dispatch(executable)
+    verify_dispatch(executable, claim_fault=True)
     verify_dispatch(executable, migrate=True)
     verify_dispatch(executable, settle_wait=True)
     verify_dispatch(executable, settle_wait="after-update")
