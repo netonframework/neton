@@ -133,8 +133,20 @@ class Dc30OutboxDeliveryContractTest {
             assertEquals(if (member.targetId == "alpha") 1 else 2, row.int("attempts"))
         }
         assertEquals(2, remote.fetchAll("SELECT applies FROM ledger").single().int("applies"))
-        db.execute("UPDATE nd_submission SET retention_until=extract(epoch FROM now())::bigint-1")
-        assertEquals(2, neton.durable.OutboxRetention(db, writer).compactAcknowledged(2))
+        val retention = neton.durable.OutboxRetention(db, writer)
+        db.execute("UPDATE nd_submission SET retention_until=1600000002")
+        assertEquals(0, retention.compactAcknowledged(2))
+        // Recreate an expired envelope with the matching original digest, without sleeping.
+        val input = """["neton-outbox-fanout-v1",[[0,"alpha","notifications",1],[1,"beta","notifications",1]],"credit",1,"7",1600000000,1600000001,1600000002]"""
+        db.execute("UPDATE nd_outbox SET accept_until=1600000000,execute_until=1600000001")
+        db.execute("UPDATE nd_submission SET request_digest='v1:sha256:' || encode(sha256(convert_to(:input,'UTF8')),'hex')",
+            mapOf("input" to input))
+        assertEquals(1, retention.compactAcknowledged(1))
+        db.execute("UPDATE nd_outbox SET payload='8' WHERE payload='7'")
+        assertEquals(0, retention.compactAcknowledged(1))
+        assertEquals("8", db.fetchAll("SELECT payload FROM nd_outbox WHERE payload<>''").single().string("payload"))
+        db.execute("UPDATE nd_outbox SET payload='7' WHERE payload='8'")
+        assertEquals(1, retention.compactAcknowledged(1))
         assertEquals(2L, db.fetchAll("SELECT count(*) AS n FROM nd_outbox WHERE payload='' AND fanout_invocation_id IS NOT NULL")
             .single().long("n"))
     }

@@ -7,7 +7,7 @@ import neton.database.api.DbContext
 import neton.database.sql.PostgresDialect
 import kotlin.coroutines.cancellation.CancellationException
 
-/** PostgreSQL maintenance for the bound single-target Outbox. Authorize the maintenance caller before entry. */
+/** PostgreSQL maintenance for the bound Outbox. Authorize the maintenance caller before entry. */
 class OutboxRetention(private val db: DbContext, writer: OutboxWriter) {
     init { require(db.dialect is PostgresDialect) }
 
@@ -35,11 +35,22 @@ class OutboxRetention(private val db: DbContext, writer: OutboxWriter) {
     suspend fun compactAcknowledged(limit: Int): Int {
         require(limit in 1..64)
         return bridge.retain {
+            // V026 introduced retention before V029 added the fan-out column.
+            val hasGroups = fetchAll("""
+                SELECT 1 AS present FROM pg_catalog.pg_attribute
+                WHERE attrelid='nd_outbox'::regclass AND attname='fanout_invocation_id' AND NOT attisdropped
+            """.trimIndent()).isNotEmpty()
+            fun intact(alias: String): String {
+                if (!hasGroups) return "TRUE"
+                val invocation = "$alias.fanout_invocation_id"
+                return "($invocation IS NULL OR ${outboxGroupIntact(invocation)})"
+            }
             // Match reconciliation's Outbox-first lock order and recheck from a fresh statement.
             val ids = fetchAll("""
                 SELECT o.operation_id::text AS id FROM nd_submission s JOIN nd_outbox o USING (operation_id)
                 WHERE NOT s.details_compacted AND s.retention_until<=extract(epoch FROM clock_timestamp())
                   AND o.delivery_state='HANDED_OFF' AND o.receipt_id IS NOT NULL AND o.evidence_conflict IS NULL
+                  AND ${intact("o")}
                 ORDER BY s.retention_until,s.operation_id LIMIT :limit FOR UPDATE OF o SKIP LOCKED
             """.trimIndent(), mapOf("limit" to limit)).joinToString(",") { it.string("id") }
             if (ids.isEmpty()) return@retain 0
@@ -50,6 +61,7 @@ class OutboxRetention(private val db: DbContext, writer: OutboxWriter) {
                       AND s.operation_id=ANY(string_to_array(CAST(:ids AS text), ',')::uuid[])
                       AND NOT s.details_compacted AND s.retention_until<=extract(epoch FROM clock_timestamp())
                       AND current.delivery_state='HANDED_OFF' AND current.receipt_id IS NOT NULL AND current.evidence_conflict IS NULL
+                      AND ${intact("current")}
                     RETURNING s.operation_id
                 ) UPDATE nd_outbox o SET payload='' FROM guarded WHERE o.operation_id=guarded.operation_id
             """.trimIndent(), mapOf("ids" to ids)).toInt()
