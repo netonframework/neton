@@ -19,6 +19,8 @@ from durable_dc03 import ROOT, _hold_fixture_lock, database, expect, request, st
 from durable_outbox_copy import wait_for
 from saga_recovery_capacity import process_log
 
+SETTLEMENT_EXIT_FAULTS = ("closed-ack", "closed-retry", "forged-audit", "changed-input", "skipped-ack")
+
 
 def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callback=False, cancel=False, gate_timeout=False,
         settle_wait=False, pending_reserve=False, send_cutoff=False, client_timeout=False, reserved_sink=False,
@@ -35,7 +37,10 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
     assert inbox_stop is None or (inbox_stop in ("success", "reject") and cancel and reserved_sink and not callback)
     assert not compete or (reserved_sink and not callback and capacity == 256 and not pending_reserve)
     assert not mixed or (reserved_sink and not callback and capacity in (256, 4096))
-    decision_fault = settle_wait in ("changed-result", "changed-schedule", "changed-claim", "concurrent-result")
+    exit_fault = settle_wait in SETTLEMENT_EXIT_FAULTS
+    assert not exit_fault or reserved_sink
+    pooled = late_proof or pooled_sweep or exit_fault
+    decision_fault = exit_fault or settle_wait in ("changed-result", "changed-schedule", "changed-claim", "concurrent-result")
     trace = (callback or reserved_sink) and (migrate or cancel or late_proof is not None or decision_fault or inbox_fault is not None)
     original_trace_id = "1" * 32
     original_trace = f"00-{original_trace_id}-{'2' * 16}-00" if trace else None
@@ -66,9 +71,9 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
             receiver_sql(reservation_schema)
         if corrupt and corrupt != "legacy":
             receiver_sql(invalid_schema)
-        if proof_mode:
+        if proof_mode or exit_fault:
             receiver_sql(audit_schema)
-        if late_proof or pooled_sweep:
+        if pooled:
             for migration in ("V057__async_result_outstanding_pool.sql", "V075__result_pool_checked_release.sql"):
                 receiver_sql((ROOT / "neton-durable/sql/postgresql" / migration).read_text())
             receiver_sql("""
@@ -184,7 +189,7 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                     elif settle_wait or send_cutoff:
                         release = wake if attempt == 1 else second_ack
                         assert release.wait(8), "settlement test did not release its ACK"
-                        if attempt == 1 and settle_wait == "changed-schedule":
+                        if attempt == 1 and settle_wait in ("changed-schedule", "closed-retry"):
                             self.close_connection = True
                             return
                     elif attempt == 1 and not (capacity or gate_timeout or preflight or inbox_fault):
@@ -241,7 +246,7 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                 "DC03_RESULT_RETRY_GATE": "1" if late_proof else "0",
                 "DC03_INBOX_CANCEL_FIXTURE": "1" if pause_effect else "0",
                 "DC03_ASYNC_RESERVE_RESULT": "1" if reserved_sink and not legacy_sink else "0",
-            } | ({"DC03_ASYNC_RESULT_POOL": "outcomes"} if late_proof or pooled_sweep else {}) |
+            } | ({"DC03_ASYNC_RESULT_POOL": "outcomes"} if pooled else {}) |
                 ({"DC03_RESULT_HTTP_TIMEOUT_MS": "1000"} if client_timeout else {}) |
                 ({"DC03_ASYNC_RESULT_PROOF_URL": f"http://127.0.0.1:{relay.server_port}/proof",
                   "DC03_RESULT_POLICY_TOKEN": policy_token} if proof_mode else {}) |
@@ -1375,6 +1380,45 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
             expect(len(wires), 1)
             print("DC-05/DC-23 RESULT cutoff PASS: matching ACK waited beyond send cutoff; no local confirmation or resend")
             return
+        if exit_fault:
+            original_inbox = receiver_sql("SELECT to_jsonb(i) FROM nd_async_inbox i;")
+            expect(receiver_sql("SELECT receipt_id FROM nd_async_result_pool_charge;"), receipt)
+            receiver_sql("""
+                CREATE SEQUENCE fixture_settlement_witness;
+                CREATE FUNCTION damage_exit() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    IF TG_ARGV[0]='skipped-ack' THEN
+                        UPDATE nd_async_inbox SET payload='incorrect' WHERE receipt_id=NEW.receipt_id;
+                        PERFORM nextval('fixture_settlement_witness');
+                        RETURN NULL;
+                    END IF;
+                    IF (NEW.state='CONFIRMED') = EXISTS (
+                        SELECT FROM nd_async_result_pool_charge WHERE receipt_id=NEW.receipt_id
+                    ) THEN RAISE EXCEPTION 'unexpected charge before deferred fault'; END IF;
+                    IF TG_ARGV[0]='forged-audit' THEN
+                        UPDATE nd_async_result_outbox SET recovery_audit=jsonb_build_object(
+                            'auditId',gen_random_uuid(),'operationId',NEW.wire::jsonb->>'operationId',
+                            'actor','fixture-result-operator','decidedAtEpochMillis',1,
+                            'command',jsonb_build_object('receiptId',NEW.receipt_id,'commandId','fake',
+                                'expectedAttempts',NEW.attempts,'reasonCode','MATCHED_PROOF'))
+                        WHERE receipt_id=NEW.receipt_id;
+                    ELSIF TG_ARGV[0]='changed-input' THEN
+                        UPDATE nd_async_inbox SET payload='credit:v1:8',accept_until=accept_until-1
+                        WHERE receipt_id=NEW.receipt_id;
+                    ELSE
+                        CREATE TABLE public.nd_inbox_restore_quarantine(id integer);
+                    END IF;
+                    PERFORM nextval('fixture_settlement_witness');
+                    RETURN NEW;
+                END $$;
+                CREATE :kind TRIGGER damage_exit :phase UPDATE OF state ON nd_async_result_outbox
+                    :timing FOR EACH ROW
+                    WHEN (OLD.state='LEASED' AND OLD.attempts=1 AND NEW.state=:'expected')
+                    EXECUTE FUNCTION damage_exit(:'fault');
+            """, fault=settle_wait, expected="PENDING" if settle_wait == "closed-retry" else "CONFIRMED",
+                kind="" if settle_wait == "skipped-ack" else "CONSTRAINT",
+                phase="BEFORE" if settle_wait == "skipped-ack" else "AFTER",
+                timing="" if settle_wait == "skipped-ack" else "DEFERRABLE INITIALLY DEFERRED")
         if settle_wait in ("changed-wire", "changed-result", "changed-schedule"):
             receiver_sql("""
                 CREATE SEQUENCE fixture_settlement_witness;
@@ -1444,6 +1488,10 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                 wait_for(lambda: receiver_sql("SELECT is_called FROM fixture_settlement_witness;"),
                          lambda called: called == "t", f"RESULT settlement fault reached: {settle_wait}")
                 expect(receiver_sql(snapshot), leased)
+                if exit_fault:
+                    expect(receiver_sql("SELECT to_jsonb(i) FROM nd_async_inbox i;"), original_inbox)
+                    expect(receiver_sql("SELECT receipt_id FROM nd_async_result_pool_charge;"), receipt)
+                    expect(receiver_sql("SELECT to_regclass('public.nd_inbox_restore_quarantine') IS NULL;"), "t")
                 expect(receiver_sql("SELECT result FROM nd_async_inbox;"), "credited:7")
                 expect(receiver_sql("SELECT lease_until>clock_timestamp() FROM nd_async_result_outbox;"), "t")
             elif settle_wait == "after-update":
@@ -1469,6 +1517,11 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
             expect(receiver_sql("SELECT balance,applies FROM ledger;"), "7|1")
             expect(sender_sql("SELECT count(*) FROM nd_remote_result;"), "1")
             if decision_fault:
+                if exit_fault:
+                    expect(receiver_sql("SELECT count(*) FROM nd_async_result_pool_charge;"), "0")
+                    expect(receiver_sql("SELECT recovery_audit IS NULL FROM nd_async_result_outbox;"), "t")
+                    expect(receiver_sql("SELECT to_jsonb(i) FROM nd_async_inbox i;"), original_inbox)
+                    print(f"DC-05/DC-54 RESULT {settle_wait} PASS: settlement fault rolled back; original charge released once")
                 expect(len(wires), 2)
                 assert all(re.fullmatch(rf"00-{original_trace_id}-[0-9a-f]{{16}}-00", h) for h in trace_headers)
                 expect(len(set(trace_headers)), 2)
@@ -1780,6 +1833,8 @@ if __name__ == "__main__":
         run(binary, reserved_sink=True, settle_wait=fault)
     for fault in ("changed-claim", "changed-result"):
         run(binary, reserved_sink=True, settle_wait=fault, deferred=True)
+    for fault in SETTLEMENT_EXIT_FAULTS:
+        run(binary, reserved_sink=True, settle_wait=fault)
     for fault in ("claim", "success", "reject", "wire", "schedule", "confirmed", "deadline"):
         run(binary, reserved_sink=True, inbox_fault=fault)
     run(binary, settle_wait="extended")

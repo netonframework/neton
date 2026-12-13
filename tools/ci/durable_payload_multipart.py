@@ -72,6 +72,31 @@ def crash_recovery(task, env, sql, minio):
             assert missing.returncode and "(404)" in missing.stderr, missing.stderr
         print("DC-05/DC-33/DC-38 cancelled DELETE PASS: both workers stopped before GET; exact recovery without retry")
 
+        for number in (65, 68, 80, 81):
+            migration, = migrations.glob(f"V{number:03d}__*.sql")
+            catalog(migration.read_text())
+        result = subprocess.run(command, cwd=ROOT, check=True, timeout=60, stdout=subprocess.PIPE, text=True,
+                                env=dict(env, NETON_MULTIPART_TEST_URI=cancel_uri,
+                                         NETON_MULTIPART_CRASH_PHASE="cancel-part"))
+        print(result.stdout, end="")
+        assert "NETON_PAYLOAD_CANCEL_PART_EXECUTED" in result.stdout
+        key, upload_id = catalog("""
+            SELECT p.object_key,p.multipart_id FROM nd_payload p
+            JOIN nd_payload_multipart_part_proof part USING (tenant,object_key)
+            JOIN nd_payload_multipart_lifecycle_proof lifecycle USING (tenant,object_key)
+            WHERE p.tenant='cancel-part' AND p.multipart_step='ABORTED' AND p.state='DELETED' AND p.cleanup_final
+              AND p.multipart_receipts='{}'::jsonb AND p.multipart_completed_version IS NULL
+              AND part.multipart_nonce=p.multipart_nonce AND part.multipart_store=p.multipart_store
+              AND part.upload_id=p.multipart_id AND part.part_number=1 AND part.evidence_id='part-joined'
+              AND lifecycle.operation='ABORT' AND lifecycle.upload_id=p.multipart_id AND lifecycle.evidence_id='abort-joined';
+        """).split("|")
+        expect(catalog("SELECT kind FROM nd_multipart_probe_drain WHERE tenant='cancel-part' ORDER BY kind;").splitlines(),
+               ["MULTIPART_EXPIRED_PART", "MULTIPART_LIFECYCLE_ABORT"])
+        expect(catalog("SELECT count(*) FROM nd_payload_external_probe;"), "0")
+        absent = minio.aws("list-parts", "--key", key, "--upload-id", upload_id)
+        assert absent.returncode and "NoSuchUpload" in absent.stderr, absent.stderr
+        print("DC-05/DC-33/DC-38 PART recovery PASS: cancelled receipts and proofs fenced; original upload aborted once")
+
 
 def run(task, gradle_args):
     with ExitStack() as stack:

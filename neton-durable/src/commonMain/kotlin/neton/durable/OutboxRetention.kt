@@ -58,6 +58,23 @@ class OutboxRetention(private val db: DbContext, writer: OutboxWriter) {
             """.trimIndent(), mapOf("limit" to limit)).associate { it.string("id") to it.string("witness") }
             if (selected.isEmpty()) return@retain 0
             val args = mapOf("ids" to selected.keys.joinToString(","))
+            // A batch may redact just one member. Do not lock busy siblings, but
+            // reject a changed sibling (including a previously compacted receipt).
+            suspend fun peerWitnesses(): Map<String, String> {
+                if (!hasGroups) return emptyMap()
+                return fetchAll("""
+                    WITH chosen AS (
+                        SELECT operation_id,fanout_invocation_id FROM nd_outbox
+                        WHERE operation_id=ANY(string_to_array(CAST(:ids AS text), ',')::uuid[])
+                    )
+                    SELECT o.operation_id::text AS id,
+                        encode(sha256(convert_to(jsonb_build_array(s,o)::text,'UTF8')),'hex') AS witness
+                    FROM nd_outbox o JOIN nd_submission s USING(operation_id)
+                    WHERE o.fanout_invocation_id IN (SELECT fanout_invocation_id FROM chosen)
+                      AND NOT EXISTS (SELECT 1 FROM chosen WHERE chosen.operation_id=o.operation_id)
+                """.trimIndent(), args).associate { it.string("id") to it.string("witness") }
+            }
+            val peers = peerWitnesses()
             val changed = execute("""
                 WITH guarded AS (
                     UPDATE nd_submission s SET details_compacted=true
@@ -77,7 +94,7 @@ class OutboxRetention(private val db: DbContext, writer: OutboxWriter) {
                 WHERE o.operation_id=ANY(string_to_array(CAST(:ids AS text), ',')::uuid[])
                   AND s.details_compacted AND o.payload='' AND ${intact("o")}
             """.trimIndent(), args).associate { it.string("id") to it.string("witness") }
-            if (installed != selected) throw OutboxCompactionRejected()
+            if (installed != selected || peerWitnesses() != peers) throw OutboxCompactionRejected()
             changed
         }
     }

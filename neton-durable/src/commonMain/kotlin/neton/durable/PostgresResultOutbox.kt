@@ -1,7 +1,9 @@
 package neton.durable
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -612,7 +614,10 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
             db.transaction {
                 // A stalled settlement must release its admission lock before the next lease.
                 limitDurableWaits()
-                block()
+                currentCoroutineContext().ensureActive()
+                val result = block()
+                currentCoroutineContext().ensureActive()
+                result
             }
         }
 
@@ -653,6 +658,7 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
         fun List<Row>.decisions() = associate { it.string("id") to (it.string("fingerprint") to it.string("failure")) }
         check(stored.size == selected.size && stored.decisions() == selected.decisions())
         check(resultChargesMatch(scope, ids, released = false))
+        inboxAdmission(scope, InboxProfile.ASYNC)
         return selected.size
     }
 
@@ -670,7 +676,7 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
         val reservation = if (bound) ",i.result_operation_id,i.result_send_until" else ""
         // Pin the canonical decision, not just the serialized push: the Inbox owns its identity and trace.
         val decision = """encode(sha256(convert_to(jsonb_build_array(
-            i.message_id,i.invocation_id,i.digest,i.canonical_message_id,i.result,i.rejection,
+            i.message_id,i.invocation_id,i.digest,i.canonical_message_id,i.accept_until,i.payload,i.result,i.rejection,
             i.receiver_trace_id,i.receiver_parent_span_id$reservation)::text,'UTF8')),'hex')"""
         val sameDecision = """
             SELECT 1 FROM nd_async_inbox i WHERE $inboxWhere AND i.receipt_id=CAST(:receipt AS uuid)
@@ -731,13 +737,14 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
                 execute("SET CONSTRAINTS ALL IMMEDIATE")
                 check(fetchAll("SELECT 1 FROM nd_async_result_outbox WHERE $intact", claim.claimArgs()).size == 1)
                 check(resultChargesMatch(scope, claim.string("id"), released = false))
+                inboxAdmission(scope, InboxProfile.ASYNC)
             }
         }
         if (swept > 0) reportWorkerFailure(onAttention)
         if (row == null) return false
         val key = mapOf("receipt" to row.string("id"), "token" to row.string("token"))
         suspend fun DbContext.lockCutoff(): String? = fetchAll("""
-            SELECT LEAST(lease_until,to_timestamp(send_until))::text AS cutoff
+            SELECT extract(epoch FROM LEAST(lease_until,to_timestamp(send_until)))::text AS cutoff
             FROM nd_async_result_outbox WHERE $intact FOR UPDATE
         """.trimIndent(), row.claimArgs()).singleOrNull()?.string("cutoff")
 
@@ -745,10 +752,10 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
         suspend fun DbContext.verifySettlement(state: String, failure: String?, cutoff: String, scheduled: String) {
             execute("SET CONSTRAINTS ALL IMMEDIATE")
             check(resultChargesMatch(scope, row.string("id"), released = state == "CONFIRMED"))
-            val live = fetchAll("""
-                SELECT clock_timestamp()<CAST(:cutoff AS timestamptz) AS live
-                FROM nd_async_result_outbox WHERE $inboxWhere AND receipt_id=CAST(:receipt AS uuid)
+            val saved = fetchAll("""
+                SELECT 1 FROM nd_async_result_outbox o WHERE $inboxWhere AND receipt_id=CAST(:receipt AS uuid)
                   AND state=:state AND lease_token IS NULL AND lease_until IS NULL
+                  AND (to_jsonb(o)->>'recovery_audit') IS NULL
                   AND attempts=:attempts AND send_until=:deadline
                   AND last_failure IS NOT DISTINCT FROM CAST(:failure AS text)
                   AND encode(sha256(convert_to(wire,'UTF8')),'hex')=:digest
@@ -757,9 +764,12 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
             """.trimIndent(), args + mapOf("receipt" to key.getValue("receipt"), "state" to state,
                 "attempts" to row.int("attempts"), "deadline" to row.long("send_until"),
                 "failure" to failure, "digest" to row.string("wire_digest"),
-                "decision" to row.string("decision_digest"), "scheduled" to scheduled,
-                "cutoff" to cutoff)).single().boolean("live")
-            if (!live) throw SettlementExpired()
+                "decision" to row.string("decision_digest"), "scheduled" to scheduled))
+            check(saved.size == 1)
+            // Deferred writes may have closed this writer. Check the locked lease
+            // last, after any wait for the canonical decision or the admission gate.
+            inboxAdmission(scope, InboxProfile.ASYNC)
+            if (!withinOriginalLease(cutoff)) throw SettlementExpired()
         }
 
         val push = row.readStoredResult(bound)
@@ -772,8 +782,9 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
                         last_failure=CAST(:failure AS text)
                     WHERE $owned AND LEAST(lease_until,to_timestamp(send_until))>clock_timestamp()
                 """.trimIndent(), key + ("failure" to invalidFailure)) == 1L
-                if (updated) verifySettlement("NEEDS_ATTENTION", invalidFailure, cutoff, row.string("scheduled"))
-                updated
+                if (!updated) throw SettlementExpired()
+                verifySettlement("NEEDS_ATTENTION", invalidFailure, cutoff, row.string("scheduled"))
+                true
             }
             if (quarantined == true) reportWorkerFailure(onAttention)
             return true
@@ -815,7 +826,7 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
                 WHERE $owned AND LEAST(lease_until,to_timestamp(send_until))>clock_timestamp()
                 RETURNING state,schedule.due::text AS scheduled
             """.trimIndent(), key + mapOf("confirmed" to confirmed, "retry" to Random.nextLong(ceiling / 2, ceiling + 1)))
-                .singleOrNull() ?: return@settle null
+                .singleOrNull() ?: throw SettlementExpired()
             val settled = update.string("state")
             // A deadline crossed during the update is rejected by the original cutoff below.
             val exhausted = row.int("attempts") >= 8

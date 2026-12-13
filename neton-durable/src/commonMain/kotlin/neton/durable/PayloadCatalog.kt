@@ -848,9 +848,23 @@ class PayloadCatalog private constructor(
             MultipartRecovery(it.string("multipart_owner"), PayloadUpload(it.string("key"), it.string("token")), it.string("multipart_step"))
         }
 
+    // A verifier can return normally after shutdown. Check both its timeout scope and the
+    // owning worker before using evidence to admit another request or consume a probe.
+    private suspend fun multipartEvidence(verify: suspend () -> String?): String? {
+        val evidence = withTimeoutOrNull(EXTERNAL_PROOF_TIMEOUT_MILLIS) {
+            currentCoroutineContext().ensureActive()
+            val result = verify()
+            currentCoroutineContext().ensureActive()
+            result
+        }
+        currentCoroutineContext().ensureActive()
+        return evidence?.takeIf { it.length in 1..128 && it.all { char -> char in '!'..'~' } }
+    }
+
     /** Advance only the original expired PART after independent proof; no part receipt is inferred. */
     internal suspend fun beginExpiredMultipartPartAbort(params: Map<String, String>,
         verifier: PayloadMultipartPartQuiescenceVerifier): String? {
+        currentCoroutineContext().ensureActive()
         outsideTransaction()
         val scope = "${versionedMultipartScope(true)} AND $expiredPart"
         val row = db.fetchAll("""
@@ -862,14 +876,14 @@ class PayloadCatalog private constructor(
         val active = "$scope AND multipart_part_attempt=CAST(:attempt AS uuid)"
         val exact = params + ("attempt" to attempt.attemptId)
         return externalProbe("MULTIPART_EXPIRED_PART", exact, active) { probe ->
-            val evidence = withTimeoutOrNull(EXTERNAL_PROOF_TIMEOUT_MILLIS) { verifier.verify(attempt) }
-            if (evidence == null || evidence.length !in 1..128 || evidence.any { it !in '!'..'~' }) return@externalProbe false
+            val evidence = multipartEvidence { verifier.verify(attempt) } ?: return@externalProbe false
             storageTransaction {
                 execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
                 limitDurableWaits(statementMillis = 5_000)
                 if (!checkNotNull(ioDrain).admit(this)) return@storageTransaction false
                 if (fetchAll("SELECT 1 FROM nd_payload WHERE $active AND $migrationRestoreOpen FOR UPDATE",
                         exact).isEmpty()) return@storageTransaction false
+                currentCoroutineContext().ensureActive()
                 check(execute("""
                     INSERT INTO nd_payload_multipart_part_proof(tenant,object_key,multipart_nonce,multipart_store,upload_id,attempt_id,part_number,evidence_id)
                     VALUES (:tenant,CAST(:key AS uuid),CAST(:nonce AS uuid),:store,:id,CAST(:attempt AS uuid),:part,:evidence)
@@ -889,6 +903,7 @@ class PayloadCatalog private constructor(
     internal suspend fun recoverMultipartLifecycle(params: Map<String, String>, mutation: PayloadMultipartMutation,
         quiescence: PayloadMultipartQuiescenceVerifier,
         observe: suspend (PayloadMultipartMutationAttempt) -> MultipartMutationObservation?): Boolean {
+        currentCoroutineContext().ensureActive()
         outsideTransaction()
         val scope = "${versionedMultipartScope(true)} AND multipart_lifecycle_recovery"
         val step = if (mutation == PayloadMultipartMutation.INITIATE) "CREATING" else "ABORTING"
@@ -905,10 +920,10 @@ class PayloadCatalog private constructor(
         val token = acquireExternalProbe("MULTIPART_LIFECYCLE_${mutation.name}", params, "$scope AND multipart_step='$step'")
             ?: return false
         val settled = run {
-            val evidence = withTimeoutOrNull(EXTERNAL_PROOF_TIMEOUT_MILLIS) { quiescence.verify(attempt) }
-                ?: return@run false
-            if (evidence.length !in 1..128 || evidence.any { it !in '!'..'~' }) return@run false
-            val observed = observe(attempt) ?: return@run false
+            val evidence = multipartEvidence { quiescence.verify(attempt) } ?: return@run false
+            val observed = observe(attempt)
+            currentCoroutineContext().ensureActive()
+            if (observed == null) return@run false
             if (mutation == PayloadMultipartMutation.ABORT && observed != MultipartMutationObservation.Absent) return@run false
             settleMultipartLifecycle(params, scope, step, attempt, evidence, observed, token)
         }
@@ -927,6 +942,7 @@ class PayloadCatalog private constructor(
             WHERE $scope AND multipart_step='$step' AND $migrationRestoreOpen FOR UPDATE
         """.trimIndent(), params).singleOrNull() ?: return@storageTransaction false
         if (row.string("nonce") != attempt.nonce || row.stringOrNull("multipart_id") != attempt.uploadId) return@storageTransaction false
+        currentCoroutineContext().ensureActive()
         val id = (observed as? MultipartMutationObservation.Open)?.uploadId ?: attempt.uploadId
         require(id == null || id.length in 1..1024 && id.all { it in '!'..'~' })
         check(execute("""

@@ -53,6 +53,7 @@ class ExternalMultipartPayloads internal constructor(
         currentCoroutineContext().ensureActive()
         val id = if (versionedStorage == null) storage.createMultipart(upload.key)
             else versionedStorage.createMultipartVersioned(upload.key, checkNotNull(nonce))
+        if (lifecycleQuiescence != null) currentCoroutineContext().ensureActive()
         catalog.recordMultipartCreated(scope(owner, upload), id, versionedStorage != null)
         return upload
     }
@@ -65,6 +66,7 @@ class ExternalMultipartPayloads internal constructor(
             trackedPartNumber = number.takeIf { partQuiescence != null }) ?: return null
         currentCoroutineContext().ensureActive()
         val receipt = storage.putMultipartPart(upload.key, attempt.id, number, bytes)
+        if (attempt.partAttempt != null) currentCoroutineContext().ensureActive()
         check(receipt.number == number) { "Multipart storage returned a receipt for a different part" }
         val recorded = catalog.recordMultipartReceipt(params, attempt.id, operation, receipt, bytes.size,
             versionedStorage != null, attempt.partAttempt)
@@ -132,6 +134,7 @@ class ExternalMultipartPayloads internal constructor(
         require(limit in 1..100 && retryMillis in 100..60_000)
         var settled = 0
         repeat(limit) {
+            currentCoroutineContext().ensureActive()
             val candidate = catalog.claimMultipartLifecycleLookup(namespace, retryMillis) ?: return settled
             val mutation = if (candidate.step == "CREATING") PayloadMultipartMutation.INITIATE else PayloadMultipartMutation.ABORT
             if (recoverLifecycle(candidate.owner, candidate.upload, mutation)) settled++
@@ -161,6 +164,7 @@ class ExternalMultipartPayloads internal constructor(
         require(limit in 1..100 && retryMillis in 100..60_000)
         var closed = 0
         repeat(limit) {
+            currentCoroutineContext().ensureActive()
             val candidate = catalog.claimExpiredMultipartPartLookup(namespace, retryMillis) ?: return closed
             if (abortExpiredPart(candidate.owner, candidate.upload)) closed++
         }
@@ -176,6 +180,7 @@ class ExternalMultipartPayloads internal constructor(
         catalog.outsideTransaction()
         require(limit in 1..100)
         repeat(limit) { count ->
+            currentCoroutineContext().ensureActive()
             val attempt = catalog.claimExpiredMultipartAbort(namespace, versionedStorage != null) ?: return count
             abortClaimed(attempt.upload.key, scope(attempt.owner, attempt.upload), attempt.id)
         }
@@ -186,6 +191,7 @@ class ExternalMultipartPayloads internal constructor(
         // A cancelled claimant leaves ABORTING for attested recovery, never a second Abort.
         currentCoroutineContext().ensureActive()
         storage.abortMultipart(key, id)
+        if (lifecycleQuiescence != null) currentCoroutineContext().ensureActive()
         catalog.recordMultipartReceipt(params, id, MultipartOperation.ABORTING, versioned = versionedStorage != null)
     }
 
@@ -300,6 +306,7 @@ class ExternalMultipartPayloads internal constructor(
         private var pause = 0L
 
         suspend fun runIfDue(pollMillis: Long, onWorkerFailure: () -> Unit) {
+            currentCoroutineContext().ensureActive()
             if (retryAt.hasNotPassedNow()) return
             try {
                 work()
@@ -307,6 +314,7 @@ class ExternalMultipartPayloads internal constructor(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
+                currentCoroutineContext().ensureActive()
                 reportWorkerFailure(onWorkerFailure)
                 pause = if (pause == 0L) pollMillis else (pause * 2).coerceAtMost(60_000L)
                 retryAt = TimeSource.Monotonic.markNow() + pause.milliseconds

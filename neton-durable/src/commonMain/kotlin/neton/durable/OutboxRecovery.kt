@@ -27,8 +27,10 @@ class OutboxRecovery(private val db: DbContext, private val scope: OutboxScope, 
         if (!authorize()) throw CommandDenied()
         val digest = db.commandDigest(command)
         var planned: ReplayPlan? = null
-        return commands.executeGuarded(actor, command.commandId, digest, authorize, { gate.fenceManagementWrite() },
+        lateinit var writerTuple: String
+        return commands.executeGuarded(actor, command.commandId, digest, authorize, { writerTuple = gate.fenceManagementWrite() },
             verifyEvidence = { original ->
+                verifyLockedOutboxWriter(writerTuple)
                 if (readAudit(command, actor)?.receipt != original) throw CommandEvidenceUnavailable()
                 // A later replay reads the immutable audit, not the delivery which may have advanced.
                 planned?.let { verifyReplay(command, it) }

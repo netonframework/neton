@@ -153,9 +153,9 @@ internal class DurableTransactionBridge(private val db: DbContext, private val w
     }
 
     /** Used only at the top of an existing management command transaction, before taking its row locks. */
-    suspend fun fenceManagementWrite() {
+    suspend fun fenceManagementWrite(): String {
         check(db.transactionIdentity() != null) { "Outbox management requires an active transaction" }
-        db.lockWriter(write = true)
+        return db.lockWriter(write = true).string("writer_tuple")
     }
 
     suspend fun requireEnlisted() {

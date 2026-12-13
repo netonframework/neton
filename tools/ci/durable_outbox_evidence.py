@@ -455,6 +455,28 @@ def run_case(binary, manual_first, late=False):
                                      "WHEN (OLD.delivery_state='QUARANTINED' AND NEW.delivery_state='READY')")
             check_recovery_fault("AFTER INSERT", "nd_management_audit",
                                  "UPDATE nd_outbox SET payload='8' WHERE delivery_state='READY'; RETURN NEW;")
+            writer = "SELECT to_jsonb(w) FROM nd_outbox_writer w;"
+            original_writer = send_sql(writer)
+            send_sql("""
+                CREATE SEQUENCE recovery_writer_fault;
+                CREATE FUNCTION replace_recovery_writer() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    UPDATE nd_outbox_writer SET generation=generation+1;
+                    IF FOUND THEN PERFORM nextval('recovery_writer_fault'); END IF;
+                    RETURN NEW;
+                END $$;
+                CREATE CONSTRAINT TRIGGER replace_writer AFTER INSERT ON nd_management_audit
+                    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION replace_recovery_writer();
+            """)
+            expect(request(sender, "/outbox/recover", command, token), (503, b"UNKNOWN"))
+            expect(send_sql("SELECT is_called FROM recovery_writer_fault;"), "t")
+            expect(send_sql(writer), original_writer)
+            expect(send_sql(snapshot), original_row)
+            expect(send_sql("""
+                SELECT (SELECT count(*) FROM nd_management_command),(SELECT count(*) FROM nd_management_audit),
+                       (SELECT count(*) FROM nd_outbox_recovery_audit);
+            """), "0|0|0")
+            send_sql("DROP TRIGGER replace_writer ON nd_management_audit;")
 
             send_sql("""
                 CREATE FUNCTION replace_reason() RETURNS trigger LANGUAGE plpgsql AS $$

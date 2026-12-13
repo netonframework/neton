@@ -456,6 +456,22 @@ def run(binary):
             expect(compact(), (200, b"1"))
             expect(sender_sql("""SELECT target_id,details_compacted,payload FROM nd_outbox
                                  JOIN nd_submission USING(operation_id) ORDER BY target_id;"""), "audit|t|\nledger|f|7")
+        partial = snapshot()
+        sender_sql("""
+            ALTER SEQUENCE retention_fault RESTART;
+            CREATE FUNCTION corrupt_redacted_peer() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                UPDATE nd_outbox SET receipt_id='substituted' WHERE target_id='audit';
+                IF FOUND THEN PERFORM nextval('retention_fault'); END IF;
+                RETURN NEW;
+            END $$;
+            CREATE CONSTRAINT TRIGGER corrupt_peer AFTER UPDATE OF payload ON nd_outbox
+                DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION corrupt_redacted_peer();
+        """)
+        expect(compact(), (503, b"UNKNOWN"))
+        expect(sender_sql("SELECT is_called FROM retention_fault;"), "t")
+        expect(snapshot(), partial)
+        sender_sql("DROP TRIGGER corrupt_peer ON nd_outbox;")
         expect(compact(), (200, b"1"))
         expect(compact(), (200, b"0"))
         expect(sender_sql("""SELECT count(*) FROM nd_outbox JOIN nd_submission USING(operation_id)

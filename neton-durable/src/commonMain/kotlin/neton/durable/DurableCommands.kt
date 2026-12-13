@@ -1,5 +1,7 @@
 package neton.durable
 
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.serialization.Serializable
 import neton.core.annotations.InternalNetonApi
 import neton.database.adapter.sqlx.isPostgresLockUnavailable
@@ -109,6 +111,7 @@ class DurableCommands(private val db: DbContext, private val scope: String) {
         if (persisted != expected) throw CommandEvidenceUnavailable()
         verifyEvidence(expected)
         if (!authorize()) throw CommandDenied()
+        currentCoroutineContext().ensureActive()
         expected
     }
 

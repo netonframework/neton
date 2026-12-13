@@ -29,6 +29,7 @@ import neton.storage.StorageOperatorFactory
 import neton.storage.StorageVersionAbsence
 import neton.storage.s3.S3CompletedPart
 import neton.storage.s3.S3MultipartStorage
+import neton.storage.s3.S3MultipartUploadAbsence
 import neton.storage.s3.S3VersionedMultipartStorage
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -56,6 +57,11 @@ class PayloadMultipartMinioTest {
         val config = DatabaseConfig(DatabaseDriver.POSTGRESQL, uri)
         try {
             when (getEnv("NETON_MULTIPART_CRASH_PHASE")) {
+                "cancel-part" -> {
+                    cancelPartRecovery(config, storage as S3VersionedMultipartStorage)
+                    println("NETON_PAYLOAD_CANCEL_PART_EXECUTED")
+                    return@runBlocking
+                }
                 "cancel-delete" -> {
                     for (multipart in listOf(false, true)) {
                         cancelDeleteWorker(config, storage as S3VersionedMultipartStorage, multipart)
@@ -379,6 +385,144 @@ class PayloadMultipartMinioTest {
             assertEquals("ABORTING", db.row(uncertain).string("multipart_step"))
             assertFalse(db.row(uncertain).boolean("cleanup_final"))
         }
+
+    private class StopGate {
+        val entered = CompletableDeferred<Unit>()
+        private val release = CompletableDeferred<Unit>()
+
+        suspend fun returnAfterStop() {
+            withContext(NonCancellable) {
+                entered.complete(Unit)
+                release.await()
+            }
+        }
+
+        suspend fun stop(action: suspend () -> Unit) = coroutineScope {
+            val worker = launch { action() }
+            try {
+                withTimeout(10_000) { entered.await() }
+                worker.cancel()
+            } finally {
+                release.complete(Unit)
+                worker.cancelAndJoin()
+            }
+            assertTrue(worker.isCancelled)
+        }
+    }
+
+    private suspend fun cancelPartRecovery(config: DatabaseConfig, storage: S3VersionedMultipartStorage) {
+        val tenant = "cancel-part"
+        val partReply = StopGate()
+        val abortReply = StopGate()
+        val partProof = StopGate()
+        val abortProof = StopGate()
+        var parts = 0
+        var aborts = 0
+        var absenceChecks = 0
+        var lateResults = 0
+        var original: PayloadMultipartPartAttempt? = null
+        val transport = object : S3VersionedMultipartStorage by storage {
+            override suspend fun putMultipartPart(path: String, uploadId: String, number: Int, bytes: ByteArray): S3CompletedPart {
+                parts++
+                val receipt = storage.putMultipartPart(path, uploadId, number, bytes)
+                partReply.returnAfterStop()
+                return receipt
+            }
+            override suspend fun abortMultipart(path: String, uploadId: String) {
+                aborts++
+                assertEquals(assertNotNull(original).uploadId, uploadId)
+                storage.abortMultipart(path, uploadId)
+                abortReply.returnAfterStop()
+            }
+            override suspend fun probeMultipartUploadAbsence(path: String, uploadId: String): S3MultipartUploadAbsence {
+                absenceChecks++
+                return storage.probeMultipartUploadAbsence(path, uploadId)
+            }
+        }
+        val partVerifier = object : PayloadMultipartPartQuiescenceVerifier {
+            override suspend fun verify(attempt: PayloadMultipartPartAttempt): String {
+                if (original == null) {
+                    original = attempt
+                    partProof.returnAfterStop()
+                    lateResults++
+                    return "late-evidence"
+                }
+                assertEquals(original, attempt)
+                return "part-joined"
+            }
+        }
+        val lifecycleVerifier = object : PayloadMultipartQuiescenceVerifier {
+            override suspend fun verify(attempt: PayloadMultipartMutationAttempt): String {
+                val part = assertNotNull(original)
+                assertEquals(PayloadMultipartMutationAttempt(tenant, part.objectKey, part.storageId, part.nonce,
+                    PayloadMultipartMutation.ABORT, part.uploadId), attempt)
+                if (!abortProof.entered.isCompleted) {
+                    abortProof.returnAfterStop()
+                    lateResults++
+                    return "late-evidence"
+                }
+                return "abort-joined"
+            }
+        }
+        fun broker(db: DbContext) = PayloadCatalog.closedExternalDrain(db, tenant)
+            .recoverableMultipartParts(transport, lifecycleVerifier, partVerifier)
+        suspend fun DbContext.releaseJoinedProbe(kind: String) {
+            assertEquals(0, broker(this).releaseDrainedProbes(1))
+            assertEquals(1L, execute("""
+                INSERT INTO nd_multipart_probe_drain(tenant,object_key,store,nonce,kind,token,evidence_id)
+                SELECT tenant,object_key,multipart_store,multipart_nonce,kind,token,'verifier-joined'
+                FROM nd_payload JOIN nd_payload_external_probe USING (tenant,object_key)
+                WHERE tenant=:tenant AND kind=:kind
+            """.trimIndent(), mapOf("tenant" to tenant, "kind" to kind)))
+            assertEquals(1, broker(this).releaseDrainedProbes(1))
+        }
+        val upload = SqlxDatabase.withIsolatedContext(config) { db ->
+            val worker = broker(db)
+            val session = worker.begin(OWNER, 60_000, 60_000)
+            partReply.stop { worker.putPart(OWNER, session, 1, BYTES) }
+            db.expire(session)
+            partProof.stop { worker.reconcileExpiredParts(1, 500) }
+            assertEquals(1, lateResults)
+            assertEquals(0, aborts)
+            assertEquals("PART", db.row(session).string("multipart_step"))
+            val pending = db.fetchAll("""
+                SELECT multipart_part_attempt::text AS attempt, multipart_receipts='{}'::jsonb AS empty_receipts
+                FROM nd_payload WHERE tenant=:tenant AND object_key=CAST(:key AS uuid)
+            """.trimIndent(), mapOf("tenant" to tenant, "key" to session.key)).single()
+            assertEquals(assertNotNull(original).attemptId, pending.string("attempt"))
+            assertTrue(pending.boolean("empty_receipts"))
+            assertFalse(worker.collect(session.key))
+            session
+        }
+        SqlxDatabase.withIsolatedContext(config) { db ->
+            val worker = broker(db)
+            assertFalse(worker.abortExpiredPart(OWNER, upload))
+            db.releaseJoinedProbe("MULTIPART_EXPIRED_PART")
+            abortReply.stop { worker.abortExpiredPart(OWNER, upload) }
+            abortProof.stop { worker.reconcileLifecycle(1, 500) }
+            assertEquals(2, lateResults)
+            assertEquals(0, absenceChecks)
+            assertEquals("ABORTING", db.row(upload).string("multipart_step"))
+            assertFalse(worker.collect(upload.key))
+        }
+        SqlxDatabase.withIsolatedContext(config) { db ->
+            val worker = broker(db)
+            assertFalse(worker.recoverLifecycle(OWNER, upload, PayloadMultipartMutation.ABORT))
+            db.releaseJoinedProbe("MULTIPART_LIFECYCLE_ABORT")
+            assertTrue(worker.recoverLifecycle(OWNER, upload, PayloadMultipartMutation.ABORT))
+            assertTrue(worker.recoverLifecycle(OWNER, upload, PayloadMultipartMutation.ABORT))
+            assertEquals("ABORTED", db.row(upload).string("multipart_step"))
+            assertTrue(worker.collect(upload.key))
+            assertTrue(db.row(upload).boolean("cleanup_final"))
+            assertEquals(assertNotNull(original).attemptId, db.fetchAll("""
+                SELECT attempt_id::text AS attempt FROM nd_payload_multipart_part_proof
+                WHERE tenant=:tenant AND object_key=CAST(:key AS uuid)
+            """.trimIndent(), mapOf("tenant" to tenant, "key" to upload.key)).single().string("attempt"))
+            assertEquals(1, parts)
+            assertEquals(1, aborts)
+            assertEquals(1, absenceChecks)
+        }
+    }
 
     private suspend fun cancelDeleteWorker(config: DatabaseConfig, storage: S3VersionedMultipartStorage,
         multipart: Boolean) {
