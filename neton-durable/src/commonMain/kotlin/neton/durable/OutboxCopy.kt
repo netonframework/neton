@@ -94,7 +94,7 @@ internal object OutboxCopy {
         )
     """
 
-    suspend fun manifest(db: DbContext): String {
+    suspend fun manifest(db: DbContext, installedTarget: Boolean = false): String {
         val row = db.fetchAll("""
             SELECT count(*) AS total,count(*) FILTER (WHERE cursor LIKE 'r:%') AS history_count,
                 count(*) FILTER (WHERE cursor LIKE 's:%') AS plan_count,
@@ -140,7 +140,7 @@ internal object OutboxCopy {
                 if (!db.hasCompleteSenderPlan(plan.string("id"))) throw MigrationBatchConflict()
             }
         }
-        val continuation = OutboxContinuationTransfer.view(db) ?: return row.string("digest")
+        val continuation = OutboxContinuationTransfer.view(db, installedTarget) ?: return row.string("digest")
         OutboxContinuationTransfer.validate(db, continuation)
         return db.fetchAll("""
             SELECT encode(sha256(convert_to('neton-outbox-copy-v3:' || :legacy || coalesce(string_agg(

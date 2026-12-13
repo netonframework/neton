@@ -94,7 +94,13 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
         if (!plan.outboxManaged || digest != plan.sourceSnapshotDigest) throw MigrationBatchConflict()
         return activatePlan(authority, plan, version, digest, {
             readTrustedRetirement(it)?.takeIf { proof -> proof.outboxManifest == digest }
-        }, barrier) {
+        }, barrier, checkInstalled = {
+            if (fetchAll("""
+                SELECT 1 FROM nd_outbox_writer WHERE singleton AND resource_id=:resource AND generation=:epoch
+                  AND writable AND drain_deadline IS NULL
+            """.trimIndent(), mapOf("resource" to plan.targetResource, "epoch" to plan.targetEpoch)).isEmpty() ||
+                OutboxCopy.manifest(this, installedTarget = true) != digest) throw MigrationBatchConflict()
+        }) {
             OutboxCopy.requireClosedWriter(this, plan)
             if (OutboxCopy.manifest(this) != digest) throw MigrationBatchConflict()
             OutboxCopy.installContinuations(this, plan)
@@ -744,6 +750,18 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
         admit: suspend DbContext.() -> Unit): MigrationActivationReceipt =
         activatePlan(authority, member.plan, member.manifestVersion, member.manifestDigest, readTrustedRetirement, null,
             frozenProfile = profile, frozenGroup = expectedGroup, acquireFrozenBarrier = acquireBarrier, admit = admit)
+
+    internal suspend fun activateInbox(authority: MigrationAuthority, plan: InboxMigrationPlan, version: Long,
+        inbox: InboxMigration, barrier: MigrationActivationBarrier?,
+        readTrustedRetirement: suspend (InboxMigrationPlan) -> MigrationRetirementReceipt?,
+        admit: suspend DbContext.() -> Unit): MigrationActivationReceipt {
+        val cutover = plan.cutover
+        if (cutover.outboxManaged) throw MigrationBatchConflict()
+        val member = MigrationGroupMember(cutover, version, cutover.sourceSnapshotDigest)
+        return activatePlan(authority, cutover, version, member.manifestDigest,
+            { if (barrier == null) readTrustedRetirement(plan) else barrier.retirement(member) }, barrier,
+            checkInstalled = { inbox.checkInstalledInbox(this, plan) }, admit = admit)
+    }
 
     internal suspend fun activatePool(authority: MigrationAuthority, plan: ResultPoolMigrationPlan, version: Long,
         pool: ResultPoolMigration, group: String?, barrier: MigrationActivationBarrier?,

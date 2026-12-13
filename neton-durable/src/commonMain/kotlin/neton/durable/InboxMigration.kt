@@ -214,14 +214,21 @@ class InboxMigration(private val db: DbContext, private val resource: String, pr
             if (standbyManifest(plan) != plan.cutover.sourceSnapshotDigest) throw MigrationBatchConflict()
             check(execute("UPDATE nd_inbox_cutover SET opened=true WHERE $inboxWhere", plan.move.scope.params()) == 1L)
         }
-        val member = MigrationGroupMember(plan.cutover, version, plan.cutover.sourceSnapshotDigest)
-        val receipt = if (barrier == null) batches.activate(authority, plan.cutover, version, member.manifestDigest,
-            { trustedRetirement(plan) }, admit) else batches.activateGrouped(authority, member, barrier, admit)
+        val receipt = batches.activateInbox(authority, plan, version, this, barrier, trustedRetirement, admit)
         // Generic activation replay does not invoke our admission callback.
         val opened = db.inboxFence(plan.move.scope)
         requireFence(plan, opened, standby = true, allowOpened = true)
         if (opened?.boolean("opened") != true) throw MigrationBatchConflict()
         return receipt
+    }
+
+    internal suspend fun checkInstalledInbox(tx: DbContext, plan: InboxMigrationPlan) = with(tx) {
+        check(this === db)
+        val fence = inboxFence(plan.move.scope) ?: throw MigrationBatchConflict()
+        requireFence(plan, fence, standby = true, allowOpened = true)
+        if (!fence.boolean("opened") ||
+            InboxSnapshot.manifest(this, plan.move, fence.long("cursor_pos")) != plan.cutover.sourceSnapshotDigest)
+            throw MigrationBatchConflict()
     }
 
     private suspend fun <T> maintenance(work: suspend DbContext.() -> T): T {

@@ -464,6 +464,31 @@ def run(binary, with_restore=False, with_saga_group=False, with_frozen_saga_grou
                     FROM nd_outbox_writer;
                 """), "f|0|0|0|0|0")
                 target("DELETE FROM fixture_bad_install;")
+                target("""
+                    CREATE SEQUENCE changed_after_open;
+                    CREATE FUNCTION change_installed_workflow() RETURNS trigger LANGUAGE plpgsql AS $$
+                    BEGIN
+                        UPDATE fixture_continuation_workflow SET body='changed after opening';
+                        IF NOT FOUND THEN RAISE EXCEPTION 'workflow missing'; END IF;
+                        PERFORM nextval('changed_after_open');
+                        RETURN NEW;
+                    END $$;
+                    CREATE TRIGGER change_installed_workflow AFTER UPDATE OF phase ON nd_migration_control
+                        FOR EACH ROW WHEN (NEW.phase='ACTIVATED') EXECUTE FUNCTION change_installed_workflow();
+                """)
+                expect(call(importer, path, input), (409, b"CONFLICT"))
+                expect(target("""
+                    SELECT is_called,writable,(SELECT count(*) FROM fixture_continuation_workflow),
+                        (SELECT count(*) FROM fixture_continuation_effect),(SELECT count(*) FROM nd_outbox_continuation),
+                        (SELECT count(*) FROM nd_outbox_continuation_profile),(SELECT count(*) FROM nd_migration_activation)
+                    FROM nd_outbox_writer CROSS JOIN changed_after_open;
+                """), "t|f|0|0|0|0|0")
+                target("""
+                    DROP TRIGGER change_installed_workflow ON nd_migration_control;
+                    DROP FUNCTION change_installed_workflow();
+                    DROP SEQUENCE changed_after_open;
+                """)
+                print("DC-47 Outbox PASS: post-phase application drift rolls back opening and installed reservations")
                 with unread_post(importer, path, json.dumps(input), auth):
                     receipt_id = wait_for(lambda: target("SELECT receipt_id FROM nd_migration_activation;"),
                                           bool, "Outbox activation committed without its reply")

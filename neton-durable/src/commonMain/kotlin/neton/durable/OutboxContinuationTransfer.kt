@@ -92,7 +92,7 @@ internal object OutboxContinuationTransfer {
         SELECT to_regclass('$STATE') IS NOT NULL AS enabled
     """.trimIndent()).single().boolean("enabled")
 
-    private fun liveTail(project: Boolean) = """
+    private fun liveTail(project: Boolean, target: Boolean) = """
         SELECT ('t:'||c.parent_operation_id::text) COLLATE "C" AS cursor,jsonb_build_object('continuation',to_jsonb(c))
             ${if (project) "||jsonb_build_object('state',s.state)" else ""} AS item
         FROM nd_outbox_continuation c ${if (project) "JOIN $STATE s USING(parent_operation_id)" else ""}
@@ -100,19 +100,23 @@ internal object OutboxContinuationTransfer {
             'physical_limit',p.physical_limit,'continuation_reserve',p.continuation_reserve,'offer_id',m.offer_id))
             ${if (project) "||jsonb_build_object('state_version',1)" else ""}
         FROM nd_outbox_continuation_profile p JOIN nd_outbox_continuation_move m
-          ON m.side='SOURCE' AND (p.resource_id,p.generation)=(m.source_resource,m.source_epoch)
+          ON ${if (target) "m.side='TARGET' AND (p.resource_id,p.generation)=(m.target_resource,m.target_epoch)"
+                else "m.side='SOURCE' AND (p.resource_id,p.generation)=(m.source_resource,m.source_epoch)"}
     """
     private const val stagedTail = """SELECT cursor COLLATE "C",item FROM nd_outbox_continuation_import"""
 
-    data class View(val sql: String, val staged: Boolean)
+    data class View(val sql: String, val target: Boolean)
 
-    suspend fun view(db: DbContext): View? {
+    suspend fun view(db: DbContext, installedTarget: Boolean = false): View? {
         val live = hasProfile(db)
         if (!installed(db)) {
             if (live) throw MigrationBatchConflict()
             return null
         }
-        if (offer(db, "TARGET") != null && !live) return View(stagedTail, true)
+        if (offer(db, "TARGET") != null && !live) {
+            if (installedTarget) throw MigrationBatchConflict()
+            return View(stagedTail, true)
+        }
         if (!live) return null
         if (!db.fetchAll("""
             SELECT 1 FROM nd_outbox_continuation_profile p JOIN nd_outbox_writer w
@@ -126,7 +130,7 @@ internal object OutboxContinuationTransfer {
                 OR bool_and(jsonb_typeof(s.state)='object' AND octet_length(s.state::text)<=$MAX_STATE_BYTES) IS NOT TRUE
             LIMIT 1
         """.trimIndent()).isNotEmpty()) throw MigrationBatchConflict()
-        return View(liveTail(project), false)
+        return View(liveTail(project, installedTarget), installedTarget)
     }
 
     fun cursor(row: JsonObject): String? = when {
@@ -197,7 +201,7 @@ internal object OutboxContinuationTransfer {
     }
 
     suspend fun validate(db: DbContext, view: View) {
-        val pinned = offer(db, if (view.staged) "TARGET" else "SOURCE") ?: throw MigrationBatchConflict()
+        val pinned = offer(db, if (view.target) "TARGET" else "SOURCE") ?: throw MigrationBatchConflict()
         // Check both the scoped child key and child UUID; a different row under either is corruption.
         val valid = db.fetchAll("""
             WITH facts AS (${view.sql}), limits AS (

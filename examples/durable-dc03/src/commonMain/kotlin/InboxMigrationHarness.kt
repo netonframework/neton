@@ -95,6 +95,38 @@ internal suspend fun resultInboxCutover(source: DbContext, target: DbContext, ac
         val retirement = from.retire(sourceOwner, plan, to::reservation)
         check(routed.lookupResultDelivery(missing) == AuthorityLookup.Unknown)
         check(routed.lookupResultSummary() == AuthorityLookup.Unknown)
+        if (audit != null) {
+            target.execute("CREATE SEQUENCE changed_after_activation")
+            target.execute("""
+                CREATE FUNCTION change_installed_receipt() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    UPDATE nd_async_inbox SET result='changed after opening' WHERE result IS NOT NULL;
+                    IF NOT FOUND THEN RAISE EXCEPTION 'terminal missing'; END IF;
+                    PERFORM nextval('changed_after_activation');
+                    RETURN NEW;
+                END $$
+            """.trimIndent())
+            target.execute("""
+                CREATE TRIGGER change_installed_receipt AFTER UPDATE OF phase ON nd_migration_control
+                FOR EACH ROW WHEN (NEW.phase='ACTIVATED') EXECUTE FUNCTION change_installed_receipt()
+            """.trimIndent())
+            try {
+                to.activate(targetOwner, plan, 1, from::retirement)
+                error("Changed terminal was activated")
+            } catch (_: MigrationBatchConflict) {
+                check(target.fetchAll("""
+                    SELECT is_called AND NOT EXISTS (SELECT FROM nd_migration_activation)
+                      AND NOT EXISTS (SELECT FROM nd_inbox_cutover WHERE opened)
+                      AND NOT EXISTS (SELECT FROM nd_migration_control WHERE phase<>'FROZEN') AS rolled_back
+                    FROM changed_after_activation
+                """.trimIndent()).single().boolean("rolled_back"))
+            }
+            check(routed.lookupResultDelivery(original) == AuthorityLookup.Unknown)
+            target.execute("DROP TRIGGER change_installed_receipt ON nd_migration_control")
+            target.execute("DROP FUNCTION change_installed_receipt()")
+            target.execute("DROP SEQUENCE changed_after_activation")
+            println("DC-47 Inbox PASS: post-phase terminal drift leaves the verified target closed")
+        }
         val receipt = to.activate(targetOwner, plan, 1, from::retirement)
         check(receipt.retirementId == retirement.receiptId && to.activate(targetOwner, plan, 1, from::retirement) == receipt)
         val result = routed.lookupResultDelivery(original)
