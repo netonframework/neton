@@ -2,12 +2,14 @@ package neton.saga
 
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.yield
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
+import neton.database.adapter.sqlx.isPostgresLockUnavailable
 import neton.database.api.DbContext
 import neton.database.api.Row
 import neton.durable.CommandDecision
@@ -198,10 +200,21 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
      * [routedEpoch] is trusted ingress authority, not part of the participant's invocation identity.
      * To accept late evidence after migration, route the original ref to the active destination epoch.
      */
+    @OptIn(neton.core.annotations.InternalNetonApi::class)
     suspend fun recordResult(ref: SagaInvocationRef, result: SagaStepResult, routedEpoch: Long): SagaResultDisposition {
         boundary()
         if (routedEpoch != writerEpoch) return SagaResultDisposition.RETRY_AUTHORITY
         if (!serialKey(ref.invocationId)) return SagaResultDisposition.NOT_MATCHED
+        return try {
+            recordLocalResult(ref, result)
+        } catch (failure: Exception) {
+            currentCoroutineContext().ensureActive()
+            if (!failure.isPostgresLockUnavailable()) throw failure
+            SagaResultDisposition.RETRY_AUTHORITY
+        }
+    }
+
+    private suspend fun recordLocalResult(ref: SagaInvocationRef, result: SagaStepResult): SagaResultDisposition {
         if (capacityEnabled) {
             // A shrinking drain needs neither a worker permit nor a continuation reservation.
             // Do not retain the capacity gate while holding the shared evidence fence.
@@ -240,7 +253,6 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
     }
 
     private suspend fun DbContext.settleDrainResult(ref: SagaInvocationRef, result: SagaStepResult): SagaResultDisposition {
-        limitSerialSagaWaits(500, 2000)
         val saga = lock(ref.sagaId, skipLocked = true) ?: return SagaResultDisposition.RETRY_AUTHORITY
         val invocation = findInvocation(saga, ref.invocationId) ?: return SagaResultDisposition.NOT_MATCHED
         if (invocation.intent.ref != ref) return SagaResultDisposition.NOT_MATCHED

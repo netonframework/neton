@@ -147,7 +147,8 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
         suspend fun requirePool(transaction: DbContext) {
             check(transaction === db)
             if (!transaction.fetchAll("""
-                SELECT to_regclass('public.nd_async_result_pool_member') IS NOT NULL
+                SELECT current_setting('session_replication_role') <> 'replica'
+                    AND to_regclass('public.nd_async_result_pool_member') IS NOT NULL
                     AND to_regclass('public.nd_async_result_pool_charge') IS NOT NULL
                     AND EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid=to_regclass('public.nd_async_inbox')
                         AND tgname='nd_async_inbox_pool_accept' AND tgenabled IN ('O','A') AND tgtype=5
@@ -159,7 +160,7 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
                         AND tgfoid=to_regprocedure('public.nd_guard_async_result_pool_materialization()'))
                     AND EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid=to_regclass('public.nd_async_result_outbox')
                         AND tgname='nd_release_confirmed_async_result_pool_charge' AND tgenabled IN ('O','A') AND tgtype=17
-                        AND NOT tgisinternal AND tgqual IS NOT NULL
+                        AND NOT tgisinternal AND tgqual IS NOT NULL AND $resultReleaseColumn
                         AND tgfoid=to_regprocedure('public.nd_release_confirmed_async_result_pool_charge()'))
                     AND EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid=to_regclass('public.nd_async_result_pool_charge')
                         AND tgname='nd_guard_async_result_pool_charge' AND tgenabled IN ('O','A') AND tgtype=15
@@ -172,8 +173,11 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
 
         suspend fun reserve(transaction: DbContext, receiptId: String, acceptUntil: Long) {
             require(acceptUntil <= sendUntil) { "Inbox acceptance cannot outlive its RESULT deadline" }
-            if (!transaction.fetchAll("SELECT $resultReservationFence AS installed").single().boolean("installed"))
-                throw ResultOutboxUnavailable()
+            val schema = transaction.fetchAll("""
+                SELECT $resultReservationFence AS installed,
+                       to_regclass('public.nd_result_pool_move') IS NOT NULL AS transferable
+            """.trimIndent()).single()
+            if (!schema.boolean("installed")) throw ResultOutboxUnavailable()
             reserveAccepted(transaction, acceptUntil)
             val binding = args + mapOf("operation" to operationId, "deadline" to sendUntil, "receipt" to receiptId)
             if (poolId == null && transaction.execute("""
@@ -183,9 +187,17 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
 
             // An AFTER INSERT trigger can run without actually inserting the charge.
             // Verify only fresh canonical accepts; replays keep their original binding.
+            val originalQuota = if (!schema.boolean("transferable")) "" else """
+                AND NOT EXISTS (SELECT FROM public.nd_result_pool_move m
+                    WHERE m.pool_id=p.pool_id AND m.outstanding_limit<>p.outstanding_limit)
+            """
             val charge = if (poolId == null) "" else """
                 AND EXISTS (SELECT 1 FROM public.nd_async_result_pool_charge c
-                    WHERE c.receipt_id=i.receipt_id AND c.pool_id=:pool)
+                    JOIN public.nd_async_result_pool p USING (pool_id)
+                    WHERE c.receipt_id=i.receipt_id AND c.pool_id=:pool
+                      $originalQuota
+                      AND (SELECT count(*) FROM public.nd_async_result_pool_charge WHERE pool_id=:pool)
+                          <=p.outstanding_limit)
             """
             val params = if (poolId == null) binding else binding + ("pool" to poolId)
             val stored = transaction.fetchAll("""
@@ -216,16 +228,11 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
         check(transaction === db && db.inTransaction()) { "RESULT reservation needs its Inbox transaction" }
         db.awaitEnqueueGate()
         val row = db.fetchAll("""
-            SELECT :deadline>extract(epoch FROM clock_timestamp()) AS live,
-              (SELECT count(*) FROM nd_async_inbox WHERE $inboxWhere
-                 AND $awaitingResultPredicate) AS reserved,
-              count(*) AS recorded,count(*) FILTER (WHERE state<>'CONFIRMED') AS outstanding
-            FROM nd_async_result_outbox WHERE $inboxWhere
+            SELECT :deadline>extract(epoch FROM clock_timestamp()) AS live, capacity.*
+            FROM (${resultScopeCapacity(pooled = false)}) capacity
         """.trimIndent(), args + ("deadline" to acceptUntil)).single()
         if (!row.boolean("live")) throw DeliveryExpired()
-        val pending = row.long("reserved")
-        if (pending + row.long("recorded") > resultQueueLimit || pending + row.long("outstanding") > resultOutstandingLimit)
-            throw ResultOutboxUnavailable()
+        if (!row.boolean("fits")) throw ResultOutboxUnavailable()
     }
 
     /** After owner admission a failed enqueue aborts the Inbox transaction even if the sink catches it. */
@@ -778,6 +785,23 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
 private const val resultQueueLimit = 4096L
 private const val resultOutstandingLimit = 256L
 private const val awaitingResultPredicate = "canonical_message_id IS NULL AND result IS NULL AND rejection IS NULL"
+
+// Count a reservation or its materialized delivery, never an alias. Pool migration must
+// preserve these per-scope limits even if the shared pool has more free permits.
+internal fun resultScopeCapacity(pooled: Boolean) = """
+    SELECT reserved + recorded <= $resultQueueLimit AND reserved + outstanding <= $resultOutstandingLimit AS fits,
+           unbound = 0 AS all_bound
+    FROM (SELECT count(*) AS reserved,
+                 ${if (pooled) "count(*) FILTER (WHERE result_operation_id IS NULL)" else "0"} AS unbound
+          FROM nd_async_inbox WHERE $inboxWhere AND $awaitingResultPredicate) pending
+    CROSS JOIN (SELECT count(*) AS recorded,count(*) FILTER (WHERE state<>'CONFIRMED') AS outstanding
+                FROM nd_async_result_outbox WHERE $inboxWhere) deliveries
+"""
+
+internal const val resultReleaseColumn = """
+    tgattr::text=(SELECT attnum::text FROM pg_catalog.pg_attribute
+        WHERE attrelid=to_regclass('public.nd_async_result_outbox') AND attname='state' AND NOT attisdropped)
+"""
 
 internal const val resultReservationFence = """
     EXISTS(SELECT 1 FROM pg_trigger WHERE tgrelid=to_regclass('nd_async_result_outbox')

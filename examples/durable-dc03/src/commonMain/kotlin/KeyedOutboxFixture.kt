@@ -15,12 +15,14 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import neton.core.Neton
+import neton.core.event.PendingEventRecord
 import neton.core.config.getEnv
 import neton.core.http.HttpStatus
 import neton.core.http.HttpHeaders
 import neton.database.api.DbContext
 import neton.database.adapter.sqlx.SqlxDatabase
 import neton.durable.DurableClient
+import neton.durable.LegacyEventBridge
 import neton.durable.DurableCommand
 import neton.durable.DurableQueryCommand
 import neton.durable.MigrationBatchConflict
@@ -161,6 +163,10 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
     fun client(caller: String = "orders", tenant: String = "local", generation: Long = writer.generation) =
         DurableClient(db, OutboxScope("dc03", tenant, caller), writer.copy(generation = generation))
     val outbox = client()
+    val legacy = getEnv("DC03_LEGACY_PLAN")?.let {
+        LegacyEventBridge(db, OutboxScope("dc03", "local", "orders"), writer, it,
+            checkNotNull(getEnv("DC03_LEGACY_MANIFEST")), checkNotNull(getEnv("DC03_LEGACY_RECEIPT")))
+    }
     val retention = OutboxRetention(db, writer)
     val sweepMillis = (getEnv("DC03_OUTBOX_RETENTION_MILLIS") ?: "0").toLong()
     require(sweepMillis == 0L || sweepMillis in 100..3_600_000)
@@ -670,7 +676,8 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
                     }
                 }
             }
-            for (op in listOf("plain", "batch", "batch-join", "submit", "submit-other", "find", "find-other", "find-tenant", "find-next",
+            val legacyRoutes = if (legacy == null) emptyList() else listOf("legacy", "legacy-find", "legacy-rollback")
+            for (op in legacyRoutes + listOf("plain", "batch", "batch-join", "submit", "submit-other", "find", "find-other", "find-tenant", "find-next",
                 "join", "late-id", "rollback", "caught-join", "caught-admission", "misuse")) post("/outbox/$op") { ctx ->
                 if (ctx.request.headers["Authorization"] != auth) {
                     ctx.response.status = HttpStatus.UNAUTHORIZED
@@ -678,6 +685,27 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
                 } else try {
                     val input = Json.decodeFromString<OutboxInput>(ctx.request.text())
                     val result = when (op) {
+                        "legacy-find" -> when (val found = checkNotNull(legacy).lookup(input.key)) {
+                            is SubmissionLookup.Found -> found.receipt.operationId
+                            is SubmissionLookup.NotFound -> "NOT_FOUND"
+                            SubmissionLookup.Expired -> "EXPIRED"
+                            SubmissionLookup.Unknown -> "UNKNOWN"
+                        }
+                        "legacy", "legacy-rollback" -> {
+                            val events = checkNotNull(legacy)
+                            db.transaction(events) {
+                                val ref = transaction(events) {
+                                    events.enqueue(input.key, PendingEventRecord("order-created", "orders", input.payload),
+                                        input.deadline, input.deadline, input.retentionDeadline ?: input.deadline)
+                                }
+                                if (op == "legacy-rollback") {
+                                    execute("INSERT INTO outbox_fixture_business(submission_key) VALUES (:key)",
+                                        mapOf("key" to input.key))
+                                    throw FixtureOutboxRollback()
+                                }
+                                ref.operationId
+                            }
+                        }
                         "plain" -> db.transaction {
                             check(execute("INSERT INTO outbox_fixture_business(submission_key) VALUES (:key)",
                                 mapOf("key" to input.key)) == 1L)

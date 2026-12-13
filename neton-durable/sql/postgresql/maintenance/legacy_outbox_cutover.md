@@ -62,6 +62,27 @@ route. After freeze, this procedure only supports forward recovery of the
 original plan. Normal deployments should keep the existing legacy route until
 they can finish or explicitly reconcile the maintenance window.
 
+After activation, replace only the retired RETRYABLE publisher for this listener.
+Do not register the bridge alongside the old route or change SYNC/BEST_EFFORT.
+Use a dedicated writer scope and reserve the `event-v1:` prefix for new events;
+legacy rows using that prefix are quarantined. The application must persist and
+reuse the same event ID, payload and deadlines across retries.
+
+```kotlin
+val events = LegacyEventBridge(db, scope, writer, planId, manifest, activationReceipt)
+db.transaction(events) {
+    events.enqueue(stableId, record, acceptUntil, executeUntil, retentionUntil)
+}
+val decision = events.lookup(stableId)
+```
+
+Bind the plan, digest and committed receipt from trusted deployment configuration.
+Enlistment is not confirmation. On ambiguous commit, query by the same ID;
+Unknown is not permission to publish under a different key. The activated plan
+and mapping are sealed. In addition to normal Durable permissions, grant the
+publisher only schema USAGE, SELECT on plan and entry, and EXECUTE on
+nd_legacy_outbox.manifest(uuid). Keep maintenance functions and DML private.
+
 Focused acceptance:
 
 ```sh

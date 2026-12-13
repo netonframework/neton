@@ -310,6 +310,52 @@ def run(binary, grouped_outbox=None, *, mixed=False, grouped_pool=None, onward=N
             expect(stale.result(timeout=8), refused)
         expect(len(target_wire), before[1])
         expect(dest("SELECT cursor_pos,manifest_version,(SELECT count(*) FROM nd_migration_batch) FROM nd_migration_control;"), "0|0|0")
+
+        def attempt(key):
+            return dest("""
+                SELECT state,upload_phase,cleanup_final,digest IS NULL,migration_bound_owner IS NULL,
+                       (SELECT count(*) FROM nd_payload_ref WHERE object_key=:'key')
+                FROM nd_payload WHERE object_key=:'key';
+            """, key=key)
+
+        def expire_attempt(key):
+            dest("""
+                UPDATE nd_payload SET upload_until=now(),retain_until=now(),next_cleanup_at=now()
+                WHERE object_key=:'key';
+            """, key=key)
+
+        # Lose authority inside verification, not merely before the source GET returns.
+        with ThreadPoolExecutor(1) as executor:
+            with hold_target("GET") as blocked:
+                stale_get = dict(first, authority=target_controller)
+                pending = executor.submit(command, "copy", stale_get)
+                abandoned = blocked()
+                dest("UPDATE nd_migration_control SET controller_until=clock_timestamp()-interval '1 second';")
+                target_controller = json.loads(ok("frozen-versions/target-takeover", json.dumps(target_controller)))
+            expect(pending.result(timeout=8), refused)
+        expect(attempt(abandoned), "UPLOADING|SETTLED|f|t|t|0")
+        expire_attempt(abandoned)
+        expect(ok("frozen-versions/cleanup"), "1")
+        expect(target.call("exists", abandoned), "missing")
+
+        # A DELETE before the old PUT reaches MinIO cannot finalize the tombstone.
+        with ThreadPoolExecutor(1) as executor:
+            with hold_target("PUT") as blocked:
+                stale_put = dict(first, authority=target_controller)
+                pending = executor.submit(command, "copy", stale_put)
+                late = blocked()
+                expect(attempt(late), "UPLOADING|IN_FLIGHT|f|t|t|0")
+                dest("UPDATE nd_migration_control SET controller_until=clock_timestamp()-interval '1 second';")
+                target_controller = json.loads(ok("frozen-versions/target-takeover", json.dumps(target_controller)))
+                expire_attempt(late)
+                expect(ok("frozen-versions/cleanup"), "1")
+                expect(attempt(late), "DELETED|IN_FLIGHT|f|t|t|0")
+            expect(pending.result(timeout=8), refused)
+        expect(target.call("exists", late), "present")
+        expect(attempt(late), "DELETED|SETTLED|f|t|t|0")
+        kill(proc)
+        proc, port = boot()
+        expect(attempt(late), "DELETED|SETTLED|f|t|t|0")
         first, second = dict(first, authority=target_controller), dict(second, authority=target_controller)
         dest("""
             CREATE FUNCTION fixture_refuse_frozen_write() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
@@ -324,7 +370,28 @@ def run(binary, grouped_outbox=None, *, mixed=False, grouped_pool=None, onward=N
             FROM nd_migration_control;
         """), "0|0|0|0|0")
         dest("DROP TRIGGER fixture_refuse_frozen_copy ON fixture_frozen_copy;")
-        r1 = json.loads(ok("frozen-versions/copy", json.dumps(first)))
+        failed = dest("SELECT object_key FROM nd_payload WHERE state='UPLOADING';")
+        expect(attempt(failed), "UPLOADING|SETTLED|f|t|t|0")
+        with ThreadPoolExecutor(1) as executor:
+            with hold_target("DELETE") as blocked:
+                cleanup = executor.submit(ok, "frozen-versions/cleanup")
+                expect(blocked(), late)
+                r1 = json.loads(ok("frozen-versions/copy", json.dumps(first)))
+                winner = r1["bindings"][0]["objectKey"]
+                expect(len({abandoned, late, failed, winner}), 4)
+                expect(attempt(winner), "STAGED|SETTLED|f|f|f|1")
+            expect(cleanup.result(timeout=8), "1")
+        expect(attempt(late), "DELETED|SETTLED|t|t|t|0")
+        expect(target.call("exists", late), "missing")
+        expect(target.call("exists", winner), "present")
+        kill(proc)
+        proc, port = boot()
+        replay_wire = len(source_wire), len(target_wire)
+        expect(command("copy", stale_put), refused)
+        expect(command("copy", stale_get), refused)
+        expect(json.loads(ok("frozen-versions/copy", json.dumps(first))), r1)
+        expect((len(source_wire), len(target_wire)), replay_wire)
+        expect(attempt(winner), "STAGED|SETTLED|f|f|f|1")
         seal_op = "seal" if grouped_outbox is None else "seal-grouped"
         expect(command(seal_op, target_controller), refused)
         expect(command("retire", source_controller), refused)
@@ -339,7 +406,7 @@ def run(binary, grouped_outbox=None, *, mixed=False, grouped_pool=None, onward=N
             copied.append((third, managed_key, managed_text, None, r3))
         known_gets = [(urlsplit(path).path.rsplit("/", 1)[1], parse_qs(urlsplit(path).query).get("versionId"))
                       for method, path in source_wire[before[0]:] if method == "GET"]
-        expect(known_gets, [(direct_key, [direct_version])] * 2 +
+        expect(known_gets, [(direct_key, [direct_version])] * 4 +
                [(key, [version] if version is not None else None) for _, key, _, version, _ in copied])
         expect(dest("""
             SELECT source_object_key,source_profile,coalesce(frozen_source_version,'<none>'),frozen_source_store
@@ -353,10 +420,38 @@ def run(binary, grouped_outbox=None, *, mixed=False, grouped_pool=None, onward=N
             expect(binding["digest"], source_facts[source_key][1])
             expect(binding["sizeBytes"], len(contents.encode()))
         expect(len({row[-1]["bindings"][0]["objectKey"] for row in copied}), len(copied))
+        # Drift after reading the candidate but before committing the seal must roll back both.
+        dest("""
+            CREATE FUNCTION fixture_drift_on_seal() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                UPDATE nd_payload SET retain_until=retain_until+interval '1 second' WHERE migration_owner_pending;
+                RETURN NEW;
+            END $$;
+            CREATE TRIGGER fixture_drift_on_seal AFTER INSERT ON nd_frozen_version_target_seal
+                FOR EACH ROW EXECUTE FUNCTION fixture_drift_on_seal();
+        """)
+        retention = dest("SELECT object_key,retain_until FROM nd_payload WHERE migration_owner_pending ORDER BY object_key;")
+        expect(command(seal_op, target_controller), refused)
+        expect(dest("SELECT object_key,retain_until FROM nd_payload WHERE migration_owner_pending ORDER BY object_key;"), retention)
+        expect(dest("""
+            SELECT verified_version IS NULL,verified_digest IS NULL,(SELECT count(*) FROM nd_frozen_version_target_seal)
+            FROM nd_migration_control;
+        """), "t|t|0")
+        dest("DROP TRIGGER fixture_drift_on_seal ON nd_frozen_version_target_seal; DROP FUNCTION fixture_drift_on_seal();")
         checkpoint = json.loads(ok(f"frozen-versions/{seal_op}", json.dumps(target_controller)))
         count = len(copied)
         expect(checkpoint["manifestVersion"], count)
         before = (len(source_wire), len(target_wire))
+        dest("UPDATE nd_payload SET retain_until=retain_until+interval '1 second' WHERE object_key=:'key';", key=winner)
+        kill(proc)
+        proc, port = boot()
+        expect(command(seal_op, target_controller), refused)
+        if grouped_outbox is None:
+            expect(command("retire", source_controller), refused)
+        expect(source("SELECT phase,(SELECT count(*) FROM nd_migration_retirement) FROM nd_migration_control WHERE resource_id='origin';"),
+               "FROZEN|0")
+        dest("UPDATE nd_payload SET retain_until=retain_until-interval '1 second' WHERE object_key=:'key';", key=winner)
+        expect(json.loads(ok(f"frozen-versions/{seal_op}", json.dumps(target_controller))), checkpoint)
         expect(call("frozen-versions/copy", json.dumps(dict(second, batch=dict(second["batch"], id="extra",
                         expectedVersion=count, cursor=count, nextCursor=count + 1)))), refused)
         expect(command("activate", target_controller), refused)
@@ -456,7 +551,7 @@ def run(binary, grouped_outbox=None, *, mixed=False, grouped_pool=None, onward=N
                 # Only expire the abandoned copy from the failed application transaction.
                 orphan = dest("""
                     UPDATE nd_payload p SET retain_until=now(),upload_until=now()
-                    WHERE state='STAGED' AND upload_phase='SETTLED' AND NOT cleanup_final
+                    WHERE state='UPLOADING' AND upload_phase='SETTLED' AND NOT cleanup_final
                       AND NOT EXISTS (SELECT FROM nd_payload_ref r WHERE r.object_key=p.object_key)
                     RETURNING object_key;
                 """)

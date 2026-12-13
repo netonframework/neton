@@ -239,8 +239,21 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
             SELECT state,upload_phase,digest FROM nd_payload
             WHERE tenant=:tenant AND object_key=CAST(:key AS uuid) FOR UPDATE
         """.trimIndent(), key).singleOrNull() ?: throw MigrationBatchConflict()
-        if (payload.string("state") != "STAGED" || payload.string("upload_phase") != "SETTLED" ||
-            payload.string("digest") != binding.digest) throw MigrationBatchConflict()
+        if (payload.string("upload_phase") != "SETTLED") throw MigrationBatchConflict()
+        if (frozen == null) {
+            if (payload.string("state") != "STAGED" || payload.string("digest") != binding.digest)
+                throw MigrationBatchConflict()
+        } else {
+            // Check expiry after locking, and never stage a losing attempt outside the controller transaction.
+            if (execute("""
+                UPDATE nd_payload SET state='STAGED',digest=:digest
+                WHERE tenant=:tenant AND object_key=CAST(:key AS uuid) AND upload_token=CAST(:token AS uuid)
+                  AND state='UPLOADING' AND upload_phase='SETTLED' AND upload_until>clock_timestamp()
+                  AND direct_owner IS NULL AND multipart_owner IS NULL AND provider_version IS NULL
+                  AND NOT cleanup_final AND integrity_problem IS NULL AND migration_bound_owner IS NULL
+            """.trimIndent(), key + mapOf("token" to frozen.uploadToken, "digest" to binding.digest)) != 1L)
+                throw MigrationBatchConflict()
+        }
         val ownerColumn = if (targetOwner == null) "" else ",target_owner,owner_source_resource,owner_source_tenant"
         val ownerValue = if (targetOwner == null) "" else ",:owner,:owner_source,:owner_tenant"
         val external = targetOwner?.externalSource

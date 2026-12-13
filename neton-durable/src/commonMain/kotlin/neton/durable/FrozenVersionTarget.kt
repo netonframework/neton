@@ -148,6 +148,8 @@ class FrozenVersionTarget(
                     WHERE resource_id=:resource AND migration_id=:migration AND cursor_pos=:cursor AND manifest_version=:version
                 """.trimIndent(), args) == 1L)
             }
+            // AFTER triggers run after the candidate digest was computed. Seal only the installed snapshot.
+            if (readCheckpoint(grouped, verified = !grouped) != ready) throw MigrationBatchConflict()
             ready
         }
 
@@ -255,7 +257,7 @@ class FrozenVersionTarget(
 
     private suspend fun DbContext.readCheckpoint(grouped: Boolean, verified: Boolean,
         expectedGroup: String? = null): FrozenVersionTargetReady? = fetchAll("""
-        SELECT s.manifest_version,s.manifest_digest,i.inventory_digest FROM nd_frozen_version_target_seal s
+        SELECT c.phase,s.manifest_version,s.manifest_digest,i.inventory_digest FROM nd_frozen_version_target_seal s
         JOIN nd_frozen_version_target_pin i USING (resource_id,migration_id)
         JOIN nd_migration_cutover p USING (resource_id,migration_id)
         JOIN nd_migration_control c USING (resource_id,migration_id)
@@ -269,7 +271,16 @@ class FrozenVersionTarget(
           AND $migrationRestoreOpen
     """.trimIndent(), keys + mapOf("profile" to profile, "grouped" to grouped, "verified" to verified,
         "match_group" to (expectedGroup != null), "expected_group" to (expectedGroup ?: ""))).singleOrNull()?.let {
-        FrozenVersionTargetReady(plan, it.string("inventory_digest"), it.long("manifest_version"), it.string("manifest_digest"))
+        val ready = FrozenVersionTargetReady(plan, it.string("inventory_digest"), it.long("manifest_version"),
+            it.string("manifest_digest"))
+        // Readiness authorizes irreversible source retirement. After activation only the historical
+        // receipt matters: live owners may already have detached and collected their objects.
+        if (it.string("phase") == "FROZEN") {
+            val pin = readPin() ?: throw MigrationBatchConflict()
+            if (pin.inventory.inventoryDigest != ready.inventoryDigest ||
+                manifestDigest(pin, readManifest(pin)) != ready.manifestDigest) throw MigrationBatchConflict()
+        }
+        ready
     }
 
     private suspend fun DbContext.lockPayloads() {

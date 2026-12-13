@@ -19,8 +19,45 @@ from durable_outbox_copy import wait_for
 from saga_forward_cutover import kill
 
 
-def migrate_full_pool(stack, binary, source_uri, source, auth, receipt, alias, schema):
+def scope_quota_boundary(binary, auth, schema, move):
+    with ExitStack() as stack:
+        source_uri, source = stack.enter_context(database("receiver"))
+        target_uri, target = stack.enter_context(database("receiver"))
+        for sql in (source, target):
+            for file in schema + ("V059__async_result_pool_transfer.sql", "V075__result_pool_checked_release.sql"):
+                sql((ROOT / "neton-durable/sql/postgresql" / file).read_text())
+        with patch.dict(os.environ, DC03_RESULT_POOL_TARGET_DB=target_uri):
+            _, port = start(stack, binary, "control", source_uri, auth)
+        source("""
+            INSERT INTO nd_async_result_pool VALUES ('outcomes',257);
+            INSERT INTO nd_async_result_pool_member VALUES
+                ('dc03','local','orders','ledger','outcomes'),('dc03-alt','local','orders','ledger','outcomes');
+            INSERT INTO nd_async_inbox(namespace,tenant,source_id,target_id,message_id,invocation_id,digest,
+                    accept_until,payload,result_operation_id,result_send_until)
+            SELECT 'dc03','local','orders','ledger','quota-'||n,'invoke-'||n,repeat('a',64),
+                   4102444800,'7',gen_random_uuid(),4102444900 FROM generate_series(1,257) n;
+        """)
+        expect(source("SELECT count(*) FROM nd_async_result_pool_charge;"), "257")
+        body = json.dumps(dict(move, outstandingLimit=257, offerId=str(uuid.uuid4())))
+        expect(request(port, "/pool/reserve", body, auth)[0], 200)
+        expect(request(port, "/pool/freeze", body, auth), (409, b"REFUSED"))
+        expect(source("SELECT count(*) FROM nd_inbox_cutover;"), "0")
+        expect(source("SELECT count(*) FROM nd_result_pool_move;"), "0")
+        # Keep the same aggregate charge set but put the 257th receipt in the other scope.
+        source("""
+            ALTER TABLE nd_async_inbox DISABLE TRIGGER nd_keep_async_inbox_pool_binding;
+            UPDATE nd_async_inbox SET namespace='dc03-alt' WHERE message_id='quota-257';
+            ALTER TABLE nd_async_inbox ENABLE TRIGGER nd_keep_async_inbox_pool_binding;
+        """)
+        code, plan = request(port, "/pool/freeze", body, auth)
+        expect(code, 200)
+        expect(len(json.loads(plan)["snapshot"]["chargeIds"]), 257)
+        print("DC-18 PASS: 257 in one scope refused; 256 + 1 with identical pool charges freezes")
+
+
+def migrate_full_pool(stack, binary, source_uri, source, auth, receipt, alias, schema, probe):
     target_uri, target = stack.enter_context(database("receiver"))
+    target("CREATE TABLE receipt_gate(id integer PRIMARY KEY); INSERT INTO receipt_gate VALUES (1);")
     migrations = ROOT / "neton-durable/sql/postgresql"
     for file in schema:
         target((migrations / file).read_text())
@@ -43,6 +80,7 @@ def migrate_full_pool(stack, binary, source_uri, source, auth, receipt, alias, s
                 migration="full-pool", sourceResource="result-pool-source", sourceEpoch=1,
                 targetResource="result-pool-target", targetEpoch=2,
                 targetIncarnation="8ccaab66-2096-4d8b-9e70-e4116257b588")
+    scope_quota_boundary(binary, auth, schema, move)
     call("reserve", move)
     source("ALTER TABLE nd_async_result_pool_charge DISABLE TRIGGER nd_guard_async_result_pool_charge;")
     call("freeze", move, 409)
@@ -68,6 +106,18 @@ def migrate_full_pool(stack, binary, source_uri, source, auth, receipt, alias, s
     target("ALTER TABLE nd_async_result_outbox DISABLE TRIGGER nd_release_confirmed_async_result_pool_charge;")
     refuse_retirement()
     target("ALTER TABLE nd_async_result_outbox ENABLE TRIGGER nd_release_confirmed_async_result_pool_charge;")
+    # Same trigger name, function, event mask and WHEN; a state-only ACK cannot fire it.
+    target("""
+        ALTER TRIGGER nd_release_confirmed_async_result_pool_charge ON nd_async_result_outbox RENAME TO saved_release;
+        CREATE TRIGGER nd_release_confirmed_async_result_pool_charge AFTER UPDATE OF wire ON nd_async_result_outbox
+            FOR EACH ROW WHEN (OLD.state<>'CONFIRMED' AND NEW.state='CONFIRMED')
+            EXECUTE FUNCTION nd_release_confirmed_async_result_pool_charge();
+    """)
+    refuse_retirement()
+    target("""
+        DROP TRIGGER nd_release_confirmed_async_result_pool_charge ON nd_async_result_outbox;
+        ALTER TRIGGER saved_release ON nd_async_result_outbox RENAME TO nd_release_confirmed_async_result_pool_charge;
+    """)
     target("""
         ALTER TABLE nd_async_result_pool DISABLE TRIGGER nd_async_result_pool_config_insert;
         INSERT INTO nd_async_result_pool VALUES ('outcomes',1);
@@ -85,11 +135,37 @@ def migrate_full_pool(stack, binary, source_uri, source, auth, receipt, alias, s
     expect(target("SELECT count(*) FROM nd_inbox_cutover WHERE opened;"), "0")
     expect(target("SELECT count(*) FROM nd_migration_activation;"), "0")
     target("ALTER TABLE nd_async_inbox ENABLE TRIGGER nd_async_inbox_pool_accept;")
-    expect(call("open", args), call("activation", args))
+    committed = call("open", args)
+    expect(committed, call("activation", args))
+
+    target("""
+        ALTER TABLE nd_async_result_pool_charge DISABLE TRIGGER nd_guard_async_result_pool_charge;
+        DELETE FROM nd_async_result_pool_charge WHERE receipt_id=:'receipt';
+        ALTER TABLE nd_async_result_pool_charge ENABLE TRIGGER nd_guard_async_result_pool_charge;
+    """, receipt=receipt)
+    call("activation", args, 409)
+    call("open", args, 409)
+    target("INSERT INTO nd_async_result_pool_charge VALUES (:'receipt','outcomes');", receipt=receipt)
+    expect(call("activation", args), committed)
+
+    def set_limit(value):
+        target("""
+            ALTER TABLE nd_async_result_pool DISABLE TRIGGER nd_keep_async_result_pool;
+            UPDATE nd_async_result_pool SET outstanding_limit=:bound WHERE pool_id='outcomes';
+            ALTER TABLE nd_async_result_pool ENABLE TRIGGER nd_keep_async_result_pool;
+        """, bound=value)
+
+    set_limit(2)
+    probe(target_uri)
+    for op in ("activation", "open"):
+        call(op, args, 409)
+    set_limit(1)
+    expect(call("open", args), committed)
     expect(target("SELECT receipt_id FROM nd_async_result_pool_charge;"), receipt)
     expect(target("SELECT receipt_id FROM nd_async_inbox WHERE canonical_message_id IS NOT NULL;"), alias)
     expect(target("SELECT count(*) FROM nd_async_result_pool_member;"), "2")
     print("DC-18/DC-42 full RESULT pool PASS: guard loss and occupied standby refused; original permit moved once")
+    return target_uri, target, lambda: expect(call("open", args), committed)
 
 
 def run(binary, cancel_effect=False, fault=None, migrate=False):
@@ -167,7 +243,7 @@ def run(binary, cancel_effect=False, fault=None, migrate=False):
         stack.callback(relay.shutdown)
         stack.callback(release_lost_ack.set)
 
-        def boot(namespace, reserved=True, pause=False, primary=receiver_uri):
+        def boot(namespace, reserved=True, pause=False, primary=None):
             with patch.dict(os.environ, DC03_RESULT_NAMESPACE=namespace,
                             DC03_ASYNC_RESULT_URL=f"http://127.0.0.1:{relay.server_port}/result",
                             DC03_ASYNC_RESULT_TOKEN=push_auth,
@@ -177,7 +253,7 @@ def run(binary, cancel_effect=False, fault=None, migrate=False):
                             DC03_ASYNC_RESULT_DEADLINE=str(expiry + 600),
                             DC03_ASYNC_RESERVE_RESULT="1" if reserved else "0",
                             **({"DC03_ASYNC_RESULT_POOL": "outcomes"} if reserved else {})):
-                return start(stack, binary, "receiver", primary, auth, async_inbox=True)
+                return start(stack, binary, "receiver", primary or receiver_uri, auth, async_inbox=True)
 
         def accept(namespace, port, message=None):
             return request(port, "/async/accept", json.dumps(message or envelopes[namespace]), auth)
@@ -282,7 +358,26 @@ def run(binary, cancel_effect=False, fault=None, migrate=False):
                 kill(process)
             expect(charges(), winner_receipt)
             if migrate:
-                return migrate_full_pool(stack, binary, receiver_uri, receiver, auth, winner_receipt, alias_receipt, schema)
+                source_uri, source = receiver_uri, receiver
+
+                def probe(primary):
+                    process, port = boot(loser, primary=primary)
+                    expect(accept(loser, port), paused)
+                    kill(process)
+
+                receiver_uri, receiver, replay = migrate_full_pool(
+                    stack, binary, source_uri, source, auth, winner_receipt, alias_receipt, schema, probe)
+                _, retired = boot(loser, primary=source_uri)
+                expect(accept(loser, retired), (503, b"UNKNOWN"))
+                with _hold_fixture_lock(receiver, "SELECT pg_backend_pid() FROM ledger FOR UPDATE;",
+                                        "keep the migrated reservation pending during target admission"):
+                    workers = {namespace: boot(namespace) for namespace in operations}
+                    expect(accept(loser, workers[loser][1]), paused)
+                    expect(accept(winner, workers[winner][1]), replies[winner])
+                    expect(accept(winner, workers[winner][1], alias), (status, accepted))
+                    no_acceptance(loser)
+                    expect(charges(), winner_receipt)
+        if cancel_effect and not migrate:
             # Lose the charge after the materialization guard has already approved
             # INSERT. The business mutation and terminal receipt must roll back too.
             receiver("""
@@ -321,7 +416,7 @@ def run(binary, cancel_effect=False, fault=None, migrate=False):
         expect(sender("SELECT count(*) FROM nd_remote_result;"), "1")
         kill(workers[winner][0])
         release_lost_ack.set()
-        if cancel_effect:
+        if cancel_effect and not migrate:
             from result_pool_restore import restore_current_pool
             archived, reader = restore_current_pool(stack, receiver_uri, receiver)
             expect(reader("SELECT receipt_id FROM nd_async_result_pool_charge;"), winner_receipt)
@@ -450,6 +545,11 @@ def run(binary, cancel_effect=False, fault=None, migrate=False):
             _, restarted = boot(winner)
             expect(received.get(timeout=10), first)
             wait_for(charges, lambda result: result == "", "same RESULT ACK releases the one durable charge")
+            if migrate:
+                expect(accept(loser, workers[loser][1]), paused)
+                no_acceptance(loser)
+                expect(charges(), "")
+                replay()
         expect(request(restarted, "/async/result", json.dumps(envelopes[winner]), auth)[0], 200)
         def retry_original():
             reply = accept(loser, workers[loser][1])
@@ -467,6 +567,11 @@ def run(binary, cancel_effect=False, fault=None, migrate=False):
         expect(sender("SELECT count(*) FROM nd_remote_result;"), "2")
         expect(receiver("SELECT count(*) FROM nd_async_result_outbox WHERE state='CONFIRMED';"), "2")
         expect(wire_count, 4 if fault else 3)
+        if migrate:
+            replay()
+            expect(source("SELECT balance,applies FROM ledger;"), "0|0")
+            expect(source("SELECT receipt_id FROM nd_async_result_pool_charge;"), winner_receipt)
+            print("DC-18/DC-40/DC-41 PASS: retired source fenced; target ACK frees original quota under contention")
         if fault:
             expect(receiver("SELECT attempts FROM nd_async_result_outbox WHERE receipt_id=:'id';",
                             id=winner_receipt), "3")

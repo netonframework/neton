@@ -172,7 +172,8 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
             if (!phase(plan, "DRAINING") || hasLiveLease(plan) || !capacityReady(plan)) return@maintenance null
             if (!businessReady(plan)) return@maintenance null
             registerLegacyScopes(plan)
-            val snapshot = snapshot(plan, snapshotParts(plan, reservation.retentionEnabled))
+            val parts = snapshotParts(plan, reservation.retentionEnabled)
+            val snapshot = snapshot(plan, parts)
             if (!completeManagement(plan)) throw CommandEvidenceUnavailable()
             val receipt = fetchAll("SELECT gen_random_uuid()::text AS id").single().string("id")
             val digest = transferDigest(plan, receipt, snapshot)
@@ -184,7 +185,17 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
                 for (row in fetchAll(pending.rows, plan.scope.serialArgs))
                     check(gate.releasePending(row.string("invocation_id"), RecoveryQueueLane.valueOf(row.string("lane"))))
             }
-            SerialSagaRetirement(plan, receipt, digest, snapshot)
+            val proof = SerialSagaRetirement(plan, receipt, digest, snapshot)
+            execute("SET CONSTRAINTS ALL IMMEDIATE")
+            // Releasing pending reservations is the only permitted change after export.
+            val retired = if (capacity == null) snapshot else fetchAll("""
+                SELECT jsonb_set(CAST(CAST(:body AS text) AS jsonb), '{pending}', '[]'::jsonb)::text AS expected
+            """.trimIndent(), mapOf("body" to snapshot)).single().string("expected")
+            check(readRetirement(plan) == proof && pinnedRetention(plan) == reservation.retentionEnabled &&
+                serialSagaPoolMatches(plan.scope, plan.capacityPool) == true && snapshot(plan, parts) == retired) {
+                "Serial Saga retirement changed after export"
+            }
+            proof
         }
     }
 

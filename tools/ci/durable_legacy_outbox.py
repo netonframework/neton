@@ -11,6 +11,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
+from unittest.mock import patch
 
 from durable_dc03 import ROOT, database, expect, request, start, stop
 from durable_outbox_copy import wait_for
@@ -185,8 +186,28 @@ def run(binary):
         early.kill()
         early.wait(timeout=5)
 
+        sql("""
+            CREATE FUNCTION damage_import() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                IF TG_WHEN='BEFORE' THEN RETURN NULL; END IF;
+                UPDATE public.nd_outbox SET payload='wrong' WHERE operation_id=NEW.operation_id;
+                RETURN NEW;
+            END $$;
+        """)
+        for mode, timing in (("TRIGGER damage BEFORE", ""), ("CONSTRAINT TRIGGER damage AFTER",
+                                                              "DEFERRABLE INITIALLY DEFERRED")):
+            sql(f"CREATE {mode} INSERT ON nd_outbox {timing} FOR EACH ROW EXECUTE FUNCTION damage_import();")
+            rejects("SELECT nd_legacy_outbox.activate(:'p',:'d');", "legacy activation evidence mismatch", p=PLAN, d=digest)
+            expect(sql("SELECT phase,activation_receipt IS NULL FROM nd_legacy_outbox.plan;"), "VERIFIED|t")
+            expect(sql("SELECT generation,writable FROM nd_outbox_writer;"), "1|f")
+            expect(sql("SELECT (SELECT count(*) FROM nd_submission),count(*) FROM nd_outbox;"), "0|0")
+            sql("DROP TRIGGER damage ON nd_outbox;")
         receipt = sql("SELECT nd_legacy_outbox.activate(:'p',:'d');", p=PLAN, d=digest)
         expect(receipt != interrupted_receipt, True)
+        rejects("UPDATE nd_legacy_outbox.plan SET phase='VERIFIED',activation_receipt=NULL;", "history is immutable")
+        rejects("INSERT INTO nd_legacy_outbox.entry SELECT plan_id,'extra',listener,snapshot,NULL "
+                "FROM nd_legacy_outbox.entry LIMIT 1;", "history is immutable")
+        rejects("TRUNCATE nd_legacy_outbox.plan CASCADE;", "history is immutable")
         expect(sql("SELECT nd_legacy_outbox.activate(:'p',:'d');", p=PLAN, d=digest), receipt)
         rejects("SELECT nd_legacy_outbox.activate(:'p','bad');", "verify the legacy Outbox first", p=PLAN)
         expect(sql("SELECT generation,writable FROM nd_outbox_writer;"), "2|t")
@@ -219,6 +240,45 @@ def run(binary):
                        "deadline": deadline, "retentionDeadline": retention}), token), (200, IID.encode()))
         expect(sql("SELECT count(*) FROM nd_outbox;"), "1")
         expect(sql("SELECT count(*) FROM nd_legacy_outbox.source_event;"), "4")
+
+        def publisher(proof=receipt, generation=2):
+            with patch.dict(os.environ, DC03_LEGACY_PLAN=PLAN, DC03_LEGACY_MANIFEST=digest,
+                            DC03_LEGACY_RECEIPT=proof):
+                return start(stack, binary, "outbox", source, token, outbox_binding=("outbox-fixture", generation))
+
+        def publish(port, event_id, payload="7", route="legacy"):
+            return request(port, "/outbox/" + route, json.dumps(dict(key=event_id, payload=payload,
+                           deadline=deadline, retentionDeadline=retention)), token)
+
+        for _, port in (publisher(interrupted_receipt), publisher(generation=1)):
+            expect(publish(port, "invoice/49", route="legacy-find"), (200, b"UNKNOWN"))
+            expect(publish(port, "invoice/53"), (503, b"UNKNOWN"))
+        proc, live = publisher()
+        expect(publish(live, "invoice/49"), (200, IID.encode()))
+        expect(publish(live, "invoice/49", route="legacy-find"), (200, IID.encode()))
+        expect(publish(live, "invoice/49", "8"), (409, b"CONFLICT"))
+        for old in ("invoice/50", "invoice/51", "invoice/52"):
+            expect(publish(live, old, route="legacy-find"), (200, b"UNKNOWN"))
+            expect(publish(live, old), (503, b"UNKNOWN"))
+        expect(publish(live, "invoice/53", route="legacy-rollback"), (409, b"ROLLED_BACK"))
+        expect(sql("SELECT count(*) FROM outbox_fixture_business;"), "0")
+        expect(publish(live, "invoice/53", route="legacy-find"), (200, b"NOT_FOUND"))
+        _, peer = publisher()
+        with ThreadPoolExecutor(2) as pool:
+            first, second = pool.map(lambda p: publish(p, "invoice/53"), (live, peer))
+        expect(first[0], 200)
+        expect(second, first)
+        stop(proc)
+        _, restarted = publisher()
+        expect(publish(restarted, "invoice/53", route="legacy-find"), first)
+        expect(publish(restarted, "invoice/53", "9"), (409, b"CONFLICT"))
+        expect(publish(restarted, "invoice/53"), first)
+        wait_for(lambda: receiver_sql("SELECT balance,applies FROM ledger;"), lambda x: x == "14|2",
+                 "one additional bridge effect")
+        expect(sql("SELECT count(*) FROM nd_outbox;"), "2")
+        expect(sql("SELECT count(*) FROM nd_legacy_outbox.source_event;"), "4")
+        expect(sql("SELECT count(*) FROM nd_submission WHERE submission_key LIKE 'event-v1:%';"), "1")
+        print("DC-13 bridge PASS: original and quarantined identities preserved; rollback, restart, one new effect")
     print("DC-13 PASS: DC-27 copy/activation interruption, same-plan recovery, stale worker fenced, one HTTP effect")
 
 

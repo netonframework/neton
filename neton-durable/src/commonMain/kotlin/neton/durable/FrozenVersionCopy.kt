@@ -22,6 +22,7 @@ internal data class FrozenVersionCopyBinding(
     val input: FrozenVersionCopyInput,
     val source: FrozenVersionEntry,
     val target: MigrationPayloadBinding,
+    val uploadToken: String,
 )
 
 /**
@@ -38,7 +39,7 @@ internal interface FrozenVersionCopyBatches {
         batch: MigrationBatch, input: FrozenVersionCopyInput): MigrationBatchReceipt?
 
     /**
-     * Revalidate controller, phase, checkpoint and staged target under the ordinary batch gate. Commit
+     * Revalidate controller, phase and checkpoint, then stage the verified upload under the batch gate. Commit
      * the frozen binding, pending target owner, mappings and receipt in the same transaction; equivalent
      * replay returns the original binding, never the supplied attempt. [apply] may only use local SQL.
      */
@@ -138,10 +139,9 @@ internal class FrozenVersionCopy(
         val stored = withTimeoutOrNull(IO_TIMEOUT_MS) { readTarget(upload.key, size) }
             ?: throw MigrationPayloadCopyRejected("Frozen copy target verification timed out")
         if (!verified(stored, size, entry.digest)) throw MigrationPayloadCopyRejected("Frozen copy target bytes did not verify")
-        if (!target.stage(upload, entry.digest)) throw MigrationPayloadCopyRejected("Frozen copy target staging unavailable")
-
         val binding = MigrationPayloadBinding(input.slot, scope.targetTenant, upload.key, entry.digest, input.sizeBytes)
-        return batches.commit(authority, scope, logicalBatch, FrozenVersionCopyBinding(input, entry, binding), snapshot, apply)
+        return batches.commit(authority, scope, logicalBatch, FrozenVersionCopyBinding(input, entry, binding, upload.token),
+            snapshot, apply)
     }
 
     private fun verified(bytes: ByteArray, size: Int, digest: String): Boolean = bytes.size == size && sha256(bytes) == digest

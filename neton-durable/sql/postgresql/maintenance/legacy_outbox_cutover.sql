@@ -69,6 +69,20 @@ BEGIN
 END $$;
 CREATE TRIGGER legacy_entry_immutable BEFORE UPDATE OR DELETE OR TRUNCATE
     ON nd_legacy_outbox.entry FOR EACH STATEMENT EXECUTE FUNCTION nd_legacy_outbox.protect_entry();
+CREATE TRIGGER legacy_plan_sealed BEFORE UPDATE OR DELETE ON nd_legacy_outbox.plan
+    FOR EACH ROW WHEN (OLD.phase = 'ACTIVATED') EXECUTE FUNCTION nd_legacy_outbox.protect_entry();
+CREATE TRIGGER legacy_plan_retained BEFORE TRUNCATE ON nd_legacy_outbox.plan
+    FOR EACH STATEMENT EXECUTE FUNCTION nd_legacy_outbox.protect_entry();
+
+CREATE FUNCTION nd_legacy_outbox.check_copy_phase() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+BEGIN
+    IF NOT EXISTS (SELECT FROM nd_legacy_outbox.plan WHERE id=NEW.plan_id AND phase='FROZEN' FOR SHARE)
+    THEN RAISE EXCEPTION 'legacy Outbox migration history is immutable'; END IF;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER legacy_entry_append BEFORE INSERT ON nd_legacy_outbox.entry
+    FOR EACH ROW EXECUTE FUNCTION nd_legacy_outbox.check_copy_phase();
 
 CREATE FUNCTION nd_legacy_outbox.protect_source() RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
@@ -154,6 +168,7 @@ BEGIN
         WHEN (s.listener=p.listener AND s.tenant=p.tenant AND s.event_type=p.event_type
               AND s.schema_version=p.schema_version AND s.message_id IS NOT NULL AND s.invocation_id IS NOT NULL
               AND octet_length(s.submission_key) BETWEEN 1 AND 128 AND btrim(s.submission_key) <> ''
+              AND s.submission_key NOT LIKE 'event-v1:%'
               AND octet_length(s.payload) <= 16384 AND s.ready_at BETWEEN 1 AND s.accept_until
               AND s.accept_until <= s.execute_until AND s.execute_until <= s.retention_until
               AND s.retention_until <= 253402300799 AND s.execute_until <= s.dedupe_until) IS NOT TRUE
@@ -187,6 +202,15 @@ BEGIN
     UPDATE nd_legacy_outbox.plan SET phase='VERIFIED' WHERE id=plan_key;
 END $$;
 
+CREATE FUNCTION nd_legacy_outbox.event_digest(p nd_legacy_outbox.plan, s nd_legacy_outbox.source_event)
+RETURNS text LANGUAGE sql SET search_path = pg_catalog, pg_temp AS $$
+    SELECT 'v1:sha256:' || encode(sha256(convert_to('[' || array_to_string(ARRAY[
+        '"neton-outbox-v1"','"EVENT"','"NONE"',to_json(p.destination)::text,to_json(p.target)::text,
+        p.subscription_version::text,to_json(p.event_type)::text,p.schema_version::text,
+        to_json(s.payload)::text,s.accept_until::text,s.execute_until::text,s.retention_until::text
+    ], ',') || ']','UTF8')),'hex')
+$$;
+
 CREATE FUNCTION nd_legacy_outbox.activate(plan_key uuid, expected text) RETURNS uuid
 LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
@@ -197,7 +221,8 @@ BEGIN
         RAISE EXCEPTION 'legacy cutover requires READ COMMITTED';
     END IF;
     SELECT * INTO STRICT p FROM nd_legacy_outbox.plan WHERE id=plan_key FOR UPDATE NOWAIT;
-    IF p.phase = 'ACTIVATED' AND p.manifest = expected THEN RETURN p.activation_receipt; END IF;
+    IF p.phase = 'ACTIVATED' AND p.manifest = expected AND nd_legacy_outbox.manifest(plan_key)=expected
+        THEN RETURN p.activation_receipt; END IF;
     IF p.phase <> 'VERIFIED' THEN RAISE EXCEPTION 'verify the legacy Outbox first'; END IF;
     PERFORM nd_legacy_outbox.verify(plan_key, expected);
     PERFORM FROM public.nd_outbox_writer WHERE singleton AND resource_id=p.resource AND generation=p.epoch
@@ -211,11 +236,7 @@ BEGIN
     WITH imported AS (
         INSERT INTO public.nd_submission(namespace,tenant,caller_scope,submission_key,operation_id,request_digest,retention_until)
         SELECT p.namespace,p.tenant,p.listener,s.submission_key,s.invocation_id,
-            'v1:sha256:' || encode(sha256(convert_to('[' || array_to_string(ARRAY[
-                '"neton-outbox-v1"','"EVENT"','"NONE"',to_json(p.destination)::text,to_json(p.target)::text,
-                p.subscription_version::text,to_json(p.event_type)::text,p.schema_version::text,
-                to_json(s.payload)::text,s.accept_until::text,s.execute_until::text,s.retention_until::text
-            ], ',') || ']','UTF8')),'hex'),s.retention_until
+            nd_legacy_outbox.event_digest(p,s),s.retention_until
         FROM nd_legacy_outbox.entry e CROSS JOIN LATERAL jsonb_populate_record(NULL::nd_legacy_outbox.source_event,e.snapshot) s
         WHERE e.plan_id=p.id AND e.quarantine IS NULL
         RETURNING operation_id
@@ -231,6 +252,35 @@ BEGIN
     receipt := gen_random_uuid();
     UPDATE nd_legacy_outbox.plan SET phase='ACTIVATED',activation_receipt=receipt WHERE id=plan_key;
     UPDATE public.nd_outbox_writer SET writable=true,generation=p.epoch+1 WHERE singleton;
+    -- A suppressed INSERT or a deferred rewrite must roll back the opening of the writer too.
+    SET CONSTRAINTS ALL IMMEDIATE;
+    IF NOT EXISTS (SELECT FROM nd_legacy_outbox.plan WHERE id=plan_key AND phase='ACTIVATED'
+                   AND activation_receipt=receipt AND manifest=expected)
+        OR nd_legacy_outbox.manifest(plan_key) IS DISTINCT FROM expected
+        OR NOT EXISTS (SELECT FROM public.nd_outbox_writer WHERE singleton AND writable AND drain_deadline IS NULL
+                       AND generation=p.epoch+1 AND resource_id=p.resource)
+        OR (SELECT count(*) FROM public.nd_submission) <> (SELECT count(*) FROM public.nd_outbox)
+        OR (SELECT count(*) FROM public.nd_submission) <>
+           (SELECT count(*) FROM nd_legacy_outbox.entry WHERE plan_id=p.id AND quarantine IS NULL)
+        OR EXISTS (
+            SELECT FROM nd_legacy_outbox.entry e
+            CROSS JOIN LATERAL jsonb_populate_record(NULL::nd_legacy_outbox.source_event,e.snapshot) s
+            LEFT JOIN public.nd_submission k ON k.operation_id=s.invocation_id
+            LEFT JOIN public.nd_outbox o ON o.operation_id=k.operation_id
+            WHERE e.plan_id=p.id AND e.quarantine IS NULL AND (
+                k.namespace=p.namespace AND k.tenant=p.tenant AND k.caller_scope=p.listener
+                AND k.submission_key=s.submission_key AND k.request_digest=nd_legacy_outbox.event_digest(p,s)
+                AND k.retention_until=s.retention_until AND NOT k.details_compacted
+                AND o.namespace=p.namespace AND o.tenant=p.tenant AND o.caller_scope=p.listener
+                AND o.message_id=s.message_id AND o.destination=p.destination AND o.target_id=p.target
+                AND o.subscription_version=p.subscription_version AND o.operation_type=p.event_type
+                AND o.schema_version=p.schema_version AND o.kind='EVENT' AND o.reply_mode='NONE'
+                AND o.payload=s.payload AND o.attempts=0 AND o.delivery_state='READY'
+                AND o.next_attempt_at=to_timestamp(s.ready_at) AND o.accept_until=s.accept_until
+                AND o.execute_until=s.execute_until AND o.accept_until>extract(epoch FROM clock_timestamp())
+            ) IS NOT TRUE
+        )
+    THEN RAISE EXCEPTION 'legacy activation evidence mismatch'; END IF;
     RETURN receipt;
 END $$;
 

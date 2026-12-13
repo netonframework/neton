@@ -311,6 +311,7 @@ class ResultPoolMigration private constructor(
         val receipt = (if (activationGroup == null) batches.activation(cutover, version, cutover.sourceSnapshotDigest)
             else batches.activation(cutover, version, cutover.sourceSnapshotDigest, activationGroup)) ?: return null
         db.requireBound(plan, standby = true, opened = true, activationGroup = activationGroup)
+        db.requireLivePool(plan.snapshot.offer.move)
         return receipt
     }
 
@@ -398,8 +399,30 @@ class ResultPoolMigration private constructor(
 
     private suspend fun DbContext.scopeSnapshots(offer: ResultPoolOffer) = offer.move.scopes.map { scope ->
         val digest = InboxSnapshot.manifest(this, offer.move.inbox(scope))
-        val count = fetchAll("SELECT count(*) AS n FROM nd_async_inbox WHERE $inboxWhere", scope.params()).single().long("n")
-        ResultPoolScopeSnapshot(scope, count, digest)
+        val capacity = fetchAll("""
+            SELECT capacity.*, (SELECT count(*) FROM nd_async_inbox WHERE $inboxWhere) AS n
+            FROM (${resultScopeCapacity(pooled = true)}) capacity
+        """.trimIndent(), scope.params()).single()
+        if (!capacity.boolean("fits") || !capacity.boolean("all_bound")) throw MigrationBatchConflict()
+        ResultPoolScopeSnapshot(scope, capacity.long("n"), digest)
+    }
+
+    // After opening, receipts may settle or be replaced. Compare live obligations and
+    // charges at one MVCC snapshot, not against the historical list in the offer.
+    private suspend fun DbContext.requireLivePool(move: ResultPoolMove) {
+        if (enrolled(move) != move.scopes || fetchAll("""
+            WITH required AS (
+                SELECT receipt_id FROM nd_result_pool_move_required_charge WHERE resource_id=:resource
+            ), charged AS (
+                SELECT receipt_id FROM nd_async_result_pool_charge WHERE pool_id=:pool
+            )
+            SELECT 1 FROM nd_async_result_pool
+            WHERE pool_id=:pool AND outstanding_limit=:bound
+              AND (SELECT count(*) FROM charged)<=:bound
+              AND NOT EXISTS (SELECT FROM required r FULL JOIN charged c USING (receipt_id)
+                              WHERE r.receipt_id IS NULL OR c.receipt_id IS NULL)
+        """.trimIndent(), key + pool(move) + ("bound" to move.outstandingLimit)).isEmpty())
+            throw MigrationBatchConflict()
     }
 
     private suspend fun DbContext.requiredCharges(): List<String> = fetchAll("""
@@ -503,12 +526,17 @@ class ResultPoolMigration private constructor(
                 ('nd_inbox_cutover','nd_guard_result_pool_move_fence_bulk','nd_guard_result_pool_move_bulk',34),
                 ('nd_migration_control','nd_guard_result_pool_move_phase','nd_guard_result_pool_move_phase',19)
             ) AS required(rel,guard,fn,mask)
-            WHERE current_setting('session_replication_role')='replica' OR NOT EXISTS (
+            WHERE current_setting('session_replication_role')='replica' OR NOT ($resultReservationFence) OR NOT EXISTS (
                 SELECT FROM pg_catalog.pg_trigger t
                 WHERE t.tgrelid=to_regclass('public.' || required.rel)
                   AND t.tgname=required.guard AND t.tgtype=required.mask
                   AND t.tgfoid=to_regprocedure('public.' || required.fn || '()')
                   AND t.tgenabled IN ('O','A') AND NOT t.tgisinternal
+                  AND (t.tgqual IS NOT NULL) = (required.guard IN
+                      ('nd_release_confirmed_async_result_pool_charge','nd_require_result_pool_activation'))
+                  AND (required.guard<>'nd_release_confirmed_async_result_pool_charge' OR ($resultReleaseColumn))
+                  AND (required.guard NOT IN ('nd_result_pool_no_committed_work','nd_require_result_pool_activation')
+                       OR (t.tgdeferrable AND t.tginitdeferred))
             ) LIMIT 1
         """.trimIndent()).isNotEmpty()) throw MigrationBatchConflict()
     }

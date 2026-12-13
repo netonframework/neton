@@ -114,6 +114,8 @@ internal suspend fun DbContext.serialSagaPoolMatches(
 /** The shared lock orders evidence commit against the exclusive retirement snapshot. */
 internal suspend fun DbContext.serialSagaResultAdmission(scope: SagaStartScope, writerEpoch: Long,
     runtime: SerialSagaCapacityDb): SerialSagaResultAdmission {
+    // Bound authority and pool reads too: they already hold the shared retirement fence.
+    limitSerialSagaWaits(500, 2000)
     val installed = try { serialSagaScopeLock(scope, exclusive = false, tryShared = true) }
     catch (_: SerialSagaMaintenanceBusy) { return SerialSagaResultAdmission.FENCED }
     val cutover = if (installed) serialSagaCutover(scope) else null

@@ -1719,6 +1719,15 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 with _hold_fixture_lock(coordinator, "SELECT pg_backend_pid() FROM ns_serial_saga FOR UPDATE;", "saga checkpoint"):
                     expect(call("result", capture_wire), (503, b"RETRY_AUTHORITY"))
                 if late_drain == "evidence-first":
+                    # Pool lookup follows the shared scope lock but precedes checkpoint settlement.
+                    with _hold_fixture_lock(coordinator, """
+                        LOCK TABLE ns_serial_saga_scope_capacity IN ACCESS EXCLUSIVE MODE;
+                        SELECT pg_backend_pid();
+                    """, "serial saga authority lookup"):
+                        expect(call("result", capture_wire), (503, b"RETRY_AUTHORITY"))
+                        with _hold_fixture_lock(coordinator, fence.replace("_lock_shared", "_lock"),
+                                                "serial saga released evidence fence"):
+                            expect(coordinator(state), before)
                     snapshot = """
                         SELECT row_to_json(s),row_to_json(i) FROM ns_serial_saga s
                         JOIN ns_serial_saga_intent i ON s.current_invocation=i.invocation_id;
@@ -1803,6 +1812,29 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 expect(coordinator("SELECT phase,receipt_id IS NULL FROM ns_serial_saga_cutover;"), "DRAINING|t")
                 expect(coordinator(pending), source_pending)
                 coordinator("INSERT INTO fixture_start_effect SELECT saga_id,7 FROM ns_saga_start;")
+                # A sequence survives rollback, distinguishing the late write from an earlier failure.
+                coordinator("""CREATE SEQUENCE retirement_write_seen;
+                    CREATE FUNCTION late_retirement_effect() RETURNS trigger LANGUAGE plpgsql AS $$
+                    BEGIN
+                        UPDATE fixture_start_effect SET amount=amount+1;
+                        IF FOUND THEN PERFORM nextval('retirement_write_seen'); END IF;
+                        RETURN NEW;
+                    END $$;
+                    CREATE CONSTRAINT TRIGGER late_retirement_effect AFTER UPDATE ON ns_serial_saga_cutover
+                    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+                    WHEN (NEW.phase='RETIRED') EXECUTE FUNCTION late_retirement_effect();""")
+                expect(call("move-freeze", plan, operator)[0], 500)
+                expect(coordinator("SELECT is_called FROM retirement_write_seen;"), "t")
+                kill(proc)
+                coordinator("""DROP TRIGGER late_retirement_effect ON ns_serial_saga_cutover;
+                    DROP FUNCTION late_retirement_effect();""")
+                proc, port = boot()
+                expect(coordinator("""SELECT phase,receipt_id IS NULL,digest IS NULL,snapshot IS NULL,
+                    (SELECT bool_and(amount=7) FROM fixture_start_effect) FROM ns_serial_saga_cutover;"""),
+                       "DRAINING|t|t|t|t")
+                expect(coordinator(pending), source_pending)
+                expect(call("tick"), (200, b"IDLE"))
+                expect(target("SELECT phase FROM ns_serial_saga_cutover;"), "STANDBY")
             expect(call("move-freeze", plan, operator)[0], 200)
             print("DC-49 serial Saga maintenance PASS: busy scope returns without changing phase; original plan retries")
             expect(coordinator(pending), "")
