@@ -161,6 +161,33 @@ Missing bindings block transfer to V024 and cannot be recreated from timestamps.
 Legacy scopes without business tables can still read historical command audits
 on the original schema.
 
+For an offline upgrade, stop writers and workers, verify the authoritative
+database independently, install V023 and V024, then run from this module:
+
+```sh
+psql -X -v ON_ERROR_STOP=1 --single-transaction -d "$DATABASE" -f /private/requests.sql -f sql/postgresql/maintenance/reconcile_serial_cancellations.sql
+```
+
+Use this input format, placing up to 4096 trusted original requests as
+tab-separated PostgreSQL COPY rows before the terminator:
+
+```sql
+CREATE TEMP TABLE cancel_requests (
+    saga_id uuid PRIMARY KEY, receipt_id uuid UNIQUE NOT NULL,
+    actor text NOT NULL, command_id text NOT NULL, command_scope text NOT NULL,
+    expected_version integer NOT NULL, reason text NOT NULL
+) ON COMMIT DROP;
+COPY cancel_requests FROM STDIN;
+\.
+```
+
+Supply the original command scope name, not its hash. Protect the input and
+logs as sensitive data. A mismatch rejects the entire batch. Exact replay is
+safe; the script never replaces an existing binding or authorizes a restored
+database. Keep writers stopped until all batches and audit checks succeed.
+V024 restore quarantine rejects inconsistent checkpoint/receipt pairs before
+committing the restored image.
+
 For same-database business effects, pass the same sorted `businessTables`
 list to `SerialSagaRuntime`, `SerialSagaAuthorityRead`, both
 `SerialSagaMigration` instances and the plan. Configure identifiers locally,

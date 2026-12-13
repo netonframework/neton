@@ -60,6 +60,79 @@ def verify_startup(binary):
     print("Serial Saga startup PASS: required intent uniqueness, migrated and core-only coordinators")
 
 
+def reconcile_cancel(uri, sql, command, rid, query):
+    script = ROOT / "neton-saga/sql/postgresql/maintenance/reconcile_serial_cancellations.sql"
+    row = [command["sagaId"], rid, "operator", command["commandId"], "checkout",
+           str(command["expectedVersion"]), command["reason"]]
+
+    def apply(rows, failure=None):
+        source = """CREATE TEMP TABLE cancel_requests(saga_id uuid PRIMARY KEY, receipt_id uuid UNIQUE NOT NULL,
+            actor text NOT NULL, command_id text NOT NULL, command_scope text NOT NULL,
+            expected_version integer NOT NULL, reason text NOT NULL) ON COMMIT DROP;
+            COPY cancel_requests FROM STDIN;
+"""
+        source += "".join("\t".join(values) + "\n" for values in rows) + "\\.\n"
+        result = subprocess.run(["psql", "-Xq", "-v", "ON_ERROR_STOP=1", "--single-transaction",
+                                 "-d", uri, "-f", "-", "-f", script], input=source, text=True, capture_output=True)
+        if failure:
+            assert result.returncode and failure in result.stderr, result.stderr
+        else:
+            assert not result.returncode, result.stderr
+
+    for index in range(2, len(row)):
+        wrong = row.copy()
+        wrong[index] += "1"
+        apply([wrong], "Unverified cancellation")
+    apply([row, [secrets.token_hex(16), secrets.token_hex(16), *row[2:]]], "Unverified cancellation")
+    sql("""
+        CREATE FUNCTION drift_cancel() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            UPDATE ns_serial_saga SET revision=revision+1 WHERE saga_id=NEW.saga_id;
+            RETURN NULL;
+        END $$;
+        CREATE CONSTRAINT TRIGGER drift_cancel AFTER UPDATE OF cancel_binding ON ns_serial_saga
+            DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION drift_cancel();
+    """)
+    apply([row], "Unexpected cancellation")
+    sql("DROP TRIGGER drift_cancel ON ns_serial_saga; DROP FUNCTION drift_cancel();")
+    expect(sql(query), "")
+    apply([row])
+    binding = sql(query)
+    apply([row])
+    expect(sql(query), binding)
+    return binding
+
+
+def restore_cancel(stack, uri, query, binding):
+    replica_uri, sql = stack.enter_context(database("coordinator"))
+    work = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+    dump, script = work / "cancel.dump", work / "cancel.sql"
+    subprocess.run(["pg_dump", "--format=custom", "--file", dump, uri], check=True)
+    subprocess.run(["pg_restore", "--clean", "--if-exists", "--no-owner", "--no-privileges",
+                    "--file", script, dump], check=True)
+    scripts = ROOT / "neton-saga/sql/postgresql/backup"
+    name = sql("SELECT current_database();")
+    for damage in (None, "UPDATE public.ns_serial_saga SET cancel_binding=NULL",
+                   "UPDATE public.ns_serial_saga SET stop_reason=NULL,cancel_binding=NULL",
+                   "UPDATE public.ns_serial_saga SET cancel_binding=jsonb_set(cancel_binding,'{proof}',to_jsonb(repeat('0',64)))",
+                   "UPDATE public.nd_management_audit SET decided_at='infinity'",
+                   "DELETE FROM public.nd_management_audit", "DELETE FROM public.ns_serial_saga_command_scope"):
+        result = subprocess.run(["psql", "-Xq", "-v", "ON_ERROR_STOP=1", "--single-transaction", "-d", replica_uri,
+                                 "-v", f"restored_database={name}", "-v", f"restored_epoch={3 if damage else 2}",
+                                 "-f", scripts / "prepare_serial_saga_restore.sql", "-f", script,
+                                 "-c", damage or "SELECT 1", "-f", scripts / "quarantine_restored_serial_saga.sql"],
+                                capture_output=True, text=True)
+        if damage:
+            assert result.returncode and "cancellation" in result.stderr, result.stderr
+        else:
+            assert not result.returncode, result.stderr
+        expect(sql("SELECT restore_epoch FROM ns_serial_saga_restore_quarantine;"), "2")
+        expect(sql(query), binding)
+        expect(sql("SELECT count(*) FROM nd_management_audit WHERE outcome='APPLIED';"), "1")
+        verify_restore_seals(sql)
+    return replica_uri
+
+
 def verify_restore_seals(sql):
     sql("""
         DO $$
@@ -151,7 +224,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
         terminal_wait=False, next_hop=False, prepare_successor=None, worker_fencing=False, enlisted_start=False,
         business_start=False, transition_integrity=False, retry_integrity=False, dynamic_commands=False,
         late_after_stop=False, late_reconciliation=False, recovery_race=None, cancellation_drift=None,
-        linked_business=False):
+        linked_business=False, legacy_cancel=False):
     assert not linked_business or business_start
     assert cancellation_drift in (None, "deferred", "suppressed")
     assert not cancellation_drift or interruption == "CANCELLED"
@@ -196,7 +269,8 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             if cancel_migration:
                 binding_sql = (ROOT / "neton-saga/sql/postgresql/V024__serial_saga_cancel_binding.sql").read_text()
                 target(binding_sql)
-                coordinator(binding_sql)
+                if not legacy_cancel:
+                    coordinator(binding_sql)
             if business_start:
                 tables_in_plan = ["fixture_start_effect"]
                 effect_schema = """CREATE TABLE fixture_start_effect(
@@ -2267,6 +2341,9 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 expect(decision["decision"], "APPLIED")
                 rid = decision["receiptId"]
                 binding_query = "SELECT cancel_binding FROM ns_serial_saga WHERE stop_reason='CANCELLED';"
+                if legacy_cancel:
+                    coordinator(binding_sql)
+                    reconcile_cancel(uri, coordinator, json.loads(cancel), rid, binding_query)
                 binding = coordinator(binding_query)
                 expect(json.loads(binding)["receiptId"], rid)
                 expect("customer cancelled" in binding, False)
@@ -2276,8 +2353,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 target("ALTER TABLE ns_serial_saga RENAME COLUMN absent_binding TO cancel_binding;")
                 coordinator("UPDATE ns_serial_saga SET cancel_binding=NULL WHERE stop_reason='CANCELLED';")
                 expect(call("move-freeze", plan, operator), (503, b"UNKNOWN"))
-                coordinator("UPDATE ns_serial_saga SET cancel_binding=:'saved'::jsonb WHERE stop_reason='CANCELLED';",
-                            saved=binding)
+                expect(reconcile_cancel(uri, coordinator, json.loads(cancel), rid, binding_query), binding)
                 retired = call("move-freeze", plan, operator)
                 expect(retired[0], 200)
                 expect(call("cancel", cancel, operator), (409, b"FENCED"))
@@ -2338,7 +2414,12 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 verify_cancel()
                 expect(traffic[("/serial/dispatch", "refund")], 1)
                 expect(payment("SELECT count(*) FROM serial_fixture_effect WHERE operation='refund';"), "1")
-                print("Serial Saga cancel migration PASS: bound receipt, both business-fenced audits, one refund")
+                restored_uri = restore_cancel(stack, target_uri, binding_query, binding)
+                worker, replica = boot(restored_uri, target_endpoint, auto=True)
+                expect(request(replica, "/serial/cancel", cancel, operator), (409, b"FENCED"))
+                stop(worker)
+                expect(traffic[("/serial/dispatch", "refund")], 1)
+                print(f"Serial Saga cancel migration PASS: legacy={legacy_cancel}, bound receipt, audits, restore, one refund")
                 return
             if not members and not late_drain and not settlement_lock:
                 # Upgrade a V020 standby using only its durable plan, without a live process choosing the pool.
@@ -4449,6 +4530,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
     if args.cancel_migration_only:
+        run(binary, automatic=True, migrate=True, business_start=True, linked_business=True, legacy_cancel=True)
         run(binary, automatic=True, migrate=True, business_start=True, linked_business=True)
         raise SystemExit(0)
     if args.startup_only:
@@ -4515,6 +4597,7 @@ if __name__ == "__main__":
     run(binary, takeover=True)
     run(binary, automatic=True)
     run(binary, automatic=True, migrate=True, business_start=True, linked_business=True)
+    run(binary, automatic=True, migrate=True, business_start=True, linked_business=True, legacy_cancel=True)
     run(binary, claim_expiry=True)
     for fault in ("deferred", "suppressed"):
         run(binary, interruption="CANCELLED", cancellation_drift=fault)

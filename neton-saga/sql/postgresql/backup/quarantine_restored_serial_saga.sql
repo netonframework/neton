@@ -53,6 +53,41 @@ DECLARE
         'ns_serial_saga_cutover','ns_serial_saga_command_scope','ns_serial_saga_recovery_evidence',
         'nd_management_command','nd_management_audit','ns_serial_saga_restore_quarantine'];
 BEGIN
+    -- V024 requires a one-to-one match, including applied receipts whose checkpoint is gone.
+    IF EXISTS (
+        SELECT FROM pg_catalog.pg_attribute WHERE attrelid='public.ns_serial_saga'::regclass
+          AND attname='cancel_binding' AND NOT attisdropped
+    ) THEN
+        BEGIN
+            IF EXISTS (
+                WITH stopped AS (
+                    SELECT saga_id,stop_reason,revision,cancel_binding FROM public.ns_serial_saga
+                    WHERE stop_reason='CANCELLED' OR cancel_binding IS NOT NULL
+                ), applied AS (
+                    SELECT c.*,m.namespace,m.tenant,m.caller_scope
+                    FROM public.nd_management_command c
+                    JOIN public.ns_serial_saga_command_scope m ON m.command_scope=c.scope
+                    WHERE m.command_kind='CANCEL' AND c.outcome='APPLIED'
+                )
+                SELECT FROM stopped s FULL JOIN applied c ON s.cancel_binding->>'receiptId'=c.receipt_id::text
+                LEFT JOIN public.ns_saga_start b ON b.saga_id=s.saga_id
+                    AND (b.namespace,b.tenant,b.caller_scope)=(c.namespace,c.tenant,c.caller_scope)
+                LEFT JOIN public.nd_management_audit a ON a.receipt_id=c.receipt_id AND a.outcome=c.outcome
+                WHERE b.saga_id IS NULL OR a.receipt_id IS NULL OR NOT isfinite(a.decided_at)
+                   OR EXISTS (SELECT FROM public.ns_serial_saga_recovery_evidence e WHERE e.receipt_id=c.receipt_id)
+                   OR s.stop_reason IS DISTINCT FROM 'CANCELLED' OR s.revision<=0
+                   -- Keep the proof identical to SERIAL_CANCEL_BINDING.
+                   OR s.cancel_binding IS DISTINCT FROM jsonb_build_object(
+                       'receiptId',c.receipt_id,'proof',encode(sha256(convert_to(
+                           jsonb_build_array('serial-cancel-v1',s.saga_id,c.scope,c.actor,c.command_id,
+                                             c.digest,c.receipt_id)::text,'UTF8')),'hex'))
+            ) THEN
+                RAISE EXCEPTION 'Serial Saga restore cancellation evidence missing or inconsistent';
+            END IF;
+        EXCEPTION WHEN undefined_table OR undefined_column THEN
+            RAISE EXCEPTION 'Serial Saga restore cancellation evidence schema incomplete: %', SQLERRM;
+        END;
+    END IF;
     -- V013 backups predate retention and capacity. Never silently accept part of V015.
     IF to_regclass('public.ns_serial_saga_retention') IS NOT NULL THEN
         sealed_tables := array_append(sealed_tables, 'ns_serial_saga_retention');
