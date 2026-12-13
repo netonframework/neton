@@ -233,9 +233,10 @@ def routed_timer_bridge(stack, entry, env, origin, destination):
 
     def check_commands(*, available, standby=False):
         for command, receipt in commands:
-            for replay in (False, True):
+            key = dict(actor=command["actor"], commandId=command["commandId"])
+            for query in (dict(key, replay=False), dict(command, replay=False), dict(command, replay=True)):
                 before = len(observations)
-                payload = json.dumps(dict(command, replay=replay))
+                payload = json.dumps(query)
                 status, raw = request(port, "/timer-routed/command", payload, token)
                 if not standby:
                     expect(len(observations) - before, 1)
@@ -325,17 +326,19 @@ def prepare_with_host_limits(origin, step):
         origin("ALTER DATABASE :\"DBNAME\" RESET lock_timeout; ALTER DATABASE :\"DBNAME\" RESET statement_timeout;")
 
 
-def reject_drift(sql, step, stage, event, body, table="nd_timer_cutover"):
+def reject_drift(sql, step, stage, event, body, table="nd_timer_cutover", *, deferred=False):
     def state():
         return tuple(sql(f"SELECT to_jsonb(t) FROM {name} t ORDER BY 1;")
                      for name in ("nd_timer_owner", "nd_timer", "nd_timer_cutover",
                                   "nd_management_command", "nd_management_audit"))
 
     original = state()
+    kind = "CONSTRAINT TRIGGER" if deferred else "TRIGGER"
+    timing = "DEFERRABLE INITIALLY DEFERRED" if deferred else ""
     sql(f"""
         CREATE FUNCTION drift_timer() RETURNS trigger LANGUAGE plpgsql AS $$
         BEGIN {body}; RETURN NEW; END $$;
-        CREATE TRIGGER drift_timer {event} ON {table} FOR EACH ROW EXECUTE FUNCTION drift_timer();
+        CREATE {kind} drift_timer {event} ON {table} {timing} FOR EACH ROW EXECUTE FUNCTION drift_timer();
     """)
     try:
         step("reject-" + stage)
@@ -353,11 +356,13 @@ def run(binary):
             subprocess.run(entry, env=dict(env, DC03_TIMER_STEP=stage), check=True, timeout=timeout)
 
         reject_drift(destination, step, "reserve", "BEFORE INSERT", "NEW.plan := 'other'")
+        reject_drift(destination, step, "reserve", "AFTER INSERT", EXTRA_DECISION, deferred=True)
         prepare_with_host_limits(origin, step)
         alter_pending = "UPDATE nd_timer SET due_ms=due_ms+1 WHERE slot='pending'"
         reject_drift(origin, step, "freeze", "BEFORE UPDATE", "RETURN NULL", "nd_timer")
         reject_drift(origin, step, "freeze", "BEFORE INSERT", "NEW.receipt_id := gen_random_uuid()")
         reject_drift(origin, step, "freeze", "AFTER INSERT", alter_pending)
+        reject_drift(origin, step, "freeze", "AFTER INSERT", alter_pending, deferred=True)
         old = origin("SELECT incarnation,generation,token,version FROM nd_timer WHERE slot='pending';")
         draining = origin("SELECT incarnation,generation,token,version FROM nd_timer WHERE slot='draining';")
         env.update(DC03_TIMER_OLD=old,
@@ -416,9 +421,19 @@ def run(binary):
         reject_drift(destination, step, "activate", "BEFORE UPDATE", "NEW.receipt_id := gen_random_uuid()")
         reject_drift(destination, step, "activate", "AFTER UPDATE", alter_pending)
         reject_drift(destination, step, "activate", "AFTER UPDATE", EXTRA_DECISION)
+        reject_drift(destination, step, "activate", "AFTER UPDATE", EXTRA_DECISION, deferred=True)
+        reject_drift(destination, step, "activate", "AFTER UPDATE", alter_pending, deferred=True)
         print("Timer cutover rollback PASS: reservation, lease release, history and receipt drift rejected")
-        subprocess.run(entry, env=dict(env, DC03_TIMER_STEP="activate"), stdout=subprocess.DEVNULL,
-                       check=True, timeout=20)
+        with ExitStack() as controllers:
+            with hold_table(origin, "timer_fire_gate") as reached:
+                delayed = [controllers.enter_context(subprocess.Popen(entry, env=dict(env, DC03_TIMER_STEP=stage)))
+                           for stage in ("late-matching", "late-retirement", "late-digest")]
+                reached(len(delayed))
+                subprocess.run(entry, env=dict(env, DC03_TIMER_STEP="activate"), stdout=subprocess.DEVNULL,
+                               check=True, timeout=20)
+            for controller in delayed:
+                expect(controller.wait(timeout=10), 0)
+        print("DC-47 timer controller race PASS: only matching in-flight evidence recovered the winning receipt")
         receipt = destination("SELECT receipt_id FROM nd_timer_cutover WHERE phase='ACTIVE';")
         expect(destination("SELECT source_receipt_id FROM nd_timer_cutover;"),
                origin("SELECT receipt_id FROM nd_timer_cutover;"))

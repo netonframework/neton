@@ -469,6 +469,14 @@ def verify_prepared_cutover(binary):
         expect(status, 200)
         first = json.loads(first)
         expect(src("SELECT invocation_id FROM fixture_fanout_effect;"), first["invocationId"])
+        # On replay the effect is skipped, but SQL after the inner JOIN must still roll back.
+        expect(request(origin, initial_path, json.dumps(dict(request_data, lateMutation=True)), token),
+               (503, b"ADMISSION_REJECTED"))
+        expect(src("SELECT count(*),sum(replay_limit) FROM nd_outbox;"), "2|0")
+        expect(src("SELECT count(*) FROM fixture_fanout_effect;"), "1")
+        code, replay = request(origin, initial_path, wire, token)
+        expect(code, 200)
+        expect(json.loads(replay), first)
         expect(request(origin, initial_path, json.dumps(dict(request_data, prepared=False)), token), (409, b"CONFLICT"))
         expect(request(origin, "/outbox/drain", "1000", token)[0], 200)
         expect(request(origin, "/outbox/freeze", "", token), (200, b"true"))
@@ -492,6 +500,7 @@ def verify_prepared_cutover(binary):
         expect(request(origin, "/outbox/manifest", "", token), snapshot)
         routed_path = "/outbox/authority-fanout"
         status_path = routed_path + "-status/" + first["invocationId"]
+        missing_key = json.dumps(dict(key="absent-fanout"))
 
         def read_group(port, mode=""):
             code, body = request(port, status_path, mode, token)
@@ -500,12 +509,14 @@ def verify_prepared_cutover(binary):
 
         def standby(port):
             expect(read_group(port)["type"].rsplit(".", 1)[-1], "Unknown")
+            expect(request(port, "/outbox/authority-find", missing_key, token), (503, b"UNKNOWN"))
             expect(request(port, routed_path, wire, token), (503, b"UNKNOWN"))
             expect(tgt("SELECT count(*) FROM fixture_fanout_effect;"), "0")
 
         config = cutover_single_plan(stack, binary, source, target, src, tgt, origin, token, binding,
                                      page_size=2, check_standby=standby)
         proc, port = start(stack, binary, "migration", target, token, cutover=config)
+        expect(request(port, "/outbox/authority-find", missing_key, token), (404, b"NOT_FOUND"))
         status, replay = request(port, routed_path, wire, token)
         expect(status, 200)
         expect(json.loads(replay), first)
@@ -518,6 +529,18 @@ def verify_prepared_cutover(binary):
         tgt("UPDATE nd_outbox SET payload='7' WHERE target_id='ledger';")
         expect(read_group(port), migrated)
         expect(request(port, "/outbox/authority-find", lookup, token), (200, first["invocationId"].encode()))
+        # A detached anchor still has a valid submission and envelope. Its sibling proves
+        # this was not a single-target submission, so neither lookup may claim success.
+        anchor = first["invocationId"]
+        expect(tgt("""WITH detached AS (
+                        UPDATE nd_outbox SET fanout_invocation_id=NULL WHERE operation_id=:'id'
+                        AND fanout_invocation_id=operation_id RETURNING operation_id
+                      ) SELECT operation_id FROM detached;""", id=anchor), anchor)
+        expect(request(port, "/outbox/authority-find", lookup, token), (503, b"UNKNOWN"))
+        expect(read_group(port)["type"].rsplit(".", 1)[-1], "Unknown")
+        tgt("UPDATE nd_outbox SET fanout_invocation_id=operation_id WHERE operation_id=:'id';", id=anchor)
+        expect(request(port, "/outbox/authority-find", lookup, token), (200, anchor.encode()))
+        expect(read_group(port), migrated)
         expect(sorted(m["operationId"] for m in migrated["members"]),
                sorted(m["operationId"] for m in first["members"]))
         revoked = read_group(port, "revoke")
@@ -568,6 +591,8 @@ def verify_prepared_cutover(binary):
         expect(src("SELECT count(*) FROM nd_outbox;"), "2")
         print("DC-29/DC-54 composed Outbox PASS: fan-out, QUERY and EVENT share one target transaction")
         tgt("UPDATE nd_outbox_writer SET writable=false;")
+        expect(request(port, "/outbox/authority-find", lookup, token), (503, b"UNKNOWN"))
+        expect(request(port, "/outbox/authority-find", missing_key, token), (503, b"UNKNOWN"))
         expect(request(port, routed_path, json.dumps(next_input), token), (503, b"UNKNOWN"))
         expect(tgt("SELECT count(*) FROM nd_outbox;"), "7")
         print("DC-29/DC-54 fan-out transaction PASS: atomic local effect, original migrated members and lost reply recovery")

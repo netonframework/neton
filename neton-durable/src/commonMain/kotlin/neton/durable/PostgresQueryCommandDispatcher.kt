@@ -1,8 +1,9 @@
 package neton.durable
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.ensureActive
 import kotlinx.serialization.json.Json
 import neton.database.api.DbContext
 import neton.database.api.Row
@@ -53,7 +54,7 @@ class PostgresQueryCommandDispatcher(private val db: DbContext, private val scop
                 delay(250)
             } catch (failure: Exception) {
                 reportWorkerFailure(if (failure is DurableStoragePaused) onStoragePaused else onWorkerFailure)
-                delay(backoff)
+                delay(workerRecoveryDelay(backoff))
                 backoff = (backoff * 2).coerceAtMost(5_000)
             }
         }
@@ -63,8 +64,10 @@ class PostgresQueryCommandDispatcher(private val db: DbContext, private val scop
         "token" to string("token"), "dispatch" to string("expected"), "envelope" to string("envelope"))
 
     private suspend fun claim(onWorkerFailure: () -> Unit, acquire: suspend DbContext.() -> Row?): Row? {
+        currentCoroutineContext().ensureActive()
         var isolated = false
         val claimed = bridge.standalone(write = true) {
+            currentCoroutineContext().ensureActive()
             val row = acquire() ?: return@standalone null
             val id = row.string("id")
             check(fetchAll("SELECT 1 FROM nd_result_target t WHERE $intact", row.claimKey()).size == 1)
@@ -84,6 +87,42 @@ class PostgresQueryCommandDispatcher(private val db: DbContext, private val scop
         if (isolated) reportWorkerFailure(onWorkerFailure)
         return claimed
     }
+
+    private suspend fun renew(key: Map<String, String>, poll: Boolean): Map<String, String>? =
+        bridge.settleEvidence {
+            val window = if (poll) "s.retention_until" else "t.accept_until"
+            val row = fetchAll("""
+                SELECT w.drain_deadline IS NOT NULL AS draining,
+                    (t.query_dispatch->>'leaseUntil')::bigint AS previous,
+                    LEAST($now+10000,$window*1000) AS proposed
+                FROM nd_result_target t JOIN nd_submission s USING(operation_id)
+                CROSS JOIN nd_outbox_writer w WHERE w.singleton AND $owned AND $QUERY_SETTLEMENT
+                  AND NOT s.details_compacted AND $window*1000>$now
+                  AND (t.query_dispatch->>'leaseUntil')::bigint>$now
+                  AND (w.drain_deadline IS NULL OR w.drain_deadline>clock_timestamp())
+                  AND (w.drain_deadline IS NOT NULL OR t.query_dispatch=CAST(:dispatch AS jsonb))
+                  AND NOT EXISTS(SELECT 1 FROM nd_remote_result r
+                      WHERE r.operation_id=t.operation_id AND r.target_id=t.target_id)
+                FOR UPDATE OF t
+            """.trimIndent(), key).singleOrNull() ?: return@settleEvidence null
+            val previous = row.long("previous")
+            val proposed = row.long("proposed")
+            if (row.boolean("draining") || proposed <= previous) return@settleEvidence key
+            val patch = if (poll) """{"leaseUntil":$proposed,"nextPollAt":$proposed}"""
+                else """{"leaseUntil":$proposed}"""
+            currentCoroutineContext().ensureActive()
+            val expected = fetchAll("""
+                UPDATE nd_result_target t SET query_dispatch=t.query_dispatch || CAST(:patch AS jsonb)
+                WHERE $intact AND (t.query_dispatch->>'leaseUntil')::bigint>$now
+                RETURNING (CAST(:dispatch AS jsonb) || CAST(:patch AS jsonb))::text AS expected
+            """.trimIndent(), key + ("patch" to patch)).singleOrNull()?.string("expected")
+                ?: return@settleEvidence null
+            val renewed = key + ("dispatch" to expected)
+            check(fetchAll("""
+                SELECT 1 FROM nd_result_target t WHERE $intact AND $now<CAST(:previousMillis AS bigint)
+            """.trimIndent(), renewed + ("previousMillis" to previous)).size == 1)
+            renewed
+        }
 
     private suspend fun dispatch(onWorkerFailure: () -> Unit): Boolean {
         val row = claim(onWorkerFailure) {
@@ -135,7 +174,6 @@ class PostgresQueryCommandDispatcher(private val db: DbContext, private val scop
             row.string("message_id"), row.string("invocation_id"), row.string("request_digest")) &&
             command.acceptUntil == row.long("accept_until") &&
             (command.callbackOperationId == null || command.callbackOperationId == row.string("id")))
-        val key = row.claimKey()
         val mark = TimeSource.Monotonic.markNow()
         val budget = bridge.standalone(write = false) {
             fetchAll("""
@@ -146,7 +184,11 @@ class PostgresQueryCommandDispatcher(private val db: DbContext, private val scop
             """.trimIndent(), row.claimKey()).singleOrNull()?.long("millis")
         } ?: return true
         val remaining = (budget - mark.elapsedNow().inWholeMilliseconds).coerceAtMost(5_000)
-        val receipt = if (remaining > 0) withTimeoutOrNull(remaining) { row.withTrace { transport.deliver(command) } } else null
+        if (remaining <= 0) return true
+        val (key, receipt) = withDispatchLease(row.claimKey(), 1_000, remaining, { renew(it, poll = false) }) {
+            row.withTrace { transport.deliver(command) }
+        } ?: return true
+        currentCoroutineContext().ensureActive()
         val attempts = row.int("attempts")
         val cap = (250L shl (attempts - 1)).coerceAtMost(5_000)
         settleOwned(key, poll = false, next = """
@@ -195,7 +237,6 @@ class PostgresQueryCommandDispatcher(private val db: DbContext, private val scop
             row.string("message_id"), row.string("invocation_id"), row.string("request_digest")) &&
             command.acceptUntil == row.long("accept_until") &&
             (command.callbackOperationId == null || command.callbackOperationId == row.string("id")))
-        val key = row.claimKey()
         val mark = TimeSource.Monotonic.markNow()
         val budget = bridge.standalone(write = false) {
             fetchAll("""
@@ -206,7 +247,11 @@ class PostgresQueryCommandDispatcher(private val db: DbContext, private val scop
             """.trimIndent(), row.claimKey()).singleOrNull()?.long("millis")
         } ?: return true
         val remaining = (budget - mark.elapsedNow().inWholeMilliseconds).coerceAtMost(5_000)
-        val receipt = if (remaining > 0) withTimeoutOrNull(remaining) { row.withTrace { transport.query(command) } } else null
+        if (remaining <= 0) return true
+        val (key, receipt) = withDispatchLease(row.claimKey(), 1_000, remaining, { renew(it, poll = true) }) {
+            row.withTrace { transport.query(command) }
+        } ?: return true
+        currentCoroutineContext().ensureActive()
         if (receipt != null && receipt.receiptId == row.string("receipt_id") && receipt.state != AsyncInboxState.RECEIVED) {
             results.settlePolled(row.string("id"), InboxResultTarget(command.identity, command.acceptUntil), receipt, key)
         }

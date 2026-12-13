@@ -48,6 +48,7 @@ class TimerMigration(private val db: DbContext, private val resource: String) {
         if (row != null) return@maintenance row.string("plan") == plan(move) && row.string("phase") != "RETIRED"
         if (!empty(move)) return@maintenance false
         execute("INSERT INTO nd_timer_cutover(scope,plan,phase) VALUES(:scope,:plan,'STANDBY')", move.args())
+        flushCutoverConstraints()
         val installed = timerFence(move.scope)
         check(installed?.string("plan") == plan(move) && installed.string("phase") == "STANDBY" && empty(move)) {
             "Timer reservation evidence changed"
@@ -88,6 +89,7 @@ class TimerMigration(private val db: DbContext, private val resource: String) {
                 VALUES(:scope,:plan,'RETIRED',CAST(:receipt AS uuid),:snapshot,:digest)
             """.trimIndent(), move.args() + mapOf("snapshot" to snapshot, "digest" to digest, "receipt" to receipt))
             val transfer = TimerTransfer(move, receipt, digest, snapshot)
+            flushCutoverConstraints()
             check(retirementInTransaction(move) == transfer && snapshot(move) == snapshot) {
                 "Timer retirement evidence changed"
             }
@@ -134,10 +136,14 @@ class TimerMigration(private val db: DbContext, private val resource: String) {
         if (!TimerRetirementReceipt(proof.move, proof.retirementId, proof.digest).matches(move) ||
             !bounded(proof.snapshot) || db.digest(move, proof.snapshot) != proof.digest) return null
         return maintenance(move, move.target, null) {
-            activation(move)?.let { return@maintenance it }
             val row = timerFence(move.scope)
-            if (row?.string("plan") != plan(move) || row.string("phase") != "STANDBY" ||
-                !empty(move)) return@maintenance null
+            if (row?.string("plan") != plan(move)) return@maintenance null
+            // A competing controller may have activated while our source lookup was in flight.
+            if (row.string("phase") == "ACTIVE") {
+                return@maintenance if (row.string("retirement") == proof.retirementId &&
+                    row.string("digest") == proof.digest) row.string("receipt") else null
+            }
+            if (row.string("phase") != "STANDBY" || !empty(move)) return@maintenance null
             val args = mapOf("scope" to move.scope, "rows" to proof.snapshot)
             for ((table, field) in listOf("nd_timer_owner" to "owners", "nd_timer" to "timers")) {
                 val records = "jsonb_populate_recordset(NULL::$table,(CAST(CAST(:rows AS text) AS jsonb))->'$field')"
@@ -158,6 +164,7 @@ class TimerMigration(private val db: DbContext, private val resource: String) {
                 WHERE scope=:scope
             """.trimIndent(), mapOf("scope" to move.scope, "digest" to proof.digest,
                 "receipt" to proof.retirementId, "activation" to receipt))
+            flushCutoverConstraints()
             val installed = timerFence(move.scope)
             check(installed?.string("phase") == "ACTIVE" && installed.string("plan") == plan(move) &&
                 installed.string("receipt") == receipt && installed.string("retirement") == proof.retirementId &&
@@ -166,6 +173,12 @@ class TimerMigration(private val db: DbContext, private val resource: String) {
             }
             receipt
         }
+    }
+
+    // Maintenance owns the transaction. Drain deferred triggers before the final evidence read,
+    // not at COMMIT when a late timer or audit write could escape snapshot verification.
+    private suspend fun DbContext.flushCutoverConstraints() {
+        execute("SET CONSTRAINTS ALL IMMEDIATE")
     }
 
     private class ProofRead<T>(val value: T)

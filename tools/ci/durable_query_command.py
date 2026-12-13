@@ -375,7 +375,8 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
                 else:
                     expect(self.path, "/command/query")
                     lookups.append(raw)
-                    if status == 200 and migrate and allow_terminal.is_set() and not held_terminal.is_set():
+                    if (status == 200 and (migrate or interrupt == "REVOKED")
+                            and allow_terminal.is_set() and not held_terminal.is_set()):
                         held = True
                         held_terminal.set()
                         release_terminal.wait(8)
@@ -627,17 +628,47 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
             print("DC-05/DC-30 COMMAND acceptance cutoff PASS: no late handoff confirmation or replay; original receiver receipt remains")
             return
         if interrupt:
+            def renewed(poll=False):
+                read = "SELECT query_dispatch FROM nd_result_target;"
+                before = json.loads(src(read))
+                expect(before["state"], "HANDED_OFF" if poll else "LEASED")
+                after = wait_for(lambda: json.loads(src(read)),
+                                 lambda row: row.get("leaseUntil", 0) > before["leaseUntil"],
+                                 "QUERY renewed before HTTP response")
+                before["leaseUntil"] = after["leaseUntil"]
+                if poll:
+                    before["nextPollAt"] = after["leaseUntil"]
+                expect(after, before)
+
+            if interrupt in ("CANCELLED", "REVOKED"):
+                renewed()
+            if interrupt == "REVOKED":
+                replacement = json.loads(src("SELECT query_dispatch FROM nd_result_target;"))
+                successor = src("SELECT gen_random_uuid();")
+                replacement["token"] = successor
+                with _hold_fixture_lock(src, f"""
+                    UPDATE nd_result_target SET query_dispatch=query_dispatch ||
+                        jsonb_build_object('token','{successor}'::uuid) RETURNING pg_backend_pid();
+                """, "in-flight QUERY renewal", commit_on_release=True) as blocked:
+                    blocked(1)
             if interrupt == "CANCELLED":
                 path = "/fixture/command-worker/stop"
                 expect(request(sender_port, path, "", send_token)[0], 401)
                 claimed = src("SELECT query_dispatch FROM nd_result_target;")
                 expect(request(sender_port, path, "", stop_token), (200, b"stopped"))
+                src("SELECT pg_sleep(1.2);")
                 expect(src("SELECT query_dispatch FROM nd_result_target;"), claimed)
                 expect(len(wires), 1)
             first_log = wait_for(lambda: attempt_logs(sender), bool, f"command attempt {interrupt}")[0]
             outcome = "TIMEOUT" if interrupt == "CLIENT_TIMEOUT" else interrupt
+            if interrupt == "REVOKED":
+                outcome = "CANCELLED"
             expect((first_log[0], first_log[1], first_log[3]), ("attempt", outcome, trace_id))
             release.set()
+            if interrupt == "REVOKED":
+                expect(json.loads(src("SELECT query_dispatch FROM nd_result_target;")), replacement)
+                expect(len(wires), 1)
+                src("UPDATE nd_result_target SET query_dispatch=jsonb_set(query_dispatch,'{leaseUntil}','0');")
             if interrupt == "CANCELLED":
                 sender.kill()
                 sender.wait(timeout=5)
@@ -650,6 +681,8 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
             expect(src("SELECT count(*) FROM nd_remote_result;"), "0")
             expect(wires, [wires[0], wires[0]])
             expect(receipts, [receipts[0], receipts[0]])
+            if interrupt == "REVOKED":
+                renewed()
             release_second.set()
             wait_for(lambda: src("SELECT query_dispatch->>'state',query_dispatch->>'attempts',query_dispatch->>'receiptId' "
                                  "FROM nd_result_target;"),
@@ -661,6 +694,11 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
             receiver.kill()
             receiver.wait(timeout=5)
             _, receiver_port = boot_receiver(worker=True)
+            if interrupt == "REVOKED":
+                expect(held_terminal.wait(8), True)
+                renewed(poll=True)
+                expect(src("SELECT count(*) FROM nd_remote_result;"), "0")
+                release_terminal.set()
             wait_for(lambda: src("SELECT state FROM nd_remote_result;"), lambda value: value == "SUCCEEDED",
                      "replayed command settles the original result")
             expect(dst("SELECT balance,applies FROM ledger;"), "7|1")
@@ -1001,4 +1039,5 @@ if __name__ == "__main__":
     verify_dispatch(executable, interrupt="TIMEOUT")
     verify_dispatch(executable, interrupt="CLIENT_TIMEOUT")
     verify_dispatch(executable, interrupt="CANCELLED")
+    verify_dispatch(executable, interrupt="REVOKED")
     verify_dispatch(executable, restore=True)

@@ -103,7 +103,7 @@ internal class OutboxReader(private val db: DbContext, private val bridge: Durab
             }
             val observation = try {
                 db.transaction {
-                    if (lockFanOutWriter()) readFanOut(invocationId) else OutboxFanOutStatus.Unknown
+                    if (lockReadWriter() != null) readFanOut(invocationId) else OutboxFanOutStatus.Unknown
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -115,12 +115,55 @@ internal class OutboxReader(private val db: DbContext, private val bridge: Durab
         } ?: OutboxFanOutStatus.Unknown
     }
 
-    private suspend fun DbContext.lockFanOutWriter(): Boolean {
+    private suspend fun DbContext.lockReadWriter(): Row? {
         limitOutboxReadStatements()
         return fetchAll("""
-            SELECT 1 FROM nd_outbox_writer WHERE singleton AND writable
+            SELECT EXISTS (SELECT FROM pg_catalog.pg_attribute WHERE attrelid='nd_outbox'::regclass
+                AND attname='fanout_invocation_id' AND NOT attisdropped) AS groups_enabled,
+                to_regclass('nd_result_plan') IS NOT NULL AS plans_enabled
+            FROM nd_outbox_writer WHERE singleton AND writable
               AND resource_id=:resource AND generation=:generation FOR SHARE
-        """.trimIndent(), mapOf("resource" to writer.resourceId, "generation" to writer.generation)).size == 1
+        """.trimIndent(), mapOf("resource" to writer.resourceId, "generation" to writer.generation)).singleOrNull()
+    }
+
+    /** The caller has proven activation. Resolve the original key and group in one writer snapshot. */
+    suspend fun findSubmission(key: String): SubmissionLookup {
+        require(key.isNotBlank() && key.length <= 128 && '\u0000' !in key &&
+            key.encodeToByteArray(throwOnInvalidSequence = true).size <= 128)
+        check(!db.inTransaction())
+        return try {
+            db.transaction {
+                val profile = lockReadWriter() ?: return@transaction SubmissionLookup.Unknown
+                // A detached anchor must not silently become a single EVENT while siblings still reference it.
+                val bound = if (!profile.boolean("groups_enabled")) "TRUE" else """
+                    CASE WHEN o.fanout_invocation_id IS NULL THEN NOT EXISTS (
+                        SELECT FROM nd_outbox sibling WHERE sibling.fanout_invocation_id=s.operation_id
+                    ) ELSE ${outboxGroupIntact("o.fanout_invocation_id")} IS TRUE END
+                """
+                val row = fetchAll("""
+                    SELECT s.operation_id::text AS id, o.operation_id IS NOT NULL AS published,
+                        $bound AS bound,
+                        (s.details_compacted OR s.retention_until<=extract(epoch FROM statement_timestamp())) AS expired
+                    FROM nd_submission s LEFT JOIN nd_outbox o USING(namespace,tenant,caller_scope,operation_id)
+                    WHERE s.namespace=:ns AND s.tenant=:tenant AND s.caller_scope=:caller AND s.submission_key=:key
+                """.trimIndent(), mapOf("ns" to scope.namespace, "tenant" to scope.tenant,
+                    "caller" to scope.caller, "key" to key)).singleOrNull()
+                    ?: return@transaction SubmissionLookup.NotFound(writer)
+                val id = row.string("id")
+                when {
+                    !row.boolean("bound") -> SubmissionLookup.Unknown
+                    row.boolean("expired") -> SubmissionLookup.Expired
+                    !row.boolean("published") && !(profile.boolean("plans_enabled") && hasCompleteSenderPlan(id)) ->
+                        SubmissionLookup.Unknown
+                    else -> SubmissionLookup.Found(SubmissionReceipt(id))
+                }
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            currentCoroutineContext().ensureActive()
+            SubmissionLookup.Unknown
+        }
     }
 
     private suspend fun DbContext.readFanOut(invocationId: String): OutboxFanOutStatus {

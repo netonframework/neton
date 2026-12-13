@@ -3,10 +3,10 @@ package neton.durable
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonPrimitive
@@ -120,7 +120,7 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
                         } catch (failure: Exception) {
                             // A failed commit is ambiguous; wait, then recover via the persisted claim.
                             reportWorkerFailure(if (failure is DurableStoragePaused) onStoragePaused else onWorkerFailure)
-                            delay(recoveryDelay)
+                            delay(workerRecoveryDelay(recoveryDelay))
                             recoveryDelay = (recoveryDelay * 2).coerceAtMost(5_000)
                         }
                     }
@@ -172,6 +172,7 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
     private suspend fun claim(): Claim? = dispatchTransaction {
         // The shared writer binding serializes only short claim transactions, so the cap is cross-process.
         val limit = authoritative(claim = true) ?: return@dispatchTransaction null
+        currentCoroutineContext().ensureActive()
         val limits = mapOf("attempts" to maxAttempts, "lease" to leaseMillis)
         execute("""
             WITH expired AS (
@@ -225,8 +226,37 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
         Claim(event.copy(identity = event.identity.copy(requestDigest = digest)), row.int("attempts"), trace, key)
     }
 
+    private suspend fun renew(key: Map<String, String>): Map<String, String>? = dispatchTransaction {
+        if (authoritative(claim = false) == null) return@dispatchTransaction null
+        val row = fetchAll("""
+            SELECT w.drain_deadline IS NOT NULL AS draining,
+                LEAST(to_timestamp(o.accept_until),
+                    clock_timestamp()+CAST(:lease AS bigint)*interval '1 millisecond')::text AS proposed
+            FROM nd_outbox o CROSS JOIN nd_outbox_writer w WHERE w.singleton AND $ownedClaim
+              AND LEAST(o.lease_until,w.drain_deadline,to_timestamp(o.accept_until))>clock_timestamp()
+              AND (w.drain_deadline IS NOT NULL OR o.lease_until=CAST(CAST(:granted AS text) AS timestamptz))
+            FOR UPDATE OF o
+        """.trimIndent(), key + ("lease" to leaseMillis)).singleOrNull() ?: return@dispatchTransaction null
+        val proposed = row.string("proposed")
+        if (row.boolean("draining") || proposed == key.getValue("granted")) return@dispatchTransaction key
+        currentCoroutineContext().ensureActive()
+        if (execute("""
+            UPDATE nd_outbox o SET lease_until=CAST(CAST(:proposed AS text) AS timestamptz)
+            WHERE $ownedClaim AND o.lease_until=CAST(CAST(:granted AS text) AS timestamptz)
+              AND o.lease_until>clock_timestamp() AND o.lease_until<CAST(CAST(:proposed AS text) AS timestamptz)
+        """.trimIndent(), key + ("proposed" to proposed)) != 1L) return@dispatchTransaction null
+        val renewed = key + ("granted" to proposed)
+        // A trigger may have blocked past the old grant, or rewritten the new one.
+        check(fetchAll("""
+            SELECT 1 FROM nd_outbox o WHERE $ownedClaim AND o.lease_until=CAST(CAST(:granted AS text) AS timestamptz)
+              AND clock_timestamp()<CAST(CAST(:previous AS text) AS timestamptz)
+        """.trimIndent(), renewed + ("previous" to key.getValue("granted"))).size == 1)
+        renewed
+    }
+
     private suspend fun dispatchOne(): Boolean {
         check(!db.inTransaction()) { "Outbox dispatch must not join a caller transaction" }
+        currentCoroutineContext().ensureActive()
         val claim = claim() ?: return false
         val beforeAuthorization = TimeSource.Monotonic.markNow()
         val budget = dispatchTransaction {
@@ -240,14 +270,16 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
         } ?: return true
         val permitted = (budget - beforeAuthorization.elapsedNow().inWholeMilliseconds).coerceAtMost(sendMillis)
         // A claim can cross the send cutoff before I/O starts. The sweep handles expired claims.
-        val ack = if (permitted <= 0) null else withTimeoutOrNull(permitted) {
+        if (permitted <= 0) return true
+        val (key, ack) = withDispatchLease(claim.key, minOf(leaseMillis / 3, sendMillis / 2), permitted, ::renew) {
             withContext(claim.trace ?: OutboxDeliveryTrace.absent) { transport.deliver(claim.event) }
-        }
+        } ?: return true
         val valid = ack?.takeIf { it.confirmsHandoff(claim.event.identity) }
         val shift = (claim.attempts - 1).coerceAtMost(14)
         val cap = (initialBackoffMillis shl shift).coerceAtMost(maxBackoffMillis)
         val jitter = Random.nextLong(cap / 2, cap + 1)
-        settle(claim.key, valid?.receiptId, jitter)
+        currentCoroutineContext().ensureActive()
+        settle(key, valid?.receiptId, jitter)
         return true
     }
 

@@ -11,6 +11,7 @@ import neton.database.adapter.sqlx.isPostgresLockUnavailable
 import neton.database.api.DbContext
 import neton.durable.AuthorityLookup
 import neton.durable.CommandDecision
+import neton.durable.CommandDenied
 import neton.durable.DurableCommands
 import neton.durable.DurableTimers
 import neton.durable.TimerAuthority
@@ -55,6 +56,10 @@ internal suspend fun verifyTimerMigration(source: DbContext, target: DbContext) 
     }
     suspend fun assertClosed(route: TimerAuthority, timer: TimerOwner) {
         check(route.lookup(timer) == AuthorityLookup.Unknown)
+        if (plan.includeCommands) {
+            check(runCatching { route.lookupCommand("timer-operator", "applied") { true } }
+                .exceptionOrNull() is TimerAuthorityUnavailable)
+        }
         check(runCatching { route.recreate(timer.slot) { error("unproven writer ran callback") } }
             .exceptionOrNull() is TimerAuthorityUnavailable)
         check(runCatching { route.claim(30_000) }.exceptionOrNull() is TimerAuthorityUnavailable)
@@ -190,6 +195,26 @@ internal suspend fun verifyTimerMigration(source: DbContext, target: DbContext) 
             val unprovisioned = plan.copy(scope = "unprovisioned")
             assertClosed(TimerAuthority(target, unprovisioned) { proof.copy(move = it) }, old)
         }
+        "late-matching", "late-retirement", "late-digest" -> {
+            val stage = getEnv("DC03_TIMER_STEP")
+            val result = to.activate(plan) {
+                val proof = checkNotNull(from.retirement(it))
+                val delayed = when (stage) {
+                    "late-retirement" -> proof.copy(retirementId = "00000000-0000-0000-0000-000000000000")
+                    "late-digest" -> {
+                        val rows = proof.snapshot + " "
+                        val digest = source.fetchAll("SELECT encode(sha256(convert_to(:data,'UTF8')),'hex') AS digest",
+                            mapOf("data" to "neton-timer-move-v1:${Json.encodeToString(plan)}:$rows")).single().string("digest")
+                        proof.copy(snapshot = rows, digest = digest)
+                    }
+                    else -> proof
+                }
+                source.fetchAll("SELECT id FROM timer_fire_gate WHERE id=1 FOR UPDATE")
+                delayed
+            }
+            val winner = checkNotNull(to.activationReceipt(plan))
+            check(result == if (stage == "late-matching") winner.receiptId else null)
+        }
         "activate" -> {
             if (to.activationReceipt(plan) == null)
                 check(to.activate(plan) { from.retirement(it)?.copy(digest = "0".repeat(64)) } == null)
@@ -247,7 +272,13 @@ internal suspend fun verifyTimerMigration(source: DbContext, target: DbContext) 
             }
         }
         "command-after-restart" -> {
-            val receipt = checkNotNull(routed.lookupCommand("timer-operator", "new", "d".repeat(64)) { true })
+            val receipt = checkNotNull(routed.lookupCommand("timer-operator", "new") { true })
+            check(routed.lookupCommand("timer-operator", "new", "d".repeat(64)) { true } == receipt)
+            check(routed.lookupCommand("another-operator", "new") { true } == null)
+            var polled = false
+            val denied = TimerAuthority(target, plan) { polled = true; from.retirementReceipt(it) }
+            check(runCatching { denied.lookupCommand("timer-operator", "new") { false } }
+                .exceptionOrNull() is CommandDenied && !polled)
             check(receipt.decision == CommandDecision.APPLIED)
             check(routed.executeCommand("timer-operator", "new", "d".repeat(64), { true }) {
                 error("Replayed new command after lost response")
@@ -358,7 +389,7 @@ private data class RoutedTimerWrite(val key: String, val expected: TimerOwner, v
 private data class RoutedTimerView(val timer: TimerOwner, val dueMs: Long, val state: String)
 
 @Serializable
-private data class RoutedTimerCommand(val actor: String, val commandId: String, val digest: String, val replay: Boolean)
+private data class RoutedTimerCommand(val actor: String, val commandId: String, val digest: String? = null, val replay: Boolean)
 
 private class FixtureRoutedTimerRollback : Exception()
 
@@ -390,9 +421,11 @@ private suspend fun routedTimerWriteHttp(target: DbContext, plan: TimerMove) {
                     val input = Json.decodeFromString<RoutedTimerCommand>(ctx.request.text())
                     try {
                         val receipt = if (input.replay) {
-                            authority.executeCommand(input.actor, input.commandId, input.digest, { true }) {
+                            authority.executeCommand(input.actor, input.commandId, checkNotNull(input.digest), { true }) {
                                 error("Migrated command replay entered decide")
                             }
+                        } else if (input.digest == null) {
+                            authority.lookupCommand(input.actor, input.commandId) { true }
                         } else {
                             authority.lookupCommand(input.actor, input.commandId, input.digest) { true }
                         }

@@ -43,7 +43,7 @@ class OutboxAuthorityRead(
         check(!targetDb.inTransaction()) { "Outbox authority lookup must not join a caller transaction" }
         return withTimeoutOrNull(AUTHORITY_READ_MILLIS) {
             if (boundedResolver.resolve() == null) return@withTimeoutOrNull SubmissionLookup.Unknown
-            DurableClient(targetDb, scope, writer).findSubmission(key)
+            OutboxReader(targetDb, DurableTransactionBridge(targetDb, writer), scope, writer).findSubmission(key)
         } ?: SubmissionLookup.Unknown
     }
 

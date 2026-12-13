@@ -224,6 +224,35 @@ def run(binary):
             DROP TRIGGER substitute_command ON nd_management_command;
             DROP TRIGGER substitute_audit ON nd_management_audit;
             DROP FUNCTION substitute_decision();
+            CREATE SEQUENCE delayed_audit_attempt;
+            CREATE FUNCTION replace_delayed_audit() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                PERFORM nextval('delayed_audit_attempt');
+                UPDATE nd_management_audit SET outcome='CONFLICT' WHERE receipt_id=NEW.receipt_id;
+                RETURN NULL;
+            END $$;
+            CREATE CONSTRAINT TRIGGER replace_delayed_audit AFTER INSERT ON nd_management_audit
+                DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION replace_delayed_audit();
+        """)
+        expect(call("command", cancel), (503, b"UNKNOWN"))
+        expect(sql("SELECT is_called FROM delayed_audit_attempt;"), "t")
+        expect(sql("SELECT count(*) FROM nd_management_command;"), "0")
+        expect(sql("SELECT count(*) FROM nd_management_audit;"), "0")
+        expect(timer_state(scheduled), f"LEASED|{queued['version']}")
+        sql("""
+            DROP TRIGGER replace_delayed_audit ON nd_management_audit;
+            DROP FUNCTION replace_delayed_audit();
+            DROP SEQUENCE delayed_audit_attempt;
+            CREATE TABLE fixture_reservation_write(id text NOT NULL);
+            CREATE SEQUENCE fixture_reservation_attempt;
+            CREATE FUNCTION witness_reservation() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                PERFORM nextval('fixture_reservation_attempt');
+                INSERT INTO fixture_reservation_write VALUES (NEW.command_id);
+                RETURN NEW;
+            END $$;
+            CREATE TRIGGER witness_reservation BEFORE INSERT ON nd_management_command
+                FOR EACH ROW EXECUTE FUNCTION witness_reservation();
         """)
         with ThreadPoolExecutor(max_workers=4) as pool:
             with hold_table(sql, "command_commit_gate") as blocked:
@@ -242,11 +271,31 @@ def run(binary):
             expect(changed.result(), (409, b"ID_CONFLICT"))
             expect(racing_fire.result(), (409, b"FENCED"))
         expect(json.loads(body)["decision"], "APPLIED")
+        expect(call("receipt", cancel["id"], other), (200, body))
+        expect(call("command", cancel, other), (200, body))
+        expect(sql("SELECT last_value FROM fixture_reservation_attempt;"), "4")
+        expect(sql("SELECT id FROM fixture_reservation_write;"), cancel["id"])
+        sql("""
+            DROP TRIGGER witness_reservation ON nd_management_command;
+            DROP FUNCTION witness_reservation();
+            DROP SEQUENCE fixture_reservation_attempt;
+            DROP TABLE fixture_reservation_write;
+        """)
         expect(call("fire", queued), (409, b"FENCED"))
         expect(timer_state(scheduled).split("|")[0], "CANCELLED")
         expect(sql("SELECT count(*) FROM nd_management_audit;"), "1")
 
         missing = dict(cancel, id="missing-revoked-query")
+        expect(call("receipt", missing["id"]), (404, b"UNKNOWN"))
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            with _hold_fixture_lock(sql, "LOCK TABLE nd_management_command IN ACCESS EXCLUSIVE MODE; SELECT pg_backend_pid();",
+                                    "command key receipt lookup") as blocked:
+                pending = [pool.submit(call, "receipt", cmd["id"], other) for cmd in (cancel, missing)]
+                blocked(2)
+                sql("UPDATE fixture_operator SET allowed=false WHERE id='operator';")
+            for future in pending:
+                expect(future.result(timeout=8), (403, b"FORBIDDEN"))
+        sql("UPDATE fixture_operator SET allowed=true WHERE id='operator';")
         with ThreadPoolExecutor(max_workers=4) as pool:
             with _hold_fixture_lock(sql, "LOCK TABLE nd_management_command IN ACCESS EXCLUSIVE MODE; SELECT pg_backend_pid();",
                                     "management receipt table") as blocked:
@@ -283,6 +332,7 @@ def run(binary):
         status, conflict_body = call("lookup", conflict)
         expect(status, 409)
         expect(json.loads(conflict_body), {"receiptId": expected, "decision": "CONFLICT"})
+        expect(call("receipt", conflict["id"]), (409, conflict_body))
         expect(call("command", conflict), (409, conflict_body))
         expect(sql("SELECT count(*) FROM nd_management_audit;"), "2")
         expect(sql("SELECT count(*) FROM nd_management_command WHERE outcome IS NULL;"), "0")
@@ -394,6 +444,8 @@ def run(binary):
             for op in ("command", "lookup"):
                 for cmd in (revoked, conflict, dict(revoked, reason="changed under gate")):
                     expect(call(op, cmd, other), (503, b"UNKNOWN"))
+            for cmd in (revoked, conflict):
+                expect(call("receipt", cmd["id"], other), (503, b"UNKNOWN"))
             expect(command_counts(), "4|0")
             expect(witness(), "1|f")
             sql("DELETE FROM nd_management_audit; INSERT INTO nd_management_audit SELECT * FROM fixture_saved_audit;")

@@ -19,6 +19,20 @@ key returns null. Inconsistent evidence or a PostgreSQL lock timeout raises
 `CommandEvidenceUnavailable`; retain the original command and retry lookup
 on the authoritative writer. Do not interpret a storage error as a rejection.
 
+If only the command ID survived, use `DurableCommands.lookupReceipt` on the
+authoritative local store, or the digest-free `TimerAuthority.lookupCommand`
+for a migrated timer scope that includes commands. Bind the scope and actor
+from trusted configuration and authentication. Authorize the whole command
+scope before and after the read, including misses. This lookup proves the
+original decision, not the arguments of a proposed retry or a remote effect.
+Use the full digest on retry and the domain audit for operation details.
+
+The command transaction discards speculative reservation writes on a key
+collision before checking the winner's evidence. It flushes deferred checks
+after writing the decision and audit and before verifying their final shape.
+Decision callbacks must complete local writes in this transaction; neither
+SQL savepoints nor a transaction rollback undo external effects.
+
 For Outbox recovery, apply V078 after V017 and V077 on both sides of a
 cutover. Keep V019 installed for history reads. V078 validates existing
 bindings under a write-excluding lock, then requires the domain audit in the

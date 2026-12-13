@@ -173,9 +173,15 @@ class OutboxFanOut(private val db: DbContext, private val scope: OutboxScope, wr
                 prior == null -> sizedKey
                 else -> "$legacyKey,$sizedKey"
             }
-            suspend fun readMembers(): List<OutboxFanOutMember> {
+            // A replay can already have receipts, leases or compacted bodies. Pin their
+            // actual state under the writer lock rather than requiring a fresh READY row.
+            val snapshot = if (enlisted) """
+                encode(sha256(convert_to(jsonb_build_array(o,s)::text,'UTF8')),'hex')
+            """ else "NULL::text"
+            suspend fun readMembers(): List<Pair<OutboxFanOutMember, String?>> {
                 val saved = fetchAll("""
                     SELECT o.target_id,o.operation_id::text AS operation,o.message_id::text AS message,
+                      $snapshot AS fingerprint,
                       (t.value IS NOT NULL AND s.operation_id IS NOT NULL
                       AND (o.operation_id=o.fanout_invocation_id)=(t.value->>0='0')
                       AND CASE WHEN t.value->>0='0' THEN s.submission_key=CAST(:key AS text)
@@ -192,23 +198,23 @@ class OutboxFanOut(private val db: DbContext, private val scope: OutboxScope, wr
                       AND o.fanout_invocation_id=CAST(CAST(:invocation AS text) AS uuid)
                 """.trimIndent(), args).map {
                     if (!it.boolean("matches")) throw OutboxAdmissionRejected()
-                    OutboxFanOutMember(it.string("target_id"), it.string("operation"), it.string("message"))
-                }.sortedBy { it.targetId }
-                if (saved.map { it.targetId } != ordered.map { it.targetId }) throw OutboxAdmissionRejected()
+                    OutboxFanOutMember(it.string("target_id"), it.string("operation"), it.string("message")) to
+                        it.stringOrNull("fingerprint")
+                }.sortedBy { it.first.targetId }
+                if (saved.map { it.first.targetId } != ordered.map { it.targetId }) throw OutboxAdmissionRejected()
                 return saved
             }
-            val members = readMembers()
-            if (prior == null && enlisted) {
-                val expected = members.toList()
+            val expected = readMembers()
+            if (enlisted) {
                 bridge.verifyAtOwnerExit {
                     if (readMembers() != expected) throw OutboxAdmissionRejected()
                 }
             }
             if (prior == null && effect != null) {
                 effect.invoke(this, invocation)
-                if (readMembers() != members) throw OutboxAdmissionRejected()
+                if (readMembers() != expected) throw OutboxAdmissionRejected()
             }
-            OutboxFanOutReceipt(invocation, members)
+            OutboxFanOutReceipt(invocation, expected.map { it.first })
         }
         return if (enlisted) bridge.enlistedMutation(persist) else bridge.standalone(write = true, persist)
     }

@@ -156,13 +156,19 @@ internal fun durableControlFixture(args: Array<String>, port: Int, auth: String,
                     ctx.response.text(reason)
                 }
             }
-            for (op in listOf("recreate", "restore-owner", "schedule", "claim", "renew", "abandon", "fire", "guarded-fire", "cycle", "archive", "command", "lookup")) post("/control/$op") { ctx ->
+            for (op in listOf("recreate", "restore-owner", "schedule", "claim", "renew", "abandon", "fire", "guarded-fire", "cycle", "archive", "command", "lookup", "receipt")) post("/control/$op") { ctx ->
                 if (ctx.request.headers["Authorization"] != auth) {
                     ctx.response.status = HttpStatus.UNAUTHORIZED
                     ctx.response.text("unauthorized")
                 } else try {
                     val wire = ctx.request.text()
                     val response = when (op) {
+                        "receipt" -> {
+                            val receipt = commands.lookupReceipt("operator", wire, ::allowed)
+                            if (receipt == null) ctx.response.status = HttpStatus.NOT_FOUND
+                            else if (receipt.decision == CommandDecision.CONFLICT) ctx.response.status = HttpStatus.CONFLICT
+                            receipt?.let { Json.encodeToString(it) } ?: "UNKNOWN"
+                        }
                         "recreate" -> Json.encodeToString(timers.recreate(wire))
                         "restore-owner" -> Json.encodeToString(timers.recreate(wire) {
                             check(execute("UPDATE fixture_timer_lifecycle SET state='ACTIVE' WHERE slot=:slot AND state='ARCHIVED'",

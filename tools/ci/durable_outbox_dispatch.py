@@ -124,6 +124,15 @@ def run(binary):
         expect(len(set(observed)), 1)
         wire, receipt = (json.loads(part) for part in observed[0])
         expect(wire["identity"]["invocationId"], ref.decode())
+        # Hold the real ACK across a renewal. The new grant must settle the same attempt.
+        lease = """SELECT lease_token,lease_until FROM nd_outbox WHERE operation_id=:'id'
+                   AND delivery_state='LEASED' AND attempts=3 AND receipt_id IS NULL"""
+        owner, granted = send_sql(lease + ";", id=ref.decode()).split("|")
+        wait_for(lambda: send_sql(lease + """
+                     AND lease_token=:'owner' AND lease_until>:'granted'::timestamptz
+                     AND lease_until<=to_timestamp(accept_until);
+                 """, id=ref.decode(), owner=owner, granted=granted),
+                 bool, "EVENT extended the same token before the held ACK")
         finish_third.set()
         wanted = f"HANDED_OFF|3|{receipt['receiptId']}"
         deadline = time.monotonic() + 8
@@ -133,6 +142,8 @@ def run(binary):
             time.sleep(.02)
         expect(send_sql("SELECT count(*) FROM outbox_fixture_business;"), "1")
         expect(recv_sql("SELECT count(*) FROM nd_dc03_inbox;"), "1")
+        expect(len(observed), 3)
+        print("DC-05 EVENT renewal PASS: same attempt confirmed after renewal, one effect")
 
         status, disconnected = request(port, "/outbox/join",
             json.dumps({"key": "disconnect", "payload": "11", "deadline": expiry}), token)
