@@ -9,6 +9,11 @@ import neton.database.adapter.sqlx.isPostgresManagementEvidenceRejected
 import neton.database.api.DbContext
 import neton.database.sql.PostgresDialect
 
+// Our UTC wire format has four year digits and no era. Reject instead of
+// serializing a different instant with the same audit representation.
+internal fun auditTimeSql(alias: String) =
+    """$alias.decided_at >= TIMESTAMPTZ '0001-01-01 00:00:00+00' AND $alias.decided_at < TIMESTAMPTZ '10000-01-01 00:00:00+00'"""
+
 @Serializable
 enum class CommandDecision { APPLIED, CONFLICT }
 
@@ -233,7 +238,7 @@ class DurableCommands(private val db: DbContext, private val scope: String) {
         // An inner join would turn a damaged decision into a missing command.
         val row = fetchAll("""
             SELECT c.digest,c.receipt_id::text AS receipt,c.outcome,a.outcome AS audited,
-                CASE WHEN isfinite(a.decided_at) THEN
+                CASE WHEN ${auditTimeSql("a")} THEN
                     to_char(a.decided_at AT TIME ZONE 'UTC',$auditFormat) END AS decided
             FROM nd_management_command c LEFT JOIN nd_management_audit a USING (receipt_id)
             WHERE $where

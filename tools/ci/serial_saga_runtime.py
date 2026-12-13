@@ -150,7 +150,9 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
         first_dependency_status=409, settlement_lock=None, sustained=False, pool_race=False, nested_trace=False,
         terminal_wait=False, next_hop=False, prepare_successor=None, worker_fencing=False, enlisted_start=False,
         business_start=False, transition_integrity=False, retry_integrity=False, dynamic_commands=False,
-        late_after_stop=False, late_reconciliation=False, recovery_race=None, cancellation_drift=None):
+        late_after_stop=False, late_reconciliation=False, recovery_race=None, cancellation_drift=None,
+        linked_business=False):
+    assert not linked_business or business_start
     assert cancellation_drift in (None, "deferred", "suppressed")
     assert not cancellation_drift or interruption == "CANCELLED"
     assert not late_after_stop or interruption == "CANCELLED"
@@ -191,9 +193,19 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             target_uri, target = stack.enter_context(database("coordinator"))
             install(target)
             if business_start:
+                tables_in_plan = ["fixture_start_effect"]
                 effect_schema = """CREATE TABLE fixture_start_effect(
                         saga_id uuid PRIMARY KEY REFERENCES ns_saga_start(saga_id), amount integer NOT NULL DEFAULT 7);
                     """
+                if linked_business:
+                    tables_in_plan.append("fixture_start_order")
+                    effect_schema += """
+                        CREATE TABLE fixture_start_order(
+                            saga_id uuid PRIMARY KEY REFERENCES ns_saga_start(saga_id), order_code text NOT NULL DEFAULT 'order-7');
+                        ALTER TABLE fixture_start_effect ADD CONSTRAINT order_fk
+                            FOREIGN KEY(saga_id) REFERENCES fixture_start_order(saga_id);
+                    """
+                    orders = "SELECT replace(saga_id::text,'-',''),order_code FROM fixture_start_order;"
                 for store in (coordinator, target):
                     store(effect_schema)
                 effects = "SELECT replace(saga_id::text,'-',''),amount FROM fixture_start_effect;"
@@ -423,7 +435,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                  registered=business_start):
             proc, started_port = start(stack, binary, "coordinator", database_uri, token, operator=operator, trace={
                 "SERIAL_SAGA": "1", "STOCK": stock_url, "PAYMENT": payment_url,
-                **({"SERIAL_BUSINESS": "1"} if registered else {}),
+                **({"SERIAL_BUSINESS": "2" if linked_business else "1"} if registered else {}),
                 **({"SERIAL_VERSIONS": versions} if versions else {}),
                 **({"SERIAL_PROPAGATE": "1", "SERIAL_ATTEMPTS": "1", "SERIAL_STOP_CONTROL": "1"}
                    if nested_trace and versions else {}),
@@ -2182,7 +2194,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                                "scope": {"namespace": "serial-fixture", "tenant": "local", "caller": "checkout"},
                                "source": source_endpoint, "target": target_endpoint, "legacyCommandScopes": ["checkout"],
                                "capacityPool": "serial-fixture",
-                               **({"businessTables": ["fixture_start_effect"]} if business_start else {}),
+                               **({"businessTables": tables_in_plan} if business_start else {}),
                                **({"dependencies": [member for member, _, _ in members]} if members else {}),
                                **({"dependencyGroup": dependency_group} if dependency_group else {}),
                                **({"timerDependencies": [timer_dependency[0]]} if timer_dependency else {})})
@@ -2377,6 +2389,13 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 expect(call("result", capture_wire), (200, b"DUPLICATE") if evidence_first
                        else (503, b"RETRY_AUTHORITY"))
             if business_start:
+                if linked_business:
+                    expect(coordinator(orders), f"{saga}|order-7")
+                    target("""ALTER TABLE fixture_start_order ADD CONSTRAINT cycle_fk
+                               FOREIGN KEY(saga_id) REFERENCES fixture_start_effect(saga_id);""")
+                    expect(call("move-freeze", plan, operator), (409, b"FENCED"))
+                    expect(coordinator("SELECT phase FROM ns_serial_saga_cutover;"), "SOURCE")
+                    target("ALTER TABLE fixture_start_order DROP CONSTRAINT cycle_fk;")
                 target("ALTER TABLE fixture_start_effect DROP CONSTRAINT fixture_start_effect_saga_id_fkey;")
                 expect(call("move-freeze", plan, operator), (409, b"FENCED"))
                 expect(coordinator("SELECT phase FROM ns_serial_saga_cutover;"), "SOURCE")
@@ -2530,6 +2549,8 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 expect(target("SELECT phase FROM ns_serial_saga_cutover;"), "STANDBY")
                 expect(target("SELECT count(*) FROM ns_saga_start;"), "0")
                 expect(target(effects), "")
+                if linked_business:
+                    expect(target(orders), "")
                 expect(target(pending), "")
                 target("DROP TRIGGER skip_effect ON fixture_start_effect; DROP FUNCTION skip_effect();")
             # A target without V016 must not silently discard the durable diagnostic.
@@ -2657,6 +2678,8 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             expect(call("start", start_wire, traceparent=f"00-{'c' * 32}-{'d' * 16}-01"), first)
             if business_start:
                 expect(target(effects), f"{saga}|7")
+                if linked_business:
+                    expect(target(orders), f"{saga}|order-7")
                 install_wait_access(target)
 
                 def authority(at, move, key=None):
@@ -3120,6 +3143,10 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 expect(target("SELECT phase FROM ns_serial_saga_cutover;"), "RETIRED")
                 expect(request(third_port, "/serial/start", start_wire, token), first)
                 if business_start:
+                    if linked_business:
+                        expect(third(orders), f"{saga}|order-7")
+                        expect(third(effects), f"{saga}|7")
+                        print("DC-40/DC-41 PASS: immediate FK order, cycle refusal and atomic two-hop business import")
                     install_wait_access(third)
                     active = authority(third_port, successor, "original")
                     expect(active, (200, f"{saga}|COMPENSATING|{third('SELECT revision FROM ns_serial_saga;')}".encode()))
@@ -4220,6 +4247,7 @@ if __name__ == "__main__":
     run(binary, migrate=True, terminal_wait=True)
     run(binary, migrate=True, next_hop=True)
     run(binary, migrate=True, next_hop=True, business_start=True)
+    run(binary, migrate=True, next_hop=True, business_start=True, linked_business=True)
     for relation in ("checkpoint", "intent", "live", "write", "lease", "deferred-lease"):
         run(binary, migrate=True, settlement_lock=relation)
     run(binary, takeover=True)

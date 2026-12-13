@@ -612,6 +612,14 @@ def run(binary):
 
         # V006 legacy data: a receipt without its matching audit is neither absent nor replayable.
         sql("CREATE TABLE fixture_saved_audit AS SELECT * FROM nd_management_audit;")
+        for stamp in ("2025-01-02 03:04:05+00 BC", "10000-01-01 00:00:00+00", "-infinity", "infinity"):
+            sql("UPDATE nd_management_audit SET decided_at=:'stamp';", stamp=stamp)
+            for cmd in (revoked, conflict):
+                for op in ("command", "lookup"):
+                    expect(call(op, cmd, other), (503, b"UNKNOWN"))
+                expect(call("receipt", cmd["id"], other), (503, b"UNKNOWN"))
+        sql("""UPDATE nd_management_audit a SET decided_at=s.decided_at
+               FROM fixture_saved_audit s WHERE s.receipt_id=a.receipt_id;""")
         migration = (ROOT / "neton-durable/sql/postgresql/V077__management_decision_integrity.sql").read_text()
         for mutation in ("DELETE FROM nd_management_audit",
                          "UPDATE nd_management_audit SET outcome=CASE outcome WHEN 'APPLIED' THEN 'CONFLICT' ELSE 'APPLIED' END"):

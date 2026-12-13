@@ -282,7 +282,9 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
             readSerialActivation(plan)?.let { return@maintenance it }
             if (reserved(plan) != standby || !emptyTarget(plan)) return@maintenance null
             val parts = snapshotParts(plan, standby.retentionEnabled)
-            for (part in parts) {
+            val ordered = businessInsertOrder() ?: return@maintenance null
+            val imports = if (ordered == businessParts) parts else parts - businessParts.toSet() + ordered
+            for (part in imports) {
                 val records = "jsonb_populate_recordset(NULL::${part.table},CAST(CAST(:snapshot AS text) AS jsonb)->'${part.key}')"
                 if (part == retention) {
                     // V014's checkpoint trigger may already have inserted a fresh terminal timestamp.
@@ -444,6 +446,33 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
         }
     }
 
+    // The plan and the proof use canonical names, not deployment-specific FK order.
+    // Each registered table is imported in one statement; only immediate inter-table
+    // constraints need ordering. Never disable a constraint to break a cycle.
+    private suspend fun DbContext.businessInsertOrder(): List<Part>? {
+        if (registered.size < 2) return businessParts
+        val parents = fetchAll("""
+            WITH registered AS (
+                SELECT name,to_regclass(format('public.%I',name)) AS relation
+                FROM jsonb_array_elements_text(CAST(CAST(:names AS text) AS jsonb)) AS names(name)
+            )
+            SELECT DISTINCT c.name AS child,p.name AS parent FROM pg_constraint f
+            JOIN registered c ON c.relation=f.conrelid
+            JOIN registered p ON p.relation=f.confrelid
+            WHERE f.contype='f' AND NOT f.condeferred AND f.conrelid<>f.confrelid
+        """.trimIndent(), mapOf("names" to Json.encodeToString(registered)))
+            .groupBy({ it.string("child") }, { it.string("parent") })
+        val remaining = registered.zip(businessParts).toMap().toMutableMap()
+        val ordered = mutableListOf<Part>()
+        while (remaining.isNotEmpty()) {
+            val ready = remaining.keys.firstOrNull { name ->
+                parents[name].orEmpty().none { it in remaining }
+            } ?: return null
+            ordered.add(checkNotNull(remaining.remove(ready)))
+        }
+        return ordered
+    }
+
     private suspend fun DbContext.businessReady(plan: SerialSagaMigrationPlan): Boolean {
         for (part in businessParts) {
             val valid = fetchAll("""
@@ -459,7 +488,7 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
                     (SELECT 1 FROM ${part.table} e WHERE e.saga_id=s.saga_id)
             """.trimIndent(), plan)) return false
         }
-        return true
+        return endpoint != plan.target || businessInsertOrder() != null
     }
 
     private suspend fun DbContext.emptyTarget(plan: SerialSagaMigrationPlan): Boolean {

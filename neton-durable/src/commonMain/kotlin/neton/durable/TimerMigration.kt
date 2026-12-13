@@ -239,7 +239,7 @@ class TimerMigration(private val db: DbContext, private val resource: String) {
     private suspend fun DbContext.validCommands(move: TimerMove): Boolean = !move.includeCommands || fetchAll("""
         SELECT 1 FROM nd_management_command c LEFT JOIN nd_management_audit a USING(receipt_id)
         WHERE c.scope=:scope AND (c.outcome IS NULL OR c.outcome IS DISTINCT FROM a.outcome
-            OR c.digest !~ '^[0-9a-f]{64}$' OR NOT isfinite(a.decided_at)
+            OR c.digest !~ '^[0-9a-f]{64}$' OR (${auditTimeSql("a")}) IS NOT TRUE
             OR length(c.actor) NOT BETWEEN 1 AND 128 OR length(c.command_id) NOT BETWEEN 1 AND 128)
         LIMIT 1
     """.trimIndent(), mapOf("scope" to move.scope)).isEmpty()
@@ -271,11 +271,13 @@ class TimerMigration(private val db: DbContext, private val resource: String) {
     """.trimIndent()
 
     // Independent primaries and restore sessions can have different TimeZone settings.
+    // YYYY omits the era. Never let a BC write reproduce the sealed AD timestamp.
     private val commandSnapshot = """
         'commands', COALESCE((SELECT jsonb_agg(to_jsonb(c) ORDER BY c.receipt_id)
             FROM nd_management_command c WHERE c.scope=:scope), '[]'::jsonb),
         'audits', COALESCE((SELECT jsonb_agg(to_jsonb(a) || jsonb_build_object('decided_at',
-            to_char(a.decided_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"')) ORDER BY a.receipt_id)
+            CASE WHEN ${auditTimeSql("a")} THEN
+                to_char(a.decided_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') END) ORDER BY a.receipt_id)
             FROM nd_management_audit a JOIN nd_management_command c USING(receipt_id)
             WHERE c.scope=:scope), '[]'::jsonb),
     """.trimIndent()

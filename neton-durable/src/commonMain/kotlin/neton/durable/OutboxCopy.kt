@@ -107,7 +107,7 @@ internal object OutboxCopy {
                 (SELECT count(*) $recoveryCommands) AS command_count,
                 (SELECT count(*) FROM nd_outbox_recovery_audit) AS recovery_audit_count,
                 EXISTS (SELECT 1 FROM nd_outbox_recovery_history h
-                        WHERE h.digest IS DISTINCT FROM $recoveryDigest) AS invalid_history,
+                        WHERE (${auditTimeSql("h")}) IS NOT TRUE OR h.digest IS DISTINCT FROM $recoveryDigest) AS invalid_history,
                 ${invalidGrants(complete = true)} AS invalid_grants,
                 count(*) FILTER (WHERE item->'message'->>'delivery_state'='LEASED') AS leased_count,
                 encode(sha256(convert_to('neton-outbox-copy-v2:' || coalesce(string_agg(

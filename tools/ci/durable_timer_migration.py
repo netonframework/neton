@@ -483,6 +483,12 @@ def run(binary):
         reject_drift(destination, step, "reserve", "AFTER INSERT", EXTRA_DECISION, deferred=True)
         reject_late_quarantine(destination, step, "reserve")
         prepare_with_host_limits(origin, step)
+        # Pin the AD half of the era collision before the source seals its snapshot.
+        expect(origin("""
+            UPDATE nd_management_audit a SET decided_at=TIMESTAMPTZ '2025-01-02 03:04:05.123456+00'
+            FROM nd_management_command c WHERE a.receipt_id=c.receipt_id
+                AND c.scope='transfer' AND c.command_id='applied' RETURNING c.command_id;
+        """), "applied")
         alter_pending = "UPDATE nd_timer SET due_ms=due_ms+1 WHERE slot='pending'"
         reject_drift(origin, step, "freeze", "BEFORE UPDATE", "RETURN NULL", "nd_timer")
         reject_drift(origin, step, "freeze", "BEFORE INSERT", "NEW.receipt_id := gen_random_uuid()")
@@ -559,6 +565,13 @@ def run(binary):
         reject_drift(destination, step, "activate", "AFTER UPDATE", EXTRA_DECISION)
         reject_drift(destination, step, "activate", "AFTER UPDATE", EXTRA_DECISION, deferred=True)
         reject_drift(destination, step, "activate", "AFTER UPDATE", alter_pending, deferred=True)
+        reject_drift(destination, step, "activate", "AFTER UPDATE",
+                     "UPDATE nd_timer SET due_ms=-1 WHERE scope=NEW.scope AND slot='pending'", deferred=True)
+        for change in ("outcome='CONFLICT'", "decided_at=TIMESTAMPTZ '2025-01-02 03:04:05.123456+00 BC'"):
+            reject_drift(destination, step, "activate", "AFTER UPDATE", f"""
+                UPDATE nd_management_audit a SET {change} FROM nd_management_command c
+                WHERE a.receipt_id=c.receipt_id AND c.scope=NEW.scope AND c.command_id='applied'
+            """, deferred=True)
         reject_drift(destination, step, "activate", "AFTER UPDATE",
                      "UPDATE nd_timer_owner SET generation=generation+1 WHERE scope=NEW.scope AND slot='pending'",
                      deferred=True)

@@ -159,12 +159,14 @@ class OutboxRecovery(private val db: DbContext, private val scope: OutboxScope, 
         fetchAll("""
             SELECT c.digest,h.receipt_id::text AS receipt,h.outcome,h.operation_id::text AS operation,
                 h.namespace,h.tenant,h.caller_scope,h.expected_attempts,h.reason_code,
-                to_char(h.decided_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS decided_at_utc
+                CASE WHEN ${auditTimeSql("h")} THEN
+                    to_char(h.decided_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') END AS decided_at_utc
             FROM nd_management_command c LEFT JOIN nd_outbox_recovery_history h USING (receipt_id)
             WHERE c.scope='$outboxRecoveryCommandScope' AND c.actor=:actor AND c.command_id=:key
         """.trimIndent(), mapOf("actor" to actor, "key" to commandId)).singleOrNull()?.let {
             // Check the stored tuple before filtering: a broken join is not an absent command.
             val receipt = it.stringOrNull("receipt") ?: throw CommandEvidenceUnavailable()
+            val decided = it.stringOrNull("decided_at_utc") ?: throw CommandEvidenceUnavailable()
             val storedScope = try {
                 OutboxScope(it.string("namespace"), it.string("tenant"), it.string("caller_scope"))
             } catch (_: IllegalArgumentException) {
@@ -175,7 +177,7 @@ class OutboxRecovery(private val db: DbContext, private val scope: OutboxScope, 
             if (commandDigest(stored, storedScope) != it.string("digest")) throw CommandEvidenceUnavailable()
             if (storedScope != scope || (expected != null && stored != expected)) return@let null
             OutboxRecoveryAudit(CommandReceipt(receipt, CommandDecision.valueOf(it.string("outcome"))),
-                stored.operationId, stored.expectedAttempts, stored.reasonCode, it.string("decided_at_utc"))
+                stored.operationId, stored.expectedAttempts, stored.reasonCode, decided)
         }
 
     internal suspend fun validateLookup(command: OutboxRecoveryCommand, actor: String) {

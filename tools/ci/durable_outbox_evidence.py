@@ -244,6 +244,27 @@ def migrate_recovery_history(stack, binary, token, send_uri, send_sql, sender, r
     expect(cutover(importer, "activate-outbox", control), (409, b"CONFLICT"))
     expect(target_sql("SELECT writable FROM nd_outbox_writer;"), "f")
     drift("-")
+    # UTC formatting without an era would otherwise reproduce the original manifest.
+    target_sql("""
+        BEGIN;
+        ALTER TABLE nd_management_audit DISABLE TRIGGER nd_guard_management_audit;
+        CREATE TABLE fixture_saved_times AS SELECT receipt_id,decided_at FROM nd_management_audit;
+        UPDATE nd_management_audit SET decided_at=CAST(
+            to_char(decided_at AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI:SS.US') || '+00 BC' AS timestamptz);
+        ALTER TABLE nd_management_audit ENABLE TRIGGER nd_guard_management_audit;
+        COMMIT;
+    """)
+    expect(cutover(importer, "activate-outbox", control), (409, b"CONFLICT"))
+    expect(target_sql("SELECT writable FROM nd_outbox_writer;"), "f")
+    target_sql("""
+        BEGIN;
+        ALTER TABLE nd_management_audit DISABLE TRIGGER nd_guard_management_audit;
+        UPDATE nd_management_audit a SET decided_at=s.decided_at FROM fixture_saved_times s
+            WHERE a.receipt_id=s.receipt_id;
+        DROP TABLE fixture_saved_times;
+        ALTER TABLE nd_management_audit ENABLE TRIGGER nd_guard_management_audit;
+        COMMIT;
+    """)
     expect(cutover(importer, "activate-outbox", control)[0], 200)
     if late:
         _, blind = launch(target_uri, plan["targetResource"], 1)

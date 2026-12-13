@@ -306,7 +306,7 @@ def run(binary, exhaust=None, with_saga=False):
                 stack, binary, member["plan"]["migration"])
             timer_move, read_timer, activate_timer, verify_timer = prepare_timer(
                 stack, binary, member["plan"]["migration"])
-            serial_saga(binary, migrate=True, business_start=True, dependencies=(
+            serial_saga(binary, migrate=True, business_start=True, linked_business=True, dependencies=(
                 (member, read_dependency, activate_dependency),
                 (inbox_member, read_inbox, activate_inbox),
                 (outbox_member, read_outbox, activate_outbox),

@@ -126,7 +126,11 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
             getEnv("DC03_TRACE_SERIAL_HTTP_TIMEOUT_MS")?.toLong()?.let { requestMillis = it }
         }
     } else null
-    val businessTables = if (getEnv("DC03_TRACE_SERIAL_BUSINESS") == "1") listOf("fixture_start_effect") else emptyList()
+    val businessTables = when (getEnv("DC03_TRACE_SERIAL_BUSINESS")) {
+        "2" -> listOf("fixture_start_effect", "fixture_start_order")
+        "1" -> listOf("fixture_start_effect")
+        else -> emptyList()
+    }
     val saga = client?.let {
         val versions = getEnv("DC03_TRACE_SERIAL_VERSIONS") ?: "1"
         val v1 = SerialSagaDefinition("checkout", 1, schema, steps)
@@ -260,8 +264,12 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
                             "REJECTED"
                         } else db.transaction(runtime) {
                             val pending = transaction(runtime) { enqueue() }
-                            if (pending.created) execute("INSERT INTO fixture_start_effect VALUES (CAST(:id AS uuid))",
-                                mapOf("id" to pending.sagaId))
+                            if (pending.created) {
+                                val args = mapOf("id" to pending.sagaId)
+                                if ("fixture_start_order" in businessTables)
+                                    execute("INSERT INTO fixture_start_order VALUES (CAST(:id AS uuid))", args)
+                                execute("INSERT INTO fixture_start_effect VALUES (CAST(:id AS uuid))", args)
+                            }
                             when (operation) {
                                 "enqueue-rollback" -> throw SagaStartConflict()
                                 "enqueue-caught" -> try {
