@@ -9,14 +9,35 @@ import socket
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from queue import Queue
 
-from durable_dc03 import ROOT, database, expect, request, start, stop
+from durable_dc03 import ROOT, _hold_fixture_lock, database, expect, request, start, stop
 from durable_inbox_migration import verify_restored_control_proofs
 from durable_outbox_drain import hold_receipt
+
+
+def read_across_activation_change(sql, read):
+    """Replace the proven receipt after peer resolution but before writer admission."""
+    original = sql("SELECT receipt_id FROM nd_migration_activation;")
+    replacement = str(uuid.uuid4())
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        sql("ALTER TABLE nd_migration_activation DISABLE TRIGGER nd_migration_keep_activation;")
+        try:
+            with _hold_fixture_lock(sql, "SELECT pg_backend_pid() FROM nd_outbox_writer FOR UPDATE;",
+                                    "target activation read") as waiting:
+                pending = pool.submit(read)
+                waiting(1)
+                expect(sql("UPDATE nd_migration_activation SET receipt_id=:'id' RETURNING receipt_id;",
+                           id=replacement), replacement)
+            return pending.result(timeout=6)
+        finally:
+            sql("UPDATE nd_migration_activation SET receipt_id=:'id'; "
+                "ALTER TABLE nd_migration_activation ENABLE TRIGGER nd_migration_keep_activation;", id=original)
+            expect(sql("SELECT receipt_id FROM nd_migration_activation;"), original)
 
 
 def reject_activation_drift(sql, table, submit, *, update=False):
@@ -331,6 +352,12 @@ def run(binary, *, slots=False):
         status, absent = request(importer, missing, "", auth)
         expect(status, 200)
         expect(json.loads(absent)["type"].endswith("NotFound"), True)
+        for path in (authority_path, missing):
+            code, body = read_across_activation_change(target_sql, lambda: request(importer, path, "", auth))
+            expect(code, 503)
+            expect(json.loads(body)["type"].endswith("Unknown"), True)
+        for key in ("ambiguous", "new-after-cutover"):
+            expect(read_across_activation_change(target_sql, lambda: find_authority(importer, key)), (503, b"UNKNOWN"))
         expect(find_authority(importer, "ambiguous"), (200, original_op))
         expect(find_authority(importer, "pending"), (200, pending_op))
         expect(submit_authority(importer, original), (200, original_op))

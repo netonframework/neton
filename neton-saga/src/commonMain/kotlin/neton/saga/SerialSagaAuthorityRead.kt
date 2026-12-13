@@ -242,7 +242,8 @@ internal fun serialInputIntact(retention: Boolean): String {
 }
 
 internal suspend fun DbContext.serialStartView(scope: SagaStartScope, pool: String?, effects: String,
-    predicate: String, args: Map<String, String>): neton.database.api.Row? {
+    predicate: String, args: Map<String, String>, replayPayload: String? = null,
+    includeIntent: Boolean = false): neton.database.api.Row? {
     // Only the host supplies SQL identifiers. Keep every per-start check in
     // the same snapshot as the state, including a concurrently consumed slot.
     val capacity = if (pool == null) "" else """
@@ -259,12 +260,27 @@ internal suspend fun DbContext.serialStartView(scope: SagaStartScope, pool: Stri
         AND EXISTS (SELECT 1 FROM ns_serial_saga_scope_capacity p WHERE $SERIAL_SCOPE
             AND p.pool IS NOT DISTINCT FROM CAST(:pool AS text))
     """ else ""
-    val params = scope.serialArgs + args
+    val retention = serialRetentionInstalled()
+    // After redaction the two hashes use different domains. A supplied payload must
+    // match both or neither; disagreement is damaged evidence, not a key conflict.
+    val compareArchive = retention && replayPayload != null
+    val archive = if (!compareArchive) "" else """
+        AND NOT EXISTS (SELECT FROM ns_serial_saga_retention r WHERE r.saga_id=s.saga_id
+            AND r.archived_at IS NOT NULL AND
+            (r.input_sha256=encode(sha256(convert_to(CAST(:payload AS text),'UTF8')),'hex')) IS DISTINCT FROM
+            (b.input_digest=encode(sha256(convert_to('neton-serial-saga-start-v1:' || CAST(:payload AS text),'UTF8')),'hex')))
+    """
+    val intent = if (!includeIntent) "" else """
+        s.stop_reason,s.attention_reason,i.invocation_id,i.step_id,i.direction,i.participant,i.operation,
+        i.input_schema,i.result_schema,i.payload_json,i.deadline_ms,i.compensation_contract,
+    """
+    val params = scope.serialArgs + args + if (compareArchive) mapOf("payload" to checkNotNull(replayPayload)) else emptyMap()
     return fetchAll("""
         SELECT replace(b.saga_id::text,'-','') AS saga_id,b.flow_name,b.flow_version,b.input_digest,s.revision,s.state,s.current_invocation,
+            $intent
             (s.saga_id IS NOT NULL AND (s.current_invocation IS NULL OR i.invocation_id IS NOT NULL)
              $binding
-             AND (${serialInputIntact(serialRetentionInstalled())})
+             AND (${serialInputIntact(retention)}) $archive
              AND (s.state NOT IN ('WAITING','COMPENSATING') OR
                 (i.result_json IS NULL AND NOT i.abandoned AND
                  i.direction=CASE WHEN s.state='WAITING' THEN 'FORWARD' ELSE 'COMPENSATION' END))

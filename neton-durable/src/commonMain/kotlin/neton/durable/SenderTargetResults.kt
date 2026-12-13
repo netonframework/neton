@@ -343,17 +343,17 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
         pollResults(waitMillis) { status(operationId, access) }
 
     internal suspend fun statusAt(operationId: String, access: OutboxReadAccess,
-        verifyAuthority: (suspend () -> Boolean)?): SenderResultPlanStatus {
+        verifyAuthority: (suspend () -> MigrationActivationReceipt?)?): SenderResultPlanStatus {
         boundary(operationId)
         if (!access.allowed(scope, operationId)) return SenderResultPlanStatus.Forbidden
         val value = if (verifyAuthority == null) {
             uncertain(SenderResultPlanStatus.Unknown) { bridge.standalone(write = false) { readPlan(operationId) } }
         } else {
             val observation = authorityRead {
-                if (!verifyAuthority()) return@authorityRead AuthorityLookup.Unknown
+                val activation = verifyAuthority() ?: return@authorityRead AuthorityLookup.Unknown
                 if (!access.allowed(scope, operationId))
                     return@authorityRead AuthorityLookup.Found(SenderResultPlanStatus.Forbidden)
-                AuthorityLookup.Found(bridge.readAudit { readPlan(operationId) })
+                AuthorityLookup.Found(bridge.readAudit(activation) { readPlan(operationId) })
             }
             (observation as? AuthorityLookup.Found)?.value ?: SenderResultPlanStatus.Unknown
         }
@@ -365,7 +365,7 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
         proveAt(proof, access, null)
 
     internal suspend fun proveAt(proof: SenderResultProofRequest, access: SenderResultPushAccess,
-        verifyAuthority: (suspend () -> Boolean)?): SenderResultPushAck? {
+        verifyAuthority: (suspend () -> MigrationActivationReceipt?)?): SenderResultPushAck? {
         require(outboxUuid.matches(proof.receiptId) && boundedKey(proof.identity.target))
         val plan = statusAt(proof.operationId, { scope, id -> access.allowed(scope, id, proof.identity) }, verifyAuthority)
         val terminal = (plan as? SenderResultPlanStatus.Found)?.targets
@@ -397,8 +397,8 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
         authority: MigrationAuthorityResolver?): SenderResultReconciliation {
         require(boundedKey(targetId))
         var activation: MigrationActivationReceipt? = null
-        val verifyAuthority: (suspend () -> Boolean)? = if (authority == null) null else {
-            { activation = authority.resolve(); activation != null }
+        val verifyAuthority: (suspend () -> MigrationActivationReceipt?)? = if (authority == null) null else {
+            { authority.resolve().also { activation = it } }
         }
         val expected = when (val plan = statusAt(operationId, access, verifyAuthority)) {
             is SenderResultPlanStatus.Found -> requireNotNull(plan.targets.firstOrNull {

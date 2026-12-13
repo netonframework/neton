@@ -2668,10 +2668,42 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                     install_wait_access(third)
                     active = authority(third_port, successor, "original")
                     expect(active, (200, f"{saga}|COMPENSATING|{third('SELECT revision FROM ns_serial_saga;')}".encode()))
+                    changed_input = json.dumps(dict(json.loads(start_wire), input="order-8"))
+                    changed_version = json.dumps(dict(json.loads(start_wire), version=2))
+
+                    def local_wait():
+                        return request(third_port, "/serial/await-terminal",
+                                       json.dumps(dict(sagaId=saga, waitMillis=0)), operator)
+
+                    def replay_attempts(wire, expected):
+                        for route in ("start", "enqueue"):
+                            expect(request(third_port, f"/serial/{route}", wire, token), expected)
+
+                    def invalid_active():
+                        expect(local_wait(), unknown)
+                        expect(request(third_port, "/serial/status", saga, token), fenced)
+                        expect(request(third_port, "/serial/start-status", "original", token), fenced)
+                        for candidate in (start_wire, changed_input, changed_version):
+                            replay_attempts(candidate, fenced)
+                        expect(third(effects), f"{saga}|7")
+                        expect(traffic[("/serial/dispatch", "release")], 0)
+
+                    expect(local_wait(), active)
                     third("UPDATE ns_serial_saga_pending_capacity SET lane='NORMAL';")
                     expect(authority(third_port, successor), unknown)
                     expect(authority(third_port, successor, "original"), unknown)
+                    invalid_active()
                     third("UPDATE ns_serial_saga_pending_capacity SET lane='COMPENSATION';")
+                    saved_input = third("SELECT input_json FROM ns_serial_saga;")
+                    third("""UPDATE ns_serial_saga SET input_json='"order-8"';""")
+                    invalid_active()
+                    expect(authority(third_port, successor), unknown)
+                    expect(authority(third_port, successor, "original"), unknown)
+                    third("UPDATE ns_serial_saga SET input_json=:'saved';", saved=saved_input)
+                    expect(local_wait(), active)
+                    expect(third(pending), original)
+                    for candidate in (changed_input, changed_version):
+                        replay_attempts(candidate, (409, b"CONFLICT"))
                     expect(authority(third_port, successor), active)
                     expect(authority(port, pinned, "original"), unknown)
                     third("DELETE FROM fixture_start_effect;")
@@ -2704,6 +2736,8 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                     def incomplete_terminal():
                         expect(authority(third_port, successor), unknown)
                         expect(authority(third_port, successor, "original"), unknown)
+                        expect(local_wait(), unknown)
+                        replay_attempts(changed_input, fenced)
                         for route, value in (("start-status", "original"), ("status", saga), ("enqueue", start_wire)):
                             expect(request(third_port, "/serial/" + route, value, token), fenced)
                         expect(third(effects), f"{saga}|7")
@@ -2737,6 +2771,23 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                     expect(third("SELECT count(*) FROM ns_serial_saga_intent WHERE payload_json!='null';"), "0")
                     archived = authority(third_port, successor, "original")
                     expect(archived, (200, f"{saga}|COMPENSATED|{third('SELECT revision FROM ns_serial_saga;')}".encode()))
+                    expect(local_wait(), archived)
+                    # Both digests remain well-formed. Only the supplied input can reveal
+                    # that the retained payload hash and the original key disagree.
+                    for table, column, prefix in (("ns_saga_start", "input_digest", "neton-serial-saga-start-v1:"),
+                                                  ("ns_serial_saga_retention", "input_sha256", "")):
+                        digest = third(f"SELECT {column} FROM {table};")
+                        third(f"UPDATE {table} SET {column}=encode(sha256(convert_to(:'payload','UTF8')),'hex');",
+                              payload=prefix + json.dumps("order-8"))
+                        replay_attempts(start_wire, fenced)
+                        replay_attempts(changed_input, fenced)
+                        third(f"UPDATE {table} SET {column}=:'digest';", digest=digest)
+                        replay_attempts(start_wire, first)
+                        replay_attempts(changed_input, (409, b"CONFLICT"))
+                        replay_attempts(changed_version, (409, b"CONFLICT"))
+                    expect(third(effects), f"{saga}|7")
+                    expect(third(pending), "")
+                    print("DC-29/DC-35 PASS: local waits and replay require intact active and archived start evidence")
                     third("CREATE TABLE retained AS SELECT * FROM ns_serial_saga_retention;")
                     for mutation in ("DELETE FROM ns_serial_saga_retention",
                                      "UPDATE ns_serial_saga_retention SET intent_payload_digests='{}'",

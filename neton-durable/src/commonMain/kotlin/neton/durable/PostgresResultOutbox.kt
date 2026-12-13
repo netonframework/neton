@@ -412,6 +412,7 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
         val original = initial.readStoredResult(bound = true) ?: return null
         fun Row.sameDelivery(): Boolean =
             string("wire") == initial.string("wire") && long("send_until") == initial.long("send_until") &&
+                string("input_digest") == initial.string("input_digest") &&
                 stringOrNull("bound_operation") == initial.stringOrNull("bound_operation") &&
                 longOrNull("bound_deadline") == initial.longOrNull("bound_deadline") &&
                 stringOrNull("receiver_trace_id") == initial.stringOrNull("receiver_trace_id") &&
@@ -449,6 +450,8 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
             if (saved.checkedAudit() != audit || !saved.sameDelivery() ||
                 saved.string("scheduled") != row.string("scheduled")) throw InboxUnavailable()
             if (!resultChargesMatch(scope, command.receiptId, released = true)) throw InboxUnavailable()
+            // Deferred audit or release triggers may have fenced this writer during settlement.
+            inboxAdmission(scope, InboxProfile.ASYNC)
             requireAccess()
             audit
         }
@@ -511,6 +514,7 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
                     q.send_until,q.attempts,to_jsonb(q)->'recovery_audit')::text,'UTF8')),'hex')
             END AS audit_digest,
             q.next_attempt_at::text AS scheduled,i.message_id,i.invocation_id,i.digest,i.result,i.rejection,
+            encode(sha256(convert_to(jsonb_build_array(i.accept_until,i.payload)::text,'UTF8')),'hex') AS input_digest,
             to_jsonb(i)->>'receiver_trace_id' AS receiver_trace_id,
             to_jsonb(i)->>'receiver_parent_span_id' AS receiver_parent_span_id,
             to_jsonb(i)->>'result_operation_id' AS bound_operation,
@@ -716,7 +720,7 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
                   AND lease_until>clock_timestamp() LIMIT 1
             """.trimIndent(), args).isNotEmpty()) return@dispatchTransaction null
             fetchAll("""
-                WITH due AS (
+                WITH due AS MATERIALIZED (
                     SELECT receipt_id,wire,send_until,next_attempt_at,last_failure,attempts+1 AS attempt,gen_random_uuid() AS token,
                         LEAST(clock_timestamp()+interval '10 seconds',to_timestamp(send_until)) AS cutoff
                     FROM nd_async_result_outbox WHERE $inboxWhere AND attempts<8
@@ -724,15 +728,21 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
                       AND ((state='PENDING' AND next_attempt_at<=clock_timestamp())
                         OR (state='LEASED' AND lease_until<=clock_timestamp()))
                     ORDER BY next_attempt_at,receipt_id LIMIT 1 FOR UPDATE SKIP LOCKED
-                ) UPDATE nd_async_result_outbox o SET state='LEASED',lease_token=due.token,
-                    lease_until=due.cutoff,attempts=due.attempt
-                FROM due JOIN nd_async_inbox i USING (receipt_id) WHERE o.receipt_id=due.receipt_id
-                RETURNING due.receipt_id::text AS id,due.token::text AS token,due.wire,due.attempt AS attempts,
+                ), installed AS (
+                    UPDATE nd_async_result_outbox o SET state='LEASED',lease_token=due.token,
+                        lease_until=due.cutoff,attempts=due.attempt
+                    FROM due WHERE o.receipt_id=due.receipt_id RETURNING o.receipt_id
+                )
+                SELECT due.receipt_id::text AS id,due.token::text AS token,due.wire,due.attempt AS attempts,
                     due.cutoff::text AS cutoff,due.next_attempt_at::text AS scheduled,due.last_failure AS prior_failure,
                     encode(sha256(convert_to(due.wire,'UTF8')),'hex') AS wire_digest,
                     i.receiver_trace_id,i.receiver_parent_span_id,i.message_id,i.invocation_id,
-                    i.digest,i.result,i.rejection,due.send_until,$decision AS decision_digest$binding
+                    i.digest,i.result,i.rejection,due.send_until,$decision AS decision_digest$binding,
+                    installed.receipt_id IS NOT NULL AS written
+                FROM due LEFT JOIN installed USING (receipt_id) LEFT JOIN nd_async_inbox i USING (receipt_id)
             """.trimIndent(), args).singleOrNull()?.also { claim ->
+                // A suppressed UPDATE can still have trigger side effects. Only an empty selection is idle.
+                check(claim.boolean("written"))
                 // Flush deferred writes before comparing the stored decision with the locked selection.
                 execute("SET CONSTRAINTS ALL IMMEDIATE")
                 check(fetchAll("SELECT 1 FROM nd_async_result_outbox WHERE $intact", claim.claimArgs()).size == 1)

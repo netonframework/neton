@@ -60,11 +60,12 @@ class RestoredOutboxReconciliation(db: DbContext, scope: OutboxScope, writer: Ou
 internal class OutboxReader(private val db: DbContext, private val bridge: DurableTransactionBridge,
     private val scope: OutboxScope, private val writer: OutboxWriter) {
 
-    suspend fun status(operationId: String, access: OutboxReadAccess): OutboxOperationStatus {
+    suspend fun status(operationId: String, access: OutboxReadAccess,
+        activation: MigrationActivationReceipt? = null): OutboxOperationStatus {
         checkBoundary(operationId)
         if (!access.allowed(scope, operationId)) return OutboxOperationStatus.Forbidden
         val observation = try {
-            bridge.standalone(write = false) {
+            val read: suspend DbContext.() -> OutboxOperationStatus = read@{
                 val row = fetchAll("""
                     SELECT (s.details_compacted OR s.retention_until<=extract(epoch FROM clock_timestamp())) AS expired,
                       o.message_id::text AS message_id,o.target_id,o.delivery_state,o.receipt_id,o.attempts,
@@ -74,15 +75,16 @@ internal class OutboxReader(private val db: DbContext, private val bridge: Durab
                       AND s.operation_id=CAST(CAST(:id AS text) AS uuid)
                 """.trimIndent(), mapOf("namespace" to scope.namespace, "tenant" to scope.tenant,
                     "caller" to scope.caller, "id" to operationId)).singleOrNull()
-                    ?: return@standalone OutboxOperationStatus.NotFound(writer)
-                if (row.boolean("expired")) return@standalone OutboxOperationStatus.Expired
-                val messageId = row.stringOrNull("message_id") ?: return@standalone OutboxOperationStatus.Unknown
+                    ?: return@read OutboxOperationStatus.NotFound(writer)
+                if (row.boolean("expired")) return@read OutboxOperationStatus.Expired
+                val messageId = row.stringOrNull("message_id") ?: return@read OutboxOperationStatus.Unknown
                 if (!intactMembership(operationId, row.stringOrNull("group_id")))
-                    return@standalone OutboxOperationStatus.Unknown
+                    return@read OutboxOperationStatus.Unknown
                 OutboxOperationStatus.Found(OutboxOperationView(operationId, messageId, row.string("target_id"),
                     OutboxDeliveryState.valueOf(row.string("delivery_state")), row.stringOrNull("receipt_id"),
                     row.int("attempts"), writer))
             }
+            if (activation == null) bridge.standalone(write = false, block = read) else bridge.readAudit(activation, read)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
@@ -93,17 +95,19 @@ internal class OutboxReader(private val db: DbContext, private val bridge: Durab
     }
 
     suspend fun fanOutStatus(invocationId: String, access: OutboxReadAccess,
-        proveAuthority: (suspend () -> Boolean)? = null): OutboxFanOutStatus {
+        proveAuthority: (suspend () -> MigrationActivationReceipt?)? = null): OutboxFanOutStatus {
         checkBoundary(invocationId)
         return withTimeoutOrNull(AUTHORITY_READ_MILLIS) {
             if (!access.allowed(scope, invocationId)) return@withTimeoutOrNull OutboxFanOutStatus.Forbidden
+            val activation = proveAuthority?.invoke()
             if (proveAuthority != null) {
-                if (!proveAuthority()) return@withTimeoutOrNull OutboxFanOutStatus.Unknown
+                if (activation == null) return@withTimeoutOrNull OutboxFanOutStatus.Unknown
                 if (!access.allowed(scope, invocationId)) return@withTimeoutOrNull OutboxFanOutStatus.Forbidden
             }
             val observation = try {
                 db.transaction {
-                    if (lockReadWriter() != null) readFanOut(invocationId) else OutboxFanOutStatus.Unknown
+                    if (lockReadWriter() == null) return@transaction OutboxFanOutStatus.Unknown
+                    readFanOut(invocationId).also { verifyReadActivation(activation) }
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -127,7 +131,7 @@ internal class OutboxReader(private val db: DbContext, private val bridge: Durab
     }
 
     /** The caller has proven activation. Resolve the original key and group in one writer snapshot. */
-    suspend fun findSubmission(key: String): SubmissionLookup {
+    suspend fun findSubmission(key: String, activation: MigrationActivationReceipt? = null): SubmissionLookup {
         require(key.isNotBlank() && key.length <= 128 && '\u0000' !in key &&
             key.encodeToByteArray(throwOnInvalidSequence = true).size <= 128)
         check(!db.inTransaction())
@@ -148,15 +152,16 @@ internal class OutboxReader(private val db: DbContext, private val bridge: Durab
                     WHERE s.namespace=:ns AND s.tenant=:tenant AND s.caller_scope=:caller AND s.submission_key=:key
                 """.trimIndent(), mapOf("ns" to scope.namespace, "tenant" to scope.tenant,
                     "caller" to scope.caller, "key" to key)).singleOrNull()
-                    ?: return@transaction SubmissionLookup.NotFound(writer)
-                val id = row.string("id")
-                when {
+                val result = when {
+                    row == null -> SubmissionLookup.NotFound(writer)
                     !row.boolean("bound") -> SubmissionLookup.Unknown
                     row.boolean("expired") -> SubmissionLookup.Expired
-                    !row.boolean("published") && !(profile.boolean("plans_enabled") && hasCompleteSenderPlan(id)) ->
+                    !row.boolean("published") && !(profile.boolean("plans_enabled") && hasCompleteSenderPlan(row.string("id"))) ->
                         SubmissionLookup.Unknown
-                    else -> SubmissionLookup.Found(SubmissionReceipt(id))
+                    else -> SubmissionLookup.Found(SubmissionReceipt(row.string("id")))
                 }
+                verifyReadActivation(activation)
+                result
             }
         } catch (cancelled: CancellationException) {
             throw cancelled

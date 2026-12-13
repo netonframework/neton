@@ -58,7 +58,7 @@ class OutboxAuthorityRead(
             val activation = boundedResolver.resolve()
             if (!authorize()) throw CommandDenied()
             if (activation == null) return@withTimeoutOrNull SubmissionLookup.Unknown
-            val result = OutboxReader(targetDb, DurableTransactionBridge(targetDb, writer), scope, writer).findSubmission(key)
+            val result = OutboxReader(targetDb, DurableTransactionBridge(targetDb, writer), scope, writer).findSubmission(key, activation)
             if (!authorize()) throw CommandDenied()
             result
         } ?: SubmissionLookup.Unknown
@@ -70,19 +70,20 @@ class OutboxAuthorityRead(
         check(!targetDb.inTransaction()) { "Outbox authority status must not join a caller transaction" }
         return withTimeoutOrNull(AUTHORITY_READ_MILLIS) {
             if (!access.allowed(scope, operationId)) return@withTimeoutOrNull OutboxOperationStatus.Forbidden
-            if (boundedResolver.resolve() == null) return@withTimeoutOrNull OutboxOperationStatus.Unknown
+            val activation = boundedResolver.resolve() ?: return@withTimeoutOrNull OutboxOperationStatus.Unknown
             // The local reader checks current authorization and the live writer fence before serving status.
-            DurableClient(targetDb, scope, writer).status(operationId, access)
+            OutboxReader(targetDb, DurableTransactionBridge(targetDb, writer), scope, writer)
+                .status(operationId, access, activation)
         } ?: OutboxOperationStatus.Unknown
     }
 
     /** Observe the whole invocation only at the proven target under its current writer fence. */
     suspend fun fanOutStatus(scope: OutboxScope, invocationId: String, access: OutboxReadAccess): OutboxFanOutStatus =
-        OutboxFanOut(targetDb, scope, writer).status(invocationId, access) { boundedResolver.resolve() != null }
+        OutboxFanOut(targetDb, scope, writer).status(invocationId, access) { boundedResolver.resolve() }
 
     /** Read the fixed COMMAND targets and their committed results at the verified target only. */
     suspend fun senderResultStatus(scope: OutboxScope, operationId: String, access: OutboxReadAccess): SenderResultPlanStatus =
-        SenderTargetResults(targetDb, scope, writer).statusAt(operationId, access) { boundedResolver.resolve() != null }
+        SenderTargetResults(targetDb, scope, writer).statusAt(operationId, access) { boundedResolver.resolve() }
 
     /** Re-prove authority on every read, including the final snapshot at the deadline. */
     suspend fun awaitSenderResults(scope: OutboxScope, operationId: String, waitMillis: Long,
@@ -124,7 +125,7 @@ class OutboxAuthorityRead(
     /** Return only an exact committed terminal at the proven target. Null never proves non-delivery. */
     suspend fun proveObservedResult(scope: OutboxScope, proof: SenderResultProofRequest,
         access: SenderResultPushAccess): SenderResultPushAck? =
-        SenderTargetResults(targetDb, scope, writer).proveAt(proof, access) { boundedResolver.resolve() != null }
+        SenderTargetResults(targetDb, scope, writer).proveAt(proof, access) { boundedResolver.resolve() }
 
     /** Accept late evidence only at the proven sender. UNKNOWN is never an acknowledgement. */
     suspend fun observePushedResult(scope: OutboxScope, push: SenderResultPush,
@@ -181,8 +182,8 @@ class OutboxAuthorityRead(
         recovery.validateLookup(command, actor)
         if (!authorize()) throw CommandDenied()
         val audit = authorityRead {
-            if (boundedResolver.resolve() == null) return@authorityRead AuthorityLookup.Unknown
-            recovery.auditAtWriter(command, actor)?.let { AuthorityLookup.Found(it) } ?: AuthorityLookup.NotFound
+            val activation = boundedResolver.resolve() ?: return@authorityRead AuthorityLookup.Unknown
+            recovery.auditAtWriter(command, actor, activation)?.let { AuthorityLookup.Found(it) } ?: AuthorityLookup.NotFound
         }
         if (!authorize()) throw CommandDenied()
         return audit
@@ -192,7 +193,7 @@ class OutboxAuthorityRead(
     suspend fun lookupRecoveryAudit(scope: OutboxScope, commandId: String, actor: String,
         authorize: suspend () -> Boolean): AuthorityLookup<OutboxRecoveryAudit> =
         OutboxRecovery(targetDb, scope, writer).lookupAuditAt(commandId, actor, authorize) {
-            boundedResolver.resolve() != null
+            boundedResolver.resolve()
         }
 }
 

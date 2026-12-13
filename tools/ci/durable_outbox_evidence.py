@@ -15,7 +15,7 @@ from pathlib import Path
 
 from durable_dc03 import ROOT, database, expect, hold_outbox_row, hold_table, request, start, stop
 from durable_outbox_drain import hold_receipt
-from durable_outbox_copy import reject_activation_drift, wait_for
+from durable_outbox_copy import read_across_activation_change, reject_activation_drift, wait_for
 from outbox_recovery_integrity import verify as verify_recovery
 from saga_forward_cutover import kill, unread_post
 
@@ -273,6 +273,10 @@ def migrate_recovery_history(stack, binary, token, send_uri, send_sql, sender, r
         expect(request(sender, "/outbox/recover", command, token), (503, b"UNKNOWN"))
     command, original = receipts[0]
     absent = json.dumps(dict(json.loads(command), commandId="never-issued"))
+    if not saturated and not late:
+        for read in (by_key, routed):
+            for wire in (command, absent):
+                expect(read_across_activation_change(target_sql, lambda: read(wire)), (503, b"UNKNOWN"))
     expect(by_key(absent), (404, b"NOT_FOUND"))
     expect(routed(absent), (404, b"NOT_FOUND"))
     if not saturated:

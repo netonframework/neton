@@ -16,7 +16,7 @@ from unittest.mock import patch
 
 from durable_dc03 import ROOT, _hold_fixture_lock, database, expect, hold_table, request, start, stop
 from durable_outbox_backup import PREPARE, QUARANTINE
-from durable_outbox_copy import reject_activation_drift, wait_for
+from durable_outbox_copy import read_across_activation_change, reject_activation_drift, wait_for
 from durable_query_command import cutover_single_plan
 from saga_forward_cutover import unread_post
 from saga_recovery_capacity import process_log
@@ -232,6 +232,8 @@ def run(binary):
                                      worker, auth, target_binding, check_standby=standby,
                                      upgrade_plan_schema=callback_effect_schema)
         authority_process, port = start(stack, binary, "migration", target_db, auth, cutover=config)
+        for path, body in ((status_path, ""), (proof_path, proof_for("audit"))):
+            expect(read_across_activation_change(target_sql, lambda: request(port, path, body, auth))[0], 503)
         expect(request(port, status_path, "", peer_auth["audit"])[0], 401)
         expect(request(port, key_path, key_wire, auth), (200, op))
         with _hold_fixture_lock(target_sql, "SELECT pg_backend_pid() FROM nd_outbox_writer FOR UPDATE;",

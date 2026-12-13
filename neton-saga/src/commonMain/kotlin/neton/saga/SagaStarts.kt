@@ -29,11 +29,12 @@ class SagaStarts(private val db: DbContext, private val scope: SagaStartScope) {
         require(version > 0 && digest.length == 64 && digest.all { it in '0'..'9' || it in 'a'..'f' })
         return db.transaction {
             limitSerialSagaWaits(lockMillis = 3_000, statementMillis = 8_000)
-            bind(this, flow, key, version, digest, create)
+            bind(this, flow, key, version, digest, create = create)
         }
     }
 
     internal suspend fun bind(tx: DbContext, flow: String, key: String, version: Int, digest: String,
+        readExisting: (suspend DbContext.() -> Row)? = null,
         create: suspend DbContext.(SagaStartReceipt) -> Unit): SagaStartReceipt =
         with(tx) {
             val params = args(flow, key)
@@ -49,7 +50,8 @@ class SagaStarts(private val db: DbContext, private val scope: SagaStartScope) {
                     check(receipt(stored) == it && it.flowVersion == version && stored.string("input_digest") == digest)
                 }
             } else {
-                val prior = checkNotNull(read(params))
+                // A conflict is authoritative only if the owning runtime can prove the binding.
+                val prior = readExisting?.invoke(tx) ?: checkNotNull(read(params))
                 if (prior.int("flow_version") != version || prior.string("input_digest") != digest) throw SagaStartConflict()
                 receipt(prior)
             }

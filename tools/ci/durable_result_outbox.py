@@ -980,6 +980,41 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
             expect(receiver_sql(charges), receipt)
             receiver_sql("DROP TRIGGER clear_result_trace ON nd_async_result_outbox;")
             print("N12-05/DC-39 RESULT proof PASS: stale lineage rejected, post-update loss rolls back charge and audit")
+            inputs = "SELECT payload,accept_until FROM nd_async_inbox;"
+            original_inputs = receiver_sql(inputs)
+            receiver_sql("""
+                CREATE FUNCTION damage_proof_exit() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    IF EXISTS (SELECT FROM nd_async_result_pool_charge WHERE receipt_id=NEW.receipt_id) THEN
+                        RAISE EXCEPTION 'proof fault preceded pool release';
+                    END IF;
+                    IF TG_ARGV[0]='payload' THEN
+                        UPDATE nd_async_inbox SET payload=payload||'-drift' WHERE receipt_id=NEW.receipt_id;
+                    ELSIF TG_ARGV[0]='deadline' THEN
+                        UPDATE nd_async_inbox SET accept_until=accept_until-1 WHERE receipt_id=NEW.receipt_id;
+                    ELSE
+                        CREATE TABLE public.nd_inbox_restore_quarantine(id integer);
+                    END IF;
+                    PERFORM nextval('result_audit_fault');
+                    RETURN NULL;
+                END $$;
+            """)
+            for fault in ("payload", "deadline", "quarantine"):
+                receiver_sql("""
+                    ALTER SEQUENCE result_audit_fault RESTART;
+                    CREATE CONSTRAINT TRIGGER damage_proof_exit AFTER UPDATE OF recovery_audit ON nd_async_result_outbox
+                        DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION damage_proof_exit(:'fault');
+                """, fault=fault)
+                expect(reconcile(), (503, b"UNKNOWN"))
+                expect(receiver_sql("SELECT is_called FROM result_audit_fault;"), "t")
+                expect(receiver_sql(inputs), original_inputs)
+                expect(receiver_sql("SELECT to_regclass('public.nd_inbox_restore_quarantine') IS NULL;"), "t")
+                expect(receiver_sql(snapshot), "PENDING|1|t|t|t")
+                expect(receiver_sql(charges), receipt)
+                expect(receiver_sql("SELECT recovery_audit IS NULL FROM nd_async_result_outbox;"), "t")
+                expect(len(wires), 1)
+                receiver_sql("DROP TRIGGER damage_proof_exit ON nd_async_result_outbox;")
+            print("DC-18/DC-39 RESULT proof PASS: deferred input drift or quarantine rolls back audit and release")
             if late_proof == "leased":
                 hold_proof.set()
                 with ThreadPoolExecutor(1) as executor:

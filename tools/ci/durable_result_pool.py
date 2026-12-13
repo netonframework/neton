@@ -428,7 +428,7 @@ def run(binary, cancel_effect=False, fault=None, migrate=False):
         no_acceptance(loser)
         expect(charges(), winner_receipt)
         if not fault and not cancel_effect:
-            for timing, damage in (("BEFORE", "attempts"), ("AFTER", "trace"),
+            for timing, damage in (("BEFORE", "suppressed"), ("BEFORE", "attempts"), ("AFTER", "trace"),
                                    ("BEFORE", "schedule"), ("BEFORE", "failure"), ("AFTER", "charge")):
                 if damage == "charge":
                     receiver("ALTER TABLE nd_async_result_pool_charge DISABLE TRIGGER nd_guard_async_result_pool_charge;")
@@ -436,7 +436,16 @@ def run(binary, cancel_effect=False, fault=None, migrate=False):
                     CREATE SEQUENCE result_claim_witness;
                     CREATE FUNCTION damage_claim() RETURNS trigger LANGUAGE plpgsql AS $$
                     BEGIN
-                        IF TG_ARGV[0]='schedule' THEN
+                        IF TG_ARGV[0]='suppressed' THEN
+                            UPDATE nd_async_result_outbox SET state='CONFIRMED',last_failure=NULL,
+                                lease_token=NULL,lease_until=NULL WHERE receipt_id=OLD.receipt_id;
+                            IF NOT FOUND OR EXISTS (SELECT FROM nd_async_result_pool_charge
+                                                    WHERE receipt_id=OLD.receipt_id) THEN
+                                RAISE EXCEPTION 'suppressed claim did not release its charge';
+                            END IF;
+                            PERFORM nextval('result_claim_witness');
+                            RETURN NULL;
+                        ELSIF TG_ARGV[0]='schedule' THEN
                             NEW.next_attempt_at := OLD.next_attempt_at + interval '1 day';
                         ELSIF TG_ARGV[0]='failure' THEN
                             NEW.last_failure := 'ATTEMPTS_EXHAUSTED';

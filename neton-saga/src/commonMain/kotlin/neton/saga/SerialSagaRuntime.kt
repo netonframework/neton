@@ -74,8 +74,10 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
     suspend fun start(flow: String, key: String, version: Int, input: JsonElement): SagaStartReceipt {
         boundary()
         val pending = db.transaction(this) { enqueueStart(flow, key, version, input) }
-        if (status(pending.sagaId) == null) throw SagaStartConflict()
-        return SagaStartReceipt(pending.sagaId, pending.flowVersion)
+        val committed = findStart(flow, key) ?: throw SerialSagaWriterFenced()
+        if (committed.sagaId != pending.sagaId || committed.flowVersion != pending.flowVersion)
+            throw SerialSagaWriterFenced()
+        return committed
     }
 
     internal suspend fun <T> prepareStart(context: DbContext, block: suspend DbContext.() -> T): T {
@@ -96,7 +98,13 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
         val trace = currentHttpTrace()
         var created = false
         val digest = serialSagaDigest("neton-serial-saga-start-v1:$payload")
-        val receipt = starts.bind(this, flow, key, version, digest) { receipt ->
+        suspend fun DbContext.existingStart(): Row {
+            val row = serialStartView(scope, writeDb.poolKey, effects, "b.flow_name=:flow AND b.start_key=:key",
+                mapOf("flow" to flow, "key" to key), replayPayload = payload)
+            if (row == null || !row.boolean("complete")) throw SerialSagaWriterFenced()
+            return row
+        }
+        val receipt = starts.bind(this, flow, key, version, digest, readExisting = { existingStart() }) { receipt ->
             created = true
             val definition = requireNotNull(definitions[flow to version]) { "Unsupported Saga flow/version" }
             require(definition.inputSchema.accepts(input)) { "Saga input schema rejected payload" }
@@ -122,14 +130,13 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
             }
         }
         if (!created) {
-            val saved = lock(receipt.sagaId) ?: throw SagaStartConflict()
+            val saved = lock(receipt.sagaId) ?: throw SerialSagaWriterFenced()
             val pending = saved.current?.let {
                 findInvocation(saved, it, includeDrain = true) ?: throw SerialSagaWriterFenced()
             }
             verifySagaStartBeforeCommit {
-                val row = serialStartView(scope, writeDb.poolKey, effects, "b.flow_name=:flow AND b.start_key=:key",
-                    mapOf("flow" to flow, "key" to key))
-                if (row == null || !row.boolean("complete") || row.string("saga_id") != receipt.sagaId ||
+                val row = existingStart()
+                if (row.string("saga_id") != receipt.sagaId ||
                     row.int("flow_version") != version || row.string("input_digest") != digest)
                     throw SerialSagaWriterFenced()
                 // A replay owns the checkpoint lock. A still-valid shape is not proof that
@@ -162,10 +169,16 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
     suspend fun status(sagaId: String): SerialSagaStatus? {
         boundary()
         return db.transaction {
-            requireSerialSagaLocalRead(scope, writerEpoch, writeDb)
-            val saga = lock(sagaId) ?: return@transaction null
-            SerialSagaStatus(saga.id, saga.flow, saga.version, saga.revision, saga.state,
-                saga.current?.let { invocation(saga, it).intent }, saga.stop, saga.attention)
+            val pool = requireSerialSagaLocalRead(scope, writerEpoch, writeDb)
+            if (sagaId.length != 32 || sagaId.any { it !in '0'..'9' && it !in 'a'..'f' }) return@transaction null
+            val row = serialStartView(scope, pool, effects, "b.saga_id=CAST(:id AS uuid)",
+                mapOf("id" to sagaId), includeIntent = true) ?: return@transaction null
+            if (!row.boolean("complete")) throw SerialSagaWriterFenced()
+            val version = row.int("flow_version")
+            SerialSagaStatus(sagaId, row.string("flow_name"), version, row.int("revision"),
+                SerialSagaState.valueOf(row.string("state")), row.stringOrNull("current_invocation")?.let {
+                    row.intent(sagaId, version)
+                }, row.stringOrNull("stop_reason"), row.stringOrNull("attention_reason"))
         }
     }
 
@@ -909,12 +922,16 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
         stringOrNull("trace_id"), stringOrNull("start_span_id"))
     }
 
-    private fun Row.invocation(saga: Checkpoint, includeDrain: Boolean = false): Invocation {
-        val ref = SagaInvocationRef(saga.id, saga.version, string("step_id"),
+    private fun Row.intent(id: String, version: Int): SagaStepIntent {
+        val ref = SagaInvocationRef(id, version, string("step_id"),
             SagaStepDirection.valueOf(string("direction")), string("invocation_id"))
+        return SagaStepIntent(ref, string("participant"), string("operation"), int("input_schema"),
+            int("result_schema"), Json.parseToJsonElement(string("payload_json")), long("deadline_ms"), compensation())
+    }
+
+    private fun Row.invocation(saga: Checkpoint, includeDrain: Boolean = false): Invocation {
         return Invocation(
-            SagaStepIntent(ref, string("participant"), string("operation"), int("input_schema"),
-                int("result_schema"), Json.parseToJsonElement(string("payload_json")), long("deadline_ms"), compensation()),
+            intent(saga.id, saga.version),
             int("ordinal"), int("attempt"), int("attempt_limit"), long("due_ms"), int("retry_ms"),
             int("lease_ms"), longOrNull("lease_until_ms"), boolean("abandoned"),
             stringOrNull("result_json")?.let { Json.decodeFromString<SagaStepResult>(it) },

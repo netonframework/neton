@@ -69,7 +69,7 @@ class OutboxFanOut(private val db: DbContext, private val scope: OutboxScope, wr
         pollFanOut(waitMillis) { status(invocationId, access) }
 
     internal suspend fun status(invocationId: String, access: OutboxReadAccess,
-        proveAuthority: suspend () -> Boolean): OutboxFanOutStatus =
+        proveAuthority: suspend () -> MigrationActivationReceipt?): OutboxFanOutStatus =
         reader.fanOutStatus(invocationId, access, proveAuthority)
 
     suspend fun submit(key: String, targets: List<OutboxFanOutTarget>, operationType: String, schemaVersion: Int,

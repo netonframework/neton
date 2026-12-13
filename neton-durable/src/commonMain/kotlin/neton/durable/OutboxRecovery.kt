@@ -111,21 +111,23 @@ class OutboxRecovery(private val db: DbContext, private val scope: OutboxScope, 
         return audit?.receipt
     }
 
-    internal suspend fun auditAtWriter(command: OutboxRecoveryCommand, actor: String): OutboxRecoveryAudit? =
-        gate.readAudit { readAudit(command, actor) }
+    internal suspend fun auditAtWriter(command: OutboxRecoveryCommand, actor: String,
+        activation: MigrationActivationReceipt? = null): OutboxRecoveryAudit? =
+        gate.readAudit(activation) { readAudit(command, actor) }
 
     /** Recover the original arguments and decision without replaying. Authorize the whole actor/scope audit. */
     suspend fun lookupAudit(commandId: String, actor: String,
         authorize: suspend () -> Boolean): AuthorityLookup<OutboxRecoveryAudit> =
-        lookupAuditAt(commandId, actor, authorize) { true }
+        lookupAuditAt(commandId, actor, authorize, null)
 
     internal suspend fun lookupAuditAt(commandId: String, actor: String, authorize: suspend () -> Boolean,
-        proveAuthority: suspend () -> Boolean): AuthorityLookup<OutboxRecoveryAudit> {
+        proveAuthority: (suspend () -> MigrationActivationReceipt?)?): AuthorityLookup<OutboxRecoveryAudit> {
         check(!db.inTransaction()) { "Outbox recovery owns its transaction boundary" }
         require(listOf(actor, commandId).all { it.length in 1..128 && '\u0000' !in it })
         return authorizedAuthorityRead(authorize) {
-            if (!proveAuthority()) return@authorizedAuthorityRead AuthorityLookup.Unknown
-            gate.readAudit { readAudit(commandId, actor) }?.let { AuthorityLookup.Found(it) }
+            val activation = proveAuthority?.invoke()
+            if (proveAuthority != null && activation == null) return@authorizedAuthorityRead AuthorityLookup.Unknown
+            gate.readAudit(activation) { readAudit(commandId, actor) }?.let { AuthorityLookup.Found(it) }
                 ?: AuthorityLookup.NotFound
         }
     }

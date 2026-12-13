@@ -15,7 +15,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from durable_dc03 import ROOT, _hold_fixture_lock, database, expect, request, start, stop
-from durable_outbox_copy import wait_for as wait_until
+from durable_outbox_copy import read_across_activation_change, wait_for as wait_until
 from durable_outbox_trace import OTHER, PARENT, TRACE, WIRE, post
 from durable_query_command import cutover_single_plan
 from saga_forward_cutover import unread_post
@@ -593,6 +593,8 @@ def verify_prepared_cutover(binary):
         expect(status, 200)
         expect(json.loads(replay), first)
         migrated = read_group(port)
+        expect(read_across_activation_change(tgt, lambda: read_group(port))["type"].rsplit(".", 1)[-1], "Unknown")
+        expect(read_group(port), migrated)
         expect(migrated["invocationId"], first["invocationId"])
         tgt("UPDATE nd_outbox SET payload='drift' WHERE target_id='ledger';")
         expect(read_group(port)["type"].rsplit(".", 1)[-1], "Unknown")

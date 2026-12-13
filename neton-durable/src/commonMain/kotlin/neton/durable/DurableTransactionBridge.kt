@@ -12,6 +12,13 @@ import neton.database.api.transactionIdentity
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
 
+// The writer lock may have waited across a cutover. Check the exact receipt even for negative reads.
+internal suspend fun DbContext.verifyReadActivation(activation: MigrationActivationReceipt?) {
+    if (activation == null) return
+    MigrationBatches(this, activation.plan.targetResource).requireCurrentActivation(activation)
+    currentCoroutineContext().ensureActive()
+}
+
 internal fun outboxOperationKey(scope: OutboxScope, operationId: String) =
     mapOf("namespace" to scope.namespace, "tenant" to scope.tenant, "caller" to scope.caller, "id" to operationId)
 
@@ -130,12 +137,12 @@ internal class DurableTransactionBridge(private val db: DbContext, private val w
     }
 
     /** Bound native SQL waits before attempting to acquire the shared writer fence. */
-    suspend fun <R> readAudit(block: suspend DbContext.() -> R): R {
+    suspend fun <R> readAudit(activation: MigrationActivationReceipt? = null, block: suspend DbContext.() -> R): R {
         check(db.transactionIdentity() == null) { "Outbox audit requires its own transaction boundary" }
         return enlisted(write = false) {
             limitOutboxReadStatements()
             lockWriter(write = false)
-            block()
+            block().also { verifyReadActivation(activation) }
         }
     }
 
