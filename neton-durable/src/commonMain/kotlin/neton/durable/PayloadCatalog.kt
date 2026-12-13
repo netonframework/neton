@@ -486,43 +486,50 @@ class PayloadCatalog private constructor(
     suspend fun attach(objectKey: String, owner: String): Boolean {
         references.requireEnlisted()
         if (!owner.isPayloadOwner()) return false
-        if (!attachUnbound(objectKey, owner)) return false
-        return trackManagedReference(objectKey, owner, true, null)
+        val original = attachUnbound(objectKey, owner) ?: return false
+        return trackManagedReference(objectKey, owner, true, original)
     }
 
-    private suspend fun trackManagedReference(objectKey: String, owner: String, attached: Boolean, bound: String?): Boolean {
-        val binding = if (bound == null) "IS NULL" else "=:owner"
-        references.onExit(objectKey, owner) {
+    private suspend fun trackManagedReference(objectKey: String, owner: String, attached: Boolean, original: Row): Boolean {
+        val bound = original.stringOrNull("migration_bound_owner") != null
+        val binding = if (bound) "=:owner" else "IS NULL"
+        references.onExit(objectKey, owner, original.string("binding")) { expected ->
             verifyReference("""$predicate AND $unboundUpload AND $directOwner IS NULL
                 AND (to_jsonb(nd_payload)->>'migration_bound_owner') $binding
                 AND NOT coalesce((to_jsonb(nd_payload)->>'migration_owner_pending')::boolean,false)""",
-                key(objectKey) + ("owner" to owner), attached)
+                key(objectKey) + ("owner" to owner), attached, expected, bound)
         }
         return true
     }
 
-    internal suspend fun verifyMultipartReference(params: Map<String, String>, versioned: Boolean, attached: Boolean) =
-        verifyReference("${versionedMultipartScope(versioned)} AND multipart_step='VERIFIED'", params, attached)
+    internal suspend fun verifyMultipartReference(params: Map<String, String>, versioned: Boolean, attached: Boolean, expected: String) =
+        verifyReference("${versionedMultipartScope(versioned)} AND multipart_step='VERIFIED'", params, attached, expected, true)
 
-    private suspend fun verifyReference(profile: String, params: Map<String, String>, attached: Boolean) {
+    // Only state may change on promotion. Pin the provider version, digest and retention before DML.
+    private val referenceBinding = "encode(sha256(convert_to((to_jsonb(nd_payload)-'state')::text,'UTF8')),'hex')"
+
+    private suspend fun verifyReference(profile: String, params: Map<String, String>, attached: Boolean,
+        expected: String, exclusive: Boolean) {
         if (db.fetchAll("""
             SELECT 1 FROM nd_payload WHERE $profile AND state='LIVE' AND NOT cleanup_final AND $migrationRestoreOpen
+              AND $referenceBinding=:expected
               AND EXISTS (SELECT FROM nd_payload_ref WHERE $predicate AND owner=:owner)=:attached
-        """.trimIndent(), params + ("attached" to attached)).isEmpty()) throw PayloadReferencePaused()
+              ${if (exclusive) "AND NOT EXISTS (SELECT FROM nd_payload_ref WHERE $predicate AND owner<>:owner)" else ""}
+        """.trimIndent(), params + mapOf("attached" to attached, "expected" to expected)).isEmpty()) throw PayloadReferencePaused()
     }
 
     // MigrationBatches already owns the transfer gate and the staged payload row.
     internal suspend fun pinMigrationBatch(objectKey: String, receipt: String): Boolean {
         check(db.inTransaction())
-        return attachUnbound(objectKey, "$MIGRATION_PIN$receipt")
+        return attachUnbound(objectKey, "$MIGRATION_PIN$receipt") != null
     }
 
-    private suspend fun attachUnbound(objectKey: String, owner: String): Boolean {
-        val row = lock(objectKey, ownershipChange = true) ?: return false
-        if (row.stringOrNull("multipart_owner") != null || row.stringOrNull("direct_owner") != null) return false
-        if (row.stringOrNull("migration_bound_owner") != null) return false
-        if (row.string("state") !in setOf("STAGED", "LIVE") || row.integrityProblem() != null) return false
-        return attachLocked(objectKey, owner)
+    private suspend fun attachUnbound(objectKey: String, owner: String): Row? {
+        val row = lock(objectKey, ownershipChange = true, reference = true) ?: return null
+        if (row.stringOrNull("multipart_owner") != null || row.stringOrNull("direct_owner") != null) return null
+        if (row.stringOrNull("migration_bound_owner") != null) return null
+        if (row.string("state") !in setOf("STAGED", "LIVE") || row.integrityProblem() != null) return null
+        return row.takeIf { attachLocked(objectKey, owner) }
     }
 
     private suspend fun attachLocked(objectKey: String, owner: String): Boolean = db.joinedMutation {
@@ -549,19 +556,20 @@ class PayloadCatalog private constructor(
         val row = lockDirectReference(owner, upload) ?: return false
         if (row.integrityProblem() != null) return false
         if (!attachLocked(upload.key, owner)) return false
-        return trackDirectReference(owner, upload, true)
+        return trackDirectReference(owner, upload, true, row.string("binding"))
     }
 
     /** The same owner, handle and transaction requirements apply to detaching. */
     suspend fun detachExternal(owner: String, upload: PayloadUpload): Boolean {
-        lockDirectReference(owner, upload) ?: return false
+        val row = lockDirectReference(owner, upload) ?: return false
         if (!detachLocked(upload.key, owner)) return false
-        return trackDirectReference(owner, upload, false)
+        return trackDirectReference(owner, upload, false, row.string("binding"))
     }
 
-    private suspend fun trackDirectReference(owner: String, upload: PayloadUpload, attached: Boolean): Boolean {
-        references.onExit(upload.key, owner) {
-            verifyReference("${directScope(owner)} AND upload_phase='EXTERNAL_CLOSED'", directParams(owner, upload), attached)
+    private suspend fun trackDirectReference(owner: String, upload: PayloadUpload, attached: Boolean, binding: String): Boolean {
+        references.onExit(upload.key, owner, binding) { expected ->
+            verifyReference("${directScope(owner)} AND upload_phase='EXTERNAL_CLOSED'", directParams(owner, upload),
+                attached, expected, true)
         }
         return true
     }
@@ -570,7 +578,7 @@ class PayloadCatalog private constructor(
         checkNotNull(externalClosureVerifier)
         references.requireEnlisted()
         return db.fetchAll("""
-            SELECT integrity_problem FROM nd_payload WHERE ${directScope(owner)}
+            SELECT integrity_problem,$referenceBinding AS binding FROM nd_payload WHERE ${directScope(owner)}
               AND upload_phase='EXTERNAL_CLOSED' AND state IN ('STAGED','LIVE') AND $migrationRestoreOpen FOR UPDATE
         """.trimIndent(), directParams(owner, upload)).singleOrNull()
     }
@@ -1038,43 +1046,51 @@ class PayloadCatalog private constructor(
         """.trimIndent(), params).singleOrNull()?.stringOrNull("provider_version")
     }
 
-    internal suspend fun attachMultipart(params: Map<String, String>, versioned: Boolean): Boolean {
+    internal suspend fun attachMultipart(params: Map<String, String>, versioned: Boolean): String? {
         check(db.inTransaction())
         val row = db.fetchAll("""
-            SELECT state,integrity_problem FROM nd_payload WHERE ${versionedMultipartScope(versioned)} AND multipart_step='VERIFIED'
+            SELECT state,integrity_problem,$referenceBinding AS binding FROM nd_payload
+            WHERE ${versionedMultipartScope(versioned)} AND multipart_step='VERIFIED'
               AND $migrationRestoreOpen FOR UPDATE
-        """.trimIndent(), params).singleOrNull() ?: return false
-        if (row.string("state") !in setOf("STAGED", "LIVE") || row.integrityProblem() != null) return false
-        return attachLocked(params.getValue("key"), params.getValue("owner"))
+        """.trimIndent(), params).singleOrNull() ?: return null
+        if (row.string("state") !in setOf("STAGED", "LIVE") || row.integrityProblem() != null) return null
+        return row.string("binding").takeIf { attachLocked(params.getValue("key"), params.getValue("owner")) }
     }
 
-    internal suspend fun detachMultipart(params: Map<String, String>, versioned: Boolean): Boolean {
+    internal suspend fun detachMultipart(params: Map<String, String>, versioned: Boolean): String? {
         check(db.inTransaction())
-        if (db.fetchAll("SELECT 1 FROM nd_payload WHERE ${versionedMultipartScope(versioned)} AND multipart_step='VERIFIED' AND $migrationRestoreOpen FOR UPDATE",
-                params).isEmpty()) return false
-        return detachLocked(params.getValue("key"), params.getValue("owner"))
+        val row = db.fetchAll("""
+            SELECT $referenceBinding AS binding FROM nd_payload
+            WHERE ${versionedMultipartScope(versioned)} AND multipart_step='VERIFIED' AND $migrationRestoreOpen FOR UPDATE
+        """.trimIndent(), params).singleOrNull() ?: return null
+        return row.string("binding").takeIf { detachLocked(params.getValue("key"), params.getValue("owner")) }
     }
 
     /** Join the locked owner transaction. False leaves the reference intact if the last-owner cleanup
      * budget is busy or full. Do not commit the corresponding owner removal on false.
+     * A suppressed delete after admission throws [PayloadReferencePaused] and requires rollback.
      */
     suspend fun detach(objectKey: String, owner: String): Boolean {
         references.requireEnlisted()
         if (!owner.isPayloadOwner()) return false
-        val row = lock(objectKey, ownershipChange = true) ?: return false
+        val row = lock(objectKey, ownershipChange = true, reference = true) ?: return false
         if (row.stringOrNull("multipart_owner") != null || row.stringOrNull("direct_owner") != null) return false
         row.stringOrNull("migration_bound_owner")?.let {
             if (it != owner || row.boolean("migration_owner_pending")) return false
         }
         if (!detachLocked(objectKey, owner)) return false
-        return trackManagedReference(objectKey, owner, false, row.stringOrNull("migration_bound_owner"))
+        return trackManagedReference(objectKey, owner, false, row)
     }
 
     private suspend fun detachLocked(objectKey: String, owner: String): Boolean {
         if (!db.hasReference(objectKey, owner)) return false
         if (db.fetchAll("SELECT 1 FROM nd_payload_ref WHERE $predicate AND owner<>:owner LIMIT 1",
                 key(objectKey) + ("owner" to owner)).isEmpty() && !db.reserveCleanupCapacity()) return false
-        return db.execute("DELETE FROM nd_payload_ref WHERE $predicate AND owner=:owner", key(objectKey) + ("owner" to owner)) == 1L
+        return db.joinedMutation {
+            if (execute("DELETE FROM nd_payload_ref WHERE $predicate AND owner=:owner",
+                    key(objectKey) + ("owner" to owner)) != 1L) throw PayloadReferencePaused()
+            true
+        }
     }
 
     /** A fixed, non-renewable lease for a bounded, buffered read. */
@@ -1669,7 +1685,7 @@ class PayloadCatalog private constructor(
     private fun key(objectKey: String) = mapOf("tenant" to tenant, "key" to objectKey)
 
     private suspend fun lock(objectKey: String, migrationRead: Boolean = false, ownershipChange: Boolean = false,
-        collecting: Boolean = false): Row? = db.fetchAll(
+        collecting: Boolean = false, reference: Boolean = false): Row? = db.fetchAll(
         """SELECT state,digest,upload_phase,integrity_problem,cleanup_final::int::bigint AS finalized,
             to_jsonb(nd_payload)->>'provider_version' AS provider_version,
             to_jsonb(nd_payload)->>'multipart_nonce' AS multipart_nonce,
@@ -1679,6 +1695,7 @@ class PayloadCatalog private constructor(
             $directOwner AS direct_owner,
             to_jsonb(nd_payload)->>'multipart_store' AS multipart_store
             ${if (collecting) ",$collectionBinding AS binding" else ""}
+            ${if (reference) ",$referenceBinding AS binding" else ""}
             ${if (migrationRead) """,CASE WHEN isfinite(retain_until) THEN ceil(extract(epoch FROM retain_until)*1000)::bigint
                     END AS retain_ms""" else ""}
             ${if (ownershipChange) """,to_jsonb(nd_payload)->>'migration_bound_owner' AS migration_bound_owner,

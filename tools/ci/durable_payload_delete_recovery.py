@@ -13,6 +13,7 @@ from urllib.parse import parse_qs, urlsplit
 from durable_dc03 import ROOT, database, expect, request, start
 from durable_external_payload_migration import object_relay
 from durable_outbox_copy import wait_for
+from durable_payload import verify_reference_binding
 from durable_payload_external_closure import Minio
 from saga_forward_cutover import kill, unread_post
 from direct_probe_fault import block_release, reconcile
@@ -177,6 +178,7 @@ def run(binary, multipart):
             expect(ok("direct-close", upload), "CLOSED")
             expect(ok("direct-stage-version", upload), "STAGED")
         expect(ok(f"{prefix}-attach", upload), "ATTACHED")
+        verify_reference_binding(sql, call, f"{prefix}-detach", upload)
         expect(ok(f"{prefix}-detach", upload), "DETACHED")
         original = sql("SELECT provider_version FROM nd_payload WHERE object_key=:'key';", key=key)
         assert original

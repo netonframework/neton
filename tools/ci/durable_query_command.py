@@ -222,6 +222,35 @@ def verify_intent(binary):
                     expect(sql(f"SELECT count(*) FROM {table};"), "0")
             sql("DROP TRIGGER drift_query ON fixture_query_effect;")
         sql("DROP FUNCTION drift_query();")
+        sql((ROOT / "neton-durable/sql/postgresql/V050__sender_terminal_conflict.sql").read_text())
+        sql("CREATE SEQUENCE evidence_written;")
+        for mutation in ("""
+            INSERT INTO nd_remote_result(operation_id,target_id,receipt_id,result_version,state,result)
+            VALUES (NEW.operation_id,'other','00000000-0000-4000-8000-000000000001',1,'SUCCEEDED','7');
+        """, """
+            UPDATE nd_result_target SET terminal_conflict_digest=repeat('a',64),terminal_conflict_at_ms=1
+            WHERE operation_id=NEW.operation_id AND target_id='other';
+        """):
+            sql(f"""
+                CREATE FUNCTION drift_evidence() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    {mutation}
+                    IF NOT FOUND THEN RAISE EXCEPTION 'missing second target'; END IF;
+                    PERFORM nextval('evidence_written');
+                    RETURN NEW;
+                END $$;
+                CREATE CONSTRAINT TRIGGER drift_evidence AFTER INSERT ON fixture_query_effect
+                    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION drift_evidence();
+            """)
+            for prepared in (False, True):
+                # Sequence advances survive rollback, ruling out rejection before the deferred write.
+                sql("SELECT setval('evidence_written',1,false);")
+                expect(enqueue(port, prepared=prepared), (503, b"ADMISSION_REJECTED"))
+                expect(sql("SELECT is_called FROM evidence_written;"), "t")
+                for table in ("fixture_query_effect", "nd_submission", "nd_result_plan", "nd_result_target",
+                              "nd_remote_result"):
+                    expect(sql(f"SELECT count(*) FROM {table};"), "0")
+            sql("DROP TRIGGER drift_evidence ON fixture_query_effect; DROP FUNCTION drift_evidence();")
         expect(enqueue(port, roll_back=True, prepared=True), (409, b"ROLLED_BACK"))
         for table in ("fixture_query_effect", "nd_submission", "nd_result_plan", "nd_result_target"):
             expect(sql(f"SELECT count(*) FROM {table};"), "0")

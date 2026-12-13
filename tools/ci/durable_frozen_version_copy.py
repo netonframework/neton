@@ -15,6 +15,7 @@ from urllib.parse import parse_qs, urlsplit
 from durable_dc03 import ROOT, database, expect, reject_async_commit, request, start, stop
 from durable_external_payload_migration import archive_target, object_relay, restore_quarantined_target
 from durable_outbox_copy import wait_for
+from durable_payload import verify_reference_binding
 from durable_payload_external_closure import Minio
 from saga_forward_cutover import kill, unread_post
 
@@ -729,6 +730,10 @@ def run(binary, grouped_outbox=None, *, mixed=False, grouped_pool=None, onward=N
         """)
         expect(command("detach", owner_request(first)), refused)
         dest("DROP TRIGGER fixture_skip_detach ON nd_payload_ref; DROP FUNCTION fixture_skip_detach();")
+        original_key = dest("SELECT object_key FROM fixture_installed_payload_owner WHERE owner=:'owner';",
+                            owner=first["targetOwner"])
+        verify_reference_binding(dest, command, "detach", owner_request(first), migrated_key=original_key)
+        expect(audit(), saved_audit)
         expect(dest("""
             SELECT count(*) FROM fixture_installed_payload_owner i JOIN nd_payload_ref r USING(object_key,owner)
             WHERE r.tenant=:'tenant';

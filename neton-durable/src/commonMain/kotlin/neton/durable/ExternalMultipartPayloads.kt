@@ -218,9 +218,10 @@ class ExternalMultipartPayloads internal constructor(
     /** Enlist this broker with `db.transaction(broker)` and lock the authenticated owner before attaching. */
     suspend fun attach(owner: String, upload: PayloadUpload): Boolean {
         references.requireEnlisted()
-        if (!catalog.attachMultipart(scope(owner, upload), versionedStorage != null)) return false
-        references.onExit(upload.key, owner) {
-            catalog.verifyMultipartReference(scope(owner, upload), versionedStorage != null, true)
+        val params = scope(owner, upload)
+        val binding = catalog.attachMultipart(params, versionedStorage != null) ?: return false
+        references.onExit(upload.key, owner, binding) { expected ->
+            catalog.verifyMultipartReference(params, versionedStorage != null, true, expected)
         }
         return true
     }
@@ -228,9 +229,10 @@ class ExternalMultipartPayloads internal constructor(
     /** As for [attach]; false leaves the reference and any required cleanup capacity unchanged. */
     suspend fun detach(owner: String, upload: PayloadUpload): Boolean {
         references.requireEnlisted()
-        if (!catalog.detachMultipart(scope(owner, upload), versionedStorage != null)) return false
-        references.onExit(upload.key, owner) {
-            catalog.verifyMultipartReference(scope(owner, upload), versionedStorage != null, false)
+        val params = scope(owner, upload)
+        val binding = catalog.detachMultipart(params, versionedStorage != null) ?: return false
+        references.onExit(upload.key, owner, binding) { expected ->
+            catalog.verifyMultipartReference(params, versionedStorage != null, false, expected)
         }
         return true
     }

@@ -319,6 +319,32 @@ def run(binary):
         new_commands = [dict(command, identity=callback_ids[command["identity"]["target"]],
                              callbackOperationId=callback_op.decode()) for command in commands]
         callback_wire = json.dumps(dict(operationId=callback_op.decode(), commands=new_commands, localEffect=True))
+        # A replay may attach wires, but it cannot manufacture evidence for either original target.
+        target_sql("""
+            CREATE SEQUENCE callback_evidence_seen;
+            CREATE FUNCTION inject_callback_result() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                INSERT INTO nd_remote_result(operation_id,target_id,receipt_id,result_version,state,result)
+                VALUES (NEW.operation_id,'ledger',gen_random_uuid(),1,'SUCCEEDED','7');
+                PERFORM nextval('callback_evidence_seen');
+                RETURN NEW;
+            END $$;
+            CREATE CONSTRAINT TRIGGER inject_callback_result AFTER INSERT ON fixture_callback_effect
+                DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION inject_callback_result();
+        """)
+        for attempt, (path, body) in enumerate((
+            (command_path + "callback", callback_wire),
+            (prepared, json.dumps(dict(plan=json.loads(registration), commands=new_commands))),
+        ), 1):
+            expect(request(port, path, body, auth), (429, b"REJECTED"))
+            expect(target_sql("SELECT last_value,is_called FROM callback_evidence_seen;"), f"{attempt}|t")
+            expect(request(port, key_path, json.dumps(dict(key=callback_key)), auth), (200, callback_op))
+            expect(target_sql("SELECT count(*) FROM nd_remote_result WHERE operation_id=:'id';",
+                              id=callback_op.decode()), "0")
+            expect(target_sql("SELECT count(*) FROM fixture_callback_effect;"), "0")
+            expect(target_sql("SELECT count(*) FROM nd_result_target WHERE operation_id=:'id' AND query_wire IS NULL;",
+                              id=callback_op.decode()), "2")
+        target_sql("DROP TRIGGER inject_callback_result ON fixture_callback_effect;")
         reject_activation_drift(target_sql, "nd_result_target",
                                 lambda: request(port, command_path + "callback",
                                                 json.dumps(dict(json.loads(callback_wire), localEffect=False)), auth),

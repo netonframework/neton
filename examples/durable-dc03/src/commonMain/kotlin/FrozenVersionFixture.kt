@@ -291,6 +291,9 @@ internal class FrozenVersionFixture(private val source: DbContext, private val t
             } catch (_: neton.durable.DurableCommitUnavailable) {
                 ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
                 ctx.response.text("WAL_UNAVAILABLE")
+            } catch (_: neton.durable.PayloadReferencePaused) {
+                ctx.response.status = HttpStatus.CONFLICT
+                ctx.response.text("REFUSED")
             } catch (_: MigrationBatchConflict) {
                 ctx.response.status = HttpStatus.CONFLICT
                 ctx.response.text("REFUSED")

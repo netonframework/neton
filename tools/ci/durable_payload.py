@@ -16,7 +16,62 @@ from pathlib import Path
 from durable_dc03 import ROOT, _hold_fixture_lock, database, expect, hold_payload_reader, hold_payload_row, hold_table, request, start, stop
 
 
+def verify_reference_binding(sql, call, operation, body, *, migrated_key=None):
+    key = migrated_key or body.split("|")[0]
+    snapshot = """
+        SELECT to_jsonb(p),ARRAY(SELECT owner FROM nd_payload_ref WHERE object_key=p.object_key ORDER BY owner)
+        FROM nd_payload p WHERE object_key=:'key';
+    """
+    before = sql(snapshot, key=key)
+    attaching = operation.endswith("attach")
+    faults = ["digest", "retention"] if attaching else ["suppress", "retention"]
+    if migrated_key or operation.startswith(("direct-", "multipart-")):
+        faults.append("foreign")
+    for fault in faults:
+        sql("""
+            CREATE SEQUENCE ref_drift_seen;
+            -- Run after V058's immutable-version check so the exit proof must catch the drift.
+            CREATE FUNCTION drift_digest() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                NEW.digest := repeat('a',64);
+                PERFORM nextval('ref_drift_seen');
+                RETURN NEW;
+            END $$;
+            CREATE TRIGGER zz_drift_digest BEFORE UPDATE OF digest ON nd_payload
+                FOR EACH ROW EXECUTE FUNCTION drift_digest();
+            CREATE FUNCTION drift_ref() RETURNS trigger LANGUAGE plpgsql AS $$
+            DECLARE k uuid;
+            BEGIN
+                k := CASE WHEN TG_OP='DELETE' THEN OLD.object_key ELSE NEW.object_key END;
+                IF TG_ARGV[0]='foreign' THEN
+                    INSERT INTO nd_payload_ref SELECT tenant,object_key,'foreign-owner' FROM nd_payload WHERE object_key=k;
+                ELSIF TG_ARGV[0]='digest' THEN
+                    UPDATE nd_payload SET digest=digest WHERE object_key=k;
+                    RETURN NULL;
+                ELSE
+                    UPDATE nd_payload SET retain_until=retain_until+interval '1 day' WHERE object_key=k;
+                END IF;
+                IF FOUND THEN PERFORM nextval('ref_drift_seen'); END IF;
+                RETURN NULL;
+            END $$;
+            CREATE :kind TRIGGER drift_ref :phase :event ON nd_payload_ref :timing
+                FOR EACH ROW WHEN (:row.owner <> 'foreign-owner') EXECUTE FUNCTION drift_ref(:'fault');
+        """, kind="" if fault == "suppress" else "CONSTRAINT",
+            phase="BEFORE" if fault == "suppress" else "AFTER",
+            event="INSERT" if attaching else "DELETE", row="NEW" if attaching else "OLD",
+            timing="" if fault == "suppress" else "DEFERRABLE INITIALLY DEFERRED", fault=fault)
+        try:
+            expect(call(operation, body), (409, b"REFUSED"))
+            expect(sql("SELECT is_called FROM ref_drift_seen;"), "t")
+            expect(sql(snapshot, key=key), before)
+        finally:
+            sql("DROP TRIGGER drift_ref ON nd_payload_ref; DROP FUNCTION drift_ref(); "
+                "DROP TRIGGER zz_drift_digest ON nd_payload; DROP FUNCTION drift_digest(); DROP SEQUENCE ref_drift_seen;")
+    print(f"DC-33/DC-54 {operation} PASS: original object and owners survive {faults}")
+
+
 def verify_attach_atomicity(sql, call, operation, body):
+    verify_reference_binding(sql, call, operation, body)
     key = body.split("|")[0]
     for event, table in (("INSERT", "nd_payload_ref"), ("UPDATE OF state", "nd_payload")):
         sql(f"""
@@ -226,6 +281,7 @@ def run(binary):
                 DROP SEQUENCE fixture_ref_inserted,fixture_ref_deferred,fixture_post_join;
             """)
             print("DC-54 payload PASS: caught JOIN preserves original failure without flushing deferred writes")
+            verify_reference_binding(sql, call, "detach", f"{key}|owner")
             expect(exists(key), True)
             expect(call("read", f"{alias}|owner|{uuid.uuid4()}"), (409, b"REFUSED"))
             expect(call("detach", f"{alias}|owner"), (409, b"REFUSED"))

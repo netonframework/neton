@@ -351,6 +351,7 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
                             catch (_: MigrationBatchConflict) { null }
                             catch (_: MigrationPayloadCopyRejected) { null }
                             catch (_: MigrationPayloadCopyRejectedForFixture) { null }
+                            catch (_: PayloadReferencePaused) { null }
                             catch (_: PayloadIntegrityFailure) { null }
                             catch (_: PayloadLeaseExpired) { null }
                             catch (_: IllegalArgumentException) { null }

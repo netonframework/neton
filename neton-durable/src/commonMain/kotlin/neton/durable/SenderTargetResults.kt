@@ -126,8 +126,10 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
                 throw SubmissionConflict()
             val id = mapOf("id" to operationId)
             val snapshot = fetchAll("""
-                SELECT target_id,query_wire,submission_key,retention_until FROM nd_result_target
-                JOIN nd_submission USING(operation_id) WHERE operation_id=$OP ORDER BY target_id COLLATE "C"
+                SELECT t.target_id,t.query_wire,s.submission_key,s.retention_until,$EVIDENCE AS evidence
+                FROM nd_result_target t JOIN nd_submission s USING(operation_id)
+                LEFT JOIN nd_remote_result r USING(operation_id,target_id)
+                WHERE s.operation_id=$OP ORDER BY t.target_id COLLATE "C"
             """.trimIndent(), id)
             val current = snapshot.associate { it.string("target_id") to it.stringOrNull("query_wire") }
             if (current.values.any { it != null }) {
@@ -162,7 +164,8 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
             val attached = fixed.mapIndexed { i, target -> target.identity.target to wires[i] }.toMap()
             if (enlisted) bridge.recordCallbackAttachment(operationId)
             verifySubmission(operationId, snapshot.first().string("submission_key"), input, retention, fixed,
-                attached, trace?.traceId, trace?.spanId, effect != null)
+                attached, trace?.traceId, trace?.spanId, effect != null,
+                snapshot.associate { it.string("target_id") to it.stringOrNull("evidence") })
             SubmissionReceipt(operationId)
         }
         return if (enlisted) bridge.enlistedMutation(attach) else bridge.standalone(write = true, attach)
@@ -283,22 +286,30 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
 
     // A replay can already be in flight. Preserve that exact snapshot, not the fresh admission state.
     private suspend fun DbContext.pinReplay(id: String, attachable: Boolean) {
+        // Attachment verifies its own wires, trace and effect. Keep every other field pinned.
+        val immutable = if (!attachable) "NULL::text" else """
+            encode(sha256(convert_to(jsonb_build_array(s,to_jsonb(p)-'callback_local_effect',
+                to_jsonb(t)-'query_wire'-'command_trace_id'-'command_parent_span_id',r)::text,'UTF8')),'hex')
+        """
         suspend fun snapshot() = fetchAll("""
-            SELECT encode(sha256(convert_to(jsonb_build_array(s,p,t,r)::text,'UTF8')),'hex') AS fingerprint
+            SELECT encode(sha256(convert_to(jsonb_build_array(s,p,t,r)::text,'UTF8')),'hex') AS fingerprint,
+                $immutable AS unchanged
             $PLAN_FROM LEFT JOIN nd_remote_result r USING (operation_id,target_id)
             WHERE s.operation_id=$OP ORDER BY t.target_id COLLATE "C" LIMIT 17
-        """.trimIndent(), mapOf("id" to id)).map { it.string("fingerprint") }
+        """.trimIndent(), mapOf("id" to id)).map { it.string("fingerprint") to it.stringOrNull("unchanged") }
         val expected = snapshot()
         if (expected.size !in 1..16) throw OutboxAdmissionRejected()
         bridge.verifyAtOwnerExit {
-            // A new CALLBACK attachment has its own complete wire and effect check.
-            if (!(attachable && bridge.callbackAttached(id)) && snapshot() != expected) throw OutboxAdmissionRejected()
+            val actual = snapshot()
+            if (attachable && bridge.callbackAttached(id)) {
+                if (actual.map { it.second } != expected.map { it.second }) throw OutboxAdmissionRejected()
+            } else if (actual != expected) throw OutboxAdmissionRejected()
         }
     }
 
     private suspend fun verifySubmission(id: String, key: String, input: String, retention: Long,
         fixed: List<InboxResultTarget>, wires: Map<String, String>, trace: String?, span: String?,
-        localCallback: Boolean) {
+        localCallback: Boolean, priorEvidence: Map<String, String?> = emptyMap()) {
         val expected = fixed.associateBy { it.identity.target }
         val binding = args + mapOf("id" to id, "key" to key, "input" to input, "retain" to retention,
             "inv" to fixed.first().identity.invocationId)
@@ -306,7 +317,7 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
             // A registration can acquire wires only via a checked attachment in this same transaction.
             val attached = wires.isEmpty() && bridge.callbackAttached(id)
             val saved = db.fetchAll("""
-                SELECT t.target_id,t.message_id,t.request_digest,t.accept_until,
+                SELECT t.target_id,t.message_id,t.request_digest,t.accept_until,$EVIDENCE AS evidence,
                     to_jsonb(t)->>'query_wire' AS wire,to_jsonb(t)->>'command_trace_id' AS trace,
                     to_jsonb(t)->>'command_parent_span_id' AS parent,
                     coalesce((to_jsonb(p)->>'callback_local_effect')::boolean,false) AS local,
@@ -314,6 +325,7 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
                      AND (to_jsonb(t)->>'query_dispatch') IS NULL) AS fresh
                 FROM nd_submission s JOIN nd_result_plan p USING(operation_id,namespace,tenant,caller_scope)
                 JOIN nd_result_target t USING(operation_id)
+                LEFT JOIN nd_remote_result r USING(operation_id,target_id)
                 WHERE p.operation_id=$OP AND p.namespace=:ns AND p.tenant=:tenant AND p.caller_scope=:caller
                   AND s.submission_key=:key AND s.request_digest=$DIGEST AND s.retention_until=:retain
                   AND NOT s.details_compacted AND p.invocation_id=:inv
@@ -323,7 +335,8 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
             for (row in saved) {
                 val target = row.string("target_id")
                 val item = expected[target] ?: throw OutboxAdmissionRejected()
-                if (!row.boolean("fresh") || item.identity.messageId != row.string("message_id") ||
+                if (!row.boolean("fresh") || row.stringOrNull("evidence") != priorEvidence[target] ||
+                    item.identity.messageId != row.string("message_id") ||
                     item.identity.requestDigest != row.string("request_digest") ||
                     item.acceptUntil != row.long("accept_until")) throw OutboxAdmissionRejected()
                 if (!attached && (row.stringOrNull("wire") != wires[target] ||
@@ -606,6 +619,13 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
     }
 
     private companion object {
+        // New targets have no evidence. Attaching a CALLBACK must preserve any earlier observations.
+        const val EVIDENCE = """
+            CASE WHEN r.operation_id IS NOT NULL OR to_jsonb(t)->>'terminal_conflict_digest' IS NOT NULL
+                OR to_jsonb(t)->>'terminal_conflict_at_ms' IS NOT NULL
+            THEN encode(sha256(convert_to(jsonb_build_array(r,to_jsonb(t)->>'terminal_conflict_digest',
+                to_jsonb(t)->>'terminal_conflict_at_ms')::text,'UTF8')),'hex') END
+        """
         const val SCOPE = "namespace=:ns AND tenant=:tenant AND caller_scope=:caller"
         const val OP = "CAST(CAST(:id AS text) AS uuid)"
         const val DIGEST = "'v1:sha256:' || encode(sha256(convert_to(:input,'UTF8')),'hex')"
