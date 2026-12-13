@@ -341,6 +341,7 @@ def run(binary, *, mixed=False, successor=False, regroup=False, regroup_continua
                 sql(file.read_text())
             if not mixed:
                 sql((migrations / "V047__async_result_recovery_audit.sql").read_text())
+            sql((migrations / "V075__result_pool_checked_release.sql").read_text())
             sql("CREATE TABLE receipt_gate(id integer PRIMARY KEY); INSERT INTO receipt_gate VALUES (1);")
         install_target_timeout_checks(target, "nd_result_pool_move", "nd_migration_batch", "nd_migration_activation")
         a, b, empty = "dc03", "dc03-alt", "dc03-empty"

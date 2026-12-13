@@ -22,12 +22,14 @@ from saga_recovery_capacity import process_log
 
 def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callback=False, cancel=False, gate_timeout=False,
         settle_wait=False, pending_reserve=False, send_cutoff=False, client_timeout=False, reserved_sink=False,
-        compete=False, corrupt=None, proof_mode=False, mixed=False, preflight=False, inbox_stop=None, catch_full=False):
+        compete=False, corrupt=None, proof_mode=False, mixed=False, preflight=False, inbox_stop=None, catch_full=False,
+        late_proof=None):
+    assert late_proof is None or (late_proof in ("pending", "leased") and proof_mode and reserved_sink)
     assert not catch_full or (capacity in (256, 4096) and not callback and not reserved_sink)
     assert inbox_stop is None or (inbox_stop in ("success", "reject") and cancel and reserved_sink and not callback)
     assert not compete or (reserved_sink and not callback and capacity == 256 and not pending_reserve)
     assert not mixed or (reserved_sink and not callback and capacity in (256, 4096))
-    trace = (callback or reserved_sink) and (migrate or cancel)
+    trace = (callback or reserved_sink) and (migrate or cancel or late_proof is not None)
     original_trace_id = "1" * 32
     original_trace = f"00-{original_trace_id}-{'2' * 16}-00" if trace else None
     other_trace = f"00-{'a' * 32}-{'b' * 16}-00" if trace else None
@@ -59,6 +61,21 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
             receiver_sql(invalid_schema)
         if proof_mode:
             receiver_sql(audit_schema)
+        if late_proof:
+            for migration in ("V057__async_result_outstanding_pool.sql", "V075__result_pool_checked_release.sql"):
+                receiver_sql((ROOT / "neton-durable/sql/postgresql" / migration).read_text())
+            receiver_sql("""
+                INSERT INTO nd_async_result_pool VALUES ('outcomes',1);
+                INSERT INTO nd_async_result_pool_member VALUES ('dc03','local','orders','ledger','outcomes');
+            """)
+            # Keep the first real retry pending until the test explicitly makes it due.
+            receiver_sql("""
+                CREATE FUNCTION pause_retry() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN NEW.next_attempt_at=clock_timestamp()+interval '1 hour'; RETURN NEW; END $$;
+                CREATE TRIGGER pause_retry BEFORE UPDATE ON nd_async_result_outbox
+                    FOR EACH ROW WHEN (OLD.state='LEASED' AND NEW.state='PENDING')
+                    EXECUTE FUNCTION pause_retry();
+            """)
         token, push_token, status_token = (secrets.token_hex(32) for _ in range(3))
         def boot_sender():
             with patch.dict("os.environ", {
@@ -160,7 +177,9 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                     expect(status, 200)
                     expect(json.loads(acknowledgment), dict(protocolVersion=1, result=json.loads(raw)))
                     observations.put(raw)
-                    if settle_wait or send_cutoff:
+                    if late_proof and attempt == 2:
+                        assert second_ack.wait(8), "second ACK was not released"
+                    elif settle_wait or send_cutoff:
                         release = wake if attempt == 1 else second_ack
                         assert release.wait(8), "settlement test did not release its ACK"
                     elif attempt == 1 and not (capacity or gate_timeout or preflight):
@@ -214,7 +233,8 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                 "DC03_RESULT_PREFLIGHT_GATE": "1" if pause_claim else "0",
                 "DC03_INBOX_CANCEL_FIXTURE": "1" if pause_effect else "0",
                 "DC03_ASYNC_RESERVE_RESULT": "1" if reserved_sink and not legacy_sink else "0",
-            } | ({"DC03_RESULT_HTTP_TIMEOUT_MS": "1000"} if client_timeout else {}) |
+            } | ({"DC03_ASYNC_RESULT_POOL": "outcomes"} if late_proof else {}) |
+                ({"DC03_RESULT_HTTP_TIMEOUT_MS": "1000"} if client_timeout else {}) |
                 ({"DC03_ASYNC_RESULT_PROOF_URL": f"http://127.0.0.1:{relay.server_port}/proof",
                   "DC03_RESULT_POLICY_TOKEN": policy_token} if proof_mode else {}) |
                 ({"DC03_CALLBACK_COMMAND": "1", "DC03_CALLBACK_COMMAND_INVOCATION": identity["invocationId"]} if callback else {})):
@@ -684,6 +704,87 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
             if catch_full:
                 print(f"DC-54 RESULT PASS ({capacity} rows): caught enqueue failure still aborts the owner transaction")
             print(f"Automatic RESULT capacity PASS ({capacity} rows): full queue rolls back effect, original receipt resumes once")
+            return
+        if late_proof:
+            expect(first_push.wait(5), True)
+            forward_push.set()
+            original = next_wire()
+            wake.set()
+            snapshot = """SELECT state,attempts,lease_token IS NULL,lease_until IS NULL,recovery_audit IS NULL
+                          FROM nd_async_result_outbox;"""
+            wait_for(lambda: receiver_sql(snapshot), lambda row: row == "PENDING|1|t|t|t", "lost ACK awaiting retry")
+            charges = "SELECT receipt_id FROM nd_async_result_pool_charge;"
+            expect(receiver_sql(charges), receipt)
+            receiver_sql("""
+                BEGIN;
+                CREATE FUNCTION skip_release() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN RETURN NULL; END $$;
+                CREATE TRIGGER skip_release BEFORE DELETE ON nd_async_result_pool_charge
+                    FOR EACH ROW EXECUTE FUNCTION skip_release();
+                DO $$ BEGIN
+                    UPDATE nd_async_result_outbox SET state='CONFIRMED',last_failure=NULL;
+                    RAISE EXCEPTION 'confirmed despite skipped charge release';
+                EXCEPTION WHEN SQLSTATE 'P0057' THEN
+                    IF SQLERRM <> 'RESULT confirmation must release its original pool charge' THEN RAISE; END IF;
+                END $$;
+                ROLLBACK;
+            """)
+            expect(receiver_sql(snapshot), "PENDING|1|t|t|t")
+            command = dict(receiptId=receipt, commandId="late-proof", expectedAttempts=1, reasonCode="MATCHED_PROOF")
+
+            def reconcile():
+                return request(port, "/async/delivery-reconcile", json.dumps(command), status_token)
+
+            corrupt_proof.set()
+            expect(reconcile(), (409, b"UNRESOLVED"))
+            corrupt_proof.clear()
+            expect(receiver_sql(snapshot), "PENDING|1|t|t|t")
+            if late_proof == "leased":
+                hold_proof.set()
+                with ThreadPoolExecutor(1) as executor:
+                    stale = executor.submit(reconcile)
+                    try:
+                        expect(proof_waiting.wait(4), True)
+                        receiver_sql("UPDATE nd_async_result_outbox SET next_attempt_at=now();")
+                        expect(next_wire(), original)
+                        expect(receiver_sql(snapshot), "LEASED|2|f|f|t")
+                    finally:
+                        hold_proof.clear()
+                        release_proof.set()
+                    expect(stale.result(timeout=5), (409, b"UNRESOLVED"))
+                expect(receiver_sql(snapshot), "LEASED|2|f|f|t")
+                command.update(commandId="second-attempt", expectedAttempts=2)
+            attempts = command["expectedAttempts"]
+            with ThreadPoolExecutor(2) as executor:
+                with _hold_fixture_lock(receiver_sql, "SELECT pg_backend_pid() FROM nd_async_result_pool_charge FOR UPDATE;",
+                                        "RESULT charge release") as blocked:
+                    jobs = [executor.submit(reconcile) for _ in range(2)]
+                    blocked(2)
+                    expect(receiver_sql(charges), receipt)
+                    expect(receiver_sql(snapshot), "PENDING|1|t|t|t" if attempts == 1 else "LEASED|2|f|f|t")
+                decision, replay = [job.result(timeout=6) for job in jobs]
+            expect(decision[0], 200)
+            expect(replay, decision)
+            expect(json.loads(decision[1])["command"], command)
+            expect(receiver_sql(charges), "")
+            expect(receiver_sql(snapshot), f"CONFIRMED|{attempts}|t|t|f")
+            second_ack.set()
+            ends = wait_for(lambda: completed_attempts(receiver), lambda rows: len(rows) == attempts, "late RESULT ACK")
+            expect([row[0] for row in ends], ["NO_VALID_RESPONSE"] + ["MATCHED"] * (attempts - 1))
+            expect([row[2] for row in ends], [original_trace_id] * attempts)
+            expect(trace_headers, [f"00-{root}-{span}-00" for _, _, root, span in ends])
+            expect(len(set(row[3] for row in ends)), attempts)
+            expect(request(port, "/fixture/result-worker/stop", "", status_token), (200, b"stopped"))
+            stop(receiver)
+            _, port = boot()
+            expect(reconcile(), decision)
+            expect(request(port, "/async/delivery-audit", receipt, status_token), decision)
+            expect(receiver_sql(charges), "")
+            expect(receiver_sql(snapshot), f"CONFIRMED|{attempts}|t|t|f")
+            expect(receiver_sql("SELECT balance,applies FROM ledger;"), "7|1")
+            expect(sender_sql("SELECT receipt_id,state FROM nd_remote_result;"), f"{receipt}|SUCCEEDED")
+            expect(wires, [original] * attempts)
+            print(f"DC-39 RESULT {late_proof} PASS: original proof, one decision, revoked lease and stable restart")
             return
         if proof_mode:
             proof = dict(operationId=operation, identity=identity, receiptId=receipt)
@@ -1200,3 +1301,5 @@ if __name__ == "__main__":
     run(binary, reserved_sink=True, corrupt="legacy")
     run(binary, migrate=True, reserved_sink=True, corrupt="malformed")
     run(binary, migrate=True, reserved_sink=True, proof_mode=True)
+    for phase in ("pending", "leased"):
+        run(binary, reserved_sink=True, proof_mode=True, late_proof=phase)

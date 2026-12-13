@@ -17,7 +17,8 @@ from durable_outbox_copy import wait_for
 from saga_forward_cutover import kill, unread_post
 
 
-def run(binary, successor=False, audited=False):
+def run(binary, successor=False, audited=False, active_lease=False):
+    assert not active_lease or audited
     assert not audited or successor
     with ExitStack() as stack:
         source_uri, source = stack.enter_context(database("receiver"))
@@ -36,6 +37,7 @@ def run(binary, successor=False, audited=False):
                 sql((migrations / "V069__result_pool_successor.sql").read_text())
             if audited:
                 sql((migrations / "V047__async_result_recovery_audit.sql").read_text())
+            sql((migrations / "V075__result_pool_checked_release.sql").read_text())
             sql("CREATE TABLE receipt_gate(id integer PRIMARY KEY); INSERT INTO receipt_gate VALUES (1);")
         a, b, empty = "dc03", "dc03-alt", "dc03-empty"
         source("""
@@ -160,21 +162,31 @@ def run(binary, successor=False, audited=False):
             ns, sent = observed.get(timeout=12)
             expect(ns, empty)
             expect(json.loads(sent)["receipt"]["receiptId"], original)
-            kill(process)
-            release_audit.set()
-            # Inject an exhausted local lease only after the sender committed its actual observation.
-            expect(source("""
-                UPDATE nd_async_result_outbox SET state='NEEDS_ATTENTION',lease_token=NULL,lease_until=NULL
-                WHERE receipt_id=:'id' AND state='LEASED' RETURNING attempts;
-            """, id=original), "1")
+            if active_lease:
+                expect(source("""
+                    SELECT attempts FROM nd_async_result_outbox WHERE receipt_id=:'id' AND state='LEASED'
+                      AND lease_until>clock_timestamp() AND lease_token IS NOT NULL;
+                """, id=original), "1")
+            else:
+                kill(process)
+                release_audit.set()
+                # Inject an exhausted local lease only after the sender committed its actual observation.
+                expect(source("""
+                    UPDATE nd_async_result_outbox SET state='NEEDS_ATTENTION',lease_token=NULL,lease_until=NULL
+                    WHERE receipt_id=:'id' AND state='LEASED' RETURNING attempts;
+                """, id=original), "1")
+                process, receiver = boot(source_uri, empty)
             expect(charges(source), [original])
-            process, receiver = boot(source_uri, empty)
             command = dict(receiptId=original, commandId="pool-proof", expectedAttempts=1, reasonCode="LOST_ACK")
             status, decision = request(receiver, "/async/delivery-reconcile", json.dumps(command), auth)
             expect(status, 200)
             expect(json.loads(decision)["command"], command)
             expect(json.loads(decision)["operationId"], operations[empty])
             expect(charges(source), [])
+            expect(source("""
+                SELECT state,lease_token IS NULL,lease_until IS NULL FROM nd_async_result_outbox WHERE receipt_id=:'id';
+            """, id=original), "CONFIRMED|t|t")
+            release_audit.set()
             kill(process)
         with _hold_fixture_lock(source, gate, "first admission before either worker scans") as waiting:
             old_a, old_a_port = boot(source_uri, a)
@@ -410,6 +422,8 @@ def run(binary, successor=False, audited=False):
                 expect(charges(current), [])
                 expect(json.loads(current("SELECT snapshot FROM nd_result_pool_move;"))["chargeIds"], original_charges)
                 print("DC-18/DC-39 RESULT pool audit PASS: two moves, original decision, no extra charge or restored authority")
+                if active_lease:
+                    print("DC-39 leased RESULT cutover PASS: settlement before ACK survives two moves and restore")
             print("DC-41 RESULT successor PASS: three writers, atomic refreeze, activation history and no stale lookup")
         print("DC-18/DC-40 pooled RESULT transfer PASS: original full roster and charges activate together; both original effects execute once")
 
@@ -418,3 +432,4 @@ if __name__ == "__main__":
     run(Path(sys.argv[1]).resolve(strict=True))
     run(Path(sys.argv[1]).resolve(strict=True), successor=True)
     run(Path(sys.argv[1]).resolve(strict=True), successor=True, audited=True)
+    run(Path(sys.argv[1]).resolve(strict=True), successor=True, audited=True, active_lease=True)

@@ -96,6 +96,15 @@ recorded management decision on the proven writer, not that delivery failed.
 Missing authority, unavailable audit schema or inconsistent decision evidence
 returns `Unknown`; do not infer a retry decision from it.
 
+With V047, `reconcileEvidence` accepts an intact exhausted delivery or an
+already attempted RESULT in backoff or under lease. Use the exact observed
+attempt count and the original sender's independent proof. A new claim while
+the proof is in flight invalidates the old command. Settlement clears the
+lease and records the audit atomically; it does not cancel an HTTP request
+already sent. Apply V075 after V057 on each pooled writer so that confirmation
+also requires release of the exact charge in that transaction. Retry a lost
+response with the same command, not a second business operation.
+
 Finish in-progress cutovers and stop old
 RESULT workers before enabling upgraded writers. Apply the migrations and use the
 updated controllers on both sides for new Inbox migrations. A live RESULT lease

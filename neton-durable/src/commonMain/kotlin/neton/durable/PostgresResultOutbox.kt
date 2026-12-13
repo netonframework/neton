@@ -267,7 +267,7 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
     }
 
     /**
-     * Confirm an exhausted, intact RESULT only against the original sender's independently read
+     * Confirm an attempted or exhausted, intact RESULT only against the original sender's independently read
      * durable proof (V047). [readTrusted] must not push or settle anything, and runs outside SQL.
      * [authorize] must be bounded and side-effect-free; it is also checked after waits and before commit.
      * No proof or a stale command returns null; a committed replay returns its original audit.
@@ -281,8 +281,15 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
             val audit = checkedAudit()
             return audit?.takeIf { it.actor == actor && it.command == command }
         }
-        fun Row.candidate() = string("state") == "NEEDS_ATTENTION" &&
-            int("attempts") == command.expectedAttempts && stringOrNull("last_failure") != "INVALID_ENVELOPE"
+        fun Row.candidate(): Boolean {
+            if (int("attempts") != command.expectedAttempts || stringOrNull("last_failure") == "INVALID_ENVELOPE")
+                return false
+            return when (string("state")) {
+                "NEEDS_ATTENTION" -> true
+                "PENDING", "LEASED" -> command.expectedAttempts > 0
+                else -> false
+            }
+        }
         requireAccess()
         val initial = db.inboxTransaction(scope, InboxProfile.ASYNC) {
             val row = recoveryRow(command.receiptId, lock = false)
@@ -299,11 +306,6 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
         requireAccess()
         if (evidence != SenderResultPushAck(1, original)) return null
         val result = db.inboxTransaction(scope, InboxProfile.ASYNC) {
-            fetchAll("""
-                SELECT CASE WHEN setting::integer NOT BETWEEN 1 AND 5000
-                    THEN set_config('lock_timeout','5s',true) END
-                FROM pg_settings WHERE name='lock_timeout'
-            """.trimIndent())
             val row = recoveryRow(command.receiptId, lock = true)
             requireAccess()
             if (row == null) return@inboxTransaction null
@@ -316,9 +318,12 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
             """.trimIndent()).single()
             val audit = ResultEvidenceAudit(clock.string("id"), command, actor, proof.operationId, clock.long("millis"))
             check(execute("""
-                UPDATE nd_async_result_outbox SET state='CONFIRMED',last_failure=NULL,recovery_audit=CAST(:audit AS jsonb)
-                WHERE $inboxWhere AND receipt_id=CAST(:id AS uuid) AND state='NEEDS_ATTENTION'
-            """.trimIndent(), args + mapOf("id" to command.receiptId, "audit" to Json.encodeToString(audit))) == 1L)
+                UPDATE nd_async_result_outbox SET state='CONFIRMED',last_failure=NULL,lease_token=NULL,lease_until=NULL,
+                    recovery_audit=CAST(:audit AS jsonb)
+                WHERE $inboxWhere AND receipt_id=CAST(:id AS uuid) AND state=:state AND attempts=:attempts
+                  AND recovery_audit IS NULL
+            """.trimIndent(), args + mapOf("id" to command.receiptId, "state" to row.string("state"),
+                "attempts" to command.expectedAttempts, "audit" to Json.encodeToString(audit))) == 1L)
             requireAccess()
             audit
         }
