@@ -120,12 +120,24 @@ def run(binary):
         restored("""
             GRANT USAGE ON SCHEMA public TO :"role";
             GRANT SELECT, UPDATE ON public.nd_outbox_writer,public.nd_outbox TO :"role";
-            GRANT SELECT ON public.nd_submission TO :"role";
+            GRANT SELECT, UPDATE ON public.nd_submission TO :"role";
+            GRANT SELECT, UPDATE ON public.nd_management_command, public.nd_management_audit,
+                public.nd_outbox_recovery_audit TO :"role";
         """, role=role)
         address = urlsplit(restored_uri)
         runtime_uri = address._replace(netloc=f"{role}:{password}@{address.hostname}:{address.port}").geturl()
         for command, error in (
             ("UPDATE public.nd_outbox_writer SET writable=true", "Restored Outbox writer is quarantined"),
+            ("UPDATE public.nd_outbox SET replay_limit=1", "Restored Outbox writer is quarantined"),
+            ("UPDATE public.nd_outbox SET attempts=attempts+1", "Restored Outbox writer is quarantined"),
+            ("UPDATE public.nd_outbox SET payload='changed'", "Restored Outbox writer is quarantined"),
+            ("UPDATE public.nd_outbox SET delivery_trace_id=NULL", "Restored Outbox writer is quarantined"),
+            ("UPDATE public.nd_outbox SET delivery_parent_span_id=NULL", "Restored Outbox writer is quarantined"),
+            ("UPDATE public.nd_outbox SET fanout_invocation_id=NULL", "Restored Outbox writer is quarantined"),
+            ("UPDATE public.nd_submission SET submission_key='other'", "Restored Outbox writer is quarantined"),
+            ("UPDATE public.nd_management_command SET digest='changed'", "Restored Outbox writer is quarantined"),
+            ("UPDATE public.nd_management_audit SET outcome='APPLIED'", "Restored Outbox writer is quarantined"),
+            ("UPDATE public.nd_outbox_recovery_audit SET reason_code='CHANGED'", "Restored Outbox writer is quarantined"),
             ("ALTER TABLE public.nd_outbox_writer DISABLE TRIGGER nd_restored_outbox_quarantine", "must be owner"),
             ("DROP FUNCTION public.nd_reject_restored_outbox_writer_change() CASCADE", "must be owner"),
             ("SET session_replication_role=replica", "permission denied"),
@@ -415,6 +427,10 @@ def run(binary):
 
 
 if __name__ == "__main__":
+    from outbox_recovery_backup import run as verify_recovery_backup
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
-    run(parser.parse_args().binary.resolve(strict=True))
+    binary = parser.parse_args().binary.resolve(strict=True)
+    run(binary)
+    verify_recovery_backup(binary)

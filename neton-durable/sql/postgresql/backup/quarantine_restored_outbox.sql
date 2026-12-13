@@ -18,6 +18,58 @@ BEGIN
 END;
 $$;
 
+-- Archive data is normally loaded before its triggers. Validate even when
+-- V077/V078 are present, and do not depend on a digest function from the dump.
+DO $$
+DECLARE
+    has_replay boolean;
+    has_history boolean := to_regclass('public.nd_outbox_recovery_audit') IS NOT NULL;
+BEGIN
+    LOCK TABLE public.nd_outbox IN ACCESS EXCLUSIVE MODE NOWAIT;
+    SELECT EXISTS (SELECT FROM pg_attribute WHERE attrelid='public.nd_outbox'::regclass
+                   AND attname='replay_limit' AND NOT attisdropped) INTO has_replay;
+    IF has_replay IS DISTINCT FROM has_history OR
+       (has_history AND (to_regclass('public.nd_management_command') IS NULL OR
+                         to_regclass('public.nd_management_audit') IS NULL)) THEN
+        RAISE EXCEPTION 'Inconsistent restored Outbox recovery schema';
+    END IF;
+    IF NOT has_history THEN RETURN; END IF;
+    LOCK TABLE public.nd_management_command, public.nd_management_audit,
+               public.nd_outbox_recovery_audit IN ACCESS EXCLUSIVE MODE NOWAIT;
+    IF EXISTS (
+        SELECT FROM public.nd_management_command c
+        FULL JOIN public.nd_outbox_recovery_audit a USING (receipt_id)
+        LEFT JOIN public.nd_management_audit m ON m.receipt_id=c.receipt_id
+        WHERE (c.scope='outbox-recovery-v1' OR a.receipt_id IS NOT NULL)
+          AND (c.scope IS DISTINCT FROM 'outbox-recovery-v1' OR a.receipt_id IS NULL
+               OR c.outcome IS NULL OR m.outcome IS DISTINCT FROM c.outcome
+               OR c.digest IS DISTINCT FROM encode(sha256(convert_to(
+                   '[' || to_json(a.namespace)::text || ',' || to_json(a.tenant)::text ||
+                   ',' || to_json(a.caller_scope)::text || ',' || to_json(a.operation_id::text)::text ||
+                   ',' || to_json(a.expected_attempts::text)::text || ',' || to_json(a.reason_code)::text || ']',
+                   'UTF8')), 'hex'))
+    ) THEN
+        RAISE EXCEPTION 'Inconsistent restored Outbox recovery decision';
+    END IF;
+
+    -- A conflict may name an absent operation. Only APPLIED grants one extra attempt.
+    IF EXISTS (
+        WITH granted AS (
+            SELECT a.namespace,a.tenant,a.caller_scope,a.operation_id,
+                   min(a.expected_attempts) AS expected,count(*) AS decisions
+            FROM public.nd_outbox_recovery_audit a JOIN public.nd_management_command c USING (receipt_id)
+            WHERE c.outcome='APPLIED' GROUP BY 1,2,3,4
+        )
+        SELECT FROM (SELECT * FROM public.nd_outbox WHERE replay_limit>0) o
+        FULL JOIN granted g USING (namespace,tenant,caller_scope,operation_id)
+        WHERE o.operation_id IS NULL OR g.decisions IS DISTINCT FROM 1
+           OR o.replay_limit<>g.expected+1 OR o.attempts NOT BETWEEN g.expected AND o.replay_limit
+    ) THEN
+        RAISE EXCEPTION 'Inconsistent restored Outbox recovery allowance';
+    END IF;
+END;
+$$;
+
 DO $$
 DECLARE
     archived_generation bigint;
@@ -213,17 +265,38 @@ CREATE TRIGGER nd_restored_outbox_quarantine
 
 ALTER TABLE public.nd_outbox_writer ENABLE ALWAYS TRIGGER nd_restored_outbox_quarantine;
 
+-- Reconciliation can record evidence and clear a lease, but must not change
+-- the original envelope, spend an attempt, or grant another retry.
+DO $$
+DECLARE
+    frozen_columns text;
+BEGIN
+    IF to_regclass('public.nd_outbox_recovery_audit') IS NOT NULL THEN
+        SELECT string_agg(quote_ident(attname), ',' ORDER BY attnum) INTO frozen_columns
+        FROM pg_attribute
+        WHERE attrelid='public.nd_outbox'::regclass AND attnum>0 AND NOT attisdropped
+          AND attname NOT IN ('delivery_state','receipt_id','last_outcome','evidence_applied',
+                              'evidence_conflict','lease_token','lease_until');
+        DROP TRIGGER IF EXISTS nd_restored_outbox_envelope ON public.nd_outbox;
+        EXECUTE format('CREATE TRIGGER nd_restored_outbox_envelope
+            BEFORE INSERT OR DELETE OR TRUNCATE OR UPDATE OF %s
+            ON public.nd_outbox FOR EACH STATEMENT
+            EXECUTE FUNCTION public.nd_reject_restored_outbox_writer_change()', frozen_columns);
+        ALTER TABLE public.nd_outbox ENABLE ALWAYS TRIGGER nd_restored_outbox_envelope;
+    END IF;
+END;
+$$;
+
 DO $$
 DECLARE
     relation text;
 BEGIN
     FOREACH relation IN ARRAY ARRAY['nd_migration_control','nd_migration_cutover',
+        'nd_management_command','nd_management_audit','nd_outbox_recovery_audit',
         'nd_migration_batch','nd_migration_retirement','nd_migration_activation',
         'nd_outbox_continuation_profile','nd_outbox_continuation',
         'nd_outbox_continuation_move','nd_outbox_continuation_import','nd_submission'] LOOP
         IF to_regclass(format('public.%I',relation)) IS NULL THEN CONTINUE; END IF;
-        IF relation='nd_submission' AND to_regclass('public.nd_outbox_continuation_profile') IS NULL
-        THEN CONTINUE; END IF;
         EXECUTE format('LOCK TABLE public.%I IN ACCESS EXCLUSIVE MODE NOWAIT',relation);
         EXECUTE format('DROP TRIGGER IF EXISTS nd_restored_outbox_quarantine ON public.%I',relation);
         EXECUTE format('CREATE TRIGGER nd_restored_outbox_quarantine BEFORE INSERT OR UPDATE OR DELETE OR TRUNCATE

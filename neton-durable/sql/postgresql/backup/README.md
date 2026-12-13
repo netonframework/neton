@@ -34,6 +34,18 @@ restore transaction replaces its seal under the writer table lock, applies the
 reserved generation, and preserves the previously recorded evidence.
 This local generation is not proof that another database is fenced.
 
+For V017 and later, include the management command, management audit and
+Outbox recovery audit tables in the same archive. The restore checks each
+recovery decision against its original scope, operation, attempts and reason,
+including backups made before V077/V078. An applied decision must account
+for exactly one extra attempt on the original operation. A conflict may
+refer to an operation that never existed and grants no attempts. Missing
+or inconsistent history aborts the restore before the generation changes.
+The seal makes all three history tables read-only, including other command
+scopes sharing those tables. It also freezes the original Outbox envelope,
+attempt count and retry allowance. Use a dedicated offline restore target,
+not a database serving live management commands.
+
 For a provisioned V055 continuation pool the seal checks the archived
 submissions, parent envelopes and reserved child identities before advancing
 the generation. A spent slot counts once only when the scoped key, operation
