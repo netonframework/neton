@@ -588,10 +588,11 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
         }
         val bound = schema.boolean("bound")
         val invalidFailure = if (schema.boolean("invalid_failure")) "INVALID_ENVELOPE" else null
+        val scan = ClaimScan()
         var idle = 50L
         while (true) {
             try {
-                if (!dispatch(transport, onWorkerFailure, bound, invalidFailure)) delay(50)
+                if (!dispatch(transport, onWorkerFailure, bound, invalidFailure, scan)) delay(50)
                 idle = 50
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -699,8 +700,13 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
         null
     }
 
+    // A rolled-back claim must not monopolize the queue. This hint never grants a lease.
+    private class ClaimScan {
+        var after: Pair<String, String>? = null
+    }
+
     private suspend fun dispatch(transport: NetonHttpResultTransport, onAttention: () -> Unit, bound: Boolean,
-        invalidFailure: String?): Boolean {
+        invalidFailure: String?, scan: ClaimScan): Boolean {
         var swept = 0
         val binding = if (bound) ",i.result_operation_id::text AS bound_operation,i.result_send_until AS bound_deadline" else ""
         val reservation = if (bound) ",i.result_operation_id,i.result_send_until" else ""
@@ -749,7 +755,14 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
                 verifySweep(exhausted)
                 return@dispatchTransaction null
             }
-            val candidate = fetchAll("""
+            suspend fun selectDue(after: Pair<String, String>?): Row? {
+                val suffix = if (after == null) "" else """
+                    AND (next_attempt_at,receipt_id) >
+                        (CAST(CAST(:afterTime AS text) AS timestamptz),CAST(:afterId AS uuid))
+                """
+                val params = if (after == null) args else args +
+                    mapOf("afterTime" to after.first, "afterId" to after.second)
+                return fetchAll("""
                 WITH due AS MATERIALIZED (
                     SELECT receipt_id,wire,send_until,next_attempt_at,last_failure,attempts+1 AS attempt,gen_random_uuid() AS token,
                         LEAST(clock_timestamp()+interval '10 seconds',to_timestamp(send_until)) AS cutoff
@@ -757,25 +770,32 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
                       AND send_until>extract(epoch FROM clock_timestamp())
                       AND ((state='PENDING' AND next_attempt_at<=clock_timestamp())
                         OR (state='LEASED' AND lease_until<=clock_timestamp()))
+                      $suffix
                     ORDER BY next_attempt_at,receipt_id LIMIT 1 FOR UPDATE SKIP LOCKED
-                ), installed AS (
-                    UPDATE nd_async_result_outbox o SET state='LEASED',lease_token=due.token,
-                        lease_until=due.cutoff,attempts=due.attempt
-                    FROM due WHERE o.receipt_id=due.receipt_id RETURNING o.receipt_id
                 )
                 SELECT due.receipt_id::text AS id,due.token::text AS token,due.wire,due.attempt AS attempts,
                     due.cutoff::text AS cutoff,due.next_attempt_at::text AS scheduled,due.last_failure AS prior_failure,
                     encode(sha256(convert_to(due.wire,'UTF8')),'hex') AS wire_digest,
                     i.receiver_trace_id,i.receiver_parent_span_id,i.message_id,i.invocation_id,
-                    i.digest,i.result,i.rejection,due.send_until,$decision AS decision_digest$binding,
-                    installed.receipt_id IS NOT NULL AS written
-                FROM due LEFT JOIN installed USING (receipt_id) LEFT JOIN nd_async_inbox i USING (receipt_id)
-            """.trimIndent(), args).singleOrNull()
+                    i.digest,i.result,i.rejection,due.send_until,$decision AS decision_digest$binding
+                FROM due LEFT JOIN nd_async_inbox i USING (receipt_id)
+                """.trimIndent(), params).singleOrNull()
+            }
+            val cursor = scan.after
+            val candidate = selectDue(cursor) ?: if (cursor != null) selectDue(null) else null
+            candidate?.let { claim ->
+                // Remember the locked key before SQL that may throw, including deferred triggers.
+                scan.after = claim.string("scheduled") to claim.string("id")
+                check(execute("""
+                    UPDATE nd_async_result_outbox SET state='LEASED',lease_token=CAST(:token AS uuid),
+                        lease_until=CAST(CAST(:cutoff AS text) AS timestamptz),attempts=attempts+1
+                    WHERE receipt_id=CAST(:receipt AS uuid)
+                """.trimIndent(), mapOf("token" to claim.string("token"), "cutoff" to claim.string("cutoff"),
+                    "receipt" to claim.string("id"))) == 1L)
+            }
             // Claim triggers can rewrite a row quarantined earlier in this transaction.
             verifySweep(exhausted)
             candidate?.also { claim ->
-                // A suppressed UPDATE can still have trigger side effects. Only an empty selection is idle.
-                check(claim.boolean("written"))
                 // Flush deferred writes before comparing the stored decision with the locked selection.
                 if (exhausted.isEmpty()) {
                     requireDurableCommit()
@@ -789,6 +809,7 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
                 """.trimIndent(), claim.claimArgs()).size == 1)
             }
         }
+        scan.after = null
         if (swept > 0) reportWorkerFailure(onAttention)
         if (row == null) return false
         val key = mapOf("receipt" to row.string("id"), "token" to row.string("token"))

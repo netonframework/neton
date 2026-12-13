@@ -23,10 +23,15 @@ SETTLEMENT_EXIT_FAULTS = ("closed-ack", "closed-retry", "forged-audit", "changed
                           "changed-age", "changed-parent")
 
 
+def worker_fairness(binary):
+    for mode in ("suppress", "raise", "deferred"):
+        run(binary, fairness=mode)
+
+
 def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callback=False, cancel=False, gate_timeout=False,
         settle_wait=False, pending_reserve=False, send_cutoff=False, client_timeout=False, reserved_sink=False,
         compete=False, corrupt=None, proof_mode=False, mixed=False, preflight=False, inbox_stop=None, catch_full=False,
-        late_proof=None, inbox_fault=None, pooled_sweep=False, deferred=False):
+        late_proof=None, inbox_fault=None, pooled_sweep=False, deferred=False, fairness=False):
     assert not deferred or settle_wait in ("changed-claim", "changed-result")
     constraint = "CONSTRAINT" if deferred else ""
     timing = "DEFERRABLE INITIALLY DEFERRED" if deferred else ""
@@ -193,7 +198,7 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                         if attempt == 1 and settle_wait in ("changed-schedule", "closed-retry"):
                             self.close_connection = True
                             return
-                    elif attempt == 1 and not (capacity or gate_timeout or preflight or inbox_fault):
+                    elif attempt == 1 and not (capacity or gate_timeout or preflight or inbox_fault or fairness):
                         wake.wait(8)
                         self.close_connection = True
                         return
@@ -289,6 +294,86 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
             else:
                 expect(age, None)
             return age
+
+        if fairness:
+            trigger = ("CONSTRAINT TRIGGER suppress_result_claim AFTER UPDATE ON nd_async_result_outbox "
+                       "DEFERRABLE INITIALLY DEFERRED" if fairness == "deferred" else
+                       "TRIGGER suppress_result_claim BEFORE UPDATE OF state ON nd_async_result_outbox")
+            ids = [f"00000000-0000-4000-8000-{n:012d}" for n in range(1, 4)]
+            pushes = []
+            for index, rid in enumerate(ids):
+                command, op = identity, operation
+                if index:
+                    key = f"fair-result-{index}"
+                    command = dict(identity, messageId=key, invocationId=key)
+                    status, body = request(sender, "/outbox/results/register", json.dumps(dict(
+                        key=key, retentionUntil=expiry + 600,
+                        targets=[dict(identity=command, acceptUntil=expiry)])), token)
+                    expect(status, 200)
+                    op = body.decode()
+                pushes.append(dict(operationId=op, receipt=dict(
+                    identity=command, receiptId=rid, state="SUCCEEDED", result="credited:7")))
+
+            # Insert in reverse order with one timestamp so receipt_id alone breaks the tie.
+            receiver_sql("""
+                WITH items AS (
+                    SELECT item, (item->'receipt'->>'receiptId')::uuid AS rid,
+                           item->'receipt'->'identity' AS ident
+                    FROM jsonb_array_elements(:'pushes'::jsonb) AS x(item)
+                ), terminals AS (
+                    INSERT INTO nd_async_inbox(namespace,tenant,source_id,target_id,message_id,
+                        invocation_id,digest,accept_until,receipt_id,payload,result)
+                    SELECT 'dc03','local','orders','ledger',ident->>'messageId',ident->>'invocationId',
+                           ident->>'requestDigest',:'expiry',rid,'credit:v1:7','credited:7' FROM items
+                    RETURNING receipt_id
+                )
+                INSERT INTO nd_async_result_outbox(receipt_id,namespace,tenant,source_id,target_id,
+                    wire,send_until,next_attempt_at)
+                SELECT rid,'dc03','local','orders','ledger',item::text,:'deadline',statement_timestamp()
+                FROM items JOIN terminals ON receipt_id=rid ORDER BY rid DESC;
+                CREATE SEQUENCE first_blocked;
+                CREATE SEQUENCE second_blocked;
+                CREATE TABLE claim_log(receipt_id uuid, both_seen boolean);
+                CREATE FUNCTION suppress_result_claim() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    INSERT INTO claim_log SELECT NEW.receipt_id,a.is_called AND b.is_called
+                        FROM first_blocked a CROSS JOIN second_blocked b;
+                    IF NEW.receipt_id=TG_ARGV[0]::uuid THEN
+                        PERFORM nextval('first_blocked');
+                    ELSIF NEW.receipt_id=TG_ARGV[1]::uuid THEN
+                        PERFORM nextval('second_blocked');
+                    ELSE
+                        RETURN NEW;
+                    END IF;
+                    IF TG_ARGV[2]='suppress' THEN RETURN NULL; END IF;
+                    RAISE EXCEPTION 'fixture claim aborted';
+                END $$;
+                CREATE :trigger
+                    FOR EACH ROW WHEN (NEW.state='LEASED')
+                    EXECUTE FUNCTION suppress_result_claim(:'first', :'second', :'mode');
+            """, pushes=json.dumps(pushes), expiry=expiry, deadline=expiry + 600, first=ids[0], second=ids[1],
+                trigger=trigger, mode=fairness)
+            expect(receiver_sql("SELECT count(*),count(DISTINCT next_attempt_at) FROM nd_async_result_outbox;"), "3|1")
+            states = """SELECT receipt_id,state,attempts,lease_token IS NULL,lease_until IS NULL
+                        FROM nd_async_result_outbox ORDER BY receipt_id;"""
+            worker, _ = boot()
+            expect(json.loads(next_wire()), pushes[2])
+            wait_for(lambda: receiver_sql(states), lambda rows: rows ==
+                     f"{ids[0]}|PENDING|0|t|t\n{ids[1]}|PENDING|0|t|t\n{ids[2]}|CONFIRMED|1|t|t",
+                     "third RESULT confirmed while both older claims remain suppressed")
+            # The sequences survive rollback, but neither rejected claim may commit its log row.
+            expect(receiver_sql("SELECT receipt_id,both_seen FROM claim_log;"), f"{ids[2]}|t")
+            expect(sender_sql("SELECT receipt_id FROM nd_remote_result;"), ids[2])
+            expect(len(wires), 1)
+            receiver_sql("DROP TRIGGER suppress_result_claim ON nd_async_result_outbox;")
+            confirmed = "\n".join(f"{rid}|CONFIRMED|1|t|t" for rid in ids)
+            wait_for(lambda: receiver_sql(states), lambda rows: rows == confirmed, "same RESULT worker drained all rows")
+            expect(worker.poll(), None)
+            expect(sorted(map(json.loads, wires), key=lambda push: push["receipt"]["receiptId"]), pushes)
+            expect(sender_sql("SELECT receipt_id,state,result FROM nd_remote_result ORDER BY receipt_id;"),
+                   "\n".join(f"{rid}|SUCCEEDED|credited:7" for rid in ids))
+            print(f"DC-05 RESULT fairness PASS ({fairness}): two failed claims, third confirmed, same worker delivered each once")
+            return
 
         if capacity:
             # Seed occupancy without making the filler records eligible for dispatch.
@@ -1942,6 +2027,7 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
 if __name__ == "__main__":
     binary = Path(sys.argv[1]).resolve(strict=True)
     run(binary)
+    worker_fairness(binary)
     run(binary, migrate=True)
     run(binary, exhaust=True)
     run(binary, exhaust=True, client_timeout=True)
