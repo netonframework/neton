@@ -7,7 +7,7 @@ import java.io.OutputStreamWriter
 
 internal val sharedAnnotations = listOf("Logic", "Handler", "Dispatcher").map { "neton.core.annotations.$it" }
 
-private val scopedTypes = setOf(
+internal val scopedTypes = setOf(
     "neton.core.service.ServiceContext", "neton.core.service.ServiceReadiness",
     "neton.core.service.NetonService", "neton.core.messaging.SessionContext",
 )
@@ -71,6 +71,7 @@ class LogicProcessor(
 
         val application = options["neton.application"] == "true" || !options["neton.modules"].isNullOrBlank() ||
             resolver.getSymbolsWithAnnotation(ServiceProcessor.SERVICE).any() ||
+            resolver.getSymbolsWithAnnotation(COMMAND).any() ||
             resolver.getSymbolsWithAnnotation("neton.core.annotations.Controller").any()
         val local = moduleId == null && application
         if (local) moduleId = "application"
@@ -85,7 +86,10 @@ class LogicProcessor(
         logger.info("LogicProcessor[$moduleId]: found ${classes.size} @Logic class(es)")
 
         val sorted = topologicalSort(classes) ?: return emptyList()
-        generateInitializer(checkNotNull(moduleId), sorted, local)
+        val commands = resolver.getClassDeclarationByName(
+            resolver.getKSNameFromString("neton.core.command.CommandBinding")
+        ) != null && (!local || resolver.getSymbolsWithAnnotation(COMMAND).any() || !options["neton.modules"].isNullOrBlank())
+        generateInitializer(checkNotNull(moduleId), sorted, local, commands)
         return emptyList()
     }
 
@@ -128,7 +132,7 @@ class LogicProcessor(
 
     // ---------- 代码生成 ----------
 
-    private fun generateInitializer(moduleId: String, classes: List<KSClassDeclaration>, local: Boolean) {
+    private fun generateInitializer(moduleId: String, classes: List<KSClassDeclaration>, local: Boolean, commands: Boolean) {
         val pkg = "neton.module.$moduleId.generated"
         val className = "${moduleId.toPascal()}LogicInitializer"
 
@@ -187,6 +191,14 @@ class LogicProcessor(
             w.write(" * 在手写 ModuleInitializer 中调用 `$className.initialize(ctx)`。\n")
             w.write(" */\n")
             w.write("object $className {\n\n")
+            if (commands) {
+                w.write("    fun commandBindings() = listOf(\n")
+                for ((type, b) in classes.zip(blocks)) {
+                    w.write("        neton.core.command.CommandBinding(${b.fqn}::class, listOf(${commandDeps(type)})) { ctx ->\n")
+                    w.write("            ctx.bind(${b.fqn}::class, ${b.fqn}(${b.args.joinToString()}))\n        },\n")
+                }
+                w.write("    )\n")
+            }
             w.write("    fun initialize(ctx: NetonContext) {\n")
 
             for (b in blocks) {

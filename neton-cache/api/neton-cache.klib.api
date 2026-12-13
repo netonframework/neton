@@ -136,7 +136,12 @@ final class neton.cache/DefaultCacheManager : neton.cache/CacheManager { // neto
     final suspend fun evictAll(kotlin/String) // neton.cache/DefaultCacheManager.evictAll|evictAll(kotlin.String){}[0]
 }
 
-final object neton.cache/CacheComponent : neton.core.component/NetonComponent<neton.cache/CacheSettings> { // neton.cache/CacheComponent|null[0]
+final object neton.cache/CacheComponent : neton.core.command/CommandResource, neton.core.component/NetonComponent<neton.cache/CacheSettings> { // neton.cache/CacheComponent|null[0]
+    final val provides // neton.cache/CacheComponent.provides|{}provides[0]
+        final fun <get-provides>(): kotlin.collections/Set<kotlin.reflect/KClass<*>> // neton.cache/CacheComponent.provides.<get-provides>|<get-provides>(){}[0]
+    final val requires // neton.cache/CacheComponent.requires|{}requires[0]
+        final fun <get-requires>(): kotlin.collections/Set<kotlin.reflect/KClass<*>> // neton.cache/CacheComponent.requires.<get-requires>|<get-requires>(){}[0]
+
     final fun defaultConfig(): neton.cache/CacheSettings // neton.cache/CacheComponent.defaultConfig|defaultConfig(){}[0]
     final suspend fun init(neton.core.component/NetonContext, neton.cache/CacheSettings) // neton.cache/CacheComponent.init|init(neton.core.component.NetonContext;neton.cache.CacheSettings){}[0]
 }

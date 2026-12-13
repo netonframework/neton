@@ -309,8 +309,16 @@ class Neton private constructor() {
             }
         }
 
-        /** install 路径：defaultConfig → block → init → [start] */
-        private suspend fun startSyncWithInstalls(args: Array<String>) {
+        /** Return only after the shared shutdown path completes. */
+        internal suspend fun runCommand(args: Array<String>, call: neton.core.command.CommandCall): Int {
+            startSyncWithInstalls(args, call)
+            return if (call.cleanupFailed && call.result == 0) 1 else call.result
+        }
+
+        private suspend fun startSyncWithInstalls(
+            args: Array<String>,
+            command: neton.core.command.CommandCall? = null,
+        ) {
             val ctx = NetonContext(args)
             val initialized = mutableListOf<NetonComponent<Any>>()
             var log: Logger? = null
@@ -360,6 +368,14 @@ class Neton private constructor() {
                     val component = rawComponent as NetonComponent<Any>
                     component.init(ctx, config)
                     initialized += component
+                }
+                if (command != null) {
+                    val resources = command.resources(ctx, installs.map { it.first })
+                    for (resource in resources) initialize(resource, installs.single { it.first === resource }.second)
+                    initialized.forEach { it.configure(ctx) }
+                    ConfigLoader.validateOverrides("config", env, args)
+                    command.execute(ctx, initialized)
+                    return
                 }
                 for ((component, block) in installs) initialize(component, block)
                 for ((contract, component) in defaults) {
@@ -470,7 +486,7 @@ class Neton private constructor() {
                     } catch (error: Throwable) {
                         logLifecycleStopFailure(log, "shutdown-monitor", error)
                     }
-                    ProcessShutdownSignals.reset()
+                    if (command == null) ProcessShutdownSignals.reset()
                     ctx.lifecycle.beforeDrain { name, error ->
                         logLifecycleStopFailure(log, "withdraw:$name", error)
                     }
@@ -488,13 +504,19 @@ class Neton private constructor() {
                         try {
                             kotlinx.coroutines.withTimeout(30_000) { component.stop(ctx) }
                         } catch (error: Throwable) {
-                            logLifecycleStopFailure(log, "component:${component::class.simpleName}", error)
+                            if (command == null) {
+                                logLifecycleStopFailure(log, "component:${component::class.simpleName}", error)
+                            } else {
+                                command.cleanupFailed = true
+                                println("Command cleanup failed (${component::class.simpleName})")
+                            }
                         }
                     }
                     try {
                         ctx.getOrNull(LoggerFactory::class)?.close()
                     } catch (error: Throwable) {
-                        kotlin.io.println("Logger shutdown failed: ${error.message ?: error}")
+                        command?.cleanupFailed = true
+                        if (command == null) kotlin.io.println("Logger shutdown failed: ${error.message ?: error}")
                     }
                     CoreLog.log = null
                     ctx.markStopped()

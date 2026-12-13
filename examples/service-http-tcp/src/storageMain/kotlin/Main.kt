@@ -24,6 +24,12 @@ fun main(args: Array<String>) = Neton.run(args) {
 class StatusLogic(private val db: DbContext, private val cache: RedisClient) {
     private val lock = Mutex()
 
+    suspend fun checkBackend(): String {
+        db.fetchAll("SELECT 1")
+        cache.getValue("status")
+        return "sqlite+redis"
+    }
+
     suspend fun initialize() {
         db.execute("CREATE TABLE demo_status (id INTEGER PRIMARY KEY, value TEXT NOT NULL)")
         db.execute("INSERT INTO demo_status VALUES (1, 'empty')")

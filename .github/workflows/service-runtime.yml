@@ -6,6 +6,7 @@ on:
       - 'neton-core/**'
       - 'neton-ksp/**'
       - 'examples/service-*/**'
+      - 'examples/command/**'
       - '.github/workflows/service-runtime.yml'
   push:
     branches: [main]
@@ -13,6 +14,7 @@ on:
       - 'neton-core/**'
       - 'neton-ksp/**'
       - 'examples/service-*/**'
+      - 'examples/command/**'
       - '.github/workflows/service-runtime.yml'
 
 permissions:
@@ -34,10 +36,12 @@ jobs:
           ulimit -c 0
           bash tools/ci/retry-gradle-central.sh "$RUNNER_TEMP/service-gradle" \
             ./gradlew -Pnetonstream.local=false :neton-core:linuxX64Test \
+            :examples:command:linkDebugExecutableLinuxX64 \
             :examples:service-basic:runDebugExecutableLinuxX64 \
             :examples:service-tcp:linkDebugExecutableLinuxX64 \
             :examples:service-http-tcp:linkDebugExecutableLinuxX64 \
             :examples:service-msgtrans:linkDebugExecutableLinuxX64
+          python3 examples/command/smoke.py examples/command/build/bin/linuxX64/debugExecutable/command.kexe
           for name in service-tcp service-http-tcp service-msgtrans; do
             python3 "examples/$name/smoke.py" "examples/$name/build/bin/linuxX64/debugExecutable/$name.kexe"
           done

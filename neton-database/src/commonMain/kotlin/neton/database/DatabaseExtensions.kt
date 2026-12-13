@@ -22,7 +22,8 @@ class DatabaseInstallConfig
 /**
  * Database 组件 - 使用 sqlx4k 作为唯一底层
  */
-object DatabaseComponent : NetonComponent<DatabaseInstallConfig> {
+object DatabaseComponent : NetonComponent<DatabaseInstallConfig>, neton.core.command.CommandResource {
+    override val provides: Set<kotlin.reflect.KClass<*>> get() = setOf(DbContext::class, DbSessionProvider::class)
 
     override fun defaultConfig(): DatabaseInstallConfig = DatabaseInstallConfig()
 

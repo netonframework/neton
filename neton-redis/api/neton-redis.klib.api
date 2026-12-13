@@ -320,7 +320,10 @@ sealed class neton.redis/RedisResponse { // neton.redis/RedisResponse|null[0]
     final object Null : neton.redis/RedisResponse // neton.redis/RedisResponse.Null|null[0]
 }
 
-final object neton.redis/RedisComponent : neton.core.component/NetonComponent<neton.redis/RedisSettings> { // neton.redis/RedisComponent|null[0]
+final object neton.redis/RedisComponent : neton.core.command/CommandResource, neton.core.component/NetonComponent<neton.redis/RedisSettings> { // neton.redis/RedisComponent|null[0]
+    final val provides // neton.redis/RedisComponent.provides|{}provides[0]
+        final fun <get-provides>(): kotlin.collections/Set<kotlin.reflect/KClass<*>> // neton.redis/RedisComponent.provides.<get-provides>|<get-provides>(){}[0]
+
     final fun defaultConfig(): neton.redis/RedisSettings // neton.redis/RedisComponent.defaultConfig|defaultConfig(){}[0]
     final suspend fun init(neton.core.component/NetonContext, neton.redis/RedisSettings) // neton.redis/RedisComponent.init|init(neton.core.component.NetonContext;neton.redis.RedisSettings){}[0]
     final suspend fun stop(neton.core.component/NetonContext) // neton.redis/RedisComponent.stop|stop(neton.core.component.NetonContext){}[0]

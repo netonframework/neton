@@ -17,7 +17,9 @@ class ServiceProcessor(private val env: SymbolProcessorEnvironment) : SymbolProc
         val module = env.options["neton.moduleId"]?.takeIf { it.isNotBlank() }
         val selected = !env.options["neton.modules"].isNullOrBlank()
         val controllers = resolver.getSymbolsWithAnnotation("neton.core.annotations.Controller").any()
-        if (classes.isEmpty() && !controllers && !selected && env.options["neton.application"] != "true") return emptyList()
+        val commands = CommandGeneration(env, resolver)
+        val hasCommands = commands.collect(module)
+        if (!hasCommands && classes.isEmpty() && !controllers && !selected && env.options["neton.application"] != "true") return emptyList()
 
         val registrations = linkedMapOf<String, String>()
         for (type in classes) {
@@ -99,8 +101,22 @@ class ServiceProcessor(private val env: SymbolProcessorEnvironment) : SymbolProc
         env.codeGenerator.createNewFile(inputs, "neton.application", "Neton").bufferedWriter().use { out ->
             out.appendLine("package neton.application")
             out.appendLine("object Neton {")
+            if (hasCommands) out.appendLine(commands.facade(logic))
             out.appendLine("    fun run(args: Array<String> = emptyArray(), block: neton.core.Neton.LaunchBuilder.() -> Unit = {}) {")
-            out.appendLine("        neton.core.Neton.run(args) {")
+            if (hasCommands) {
+                val server = when {
+                    controllers || registrations.isNotEmpty() -> "true"
+                    !selected -> "false"
+                    else -> "neton.application.generated.GeneratedApplicationModules.modules.any { " +
+                        "(it.stats[\"services\"] ?: 0) > 0 || (it.stats[\"routes\"] ?: 0) > 0 }"
+                }
+                out.appendLine("        val code = cli().dispatch(args, $server, block)")
+                out.appendLine("        if (code != null) {")
+                out.appendLine("            if (code != 0) kotlin.system.exitProcess(code)")
+                out.appendLine("            return")
+                out.appendLine("        }")
+                out.appendLine("        neton.core.Neton.run(if (args.firstOrNull() == \"serve\") args.drop(1).toTypedArray() else args) {")
+            } else out.appendLine("        neton.core.Neton.run(args) {")
             out.appendLine("            block()")
             if (selected) {
                 out.appendLine("            val selected = neton.application.generated.GeneratedApplicationModules.modules")

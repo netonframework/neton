@@ -10,6 +10,13 @@ open annotation class neton.core.annotations/AllowAnonymous : kotlin/Annotation 
     constructor <init>() // neton.core.annotations/AllowAnonymous.<init>|<init>(){}[0]
 }
 
+open annotation class neton.core.annotations/Argument : kotlin/Annotation { // neton.core.annotations/Argument|null[0]
+    constructor <init>(kotlin/String = ...) // neton.core.annotations/Argument.<init>|<init>(kotlin.String){}[0]
+
+    final val help // neton.core.annotations/Argument.help|{}help[0]
+        final fun <get-help>(): kotlin/String // neton.core.annotations/Argument.help.<get-help>|<get-help>(){}[0]
+}
+
 open annotation class neton.core.annotations/AuthenticationPrincipal : kotlin/Annotation { // neton.core.annotations/AuthenticationPrincipal|null[0]
     constructor <init>(kotlin/Boolean = ...) // neton.core.annotations/AuthenticationPrincipal.<init>|<init>(kotlin.Boolean){}[0]
 
@@ -19,6 +26,15 @@ open annotation class neton.core.annotations/AuthenticationPrincipal : kotlin/An
 
 open annotation class neton.core.annotations/Body : kotlin/Annotation { // neton.core.annotations/Body|null[0]
     constructor <init>() // neton.core.annotations/Body.<init>|<init>(){}[0]
+}
+
+open annotation class neton.core.annotations/Command : kotlin/Annotation { // neton.core.annotations/Command|null[0]
+    constructor <init>(kotlin/String, kotlin/String = ...) // neton.core.annotations/Command.<init>|<init>(kotlin.String;kotlin.String){}[0]
+
+    final val description // neton.core.annotations/Command.description|{}description[0]
+        final fun <get-description>(): kotlin/String // neton.core.annotations/Command.description.<get-description>|<get-description>(){}[0]
+    final val name // neton.core.annotations/Command.name|{}name[0]
+        final fun <get-name>(): kotlin/String // neton.core.annotations/Command.name.<get-name>|<get-name>(){}[0]
 }
 
 open annotation class neton.core.annotations/Controller : kotlin/Annotation { // neton.core.annotations/Controller|null[0]
@@ -109,6 +125,15 @@ open annotation class neton.core.annotations/Module : kotlin/Annotation { // net
         final fun <get-id>(): kotlin/String // neton.core.annotations/Module.id.<get-id>|<get-id>(){}[0]
     final val migrations // neton.core.annotations/Module.migrations|{}migrations[0]
         final fun <get-migrations>(): kotlin/Boolean // neton.core.annotations/Module.migrations.<get-migrations>|<get-migrations>(){}[0]
+}
+
+open annotation class neton.core.annotations/Option : kotlin/Annotation { // neton.core.annotations/Option|null[0]
+    constructor <init>(kotlin/String, kotlin/String = ...) // neton.core.annotations/Option.<init>|<init>(kotlin.String;kotlin.String){}[0]
+
+    final val help // neton.core.annotations/Option.help|{}help[0]
+        final fun <get-help>(): kotlin/String // neton.core.annotations/Option.help.<get-help>|<get-help>(){}[0]
+    final val name // neton.core.annotations/Option.name|{}name[0]
+        final fun <get-name>(): kotlin/String // neton.core.annotations/Option.name.<get-name>|<get-name>(){}[0]
 }
 
 open annotation class neton.core.annotations/Options : kotlin/Annotation { // neton.core.annotations/Options|null[0]
@@ -204,6 +229,13 @@ open annotation class neton.core.annotations/Service : kotlin/Annotation { // ne
         final fun <get-name>(): kotlin/String // neton.core.annotations/Service.name.<get-name>|<get-name>(){}[0]
     final val required // neton.core.annotations/Service.required|{}required[0]
         final fun <get-required>(): kotlin/Boolean // neton.core.annotations/Service.required.<get-required>|<get-required>(){}[0]
+}
+
+open annotation class neton.core.command/CommandNames : kotlin/Annotation { // neton.core.command/CommandNames|null[0]
+    constructor <init>(kotlin/Array<out kotlin/String>...) // neton.core.command/CommandNames.<init>|<init>(kotlin.Array<out|kotlin.String>...){}[0]
+
+    final val names // neton.core.command/CommandNames.names|{}names[0]
+        final fun <get-names>(): kotlin/Array<out kotlin/String> // neton.core.command/CommandNames.names.<get-names>|<get-names>(){}[0]
 }
 
 open annotation class neton.core.config/NetonConfig : kotlin/Annotation { // neton.core.config/NetonConfig|null[0]
@@ -595,6 +627,17 @@ abstract interface <#A: out kotlin/Any> neton.core.messaging/SessionContext { //
         abstract fun <get-service>(): neton.core.service/ServiceContext // neton.core.messaging/SessionContext.service.<get-service>|<get-service>(){}[0]
     abstract val user // neton.core.messaging/SessionContext.user|{}user[0]
         abstract fun <get-user>(): #A? // neton.core.messaging/SessionContext.user.<get-user>|<get-user>(){}[0]
+}
+
+abstract interface neton.core.command/CommandResource { // neton.core.command/CommandResource|null[0]
+    abstract val provides // neton.core.command/CommandResource.provides|{}provides[0]
+        abstract fun <get-provides>(): kotlin.collections/Set<kotlin.reflect/KClass<*>> // neton.core.command/CommandResource.provides.<get-provides>|<get-provides>(){}[0]
+    open val requires // neton.core.command/CommandResource.requires|{}requires[0]
+        open fun <get-requires>(): kotlin.collections/Set<kotlin.reflect/KClass<*>> // neton.core.command/CommandResource.requires.<get-requires>|<get-requires>(){}[0]
+}
+
+abstract interface neton.core.command/NetonCommand { // neton.core.command/NetonCommand|null[0]
+    abstract suspend fun execute(): kotlin/Int // neton.core.command/NetonCommand.execute|execute(){}[0]
 }
 
 abstract interface neton.core.component/NetonLifecycle { // neton.core.component/NetonLifecycle|null[0]
@@ -1100,6 +1143,50 @@ final class <#A: kotlin/Any?> neton.core.messaging/MessagePolicy { // neton.core
         final fun <get-observe>(): kotlin/Function1<neton.core.messaging/MessageCompletion, kotlin/Unit>? // neton.core.messaging/MessagePolicy.observe.<get-observe>|<get-observe>(){}[0]
     final val queueTimeout // neton.core.messaging/MessagePolicy.queueTimeout|{}queueTimeout[0]
         final fun <get-queueTimeout>(): kotlin.time/Duration? // neton.core.messaging/MessagePolicy.queueTimeout.<get-queueTimeout>|<get-queueTimeout>(){}[0]
+}
+
+final class neton.core.command/CommandBinding { // neton.core.command/CommandBinding|null[0]
+    constructor <init>(kotlin.reflect/KClass<*>, kotlin.collections/List<kotlin.reflect/KClass<*>>, kotlin/Function1<neton.core.component/NetonContext, kotlin/Unit>) // neton.core.command/CommandBinding.<init>|<init>(kotlin.reflect.KClass<*>;kotlin.collections.List<kotlin.reflect.KClass<*>>;kotlin.Function1<neton.core.component.NetonContext,kotlin.Unit>){}[0]
+
+    final val bind // neton.core.command/CommandBinding.bind|{}bind[0]
+        final fun <get-bind>(): kotlin/Function1<neton.core.component/NetonContext, kotlin/Unit> // neton.core.command/CommandBinding.bind.<get-bind>|<get-bind>(){}[0]
+    final val dependencies // neton.core.command/CommandBinding.dependencies|{}dependencies[0]
+        final fun <get-dependencies>(): kotlin.collections/List<kotlin.reflect/KClass<*>> // neton.core.command/CommandBinding.dependencies.<get-dependencies>|<get-dependencies>(){}[0]
+    final val type // neton.core.command/CommandBinding.type|{}type[0]
+        final fun <get-type>(): kotlin.reflect/KClass<*> // neton.core.command/CommandBinding.type.<get-type>|<get-type>(){}[0]
+}
+
+final class neton.core.command/CommandLine { // neton.core.command/CommandLine|null[0]
+    constructor <init>(kotlin.collections/List<neton.core.command/CommandSpec>, kotlin.collections/List<neton.core.command/CommandBinding> = ...) // neton.core.command/CommandLine.<init>|<init>(kotlin.collections.List<neton.core.command.CommandSpec>;kotlin.collections.List<neton.core.command.CommandBinding>){}[0]
+
+    final fun dispatch(kotlin/Array<kotlin/String>, kotlin/Boolean, kotlin/Function1<neton.core/Neton.LaunchBuilder, kotlin/Unit>): kotlin/Int? // neton.core.command/CommandLine.dispatch|dispatch(kotlin.Array<kotlin.String>;kotlin.Boolean;kotlin.Function1<neton.core.Neton.LaunchBuilder,kotlin.Unit>){}[0]
+    final suspend fun execute(kotlin/Array<kotlin/String>, kotlin/Function1<neton.core/Neton.LaunchBuilder, kotlin/Unit> = ...): kotlin/Int // neton.core.command/CommandLine.execute|execute(kotlin.Array<kotlin.String>;kotlin.Function1<neton.core.Neton.LaunchBuilder,kotlin.Unit>){}[0]
+}
+
+final class neton.core.command/CommandParameter { // neton.core.command/CommandParameter|null[0]
+    constructor <init>(kotlin/String, kotlin.reflect/KClass<*>, kotlin/String) // neton.core.command/CommandParameter.<init>|<init>(kotlin.String;kotlin.reflect.KClass<*>;kotlin.String){}[0]
+
+    final val help // neton.core.command/CommandParameter.help|{}help[0]
+        final fun <get-help>(): kotlin/String // neton.core.command/CommandParameter.help.<get-help>|<get-help>(){}[0]
+    final val name // neton.core.command/CommandParameter.name|{}name[0]
+        final fun <get-name>(): kotlin/String // neton.core.command/CommandParameter.name.<get-name>|<get-name>(){}[0]
+    final val type // neton.core.command/CommandParameter.type|{}type[0]
+        final fun <get-type>(): kotlin.reflect/KClass<*> // neton.core.command/CommandParameter.type.<get-type>|<get-type>(){}[0]
+}
+
+final class neton.core.command/CommandSpec { // neton.core.command/CommandSpec|null[0]
+    constructor <init>(kotlin/String, kotlin/String, kotlin.collections/List<neton.core.command/CommandParameter>, kotlin.collections/List<kotlin.reflect/KClass<*>>, kotlin/Function2<neton.core.component/NetonContext, kotlin.collections/Map<kotlin/String, kotlin/Any>, neton.core.command/NetonCommand>) // neton.core.command/CommandSpec.<init>|<init>(kotlin.String;kotlin.String;kotlin.collections.List<neton.core.command.CommandParameter>;kotlin.collections.List<kotlin.reflect.KClass<*>>;kotlin.Function2<neton.core.component.NetonContext,kotlin.collections.Map<kotlin.String,kotlin.Any>,neton.core.command.NetonCommand>){}[0]
+
+    final val create // neton.core.command/CommandSpec.create|{}create[0]
+        final fun <get-create>(): kotlin/Function2<neton.core.component/NetonContext, kotlin.collections/Map<kotlin/String, kotlin/Any>, neton.core.command/NetonCommand> // neton.core.command/CommandSpec.create.<get-create>|<get-create>(){}[0]
+    final val dependencies // neton.core.command/CommandSpec.dependencies|{}dependencies[0]
+        final fun <get-dependencies>(): kotlin.collections/List<kotlin.reflect/KClass<*>> // neton.core.command/CommandSpec.dependencies.<get-dependencies>|<get-dependencies>(){}[0]
+    final val description // neton.core.command/CommandSpec.description|{}description[0]
+        final fun <get-description>(): kotlin/String // neton.core.command/CommandSpec.description.<get-description>|<get-description>(){}[0]
+    final val name // neton.core.command/CommandSpec.name|{}name[0]
+        final fun <get-name>(): kotlin/String // neton.core.command/CommandSpec.name.<get-name>|<get-name>(){}[0]
+    final val parameters // neton.core.command/CommandSpec.parameters|{}parameters[0]
+        final fun <get-parameters>(): kotlin.collections/List<neton.core.command/CommandParameter> // neton.core.command/CommandSpec.parameters.<get-parameters>|<get-parameters>(){}[0]
 }
 
 final class neton.core.component/CorsConfig { // neton.core.component/CorsConfig|null[0]

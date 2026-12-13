@@ -90,7 +90,9 @@ class CacheSettings {
  * allowKeysClear = false
  * ```
  */
-object CacheComponent : NetonComponent<CacheSettings> {
+object CacheComponent : NetonComponent<CacheSettings>, neton.core.command.CommandResource {
+    override val provides: Set<kotlin.reflect.KClass<*>> get() = setOf(CacheManager::class)
+    override val requires: Set<kotlin.reflect.KClass<*>> get() = setOf(RedisClient::class)
 
     override fun defaultConfig(): CacheSettings = CacheSettings()
 

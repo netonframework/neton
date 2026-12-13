@@ -210,6 +210,7 @@ kotlin {
         commonMain {
             dependencies {
                 implementation(project(":neton-logging"))
+                implementation("com.github.ajalt.clikt:clikt-core:5.2.1")
                 implementation(libs.kotlin.stdlib.common)
                 implementation(libs.kotlinx.serialization.json)
                 implementation(libs.kotlinx.coroutines.core)

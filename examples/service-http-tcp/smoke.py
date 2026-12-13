@@ -151,6 +151,12 @@ def main(binary, cwd, redis, seconds):
         with socket.socket() as blocker:
             blocker.bind(occupied)
             blocker.listen()
+            # A command must work even if either listener is unavailable.
+            check = subprocess.run([str(binary), "status:check"], cwd=cwd, timeout=12,
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            expected = b"Backend: sqlite+redis" if redis else b"Backend: empty"
+            assert check.returncode == 0 and expected in check.stdout, check.stdout
+            assert b"TCP demo listening" not in check.stdout, check.stdout
             failed = subprocess.run([str(binary)], cwd=cwd, timeout=12, stdout=subprocess.PIPE,
                                     stderr=subprocess.STDOUT)
             assert failed.returncode != 0 and b"Ready " not in failed.stdout, failed.stdout
@@ -159,7 +165,7 @@ def main(binary, cwd, redis, seconds):
                 assert b"TCP demo listening" in failed.stdout, failed.stdout
             with socket.socket() as probe:
                 probe.bind(free)
-    process = subprocess.Popen([str(binary)], cwd=cwd)
+    process = subprocess.Popen([str(binary), "serve"], cwd=cwd)
     try:
         exercise(process, tcp, web, redis, seconds)
     finally:

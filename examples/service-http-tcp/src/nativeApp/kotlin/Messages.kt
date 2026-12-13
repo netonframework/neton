@@ -4,6 +4,14 @@ import neton.core.annotations.*
 import neton.core.messaging.*
 import neton.core.service.ServiceContext
 
+@Command("status:check", "Check the demo backend without opening HTTP or TCP")
+class CheckStatus(private val logic: StatusLogic) : neton.core.command.NetonCommand {
+    override suspend fun execute(): Int {
+        println("Backend: ${logic.checkBackend()}")
+        return 0
+    }
+}
+
 @Controller("/status")
 class StatusController(private val logic: StatusLogic) {
     @Get

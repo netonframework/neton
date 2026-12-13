@@ -33,6 +33,7 @@ include(":neton")            // 使用方入口：core + logging + http + routin
 // 示例项目
 include(":examples:helloworld")
 include(":examples:service-basic")
+include(":examples:command")
 include(":examples:service-tcp")
 include(":examples:service-http-tcp")
 include(":examples:service-msgtrans")

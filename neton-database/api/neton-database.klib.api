@@ -2008,9 +2008,26 @@ sealed class neton.database.migration/MigrationResult { // neton.database.migrat
 final object neton.database.adapter.sqlx/SqlxDatabase { // neton.database.adapter.sqlx/SqlxDatabase|null[0]
     final fun currentDriver(): neton.database.config/DatabaseDriver // neton.database.adapter.sqlx/SqlxDatabase.currentDriver|currentDriver(){}[0]
     final fun initialize(neton.database.config/DatabaseConfig): neton.database.api/DbContext // neton.database.adapter.sqlx/SqlxDatabase.initialize|initialize(neton.database.config.DatabaseConfig){}[0]
+    final fun poolOccupancy(): neton.database.adapter.sqlx/SqlxDatabase.PoolOccupancy? // neton.database.adapter.sqlx/SqlxDatabase.poolOccupancy|poolOccupancy(){}[0]
     final suspend fun <#A1: kotlin/Any?> withIsolatedContext(neton.database.config/DatabaseConfig, kotlin.coroutines/SuspendFunction1<neton.database.api/DbContext, #A1>): #A1 // neton.database.adapter.sqlx/SqlxDatabase.withIsolatedContext|withIsolatedContext(neton.database.config.DatabaseConfig;kotlin.coroutines.SuspendFunction1<neton.database.api.DbContext,0:0>){0§<kotlin.Any?>}[0]
     final suspend fun close() // neton.database.adapter.sqlx/SqlxDatabase.close|close(){}[0]
     final suspend fun executeDdl(kotlin/String) // neton.database.adapter.sqlx/SqlxDatabase.executeDdl|executeDdl(kotlin.String){}[0]
+
+    final class PoolOccupancy { // neton.database.adapter.sqlx/SqlxDatabase.PoolOccupancy|null[0]
+        constructor <init>(kotlin/Int, kotlin/Int) // neton.database.adapter.sqlx/SqlxDatabase.PoolOccupancy.<init>|<init>(kotlin.Int;kotlin.Int){}[0]
+
+        final val busy // neton.database.adapter.sqlx/SqlxDatabase.PoolOccupancy.busy|{}busy[0]
+            final fun <get-busy>(): kotlin/Int // neton.database.adapter.sqlx/SqlxDatabase.PoolOccupancy.busy.<get-busy>|<get-busy>(){}[0]
+        final val size // neton.database.adapter.sqlx/SqlxDatabase.PoolOccupancy.size|{}size[0]
+            final fun <get-size>(): kotlin/Int // neton.database.adapter.sqlx/SqlxDatabase.PoolOccupancy.size.<get-size>|<get-size>(){}[0]
+
+        final fun component1(): kotlin/Int // neton.database.adapter.sqlx/SqlxDatabase.PoolOccupancy.component1|component1(){}[0]
+        final fun component2(): kotlin/Int // neton.database.adapter.sqlx/SqlxDatabase.PoolOccupancy.component2|component2(){}[0]
+        final fun copy(kotlin/Int = ..., kotlin/Int = ...): neton.database.adapter.sqlx/SqlxDatabase.PoolOccupancy // neton.database.adapter.sqlx/SqlxDatabase.PoolOccupancy.copy|copy(kotlin.Int;kotlin.Int){}[0]
+        final fun equals(kotlin/Any?): kotlin/Boolean // neton.database.adapter.sqlx/SqlxDatabase.PoolOccupancy.equals|equals(kotlin.Any?){}[0]
+        final fun hashCode(): kotlin/Int // neton.database.adapter.sqlx/SqlxDatabase.PoolOccupancy.hashCode|hashCode(){}[0]
+        final fun toString(): kotlin/String // neton.database.adapter.sqlx/SqlxDatabase.PoolOccupancy.toString|toString(){}[0]
+    }
 }
 
 final object neton.database.api/EntityMapperRegistry { // neton.database.api/EntityMapperRegistry|null[0]
@@ -2064,7 +2081,10 @@ final object neton.database.sql/SqliteDialect : neton.database.sql/Dialect { // 
     final fun quoteIdent(kotlin/String): kotlin/String // neton.database.sql/SqliteDialect.quoteIdent|quoteIdent(kotlin.String){}[0]
 }
 
-final object neton.database/DatabaseComponent : neton.core.component/NetonComponent<neton.database/DatabaseInstallConfig> { // neton.database/DatabaseComponent|null[0]
+final object neton.database/DatabaseComponent : neton.core.command/CommandResource, neton.core.component/NetonComponent<neton.database/DatabaseInstallConfig> { // neton.database/DatabaseComponent|null[0]
+    final val provides // neton.database/DatabaseComponent.provides|{}provides[0]
+        final fun <get-provides>(): kotlin.collections/Set<kotlin.reflect/KClass<*>> // neton.database/DatabaseComponent.provides.<get-provides>|<get-provides>(){}[0]
+
     final fun defaultConfig(): neton.database/DatabaseInstallConfig // neton.database/DatabaseComponent.defaultConfig|defaultConfig(){}[0]
     final suspend fun init(neton.core.component/NetonContext, neton.database/DatabaseInstallConfig) // neton.database/DatabaseComponent.init|init(neton.core.component.NetonContext;neton.database.DatabaseInstallConfig){}[0]
     final suspend fun stop(neton.core.component/NetonContext) // neton.database/DatabaseComponent.stop|stop(neton.core.component.NetonContext){}[0]

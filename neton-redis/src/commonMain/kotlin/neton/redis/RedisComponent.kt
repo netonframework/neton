@@ -12,7 +12,8 @@ import neton.redis.lock.RedisLockManager
  * Redis 组件 - 只做连接配置，不写业务逻辑。
  * 绑定 RedisClient、LockManager 到 ctx，业务层 ctx.get(RedisClient::class) / ctx.get(LockManager::class)。
  */
-object RedisComponent : NetonComponent<RedisSettings> {
+object RedisComponent : NetonComponent<RedisSettings>, neton.core.command.CommandResource {
+    override val provides: Set<kotlin.reflect.KClass<*>> get() = setOf(RedisClient::class, LockManager::class)
 
     override fun defaultConfig(): RedisSettings = RedisSettings()
 
