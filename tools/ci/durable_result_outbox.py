@@ -416,6 +416,21 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
             print("DC-05/DC-47 RESULT PASS: migration after claim fences I/O; restart sends the original receipt once")
             return
         receiver, port = boot(pause_effect=bool(inbox_stop))
+        if late_proof == "leased":
+            # A blocked idle scan must not make V057 reject the first canonical receipt.
+            with _hold_fixture_lock(receiver_sql, """
+                LOCK TABLE nd_async_result_outbox IN ACCESS EXCLUSIVE MODE; SELECT pg_backend_pid();
+            """.strip(), "empty RESULT poll") as blocked:
+                blocked(1)
+                expect(receiver_sql("""
+                    SELECT count(*) FROM pg_stat_activity WHERE datname=current_database()
+                      AND wait_event_type='Lock' AND query LIKE '%nd_async_result_outbox%'
+                      AND query NOT LIKE '%LIMIT 0%';
+                """), "1")
+                expect(receiver_sql("""
+                    SELECT pg_try_advisory_xact_lock(hashtextextended(jsonb_build_array(
+                        'neton-result-outbox-v1','dc03','local','orders','ledger')::text,0));
+                """), "t")
         if compete:
             other_id = dict(identity, messageId="result-competitor", invocationId="result-competitor")
             second_status, second_operation = request(sender, "/outbox/results/register", json.dumps(dict(
@@ -1039,6 +1054,20 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
             expect(len(wires), 1)
             print("DC-05/DC-23 RESULT cutoff PASS: matching ACK waited beyond send cutoff; no local confirmation or resend")
             return
+        if settle_wait == "after-update":
+            receiver_sql("""
+                CREATE SEQUENCE fixture_settlement_witness;
+                CREATE FUNCTION stall_result_ack() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    IF OLD.attempts=1 AND NEW.state='CONFIRMED' AND OLD.lease_until>clock_timestamp() THEN
+                        PERFORM nextval('fixture_settlement_witness');
+                        PERFORM pg_sleep_until(OLD.lease_until+interval '1 millisecond');
+                    END IF;
+                    RETURN NULL;
+                END $$;
+                CREATE TRIGGER stall_result_ack AFTER UPDATE ON nd_async_result_outbox
+                    FOR EACH ROW EXECUTE FUNCTION stall_result_ack();
+            """)
         if settle_wait:
             # The matching ACK is still parked at the relay. Expire this lease before the
             # dispatcher's lock timeout so a timeout cannot stand in for post-lock fencing.
@@ -1047,13 +1076,21 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                 WHERE state='LEASED' AND attempts=1 AND lease_until>clock_timestamp()+interval '2 seconds'
                 RETURNING attempts;
             """), "1")
-            with _hold_fixture_lock(receiver_sql, "SELECT pg_backend_pid() FROM nd_async_result_outbox FOR UPDATE;",
-                                    "RESULT settlement row") as blocked:
+            if settle_wait == "after-update":
                 wake.set()
-                blocked(1)
-                expect(receiver_sql("SELECT lease_until>clock_timestamp() FROM nd_async_result_outbox;"), "t")
-                receiver_sql("SELECT pg_sleep_until(lease_until+interval '1 millisecond') FROM nd_async_result_outbox;")
-                blocked(1)
+                wait_for(lambda: receiver_sql("SELECT is_called FROM fixture_settlement_witness;"),
+                         lambda called: called == "t", "ACK update entered before lease expiry")
+                state = wait_for(lambda: receiver_sql("SELECT state,attempts FROM nd_async_result_outbox;"),
+                                 lambda row: row != "LEASED|1", "settlement after lease expiry")
+                expect(state, "LEASED|2")
+            else:
+                with _hold_fixture_lock(receiver_sql, "SELECT pg_backend_pid() FROM nd_async_result_outbox FOR UPDATE;",
+                                        "RESULT settlement row") as blocked:
+                    wake.set()
+                    blocked(1)
+                    expect(receiver_sql("SELECT lease_until>clock_timestamp() FROM nd_async_result_outbox;"), "t")
+                    receiver_sql("SELECT pg_sleep_until(lease_until+interval '1 millisecond') FROM nd_async_result_outbox;")
+                    blocked(1)
             expect(next_wire(), original)
             expect(receiver_sql("SELECT state,attempts FROM nd_async_result_outbox;"), "LEASED|2")
             second_ack.set()
@@ -1061,7 +1098,8 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                      lambda state: state == "CONFIRMED|2", "fresh attempt settles the same RESULT")
             expect(receiver_sql("SELECT balance,applies FROM ledger;"), "7|1")
             expect(sender_sql("SELECT count(*) FROM nd_remote_result;"), "1")
-            print("DC-05/DC-26 RESULT settlement PASS: expired while waiting for the row; fresh exact replay confirms once")
+            phase = "after update" if settle_wait == "after-update" else "waiting for the row"
+            print(f"DC-05/DC-26 RESULT settlement PASS: expired {phase}; fresh exact replay confirms once")
             return
         trace_select = "SELECT receiver_trace_id,receiver_parent_span_id FROM nd_async_inbox;"
         if trace:
@@ -1298,6 +1336,7 @@ if __name__ == "__main__":
     run(binary, gate_timeout=True)
     run(binary, reserved_sink=True, preflight=True)
     run(binary, settle_wait=True)
+    run(binary, settle_wait="after-update")
     run(binary, send_cutoff=True)
     run(binary, callback=True)
     run(binary, callback=True, cancel=True)

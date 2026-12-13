@@ -585,14 +585,34 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
                 UPDATE nd_result_target SET query_dispatch=jsonb_set(query_dispatch,'{leaseUntil}',
                     to_jsonb(floor(extract(epoch FROM clock_timestamp())*1000)::bigint+3000));
             """)
-            with _hold_fixture_lock(src, "SELECT pg_backend_pid() FROM nd_result_target FOR UPDATE;",
-                                    "QUERY handoff settlement row") as blocked:
+            if settle_wait == "after-update":
+                src("""
+                    CREATE SEQUENCE query_ack_witness;
+                    CREATE FUNCTION stall_query_ack() RETURNS trigger LANGUAGE plpgsql AS $$
+                    DECLARE cutoff timestamptz := to_timestamp((OLD.query_dispatch->>'leaseUntil')::bigint / 1000.0);
+                    BEGIN
+                        IF NEW.query_dispatch->>'state'='HANDED_OFF' AND OLD.query_dispatch->>'state'='LEASED'
+                           AND OLD.query_dispatch->>'attempts'='1' AND cutoff>clock_timestamp() THEN
+                            PERFORM nextval('query_ack_witness');
+                            PERFORM pg_sleep_until(cutoff+interval '1 millisecond');
+                        END IF;
+                        RETURN NULL;
+                    END $$;
+                    CREATE TRIGGER stall_query_ack AFTER UPDATE ON nd_result_target
+                        FOR EACH ROW EXECUTE FUNCTION stall_query_ack();
+                """)
                 release.set()
-                blocked(1)
-                expect(src("SELECT (query_dispatch->>'leaseUntil')::bigint>extract(epoch FROM clock_timestamp())*1000 "
-                           "FROM nd_result_target;"), "t")
-                src("SELECT pg_sleep_until(to_timestamp((query_dispatch->>'leaseUntil')::bigint / 1000.0)"
-                    "+interval '1 millisecond') FROM nd_result_target;")
+                wait_for(lambda: src("SELECT is_called FROM query_ack_witness;"),
+                         lambda called: called == "t", "handoff entered before lease expiry")
+            else:
+                with _hold_fixture_lock(src, "SELECT pg_backend_pid() FROM nd_result_target FOR UPDATE;",
+                                        "QUERY handoff settlement row") as blocked:
+                    release.set()
+                    blocked(1)
+                    expect(src("SELECT (query_dispatch->>'leaseUntil')::bigint>extract(epoch FROM clock_timestamp())*1000 "
+                               "FROM nd_result_target;"), "t")
+                    src("SELECT pg_sleep_until(to_timestamp((query_dispatch->>'leaseUntil')::bigint / 1000.0)"
+                        "+interval '1 millisecond') FROM nd_result_target;")
             if not second_accepted.wait(8):
                 raise AssertionError(f"No original replay: {src('SELECT query_dispatch FROM nd_result_target;')}")
             expect(src("SELECT query_dispatch->>'state',query_dispatch->>'attempts' FROM nd_result_target;"), "LEASED|2")
@@ -604,7 +624,8 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
             _, receiver_port = boot_receiver(worker=True)
             wait_for(lambda: dst("SELECT balance,applies FROM ledger;"), lambda value: value == "7|1",
                      "QUERY replay has one business effect")
-            print("DC-05/DC-30 QUERY settlement PASS: lock wait crossed lease; fresh original replay confirms once")
+            phase = "after update" if settle_wait == "after-update" else "waiting for the row"
+            print(f"DC-05/DC-30 QUERY settlement PASS: expired {phase}; fresh original replay confirms once")
             return
         sender.kill()
         sender.wait(timeout=5)
@@ -748,6 +769,7 @@ if __name__ == "__main__":
     verify_dispatch(executable)
     verify_dispatch(executable, migrate=True)
     verify_dispatch(executable, settle_wait=True)
+    verify_dispatch(executable, settle_wait="after-update")
     verify_dispatch(executable, accept_cutoff=True)
     verify_dispatch(executable, migrate=True, retention_cutoff=True)
     verify_dispatch(executable, locked_expired=True)

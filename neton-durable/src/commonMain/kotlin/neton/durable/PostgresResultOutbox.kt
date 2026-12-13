@@ -443,7 +443,19 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
         val binding = if (bound) ",i.result_operation_id::text AS bound_operation,i.result_send_until AS bound_deadline" else ""
         val row = dispatchTransaction {
             inboxAdmission(scope, InboxProfile.ASYNC)
-            if (!queueGate()) return@dispatchTransaction null
+            // V057 charges a new canonical receipt with a nonblocking scope lock. An idle
+            // worker must not hold that lock while scanning an empty or not-yet-due queue.
+            // This is a hint only: sweep and claim recheck eligibility after admission.
+            val admitted = fetchAll("""
+                SELECT pg_try_advisory_xact_lock($gateKey) AS acquired
+                WHERE EXISTS (
+                    SELECT 1 FROM nd_async_result_outbox WHERE $inboxWhere
+                      AND ((state='LEASED' AND lease_until<=statement_timestamp())
+                        OR (state='PENDING' AND (next_attempt_at<=statement_timestamp()
+                            OR attempts>=8 OR send_until<=extract(epoch FROM statement_timestamp()))))
+                )
+            """.trimIndent(), args).singleOrNull()?.boolean("acquired")
+            if (admitted != true) return@dispatchTransaction null
             swept = execute("""
                 WITH exhausted AS (
                     SELECT receipt_id FROM nd_async_result_outbox WHERE $inboxWhere
@@ -513,10 +525,11 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
             inboxAdmission(scope, InboxProfile.ASYNC)
             // A lock-only blocker need not make PostgreSQL re-evaluate an UPDATE predicate.
             // Acquire the row first so the lease check below uses time after the wait.
-            if (fetchAll("SELECT 1 FROM nd_async_result_outbox WHERE $owned FOR UPDATE", key).isEmpty()) {
-                return@dispatchTransaction null
-            }
-            fetchAll("""
+            val cutoff = fetchAll("""
+                SELECT LEAST(lease_until,to_timestamp(send_until))::text AS cutoff
+                FROM nd_async_result_outbox WHERE $owned FOR UPDATE
+            """.trimIndent(), key).singleOrNull()?.string("cutoff") ?: return@dispatchTransaction null
+            val settled = fetchAll("""
                 UPDATE nd_async_result_outbox SET lease_token=NULL,lease_until=NULL,
                     state=CASE WHEN :confirmed THEN 'CONFIRMED'
                                WHEN attempts>=8 OR send_until<=extract(epoch FROM statement_timestamp()) THEN 'NEEDS_ATTENTION'
@@ -528,7 +541,16 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
                 WHERE $owned AND LEAST(lease_until,to_timestamp(send_until))>clock_timestamp()
                 RETURNING state
             """.trimIndent(), key + mapOf("confirmed" to confirmed, "retry" to Random.nextLong(ceiling / 2, ceiling + 1)))
-                .singleOrNull()?.string("state")
+                .singleOrNull()?.string("state") ?: return@dispatchTransaction null
+            // A late ACK must roll back the confirmation and any capacity released by the update.
+            check((settled == "CONFIRMED") == confirmed)
+            check(fetchAll("""
+                SELECT 1 FROM nd_async_result_outbox WHERE receipt_id=CAST(:receipt AS uuid)
+                  AND state=:state AND lease_token IS NULL AND lease_until IS NULL
+                  AND clock_timestamp()<CAST(:cutoff AS timestamptz)
+            """.trimIndent(), mapOf("receipt" to key.getValue("receipt"), "state" to settled,
+                "cutoff" to cutoff)).size == 1)
+            settled
         }
         if (state == "NEEDS_ATTENTION") reportWorkerFailure(onAttention)
         return true

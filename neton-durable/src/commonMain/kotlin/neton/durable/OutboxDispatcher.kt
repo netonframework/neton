@@ -217,10 +217,13 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
     private suspend fun settle(key: Map<String, String>, receiptId: String?, jitter: Long) {
         dispatchTransaction {
             if (authoritative(claim = false) == null) return@dispatchTransaction
-            if (fetchAll("""
-                SELECT 1 FROM nd_outbox WHERE message_id=CAST(:message AS uuid) AND lease_token=CAST(:token AS uuid) FOR UPDATE
-            """.trimIndent(), key).isEmpty()) return@dispatchTransaction
-            execute("""
+            val cutoff = fetchAll("""
+                SELECT LEAST(o.lease_until,to_timestamp(o.accept_until),w.drain_deadline)::text AS cutoff
+                FROM nd_outbox o CROSS JOIN nd_outbox_writer w
+                WHERE w.singleton AND o.message_id=CAST(:message AS uuid) AND o.lease_token=CAST(:token AS uuid)
+                FOR UPDATE OF o
+            """.trimIndent(), key).singleOrNull()?.string("cutoff") ?: return@dispatchTransaction
+            val changed = execute("""
                 UPDATE nd_outbox SET lease_token=NULL,lease_until=NULL,receipt_id=:receipt,
                     delivery_state=CASE WHEN CAST(:receipt AS text) IS NOT NULL THEN 'HANDED_OFF'
                         WHEN attempts>=CASE WHEN replay_limit>0 THEN replay_limit ELSE :attempts END
@@ -233,6 +236,15 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
                   AND EXISTS (SELECT 1 FROM nd_outbox_writer WHERE singleton AND
                     (drain_deadline IS NULL OR drain_deadline>clock_timestamp()))
             """.trimIndent(), key + mapOf("receipt" to receiptId, "attempts" to maxAttempts, "delay" to jitter))
+            // The update clears the lease. Recheck its original deadline after any trigger waits.
+            if (changed == 1L) check(fetchAll("""
+                SELECT 1 FROM nd_outbox WHERE message_id=CAST(:message AS uuid)
+                  AND lease_token IS NULL AND lease_until IS NULL
+                  AND receipt_id IS NOT DISTINCT FROM CAST(:receipt AS text)
+                  AND (delivery_state='HANDED_OFF')=(CAST(:receipt AS text) IS NOT NULL)
+                  AND clock_timestamp()<CAST(:cutoff AS timestamptz)
+            """.trimIndent(), mapOf("message" to key.getValue("message"), "receipt" to receiptId,
+                "cutoff" to cutoff)).size == 1)
         }
     }
 }

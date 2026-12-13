@@ -27,6 +27,7 @@ def run(binary):
         observed = []
         disconnects = []
         stalled = []
+        late = []
 
         class Relay(BaseHTTPRequestHandler):
             def log_message(self, *_):
@@ -38,7 +39,16 @@ def run(binary):
                 expect(self.headers["Authorization"], "Bearer " + token)
                 status, reply = request(receiver, self.path, wire, token)
                 expect(status, 200)
-                if json.loads(wire)["payload"] == "17":
+                if json.loads(wire)["payload"] == "19":
+                    late.append((wire, reply))
+                    if len(late) == 1:
+                        expect(send_sql("""
+                            UPDATE nd_outbox SET lease_until=clock_timestamp()+interval '1 second'
+                            WHERE payload='19' AND delivery_state='LEASED' AND attempts=1
+                              AND lease_until>clock_timestamp()+interval '1 second' RETURNING attempts;
+                        """), "1")
+                    attempt = 0
+                elif json.loads(wire)["payload"] == "17":
                     stalled.append((wire, reply))
                     attempt = 0
                 elif json.loads(wire)["payload"] == "11":
@@ -187,6 +197,31 @@ def run(binary):
         expect(stalled, [stalled[0], stalled[0]])
         expect(recv_sql("SELECT balance,applies FROM ledger;"), "35|3")
         print("DC-05/DC-42 Outbox PASS: bounded ACK rollback, tighter host limits, exact replay after restart")
+
+        send_sql("""
+            CREATE SEQUENCE late_ack_witness;
+            CREATE FUNCTION stall_late_ack() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                IF NEW.payload='19' AND NEW.delivery_state='HANDED_OFF' AND OLD.attempts=1
+                    AND OLD.lease_until>clock_timestamp() THEN
+                    PERFORM nextval('late_ack_witness');
+                    PERFORM pg_sleep_until(OLD.lease_until+interval '1 millisecond');
+                END IF;
+                RETURN NULL;
+            END $$;
+            CREATE TRIGGER late_ack AFTER UPDATE ON nd_outbox FOR EACH ROW EXECUTE FUNCTION stall_late_ack();
+        """)
+        status, key = request(port, "/outbox/join",
+            json.dumps({"key": "late-ack", "payload": "19", "deadline": expiry}), token)
+        expect(status, 200)
+        final = wait_for(lambda: send_sql("""
+            SELECT attempts,receipt_id FROM nd_outbox WHERE operation_id=:'id' AND delivery_state='HANDED_OFF';
+        """, id=key.decode()), bool, "settlement after in-statement expiry")
+        expect(send_sql("SELECT last_value,is_called FROM late_ack_witness;"), "1|t")
+        expect(final, f"2|{json.loads(late[0][1])['receiptId']}")
+        expect(late, [late[0], late[0]])
+        expect(recv_sql("SELECT balance,applies FROM ledger;"), "54|4")
+        print("DC-05 EVENT PASS: in-statement lease expiry rolls back; original receipt confirmed on replay")
 
 
 def recover_saturated_outage(binary, *, skew=False):

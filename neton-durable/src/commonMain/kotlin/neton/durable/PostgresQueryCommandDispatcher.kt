@@ -208,12 +208,22 @@ class PostgresQueryCommandDispatcher(private val db: DbContext, private val scop
         return true
     }
 
-    private suspend fun settleOwned(key: Map<String, Any>, write: suspend DbContext.() -> Unit) {
+    private suspend fun settleOwned(key: Map<String, Any>, write: suspend DbContext.() -> Long) {
         bridge.settleEvidence {
-            // A lock wait can outlast the lease. Evaluate the write deadline in a new statement.
-            if (fetchAll("SELECT 1 FROM nd_result_target t WHERE $owned FOR UPDATE", key).isEmpty())
-                return@settleEvidence
-            write()
+            // Handoff uses the acceptance window; a poll may continue through retention.
+            // Keep the original fence because both writes remove the token and lease.
+            val cutoff = fetchAll("""
+                SELECT LEAST((t.query_dispatch->>'leaseUntil')::bigint,
+                    CASE WHEN t.query_dispatch->>'state'='LEASED' THEN t.accept_until ELSE s.retention_until END * 1000,
+                    floor(extract(epoch FROM w.drain_deadline)*1000)::bigint) AS cutoff
+                FROM nd_result_target t JOIN nd_submission s USING(operation_id)
+                CROSS JOIN nd_outbox_writer w WHERE w.singleton AND $owned FOR UPDATE OF t
+            """.trimIndent(), key).singleOrNull()?.long("cutoff") ?: return@settleEvidence
+            if (write() == 1L) check(fetchAll("""
+                SELECT 1 FROM nd_result_target t WHERE t.operation_id=CAST(:id AS uuid)
+                  AND t.target_id=:target AND t.query_dispatch->>'token' IS NULL
+                  AND t.query_dispatch->>'leaseUntil' IS NULL AND $now<CAST(:cutoff AS bigint)
+            """.trimIndent(), (key - "token") + ("cutoff" to cutoff)).size == 1)
         }
     }
 
