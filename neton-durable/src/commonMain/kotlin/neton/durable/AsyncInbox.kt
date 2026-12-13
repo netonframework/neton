@@ -78,8 +78,12 @@ class AsyncInbox private constructor(private val db: DbContext, private val scop
     // A replacement worker may not have the original sink. Older schemas lack V044 columns.
     private val bindingColumns = if (reservedSink != null) ",result_operation_id,result_send_until"
         else ",to_jsonb(nd_async_inbox)->>'result_operation_id',to_jsonb(nd_async_inbox)->>'result_send_until'"
+    // A replacement worker may disable tracing, but cannot replace the original parent or reset backlog age.
+    private val traceBinding = if (traceEffects) effectColumns
+        else ",to_jsonb(nd_async_inbox)->>'receiver_trace_id',to_jsonb(nd_async_inbox)->>'receiver_parent_span_id'"
     private val inputDigest = """encode(sha256(convert_to(jsonb_build_array(
-        message_id,invocation_id,digest,accept_until,payload$effectColumns$bindingColumns)::text,'UTF8')),'hex')"""
+        message_id,invocation_id,digest,accept_until,extract(epoch FROM received_at),
+        payload$traceBinding$bindingColumns)::text,'UTF8')),'hex')"""
     private val original = "$where AND canonical_message_id IS NULL AND receipt_id=CAST(:rid AS uuid) AND $inputDigest=:input"
     private class HandlerRejection(val rejection: AsyncInboxRejected, val cutoff: String) : Exception()
     private class DecisionClaimExpired : Exception()

@@ -118,6 +118,8 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
                         } catch (cancelled: CancellationException) {
                             throw cancelled
                         } catch (failure: Exception) {
+                            // A storage error may race shutdown; cancellation is not a worker failure.
+                            currentCoroutineContext().ensureActive()
                             // A failed commit is ambiguous; wait, then recover via the persisted claim.
                             reportWorkerFailure(if (failure is DurableStoragePaused) onStoragePaused else onWorkerFailure)
                             delay(workerRecoveryDelay(recoveryDelay))

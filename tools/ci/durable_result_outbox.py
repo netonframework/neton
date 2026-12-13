@@ -19,7 +19,8 @@ from durable_dc03 import ROOT, _hold_fixture_lock, database, expect, request, st
 from durable_outbox_copy import wait_for
 from saga_recovery_capacity import process_log
 
-SETTLEMENT_EXIT_FAULTS = ("closed-ack", "closed-retry", "forged-audit", "changed-input", "skipped-ack", "disk-ack")
+SETTLEMENT_EXIT_FAULTS = ("closed-ack", "closed-retry", "forged-audit", "changed-input", "skipped-ack", "disk-ack",
+                          "changed-age", "changed-parent")
 
 
 def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callback=False, cancel=False, gate_timeout=False,
@@ -31,7 +32,7 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
     timing = "DEFERRABLE INITIALLY DEFERRED" if deferred else ""
     assert not pooled_sweep or (reserved_sink and not expired and not exhaust and not migrate)
     assert inbox_fault is None or (reserved_sink and inbox_fault in (
-        "claim", "success", "reject", "wire", "schedule", "confirmed", "deadline"))
+        "claim", "success", "reject", "wire", "schedule", "confirmed", "deadline", "age", "parent"))
     assert late_proof is None or (late_proof in ("pending", "leased") and proof_mode and reserved_sink)
     assert not catch_full or (capacity in (256, 4096) and not callback and not reserved_sink)
     assert inbox_stop is None or (inbox_stop in ("success", "reject") and cancel and reserved_sink and not callback)
@@ -230,14 +231,14 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
         cutoff = None
 
         def boot(uri=receiver_db, changed_binding=False, legacy_sink=False, operation_pin=None, pause_claim=False,
-                 pause_effect=False):
+                 pause_effect=False, untraced=False):
             with patch.dict("os.environ", {
                 "DC03_ASYNC_RESULT_URL": f"http://127.0.0.1:{relay.server_port}/result",
                 "DC03_ASYNC_RESULT_TOKEN": push_token,
                 "DC03_ASYNC_RESULT_OPERATION": str(uuid.uuid4()) if changed_binding else (operation_pin or operation),
                 "DC03_ASYNC_RESULT_DEADLINE": str(cutoff if send_cutoff else (expiry - 1 if changed_binding else expiry + 600)),
                 "DC03_ASYNC_RESULT_STATUS_TOKEN": status_token,
-                "DC03_RECEIVER_RESULT_TRACE": "1" if trace and not legacy_sink else "0",
+                "DC03_RECEIVER_RESULT_TRACE": "1" if trace and not legacy_sink and not untraced else "0",
                 "DC03_RESULT_ATTEMPT_DIAGNOSTICS": "1" if trace or exhaust else "0",
                 "DC03_RESULT_AMBIENT_LOG": "1" if trace or exhaust else "0",
                 "DC03_CATCH_RESULT_FULL": "1" if catch_full else "0",
@@ -429,6 +430,11 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                         NEW.rejection := 'WRONG_POLICY';
                     ELSIF TG_ARGV[0]='success' AND NEW.result IS NOT NULL THEN
                         NEW.result := 'incorrect';
+                    ELSIF TG_ARGV[0]='age' AND NEW.result IS NOT NULL THEN
+                        NEW.received_at := NEW.received_at + interval '1 microsecond';
+                    ELSIF TG_ARGV[0]='parent' AND NEW.result IS NOT NULL THEN
+                        NEW.receiver_parent_span_id := CASE WHEN NEW.receiver_parent_span_id=repeat('a',16)
+                            THEN repeat('b',16) ELSE repeat('a',16) END;
                     ELSIF TG_ARGV[0] IN ('wire','schedule','confirmed','deadline') AND NEW.result IS NOT NULL THEN
                         UPDATE nd_async_result_outbox SET
                             send_until=CASE WHEN TG_ARGV[0]='deadline' THEN send_until-1 ELSE send_until END,
@@ -734,6 +740,19 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
             expect(receiver_sql("SELECT balance,applies FROM ledger;"), "0|0")
             expect(receiver_sql("SELECT count(*) FROM nd_async_result_outbox;"), "0")
             expect(wires, [])
+            if inbox_fault == "parent":
+                saved = receiver_sql("SELECT to_jsonb(i) FROM nd_async_inbox i;")
+                receiver_sql("ALTER SEQUENCE inbox_write_witness RESTART;")
+                replacement, _ = boot(untraced=True)
+                wait_for(lambda: receiver_sql("SELECT is_called FROM inbox_write_witness;"),
+                         lambda called: called == "t", "untraced replacement reached the same write")
+                wait_for(lambda: "ASYNC_INBOX_WORKER_PAUSED" in process_log(replacement.pid), bool,
+                         "untraced replacement rejects changed parent")
+                stop(replacement)
+                expect(receiver_sql("SELECT to_jsonb(i) FROM nd_async_inbox i;"), saved)
+                expect(receiver_sql("SELECT balance,applies FROM ledger;"), "0|0")
+                expect(receiver_sql("SELECT count(*) FROM nd_async_result_outbox;"), "0")
+                expect(wires, [])
             receiver_sql("DROP TRIGGER zz_change_inbox_write ON nd_async_inbox;")
             if inbox_fault == "reject":
                 receiver_sql("UPDATE nd_async_inbox SET owner_until=clock_timestamp()-interval '1 second';")
@@ -980,7 +999,7 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
             expect(receiver_sql(charges), receipt)
             receiver_sql("DROP TRIGGER clear_result_trace ON nd_async_result_outbox;")
             print("N12-05/DC-39 RESULT proof PASS: stale lineage rejected, post-update loss rolls back charge and audit")
-            inputs = "SELECT payload,accept_until FROM nd_async_inbox;"
+            inputs = "SELECT payload,accept_until,received_at FROM nd_async_inbox;"
             original_inputs = receiver_sql(inputs)
             receiver_sql("""
                 CREATE FUNCTION damage_proof_exit() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -992,6 +1011,9 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                         UPDATE nd_async_inbox SET payload=payload||'-drift' WHERE receipt_id=NEW.receipt_id;
                     ELSIF TG_ARGV[0]='deadline' THEN
                         UPDATE nd_async_inbox SET accept_until=accept_until-1 WHERE receipt_id=NEW.receipt_id;
+                    ELSIF TG_ARGV[0]='age' THEN
+                        UPDATE nd_async_inbox SET received_at=received_at+interval '1 microsecond'
+                            WHERE receipt_id=NEW.receipt_id;
                     ELSE
                         CREATE TABLE public.nd_inbox_restore_quarantine(id integer);
                     END IF;
@@ -999,7 +1021,7 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                     RETURN NULL;
                 END $$;
             """)
-            for fault in ("payload", "deadline", "quarantine"):
+            for fault in ("payload", "deadline", "age", "quarantine"):
                 receiver_sql("""
                     ALTER SEQUENCE result_audit_fault RESTART;
                     CREATE CONSTRAINT TRIGGER damage_proof_exit AFTER UPDATE OF recovery_audit ON nd_async_result_outbox
@@ -1443,6 +1465,13 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                     ELSIF TG_ARGV[0]='changed-input' THEN
                         UPDATE nd_async_inbox SET payload='credit:v1:8',accept_until=accept_until-1
                         WHERE receipt_id=NEW.receipt_id;
+                    ELSIF TG_ARGV[0]='changed-age' THEN
+                        UPDATE nd_async_inbox SET received_at=received_at+interval '1 microsecond'
+                            WHERE receipt_id=NEW.receipt_id;
+                    ELSIF TG_ARGV[0]='changed-parent' THEN
+                        UPDATE nd_async_inbox SET receiver_parent_span_id=
+                            CASE WHEN receiver_parent_span_id=repeat('a',16) THEN repeat('b',16) ELSE repeat('a',16) END
+                            WHERE receipt_id=NEW.receipt_id;
                     ELSE
                         CREATE TABLE public.nd_inbox_restore_quarantine(id integer);
                     END IF;
@@ -1900,7 +1929,7 @@ if __name__ == "__main__":
         run(binary, reserved_sink=True, settle_wait=fault, deferred=True)
     for fault in SETTLEMENT_EXIT_FAULTS:
         run(binary, reserved_sink=True, settle_wait=fault)
-    for fault in ("claim", "success", "reject", "wire", "schedule", "confirmed", "deadline"):
+    for fault in ("claim", "success", "reject", "wire", "schedule", "confirmed", "deadline", "age", "parent"):
         run(binary, reserved_sink=True, inbox_fault=fault)
     run(binary, settle_wait="extended")
     run(binary, send_cutoff=True)

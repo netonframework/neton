@@ -515,7 +515,8 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
                     q.send_until,q.attempts,to_jsonb(q)->'recovery_audit')::text,'UTF8')),'hex')
             END AS audit_digest,
             q.next_attempt_at::text AS scheduled,i.message_id,i.invocation_id,i.digest,i.result,i.rejection,
-            encode(sha256(convert_to(jsonb_build_array(i.accept_until,i.payload)::text,'UTF8')),'hex') AS input_digest,
+            encode(sha256(convert_to(jsonb_build_array(i.accept_until,i.payload,
+                extract(epoch FROM i.received_at))::text,'UTF8')),'hex') AS input_digest,
             to_jsonb(i)->>'receiver_trace_id' AS receiver_trace_id,
             to_jsonb(i)->>'receiver_parent_span_id' AS receiver_parent_span_id,
             to_jsonb(i)->>'result_operation_id' AS bound_operation,
@@ -686,7 +687,7 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
         // Pin the canonical decision, not just the serialized push: the Inbox owns its identity and trace.
         val decision = """encode(sha256(convert_to(jsonb_build_array(
             i.message_id,i.invocation_id,i.digest,i.canonical_message_id,i.accept_until,i.payload,i.result,i.rejection,
-            i.receiver_trace_id,i.receiver_parent_span_id$reservation)::text,'UTF8')),'hex')"""
+            extract(epoch FROM i.received_at),i.receiver_trace_id,i.receiver_parent_span_id$reservation)::text,'UTF8')),'hex')"""
         val sameDecision = """
             SELECT 1 FROM nd_async_inbox i WHERE $inboxWhere AND i.receipt_id=CAST(:receipt AS uuid)
               AND i.canonical_message_id IS NULL AND $decision=:decision

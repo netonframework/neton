@@ -1,4 +1,5 @@
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -235,7 +236,8 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
     })
         .map { OutboxFanOutTarget(it, "notifications") }
     val drainFixture = getEnv("DC03_OUTBOX_DRAIN") == "1"
-    val witness = if (drainFixture && peerUrl != null) OutboxRelayWitness(db) else null
+    val eventStopAuth = getEnv("DC03_TRACE_EVENT_STOP_TOKEN")?.let { "Bearer $it" }
+    val witness = if ((drainFixture || eventStopAuth != null) && peerUrl != null) OutboxRelayWitness(db) else null
     val resultPeers = listOf("ledger", "audit").mapNotNull { name ->
         getEnv("DC03_RESULT_PEER_${name.uppercase()}")?.let { name to it }
     }.toMap()
@@ -299,7 +301,11 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
         }
         if (peerUrl != null && httpTransport != null) onStart {
             val transport = if (witness == null) httpTransport else OutboxTransport { event ->
-                httpTransport.deliver(event)?.also { witness.decodedReceipt.complete(it.receiptId) }
+                httpTransport.deliver(event)?.also {
+                    witness.decodedReceipt.complete(it.receiptId)
+                    // Keep the actual peer receipt in flight until the renewal is cancelled.
+                    if (eventStopAuth != null) awaitCancellation()
+                }
             }
             relay = CoroutineScope(Dispatchers.Default).launch {
                 OutboxDispatcher(witness ?: db, writer, transport, concurrency = (getEnv("DC03_OUTBOX_CONCURRENCY") ?: "1").toInt(),
@@ -371,6 +377,26 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
                             ctx.response.text("$n|$size|$busy")
                         }
                         else -> error("Unexpected pool sample command")
+                    }
+                }
+            }
+            if (eventStopAuth != null && witness != null) {
+                for (op in listOf("cancel", "join")) post("/fixture/event-worker/$op") { ctx ->
+                    if (ctx.request.headers["Authorization"] != eventStopAuth) {
+                        ctx.response.status = HttpStatus.UNAUTHORIZED
+                        ctx.response.text("unauthorized")
+                    } else {
+                        val worker = checkNotNull(relay)
+                        if (op == "cancel") {
+                            val receipt = withTimeout(5_000) { witness.decodedReceipt.await() }
+                            check(worker.isActive)
+                            worker.cancel()
+                            ctx.response.text(receipt)
+                        } else {
+                            withTimeout(5_000) { worker.join() }
+                            check(worker.isCancelled && !witness.nextTurn.isCompleted)
+                            ctx.response.text("stopped")
+                        }
                     }
                 }
             }

@@ -237,6 +237,60 @@ def run(binary, *, deferred=False):
         print(f"DC-05 EVENT PASS: {phase} lease expiry rolls back; original receipt confirmed on replay")
 
 
+def cancel_during_renewal(binary):
+    with ExitStack() as stack:
+        sender_uri, sql = stack.enter_context(database("outbox"))
+        receiver_uri, recv = stack.enter_context(database("receiver"))
+        token, control = secrets.token_hex(32), secrets.token_hex(32)
+        _, receiver = start(stack, binary, "receiver", receiver_uri, token)
+        sql("""
+            CREATE FUNCTION hold_event_renewal() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                PERFORM pg_advisory_xact_lock(50501);
+                RETURN NEW;
+            END $$;
+            CREATE TRIGGER hold_renewal AFTER UPDATE OF lease_until ON nd_outbox
+                FOR EACH ROW WHEN (OLD.delivery_state='LEASED' AND NEW.delivery_state='LEASED'
+                    AND OLD.lease_token=NEW.lease_token AND NEW.lease_until>OLD.lease_until)
+                EXECUTE FUNCTION hold_event_renewal();
+        """)
+        worker, port = start(stack, binary, "outbox", sender_uri, token, receiver,
+                             trace={"EVENT_STOP_TOKEN": control})
+        path = "/fixture/event-worker/"
+        expect(request(port, path + "cancel", "", token)[0], 401)
+        expiry = int(sql("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint+600;"))
+        snapshot = """SELECT to_jsonb(o) FROM nd_outbox o WHERE delivery_state='LEASED'
+                      AND attempts=1 AND receipt_id IS NULL AND lease_token IS NOT NULL
+                      AND lease_until>clock_timestamp()"""
+        with _hold_fixture_lock(sql, "SELECT pg_backend_pid() FROM pg_advisory_xact_lock(50501);",
+                                "EVENT renewal after update") as blocked:
+            status, ref = request(port, "/outbox/join",
+                                  json.dumps({"key": "shutdown", "payload": "7", "deadline": expiry}), token)
+            expect(status, 200)
+            blocked(1)
+            # Cancel before unlocking, but join only after the driver can finish its statement.
+            status, receipt = request(port, path + "cancel", "", control)
+            expect(status, 200)
+            before = json.loads(sql(snapshot + ";"))
+            expect(before["operation_id"], ref.decode())
+        expect(request(port, path + "join", "", control), (200, b"stopped"))
+        expect(worker.poll(), None)
+        expect(json.loads(sql(snapshot + " FOR UPDATE NOWAIT;")), before)
+        expect(recv("SELECT receipt_id FROM nd_dc03_inbox;"), receipt.decode())
+        expect(recv("SELECT balance,applies FROM ledger;"), "7|1")
+
+        # Leave the stopped process alive. Only the replacement may reclaim this exact message.
+        sql("UPDATE nd_outbox SET lease_until=clock_timestamp() WHERE operation_id=:'id';", id=ref.decode())
+        _, replacement = start(stack, binary, "outbox", sender_uri, token, receiver, outbox_drain=True)
+        expect(request(replacement, "/outbox/await-relay", "", token), (200, receipt))
+        expect(sql("""SELECT message_id,delivery_state,attempts,receipt_id,lease_token IS NULL,lease_until IS NULL
+                      FROM nd_outbox WHERE operation_id=:'id';""", id=ref.decode()),
+               f"{before['message_id']}|HANDED_OFF|2|{receipt.decode()}|t|t")
+        expect(recv("SELECT receipt_id FROM nd_dc03_inbox;"), receipt.decode())
+        expect(recv("SELECT balance,applies FROM ledger;"), "7|1")
+        print("DC-05 EVENT shutdown PASS: cancelled renewal rolled back, original receipt recovered once")
+
+
 def recover_suppressed_write(binary):
     with ExitStack() as stack:
         sender_uri, sql = stack.enter_context(database("outbox"))
@@ -621,6 +675,7 @@ if __name__ == "__main__":
         recover_saturated_outage(binary, skew=True)
         raise SystemExit(0)
     if not args.mixed_expiry_only:
+        cancel_during_renewal(binary)
         recover_suppressed_write(binary)
         run(binary)
         run(binary, deferred=True)
