@@ -1429,6 +1429,15 @@ class PayloadCatalog private constructor(
         to_jsonb(nd_payload)->>'multipart_step',to_jsonb(nd_payload)->>'multipart_completed_version',
         to_jsonb(nd_payload)->>'provider_version')::text,'UTF8')),'hex')"""
 
+    private val collectible get() = """
+        $predicate AND $migrationRestoreOpen AND integrity_problem IS NULL
+        AND retain_until<=clock_timestamp() AND upload_until<=clock_timestamp()
+        AND NOT EXISTS (SELECT 1 FROM nd_payload_ref WHERE $predicate)
+        AND NOT EXISTS (SELECT 1 FROM nd_payload_reader WHERE $predicate AND
+            (expires_at>clock_timestamp() ${if (closedExternal) "OR NOT available" else ""}))
+        ${if (closedExternal) "AND NOT EXISTS (SELECT 1 FROM nd_payload_external_probe WHERE $predicate)" else ""}
+    """.trimIndent()
+
     private suspend fun claimCollection(objectKey: String, store: String?, versioned: Boolean,
         recoveryStore: String?): CollectionClaim? =
         storageTransaction {
@@ -1453,14 +1462,6 @@ class PayloadCatalog private constructor(
             val state = row.string("state")
             if (ioDrain != null && state == "RETIRING") return@storageTransaction null
             val params = key(objectKey)
-            val collectible = """
-                  $predicate
-                  AND retain_until<=clock_timestamp() AND upload_until<=clock_timestamp()
-                  AND NOT EXISTS (SELECT 1 FROM nd_payload_ref WHERE $predicate)
-                  AND NOT EXISTS (SELECT 1 FROM nd_payload_reader WHERE $predicate AND
-                      (expires_at>clock_timestamp() ${if (closedExternal) "OR NOT available" else ""}))
-                  ${if (closedExternal) "AND NOT EXISTS (SELECT 1 FROM nd_payload_external_probe WHERE $predicate)" else ""}
-            """.trimIndent()
             if (execute("""
                 UPDATE nd_payload SET state=CASE WHEN state='DELETED' THEN state ELSE 'RETIRING' END WHERE $collectible
             """.trimIndent(), params) != 1L) return@storageTransaction null
@@ -1474,7 +1475,7 @@ class PayloadCatalog private constructor(
             flushDurableWrites()
             if (fetchAll("""
                 SELECT 1 FROM nd_payload WHERE $collectible AND state=:marked AND upload_phase=:phase
-                  AND NOT cleanup_final AND integrity_problem IS NULL AND $migrationRestoreOpen AND $collectionBinding=:binding
+                  AND NOT cleanup_final AND $collectionBinding=:binding
             """.trimIndent(), params + mapOf("marked" to if (state == "DELETED") "DELETED" else "RETIRING",
                 "phase" to row.string("upload_phase"), "binding" to row.string("binding"))).isEmpty()) throw PayloadReferencePaused()
             if (attempt != null && fetchAll("""
@@ -1511,13 +1512,24 @@ class PayloadCatalog private constructor(
             return settleExactDelete(it, store, proof.binding)
         }
         delete(objectKey, proof.version)
-        // Keep the tombstone: DELETE does not prove a previously issued PUT cannot complete later.
-        val settled = durableStorageBoundary {
-            db.execute("UPDATE nd_payload SET state='DELETED',cleanup_final=cleanup_final OR :final WHERE $predicate",
-                key(objectKey) + ("final" to (proof.phase in setOf("UNCLAIMED", "SETTLED", "EXTERNAL_RESERVED", "EXTERNAL_CLOSED"))))
+        currentCoroutineContext().ensureActive()
+        // A late PUT may have settled during DELETE. Only a new claim can retire its bytes.
+        return storageTransaction {
+            execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            limitDurableWaits(statementMillis = 5_000)
+            val final = proof.phase in setOf("UNCLAIMED", "SETTLED", "EXTERNAL_RESERVED", "EXTERNAL_CLOSED")
+            val args = key(objectKey) + mapOf("binding" to proof.binding, "final" to final)
+            val sameObject = "$collectible AND $collectionBinding=:binding"
+            if (execute("""
+                UPDATE nd_payload SET state='DELETED',cleanup_final=:final
+                WHERE $sameObject AND state IN ('RETIRING','DELETED') AND NOT cleanup_final
+            """.trimIndent(), args) != 1L) return@storageTransaction false
+            flushDurableWrites()
+            if (fetchAll("""
+                SELECT 1 FROM nd_payload WHERE $sameObject AND state='DELETED' AND cleanup_final=:final
+            """.trimIndent(), args).size != 1) throw PayloadReferencePaused()
+            true
         }
-        if (ioDrain != null) check(settled == 1L)
-        return true
     }
 
     /** Reclaim expired reader rows, then reserve a bounded sweep before doing I/O. Returns the object collection count. */
@@ -1572,7 +1584,24 @@ class PayloadCatalog private constructor(
             FROM due WHERE nd_payload.tenant=:tenant AND nd_payload.object_key=due.object_key
               RETURNING nd_payload.object_key::text AS key
         """.trimIndent(), if (store == null) params else params + ("store" to store)) } ?: return 0
-        return batch.count { collectScoped(it.string("key"), store, versioned, recovery, delete) }
+        return settleBatch(batch) { collectScoped(it, store, versioned, recovery, delete) }
+    }
+
+    // All keys already have a retry deadline. A rejected settlement must not starve its peers.
+    private suspend fun settleBatch(batch: List<Row>, settle: suspend (String) -> Boolean): Int {
+        var rejected: PayloadReferencePaused? = null
+        var count = 0
+        for (row in batch) {
+            currentCoroutineContext().ensureActive()
+            try {
+                if (settle(row.string("key"))) count++
+            } catch (failure: PayloadReferencePaused) {
+                if (rejected == null) rejected = failure
+            }
+        }
+        currentCoroutineContext().ensureActive()
+        rejected?.let { throw it }
+        return count
     }
 
     private fun PayloadVersionDeleteAttempt.params() = key(objectKey) +
@@ -1671,7 +1700,7 @@ class PayloadCatalog private constructor(
             FROM due WHERE p.tenant=:tenant AND p.object_key=due.object_key RETURNING p.object_key::text AS key
         """.trimIndent(), mapOf("tenant" to tenant, "storage" to collection.storageId, "limit" to limit, "retry" to retryMillis)) }
             ?: return 0
-        return keys.count { recoverExactDelete(it.string("key"), store, collection) }
+        return settleBatch(keys) { recoverExactDelete(it, store, collection) }
     }
 
     private suspend fun <T : Any> sweepWhenOpen(work: suspend DbContext.() -> T): T? {

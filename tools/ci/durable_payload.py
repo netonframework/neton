@@ -473,6 +473,38 @@ def recovery(binary):
                         time.sleep(.025)
                 expect(pending.result(timeout=8), (409, b"REFUSED"))
 
+        # Fail the first settlement, independent of UPDATE RETURNING order. The physical
+        # delete has already happened; the second reserved object must still progress.
+        pair = []
+        for _ in range(2):
+            item, permit = begin()
+            expect(call("managed-put", f"{item}|{permit}|batch"), (200, b"STORED"))
+            expire(item)
+            pair.append(item)
+        sql("""
+            CREATE SEQUENCE settlement_fault;
+            CREATE FUNCTION undo_first_settlement() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                IF nextval('settlement_fault') = 1 THEN
+                    UPDATE nd_payload SET cleanup_final=false WHERE object_key=NEW.object_key;
+                END IF;
+                RETURN NULL;
+            END $$;
+            CREATE CONSTRAINT TRIGGER undo_first_settlement AFTER UPDATE ON nd_payload
+                DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.cleanup_final AND NOT OLD.cleanup_final)
+                EXECUTE FUNCTION undo_first_settlement();
+        """)
+        expect(call("sweep"), (409, b"REFUSED"))
+        expect(sorted(phase(k) for k in pair), ["DELETED|SETTLED|t", "RETIRING|SETTLED|f"])
+        expect([exists(k) for k in pair], [False, False])
+        expect(sql("SELECT last_value FROM settlement_fault;"), "2")
+        sql("DROP TRIGGER undo_first_settlement ON nd_payload; DROP FUNCTION undo_first_settlement(); "
+            "DROP SEQUENCE settlement_fault;")
+        pending_key, = [k for k in pair if phase(k).startswith("RETIRING")]
+        expect(call("collect", pending_key), (200, b"DELETED"))
+        expect(phase(pending_key), "DELETED|SETTLED|t")
+        print("DC-33/DC-38 settlement PASS: deferred reversal retained the original key without starving its peer")
+
         unissued, permit = begin()
         expire_while_blocked(unissued, "managed-put", f"{unissued}|{permit}|too-late")
         expect(phase(unissued), "UPLOADING|UNCLAIMED|f")
