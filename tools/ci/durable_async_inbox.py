@@ -9,6 +9,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
+from unittest.mock import patch
 
 from durable_dc03 import ROOT, _hold_fixture_lock, database, expect, hold_table, request, start, stop
 
@@ -149,6 +150,17 @@ def run(binary):
         else:
             raise AssertionError("worker did not recover the rolled-back transaction")
         expect(json.loads(body), dict(pending_result, state="SUCCEEDED", result="credited:5"))
+        # The foreign key alone allows a different committed message in this same scope.
+        expect(sql("""
+            UPDATE nd_async_inbox SET canonical_message_id='async-order-14'
+            WHERE message_id='commit-14-alias' RETURNING receipt_id;
+        """), alias_pending["receiptId"])
+        for path in ("/async/accept", "/async/result"):
+            expect(request(port, path, alias_wire, token), (503, b"UNKNOWN"))
+        expect(sql("""
+            UPDATE nd_async_inbox SET canonical_message_id='commit-14'
+            WHERE message_id='commit-14-alias' RETURNING receipt_id;
+        """), alias_pending["receiptId"])
         for path in ("/async/accept", "/async/result"):
             status, body = request(port, path, alias_wire, token)
             expect(status, 200)
@@ -294,7 +306,7 @@ def worker_recovers_in_place(binary):
         print("DC-14 Inbox PASS: same worker recovered from transaction failure; canonical effect committed once")
 
 
-def decision_deadline(binary):
+def decision_deadline(binary, shortened=False):
     for amount in (7, 13):
         with ExitStack() as stack:
             uri, sql = stack.enter_context(database("receiver"))
@@ -307,16 +319,31 @@ def decision_deadline(binary):
                 BEGIN
                     IF NEW.owner_token IS NOT NULL THEN
                         IF OLD.owner_token IS NOT NULL THEN RETURN NULL; END IF;
-                        NEW.owner_until := clock_timestamp() + interval '1 second';
                     ELSIF OLD.owner_token IS NOT NULL THEN
                         PERFORM pg_sleep_until(OLD.owner_until + interval '10 milliseconds');
                         PERFORM nextval('crossed');
                     END IF;
                     RETURN NEW;
                 END $$;
-                CREATE TRIGGER hold_decision BEFORE UPDATE ON nd_async_inbox
+                CREATE TRIGGER hold_decision BEFORE UPDATE OF owner_token ON nd_async_inbox
                     FOR EACH ROW EXECUTE FUNCTION hold_decision();
             """)
+            if shortened:
+                # Shorten at claim commit, after the worker has verified its original grant.
+                sql("""
+                    CREATE FUNCTION shorten_decision() RETURNS trigger LANGUAGE plpgsql AS $$
+                    BEGIN
+                        UPDATE nd_async_inbox SET owner_until=clock_timestamp()+interval '1 second'
+                        WHERE receipt_id=NEW.receipt_id AND owner_token=NEW.owner_token
+                          AND owner_until>clock_timestamp()+interval '20 seconds';
+                        IF NOT FOUND THEN RAISE EXCEPTION 'long lease not found'; END IF;
+                        RETURN NEW;
+                    END $$;
+                    CREATE CONSTRAINT TRIGGER shorten_decision AFTER UPDATE ON nd_async_inbox
+                        DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+                        WHEN (OLD.owner_token IS NULL AND NEW.owner_token IS NOT NULL)
+                        EXECUTE FUNCTION shorten_decision();
+                """)
             token = secrets.token_hex(32)
             identity = dict(protocolVersion=1, namespace="dc03", tenant="local", source="orders", target="ledger",
                             messageId="decision-timeout", invocationId="credit-timeout",
@@ -328,7 +355,8 @@ def decision_deadline(binary):
                 return start(stack, binary, "receiver", uri, token, async_inbox=True,
                              async_reject=True, async_terminal_intent=True)
 
-            worker, port = boot()
+            with patch.dict(os.environ, DC03_SHORT_DECISION_LEASE="0" if shortened else "1"):
+                worker, port = boot()
             status, pending = request(port, "/async/accept", wire, token)
             expect(status, 202)
             receipt = json.loads(pending)["receiptId"]
@@ -344,6 +372,8 @@ def decision_deadline(binary):
             expect(sql("SELECT count(*) FROM fixture_result_intent;"), "0")
             stop(worker)
             sql("DROP TRIGGER hold_decision ON nd_async_inbox;")
+            if shortened:
+                sql("DROP TRIGGER shorten_decision ON nd_async_inbox;")
             _, port = boot()
             end = time.monotonic() + 10
             while True:
@@ -364,7 +394,8 @@ def decision_deadline(binary):
             expect(sql("SELECT balance,applies FROM ledger;"), "0|0" if amount == 13 else "7|1")
             expect(sql("SELECT receipt_id FROM fixture_result_intent;"), receipt)
             expect(json.loads(sql("SELECT receipt FROM fixture_result_intent;")), terminal)
-            print("DC-14/DC-26 Inbox decision lease PASS:", terminal["state"], "one original receipt")
+            print("DC-14/DC-26 Inbox decision lease PASS:", "shortened" if shortened else "original",
+                  terminal["state"], "one original receipt")
 
 
 def fan_out_targets(binary):
@@ -455,6 +486,7 @@ if __name__ == "__main__":
     binary = args.binary.resolve(strict=True)
     worker_recovers_in_place(binary)
     decision_deadline(binary)
+    decision_deadline(binary, shortened=True)
     fan_out_targets(binary)
     run(binary)
     for async_profile in (False, True):

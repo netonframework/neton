@@ -336,6 +336,31 @@ internal suspend fun inboxMigrationHarness(source: DbContext, target: DbContext)
         val activation = to.activate(targetAuthority, plan, version, from::retirement)
         check(to.activate(targetAuthority, plan, version, from::retirement) == activation)
         check(from.retire(sourceAuthority, plan) { error("retirement replay consulted target") } == from.retirement(plan))
+        val routed = InboxAuthorityRead(target, plan, version, from::retirement)
+        suspend fun aliasStatus() = if (profile == InboxProfile.ASYNC) routed.lookupAsync(alias, deadline)
+            else routed.lookupCommitted(alias, deadline)
+        val originalAlias = aliasStatus()
+        check(originalAlias == AuthorityLookup.Found(if (profile == InboxProfile.ASYNC) asyncReceipts[1] else syncReceipts[1]))
+        suspend fun changeCanonical(field: String, value: String) {
+            check(target.execute("UPDATE $table SET $field=$value WHERE namespace=:ns AND message_id=:msg",
+                mapOf("ns" to scope.namespace, "msg" to canonical.messageId)) == 1L)
+        }
+        val expiry = if (profile == InboxProfile.ASYNC) "accept_until" else "expires_at"
+        for ((field, changed, restored) in listOf(
+            Triple("digest", "repeat('b',64)", "repeat('a',64)"),
+            Triple(expiry, "$expiry+1", "$expiry-1"),
+            Triple("invocation_id", "'different'", "'invocation'")
+        )) {
+            changeCanonical(field, changed)
+            check(aliasStatus() == AuthorityLookup.Unknown)
+            expectInboxFailure<InboxUnavailable> {
+                if (profile == InboxProfile.ASYNC) asyncTo.accept(alias, deadline, "original")
+                else syncTo.receive(alias, deadline) { error("invalid alias repeated effect") }
+            }
+            changeCanonical(field, restored)
+            check(aliasStatus() == originalAlias)
+        }
+        println("DC-35 $profile alias PASS: changed canonical binding is UNKNOWN; original receipt restored")
         if (returnIdentity != null) {
             check(injected)
             val projection = """

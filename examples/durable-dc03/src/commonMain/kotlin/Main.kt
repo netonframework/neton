@@ -386,7 +386,8 @@ fun main(args: Array<String>) {
                         if (rejectFixture && amount == 13) throw AsyncInboxRejected("CREDIT_POLICY")
                         "credited:$amount"
                     }
-                    async.runWorker(rejectionLeaseMillis = if (rejectFixture) 30_000 else null,
+                    val decisionLease = if (getEnv("DC03_SHORT_DECISION_LEASE") == "1") 1_000L else 30_000L
+                    async.runWorker(rejectionLeaseMillis = if (rejectFixture) decisionLease else null,
                         onStoragePaused = { println("ASYNC_INBOX_STORAGE_PAUSED reason=DISK_FULL") },
                         onWorkerFailure = { println("ASYNC_INBOX_WORKER_PAUSED") }, effect = handler)
                 }

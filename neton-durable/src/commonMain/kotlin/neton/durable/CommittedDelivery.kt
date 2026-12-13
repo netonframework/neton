@@ -47,17 +47,16 @@ class CommittedDelivery(private val db: DbContext) {
         require(id.protocolVersion == 1 && listOf(id.namespace, id.tenant, id.source, id.target, id.messageId,
             id.invocationId).all { it.length in 1..128 } && id.requestDigest.length == 64)
         val scope = mapOf("ns" to id.namespace, "tenant" to id.tenant, "src" to id.source, "dst" to id.target)
-        val key = scope + ("msg" to id.messageId)
         val where = "namespace=:ns AND tenant=:tenant AND source_id=:src AND target_id=:dst"
         val invocation = scope + ("op" to id.invocationId)
         val parameters = invocation + mapOf("msg" to id.messageId, "digest" to id.requestDigest, "expiry" to expiresAt)
         val rowFields = "invocation_id,digest,expires_at,receipt_id::text AS rid"
-        val byMessage = "SELECT $rowFields FROM nd_dc03_inbox WHERE $where AND message_id=:msg"
         suspend fun checkNew(row: Row?) {
             if (row?.boolean("in_window") != false) return
             // This entry point can join a caller transaction. Do not leave a late
             // receipt behind if the caller catches DeliveryExpired and commits.
-            check(db.execute("DELETE FROM nd_dc03_inbox WHERE $where AND message_id=:msg", key) == 1L)
+            check(db.execute("DELETE FROM nd_dc03_inbox WHERE $where AND message_id=:msg",
+                scope + ("msg" to id.messageId)) == 1L)
             throw DeliveryExpired()
         }
         return with(db) {
@@ -67,25 +66,46 @@ class CommittedDelivery(private val db: DbContext) {
                 ON CONFLICT DO NOTHING RETURNING expires_at>extract(epoch FROM clock_timestamp()) AS in_window
             """.trimIndent(), parameters)
             checkNew(inserted.singleOrNull())
-            val row = fetchAll(byMessage, key).singleOrNull() ?: run {
+            val row = find(id) ?: run {
                 // A different message can refer to the same committed operation, but must have its own receipt.
                 val canonical = fetchAll("SELECT $rowFields FROM nd_dc03_inbox WHERE $where AND invocation_id=:op AND is_alias IS NULL",
                     invocation).singleOrNull() ?: throw DeliveryExpired()
                 if (canonical.string("digest") != id.requestDigest || canonical.long("expires_at") != expiresAt) {
                     throw DeliveryConflict()
                 }
-                fetchAll("""
+                val alias = fetchAll("""
                     INSERT INTO nd_dc03_inbox(namespace,tenant,source_id,target_id,message_id,invocation_id,digest,expires_at,is_alias)
                     SELECT :ns,:tenant,:src,:dst,:msg,:op,:digest,:expiry,true WHERE :expiry > extract(epoch from clock_timestamp())
                     ON CONFLICT DO NOTHING RETURNING $rowFields,expires_at>extract(epoch FROM clock_timestamp()) AS in_window
-                """.trimIndent(), parameters).singleOrNull().also { checkNew(it) } ?: fetchAll(byMessage, key).singleOrNull()
-                    ?: throw DeliveryExpired()
+                """.trimIndent(), parameters).singleOrNull().also { checkNew(it) }
+                if (alias == null) find(id) ?: throw DeliveryExpired()
+                else joinedMutation {
+                    val stored = find(id) ?: throw InboxUnavailable()
+                    if (stored.string("rid") != alias.string("rid") || !stored.boolean("alias_row") ||
+                        stored.string("invocation_id") != id.invocationId || stored.string("digest") != id.requestDigest ||
+                        stored.long("expires_at") != expiresAt) throw InboxUnavailable()
+                    stored
+                }
             }
             if (row.string("invocation_id") != id.invocationId || row.string("digest") != id.requestDigest ||
                 row.long("expires_at") != expiresAt) throw DeliveryConflict()
             if (inserted.isNotEmpty()) effect()
             row.string("rid")
         }
+    }
+
+    // A missing canonical row is not a missing message. Never acknowledge an orphan alias.
+    private suspend fun find(id: DeliveryIdentity): Row? = db.fetchAll("""
+        SELECT a.invocation_id,a.digest,a.expires_at,a.receipt_id::text AS rid,a.is_alias IS TRUE AS alias_row,
+               (a.is_alias IS NULL OR EXISTS (
+                   SELECT 1 FROM nd_dc03_inbox c WHERE c.namespace=a.namespace AND c.tenant=a.tenant
+                     AND c.source_id=a.source_id AND c.target_id=a.target_id AND c.is_alias IS NULL
+                     AND c.invocation_id=a.invocation_id AND c.digest=a.digest AND c.expires_at=a.expires_at
+               )) AS valid_binding
+        FROM nd_dc03_inbox a
+        WHERE a.namespace=:ns AND a.tenant=:tenant AND a.source_id=:src AND a.target_id=:dst AND a.message_id=:msg
+    """.trimIndent(), id.inboxScope().params() + ("msg" to id.messageId)).singleOrNull()?.also {
+        if (!it.boolean("valid_binding")) throw InboxUnavailable()
     }
 
     /** Read from the authoritative writer, using the same authenticated scope as receive. */
@@ -95,10 +115,7 @@ class CommittedDelivery(private val db: DbContext) {
         if (id.protocolVersion != 1) throw DeliveryConflict()
         val scope = id.inboxScope()
         return db.inboxTransaction(scope, InboxProfile.COMMITTED, proof) {
-            val row = fetchAll("""
-                SELECT invocation_id,digest,expires_at,receipt_id::text AS rid FROM nd_dc03_inbox
-                WHERE namespace=:ns AND tenant=:tenant AND source_id=:src AND target_id=:dst AND message_id=:msg
-            """.trimIndent(), scope.params() + ("msg" to id.messageId)).singleOrNull() ?: return@inboxTransaction null
+            val row = find(id) ?: return@inboxTransaction null
             if (row.string("invocation_id") != id.invocationId || row.string("digest") != id.requestDigest ||
                 row.long("expires_at") != expiresAt) throw DeliveryConflict()
             DeliveryReceipt(id, row.string("rid"), "SUCCEEDED", 1)

@@ -257,15 +257,19 @@ class AsyncInbox private constructor(private val db: DbContext, private val scop
         val owns = """$original AND owner_token=CAST(:token AS uuid) AND result IS NULL AND rejection IS NULL
             AND extract(epoch FROM owner_until)<=CAST(:cutoff AS numeric)"""
         val live = "$owns AND owner_until>clock_timestamp()"
-        // UPDATE clears owner_until. Its triggers may have waited past the original claim.
-        suspend fun DbContext.verifyDecision(updated: Long, result: String?, rejection: String?) {
+        // A drain may shorten a committed lease. Capture the locked deadline before UPDATE clears it.
+        suspend fun DbContext.lockDeadline() = fetchAll("""
+            SELECT extract(epoch FROM owner_until)::text AS effective_cutoff
+            FROM nd_async_inbox WHERE $owns FOR NO KEY UPDATE
+        """.trimIndent(), key).singleOrNull()?.string("effective_cutoff")
+        suspend fun DbContext.verifyDecision(updated: Long, result: String?, rejection: String?, deadline: String) {
             if (updated != 1L) throw DecisionClaimExpired()
             verifyTerminal(claim, result, rejection)
-            if (!withinOriginalLease(claim.string("cutoff"))) throw DecisionClaimExpired()
+            if (!withinOriginalLease(deadline)) throw DecisionClaimExpired()
         }
         return try {
             db.inboxTransaction(scope, InboxProfile.ASYNC) {
-                if (fetchAll("SELECT 1 FROM nd_async_inbox WHERE $owns FOR NO KEY UPDATE", key).isEmpty()) return@inboxTransaction false
+                val deadline = lockDeadline() ?: return@inboxTransaction false
                 val row = fetchAll("SELECT message_id,invocation_id,digest,payload$effectColumns FROM nd_async_inbox WHERE $live",
                     key).singleOrNull() ?: return@inboxTransaction false
                 val identity = identity(row)
@@ -281,7 +285,7 @@ class AsyncInbox private constructor(private val db: DbContext, private val scop
                     AsyncInboxReceipt(identity, claim.string("rid"), AsyncInboxState.SUCCEEDED, result), terminalSink)
                 val updated = execute("UPDATE nd_async_inbox SET result=:result,owner_token=NULL,owner_until=NULL WHERE $live",
                     key + ("result" to result))
-                verifyDecision(updated, result, null)
+                verifyDecision(updated, result, null, deadline)
                 true
             }
         } catch (_: DecisionClaimExpired) {
@@ -289,7 +293,7 @@ class AsyncInbox private constructor(private val db: DbContext, private val scop
         } catch (failed: HandlerRejection) {
             // The effect transaction has unwound; never persist FAILED in that transaction.
             try { db.inboxTransaction(scope, InboxProfile.ASYNC) {
-                if (fetchAll("SELECT 1 FROM nd_async_inbox WHERE $owns FOR NO KEY UPDATE", key).isEmpty()) return@inboxTransaction false
+                val deadline = lockDeadline() ?: return@inboxTransaction false
                 if (terminalSink != null) {
                     val row = fetchAll("SELECT message_id,invocation_id,digest FROM nd_async_inbox WHERE $live", key)
                         .singleOrNull() ?: return@inboxTransaction false
@@ -298,7 +302,7 @@ class AsyncInbox private constructor(private val db: DbContext, private val scop
                 }
                 val updated = execute("UPDATE nd_async_inbox SET rejection=:code,owner_token=NULL,owner_until=NULL WHERE $live",
                     key + ("code" to failed.rejection.code))
-                verifyDecision(updated, null, failed.rejection.code)
+                verifyDecision(updated, null, failed.rejection.code, deadline)
                 true
             } } catch (_: DecisionClaimExpired) { false }
         }
@@ -309,12 +313,17 @@ class AsyncInbox private constructor(private val db: DbContext, private val scop
 
     private suspend fun find(id: DeliveryIdentity, verifyTrace: Boolean = false): Row? = db.fetchAll("""
         SELECT a.invocation_id,a.digest,a.accept_until,a.receipt_id::text AS rid,c.payload,c.result,c.rejection,
-               (a.canonical_message_id IS NULL AND a.owner_token IS NULL AND a.owner_until IS NULL) AS pending_canonical
+               (a.canonical_message_id IS NULL AND a.owner_token IS NULL AND a.owner_until IS NULL) AS pending_canonical,
+               c.message_id IS NOT NULL AS valid_binding
                ${if (verifyTrace) ",a.receiver_trace_id,a.receiver_parent_span_id" else ""}
-        FROM nd_async_inbox a JOIN nd_async_inbox c ON c.namespace=a.namespace AND c.tenant=a.tenant
+        FROM nd_async_inbox a LEFT JOIN nd_async_inbox c ON c.namespace=a.namespace AND c.tenant=a.tenant
           AND c.source_id=a.source_id AND c.target_id=a.target_id AND c.message_id=coalesce(a.canonical_message_id,a.message_id)
+          AND c.canonical_message_id IS NULL AND c.invocation_id=a.invocation_id
+          AND c.digest=a.digest AND c.accept_until=a.accept_until
         WHERE a.namespace=:ns AND a.tenant=:tenant AND a.source_id=:src AND a.target_id=:dst AND a.message_id=:msg
-    """.trimIndent(), scope.params() + ("msg" to id.messageId)).singleOrNull()
+    """.trimIndent(), scope.params() + ("msg" to id.messageId)).singleOrNull()?.also {
+        if (!it.boolean("valid_binding")) throw InboxUnavailable()
+    }
 
     private fun Row.receipt(id: DeliveryIdentity, acceptUntil: Long): AsyncInboxReceipt {
         if (string("invocation_id") != id.invocationId || string("digest") != id.requestDigest ||
