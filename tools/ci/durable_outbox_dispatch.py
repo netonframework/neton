@@ -246,10 +246,6 @@ def recover_saturated_outage(binary, *, skew=False):
                    INSERT INTO fixture_retry_turn VALUES(NEW.message_id,NEW.attempts,'CLAIM',OLD.next_attempt_at,clock_timestamp());
                  ELSIF NEW.delivery_state='RETRY_WAIT' THEN
                    INSERT INTO fixture_retry_turn VALUES(NEW.message_id,NEW.attempts,'RETRY',NEW.next_attempt_at,clock_timestamp());
-                   IF NEW.attempts=2 THEN
-                     -- Test control: park the second retry after recording the actual jitter.
-                     NEW.next_attempt_at=clock_timestamp()+interval '1 hour';
-                   END IF;
                  END IF;
                  RETURN NEW;
                END; $$;
@@ -328,7 +324,21 @@ def recover_saturated_outage(binary, *, skew=False):
                     raise AssertionError(f"did not reach {wanted!r}: {sql(statement)!r}")
                 time.sleep(.025)
 
-        until("SELECT count(*) FROM nd_outbox WHERE delivery_state='RETRY_WAIT' AND attempts=2;", "25")
+        # Park only committed retries, never rewrite the dispatcher's own settlement.
+        # Match the witnessed schedule exactly; a missing or altered deadline must fail.
+        until("""
+            WITH parked AS (
+                UPDATE nd_outbox o SET next_attempt_at=w.planned+interval '1 hour'
+                FROM fixture_retry_turn w
+                WHERE o.delivery_state='RETRY_WAIT' AND o.attempts=2 AND o.message_id=w.message_id
+                  AND w.kind='RETRY' AND w.attempt=2 AND o.next_attempt_at=w.planned
+                RETURNING o.message_id
+            )
+            SELECT (SELECT count(*) FROM parked) + count(*) FROM nd_outbox o
+            JOIN fixture_retry_turn w ON o.message_id=w.message_id AND w.kind='RETRY' AND w.attempt=2
+            WHERE o.delivery_state='RETRY_WAIT' AND o.attempts=2 AND o.next_attempt_at=w.planned+interval '1 hour';
+        """, "25")
+        expect(sql("SELECT count(*) FROM nd_outbox WHERE delivery_state='RETRY_WAIT' AND attempts=2;"), "25")
         expect(sql("SELECT count(*) FROM nd_outbox WHERE receipt_id IS NOT NULL;"), "0")
         expect(recv_sql("SELECT balance,applies FROM ledger;"), "0|0")
         expect(submit(producers[0], "extra-during-outage"), (409, b"ADMISSION_REJECTED"))

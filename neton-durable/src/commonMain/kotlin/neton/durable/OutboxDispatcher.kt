@@ -129,8 +129,8 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
         }
     }
 
-    private data class Claim(val event: OutboxEvent, val token: String, val attempts: Int,
-        val trace: OutboxDeliveryTrace?, val fingerprint: String)
+    private data class Claim(val event: OutboxEvent, val attempts: Int, val trace: OutboxDeliveryTrace?,
+        val key: Map<String, String>)
 
     // Internal PostgreSQL comparison only. Keep both fan-out IDs, not just the wire invocation.
     private fun fingerprint(attempts: String) = """
@@ -143,6 +143,13 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
     private val claimFingerprint = fingerprint("o.attempts")
     private val nextFingerprint = fingerprint("o.attempts+1")
     private val groupIntact = "(o.fanout_invocation_id IS NULL OR ${outboxGroupIntact("o.fanout_invocation_id")})"
+    // A drain may shorten a lease but cannot give an old worker more time to acknowledge.
+    private val ownedClaim = """
+        o.message_id=CAST(:message AS uuid) AND o.lease_token=CAST(:token AS uuid)
+        AND o.delivery_state='LEASED' AND o.lease_until<=CAST(CAST(:granted AS text) AS timestamptz)
+        AND o.next_attempt_at=CAST(CAST(:scheduled AS text) AS timestamptz)
+        AND $claimFingerprint=:fingerprint AND $groupIntact
+    """.trimIndent()
 
     private val binding = mapOf("resource" to writer.resourceId, "generation" to writer.generation)
 
@@ -185,43 +192,42 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
             .single().long("n") >= limit) return@dispatchTransaction null
         val row = fetchAll("""
             WITH dispatcher AS MATERIALIZED (SELECT set_config('neton.outbox_fanout_dispatch','1',true)), due AS (
-                SELECT o.message_id,$nextFingerprint AS expected FROM nd_outbox o
+                SELECT o.message_id,$nextFingerprint AS expected,o.next_attempt_at,gen_random_uuid() AS token,
+                    LEAST(clock_timestamp()+CAST(:lease AS bigint)*interval '1 millisecond',
+                        to_timestamp(o.accept_until)) AS granted FROM nd_outbox o
                 WHERE attempts < CASE WHEN replay_limit>0 THEN replay_limit ELSE :attempts END
                   AND accept_until > extract(epoch FROM clock_timestamp())
                   AND $groupIntact
                   AND ((delivery_state IN ('READY','RETRY_WAIT') AND next_attempt_at <= clock_timestamp())
                     OR (delivery_state='LEASED' AND lease_until <= clock_timestamp()))
                 ORDER BY next_attempt_at,message_id LIMIT 1 FOR UPDATE SKIP LOCKED
-            ) UPDATE nd_outbox o SET delivery_state='LEASED', lease_token=gen_random_uuid(),
-                lease_until=LEAST(clock_timestamp()+CAST(:lease AS bigint)*interval '1 millisecond',
-                    to_timestamp(o.accept_until)), attempts=o.attempts+1
+            ) UPDATE nd_outbox o SET delivery_state='LEASED', lease_token=due.token,
+                lease_until=due.granted, attempts=o.attempts+1
             FROM due CROSS JOIN dispatcher WHERE o.message_id=due.message_id RETURNING o.namespace,o.tenant,o.caller_scope,o.target_id,
               o.message_id::text AS message_id,coalesce(o.fanout_invocation_id,o.operation_id)::text AS wire_invocation_id,
               o.destination,o.subscription_version,
-              o.operation_type,o.schema_version,o.payload,o.accept_until,o.execute_until,o.lease_token::text AS lease_token,o.attempts,
+              o.operation_type,o.schema_version,o.payload,o.accept_until,o.execute_until,due.token::text AS lease_token,o.attempts,
+              due.granted::text AS granted,due.next_attempt_at::text AS scheduled,
               o.delivery_trace_id,o.delivery_parent_span_id,due.expected AS fingerprint,
               ($claimFingerprint=due.expected) AS intact
         """.trimIndent(), limits).singleOrNull() ?: return@dispatchTransaction null
         check(row.boolean("intact")) { "EVENT claim changed the selected delivery" }
         val event = row.unsignedEvent()
-        val token = row.string("lease_token")
-        val expected = row.string("fingerprint")
+        val key = mapOf("message" to event.identity.messageId, "token" to row.string("lease_token"),
+            "granted" to row.string("granted"), "scheduled" to row.string("scheduled"),
+            "fingerprint" to row.string("fingerprint"))
         // Reuse the wire digest query to verify the stored row after AFTER triggers, before commit.
         val digest = fetchAll("""
             SELECT encode(sha256(convert_to(:input,'UTF8')),'hex') AS digest FROM nd_outbox o
-            WHERE message_id=CAST(:message AS uuid) AND lease_token=CAST(:token AS uuid)
-              AND delivery_state='LEASED' AND $claimFingerprint=:fingerprint
-              AND $groupIntact
-        """.trimIndent(), mapOf("input" to event.digestInput(), "message" to event.identity.messageId,
-            "token" to token, "fingerprint" to expected)).single().string("digest")
+            WHERE $ownedClaim AND o.lease_until=CAST(CAST(:granted AS text) AS timestamptz)
+        """.trimIndent(), key + ("input" to event.digestInput())).single().string("digest")
         val trace = row.stringOrNull("delivery_trace_id")?.let { OutboxDeliveryTrace(it, row.string("delivery_parent_span_id")) }
-        Claim(event.copy(identity = event.identity.copy(requestDigest = digest)), token, row.int("attempts"), trace, expected)
+        Claim(event.copy(identity = event.identity.copy(requestDigest = digest)), row.int("attempts"), trace, key)
     }
 
     private suspend fun dispatchOne(): Boolean {
         check(!db.inTransaction()) { "Outbox dispatch must not join a caller transaction" }
         val claim = claim() ?: return false
-        val key = mapOf("message" to claim.event.identity.messageId, "token" to claim.token)
         val beforeAuthorization = TimeSource.Monotonic.markNow()
         val budget = dispatchTransaction {
             fetchAll("""
@@ -229,10 +235,8 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
                     to_timestamp(o.accept_until))-clock_timestamp()))*1000)::bigint AS millis
                 FROM nd_outbox o CROSS JOIN nd_outbox_writer w WHERE w.singleton AND w.writable
                   AND w.resource_id=:resource AND w.generation=:generation
-                  AND o.message_id=CAST(:message AS uuid) AND o.lease_token=CAST(:token AS uuid)
-                  AND o.delivery_state='LEASED' AND $claimFingerprint=:fingerprint
-                  AND $groupIntact
-            """.trimIndent(), binding + key + ("fingerprint" to claim.fingerprint)).singleOrNull()?.long("millis")
+                  AND $ownedClaim
+            """.trimIndent(), binding + claim.key).singleOrNull()?.long("millis")
         } ?: return true
         val permitted = (budget - beforeAuthorization.elapsedNow().inWholeMilliseconds).coerceAtMost(sendMillis)
         // A claim can cross the send cutoff before I/O starts. The sweep handles expired claims.
@@ -243,36 +247,44 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
         val shift = (claim.attempts - 1).coerceAtMost(14)
         val cap = (initialBackoffMillis shl shift).coerceAtMost(maxBackoffMillis)
         val jitter = Random.nextLong(cap / 2, cap + 1)
-        settle(key, claim.fingerprint, valid?.receiptId, jitter)
+        settle(claim.key, valid?.receiptId, jitter)
         return true
     }
 
-    private suspend fun settle(key: Map<String, String>, fingerprint: String, receiptId: String?, jitter: Long) {
+    private suspend fun settle(key: Map<String, String>, receiptId: String?, jitter: Long) {
         dispatchTransaction {
             if (authoritative(claim = false) == null) return@dispatchTransaction
             val cutoff = fetchAll("""
                 SELECT LEAST(o.lease_until,to_timestamp(o.accept_until),w.drain_deadline)::text AS cutoff
                 FROM nd_outbox o CROSS JOIN nd_outbox_writer w
-                WHERE w.singleton AND o.message_id=CAST(:message AS uuid) AND o.lease_token=CAST(:token AS uuid)
+                WHERE w.singleton AND $ownedClaim
                 FOR UPDATE OF o
             """.trimIndent(), key).singleOrNull()?.string("cutoff") ?: return@dispatchTransaction
-            val changed = execute("""
+            val scheduled = fetchAll("""
+                WITH schedule AS MATERIALIZED (
+                    SELECT clock_timestamp()+CAST(:delay AS bigint)*interval '1 millisecond' AS due
+                )
                 UPDATE nd_outbox SET lease_token=NULL,lease_until=NULL,receipt_id=:receipt,
                     delivery_state=CASE WHEN CAST(:receipt AS text) IS NOT NULL THEN 'HANDED_OFF'
                         WHEN attempts>=CASE WHEN replay_limit>0 THEN replay_limit ELSE :attempts END
                             OR accept_until<=extract(epoch FROM clock_timestamp()) THEN 'QUARANTINED'
                         ELSE 'RETRY_WAIT' END,
-                    next_attempt_at=clock_timestamp()+CAST(:delay AS bigint)*interval '1 millisecond',
+                    next_attempt_at=schedule.due,
                     last_outcome=CASE WHEN CAST(:receipt AS text) IS NULL THEN 'UNCONFIRMED' ELSE NULL END
+                FROM schedule
                 WHERE message_id=CAST(:message AS uuid) AND lease_token=CAST(:token AS uuid)
                   AND LEAST(lease_until,to_timestamp(accept_until))>clock_timestamp()
                   AND EXISTS (SELECT 1 FROM nd_outbox_writer WHERE singleton AND
                     (drain_deadline IS NULL OR drain_deadline>clock_timestamp()))
-            """.trimIndent(), key + mapOf("receipt" to receiptId, "attempts" to maxAttempts, "delay" to jitter))
+                RETURNING schedule.due::text AS scheduled
+            """.trimIndent(), mapOf("message" to key.getValue("message"), "token" to key.getValue("token"),
+                "receipt" to receiptId, "attempts" to maxAttempts, "delay" to jitter))
+                .singleOrNull()?.string("scheduled") ?: return@dispatchTransaction
             // The update clears the lease. Recheck its original deadline after any trigger waits.
-            if (changed == 1L) check(fetchAll("""
+            check(fetchAll("""
                 SELECT 1 FROM nd_outbox o WHERE message_id=CAST(:message AS uuid)
                   AND lease_token IS NULL AND lease_until IS NULL
+                  AND next_attempt_at=CAST(CAST(:scheduled AS text) AS timestamptz)
                   AND receipt_id IS NOT DISTINCT FROM CAST(:receipt AS text)
                   AND $claimFingerprint=:fingerprint
                   AND $groupIntact
@@ -283,7 +295,8 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
                       CASE WHEN CAST(:receipt AS text) IS NULL THEN 'UNCONFIRMED' ELSE NULL END
                   AND clock_timestamp()<CAST(:cutoff AS timestamptz)
             """.trimIndent(), mapOf("message" to key.getValue("message"), "receipt" to receiptId,
-                "fingerprint" to fingerprint, "attempts" to maxAttempts, "cutoff" to cutoff)).size == 1)
+                "fingerprint" to key.getValue("fingerprint"), "attempts" to maxAttempts, "cutoff" to cutoff,
+                "scheduled" to scheduled)).size == 1)
         }
     }
 }
