@@ -77,7 +77,7 @@ def disk_image():
 
 
 @contextmanager
-def scratch_postgres(work):
+def scratch_postgres(work, *, statement_stats=False):
     data, log = work / "pgdata", work / "postgres.log"
     password = secrets.token_hex(32)
     pwfile = work / "pg-password"
@@ -98,12 +98,17 @@ def scratch_postgres(work):
                PGPASSWORD=password, PGCONNECT_TIMEOUT="5")
     options = (f"-h 127.0.0.1 -p {port} -c unix_socket_directories='' "
                "-c log_error_verbosity=verbose -c lc_messages=C -c autovacuum=off")
+    if statement_stats:
+        options += " -c shared_preload_libraries=pg_stat_statements -c pg_stat_statements.track=top"
     try:
         command("pg_ctl", "-D", data, "-l", log, "-o", options, "-w", "-t", "20", "start", env=env)
         reported = command("psql", "-XAtw", "-d", "postgres", "-c", "SHOW data_directory",
                            env=env, text=True, capture_output=True).stdout.strip()
         expect(Path(reported).resolve(strict=True), data.resolve(strict=True))
         with patch.dict(os.environ, env, clear=True):
+            if statement_stats:
+                command("psql", "-Xqw", "-v", "ON_ERROR_STOP=1", "-d", "template1",
+                        "-c", "CREATE EXTENSION pg_stat_statements")
             yield log
     finally:
         if (data / "postmaster.pid").exists():

@@ -605,7 +605,7 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
                     }
                 }
             }
-            for (op in listOf("submit", "submit-other", "find", "find-other", "find-tenant", "find-next",
+            for (op in listOf("plain", "batch", "batch-join", "submit", "submit-other", "find", "find-other", "find-tenant", "find-next",
                 "join", "rollback", "caught-join", "caught-admission", "misuse")) post("/outbox/$op") { ctx ->
                 if (ctx.request.headers["Authorization"] != auth) {
                     ctx.response.status = HttpStatus.UNAUTHORIZED
@@ -613,6 +613,22 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
                 } else try {
                     val input = Json.decodeFromString<OutboxInput>(ctx.request.text())
                     val result = when (op) {
+                        "plain" -> db.transaction {
+                            check(execute("INSERT INTO outbox_fixture_business(submission_key) VALUES (:key)",
+                                mapOf("key" to input.key)) == 1L)
+                            input.key
+                        }
+                        "batch", "batch-join" -> db.transaction(outbox) {
+                            check(execute("INSERT INTO outbox_fixture_business(submission_key) VALUES (:key)",
+                                mapOf("key" to input.key)) == 1L)
+                            val ids = List(8) { index ->
+                                val event = input.copy(key = "${input.key}-$index").submission()
+                                val receipt = if (op == "batch-join") transaction(outbox) { outbox.enqueue(event) }
+                                    else outbox.enqueue(event)
+                                receipt.operationId
+                            }
+                            Json.encodeToString(ids)
+                        }
                         "submit", "submit-other" ->
                             (if (op == "submit") outbox else alternateCaller).submit(input.submission()).operationId
                         "find", "find-other", "find-tenant", "find-next" -> {

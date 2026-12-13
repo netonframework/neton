@@ -497,6 +497,11 @@ jobs:
           python3 tools/ci/durable_receipt_boundary.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
           python3 -B tools/ci/durable_invocation_alias.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
           python3 -B tools/ci/durable_keyed_outbox.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
+          if [[ ! -x /usr/lib/postgresql/16/bin/initdb ]]; then
+            sudo apt-get update
+            sudo apt-get install -y postgresql-16
+          fi
+          PATH="/usr/lib/postgresql/16/bin:$PATH" python3 -B tools/ci/durable_cost.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
           python3 -B tools/ci/durable_outbox_dispatch.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
           python3 -B tools/ci/durable_dc30_http_fanout.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe \
             --native-tests neton-saga/build/bin/linuxX64/debugTest/test.kexe
