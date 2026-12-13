@@ -22,6 +22,7 @@ class DurableTimers internal constructor(
 
     init { require(db.dialect is PostgresDialect && scope.length in 1..128) }
     private class TimerClaimExpired : Exception()
+    private class TimerOwnerRejected : Exception()
     internal val database get() = db
 
     /** Apply the local application change before locking the timer owner, in the same transaction. No external I/O. */
@@ -167,14 +168,15 @@ class DurableTimers internal constructor(
         check(!db.inTransaction())
         validate(claim.owner.slot)
         db.transaction {
-            if (!admitted() || !before()) return@transaction null
-            if (owner(claim.owner.slot) != claim.owner) return@transaction null
+            if (!admitted()) return@transaction null
+            // The checkpoint callback may already have written local state. Reject by rollback.
+            if (!before() || owner(claim.owner.slot) != claim.owner) throw TimerClaimExpired()
             val id = identity(claim.owner)
-            if (fetchAll("SELECT 1 FROM nd_timer WHERE $where FOR UPDATE", id).isEmpty()) return@transaction null
+            if (fetchAll("SELECT 1 FROM nd_timer WHERE $where FOR UPDATE", id).isEmpty()) throw TimerClaimExpired()
             val original = fetchAll("""
                 SELECT extract(epoch FROM lease_until)::text AS cutoff FROM nd_timer WHERE $where AND $liveClaim
                   AND due_ms<=floor(extract(epoch FROM clock_timestamp())*1000)
-            """.trimIndent(), claimArgs(claim)).singleOrNull() ?: return@transaction null
+            """.trimIndent(), claimArgs(claim)).singleOrNull() ?: throw TimerClaimExpired()
             val result = work()
             if (!withinOriginalLease(original.string("cutoff"))) throw TimerClaimExpired()
             result
@@ -215,7 +217,14 @@ class DurableTimers internal constructor(
         if (prepared != null) return prepared.mutate(this, work, stale)
         // A plain JOIN would acquire the migration gate after arbitrary application locks.
         check(!db.inTransaction()) { "Timer owner writes require db.transaction(timers) or a standalone call" }
-        return db.transaction { if (admitted()) work() else unavailable() }
+        return try {
+            db.transaction {
+                if (!admitted()) return@transaction unavailable()
+                work().also { if (stale(it)) throw TimerOwnerRejected() }
+            }
+        } catch (_: TimerOwnerRejected) {
+            unavailable()
+        }
     }
 
     private suspend fun DbContext.finish(claim: TimerClaim, state: String): Boolean =

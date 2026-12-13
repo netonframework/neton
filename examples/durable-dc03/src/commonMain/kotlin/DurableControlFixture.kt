@@ -155,7 +155,7 @@ internal fun durableControlFixture(args: Array<String>, port: Int, auth: String,
                     ctx.response.text(reason)
                 }
             }
-            for (op in listOf("recreate", "restore-owner", "schedule", "claim", "renew", "abandon", "fire", "cycle", "archive", "command", "lookup")) post("/control/$op") { ctx ->
+            for (op in listOf("recreate", "restore-owner", "schedule", "claim", "renew", "abandon", "fire", "guarded-fire", "cycle", "archive", "command", "lookup")) post("/control/$op") { ctx ->
                 if (ctx.request.headers["Authorization"] != auth) {
                     ctx.response.status = HttpStatus.UNAUTHORIZED
                     ctx.response.text("unauthorized")
@@ -182,16 +182,21 @@ internal fun durableControlFixture(args: Array<String>, port: Int, auth: String,
                             val expected = Json.decodeFromString<TimerOwner>(wire)
                             val key = mapOf("slot" to expected.slot)
                             if (timers.retire(expected, canArchive = {
-                                    fetchAll("SELECT state FROM fixture_timer_lifecycle WHERE slot=:slot FOR UPDATE", key)
+                                    fetchAll("UPDATE fixture_timer_lifecycle SET archives=archives+1 WHERE slot=:slot RETURNING state", key)
                                         .singleOrNull()?.string("state") == "TERMINAL"
                                 }) {
                                     check(execute("UPDATE fixture_timer_lifecycle SET state='ARCHIVED' WHERE slot=:slot", key) == 1L)
                                     fetchAll("SELECT id FROM command_commit_gate WHERE id=1 FOR UPDATE")
                                 }) "ARCHIVED" else null
                         }
-                        "fire" -> {
+                        "fire", "guarded-fire" -> {
                             val claim = Json.decodeFromString<TimerClaim>(wire)
-                            if (timers.fire(claim) {
+                            if (timers.fireWhen(claim, {
+                                    op == "fire" || fetchAll(
+                                        "UPDATE fixture_timer_lifecycle SET fires=fires+1 WHERE slot=:slot RETURNING state",
+                                        mapOf("slot" to claim.owner.slot)
+                                    ).single().string("state") == "TERMINAL"
+                                }) {
                                     execute("INSERT INTO fixture_timer_effect(slot,token,outcome) VALUES (:slot,CAST(:token AS uuid),'QUERY_UNKNOWN')",
                                         mapOf("slot" to claim.owner.slot, "token" to claim.token))
                                     fetchAll("SELECT id FROM timer_fire_gate WHERE id=1 FOR UPDATE")

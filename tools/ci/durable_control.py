@@ -364,7 +364,8 @@ def archive_owner(binary):
     with ExitStack() as stack:
         uri, sql = stack.enter_context(database("control"))
         auth = secrets.token_hex(32)
-        sql("""CREATE TABLE fixture_timer_lifecycle (slot text PRIMARY KEY,state text NOT NULL);
+        sql("""CREATE TABLE fixture_timer_lifecycle (slot text PRIMARY KEY,state text NOT NULL,
+                   archives integer NOT NULL DEFAULT 0, fires integer NOT NULL DEFAULT 0);
                INSERT INTO fixture_timer_lifecycle VALUES ('archive','ACTIVE');""")
         proc, first = start(stack, binary, "control", uri, auth)
         _, second = start(stack, binary, "control", uri, auth)
@@ -384,6 +385,8 @@ def archive_owner(binary):
         owner = value(first, "schedule", value(first, "recreate", "archive"))
         claim = value(first, "claim")
         expect(call(first, "archive", owner), (409, b"FENCED"))
+        expect(call(second, "guarded-fire", claim), (409, b"FENCED"))
+        expect(sql("SELECT archives,fires FROM fixture_timer_lifecycle;"), "0|0")
         expect(state(), "ACTIVE|LEASED")
         sql("UPDATE fixture_timer_lifecycle SET state='TERMINAL';")
 
@@ -402,7 +405,10 @@ def archive_owner(binary):
                     raise AssertionError("terminated archive request returned a response")
 
         expect(state(), "TERMINAL|LEASED")
+        stale = claim
         claim = value(second, "renew", claim)
+        expect(call(second, "guarded-fire", stale), (409, b"FENCED"))
+        expect(sql("SELECT archives,fires FROM fixture_timer_lifecycle;"), "0|0")
         _, first = start(stack, binary, "control", uri, auth)
         with ThreadPoolExecutor(3) as workers:
             with hold_table(sql, "command_commit_gate") as blocked:
@@ -427,16 +433,23 @@ def archive_owner(binary):
         expect(call(second, "fire", claim), (409, b"FENCED"))
         current = value(second, "claim")
         sql("UPDATE fixture_timer_lifecycle SET state='TERMINAL' WHERE slot='archive';")
+        expect(call(first, "archive", owner), (409, b"FENCED"))
+        expect(call(first, "guarded-fire", claim), (409, b"FENCED"))
+        expect(sql("SELECT archives,fires FROM fixture_timer_lifecycle;"), "1|0")
         with ThreadPoolExecutor(2) as workers:
             with hold_table(sql, "timer_fire_gate") as blocked:
-                fire = workers.submit(call, second, "fire", current)
+                fire = workers.submit(call, second, "guarded-fire", current)
                 blocked(1)
                 archive = workers.submit(call, first, "archive", renewed)
                 blocked(2)
                 expect(sql("SELECT count(*) FROM fixture_timer_effect;"), "0")
+                expect(sql("SELECT archives,fires FROM fixture_timer_lifecycle;"), "1|0")
             expect(fire.result(), (200, b"FIRED"))
             expect(archive.result(), (200, b"ARCHIVED"))
         expect(call(second, "fire", current), (409, b"FENCED"))
+        expect(call(second, "guarded-fire", current), (409, b"FENCED"))
+        expect(sql("SELECT archives,fires FROM fixture_timer_lifecycle;"), "2|1")
+        print("DC-54 timer guard PASS: rejected checkpoints roll back; only accepted fires and archives commit")
         expect(sql("SELECT count(*) FROM fixture_timer_effect;"), "1")
         expect(state(), "ARCHIVED|CANCELLED")
         expect(sql("SELECT state FROM nd_timer WHERE incarnation=:'id';", id=renewed["incarnation"]), "FIRED")
