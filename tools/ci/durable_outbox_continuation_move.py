@@ -185,6 +185,38 @@ def trace_redemption(stack, binary, uri, target, binding, auth, child, original)
     print("N12-05 continuation delivery PASS: parent trace survives cutover, two spans, one receipt and one effect")
 
 
+def install_continuation_state(sql):
+    files = ROOT / "neton-durable/sql/postgresql"
+    for file in ("V055__outbox_continuation_admission.sql", "V056__outbox_continuation_transfer.sql"):
+        sql((files / file).read_text())
+    sql("""
+        CREATE TABLE fixture_continuation_workflow(
+            namespace text NOT NULL,parent uuid PRIMARY KEY,child_key text NOT NULL,body text NOT NULL,deadline bigint NOT NULL);
+        CREATE TABLE fixture_continuation_effect(id uuid PRIMARY KEY);
+        CREATE TABLE fixture_bad_install(enabled boolean PRIMARY KEY);
+        CREATE VIEW nd_outbox_continuation_state_v1 AS
+            SELECT w.parent AS parent_operation_id,
+                jsonb_build_object('workflow',to_jsonb(w),'effect',e.id) AS state
+            FROM fixture_continuation_workflow w
+            LEFT JOIN nd_submission s ON s.namespace=w.namespace AND s.tenant='local'
+                AND s.caller_scope='orders' AND s.submission_key=w.child_key
+            LEFT JOIN fixture_continuation_effect e ON e.id=s.operation_id;
+        CREATE FUNCTION fixture_install_state() RETURNS trigger LANGUAGE plpgsql AS $$
+        DECLARE w fixture_continuation_workflow;
+        BEGIN
+            w := jsonb_populate_record(NULL::fixture_continuation_workflow, NEW.state->'workflow');
+            IF EXISTS (SELECT 1 FROM fixture_bad_install) THEN w.body := 'changed'; END IF;
+            INSERT INTO fixture_continuation_workflow SELECT w.*;
+            IF NEW.state->>'effect' IS NOT NULL THEN
+                INSERT INTO fixture_continuation_effect VALUES ((NEW.state->>'effect')::uuid);
+            END IF;
+            RETURN NEW;
+        END $$;
+        CREATE TRIGGER fixture_install_state INSTEAD OF INSERT ON nd_outbox_continuation_state_v1
+            FOR EACH ROW EXECUTE FUNCTION fixture_install_state();
+    """)
+
+
 def run(binary, with_restore=False, with_saga_group=False, with_frozen_saga_group=False, mixed_inventory=False):
     assert not (with_frozen_saga_group and (with_restore or with_saga_group))
     assert not mixed_inventory or with_frozen_saga_group
@@ -194,38 +226,10 @@ def run(binary, with_restore=False, with_saga_group=False, with_frozen_saga_grou
         target_uri, target = stack.enter_context(database("outbox_migration"))
         source_binding, target_binding = ("continuation-origin", 7), ("continuation-target", 8)
         auth, controller = secrets.token_hex(32), "continuation-controller"
-        files = ROOT / "neton-durable/sql/postgresql"
         for sql, binding, writable in ((source, source_binding, True), (target, target_binding, False)):
             sql("UPDATE nd_outbox_writer SET resource_id=:'resource',generation=:'epoch',writable=:'writable';",
                 resource=binding[0], epoch=binding[1], writable=str(writable).lower())
-            for file in ("V055__outbox_continuation_admission.sql", "V056__outbox_continuation_transfer.sql"):
-                sql((files / file).read_text())
-            sql("""
-                CREATE TABLE fixture_continuation_workflow(
-                    namespace text NOT NULL,parent uuid PRIMARY KEY,child_key text NOT NULL,body text NOT NULL,deadline bigint NOT NULL);
-                CREATE TABLE fixture_continuation_effect(id uuid PRIMARY KEY);
-                CREATE TABLE fixture_bad_install(enabled boolean PRIMARY KEY);
-                CREATE VIEW nd_outbox_continuation_state_v1 AS
-                    SELECT w.parent AS parent_operation_id,
-                        jsonb_build_object('workflow',to_jsonb(w),'effect',e.id) AS state
-                    FROM fixture_continuation_workflow w
-                    LEFT JOIN nd_submission s ON s.namespace=w.namespace AND s.tenant='local'
-                        AND s.caller_scope='orders' AND s.submission_key=w.child_key
-                    LEFT JOIN fixture_continuation_effect e ON e.id=s.operation_id;
-                CREATE FUNCTION fixture_install_state() RETURNS trigger LANGUAGE plpgsql AS $$
-                DECLARE w fixture_continuation_workflow;
-                BEGIN
-                    w := jsonb_populate_record(NULL::fixture_continuation_workflow, NEW.state->'workflow');
-                    IF EXISTS (SELECT 1 FROM fixture_bad_install) THEN w.body := 'changed'; END IF;
-                    INSERT INTO fixture_continuation_workflow SELECT w.*;
-                    IF NEW.state->>'effect' IS NOT NULL THEN
-                        INSERT INTO fixture_continuation_effect VALUES ((NEW.state->>'effect')::uuid);
-                    END IF;
-                    RETURN NEW;
-                END $$;
-                CREATE TRIGGER fixture_install_state INSTEAD OF INSERT ON nd_outbox_continuation_state_v1
-                    FOR EACH ROW EXECUTE FUNCTION fixture_install_state();
-            """)
+            install_continuation_state(sql)
         source("""
             INSERT INTO nd_outbox_continuation_profile
             SELECT singleton,resource_id,generation,5,2 FROM nd_outbox_writer WHERE singleton;

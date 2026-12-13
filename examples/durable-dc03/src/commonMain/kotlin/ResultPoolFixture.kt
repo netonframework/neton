@@ -85,8 +85,8 @@ internal fun resultPoolFixture(args: Array<String>, port: Int, auth: String, sou
         http { this.port = port }
         routing {
             get("/ready") { it.response.text("control") }
-            val groupOps = if (peers.isNotEmpty()) listOf("group-digest", "open-grouped", "retirement") else emptyList()
-            for (op in listOf("reserve", "freeze", "copy", "retire", "retire-plan-only", "open", "activation",
+            val groupOps = if (peers.isNotEmpty()) listOf("group-digest", "open-grouped") else emptyList()
+            for (op in listOf("reserve", "freeze", "copy", "retire", "retirement", "retire-plan-only", "open", "activation",
                 "lookup", "audit") + groupOps) {
                 post("/pool/$op") { ctx ->
                     if (ctx.request.headers["Authorization"] != auth) {

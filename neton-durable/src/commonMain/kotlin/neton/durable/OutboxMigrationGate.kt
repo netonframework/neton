@@ -13,8 +13,8 @@ class OutboxMigrationGate(private val db: DbContext, private val writer: OutboxW
     private val matchingWriter = "singleton AND resource_id=:resource AND generation=:generation"
     private val bridge = DurableTransactionBridge(db, writer)
 
-    /** V071. Provision a new, immutable source identity without changing the frozen writer.
-     * Only inline Outboxes are supported. The original activation alone cannot close a group.
+    /** V071/V072. Provision a new, immutable source identity without changing the frozen writer.
+     * Continuations require the matching outbound offer. The original activation alone cannot close a group.
      */
     suspend fun prepareSuccessor(previous: MigrationActivationReceipt, completion: MigrationGroupCompletion,
         plan: MigrationCutoverPlan, controller: String, leaseMillis: Long) {
@@ -31,7 +31,11 @@ class OutboxMigrationGate(private val db: DbContext, private val writer: OutboxW
                 previous.manifestDigest, group) != previous) throw MigrationBatchConflict()
         bridge.maintenance(read = false) { row ->
             requireFrozen(row.longOrNull("deadline"), row.boolean("writable"))
-            if (OutboxContinuationTransfer.hasProfile(this) || OutboxCopy.manifest(this) != plan.sourceSnapshotDigest ||
+            if (OutboxContinuationTransfer.hasProfile(this) &&
+                (!OutboxContinuationTransfer.installed(this) ||
+                    OutboxContinuationTransfer.offer(this, "SOURCE")?.move?.matches(plan) != true))
+                throw MigrationBatchConflict()
+            if (OutboxCopy.manifest(this) != plan.sourceSnapshotDigest ||
                 fetchAll("SELECT 1 WHERE $migrationRestoreOpen").isEmpty()) throw MigrationBatchConflict()
             val args = mapOf("resource" to plan.sourceResource, "migration" to plan.migration,
                 "digest" to plan.planDigest, "target" to plan.targetResource, "incarnation" to plan.targetIncarnation,
@@ -95,11 +99,11 @@ class OutboxMigrationGate(private val db: DbContext, private val writer: OutboxW
     suspend fun beginContinuationDrain(move: OutboxContinuationMove, graceMillis: Long,
         readTrustedTarget: suspend (OutboxContinuationMove) -> OutboxContinuationOffer?): Long {
         require(graceMillis in 1..120_000)
-        if (binding != mapOf("resource" to move.sourceResource, "generation" to move.sourceEpoch))
-            throw MigrationBatchConflict()
+        if (move.sourceEpoch != writer.generation) throw MigrationBatchConflict()
         val replay = bridge.maintenance(read = true) { row ->
             if (!OutboxContinuationTransfer.installed(this) || !OutboxContinuationTransfer.hasProfile(this))
                 throw MigrationBatchConflict()
+            requireMoveSource(move)
             row.longOrNull("deadline")?.also {
                 if (OutboxContinuationTransfer.offer(this, "SOURCE")?.move != move) throw MigrationBatchConflict()
             }
@@ -110,14 +114,31 @@ class OutboxMigrationGate(private val db: DbContext, private val writer: OutboxW
         return bridge.maintenance(read = false) { row ->
             if (!OutboxContinuationTransfer.installed(this) || !OutboxContinuationTransfer.hasProfile(this))
                 throw MigrationBatchConflict()
+            requireMoveSource(move)
             val pinned = OutboxContinuationTransfer.offer(this, "SOURCE")
             if (pinned != null && pinned != proof) throw MigrationBatchConflict()
             if (pinned == null) {
                 if (row.longOrNull("deadline") != null || !row.boolean("writable")) throw MigrationBatchConflict()
-                OutboxContinuationTransfer.pin(this, move, "SOURCE", proof.offerId)
+                if (OutboxContinuationTransfer.pin(this, move, "SOURCE", proof.offerId) != proof)
+                    throw MigrationBatchConflict()
             }
             startDrain(row, graceMillis)
         }
+    }
+
+    private suspend fun DbContext.requireMoveSource(move: OutboxContinuationMove) {
+        if (OutboxContinuationTransfer.offer(this, "TARGET") == null) {
+            if (move.sourceResource != writer.resourceId) throw MigrationBatchConflict()
+            return
+        }
+        if (fetchAll("SELECT 1 WHERE to_regclass('public.nd_outbox_continuation_origin') IS NOT NULL").isEmpty() ||
+            fetchAll("""
+                SELECT 1 FROM nd_outbox_continuation_origin
+                WHERE resource_id=:resource AND generation=:generation AND successor=:source
+                  AND migration_id<>:migration AND resource_id<>:target AND target_incarnation<>CAST(:incarnation AS uuid)
+            """.trimIndent(), binding + mapOf("source" to move.sourceResource, "migration" to move.migration,
+                "target" to move.targetResource, "incarnation" to move.targetIncarnation)).isEmpty())
+            throw MigrationBatchConflict()
     }
 
     private suspend fun DbContext.startDrain(row: Row, graceMillis: Long): Long {

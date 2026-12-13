@@ -96,6 +96,19 @@ BEGIN
             IF (profile_resource,profile_generation) IS DISTINCT FROM (archived_resource,archived_generation) THEN
                 RAISE EXCEPTION 'Archived Outbox continuation profile does not match archived writer';
             END IF;
+            IF to_regclass('public.nd_outbox_successor') IS NOT NULL THEN
+                IF EXISTS (SELECT FROM public.nd_outbox_successor) THEN
+                    IF NOT move_present OR to_regclass('public.nd_outbox_continuation_link') IS NULL THEN
+                        RAISE EXCEPTION 'Missing restored Outbox continuation link';
+                    END IF;
+                    IF EXISTS (
+                        SELECT FROM public.nd_outbox_successor s
+                        LEFT JOIN public.nd_outbox_continuation_link l
+                          ON (l.successor,l.receipt_id,l.predecessor)=(s.resource_id,s.activation_id,s.predecessor)
+                        WHERE l.successor IS NULL
+                    ) THEN RAISE EXCEPTION 'Inconsistent restored Outbox continuation link'; END IF;
+                END IF;
+            END IF;
             LOCK TABLE public.nd_outbox IN ACCESS EXCLUSIVE MODE NOWAIT;
             -- A redemption replaces the reserved slot only for the exact scoped child.
             SELECT count(*) INTO submissions FROM public.nd_submission;

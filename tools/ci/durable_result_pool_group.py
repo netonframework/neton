@@ -17,6 +17,7 @@ from unittest.mock import patch
 
 from durable_dc03 import ROOT, _hold_fixture_lock, database, expect, request, start
 from durable_dc03 import install_target_timeout_checks
+from durable_outbox_continuation_move import install_continuation_state
 from durable_outbox_copy import wait_for
 from result_pool_restore import restore_pool
 from saga_forward_cutover import kill, unread_post
@@ -34,7 +35,7 @@ def checked(result, action):
     return body
 
 
-def verify_outbox_restore(stack, binary, auth, middle, plan):
+def verify_outbox_restore(stack, binary, auth, middle, plan, continuations):
     uri, sql, (resource, epoch), _ = middle
     standby, restored = stack.enter_context(database("outbox_migration"))
     restored("UPDATE nd_outbox_writer SET resource_id=:'id',generation=:'epoch',writable=false;",
@@ -60,9 +61,22 @@ def verify_outbox_restore(stack, binary, auth, middle, plan):
             assert damaged.returncode and "Inconsistent restored Outbox successor" in damaged.stderr, damaged.stderr
             expect(restored("SELECT generation FROM nd_outbox_writer;"), str(epoch))
             expect(restored("SELECT count(*) FROM nd_migration_activation;"), "0")
+        if continuations:
+            damaged = subprocess.run(command + ["-c", """
+                ALTER TABLE public.nd_outbox_continuation_move DISABLE TRIGGER nd_keep_outbox_continuation_move;
+                DELETE FROM public.nd_outbox_continuation_move WHERE side='SOURCE';
+                ALTER TABLE public.nd_outbox_continuation_move ENABLE TRIGGER nd_keep_outbox_continuation_move;
+            """] + cleanup, capture_output=True, text=True)
+            assert damaged.returncode and "Inconsistent restored Outbox continuation link" in damaged.stderr, damaged.stderr
+            expect(restored("SELECT generation FROM nd_outbox_writer;"), str(epoch))
+            expect(restored("SELECT count(*) FROM nd_migration_activation;"), "0")
         subprocess.run(command + cleanup, check=True, capture_output=True)
     expect(restored("SELECT generation,writable FROM nd_outbox_writer;"), f"{epoch+1}|f")
-    for table in ("nd_outbox_successor", "nd_migration_retirement", "nd_migration_activation", "nd_submission"):
+    tables = ["nd_outbox_successor", "nd_migration_retirement", "nd_migration_activation", "nd_submission"]
+    if continuations:
+        tables.extend(["nd_outbox_continuation_move", "nd_outbox_continuation", "nd_outbox_continuation_import",
+                       "fixture_continuation_workflow", "fixture_continuation_effect"])
+    for table in tables:
         query = f"SELECT to_jsonb(t) FROM {table} t ORDER BY 1;"
         expect(restored(query), sql(query))
     _, control = start(stack, binary, "migration", standby, auth, cutover={"RESOURCE": plan["sourceResource"]})
@@ -70,12 +84,81 @@ def verify_outbox_restore(stack, binary, auth, middle, plan):
     print("DC-21 Outbox successor PASS: damaged restore rolled back, complete archive is not authoritative")
 
 
-def prepare_outbox(stack, binary, auth, deadline, migration, *, prior=None):
+class RegroupContinuations:
+    def __init__(self, auth, deadline):
+        self.auth = auth
+        self.deadline = deadline
+        self.writers = []
+
+    def install(self, stack, binary, uri, sql, binding):
+        install_continuation_state(sql)
+        with patch.dict(os.environ, DC03_OUTBOX_CONTINUATION_FIXTURE="1"):
+            _, port = start(stack, binary, "outbox", uri, self.auth, outbox_binding=binding)
+        self.writers.append((port, sql))
+        if len(self.writers) == 1:
+            sql("""
+                INSERT INTO nd_outbox_continuation_profile
+                SELECT singleton,resource_id,generation,5,2 FROM nd_outbox_writer WHERE singleton;
+            """)
+            self.spent = checked(self.call(port, "alpha/begin", key="already-spent"), "spent parent").decode()
+            self.pending = checked(self.call(port, "beta/begin", key="not-yet-spent"), "pending parent").decode()
+            self.reserved = sql("""
+                SELECT child_operation_id FROM nd_outbox_continuation WHERE parent_operation_id=:'parent';
+            """, parent=self.pending)
+        else:
+            self.reject(port)
+
+    def spend(self):
+        port, _ = self.writers[0]
+        self.child = checked(self.call(port, "alpha/redeem", parent=self.spent), "spent child")
+        assert self.reserved and self.reserved != self.child.decode()
+        expect(self.call(port, "beta/normal", key="must-pause"), (503, b"ADMISSION_REJECTED"))
+
+    def call(self, port, route, **values):
+        return post(port, "/continuation/" + route, self.auth, dict(deadline=self.deadline, **values))
+
+    def reject(self, port):
+        expect(self.call(port, "beta/redeem", parent=self.pending), (503, b"WRITER_UNAVAILABLE"))
+
+    def activated(self, binding):
+        port, sql = self.writers[-1]
+        expect(sql("SELECT resource_id,generation,physical_limit,continuation_reserve FROM nd_outbox_continuation_profile;"),
+               f"{binding[0]}|{binding[1]}|5|2")
+        expect(self.call(port, "alpha/begin", key="already-spent"), (200, self.spent.encode()))
+        expect(self.call(port, "beta/begin", key="not-yet-spent"), (200, self.pending.encode()))
+        expect(self.call(port, "alpha/redeem", parent=self.spent), (200, self.child))
+        expect(self.call(port, "beta/normal", key="must-pause"), (503, b"ADMISSION_REJECTED"))
+        expect(sql("SELECT child_operation_id FROM nd_outbox_continuation WHERE parent_operation_id=:'parent';",
+                   parent=self.pending), self.reserved)
+        for old, _ in self.writers[:-1]:
+            self.reject(old)
+        for _, store in self.writers:
+            expect(store("SELECT count(*) FROM fixture_continuation_effect;"), "1")
+            expect(store("SELECT count(*) FROM nd_submission WHERE operation_id=:'id';", id=self.reserved), "0")
+
+    def redeem_final(self, writer_count):
+        expect(len(self.writers), writer_count)
+        port, sql = self.writers[-1]
+        for _ in range(2):
+            expect(self.call(port, "beta/redeem", parent=self.pending), (200, self.reserved.encode()))
+        for old, store in self.writers[:-1]:
+            self.reject(old)
+            expect(store("SELECT count(*) FROM fixture_continuation_effect;"), "1")
+        expect(sql("SELECT count(*) FROM fixture_continuation_effect;"), "2")
+        for table in ("fixture_continuation_effect", "nd_submission", "nd_outbox"):
+            column = "id" if table == "fixture_continuation_effect" else "operation_id"
+            expect(sql(f"SELECT count(*) FROM {table} WHERE {column}=:'id';", id=self.reserved), "1")
+        print(f"Grouped Outbox continuations PASS: original replies across {writer_count} writers, one redemption")
+
+
+def prepare_outbox(stack, binary, auth, deadline, migration, *, prior=None, continuations=None):
     target_uri, target = stack.enter_context(database("outbox_migration"))
     token = "group-outbox-controller"
     if prior:
         (source_uri, source, writer_binding, original), previous, proof = prior
         source((ROOT / "neton-durable/sql/postgresql/V071__outbox_successor.sql").read_text())
+        if continuations:
+            source((ROOT / "neton-durable/sql/postgresql/V072__outbox_continuation_successor.sql").read_text())
         src, dst = ("outbox-next:" + previous["receiptId"], 8), ("group-outbox-third", 9)
     else:
         source_uri, source = stack.enter_context(database("outbox_migration"))
@@ -85,22 +168,54 @@ def prepare_outbox(stack, binary, auth, deadline, migration, *, prior=None):
                resource=src[0], epoch=src[1])
     target("UPDATE nd_outbox_writer SET resource_id=:'resource',generation=:'epoch',writable=false;",
            resource=dst[0], epoch=dst[1])
-    _, writer = start(stack, binary, "outbox", source_uri, auth, outbox_binding=writer_binding, outbox_drain=True)
+    move = dict(migration=migration, sourceResource=src[0], sourceEpoch=src[1],
+                targetResource=dst[0], targetEpoch=dst[1], targetIncarnation=str(uuid.uuid4()))
+    env = {}
+    if continuations:
+        if not prior:
+            continuations.install(stack, binary, source_uri, source, writer_binding)
+        continuations.install(stack, binary, target_uri, target, dst)
+        _, offer = start(stack, binary, "outbox", target_uri, auth, outbox_binding=dst, outbox_drain=True)
+        env["DC03_OUTBOX_CONTINUATION_PEER"] = f"http://127.0.0.1:{offer}"
+    with patch.dict(os.environ, env):
+        _, writer = start(stack, binary, "outbox", source_uri, auth, outbox_binding=writer_binding, outbox_drain=True)
     operation = checked(post(writer, "/outbox/submit", auth,
                              dict(key="group-peer-event", payload="7", deadline=deadline)), "submit")
     if prior:
         expect(operation, original)
-    checked(post(writer, "/outbox/drain", auth, "60000"), "drain")
-    source("UPDATE nd_outbox_writer SET drain_deadline=clock_timestamp()-interval '1 millisecond';")
+    if continuations:
+        if not prior:
+            continuations.spend()
+        offered = json.loads(checked(post(offer, "/outbox/continuation-offer", auth, move), "offer"))
+        expect(offered["move"], move)
+        drain = dict(move=move, graceMillis=60000)
+        if prior:
+            for wrong in (writer_binding[0], "outbox-next:" + str(uuid.uuid4())):
+                expect(post(writer, "/outbox/continuation-drain", auth, dict(drain, move=dict(move, sourceResource=wrong))),
+                       (409, b"CONFLICT"))
+            expect(source("SELECT writable,drain_deadline IS NULL FROM nd_outbox_writer;"), "t|t")
+            expect(source("SELECT count(*) FROM nd_outbox_continuation_move WHERE side='SOURCE';"), "0")
+        until = checked(post(writer, "/outbox/continuation-drain", auth, drain), "drain")
+        expect(post(writer, "/outbox/continuation-drain", auth, drain), (200, until))
+        if prior:
+            expect(source("SELECT source_resource,prior_activation,offer_id FROM nd_outbox_continuation_move WHERE side='SOURCE';"),
+                   f"{writer_binding[0]}|{previous['receiptId']}|{offered['offerId']}")
+    else:
+        checked(post(writer, "/outbox/drain", auth, "60000"), "drain")
+        source("UPDATE nd_outbox_writer SET drain_deadline=clock_timestamp()-interval '1 millisecond';")
     expect(post(writer, "/outbox/freeze", auth), (200, b"true"))
     digest = checked(post(writer, "/outbox/manifest", auth), "manifest").decode()
-    page = json.loads(checked(post(writer, "/outbox/export", auth, dict(limit=1)), "export"))
-    expect(post(writer, "/outbox/export", auth, dict(after=page["last"], limit=1)), (404, b"NOT_FOUND"))
-    plan = dict(migration=migration, sourceResource=src[0], sourceEpoch=src[1],
-                targetResource=dst[0], targetEpoch=dst[1], targetIncarnation=str(uuid.uuid4()),
-                sourceSnapshotDigest=digest, outboxManaged=True)
+    pages = []
+    cursor = dict(limit=1)
+    # Four messages, two reservations and one profile in the continuation case.
+    for _ in range(7 if continuations else 1):
+        page = json.loads(checked(post(writer, "/outbox/export", auth, cursor), "export"))
+        pages.append(page)
+        cursor = dict(after=page["last"], limit=1)
+    expect(post(writer, "/outbox/export", auth, cursor), (404, b"NOT_FOUND"))
+    plan = dict(move, sourceSnapshotDigest=digest, outboxManaged=True)
     plan["planDigest"] = hashlib.sha256(json.dumps(plan, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-    member = dict(plan=plan, manifestVersion=1, manifestDigest=digest)
+    member = dict(plan=plan, manifestVersion=len(pages), manifestDigest=digest)
     _, reserve = start(stack, binary, "migration", target_uri, auth, cutover={"RESOURCE": dst[0]})
     def source_control():
         return start(stack, binary, "migration", source_uri, auth,
@@ -131,7 +246,7 @@ def prepare_outbox(stack, binary, auth, deadline, migration, *, prior=None):
             expect(post(origin, route, auth, dict(request_body, plan=dict(plan, targetResource="different"))),
                    (409, b"CONFLICT"))
         expect(source("SELECT receipt_id FROM nd_migration_activation;"), previous["receiptId"])
-        expect(source("SELECT count(*) FROM nd_outbox;"), "1")
+        expect(source("SELECT count(*) FROM nd_outbox;"), "4" if continuations else "1")
     else:
         _, origin = source_control()
 
@@ -155,17 +270,18 @@ def prepare_outbox(stack, binary, auth, deadline, migration, *, prior=None):
         peer_urls.update(extra_origins)
         with patch.dict(os.environ, DC03_MIGRATION_GROUP_RETIREMENT_PEERS=json.dumps(peer_urls)):
             _, importer = start(stack, binary, "migration", target_uri, auth, cutover={"RESOURCE": dst[0]})
-        checked(post(importer, "/migration/cutover/copy-outbox", auth,
-                     dict(plan=plan, token=token, id="peer-page", expectedVersion=0, cursor=0, nextCursor=1,
-                          page=page)), "peer copy")
+        for index, page in enumerate(pages):
+            checked(post(importer, "/migration/cutover/copy-outbox", auth,
+                         dict(plan=plan, token=token, id=f"peer-page-{index}" if index else "peer-page",
+                              expectedVersion=index, cursor=index, nextCursor=index + 1, page=page)), "peer copy")
         expect(cut(origin, "verify", 0), (200, b"VERIFIED"))
-        expect(cut(importer, "verify", 1), (200, b"VERIFIED"))
+        expect(cut(importer, "verify", len(pages)), (200, b"VERIFIED"))
 
         def retire():
             return json.loads(checked(cut(origin, "retire-outbox", 0), "peer retire"))
 
         def lookup(_):
-            return cut(importer, "grouped-activation", 1, expectedGroup=group)
+            return cut(importer, "grouped-activation", len(pages), expectedGroup=group)
 
         def activate():
             receipt = json.loads(checked(post(importer, "/migration/cutover/activate-grouped-outbox", auth,
@@ -173,9 +289,11 @@ def prepare_outbox(stack, binary, auth, deadline, migration, *, prior=None):
             expect(receipt, json.loads(checked(lookup(None), "peer activation lookup")))
             expect(receipt["activationGroup"], group)
             expect(target("SELECT writable FROM nd_outbox_writer;"), "t")
+            if continuations:
+                continuations.activated(dst)
             for pin in (None, "0" * 64, group):
                 config = dict(RESOURCE=dst[0], PEER=peer_urls[src[0]], AUTHORITY_PLAN=json.dumps(plan),
-                              AUTHORITY_VERSION="1")
+                              AUTHORITY_VERSION=str(len(pages)))
                 if pin is not None:
                     config["AUTHORITY_GROUP"] = pin
                 process, port = start(stack, binary, "migration", target_uri, auth, cutover=config)
@@ -192,7 +310,11 @@ def prepare_outbox(stack, binary, auth, deadline, migration, *, prior=None):
     return member, origin, bind, (target_uri, target, dst, operation)
 
 
-def run(binary, *, mixed=False, successor=False, regroup=False):
+def run(binary, *, mixed=False, successor=False, regroup=False, regroup_continuations=False, mixed_continuations=False):
+    if mixed_continuations:
+        mixed = True
+    if regroup_continuations:
+        regroup = successor = True
     assert not regroup or successor
     assert not (mixed and successor)
     with ExitStack() as stack:
@@ -220,7 +342,9 @@ def run(binary, *, mixed=False, successor=False, regroup=False):
         auth, push_auth = secrets.token_hex(32), secrets.token_hex(32)
         expiry = int(source("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint+600;"))
         migration = "frozen-versions" if mixed else "result-pool-saga-group"
-        peer, peer_port, bind_peer, middle_outbox = prepare_outbox(stack, binary, auth, expiry, migration)
+        continuations = RegroupContinuations(auth, expiry) if regroup_continuations or mixed_continuations else None
+        peer, peer_port, bind_peer, middle_outbox = prepare_outbox(
+            stack, binary, auth, expiry, migration, continuations=continuations)
         senders, operations, envelopes = {}, {}, {}
         for namespace in (a, b):
             with patch.dict(os.environ, DC03_RESULT_NAMESPACE=namespace,
@@ -504,7 +628,8 @@ def run(binary, *, mixed=False, successor=False, regroup=False):
             next_peer_env = {}
             if regroup:
                 next_peer, next_origin, bind_next, _ = prepare_outbox(
-                    stack, binary, auth, expiry, "serial-next", prior=(middle_outbox, remote, proof))
+                    stack, binary, auth, expiry, "serial-next", prior=(middle_outbox, remote, proof),
+                    continuations=continuations)
                 next_peer_env = dict(DC03_POOL_PEER_PLAN=json.dumps(next_peer["plan"]),
                                      DC03_POOL_PEER_ORIGIN=f"http://127.0.0.1:{next_origin}")
 
@@ -547,27 +672,40 @@ def run(binary, *, mixed=False, successor=False, regroup=False):
             expect(post(first_port, "/pool/lookup", auth, lookup), (200, b"UNKNOWN"))
             expect(middle("SELECT jsonb_array_length(group_receipts) FROM nd_result_pool_successor;"), "2")
             expect(middle("SELECT receipt_id FROM nd_migration_activation;"), previous["receiptId"])
-            _, closed = boot(middle_uri, b)
+            # Keep both scanners alive, but control the exact shared-lock interval.
+            with _hold_fixture_lock(middle, gate, "middle receiver scans") as waiting:
+                _, closed = boot(middle_uri, b)
+                waiting(2)
+                expect(accept(closed, b), (503, b"UNKNOWN"))
+                bindings = dict(plan=next_plan, version=2)
+                next_member = dict(plan=next_plan["cutover"], manifestVersion=2,
+                                   manifestDigest=next_plan["cutover"]["sourceSnapshotDigest"])
+                if regroup:
+                    bindings["members"] = [next_peer, next_member]
+                    next_group = checked(pool("group-digest", bindings), "derive successor group").decode()
+                    assert next_group != previous["activationGroup"]
+                    bindings["group"] = next_group
+                    retire_next, read_outbox, activate_outbox = bind_next(
+                        next_group, bindings["members"], retirement_origin, {}, onward["sourceResource"])
+                    expect(pool("copy", dict(bindings, group=previous["activationGroup"])), (409, b"REFUSED"))
+                expect(checked(pool("copy", bindings), "copy original pool"), b"2")
+                lookup = dict(bindings, scope=scopes[a], receipt=receipt_a)
+                expect(pool("open", bindings), (409, b"REFUSED"))
+                reader = """
+                    SELECT pg_backend_pid() FROM pg_advisory_xact_lock_shared(hashtextextended(
+                        jsonb_build_array('neton-inbox-v1','dc03-alt','local','orders','ledger')::text,0));
+                """
+                with _hold_fixture_lock(middle, reader, "middle Inbox reader"):
+                    expect(pool("retire", bindings), (503, b"BUSY"))
+                    expect(middle("SELECT count(*) FROM nd_migration_retirement;"), "0")
+                    expect(charges(middle), original_charges)
+                retired = checked(pool("retire", bindings), "retire middle")
+                expect(pool("retirement", bindings), (200, retired))
             expect(accept(closed, b), (503, b"UNKNOWN"))
-            bindings = dict(plan=next_plan, version=2)
-            next_member = dict(plan=next_plan["cutover"], manifestVersion=2,
-                               manifestDigest=next_plan["cutover"]["sourceSnapshotDigest"])
-            if regroup:
-                bindings["members"] = [next_peer, next_member]
-                next_group = checked(pool("group-digest", bindings), "derive successor group").decode()
-                assert next_group != previous["activationGroup"]
-                bindings["group"] = next_group
-                retire_next, read_outbox, activate_outbox = bind_next(
-                    next_group, bindings["members"], retirement_origin, {}, onward["sourceResource"])
-                expect(pool("copy", dict(bindings, group=previous["activationGroup"])), (409, b"REFUSED"))
-            expect(checked(pool("copy", bindings), "copy original pool"), b"2")
-            lookup = dict(bindings, scope=scopes[a], receipt=receipt_a)
-            expect(pool("open", bindings), (409, b"REFUSED"))
-            checked(pool("retire", bindings), "retire middle")
             if regroup:
                 expect(pool("open-grouped", bindings), (409, b"REFUSED"))
                 retire_next()
-                verify_outbox_restore(stack, binary, auth, middle_outbox, next_peer["plan"])
+                verify_outbox_restore(stack, binary, auth, middle_outbox, next_peer["plan"], continuations)
             restore_pool(stack, middle_uri, middle, original_charges, True, successor=True, grouped=True)
             def lookup_next(_):
                 result = pool("activation", bindings)
@@ -597,6 +735,8 @@ def run(binary, *, mixed=False, successor=False, regroup=False):
             serial_saga(binary, migrate=True, dependencies=((peer, lookup_peer, open_peer), pool_dependency),
                         dependency_group=bindings["group"], first_dependency_status=404, next_hop=successor,
                         prepare_successor=prepare_successor if successor else None)
+        if continuations:
+            continuations.redeem_final(3 if successor else 2)
         if not successor:
             verify_restore(activated=True)
         print("DC-21 RESULT pool restore PASS: standby and active archives preserve evidence without authority")
@@ -675,13 +815,19 @@ def run(binary, *, mixed=False, successor=False, regroup=False):
         print("DC-18/DC-40 grouped RESULT pool Saga PASS: original roster, charges and activation receipt survive cutover")
         if mixed:
             print("DC-18/DC-41/DC-51 RESULT pool, Outbox and mixed payload Saga PASS: one group and original receipts")
+            if continuations:
+                print("DC-18/DC-51 full reservation group PASS: mixed inventory, RESULT charges and one child effect")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("--mixed", action="store_true")
+    parser.add_argument("--mixed-continuations", action="store_true")
     parser.add_argument("--successor", action="store_true")
     parser.add_argument("--regroup", action="store_true")
+    parser.add_argument("--regroup-continuations", action="store_true",
+                        help="Regroup twice with spent and reserved Outbox continuations")
     args = parser.parse_args()
-    run(args.binary.resolve(strict=True), mixed=args.mixed, successor=args.successor or args.regroup, regroup=args.regroup)
+    run(args.binary.resolve(strict=True), mixed=args.mixed, successor=args.successor or args.regroup,
+        regroup=args.regroup, regroup_continuations=args.regroup_continuations, mixed_continuations=args.mixed_continuations)

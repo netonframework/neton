@@ -46,12 +46,13 @@ internal object OutboxContinuationTransfer {
             db.fetchAll("SELECT EXISTS (SELECT 1 FROM nd_outbox_continuation_profile) AS enabled").single().boolean("enabled")
 
     private fun Row.offer() = OutboxContinuationOffer(OutboxContinuationMove(string("migration_id"),
-        string("source_resource"), long("source_epoch"), string("target_resource"), long("target_epoch"),
+        string("wire_source"), long("source_epoch"), string("target_resource"), long("target_epoch"),
         string("incarnation")), string("offer"))
 
     suspend fun offer(db: DbContext, side: String): OutboxContinuationOffer? = db.fetchAll("""
-        SELECT *,target_incarnation::text AS incarnation,offer_id::text AS offer
-        FROM nd_outbox_continuation_move WHERE singleton AND side=:side
+        SELECT *,target_incarnation::text AS incarnation,offer_id::text AS offer,
+            COALESCE('outbox-next:' || (to_jsonb(m)->>'prior_activation'),source_resource) AS wire_source
+        FROM nd_outbox_continuation_move m WHERE singleton AND side=:side
     """.trimIndent(), mapOf("side" to side)).singleOrNull()?.offer()
 
     suspend fun pin(db: DbContext, move: OutboxContinuationMove, side: String, id: String?): OutboxContinuationOffer =
@@ -60,7 +61,8 @@ internal object OutboxContinuationTransfer {
                 target_epoch,target_incarnation,offer_id)
             VALUES (:side,:migration,:source,:source_epoch,:target,:target_epoch,
                 CAST(CAST(:incarnation AS text) AS uuid),COALESCE(CAST(CAST(:offer AS text) AS uuid),gen_random_uuid()))
-            RETURNING *,target_incarnation::text AS incarnation,offer_id::text AS offer
+            RETURNING *,target_incarnation::text AS incarnation,offer_id::text AS offer,
+                COALESCE('outbox-next:' || (to_jsonb(nd_outbox_continuation_move)->>'prior_activation'),source_resource) AS wire_source
         """.trimIndent(), mapOf("side" to side, "migration" to move.migration, "source" to move.sourceResource,
             "source_epoch" to move.sourceEpoch, "target" to move.targetResource, "target_epoch" to move.targetEpoch,
             "incarnation" to move.targetIncarnation, "offer" to id)).single().offer()
