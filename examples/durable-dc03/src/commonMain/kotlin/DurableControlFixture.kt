@@ -10,6 +10,7 @@ import neton.durable.CommandDenied
 import neton.durable.CommandEvidenceUnavailable
 import neton.durable.CommandIdentityConflict
 import neton.durable.DurableCommands
+import neton.durable.DurableStoragePaused
 import neton.durable.DurableTimers
 import neton.durable.TimerClaim
 import neton.durable.TimerOwner
@@ -226,6 +227,10 @@ internal fun durableControlFixture(args: Array<String>, port: Int, auth: String,
                     }
                     if (response == null) ctx.response.status = HttpStatus.CONFLICT
                     ctx.response.text(response ?: "FENCED")
+                } catch (_: DurableStoragePaused) {
+                    println("CONTROL_STORAGE_PAUSED reason=DISK_FULL sqlstate=53100")
+                    ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                    ctx.response.text("STORAGE_PAUSED:DISK_FULL")
                 } catch (_: TimerTransactionPaused) {
                     ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
                     ctx.response.text("TIMER_PAUSED")

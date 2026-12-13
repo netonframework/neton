@@ -27,6 +27,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from durable_dc03 import ROOT, database, expect, request, start, stop
+from durable_control import timer_integrity
 from durable_outbox_copy import wait_for
 from durable_outbox_drain import hold_receipt
 from durable_payload import minio
@@ -1153,6 +1154,17 @@ def run_event_reconciliation(binary, mount, tablespace, pg_log):
             print(f"DC-18/DC-21 {endpoint} disk-full PASS: original evidence settled once without replay")
 
 
+def run_timer_writes(binary, mount, tablespace, pg_log):
+    def exhaust(sql, worker, op, call):
+        sql("TRUNCATE fixture_timer_log;")
+        relation, block = restrict_empty_table(sql, "fixture_timer_log", mount, tablespace)
+        exhaust_write(call, worker, mount / "dc18-timer", mount, pg_log, relation, block, op,
+                      "CONTROL_STORAGE_PAUSED reason=DISK_FULL sqlstate=53100")
+        expect(sql("SELECT count(*) FROM fixture_timer_log;"), "0")
+
+    timer_integrity(binary, exhaust)
+
+
 def run_query_poll(binary, mount, tablespace, pg_log, dispatch_state=None):
     with ExitStack() as stack:
         sender_uri, sender = stack.enter_context(database("outbox"))
@@ -1503,6 +1515,7 @@ def run(binary):
                 run_event_dispatch(binary, mount, tablespace, pg_log)
                 run_event_dispatch(binary, mount, tablespace, pg_log, settlement=True)
                 run_event_reconciliation(binary, mount, tablespace, pg_log)
+                run_timer_writes(binary, mount, tablespace, pg_log)
                 run_payload_upload(binary, mount, tablespace, pg_log)
                 run_payload_drain(binary, mount, tablespace, pg_log)
                 run_direct_upload(binary, mount, tablespace, pg_log)

@@ -13,6 +13,99 @@ from durable_dc03 import ROOT, _hold_fixture_lock, database, expect, hold_table,
 from management_decision_integrity import verify as verify_decisions
 
 
+def timer_integrity(binary, exhaust=None):
+    with ExitStack() as stack:
+        uri, sql = stack.enter_context(database("control"))
+        auth = secrets.token_hex(32)
+        worker, port = start(stack, binary, "control", uri, auth)
+        sql("""
+            CREATE TABLE fixture_timer_bridge_owner(slot text PRIMARY KEY, writes integer NOT NULL);
+            INSERT INTO fixture_timer_bridge_owner VALUES ('cycle',0);
+            CREATE TABLE fixture_timer_log(slot text NOT NULL);
+            CREATE SEQUENCE fixture_timer_intercept;
+            CREATE FUNCTION fixture_timer_fault() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                PERFORM nextval('fixture_timer_intercept');
+                IF TG_ARGV[0]='disk' THEN
+                    INSERT INTO fixture_timer_log VALUES (NEW.slot);
+                ELSIF TG_TABLE_NAME='nd_timer_owner' THEN
+                    NEW.generation := NEW.generation+1;
+                ELSIF TG_WHEN='AFTER' THEN
+                    UPDATE nd_timer SET version=version+1 WHERE scope=NEW.scope AND slot=NEW.slot
+                        AND incarnation=NEW.incarnation AND generation=NEW.generation;
+                ELSIF NEW.state='LEASED' THEN
+                    NEW.lease_until := NEW.lease_until+interval '1 hour';
+                ELSE
+                    NEW.due_ms := NEW.due_ms+1;
+                END IF;
+                RETURN NEW;
+            END $$;
+        """)
+
+        def call(op, body=""):
+            return request(port, "/control/" + op, json.dumps(body) if isinstance(body, dict) else body, auth)
+
+        def snapshot():
+            return sql("""
+                SELECT jsonb_build_array(
+                    (SELECT jsonb_agg(t ORDER BY slot) FROM nd_timer_owner t),
+                    (SELECT jsonb_agg(t ORDER BY slot,generation) FROM nd_timer t),
+                    (SELECT jsonb_agg(t ORDER BY slot) FROM fixture_timer_effect t),
+                    (SELECT writes FROM fixture_timer_bridge_owner),
+                    (SELECT jsonb_agg(t ORDER BY command_id) FROM nd_management_command t),
+                    (SELECT jsonb_agg(t ORDER BY receipt_id) FROM nd_management_audit t));
+            """)
+
+        def checked(op, body="", *, owner=False, insert=False, after=False):
+            table = "nd_timer_owner" if owner else "nd_timer"
+            event = "INSERT" if insert else "UPDATE"
+            timing = "AFTER" if after else "BEFORE"
+            sql(f"""
+                ALTER SEQUENCE fixture_timer_intercept RESTART;
+                CREATE TRIGGER fixture_corrupt_timer {timing} {event} ON {table}
+                    FOR EACH ROW WHEN (pg_trigger_depth()=0)
+                    EXECUTE FUNCTION fixture_timer_fault(:'fault');
+            """, fault="disk" if exhaust else "drift")
+            before = snapshot()
+            if exhaust:
+                exhaust(sql, worker, op, lambda: call(op, body))
+            else:
+                expect(call(op, body), (503, b"TIMER_PAUSED"))
+            expect(sql("SELECT is_called FROM fixture_timer_intercept;"), "t")
+            expect(snapshot(), before)
+            sql(f"DROP TRIGGER fixture_corrupt_timer ON {table};")
+            status, raw = call(op, body)
+            expect(status, 200)
+            return json.loads(raw) if raw.startswith(b"{") else raw
+
+        owner = checked("recreate", "single", owner=True)
+        scheduled = checked("schedule", owner, insert=True)
+        claim = checked("claim")
+        expect(claim["owner"], scheduled)
+        renewed = checked("renew", claim, after=True)
+        expect(renewed, dict(claim, version=claim["version"] + 1))
+        expect(checked("abandon", renewed, after=True), b"RELEASED")
+        current = json.loads(call("claim")[1])
+        expect(checked("fire", current, after=True), b"FIRED")
+        expect(call("fire", current), (409, b"FENCED"))
+        expect(sql("SELECT slot,outcome FROM fixture_timer_effect;"), "single|QUERY_UNKNOWN")
+        owner = json.loads(call("recreate", "cycle")[1])
+        scheduled = checked("schedule", owner, owner=True)
+        claim = json.loads(call("claim")[1])
+        expect(checked("cycle", claim, after=True), dict(scheduled, generation=2))
+        expect(sql("SELECT writes FROM fixture_timer_bridge_owner;"), "1")
+        command = dict(id="cancel-checked", owner=dict(scheduled, generation=2), reason="retire")
+        decision = checked("command", command, after=True)
+        expect(decision["decision"], "APPLIED")
+        expect(json.loads(call("lookup", command)[1]), decision)
+        expect(json.loads(call("command", command)[1]), decision)
+        expect(sql("SELECT count(*) FROM nd_management_audit;"), "1")
+        expect(sql("SELECT generation,state FROM nd_timer WHERE slot='cycle' ORDER BY generation;"),
+               "1|FIRED\n2|CANCELLED")
+        kind = "disk full" if exhaust else "write drift"
+        print(f"DC-18/DC-32/DC-37 timer {kind} PASS: original owner, lease, effect and audit recover once")
+
+
 def run(binary):
     with ExitStack() as stack:
         uri, sql = stack.enter_context(database("control"))
@@ -640,6 +733,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
     if not args.prepared_timer_only:
+        timer_integrity(binary)
         run(binary)
     if not (args.prepared_timer_only or args.timer_command_only):
         archive_owner(binary)
