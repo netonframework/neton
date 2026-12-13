@@ -622,6 +622,24 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                 expect(request(port, accept_path, json.dumps(wire), traceparent=other_trace)[0], 401)
                 expect(receiver_sql("SELECT count(*) FROM nd_async_inbox;"), "0")
             if reserved_sink and migrate and not proof_mode:
+                receiver_sql("""
+                    CREATE SEQUENCE binding_witness;
+                    CREATE FUNCTION change_binding() RETURNS trigger LANGUAGE plpgsql AS $$
+                    BEGIN
+                        PERFORM nextval('binding_witness');
+                        NEW.result_send_until := NEW.result_send_until+1;
+                        RETURN NEW;
+                    END $$;
+                    CREATE TRIGGER zz_change_binding BEFORE UPDATE OF result_send_until ON nd_async_inbox
+                    FOR EACH ROW EXECUTE FUNCTION change_binding();
+                """)
+                expect(request(port, accept_path, json.dumps(wire), token, traceparent=original_trace),
+                       (503, b"RESULT_CAPACITY"))
+                expect(receiver_sql("SELECT is_called FROM binding_witness;"), "t")
+                expect(receiver_sql("SELECT count(*) FROM nd_async_inbox;"), "0")
+                expect(receiver_sql("SELECT count(*) FROM nd_async_result_outbox;"), "0")
+                expect(receiver_sql("SELECT balance,applies FROM ledger;"), "0|0")
+                receiver_sql("DROP TRIGGER zz_change_binding ON nd_async_inbox;")
                 with _hold_fixture_lock(receiver_sql, "SELECT pg_backend_pid() FROM ledger FOR UPDATE;",
                                         "canonical RESULT accepted before the effect can commit") as blocked:
                     status, body = request(port, accept_path, json.dumps(wire), token, traceparent=original_trace)

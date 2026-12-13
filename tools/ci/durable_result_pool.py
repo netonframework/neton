@@ -121,6 +121,39 @@ def run(binary, cancel_effect=False, fault=None):
         expect(charges(), "")
         kill(legacy)
         workers = {namespace: boot(namespace, pause=cancel_effect) for namespace in operations}
+        if not cancel_effect and fault is None:
+            receiver("""
+                CREATE SEQUENCE admission_witness;
+                CREATE FUNCTION damage_admission() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    PERFORM nextval('admission_witness');
+                    IF TG_ARGV[0]='skip' THEN RETURN NULL;
+                    ELSIF TG_ARGV[0]='operation' THEN NEW.result_operation_id := gen_random_uuid();
+                    ELSE NEW.result_send_until := NEW.result_send_until+1;
+                    END IF;
+                    RETURN NEW;
+                END $$;
+            """)
+            for mode in ("skip", "operation", "deadline", "disabled"):
+                table = "nd_async_result_pool_charge" if mode == "skip" else "nd_async_inbox"
+                if mode == "disabled":
+                    receiver("ALTER TABLE nd_async_result_pool_charge DISABLE TRIGGER nd_guard_async_result_pool_charge;")
+                else:
+                    receiver(f"""
+                        ALTER SEQUENCE admission_witness RESTART;
+                        CREATE TRIGGER zz_damage BEFORE INSERT ON {table}
+                        FOR EACH ROW EXECUTE FUNCTION damage_admission(:'mode');
+                    """, mode=mode)
+                expect(accept("dc03", workers["dc03"][1]), paused)
+                if mode == "disabled":
+                    receiver("ALTER TABLE nd_async_result_pool_charge ENABLE TRIGGER nd_guard_async_result_pool_charge;")
+                else:
+                    expect(receiver("SELECT is_called FROM admission_witness;"), "t")
+                    receiver(f"DROP TRIGGER zz_damage ON {table};")
+                no_acceptance("dc03")
+                expect(charges(), "")
+                expect(receiver("SELECT balance,applies FROM ledger;"), "0|0")
+            print("DC-18 admission PASS: skipped charge, changed binding and missing pool guard reject without effects")
         barrier = threading.Barrier(2, timeout=5)
         with _hold_fixture_lock(receiver, "SELECT pg_backend_pid() FROM ledger FOR UPDATE;",
                                 "hold both business workers until the winning alias is inspected"):

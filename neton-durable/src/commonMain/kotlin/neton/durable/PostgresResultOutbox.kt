@@ -122,7 +122,11 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
                     AND EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid=to_regclass('public.nd_async_inbox')
                         AND tgname='nd_async_inbox_pool_accept' AND tgenabled IN ('O','A') AND tgtype=5
                         AND NOT tgisinternal AND tgqual IS NULL
-                        AND tgfoid=to_regprocedure('public.nd_async_inbox_pool_accept()')) AS installed
+                        AND tgfoid=to_regprocedure('public.nd_async_inbox_pool_accept()'))
+                    AND EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid=to_regclass('public.nd_async_result_pool_charge')
+                        AND tgname='nd_guard_async_result_pool_charge' AND tgenabled IN ('O','A') AND tgtype=15
+                        AND NOT tgisinternal AND tgqual IS NULL
+                        AND tgfoid=to_regprocedure('public.nd_async_result_pool_charge_guard()')) AS installed
             """.trimIndent()).single().boolean("installed") || !transaction.fetchAll("""
                 SELECT 1 FROM public.nd_async_result_pool_member WHERE $inboxWhere AND pool_id=:pool
             """.trimIndent(), args + ("pool" to checkNotNull(poolId))).any()) throw ResultOutboxUnavailable()
@@ -133,11 +137,27 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
             if (!transaction.fetchAll("SELECT $resultReservationFence AS installed").single().boolean("installed"))
                 throw ResultOutboxUnavailable()
             reserveAccepted(transaction, acceptUntil)
-            if (poolId != null) return // The first INSERT bound the operation and charged the pool.
-            check(transaction.execute("""
+            val binding = args + mapOf("operation" to operationId, "deadline" to sendUntil, "receipt" to receiptId)
+            if (poolId == null && transaction.execute("""
                 UPDATE nd_async_inbox SET result_operation_id=CAST(:operation AS uuid),result_send_until=:deadline
                 WHERE $inboxWhere AND receipt_id=CAST(:receipt AS uuid) AND result_operation_id IS NULL
-            """.trimIndent(), args + mapOf("operation" to operationId, "deadline" to sendUntil, "receipt" to receiptId)) == 1L)
+            """.trimIndent(), binding) != 1L) throw ResultOutboxUnavailable()
+
+            // An AFTER INSERT trigger can run without actually inserting the charge.
+            // Verify only fresh canonical accepts; replays keep their original binding.
+            val charge = if (poolId == null) "" else """
+                AND EXISTS (SELECT 1 FROM public.nd_async_result_pool_charge c
+                    WHERE c.receipt_id=i.receipt_id AND c.pool_id=:pool)
+            """
+            val params = if (poolId == null) binding else binding + ("pool" to poolId)
+            val stored = transaction.fetchAll("""
+                SELECT accept_until>extract(epoch FROM clock_timestamp()) AS live
+                FROM nd_async_inbox i WHERE $inboxWhere AND receipt_id=CAST(:receipt AS uuid)
+                  AND $awaitingResultPredicate AND accept_until=:accept
+                  AND result_operation_id=CAST(:operation AS uuid) AND result_send_until=:deadline
+                  $charge
+            """.trimIndent(), params + ("accept" to acceptUntil)).singleOrNull() ?: throw ResultOutboxUnavailable()
+            if (!stored.boolean("live")) throw DeliveryExpired()
         }
 
         override suspend fun enqueue(transaction: DbContext, receipt: AsyncInboxReceipt) {
