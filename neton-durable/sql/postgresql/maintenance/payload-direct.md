@@ -37,6 +37,27 @@ handle; do not commit the associated application change if either returns false.
 The catalog's readers and trusted janitor are unchanged. The owner-less APIs
 cannot claim, close, stage, attach or detach an owner-bound upload.
 
+## Abandoned direct probes
+
+V082 is optional after V052 and V061. Do not grant application workers access
+to the release function or audit table. An independent maintenance operator
+must first isolate the old executor and establish that its exact probe and
+any in-flight provider requests have drained. A restart, timeout, object
+listing or missing response is not that evidence.
+
+In a bounded READ COMMITTED transaction, use a maintenance role with the
+underlying table privileges to call `nd_release_direct_probe` with the tenant,
+object key, bound owner, lowercase SHA-256 hex of the canonical upload UUID
+text, operation kind, probe UUID, deletion attempt UUID and independent
+evidence ID. Supply SQL NULL for the deletion attempt for `DIRECT_CLOSE` and
+`DIRECT_VERIFY`; for `VERSION_DELETE_PROOF` match the original V061 attempt.
+
+True means the exact witness was removed and the audit inserted together.
+On an unknown commit, read `nd_direct_probe_drain` by tenant, key and probe
+UUID. False means no release, including on replay. Never infer closure,
+verified bytes or a successful DELETE from release. The original broker
+must still obtain those proofs. Restored archives cannot perform release.
+
 This profile does not implement a provider's capability issuance/revocation
 adapter or claim support for copying live direct uploads between stores.
 

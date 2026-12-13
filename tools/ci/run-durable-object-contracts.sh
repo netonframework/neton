@@ -58,6 +58,9 @@ grep -Fq 'DC-21/DC-41 frozen version grouped restore PASS:' "$log"
 grep -Fq 'DC-51 owned payload handoff PASS:' "$log"
 grep -Fq 'DC-38 direct HTTP PASS:' "$log"
 grep -Fq 'DC-33/DC-38 direct provider version PASS:' "$log"
+for kind in DIRECT_CLOSE DIRECT_VERIFY VERSION_DELETE_PROOF; do
+    grep -Fq "DC-38 direct probe PASS: $kind exact audited release after executor exit" "$log"
+done
 grep -Fq 'DC-33/DC-38 versioned multipart PASS:' "$log"
 grep -Fq 'DC-33/DC-38 multipart lifecycle recovery PASS:' "$log"
 grep -Fq 'DC-38 multipart probe PASS:' "$log"

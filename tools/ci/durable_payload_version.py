@@ -10,6 +10,7 @@ from tempfile import TemporaryDirectory
 from durable_dc03 import ROOT, database, expect, request, start, stop
 from durable_payload_external_closure import Minio
 from durable_payload import verify_attach_atomicity
+from direct_probe_fault import block_release, reconcile
 
 
 def run(binary):
@@ -23,7 +24,8 @@ def run(binary):
                      "V038__payload_external_upload_closure.sql", "V040__payload_multipart_fence.sql",
                      "V041__payload_multipart_part_receipts.sql", "V042__payload_direct_owner.sql",
                      "V043__payload_external_drain_exclusion.sql", "V052__payload_closed_external_drain.sql",
-                     "V058__payload_provider_version.sql"):
+                     "V058__payload_provider_version.sql", "V060__payload_multipart_version.sql",
+                     "V061__payload_exact_delete_recovery.sql", "V082__direct_probe_reconciliation.sql"):
             sql((migrations / name).read_text())
         sql("""
             CREATE TABLE fixture_external_closure (tenant text,object_key uuid,token uuid);
@@ -70,11 +72,23 @@ def run(binary):
         proc, port = boot()
         sql("INSERT INTO fixture_external_closure VALUES (:'tenant',:'key',:'token');",
             tenant=tenant, key=key, token=token)
+        block_release(sql, "DIRECT_CLOSE")
+        expect(call("direct-close", upload)[0], 500)
+        stop(proc)
+        expect(sql("SELECT upload_phase FROM nd_payload;"), "EXTERNAL_CLAIMED")
+        reconcile(stack, uri, sql, upload, "DIRECT_CLOSE", restore=True)
+        proc, port = boot()
         expect(ok("direct-close", upload), "CLOSED")
         refused = (409, b"REFUSED")
         expect(call("direct-stage", upload), refused)
         expect(call("direct-stage-version", upload), refused)
         sql("INSERT INTO fixture_external_version VALUES (:'key',:'token',:'version');", key=key, token=token, version=original)
+        block_release(sql, "DIRECT_VERIFY")
+        expect(call("direct-stage-version", upload)[0], 500)
+        stop(proc)
+        expect(sql("SELECT state,provider_version IS NULL FROM nd_payload;"), "UPLOADING|t")
+        reconcile(stack, uri, sql, upload, "DIRECT_VERIFY", restore=True)
+        proc, port = boot()
         expect(ok("direct-stage-version", upload), "STAGED")
         verify_attach_atomicity(sql, call, "direct-attach", upload)
         expect(ok("direct-attach", upload), "ATTACHED")

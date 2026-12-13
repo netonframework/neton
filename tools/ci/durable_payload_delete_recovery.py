@@ -15,6 +15,7 @@ from durable_external_payload_migration import object_relay
 from durable_outbox_copy import wait_for
 from durable_payload_external_closure import Minio
 from saga_forward_cutover import kill, unread_post
+from direct_probe_fault import block_release, reconcile
 
 
 def run(binary, multipart):
@@ -24,7 +25,7 @@ def run(binary, multipart):
         uri, sql = stack.enter_context(database("migration"))
         sql((ROOT / "examples/durable-dc03/sql/payload.sql").read_text())
         migrations = ROOT / "neton-durable/sql/postgresql"
-        for number in (27, 31, 38, 40, 41, 42, 43, 52, 58, 60, 61):
+        for number in (27, 31, 38, 40, 41, 42, 43, 52, 58, 60, 61, 82):
             migration, = migrations.glob(f"V{number:03d}__*.sql")
             sql(migration.read_text())
         sql("""
@@ -151,14 +152,22 @@ def run(binary, multipart):
         expect(len(probes), 1)
         expect(sql("SELECT state,cleanup_final FROM nd_payload WHERE object_key=:'key';", key=key), "RETIRING|f")
         fake_404.clear()
+        if not multipart:
+            block_release(sql, "VERSION_DELETE_PROOF")
+            expect(call(recover, key)[0], 500)
+            expect(len(probes), 2)
         kill(proc)
+        if not multipart:
+            expect(sql("SELECT state,cleanup_final FROM nd_payload;"), "RETIRING|f")
+            expect(sql("SELECT settled_at IS NULL FROM nd_payload_version_delete;"), "t")
+            reconcile(stack, uri, sql, upload, "VERSION_DELETE_PROOF", attempt)
         _, port = boot(auto=True)
         wait_for(lambda: sql("SELECT settled_at IS NOT NULL FROM nd_payload_version_delete WHERE attempt_id=:'id';", id=attempt),
                  lambda value: value == "t", "restart worker finalizes original exact deletion")
         expect(ok(recover, key), "COLLECTED")
         expect(ok(collect, key), "COLLECTED")
         expect(len(deletes), 1)
-        expect(len(probes), 2)
+        expect(len(probes), 2 if multipart else 3)
         expect(sql("SELECT state,cleanup_final FROM nd_payload WHERE object_key=:'key';", key=key), "DELETED|t")
         stages = ["MULTIPART_VERIFY"] if multipart else ["DIRECT_CLOSE", "DIRECT_VERIFY"]
         expect(sql("SELECT kind FROM probe_commits ORDER BY kind;").splitlines(), stages + ["VERSION_DELETE_PROOF"])

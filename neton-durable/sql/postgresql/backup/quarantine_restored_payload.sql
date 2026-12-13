@@ -27,7 +27,7 @@ BEGIN
     FOREACH relation IN ARRAY ARRAY['nd_payload_restore_quarantine',
         'nd_payload','nd_payload_ref','nd_payload_reader','nd_payload_external_probe',
         'nd_payload_io_drain','nd_payload_migration_quiescence','nd_payload_version_delete','nd_payload_multipart_lifecycle_proof',
-        'nd_payload_multipart_part_proof',
+        'nd_payload_multipart_part_proof','nd_multipart_probe_drain','nd_direct_probe_drain',
         'nd_migration_control',
         'nd_migration_batch','nd_migration_batch_payload','nd_migration_mapping',
         'nd_migration_cutover','nd_migration_retirement','nd_migration_activation',
