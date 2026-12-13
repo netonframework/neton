@@ -179,6 +179,13 @@ class OutboxAuthorityRead(
         if (!authorize()) throw CommandDenied()
         return audit
     }
+
+    /** Authorize the actor's scoped audit, not just one operation. No command arguments are required. */
+    suspend fun lookupRecoveryAudit(scope: OutboxScope, commandId: String, actor: String,
+        authorize: suspend () -> Boolean): AuthorityLookup<OutboxRecoveryAudit> =
+        OutboxRecovery(targetDb, scope, writer).lookupAuditAt(commandId, actor, authorize) {
+            boundedResolver.resolve() != null
+        }
 }
 
 /** Scoped enqueue capabilities, usable only by the owner of the prepared target transaction. */

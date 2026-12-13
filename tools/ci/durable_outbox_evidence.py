@@ -217,6 +217,9 @@ def migrate_recovery_history(stack, binary, token, send_uri, send_sql, sender, r
     def routed(body):
         return request(importer, "/outbox/authority-recovery", body, token)
 
+    def by_key(body):
+        return request(importer, "/outbox/authority-recovery-key", json.loads(body)["commandId"], token)
+
     def replay(body):
         return request(importer, "/outbox/authority-replay", body, token)
 
@@ -226,6 +229,7 @@ def migrate_recovery_history(stack, binary, token, send_uri, send_sql, sender, r
         operation = json.loads(receipts[0][0])["operationId"]
         expect(request(importer, path, operation, token), (503, b"UNKNOWN"))
     expect(routed(receipts[0][0]), (503, b"UNKNOWN"))
+    expect(by_key(receipts[0][0]), (503, b"UNKNOWN"))
     # Simulate a damaged archive independently of the online write guard.
     def drift(sign):
         target_sql(f"""
@@ -253,16 +257,20 @@ def migrate_recovery_history(stack, binary, token, send_uri, send_sql, sender, r
         expect(send_sql(snapshot), "READY|3|t")
         print("DC-39 handoff authority PASS: late receipt after manual recovery settles only the activated target")
     for command, original in receipts:
+        expect(by_key(command), (200, original))
         expect(routed(command), (200, original))
         expect(replay(command), (200, original))
         expect(request(target, "/outbox/recover", command, token), (200, original))
         changed = json.dumps(dict(json.loads(command), expectedAttempts=4))
+        expect(routed(changed), (404, b"NOT_FOUND"))
+        expect(by_key(changed), (200, original))
         expect(replay(changed), (409, b"ID_CONFLICT"))
         expect(request(target, "/outbox/recover", changed, token), (409, b"ID_CONFLICT"))
         expect(request(target, "/outbox/recover-denied", command, token), (403, b"DENIED"))
         expect(request(sender, "/outbox/recover", command, token), (503, b"UNKNOWN"))
     command, original = receipts[0]
     absent = json.dumps(dict(json.loads(command), commandId="never-issued"))
+    expect(by_key(absent), (404, b"NOT_FOUND"))
     expect(routed(absent), (404, b"NOT_FOUND"))
     if not saturated:
         target_sql("CREATE TABLE saved_recovery AS SELECT * FROM nd_outbox_recovery_audit;")
@@ -279,6 +287,8 @@ def migrate_recovery_history(stack, binary, token, send_uri, send_sql, sender, r
                 END $probe$;
             """)
             for body, _ in receipts:
+                expect(by_key(body), (503, b"UNKNOWN"))
+                expect(routed(json.dumps(dict(json.loads(body), expectedAttempts=4))), (503, b"UNKNOWN"))
                 expect(routed(body), (503, b"UNKNOWN"))
                 expect(replay(body), (503, b"UNKNOWN"))
                 for op in ("recover", "recover-status"):
@@ -286,6 +296,7 @@ def migrate_recovery_history(stack, binary, token, send_uri, send_sql, sender, r
             expect(routed(absent), (404, b"NOT_FOUND"))
             target_sql("DELETE FROM nd_outbox_recovery_audit; INSERT INTO nd_outbox_recovery_audit SELECT * FROM saved_recovery;")
         target_sql(migration)
+        expect(by_key(command), (200, original))
         expect(routed(command), (200, original))
         verify_recovery(target_sql)
         print("DC-31/DC-39 routed Outbox recovery PASS: damaged domain evidence stays unknown, original key survives repair")
@@ -305,6 +316,7 @@ def migrate_recovery_history(stack, binary, token, send_uri, send_sql, sender, r
         expect(code, 200)
         expect(json.loads(decision)["decision"], "CONFLICT")
         expect(routed(fresh), (200, decision))
+        expect(by_key(fresh), (200, decision))
         expect(replay(fresh), (200, decision))
         expect(history(send_sql), frozen_history)
         expect(target_sql("SELECT delivery_state,attempts,replay_limit FROM nd_outbox;"), "HANDED_OFF|3|4")

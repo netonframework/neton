@@ -18,6 +18,7 @@ from unittest.mock import patch
 
 from durable_dc03 import ROOT, _hold_fixture_lock, database, expect, hold_table, request, start
 from durable_disk_full import scratch_postgres
+from durable_db_turns import compare_turns
 from durable_payload_read_cost import run as payload_reads
 
 
@@ -370,6 +371,8 @@ def run(binary):
     for profile in ("join", "batch", "batch-join"):
         measured = profile_run(binary, profile, shared=True)
         expect(measured["sqlCalls"], results[profile]["sqlCalls"])
+    # Do not route any timed profiles through the diagnostic observer.
+    compare_turns(binary)
 
 
 if __name__ == "__main__":

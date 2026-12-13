@@ -264,9 +264,14 @@ internal object OutboxContinuationTransfer {
         """.trimIndent()).single().boolean("marked")
         if (project != marked) throw MigrationBatchConflict()
         if (project) {
+            // An empty, insertable view can still lack the V1 columns needed after source retirement.
             // PostgreSQL INSERT bit (8), or an enabled ROW | INSERT | INSTEAD OF trigger (1 | 4 | 64).
             val usable = db.fetchAll("""
                 SELECT relkind='v' AND has_table_privilege(oid,'SELECT') AND has_table_privilege(oid,'INSERT')
+                  AND 2=(SELECT count(*) FROM pg_catalog.pg_attribute a
+                    WHERE a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped AND
+                      ((a.attname='parent_operation_id' AND a.atttypid='pg_catalog.uuid'::regtype)
+                       OR (a.attname='state' AND a.atttypid='pg_catalog.jsonb'::regtype)))
                   AND ((pg_relation_is_updatable(oid,false) & 8)<>0 OR EXISTS (
                     SELECT 1 FROM pg_catalog.pg_trigger
                     WHERE tgrelid=c.oid AND NOT tgisinternal AND tgenabled IN ('O','A')

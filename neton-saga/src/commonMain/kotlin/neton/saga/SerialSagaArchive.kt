@@ -8,6 +8,7 @@ import neton.database.api.DbContext
 import neton.database.sql.PostgresDialect
 import neton.durable.CommandDecision
 import neton.durable.CommandDenied
+import neton.durable.CommandEvidenceUnavailable
 import neton.durable.CommandReceipt
 import neton.durable.DurableCommands
 
@@ -38,7 +39,8 @@ class SerialSagaArchive internal constructor(private val db: DbContext, private 
         return DurableCommands(writer, domain)
             .execute(actor, command.commandId, fingerprint, authorize) decide@{
             val saga = fetchAll("""
-                SELECT s.revision,s.state FROM ns_serial_saga s JOIN ns_saga_start b USING(saga_id)
+                SELECT s.revision,s.state,$identityProof AS identity_proof
+                FROM ns_serial_saga s JOIN ns_saga_start b USING(saga_id)
                 WHERE s.saga_id=CAST(:id AS uuid) AND b.namespace=:ns AND b.tenant=:tenant AND b.caller_scope=:caller
                 FOR UPDATE OF s
             """.trimIndent(), key + mapOf("ns" to scope.namespace, "tenant" to scope.tenant, "caller" to scope.caller))
@@ -74,6 +76,8 @@ class SerialSagaArchive internal constructor(private val db: DbContext, private 
                       i.lease_until_ms IS NOT NULL OR (i.result_json IS NULL AND NOT i.abandoned)))
             """.trimIndent(), key + ("millis" to minimumRetentionMillis))
             if (archived != 1L) return@decide CommandDecision.CONFLICT
+            pinArchiveIdentity(key, saga.string("identity_proof"))
+            if (!authorize()) throw CommandDenied()
             expected = proof ?: throw SerialSagaWriterFenced()
             check(execute("""
                 UPDATE ns_serial_saga SET input_json='null',revision=revision+1
@@ -82,6 +86,51 @@ class SerialSagaArchive internal constructor(private val db: DbContext, private 
             check(execute("UPDATE ns_serial_saga_intent SET payload_json='null' WHERE saga_id=CAST(:id AS uuid)", key)
                 == intents.size.toLong()) { "Serial Saga archive intent set changed" }
             CommandDecision.APPLIED
+        }
+    }
+
+    // Keep the pre-wait identity: locking only surviving rows would miss a concurrent deletion.
+    private val identityProof = """
+        encode(sha256(convert_to(jsonb_build_array(to_jsonb(b),(
+            SELECT jsonb_agg(jsonb_build_array(e,c,a) ORDER BY e.receipt_id)
+            FROM ns_serial_saga_recovery_evidence e
+            JOIN nd_management_command c USING(receipt_id)
+            LEFT JOIN nd_management_audit a USING(receipt_id)
+            WHERE e.saga_id=b.saga_id
+        ))::text,'UTF8')),'hex')
+    """
+
+    private suspend fun DbContext.pinArchiveIdentity(key: Map<String, String>, original: String) {
+        val start = fetchAll("""
+            SELECT b.input_digest=encode(sha256(convert_to('neton-serial-saga-start-v1:' || s.input_json,'UTF8')),'hex') AS valid
+            FROM ns_saga_start b JOIN ns_serial_saga s USING(saga_id)
+            WHERE b.saga_id=CAST(:id AS uuid) FOR SHARE OF b
+        """.trimIndent(), key).singleOrNull()
+        if (start?.boolean("valid") != true) throw SerialSagaWriterFenced()
+        val proofs = fetchAll("""
+            SELECT c.command_id,c.digest,c.outcome,$RECOVERY_COLUMNS
+            FROM ns_serial_saga_recovery_evidence e
+            JOIN nd_management_command c USING(receipt_id)
+            JOIN nd_management_audit a ON a.receipt_id=c.receipt_id AND a.outcome=c.outcome
+            JOIN ns_saga_start b ON b.saga_id=e.saga_id
+            JOIN ns_serial_saga_intent i ON i.saga_id=e.saga_id AND i.invocation_id=e.invocation_id
+            WHERE e.saga_id=CAST(:id AS uuid)
+            ORDER BY e.receipt_id FOR SHARE OF e,c,a
+        """.trimIndent(), key)
+        val locked = fetchAll("""
+            SELECT $identityProof AS identity_proof,
+                (SELECT count(*) FROM ns_serial_saga_recovery_evidence e WHERE e.saga_id=b.saga_id) AS total
+            FROM ns_saga_start b WHERE b.saga_id=CAST(:id AS uuid)
+        """.trimIndent(), key).single()
+        if (locked.string("identity_proof") != original || locked.long("total") != proofs.size.toLong())
+            throw SerialSagaWriterFenced()
+        for (row in proofs) {
+            val request = try {
+                row.recoveryRequest()
+            } catch (_: CommandEvidenceUnavailable) {
+                throw SerialSagaWriterFenced()
+            }
+            if (serialSagaDigest(request) != row.string("digest")) throw SerialSagaWriterFenced()
         }
     }
 
@@ -94,13 +143,14 @@ class SerialSagaArchive internal constructor(private val db: DbContext, private 
         return fetchAll("""
             SELECT encode(sha256(convert_to(jsonb_build_array(
                 to_jsonb(s)-'input_json'-'revision',s.revision+${if (redacted) 0 else 1},
-                r.terminal_at,$input,$payloads,
+                r.terminal_at,$input,$payloads,$identityProof,
                 jsonb_object_agg(i.invocation_id,to_jsonb(i)-'payload_json')
             )::text,'UTF8')),'hex') AS proof
             FROM ns_serial_saga s JOIN ns_serial_saga_retention r USING(saga_id)
+            JOIN ns_saga_start b USING(saga_id)
             JOIN ns_serial_saga_intent i USING(saga_id)
             WHERE s.saga_id=CAST(:id AS uuid)
-            GROUP BY s.saga_id,r.saga_id
+            GROUP BY s.saga_id,r.saga_id,b.namespace,b.tenant,b.caller_scope,b.flow_name,b.start_key
             ${if (redacted) "HAVING r.archived_at IS NOT NULL AND s.input_json='null' AND bool_and(i.payload_json='null')" else ""}
         """.trimIndent(), key).singleOrNull()?.string("proof")
     }

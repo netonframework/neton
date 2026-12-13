@@ -425,6 +425,10 @@ def run(binary, with_restore=False, with_saga_group=False, with_frozen_saga_grou
             target("ALTER VIEW nd_outbox_continuation_state_v1 RENAME TO missing_state;")
             refused_retirement()
             target("ALTER VIEW missing_state RENAME TO nd_outbox_continuation_state_v1;")
+            # The empty view and INSERT trigger survive a column rename, but V1 installation cannot.
+            target("ALTER VIEW nd_outbox_continuation_state_v1 RENAME COLUMN state TO wrong_state;")
+            refused_retirement()
+            target("ALTER VIEW nd_outbox_continuation_state_v1 RENAME COLUMN wrong_state TO state;")
             target("DROP TRIGGER fixture_install_state ON nd_outbox_continuation_state_v1;")
             refused_retirement()
             target("""CREATE TRIGGER fixture_install_state INSTEAD OF INSERT ON nd_outbox_continuation_state_v1

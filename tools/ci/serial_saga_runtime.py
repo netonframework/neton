@@ -2432,7 +2432,52 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
         original_digests = coordinator(digest_sql)
         if manual:
             audit_count = coordinator("SELECT count(*) FROM nd_management_audit;")
+            identity_sql = """
+                SELECT to_jsonb(b),to_jsonb(e),to_jsonb(c),to_jsonb(a)
+                FROM ns_saga_start b JOIN ns_serial_saga_recovery_evidence e USING(saga_id)
+                JOIN nd_management_command c USING(receipt_id) JOIN nd_management_audit a USING(receipt_id);
+            """
+            original_identity = coordinator(identity_sql)
+
+            def check_archive_rollback():
+                expect(coordinator(digest_sql), original_digests)
+                expect(coordinator("SELECT archived_at IS NULL FROM ns_serial_saga_retention;"), "t")
+                expect(coordinator("SELECT count(*) FROM nd_management_audit;"), audit_count)
+                expect(coordinator("SELECT count(*) FROM nd_management_command WHERE command_id='archive-first';"), "0")
+                expect(call("archive-status", archive_wire, operator), (404, b"UNKNOWN"))
+
+            # A start-key change preserves the input digest. Only the pre-wait
+            # identity can distinguish it from the original binding.
+            with ThreadPoolExecutor(1) as pool:
+                with _hold_fixture_lock(coordinator, """
+                    UPDATE ns_saga_start SET start_key='rebound' RETURNING pg_backend_pid();
+                """.strip(), "archive start identity", commit_on_release=True) as waiting:
+                    race = pool.submit(call, "archive", archive_wire, operator)
+                    waiting(1)
+                expect(race.result(timeout=6), (409, b"FENCED"))
+                check_archive_rollback()
+                expect(coordinator("SELECT start_key FROM ns_saga_start;"), "rebound")
+                coordinator("UPDATE ns_saga_start SET start_key='original';")
+                expect(coordinator(identity_sql), original_identity)
+
+                # Retry against already damaged evidence as well as racing its replacement.
+                with _hold_fixture_lock(coordinator, """
+                    UPDATE ns_serial_saga_recovery_evidence SET evidence_id='substituted' RETURNING pg_backend_pid();
+                """.strip(), "archive recovery identity", commit_on_release=True) as waiting:
+                    race = pool.submit(call, "archive", archive_wire, operator)
+                    waiting(1)
+                expect(race.result(timeout=6), (409, b"FENCED"))
+            check_archive_rollback()
+            expect(call("recover-status", wire, operator), (503, b"UNKNOWN"))
+            expect(call("archive", archive_wire, operator), (409, b"FENCED"))
+            check_archive_rollback()
+            coordinator("UPDATE ns_serial_saga_recovery_evidence SET evidence_id='proof-01';")
+            expect(coordinator(identity_sql), original_identity)
             for mutation in (
+                "UPDATE ns_saga_start SET start_key='rebound'",
+                "UPDATE ns_saga_start SET input_digest=repeat('0',64)",
+                "UPDATE ns_serial_saga_recovery_evidence SET evidence_id='substituted'",
+                "DELETE FROM ns_serial_saga_recovery_evidence",
                 "UPDATE ns_serial_saga SET input_json='{}'",
                 "UPDATE ns_serial_saga_intent SET payload_json='{}'",
                 "UPDATE ns_serial_saga_retention SET input_sha256=repeat('0',64)",
@@ -2449,15 +2494,15 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                     expect(call("archive", archive_wire, operator), (409, b"FENCED"))
                 finally:
                     coordinator("DROP TRIGGER alter_archive ON nd_management_audit; DROP FUNCTION alter_archive();")
-                expect(coordinator(digest_sql), original_digests)
-                expect(coordinator("SELECT archived_at IS NULL FROM ns_serial_saga_retention;"), "t")
-                expect(coordinator("SELECT count(*) FROM nd_management_audit;"), audit_count)
-                expect(call("archive-status", archive_wire, operator), (404, b"UNKNOWN"))
-            print("DC-28/DC-39 archive audit drift PASS: redaction, digests and results fenced")
+                check_archive_rollback()
+                expect(coordinator(identity_sql), original_identity)
+                expect(call("start-status", "original"), first)
+                expect(call("recover-status", wire, operator), (200, body))
+            print("DC-28/DC-31/DC-39 archive audit drift PASS: start, recovery, redaction, digests and results fenced")
             # The archive has already redacted the payloads in its own transaction, but
             # cannot commit until the audit INSERT succeeds. Kill before releasing it.
             with _hold_fixture_lock(coordinator, """
-                LOCK TABLE nd_management_audit IN EXCLUSIVE MODE; SELECT pg_backend_pid();
+                LOCK TABLE nd_management_audit IN SHARE ROW EXCLUSIVE MODE; SELECT pg_backend_pid();
             """.strip(), "archive before audit") as waiting:
                 with unread_post(port, "/serial/archive", archive_wire, operator):
                     waiting(1)
@@ -2481,6 +2526,9 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                original_digests)
         expect(call("archive", archive_wire, operator), (200, archived_receipt))
         if manual:
+            expect(coordinator(identity_sql), original_identity)
+            repeat = json.dumps(dict(archived, commandId="already-archived", expectedRevision=revision + 1))
+            expect(json.loads(call("archive", repeat, operator)[1])["decision"], "CONFLICT")
             expect(call("archive", changed, operator), decision)
             expect(call("archive-status", racing_archive, operator), refused)
             expect(call("recover-status", wire, operator), (200, body))

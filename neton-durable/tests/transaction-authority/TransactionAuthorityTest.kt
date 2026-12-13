@@ -115,10 +115,15 @@ class TransactionAuthorityTest {
                 assertEquals(OutboxRecoveryAudit(appliedReceipt, replayable, 1, "REVIEWED", original.decidedAtUtc), original)
                 assertEquals(appliedReceipt, recovery.lookup(applied, "operator") { true })
                 assertEquals(conflictReceipt, originalConflict.receipt)
+                assertEquals(AuthorityLookup.Found(original), recovery.lookupAudit(applied.commandId, "operator") { true })
+                assertEquals(AuthorityLookup.Found(originalConflict), recovery.lookupAudit(conflict.commandId, "operator") { true })
+                assertNull(recovery.lookup(applied.copy(reasonCode = "OTHER"), "operator") { true })
 
                 val gate = OutboxMigrationGate(source, sourceWriter)
                 gate.beginDrain(1)
                 assertTrue(gate.freeze())
+                assertEquals(AuthorityLookup.Unknown, recovery.lookupAudit(applied.commandId, "operator") { true })
+                assertEquals(AuthorityLookup.Unknown, recovery.lookupAudit("absent", "operator") { true })
                 val manifest = gate.manifestDigest()
                 val plan = MigrationCutoverPlan("audit-cutover", "a".repeat(64), sourceWriter.resourceId,
                     sourceWriter.generation, targetWriter.resourceId, "00000000-0000-0000-0000-000000000002",
@@ -143,23 +148,39 @@ class TransactionAuthorityTest {
                 }
                 suspend fun lookup(command: OutboxRecoveryCommand = applied, authorized: suspend () -> Boolean = { true }) =
                     routing.lookupRecoveryAudit(scope, command, "operator", authorized)
+                suspend fun byKey(key: String = applied.commandId, authorized: suspend () -> Boolean = { true }) =
+                    routing.lookupRecoveryAudit(scope, key, "operator", authorized)
+                assertFailsWith<CommandDenied> { byKey { false } }
                 assertFailsWith<CommandDenied> { lookup { false } }
                 assertEquals(0, proofReads)
                 assertEquals(AuthorityLookup.Unknown, lookup())
                 origin.retireOutbox(controller, plan, destination::reservation)
+                assertEquals(AuthorityLookup.Unknown, byKey())
                 assertEquals(AuthorityLookup.Unknown, lookup())
                 destination.activateOutbox(controller, plan, 1, manifest, origin::retirement)
 
                 assertEquals(AuthorityLookup.Found(original), lookup())
                 assertEquals(AuthorityLookup.Found(originalConflict), lookup(conflict))
                 val absent = applied.copy(commandId = "absent")
+                assertEquals(AuthorityLookup.Found(original), byKey())
+                assertEquals(AuthorityLookup.Found(originalConflict), byKey(conflict.commandId))
+                assertEquals(AuthorityLookup.NotFound, byKey(absent.commandId))
+                assertEquals(AuthorityLookup.NotFound, routing.lookupRecoveryAudit(scope, applied.commandId, "other") { true })
                 assertEquals(AuthorityLookup.NotFound, lookup(absent))
                 assertEquals(AuthorityLookup.NotFound, lookup(applied.copy(reasonCode = "OTHER")))
                 assertEquals(AuthorityLookup.NotFound, routing.lookupRecoveryAudit(scope, applied, "other") { true })
                 for (other in listOf(scope.copy(namespace = "other"), scope.copy(tenant = "other"), scope.copy(caller = "other"))) {
                     assertEquals(AuthorityLookup.NotFound, routing.lookupRecoveryAudit(other, applied, "operator") { true })
+                    assertEquals(AuthorityLookup.NotFound, routing.lookupRecoveryAudit(other, applied.commandId, "operator") { true })
                 }
                 for (command in listOf(applied, absent)) {
+                    val before = proofReads
+                    assertFailsWith<CommandDenied> {
+                        byKey(command.commandId) {
+                            assertFalse(target.inTransaction())
+                            proofReads == before
+                        }
+                    }
                     var authorized = true
                     assertFailsWith<CommandDenied> {
                         lookup(command) {
@@ -170,6 +191,7 @@ class TransactionAuthorityTest {
                 }
                 target.transaction {
                     assertFailsWith<IllegalStateException> { lookup() }
+                    assertFailsWith<IllegalStateException> { byKey() }
                 }
                 locked(target, "SELECT 1 FROM nd_outbox_writer FOR UPDATE") {
                     assertEquals(AuthorityLookup.Unknown, withTimeout(3_500) { lookup() })
@@ -178,6 +200,7 @@ class TransactionAuthorityTest {
                     assertEquals(AuthorityLookup.Unknown, withTimeout(3_500) { lookup() })
                 }
                 sourceAvailable = false
+                assertEquals(AuthorityLookup.Unknown, byKey())
                 assertEquals(AuthorityLookup.Unknown, lookup())
                 sourceAvailable = true
                 assertFailsWith<TimeoutCancellationException> {
@@ -186,6 +209,8 @@ class TransactionAuthorityTest {
                 }
                 assertEquals(AuthorityLookup.Found(original), lookup())
                 target.execute("UPDATE nd_outbox_writer SET writable=false")
+                assertEquals(AuthorityLookup.Unknown, byKey())
+                assertEquals(AuthorityLookup.Unknown, byKey(absent.commandId))
                 assertEquals(AuthorityLookup.Unknown, lookup())
                 assertEquals(AuthorityLookup.Unknown, lookup(absent))
                 target.execute("UPDATE nd_outbox_writer SET writable=true,generation=generation+1")

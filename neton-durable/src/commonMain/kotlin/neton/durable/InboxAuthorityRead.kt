@@ -40,15 +40,23 @@ class InboxAuthorityRead(
     private val resolver = MigrationAuthorityResolver(plan.cutover, manifestVersion, plan.cutover.sourceSnapshotDigest,
         { readSourceRetirement(plan) }, MigrationBatches(targetDb, plan.move.targetResource).authorityReader(expectedGroup))
 
-    suspend fun lookupCommitted(id: DeliveryIdentity, expiresAt: Long): AuthorityLookup<DeliveryReceipt> {
+    suspend fun lookupCommitted(id: DeliveryIdentity, expiresAt: Long): AuthorityLookup<DeliveryReceipt> =
+        lookupCommitted(id, expiresAt) { true }
+
+    suspend fun lookupCommitted(id: DeliveryIdentity, expiresAt: Long,
+        authorize: suspend () -> Boolean): AuthorityLookup<DeliveryReceipt> {
         validateLookup(id, InboxProfile.COMMITTED)
-        return lookup { CommittedDelivery(targetDb).lookupAt(id, expiresAt, it) }
+        return lookup(authorize) { CommittedDelivery(targetDb).lookupAt(id, expiresAt, it) }
     }
 
     /** A FOUND RECEIVED receipt is still in progress, not proof of success. */
-    suspend fun lookupAsync(id: DeliveryIdentity, acceptUntil: Long): AuthorityLookup<AsyncInboxReceipt> {
+    suspend fun lookupAsync(id: DeliveryIdentity, acceptUntil: Long): AuthorityLookup<AsyncInboxReceipt> =
+        lookupAsync(id, acceptUntil) { true }
+
+    suspend fun lookupAsync(id: DeliveryIdentity, acceptUntil: Long,
+        authorize: suspend () -> Boolean): AuthorityLookup<AsyncInboxReceipt> {
         validateLookup(id, InboxProfile.ASYNC)
-        return lookup { AsyncInbox(targetDb, plan.move.scope).lookupAt(id, acceptUntil, it) }
+        return lookup(authorize) { AsyncInbox(targetDb, plan.move.scope).lookupAt(id, acceptUntil, it) }
     }
 
     /** Look up delivery separately from the business receipt; absence requires proven target authority. */
@@ -91,16 +99,26 @@ class InboxAuthorityRead(
         check(!targetDb.inTransaction()) { "An authority lookup must not join a caller transaction" }
     }
 
-    private suspend fun <T : Any> lookup(read: suspend (MigrationActivationReceipt) -> T?): AuthorityLookup<T> = authorityRead {
-        val proof = resolver.resolve() ?: return@authorityRead AuthorityLookup.Unknown
+    private suspend fun <T : Any> lookup(authorize: suspend () -> Boolean = { true },
+        read: suspend (MigrationActivationReceipt) -> T?): AuthorityLookup<T> = authorizedAuthorityRead(authorize) {
+        val proof = resolver.resolve() ?: return@authorizedAuthorityRead AuthorityLookup.Unknown
         read(proof)?.let { AuthorityLookup.Found(it) } ?: AuthorityLookup.NotFound
     }
 }
 
 internal suspend fun authorizedAuditRead(authorize: suspend () -> Boolean,
-    read: suspend () -> AuthorityLookup<ResultEvidenceAudit>): AuthorityLookup<ResultEvidenceAudit> = authorityRead {
+    read: suspend () -> AuthorityLookup<ResultEvidenceAudit>): AuthorityLookup<ResultEvidenceAudit> =
+    authorizedAuthorityRead(authorize, read)
+
+internal suspend fun <T : Any> authorizedAuthorityRead(authorize: suspend () -> Boolean,
+    read: suspend () -> AuthorityLookup<T>): AuthorityLookup<T> = authorityRead {
     if (!authorize()) throw CommandDenied()
-    val result = read()
+    val result = try {
+        read()
+    } catch (conflict: DeliveryConflict) {
+        if (!authorize()) throw CommandDenied()
+        throw conflict
+    }
     if (!authorize()) throw CommandDenied()
     result
 }

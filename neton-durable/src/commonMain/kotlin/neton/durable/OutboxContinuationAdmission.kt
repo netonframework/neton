@@ -18,27 +18,74 @@ internal class OutboxContinuationAdmission(private val db: DbContext, scope: Out
               AND child_key=:key AND child_digest=$OUTBOX_SUBMISSION_DIGEST AS matches
         """.trimIndent(), args(parent, continuation) + mapOf("accept" to continuation.acceptUntil,
             "retain" to continuation.retentionUntil)).singleOrNull()
-        if (saved?.boolean("matches") != true || lookup(parent, continuation)?.id != saved.string("id"))
+        if (saved?.boolean("matches") != true || lookup(parent, continuation, fresh = true)?.id != saved.string("id"))
             throw OutboxAdmissionRejected()
     }
 
     class Reservation(val id: String, val trace: OutboxDeliveryTrace?)
 
-    suspend fun lookup(parent: String, continuation: Submission): Reservation? = db.fetchAll("""
+    suspend fun lookup(parent: String, continuation: Submission): Reservation? =
+        lookup(parent, continuation, fresh = false)
+
+    private var checkingExit = false
+    private var mustRemainSpent = false
+
+    private suspend fun lookup(parent: String, continuation: Submission, fresh: Boolean): Reservation? {
+        val saved = read(parent, continuation) ?: return null
+        if ((fresh && saved.spent) || (mustRemainSpent && !saved.spent)) throw OutboxAdmissionRejected()
+        // The post-apply lookup strengthens the already registered owner check.
+        if (saved.spent) mustRemainSpent = true
+        if (!checkingExit) {
+            // JOIN returns before the owner's remaining business SQL. Allow redemption, never rebinding.
+            DurableTransactionBridge(db, saved.writer, eventOnly = true).verifyAtOwnerExit {
+                val final = read(parent, continuation) ?: throw OutboxAdmissionRejected()
+                if (final.writer != saved.writer || final.reservation.id != saved.reservation.id ||
+                    final.reservation.trace?.traceId != saved.reservation.trace?.traceId ||
+                    final.reservation.trace?.parentSpanId != saved.reservation.trace?.parentSpanId ||
+                    (mustRemainSpent && !final.spent) || (fresh && !final.spent && !final.open))
+                    throw OutboxAdmissionRejected()
+            }
+            checkingExit = true
+        }
+        return saved.reservation
+    }
+
+    private class Binding(val reservation: Reservation, val writer: OutboxWriter, val spent: Boolean, val open: Boolean)
+
+    private suspend fun read(parent: String, continuation: Submission): Binding? = db.fetchAll("""
         SELECT c.child_operation_id::text AS id,c.child_key=:key AND c.child_digest=$OUTBOX_SUBMISSION_DIGEST AS matches,
-            o.operation_id IS NOT NULL AS parent_present,o.delivery_trace_id,o.delivery_parent_span_id
+            o.operation_id IS NOT NULL AS parent_present,o.delivery_trace_id,o.delivery_parent_span_id,
+            w.resource_id,w.generation,:accept>extract(epoch FROM clock_timestamp()) AS still_open,
+            child.operation_id IS NOT NULL AS spent,
+            ((child.operation_id IS NULL AND keyed.operation_id IS NULL) OR
+             (child.operation_id IS NOT NULL AND keyed.operation_id IS NOT DISTINCT FROM child.operation_id
+              AND child.request_digest=c.child_digest AND event.operation_id IS NOT NULL
+              AND event.fanout_invocation_id IS NULL AND event.kind='EVENT' AND event.reply_mode='NONE'
+              AND event.delivery_trace_id IS NOT DISTINCT FROM o.delivery_trace_id
+              AND event.delivery_parent_span_id IS NOT DISTINCT FROM o.delivery_parent_span_id)) AS consistent
         FROM nd_outbox_continuation c
+        LEFT JOIN nd_outbox_continuation_profile p ON p.singleton
+        LEFT JOIN nd_outbox_writer w ON w.singleton AND w.writable
+          AND (w.resource_id,w.generation)=(p.resource_id,p.generation)
         LEFT JOIN nd_outbox o ON o.operation_id=c.parent_operation_id
           AND o.namespace=c.namespace AND o.tenant=c.tenant AND o.caller_scope=c.caller_scope
-          AND o.fanout_invocation_id IS NULL
+          AND o.fanout_invocation_id IS NULL AND o.kind='EVENT' AND o.reply_mode='NONE'
+        LEFT JOIN nd_submission child ON child.operation_id=c.child_operation_id
+        LEFT JOIN nd_submission keyed ON (keyed.namespace,keyed.tenant,keyed.caller_scope,keyed.submission_key)=
+          (c.namespace,c.tenant,c.caller_scope,c.child_key)
+        LEFT JOIN nd_outbox event ON (event.namespace,event.tenant,event.caller_scope,event.operation_id)=
+          (c.namespace,c.tenant,c.caller_scope,c.child_operation_id)
         WHERE c.parent_operation_id=CAST(CAST(:parent AS text) AS uuid)
           AND c.namespace=:ns AND c.tenant=:tenant AND c.caller_scope=:caller
-    """.trimIndent(), args(parent, continuation)).singleOrNull()?.let { row ->
+    """.trimIndent(), args(parent, continuation) + ("accept" to continuation.acceptUntil)).singleOrNull()?.let { row ->
         if (!row.boolean("matches")) throw SubmissionConflict()
-        if (!row.boolean("parent_present")) throw OutboxWriterUnavailable()
-        Reservation(row.string("id"), row.stringOrNull("delivery_trace_id")?.let {
+        if (!row.boolean("parent_present") || row.stringOrNull("resource_id") == null) throw OutboxWriterUnavailable()
+        if (!row.boolean("consistent")) throw OutboxAdmissionRejected()
+        val reservation = Reservation(row.string("id"), row.stringOrNull("delivery_trace_id")?.let {
             OutboxDeliveryTrace(it, row.string("delivery_parent_span_id"))
         })
+        Binding(reservation, OutboxWriter(row.string("resource_id"), row.long("generation")),
+            row.boolean("spent"), row.boolean("still_open"))
     }
 
     private fun args(parent: String, continuation: Submission) = scoped + mapOf(

@@ -117,7 +117,7 @@ internal fun outboxContinuationFixture(args: Array<String>, port: Int, auth: Str
                 val fanOut = OutboxFanOut(db, scope, writer)
                 val results = SenderTargetResults(db, scope, writer)
                 for (op in listOf("normal", "begin", "parent-rollback", "redeem", "child-rollback", "wrong-body", "find",
-                    "fan-out", "register-result")) {
+                    "fan-out", "register-result", "redeem-join")) {
                     post("/continuation/$namespace/$op") { ctx ->
                         if (ctx.request.headers["Authorization"] != auth) {
                             ctx.response.status = HttpStatus.UNAUTHORIZED
@@ -152,12 +152,22 @@ internal fun outboxContinuationFixture(args: Array<String>, port: Int, auth: Str
                                 }
                                 else -> db.transaction(outbox) {
                                     val parent = requireNotNull(input.parent)
-                                    val child = outbox.enqueueContinuation(parent, workflowChild(namespace, parent, op == "wrong-body")) {
-                                        check(execute("INSERT INTO fixture_continuation_effect VALUES (CAST(CAST(:id AS text) AS uuid))",
-                                            mapOf("id" to it.operationId)) == 1L)
+                                    val redeem: suspend DbContext.() -> String = {
+                                        outbox.enqueueContinuation(parent, workflowChild(namespace, parent, op == "wrong-body")) {
+                                            check(execute("INSERT INTO fixture_continuation_effect VALUES (CAST(CAST(:id AS text) AS uuid))",
+                                                mapOf("id" to it.operationId)) == 1L)
+                                        }.operationId
                                     }
+                                    val id = if (op == "redeem-join") {
+                                        val joined = db.transaction(outbox, redeem)
+                                        check(execute("""
+                                            UPDATE fixture_continuation_workflow SET body=body
+                                            WHERE namespace=:ns AND parent=CAST(CAST(:id AS text) AS uuid)
+                                        """.trimIndent(), mapOf("ns" to namespace, "id" to parent)) == 1L)
+                                        joined
+                                    } else redeem()
                                     if (op == "child-rollback") throw ContinuationFixtureRollback()
-                                    child.operationId
+                                    id
                                 }
                             }
                             ctx.response.text(result)

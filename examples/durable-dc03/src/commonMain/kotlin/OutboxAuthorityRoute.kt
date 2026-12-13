@@ -148,17 +148,20 @@ internal fun RequestEngine.outboxAuthorityStatusRoute(db: DbContext, read: Outbo
         }
         ctx.response.text(result.name)
     }
-    for (op in listOf("authority-recovery", "authority-replay")) post("/outbox/$op") { ctx ->
+    for (op in listOf("authority-recovery", "authority-recovery-key", "authority-replay")) post("/outbox/$op") { ctx ->
         ctx.response.header("Cache-Control", "no-store")
         if (ctx.request.headers["Authorization"] != auth) {
             ctx.response.status = HttpStatus.UNAUTHORIZED
             return@post ctx.response.text("unauthorized")
         }
-        val input = Json.decodeFromString<OutboxReplayRequest>(ctx.request.text())
-        val command = OutboxRecoveryCommand(input.operationId, input.commandId, input.expectedAttempts, "OPERATOR_RETRY")
+        val bodyText = ctx.request.text()
+        val command = if (op == "authority-recovery-key") null else {
+            val input = Json.decodeFromString<OutboxReplayRequest>(bodyText)
+            OutboxRecoveryCommand(input.operationId, input.commandId, input.expectedAttempts, "OPERATOR_RETRY")
+        }
         if (op == "authority-replay") {
             val (code, body) = try {
-                val receipt = read.replay(scope, command, "fixture-operator") {
+                val receipt = read.replay(scope, checkNotNull(command), "fixture-operator") {
                     ctx.request.headers["Authorization"] == auth
                 }
                 HttpStatus.OK to Json.encodeToString(receipt)
@@ -174,9 +177,15 @@ internal fun RequestEngine.outboxAuthorityStatusRoute(db: DbContext, read: Outbo
             ctx.response.status = code
             return@post ctx.response.text(body)
         }
-        when (val audit = read.lookupRecoveryAudit(scope, command, "fixture-operator") {
-            ctx.request.headers["Authorization"] == auth
-        }) {
+        val authorize: suspend () -> Boolean = { ctx.request.headers["Authorization"] == auth }
+        val audit = if (command == null) {
+            if (bodyText.length !in 1..128 || '\u0000' in bodyText) {
+                ctx.response.status = HttpStatus.BAD_REQUEST
+                return@post ctx.response.text("invalid")
+            }
+            read.lookupRecoveryAudit(scope, bodyText, "fixture-operator", authorize)
+        } else read.lookupRecoveryAudit(scope, command, "fixture-operator", authorize)
+        when (audit) {
             is AuthorityLookup.Found -> ctx.response.text(Json.encodeToString(audit.value.receipt))
             AuthorityLookup.NotFound -> {
                 ctx.response.status = HttpStatus.NOT_FOUND

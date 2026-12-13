@@ -1,4 +1,4 @@
-"""DC-18: a PostgreSQL Outbox parent reserves an exact continuation across namespaces."""
+"""DC-18/54: PostgreSQL Outbox continuation identity, capacity and owner transaction checks."""
 import argparse
 import http.client
 import json
@@ -109,6 +109,21 @@ def run(binary, *, slots=False):
         sql("DROP TRIGGER drift_after_enqueue ON fixture_continuation_workflow;")
         parent = accepted(first, "beta", "begin", key="parent")
         expect(accepted(second, "beta", "begin", key="parent"), parent)
+        # A free scoped child key is insufficient if the generated UUID already belongs to another submission.
+        sql("""
+            CREATE FUNCTION collide_child_id() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                SELECT operation_id INTO STRICT NEW.child_operation_id FROM nd_submission
+                    WHERE namespace='beta' AND submission_key='parent';
+                RETURN NEW;
+            END $$;
+            CREATE TRIGGER zz_collide_child BEFORE INSERT ON nd_outbox_continuation
+                FOR EACH ROW EXECUTE FUNCTION collide_child_id();
+        """)
+        expect(call(second, "alpha", "begin", key="collision"), paused)
+        expect(accepted(first, "alpha", "find", key="collision"), "NOT_FOUND")
+        expect(counts(), "1|1|1|1|0")
+        sql("DROP TRIGGER zz_collide_child ON nd_outbox_continuation; DROP FUNCTION collide_child_id();")
         expect(call(second, "beta", "child-rollback", parent=parent), rolled_back)
         expect(counts(), "1|1|1|1|0")
         expect(call(first, "alpha", "redeem", parent=parent), paused)
@@ -188,7 +203,51 @@ def run(binary, *, slots=False):
         expect(call(second, "beta", "redeem", parent=parent), paused)
         expect(sql("SELECT last_value FROM drift_witness;"), "3")
         expect(counts(), "3|3|2|2|0")
-        sql("DROP TRIGGER drift_child ON fixture_continuation_effect; DROP FUNCTION drift_lineage();")
+        # The child and effect were accepted by the inner JOIN. Only the owner can see this later parent drift.
+        sql("""
+            DROP TRIGGER drift_child ON fixture_continuation_effect;
+            CREATE TRIGGER drift_after_join AFTER UPDATE ON fixture_continuation_workflow
+                FOR EACH ROW EXECUTE FUNCTION drift_lineage('parent');
+        """)
+        expect(call(second, "beta", "redeem-join", parent=parent), paused)
+        expect(sql("SELECT last_value FROM drift_witness;"), "4")
+        expect(counts(), "3|3|2|2|0")
+        expect(accepted(first, "beta", "find", key="parent:next"), "NOT_FOUND")
+        expect(sql("""SELECT child_operation_id,delivery_trace_id IS NULL AND delivery_parent_span_id IS NULL
+                      FROM nd_outbox_continuation c JOIN nd_outbox o ON o.operation_id=c.parent_operation_id
+                      WHERE c.parent_operation_id=:'parent';""", parent=parent), child + "|t")
+        if slots:
+            expect(sql("SELECT count(operation_id) FROM nd_submission_slot;"), "3")
+        sql("DROP TRIGGER drift_after_join ON fixture_continuation_workflow; DROP FUNCTION drift_lineage();")
+        # After both lookups (free -> spent), restore a structurally valid free reservation.
+        # The effect is deliberately left behind so only owner rollback can undo it.
+        sql("""
+            CREATE FUNCTION undo_redemption() RETURNS trigger LANGUAGE plpgsql AS $$
+            DECLARE redeemed uuid;
+            BEGIN
+                SELECT c.child_operation_id INTO STRICT redeemed FROM nd_outbox_continuation c
+                    JOIN fixture_continuation_effect e ON e.id=c.child_operation_id
+                    WHERE c.parent_operation_id=NEW.parent;
+                DELETE FROM nd_outbox WHERE operation_id=redeemed;
+                IF NOT FOUND THEN RAISE EXCEPTION 'missing child event'; END IF;
+                IF to_regclass('public.nd_submission_slot') IS NOT NULL THEN
+                    UPDATE nd_submission_slot SET operation_id=NULL WHERE operation_id=redeemed;
+                END IF;
+                DELETE FROM nd_submission WHERE operation_id=redeemed;
+                IF NOT FOUND THEN RAISE EXCEPTION 'missing child submission'; END IF;
+                PERFORM nextval('drift_witness');
+                RETURN NEW;
+            END $$;
+            CREATE TRIGGER undo_redemption AFTER UPDATE ON fixture_continuation_workflow
+                FOR EACH ROW EXECUTE FUNCTION undo_redemption();
+        """)
+        expect(call(second, "beta", "redeem-join", parent=parent), paused)
+        expect(sql("SELECT last_value FROM drift_witness;"), "5")
+        expect(counts(), "3|3|2|2|0")
+        expect(accepted(first, "beta", "find", key="parent:next"), "NOT_FOUND")
+        if slots:
+            expect(sql("SELECT count(operation_id) FROM nd_submission_slot;"), "3")
+        sql("DROP TRIGGER undo_redemption ON fixture_continuation_workflow; DROP FUNCTION undo_redemption();")
         with unread_post(first, route("beta", "redeem"), wire(parent=parent), auth) as pending:
             try:
                 committed = wait_for(
@@ -203,6 +262,7 @@ def run(binary, *, slots=False):
             kill(proc)
         proc, first = boot()
         expect(accepted(first, "beta", "redeem", parent=parent), child)
+        expect(accepted(second, "beta", "redeem-join", parent=parent), child)
         expect(accepted(second, "beta", "find", key="parent:next"), child)
         expect(accepted(second, "beta", "begin", key="parent"), parent)
         expect(counts(), "4|4|2|2|1")

@@ -29,6 +29,19 @@ busy count (size minus idle, rejecting unstable samples). The largest
 sampled pg_locks.waitstart age is a lower bound, not total wait time.
 A separate blocked status request verifies the wait probe outside timing.
 
+After timing, a separate loopback observer counts client bursts followed
+by server data on each PostgreSQL connection, excluding startup through
+the first ReadyForQuery. It checks those turns against completed protocol
+cycles (ReadyForQuery) for this synchronous driver. It does not count TCP
+packets, inspect SQL text or log frame bodies. This check is not suitable
+for pipelining or TLS; it runs only on the disposable local cluster.
+
+`serialTurnAndReadyCounts` contains four pairs after warmup. Plain writes
+must match the no-schema control; nested JOIN must match the equivalent
+eight-event batch. The separate 32-request, concurrency-16 observations
+include statement preparation on new connections and report the number
+of new sessions. They do not feed the latency or throughput measurements.
+
 ## Optional V079 shared EVENT admission
 
 With writers stopped, apply V079 to the keyed Outbox database using a

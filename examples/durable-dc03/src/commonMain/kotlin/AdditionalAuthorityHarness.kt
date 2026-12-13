@@ -6,6 +6,7 @@ import neton.durable.AsyncInbox
 import neton.durable.AsyncInboxReceipt
 import neton.durable.AsyncInboxState
 import neton.durable.AuthorityLookup
+import neton.durable.CommandDenied
 import neton.durable.CommittedDelivery
 import neton.durable.DeliveryConflict
 import neton.durable.DeliveryIdentity
@@ -68,6 +69,21 @@ internal suspend fun verifyInboxAuthority(source: DbContext, target: DbContext) 
         val earlierReads = reads
         check(runCatching { fresh.find(original.copy(tenant = "another-tenant")) }.exceptionOrNull() is IllegalArgumentException)
         check(reads == earlierReads)
+        suspend fun guarded(id: DeliveryIdentity, authorize: suspend () -> Boolean) =
+            if (profile == InboxProfile.ASYNC) fresh.lookupAsync(id, deadline, authorize)
+            else fresh.lookupCommitted(id, deadline, authorize)
+        check(runCatching { guarded(original) { false } }.exceptionOrNull() is CommandDenied)
+        check(reads == earlierReads)
+        val changed = original.copy(requestDigest = "b".repeat(64))
+        for (id in listOf(original, missing, changed)) {
+            // Revoke as the source proof is fetched; even a conflict would reveal the original key.
+            val before = reads
+            check(runCatching { guarded(id) { reads == before } }.exceptionOrNull() is CommandDenied)
+            check(reads == before + 1)
+        }
+        check(guarded(original) { true } == AuthorityLookup.Found(receipt))
+        check(guarded(missing) { true } == AuthorityLookup.NotFound)
+        check(runCatching { guarded(changed) { true } }.exceptionOrNull() is DeliveryConflict)
         val cancelled = InboxAuthorityRead(target, plan, batch.manifestVersion) { throw CancellationException("lookup cancelled") }
         check(runCatching { cancelled.find(original) }.exceptionOrNull() is CancellationException)
         withAuthorityLock(target, """
