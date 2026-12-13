@@ -32,6 +32,59 @@ def wait_for(read, expected):
         time.sleep(.025)
 
 
+def verify_storage_profile(binary):
+    with ExitStack() as stack:
+        token = secrets.token_hex(32)
+
+        def refuse(uri, table, role="outbox", **options):
+            start(stack, binary, role, uri, token, **options,
+                  expected_start_failure=f"IllegalStateException: Durable schema mismatch: {table}")
+
+        empty, blank = stack.enter_context(database("empty_restore"))
+        refuse(empty, "nd_outbox_writer")
+        expect(blank("SELECT to_regclass('nd_outbox_writer') IS NULL;"), "t")
+        uri, sql = stack.enter_context(database("outbox"))
+        sql("ALTER TABLE nd_outbox RENAME COLUMN lease_until TO missing_cutoff;")
+        refuse(uri, "nd_outbox")
+        sql("""
+            ALTER TABLE nd_outbox RENAME COLUMN missing_cutoff TO lease_until;
+            ALTER TABLE nd_outbox DROP CONSTRAINT nd_outbox_operation_id_key,
+                ADD CONSTRAINT weak_operation UNIQUE(operation_id) DEFERRABLE INITIALLY DEFERRED;
+        """)
+        refuse(uri, "nd_outbox")
+        sql("""
+            ALTER TABLE nd_outbox DROP CONSTRAINT weak_operation;
+            CREATE UNIQUE INDEX restored_operation ON nd_outbox(operation_id);
+            DROP INDEX nd_outbox_fanout_target;
+            CREATE UNIQUE INDEX nd_outbox_fanout_target ON nd_outbox(fanout_invocation_id,target_id)
+                WHERE fanout_invocation_id IS NULL;
+        """)
+        refuse(uri, "nd_outbox", outbox_fanout=True)
+        sql("""
+            DROP INDEX nd_outbox_fanout_target;
+            CREATE UNIQUE INDEX restored_roster ON nd_outbox(fanout_invocation_id,target_id)
+                WHERE fanout_invocation_id IS NOT NULL;
+        """)
+        sender, port = start(stack, binary, "outbox", uri, token, outbox_fanout=True)
+        deadline = int(sql("SELECT extract(epoch FROM clock_timestamp())::bigint+600;"))
+        wire = json.dumps(dict(key="schema-repaired", payload="7", deadline=deadline))
+        first = request(port, "/outbox/submit-fanout", wire, token)
+        expect(first[0], 200)
+        expect(request(port, "/outbox/submit-fanout", wire, token), first)
+        expect(sql("SELECT count(*) FROM nd_outbox;"), "2")
+        stop(sender)
+        inbox, receive = stack.enter_context(database("receiver"))
+        for table, column, asynchronous in (("nd_dc03_inbox", "is_alias", False),
+                                            ("nd_async_inbox", "canonical_message_id", True)):
+            receive(f"DROP INDEX {table}_canonical_invocation;")
+            refuse(inbox, table, "receiver", async_inbox=asynchronous)
+            receive(f"""CREATE UNIQUE INDEX {table}_canonical_invocation
+                       ON {table}(namespace,tenant,source_id,target_id,invocation_id) WHERE {column} IS NULL;""")
+            worker, _ = start(stack, binary, "receiver", inbox, token, async_inbox=asynchronous)
+            stop(worker)
+        print("DC-15 storage startup PASS: missing schema, lease, immediate key and canonical indexes fenced")
+
+
 def verify_wal_durability(binary):
     with ExitStack() as stack:
         token = secrets.token_hex(32)
@@ -837,6 +890,7 @@ if __name__ == "__main__":
     parser.add_argument("binary", type=Path)
     parser.add_argument("--native-tests", type=Path)
     args = parser.parse_args()
+    verify_storage_profile(args.binary.resolve(strict=True))
     verify_wal_durability(args.binary.resolve(strict=True))
     verify_group_integrity(args.binary.resolve(strict=True))
     verify_member_recovery(args.binary.resolve(strict=True))

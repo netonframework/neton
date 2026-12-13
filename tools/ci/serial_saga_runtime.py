@@ -37,6 +37,29 @@ def install(sql, typed_commands=False, *, recovery=True):
         sql((ROOT / "neton-saga/sql/postgresql/V023__serial_saga_command_kind.sql").read_text())
 
 
+def verify_startup(binary):
+    token = secrets.token_hex(32)
+    trace = {"SERIAL_SAGA": "1", "STOCK": "http://127.0.0.1:1", "PAYMENT": "http://127.0.0.1:2"}
+    with ExitStack() as stack:
+        uri, sql = stack.enter_context(database("coordinator"))
+        install(sql)
+        sql("ALTER TABLE ns_serial_saga_intent DROP CONSTRAINT ns_serial_saga_intent_saga_id_ordinal_direction_key;")
+        start(stack, binary, "coordinator", uri, token, trace=trace,
+              expected_start_failure="Durable schema mismatch: ns_serial_saga_intent")
+        sql("ALTER TABLE ns_serial_saga_intent ADD UNIQUE (saga_id,ordinal,direction);")
+        start(stack, binary, "coordinator", uri, token, trace=trace)
+
+    with ExitStack() as stack:
+        uri, sql = stack.enter_context(database("coordinator"))
+        for migration in ("V011__serial_saga_runtime.sql", "V016__serial_saga_result_conflict.sql",
+                          "V017__serial_saga_trace.sql", "V020__serial_saga_drain_result.sql"):
+            sql((ROOT / "neton-saga/sql/postgresql" / migration).read_text())
+        start(stack, binary, "coordinator", uri, token, trace=trace,
+              expected_start_failure="Durable schema mismatch: ns_serial_saga_capacity_profile")
+        start(stack, binary, "coordinator", uri, token, trace=dict(trace, SERIAL_CAPACITY_POOL="disabled"))
+    print("Serial Saga startup PASS: required intent uniqueness, migrated and core-only coordinators")
+
+
 def verify_restore_seals(sql):
     sql("""
         DO $$
@@ -4085,6 +4108,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("--native-tests", type=Path)
+    parser.add_argument("--startup-only", action="store_true")
     parser.add_argument("--drain-evidence-only", action="store_true")
     parser.add_argument("--terminal-wait-only", action="store_true")
     parser.add_argument("--next-hop-only", action="store_true")
@@ -4096,6 +4120,9 @@ if __name__ == "__main__":
     parser.add_argument("--recovery-proof-only", action="store_true")
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
+    if args.startup_only:
+        verify_startup(binary)
+        raise SystemExit(0)
     if args.recovery_proof_only:
         for order in ("recovery-first", "callback-first"):
             run(binary, recovery_race=order)
@@ -4133,6 +4160,7 @@ if __name__ == "__main__":
                       "exhausted-evidence", "exhausted-freeze-first"):
             run(binary, migrate=True, late_drain=order)
         raise SystemExit(0)
+    verify_startup(binary)
     run(binary)
     run(binary, pool_race=True)
     run(binary, enlisted_start=True)

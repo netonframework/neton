@@ -160,7 +160,31 @@ fun main(args: Array<String>) {
     require(role in setOf("sender", "receiver", "coordinator", "stock", "payment", "projection", "payload", "migration", "control", "outbox"))
     val auth = "Bearer " + env("TOKEN").also { require(it.length >= 32) }
     val db = SqlxDatabase.initialize(DatabaseConfig(DatabaseDriver.POSTGRESQL, env("DB")))
-    runBlocking { db.verifyPostgresDurability() }
+    runBlocking {
+        val features = buildList {
+            when (role) {
+                "outbox" -> {
+                    if (getEnv("DC03_COST_BASELINE") != "1") {
+                        add(DurableStorageFeature.OUTBOX)
+                        if (getEnv("DC03_OUTBOX_FANOUT") == "1") add(DurableStorageFeature.FAN_OUT)
+                    } else check(getEnv("DC03_POOL_SAMPLE") == "1")
+                }
+                "receiver" -> {
+                    if (getEnv("DC03_ASYNC_INBOX") == "1" || getEnv("DC03_CALLBACK_COMMAND") == "1" ||
+                        getEnv("DC03_QUERY_COMMAND") == "1") add(DurableStorageFeature.ASYNC_INBOX)
+                    else add(DurableStorageFeature.INBOX)
+                    if (getEnv("DC03_ASYNC_RESULT_URL") != null) add(DurableStorageFeature.RESULT)
+                }
+                "migration" -> add(DurableStorageFeature.MIGRATION)
+                "payload" -> add(DurableStorageFeature.PAYLOAD)
+                "control" -> if (getEnv("DC03_RESULT_POOL_TARGET_DB") == null) {
+                    add(DurableStorageFeature.TIMERS)
+                    add(DurableStorageFeature.MANAGEMENT)
+                }
+            }
+        }
+        if (features.isEmpty()) db.verifyPostgresDurability() else db.verifyDurableStorage(*features.toTypedArray())
+    }
     if (getEnv("DC03_TRACE_SERIAL_SAGA") == "1") {
         try { serialSagaFixture(args, role, env("PORT").toInt(), auth, db) }
         finally { runBlocking { SqlxDatabase.close() } }

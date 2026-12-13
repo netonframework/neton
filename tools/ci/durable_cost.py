@@ -312,7 +312,7 @@ def profile_run(binary, profile, count=128, concurrency=16, *, shared=False):
             sql("CREATE TABLE outbox_fixture_business (submission_key text PRIMARY KEY);")
             expect(sql("SELECT to_regclass('public.nd_outbox_writer') IS NULL;"), "t")
         auth = secrets.token_hex(32)
-        with patch.dict(os.environ, DC03_POOL_SAMPLE="1"):
+        with patch.dict(os.environ, DC03_POOL_SAMPLE="1", DC03_COST_BASELINE="0" if installed else "1"):
             server, port = start(stack, binary, "outbox", uri, auth)
         deadline = int(sql("SELECT extract(epoch FROM clock_timestamp())::bigint + 600;"))
         operation = None

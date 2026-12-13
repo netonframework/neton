@@ -9,6 +9,7 @@ import socket
 import socketserver
 import threading
 import time
+from unittest.mock import patch
 
 from durable_dc03 import ROOT, database, expect, request, start
 
@@ -105,7 +106,9 @@ def observe(binary, *, installed=True, shared=False):
         address = "@127.0.0.1:" + os.environ["PGPORT"] + "/"
         expect(uri.count(address), 1)
         auth = secrets.token_hex(32)
-        _, port = start(stack, binary, "outbox", uri.replace(address, f"@127.0.0.1:{counter.server_address[1]}/"), auth)
+        proxy_uri = uri.replace(address, f"@127.0.0.1:{counter.server_address[1]}/")
+        with patch.dict(os.environ, DC03_COST_BASELINE="0" if installed else "1", DC03_POOL_SAMPLE="1"):
+            _, port = start(stack, binary, "outbox", proxy_uri, auth)
         deadline = int(time.time()) + 600
         receipts = {}
         receipt_lock = threading.Lock()

@@ -66,6 +66,7 @@ import neton.saga.SerialSagaPendingCapacityPaused
 import neton.saga.SerialSagaRecoveryCommand
 import neton.saga.SerialSagaRuntime
 import neton.saga.transaction
+import neton.saga.verifySerialSagaStartup
 import neton.saga.SerialSagaStep
 import neton.saga.SerialSagaWriterFenced
 import neton.saga.SerialSagaMaintenanceBusy
@@ -111,9 +112,6 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
         SerialSagaStep("capture", action("payment", "capture"), action("payment", "refund")),
         SerialSagaStep("ship", action("stock", "reject-shipment"), null),
     )
-    val client = if (role == "coordinator") HttpClient.create {
-        getEnv("DC03_TRACE_SERIAL_HTTP_TIMEOUT_MS")?.toLong()?.let { requestMillis = it }
-    } else null
     val scope = SagaStartScope("serial-fixture", "local", "checkout")
     val endpoint = getEnv("DC03_TRACE_MIGRATION_ENDPOINT")?.let { json.decodeFromString<SerialSagaMigrationEndpoint>(it) }
     val epoch = endpoint?.epoch ?: 0L
@@ -122,6 +120,12 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
         "disabled" -> null
         else -> SerialSagaCapacity(pool ?: "serial-fixture", limits, limits)
     }
+    val client = if (role == "coordinator") {
+        runBlocking { db.verifySerialSagaStartup(capacity) }
+        HttpClient.create {
+            getEnv("DC03_TRACE_SERIAL_HTTP_TIMEOUT_MS")?.toLong()?.let { requestMillis = it }
+        }
+    } else null
     val businessTables = if (getEnv("DC03_TRACE_SERIAL_BUSINESS") == "1") listOf("fixture_start_effect") else emptyList()
     val saga = client?.let {
         val versions = getEnv("DC03_TRACE_SERIAL_VERSIONS") ?: "1"
