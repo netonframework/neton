@@ -213,12 +213,17 @@ class AsyncInbox private constructor(private val db: DbContext, private val scop
             ) UPDATE nd_async_inbox i SET owner_token=gen_random_uuid(),
                 owner_until=clock_timestamp()+CAST(:lease AS bigint)*interval '1 millisecond'
             FROM candidate c WHERE i.receipt_id=c.receipt_id
-            RETURNING i.receipt_id::text AS rid,i.owner_token::text AS token
+            RETURNING i.receipt_id::text AS rid,i.owner_token::text AS token,
+                      extract(epoch FROM i.owner_until)::text AS cutoff
             """.trimIndent(), scope.params() + ("lease" to leaseMillis)).singleOrNull()
         } ?: return false
         val key = mapOf("rid" to claim.string("rid"), "token" to claim.string("token"))
         val owns = "receipt_id=CAST(:rid AS uuid) AND owner_token=CAST(:token AS uuid) AND result IS NULL AND rejection IS NULL"
         val live = "$owns AND owner_until>clock_timestamp()"
+        // UPDATE clears owner_until. Its triggers may have waited past the original claim.
+        suspend fun DbContext.verifyDecision(updated: Long) {
+            if (updated != 1L || !withinOriginalLease(claim.string("cutoff"))) throw DecisionClaimExpired()
+        }
         return try {
             db.inboxTransaction(scope, InboxProfile.ASYNC) {
                 if (fetchAll("SELECT 1 FROM nd_async_inbox WHERE $owns FOR NO KEY UPDATE", key).isEmpty()) return@inboxTransaction false
@@ -237,7 +242,7 @@ class AsyncInbox private constructor(private val db: DbContext, private val scop
                     AsyncInboxReceipt(identity, claim.string("rid"), AsyncInboxState.SUCCEEDED, result), terminalSink)
                 val updated = execute("UPDATE nd_async_inbox SET result=:result,owner_token=NULL,owner_until=NULL WHERE $live",
                     key + ("result" to result))
-                if (updated != 1L) throw DecisionClaimExpired()
+                verifyDecision(updated)
                 true
             }
         } catch (_: DecisionClaimExpired) {
@@ -254,7 +259,7 @@ class AsyncInbox private constructor(private val db: DbContext, private val scop
                 }
                 val updated = execute("UPDATE nd_async_inbox SET rejection=:code,owner_token=NULL,owner_until=NULL WHERE $live",
                     key + ("code" to failed.rejection.code))
-                if (updated != 1L) throw DecisionClaimExpired()
+                verifyDecision(updated)
                 true
             } } catch (_: DecisionClaimExpired) { false }
         }

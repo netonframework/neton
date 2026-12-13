@@ -144,48 +144,43 @@ class DurableTimers internal constructor(
     /** Commit a bounded local effect, FIRED history and the next generation together. Never performs a retry. */
     suspend fun fireAndSchedule(claim: TimerClaim, dueMs: Long, effect: suspend DbContext.() -> Unit): TimerOwner? {
         require(dueMs >= 0 && claim.owner.generation in 0..<Long.MAX_VALUE)
-        return try {
-            owned(claim) {
-                effect()
-                val next = advanceOwner(claim.owner)
-                insertTimer(next, dueMs)
-                // Insertion may wait. Recheck the original token and lease as the last write.
-                if (!finish(claim, "FIRED")) throw TimerClaimExpired()
-                next
-            }
-        } catch (_: TimerClaimExpired) {
-            null
+        return owned(claim) {
+            effect()
+            val next = advanceOwner(claim.owner)
+            insertTimer(next, dueMs)
+            if (!finish(claim, "FIRED")) throw TimerClaimExpired()
+            next
         }
     }
 
     /** Acquire the application's checkpoint fence before locking the timer owner. No external I/O. */
     suspend fun fireWhen(claim: TimerClaim, before: suspend DbContext.() -> Boolean,
-        effect: suspend DbContext.() -> Unit): Boolean = try {
+        effect: suspend DbContext.() -> Unit): Boolean =
         owned(claim, before) {
             effect()
             if (!finish(claim, "FIRED")) throw TimerClaimExpired()
             true
         } == true
-    } catch (_: TimerClaimExpired) {
-        false
-    }
 
     private suspend fun <T> owned(claim: TimerClaim, before: suspend DbContext.() -> Boolean = { true },
-        work: suspend DbContext.() -> T): T? {
+        work: suspend DbContext.() -> T): T? = try {
         check(!db.inTransaction())
         validate(claim.owner.slot)
-        return db.transaction {
+        db.transaction {
             if (!admitted() || !before()) return@transaction null
             if (owner(claim.owner.slot) != claim.owner) return@transaction null
             val id = identity(claim.owner)
             if (fetchAll("SELECT 1 FROM nd_timer WHERE $where FOR UPDATE", id).isEmpty()) return@transaction null
-            val valid = fetchAll("""
-                SELECT 1 FROM nd_timer WHERE $where AND $liveClaim
+            val original = fetchAll("""
+                SELECT extract(epoch FROM lease_until)::text AS cutoff FROM nd_timer WHERE $where AND $liveClaim
                   AND due_ms<=floor(extract(epoch FROM clock_timestamp())*1000)
-            """.trimIndent(), claimArgs(claim))
-            if (valid.isEmpty()) return@transaction null
-            work()
+            """.trimIndent(), claimArgs(claim)).singleOrNull() ?: return@transaction null
+            val result = work()
+            if (!withinOriginalLease(original.string("cutoff"))) throw TimerClaimExpired()
+            result
         }
+    } catch (_: TimerClaimExpired) {
+        null
     }
 
     internal suspend fun lookup(timer: TimerOwner): TimerStatus? = db.transaction {

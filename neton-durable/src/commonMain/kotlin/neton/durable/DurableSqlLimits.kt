@@ -2,6 +2,11 @@ package neton.durable
 
 import neton.database.api.DbContext
 
+/** A fresh statement after settlement triggers, using the original lease (epoch seconds, no rounding). */
+internal suspend fun DbContext.withinOriginalLease(cutoff: String): Boolean =
+    fetchAll("SELECT 1 WHERE extract(epoch FROM clock_timestamp()) < CAST(:cutoff AS numeric)",
+        mapOf("cutoff" to cutoff)).isNotEmpty()
+
 @neton.core.annotations.InternalNetonApi
 suspend fun DbContext.limitDurableMaintenanceWaits(lockMillis: Int, statementMillis: Int) =
     limitDurableWaits(lockMillis, statementMillis)

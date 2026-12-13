@@ -578,6 +578,36 @@ def prepared_timer(binary):
         expect(state(), f"14|{retired['incarnation']}|1|2")
         expect(sql("SELECT state,token,version FROM nd_timer WHERE incarnation=:'id';",
                    id=retired["incarnation"]), f"LEASED|{claim['token']}|{claim['version']}")
+        sql("""
+            CREATE SEQUENCE crossed_timer_cutoff;
+            CREATE FUNCTION delay_timer_settlement() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                PERFORM pg_sleep_until(OLD.lease_until + interval '10 milliseconds');
+                PERFORM nextval('crossed_timer_cutoff');
+                RETURN NEW;
+            END $$;
+            CREATE TRIGGER delay_timer_settlement AFTER UPDATE ON nd_timer FOR EACH ROW
+                WHEN (OLD.state='LEASED' AND OLD.lease_until>clock_timestamp() AND NEW.version<>OLD.version)
+                EXECUTE FUNCTION delay_timer_settlement();
+        """)
+        for index, action in enumerate(("renew", "abandon", "fire", "cycle"), 1):
+            sql("UPDATE nd_timer SET lease_until=clock_timestamp()+interval '1 second' WHERE token=:'token';",
+                token=claim["token"])
+            expect(call(action, claim), (409, b"FENCED"))
+            expect(sql("SELECT last_value,is_called FROM crossed_timer_cutoff;"), f"{index}|t")
+            expect(sql("SELECT state,token,version,lease_until<=clock_timestamp() FROM nd_timer WHERE incarnation=:'id';",
+                       id=retired["incarnation"]), f"LEASED|{claim['token']}|{claim['version']}|t")
+            expect(state(), f"14|{retired['incarnation']}|1|2")
+            expect(sql("SELECT count(*) FROM fixture_timer_effect;"), "0")
+            status, raw = call("claim", "")
+            expect(status, 200)
+            successor = json.loads(raw)
+            expect(successor["owner"], current)
+            assert successor["token"] != claim["token"]
+            expect(call(action, claim), (409, b"FENCED"))
+            claim = successor
+        sql("DROP TRIGGER delay_timer_settlement ON nd_timer;")
+        print("DC-32 timer lease PASS: late renewal, release, fire and cycle all rolled back")
         status, raw = call("cycle", claim)
         expect(status, 200)
         expect(json.loads(raw), dict(current, generation=2))

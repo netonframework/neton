@@ -294,6 +294,79 @@ def worker_recovers_in_place(binary):
         print("DC-14 Inbox PASS: same worker recovered from transaction failure; canonical effect committed once")
 
 
+def decision_deadline(binary):
+    for amount in (7, 13):
+        with ExitStack() as stack:
+            uri, sql = stack.enter_context(database("receiver"))
+            sql("""
+                CREATE TABLE receipt_gate(id integer PRIMARY KEY);
+                INSERT INTO receipt_gate VALUES (1);
+                CREATE TABLE fixture_result_intent(receipt_id uuid PRIMARY KEY,receipt jsonb NOT NULL);
+                CREATE SEQUENCE crossed;
+                CREATE FUNCTION hold_decision() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    IF NEW.owner_token IS NOT NULL THEN
+                        IF OLD.owner_token IS NOT NULL THEN RETURN NULL; END IF;
+                        NEW.owner_until := clock_timestamp() + interval '1 second';
+                    ELSIF OLD.owner_token IS NOT NULL THEN
+                        PERFORM pg_sleep_until(OLD.owner_until + interval '10 milliseconds');
+                        PERFORM nextval('crossed');
+                    END IF;
+                    RETURN NEW;
+                END $$;
+                CREATE TRIGGER hold_decision BEFORE UPDATE ON nd_async_inbox
+                    FOR EACH ROW EXECUTE FUNCTION hold_decision();
+            """)
+            token = secrets.token_hex(32)
+            identity = dict(protocolVersion=1, namespace="dc03", tenant="local", source="orders", target="ledger",
+                            messageId="decision-timeout", invocationId="credit-timeout",
+                            requestDigest=hashlib.sha256(f"credit:v1:{amount}".encode()).hexdigest())
+            wire = json.dumps(dict(identity=identity, amount=amount,
+                                   expiresAt=int(sql("SELECT extract(epoch FROM clock_timestamp())::bigint+120;"))))
+
+            def boot():
+                return start(stack, binary, "receiver", uri, token, async_inbox=True,
+                             async_reject=True, async_terminal_intent=True)
+
+            worker, port = boot()
+            status, pending = request(port, "/async/accept", wire, token)
+            expect(status, 202)
+            receipt = json.loads(pending)["receiptId"]
+            end = time.monotonic() + 10
+            # A sequence survives rollback; the row lock waits for the original decision to finish.
+            while sql("SELECT is_called FROM crossed;") != "t":
+                assert time.monotonic() < end, "terminal update never crossed the lease"
+                time.sleep(.025)
+            expect(sql("SELECT receipt_id,owner_until<=clock_timestamp(),result IS NULL,rejection IS NULL "
+                       "FROM nd_async_inbox FOR UPDATE;"), f"{receipt}|t|t|t")
+            expect(request(port, "/async/result", wire, token), (202, pending))
+            expect(sql("SELECT balance,applies FROM ledger;"), "0|0")
+            expect(sql("SELECT count(*) FROM fixture_result_intent;"), "0")
+            stop(worker)
+            sql("DROP TRIGGER hold_decision ON nd_async_inbox;")
+            _, port = boot()
+            end = time.monotonic() + 10
+            while True:
+                status, body = request(port, "/async/result", wire, token)
+                if status == 200:
+                    break
+                expect((status, body), (202, pending))
+                assert time.monotonic() < end, "successor did not settle the original receipt"
+                time.sleep(.025)
+            terminal = json.loads(body)
+            expect(terminal["receiptId"], receipt)
+            expect(terminal["state"], "FAILED" if amount == 13 else "SUCCEEDED")
+            if amount == 13:
+                expect(terminal["rejection"], "CREDIT_POLICY")
+            else:
+                expect(terminal["result"], "credited:7")
+            expect(request(port, "/async/accept", wire, token), (200, body))
+            expect(sql("SELECT balance,applies FROM ledger;"), "0|0" if amount == 13 else "7|1")
+            expect(sql("SELECT receipt_id FROM fixture_result_intent;"), receipt)
+            expect(json.loads(sql("SELECT receipt FROM fixture_result_intent;")), terminal)
+            print("DC-14/DC-26 Inbox decision lease PASS:", terminal["state"], "one original receipt")
+
+
 def fan_out_targets(binary):
     with ExitStack() as stack:
         uri, sql = stack.enter_context(database("receiver"))
@@ -381,6 +454,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
     worker_recovers_in_place(binary)
+    decision_deadline(binary)
     fan_out_targets(binary)
     run(binary)
     for async_profile in (False, True):
