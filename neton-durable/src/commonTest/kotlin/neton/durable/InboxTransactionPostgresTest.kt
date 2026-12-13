@@ -94,6 +94,111 @@ class InboxTransactionPostgresTest {
         assertEquals(receipt, inbox.receive(id, deadline) { error("replayed effect") })
         assertEquals(before + 1, observer.applies())
         println("NETON_INBOX_POSTGRES_COMMITTED_EXECUTED")
+        preparedCommitted(db, observer, deadline)
+    }
+
+    private suspend fun preparedCommitted(db: DbContext, observer: DbContext, deadline: Long) {
+        val delivery = CommittedDelivery(db)
+        val read = CommittedDelivery(observer)
+        val id = identity("original").copy(namespace = "prepared-sync")
+        val alias = id.copy(messageId = "alias")
+        val deferred = id.copy(messageId = "defer-sync")
+        val scope = InboxScope(id.namespace, id.tenant, id.source, id.target)
+        val before = observer.applies()
+        val credit: suspend DbContext.() -> Unit = { execute("UPDATE ledger SET applies=applies+1 WHERE id=1") }
+        db.transaction {
+            assertFailsWith<IllegalStateException> { transaction(delivery, scope) { fail("late preparation") } }
+        }
+        assertFailsWith<IllegalStateException> { observer.transaction(delivery, scope) { fail("foreign db") } }
+        var escaped: EnlistedCommittedDelivery? = null
+        assertFailsWith<Rollback> {
+            db.transaction(delivery, scope) { staged ->
+                escaped = staged
+                val owner = currentCoroutineContext()[Job]
+                transaction(delivery, scope) { nested ->
+                    assertSame(staged, nested)
+                    assertSame(owner, currentCoroutineContext()[Job])
+                    nested.apply(id, deadline, credit)
+                }
+                assertFailsWith<IllegalStateException> { delivery.receive(id, deadline, credit) }
+                assertFailsWith<IllegalStateException> { delivery.lookup(id, deadline) }
+                assertFailsWith<IllegalStateException> { transaction(CommittedDelivery(db), scope) { fail("writer") } }
+                assertFailsWith<IllegalStateException> { transaction(delivery, scope.copy(target = "other")) { fail("scope") } }
+                assertFailsWith<IllegalStateException> { transaction(AsyncInbox(db, scope)) { fail("profile") } }
+                assertFailsWith<IllegalStateException> { staged.apply(id.copy(target = "other"), deadline, credit) }
+                coroutineScope {
+                    async { assertFailsWith<IllegalStateException> { staged.apply(alias, deadline, credit) } }.await()
+                }
+                throw Rollback()
+            }
+        }
+        assertNull(read.lookup(id, deadline))
+        assertEquals(before, observer.applies())
+        val stale = checkNotNull(escaped)
+        assertFailsWith<IllegalStateException> { stale.apply(id, deadline, credit) }
+        assertFailsWith<Rollback> {
+            db.transaction(delivery, scope) {
+                assertFailsWith<Rollback> {
+                    transaction(delivery, scope) { nested ->
+                        nested.apply(id, deadline, credit)
+                        throw Rollback()
+                    }
+                }
+                credit()
+            }
+        }
+        assertFailsWith<DeliveryConflict> {
+            db.transaction(delivery, scope) { staged ->
+                staged.apply(id, deadline, credit)
+                assertFailsWith<DeliveryConflict> {
+                    staged.apply(id.copy(requestDigest = "b".repeat(64)), deadline, credit)
+                }
+            }
+        }
+        assertNull(read.lookup(id, deadline))
+        assertEquals(before, observer.applies())
+        assertFailsWith<InboxUnavailable> { delivery.receive(deferred, deadline, credit) }
+        assertFailsWith<InboxUnavailable> {
+            db.transaction(delivery, scope) { staged ->
+                staged.apply(id, deadline, credit)
+                transaction(delivery, scope) {
+                    delivery.applyInTransaction(deferred, deadline) { fail("alias replayed") }
+                }
+                credit()
+            }
+        }
+        assertNull(read.lookup(deferred, deadline))
+        assertNull(read.lookup(id, deadline))
+        assertEquals(before, observer.applies())
+        assertFailsWith<InboxUnavailable> {
+            db.transaction(delivery, scope) {
+                transaction(delivery, scope) { nested -> nested.apply(id, deadline, credit) }
+                assertEquals(1L, execute("DELETE FROM nd_dc03_inbox WHERE $inboxWhere AND message_id=:msg",
+                    scope.params() + ("msg" to id.messageId)))
+            }
+        }
+        assertNull(read.lookup(id, deadline))
+        assertEquals(before, observer.applies())
+        db.transaction(delivery, scope) { staged ->
+            assertFailsWith<IllegalStateException> { stale.apply(id, deadline, credit) }
+            staged.apply(id, deadline, credit)
+            staged.apply(alias, deadline) { fail("alias replayed") }
+        }
+        val original = checkNotNull(read.lookup(id, deadline))
+        val replay = checkNotNull(read.lookup(alias, deadline))
+        assertTrue(original.receiptId != replay.receiptId)
+        assertFailsWith<InboxUnavailable> {
+            db.transaction(delivery, scope) { staged ->
+                staged.apply(alias, deadline) { fail("duplicate replayed") }
+                credit()
+                assertEquals(1L, execute("UPDATE nd_dc03_inbox SET receipt_id=gen_random_uuid() " +
+                    "WHERE $inboxWhere AND message_id=:msg", scope.params() + ("msg" to id.messageId)))
+            }
+        }
+        assertEquals(original, read.lookup(id, deadline))
+        assertEquals(replay, read.lookup(alias, deadline))
+        assertEquals(before + 1, observer.applies())
+        println("NETON_INBOX_POSTGRES_PREPARED_COMMITTED_EXECUTED")
     }
 
     @Test

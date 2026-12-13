@@ -5,6 +5,7 @@ import json
 import os
 import secrets
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -21,7 +22,6 @@ from durable_dc03 import install_target_timeout_checks
 from durable_outbox_copy import wait_for
 from saga_recovery_capacity import process_log, process_log_path
 from saga_forward_cutover import kill, unread_post
-from saga_recovery_capacity import process_log
 
 
 def install(sql, typed_commands=False):
@@ -2218,11 +2218,37 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 DROP TRIGGER substitute_proof ON ns_serial_saga_recovery_evidence;
                 DROP FUNCTION substitute_proof();
             """)
+            # A valid receipt and refund proof cannot vouch for a rewritten successor.
+            coordinator("""
+                CREATE SEQUENCE recovery_drift_seen;
+                CREATE FUNCTION recovery_drift() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    UPDATE ns_serial_saga_intent SET operation='wrong-release' WHERE operation='release';
+                    IF FOUND THEN PERFORM nextval('recovery_drift_seen'); END IF;
+                    RETURN NEW;
+                END $$;
+                CREATE CONSTRAINT TRIGGER recovery_drift AFTER INSERT ON nd_management_audit
+                DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION recovery_drift();
+            """)
+            try:
+                expect(call("recover", wire, operator), (409, b"FENCED"))
+                expect(coordinator("SELECT is_called FROM recovery_drift_seen;"), "t")
+            finally:
+                coordinator("DROP TRIGGER recovery_drift ON nd_management_audit; DROP FUNCTION recovery_drift();")
+            expect(call("recover-status", wire, operator), (404, b"UNKNOWN"))
+            expect(coordinator("""
+                SELECT revision,state,(SELECT count(*) FROM ns_serial_saga_recovery_evidence),
+                    (SELECT count(*) FROM ns_serial_saga_intent WHERE operation='release'),
+                    (SELECT count(*) FROM ns_serial_saga_pending_capacity),
+                    (SELECT result_json IS NULL FROM ns_serial_saga_intent WHERE operation='refund')
+                FROM ns_serial_saga;
+            """), f"{revision}|NEEDS_ATTENTION|0|0|0|t")
             peer, peer_port = boot()
+            callback_peer, callback_port = boot()
             racing_archive = json.dumps(dict(sagaId=saga, commandId="archive-during-recovery", expectedRevision=revision))
             # Recovery holds the checkpoint while its evidence INSERT waits. The peer must
             # decide against the post-recovery revision, without erasing the pending release.
-            with ExitStack() as lost_reply, ThreadPoolExecutor(1) as pool:
+            with ExitStack() as lost_reply, ThreadPoolExecutor(2) as pool:
                 with _hold_fixture_lock(coordinator, """
                     LOCK TABLE ns_serial_saga_recovery_evidence IN EXCLUSIVE MODE; SELECT pg_backend_pid();
                 """.strip(), "recovery before archive") as waiting:
@@ -2230,6 +2256,9 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                     waiting(1)
                     race = pool.submit(request, peer_port, "/serial/archive", racing_archive, operator)
                     waiting(2)
+                    callback = pool.submit(request, callback_port, "/serial/result", json.dumps(evidence["refund"]), token)
+                    waiting(3)
+                expect(callback.result(timeout=6), (200, b"DUPLICATE"))
                 refused = race.result(timeout=6)
                 expect(refused[0], 200)
                 expect(json.loads(refused[1])["decision"], "CONFLICT")
@@ -2240,6 +2269,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                     assert time.monotonic() < deadline, "evidence recovery did not commit"
                     time.sleep(.025)
                 kill(proc)
+            stop(callback_peer)
             stop(peer)
             proc, port = boot()
             expect(call("archive-status", racing_archive, operator), refused)
@@ -2490,9 +2520,20 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 expect(coordinator("SELECT count(*) FROM nd_management_command WHERE command_id='archive-first';"), "0")
                 expect(call("archive-status", archive_wire, operator), (404, b"UNKNOWN"))
 
-            # A start-key change preserves the input digest. Only the pre-wait
-            # identity can distinguish it from the original binding.
             with ThreadPoolExecutor(1) as pool:
+                coordinator("CREATE TABLE saved_capture AS SELECT * FROM ns_serial_saga_intent WHERE operation='capture';")
+                with _hold_fixture_lock(coordinator, """
+                    DELETE FROM ns_serial_saga_intent WHERE operation='capture' RETURNING pg_backend_pid();
+                """.strip(), "archive lost payload", commit_on_release=True) as waiting:
+                    race = pool.submit(call, "archive", archive_wire, operator)
+                    waiting(1)
+                expect(race.result(timeout=6), (409, b"FENCED"))
+                expect(coordinator("SELECT count(*) FROM ns_serial_saga_intent WHERE operation='capture';"), "0")
+                coordinator("INSERT INTO ns_serial_saga_intent SELECT * FROM saved_capture; DROP TABLE saved_capture;")
+                check_archive_rollback()
+
+                # A start-key change preserves the input digest. Only the pre-wait
+                # identity can distinguish it from the original binding.
                 with _hold_fixture_lock(coordinator, """
                     UPDATE ns_saga_start SET start_key='rebound' RETURNING pg_backend_pid();
                 """.strip(), "archive start identity", commit_on_release=True) as waiting:
@@ -2570,6 +2611,39 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                original_digests)
         expect(call("archive", archive_wire, operator), (200, archived_receipt))
         if manual:
+            expect(coordinator(identity_sql), original_identity)
+            refund = evidence["refund"]
+            late = json.dumps(dict(refund, result=dict(refund["result"], succeeded=False)))
+            refund_sql = """
+                SELECT conflicting_result_seen,succeeded,attempt,result_json,xmin::text
+                FROM ns_serial_saga_intent WHERE operation='refund';
+            """
+            prior_refund = coordinator(refund_sql)
+            expect(prior_refund.split("|")[:2], ["f", "t"])
+            coordinator("""
+                CREATE SEQUENCE late_drift_seen;
+                CREATE FUNCTION late_drift() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    DELETE FROM ns_serial_saga_recovery_evidence;
+                    IF FOUND THEN PERFORM nextval('late_drift_seen'); END IF;
+                    RETURN NEW;
+                END $$;
+                CREATE CONSTRAINT TRIGGER late_drift AFTER UPDATE OF conflicting_result_seen ON ns_serial_saga_intent
+                DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION late_drift();
+            """)
+            try:
+                expect(call("result", late), (409, b"FENCED"))
+                expect(coordinator("SELECT is_called FROM late_drift_seen;"), "t")
+            finally:
+                coordinator("DROP TRIGGER late_drift ON ns_serial_saga_intent; DROP FUNCTION late_drift();")
+            expect(coordinator(refund_sql), prior_refund)
+            expect(coordinator(identity_sql), original_identity)
+            expect(call("result", late), (409, b"CONFLICT"))
+            marked = coordinator(refund_sql)
+            expect(marked.rsplit("|", 1)[0], "t" + prior_refund[1:].rsplit("|", 1)[0])
+            expect(call("result", late), (409, b"CONFLICT"))
+            expect(call("result", json.dumps(refund)), (200, b"DUPLICATE"))
+            expect(coordinator(refund_sql), marked)
             expect(coordinator(identity_sql), original_identity)
             repeat = json.dumps(dict(archived, commandId="already-archived", expectedRevision=revision + 1))
             expect(json.loads(call("archive", repeat, operator)[1])["decision"], "CONFLICT")
@@ -2819,6 +2893,10 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 expect(call("management-audit", lookup, operator), (200, f"{identity}|{command_id}|APPLIED".encode()))
                 expect(call("management-audit", by_key, operator), (200, f"{identity}|{command_id}|APPLIED".encode()))
             expect(target("SELECT receipt_id,evidence_id FROM ns_serial_saga_recovery_evidence;"), f"{receipt}|proof-01")
+            expect(target(refund_sql).rsplit("|", 1)[0], marked.rsplit("|", 1)[0])
+            expect(call("result", late), (409, b"CONFLICT"))
+            expect(call("result", json.dumps(refund)), (200, b"DUPLICATE"))
+            print("DC-28/DC-31/DC-39 archived refund PASS: lost intent and deferred drift fenced; original result retained")
             if dynamic_commands:
                 expect(target(kinds), coordinator(kinds))
             for store in (target, coordinator):

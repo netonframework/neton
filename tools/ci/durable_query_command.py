@@ -187,9 +187,9 @@ def verify_intent(binary):
         second = dict(first, identity=dict(identity, target="other", messageId="command-b"))
         commands = [first, second]
 
-        def enqueue(port, commands=commands, roll_back=False, local_effect=True, prepared=False):
+        def enqueue(port, commands=commands, roll_back=False, local_effect=True, prepared=False, mutate=False):
             body = json.dumps(dict(key="original", commands=commands, retentionUntil=deadline + 600,
-                                   localEffect=local_effect, rollBack=roll_back, prepared=prepared))
+                                   localEffect=local_effect, rollBack=roll_back, prepared=prepared, lateMutation=mutate))
             return request(port, "/outbox/query-commands", body, token)
 
         sql("""
@@ -212,14 +212,16 @@ def verify_intent(binary):
                 IF NOT FOUND THEN RAISE EXCEPTION 'missing second target'; END IF;
                 RETURN NEW;
             END $$;
-            CREATE TRIGGER drift_query AFTER INSERT ON fixture_query_effect
-                FOR EACH ROW EXECUTE FUNCTION drift_query();
         """)
-        for prepared in (False, True):
-            expect(enqueue(port, prepared=prepared), (503, b"ADMISSION_REJECTED"))
-            for table in ("fixture_query_effect", "nd_submission", "nd_result_plan", "nd_result_target"):
-                expect(sql(f"SELECT count(*) FROM {table};"), "0")
-        sql("DROP TRIGGER drift_query ON fixture_query_effect; DROP FUNCTION drift_query();")
+        for kind, timing in (("", ""), ("CONSTRAINT", "DEFERRABLE INITIALLY DEFERRED")):
+            sql(f"""CREATE {kind} TRIGGER drift_query AFTER INSERT ON fixture_query_effect {timing}
+                    FOR EACH ROW EXECUTE FUNCTION drift_query();""")
+            for prepared in (False, True):
+                expect(enqueue(port, prepared=prepared), (503, b"ADMISSION_REJECTED"))
+                for table in ("fixture_query_effect", "nd_submission", "nd_result_plan", "nd_result_target"):
+                    expect(sql(f"SELECT count(*) FROM {table};"), "0")
+            sql("DROP TRIGGER drift_query ON fixture_query_effect;")
+        sql("DROP FUNCTION drift_query();")
         expect(enqueue(port, roll_back=True, prepared=True), (409, b"ROLLED_BACK"))
         for table in ("fixture_query_effect", "nd_submission", "nd_result_plan", "nd_result_target"):
             expect(sql(f"SELECT count(*) FROM {table};"), "0")
@@ -232,6 +234,9 @@ def verify_intent(binary):
         process.wait(timeout=5)
         _, port = boot()
         expect(enqueue(port, list(reversed(commands))), (200, original))
+        expect(enqueue(port, prepared=True, mutate=True), (503, b"ADMISSION_REJECTED"))
+        expect(enqueue(port, prepared=True), (200, original))
+        expect(json.loads(sql("SELECT json_agg(query_wire::json ORDER BY target_id) FROM nd_result_target;")), commands)
         expect(enqueue(port, [dict(first, payload="8"), second])[0], 409)
         expect(enqueue(port, local_effect=False)[0], 409)
         expect(sql("SELECT operation_id::text FROM fixture_query_effect;"), original.decode())

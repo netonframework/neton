@@ -336,14 +336,16 @@ def run(binary):
                 IF NOT FOUND THEN RAISE EXCEPTION 'missing callback targets'; END IF;
                 RETURN NEW;
             END $$;
-            CREATE TRIGGER drift_callback AFTER INSERT ON fixture_callback_effect
-                FOR EACH ROW EXECUTE FUNCTION drift_callback();
         """)
-        expect(request(port, prepared, json.dumps(payload), auth), (429, b"REJECTED"))
-        expect(request(port, key_path, lookup, auth), (404, b"NOT_FOUND"))
-        expect(target_sql("SELECT count(*) FROM nd_result_target;"), "6")
-        expect(target_sql("SELECT operation_id FROM fixture_callback_effect;"), callback_op.decode())
-        target_sql("DROP TRIGGER drift_callback ON fixture_callback_effect; DROP FUNCTION drift_callback();")
+        for kind, timing in (("", ""), ("CONSTRAINT", "DEFERRABLE INITIALLY DEFERRED")):
+            target_sql(f"""CREATE {kind} TRIGGER drift_callback AFTER INSERT ON fixture_callback_effect {timing}
+                           FOR EACH ROW EXECUTE FUNCTION drift_callback();""")
+            expect(request(port, prepared, json.dumps(payload), auth), (429, b"REJECTED"))
+            expect(request(port, key_path, lookup, auth), (404, b"NOT_FOUND"))
+            expect(target_sql("SELECT count(*) FROM nd_result_target;"), "6")
+            expect(target_sql("SELECT operation_id FROM fixture_callback_effect;"), callback_op.decode())
+            target_sql("DROP TRIGGER drift_callback ON fixture_callback_effect;")
+        target_sql("DROP FUNCTION drift_callback();")
         expect(request(port, prepared, json.dumps(dict(payload, rollBack=True)), auth), (409, b"ROLLED_BACK"))
         expect(request(port, key_path, lookup, auth), (404, b"NOT_FOUND"))
         expect(target_sql("SELECT count(*) FROM nd_result_target;"), "6")

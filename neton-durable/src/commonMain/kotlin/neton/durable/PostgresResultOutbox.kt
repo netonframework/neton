@@ -64,20 +64,30 @@ data class ResultEvidenceCommand(val receiptId: String, val commandId: String, v
 data class ResultEvidenceAudit(val auditId: String, val command: ResultEvidenceCommand, val actor: String,
     val operationId: String, val decidedAtEpochMillis: Long)
 
+private fun validEvidenceKey(receiptId: String, commandId: String, actor: String) =
+    outboxUuid.matches(receiptId) && listOf(actor, commandId).all { it.length in 1..128 && '\u0000' !in it }
+
 private fun validEvidenceFields(command: ResultEvidenceCommand, actor: String) =
-    outboxUuid.matches(command.receiptId) && command.expectedAttempts in 0..8 &&
-        listOf(actor, command.commandId).all { it.length in 1..128 && '\u0000' !in it } &&
+    validEvidenceKey(command.receiptId, command.commandId, actor) && command.expectedAttempts in 0..8 &&
         command.reasonCode.matches(Regex("[A-Z][A-Z0-9_]{0,63}"))
 
-internal suspend fun lookupExactResultDecision(command: ResultEvidenceCommand, actor: String,
+internal suspend fun lookupKeyedResultDecision(receiptId: String, commandId: String, actor: String,
     readAuthorized: suspend () -> AuthorityLookup<ResultEvidenceAudit>): AuthorityLookup<ResultEvidenceAudit> {
-    require(validEvidenceFields(command, actor))
+    require(validEvidenceKey(receiptId, commandId, actor))
     // Match only after the post-read authorization check, including on conflict.
     val result = readAuthorized()
     if (result !is AuthorityLookup.Found) return result
     val audit = result.value
-    if (audit.command.commandId != command.commandId) return AuthorityLookup.NotFound
-    if (audit.actor != actor || audit.command != command) throw CommandIdentityConflict()
+    if (audit.command.commandId != commandId) return AuthorityLookup.NotFound
+    if (audit.actor != actor) throw CommandIdentityConflict()
+    return result
+}
+
+internal suspend fun lookupExactResultDecision(command: ResultEvidenceCommand, actor: String,
+    readKey: suspend () -> AuthorityLookup<ResultEvidenceAudit>): AuthorityLookup<ResultEvidenceAudit> {
+    require(validEvidenceFields(command, actor))
+    val result = readKey()
+    if (result is AuthorityLookup.Found && result.value.command != command) throw CommandIdentityConflict()
     return result
 }
 
@@ -286,10 +296,17 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
         }
     }
 
+    /** Recover a lost reply by target and command ID without reconstructing the original arguments. */
+    suspend fun lookupEvidenceDecision(receiptId: String, commandId: String, actor: String,
+        authorize: suspend () -> Boolean): AuthorityLookup<ResultEvidenceAudit> =
+        lookupKeyedResultDecision(receiptId, commandId, actor) { lookupEvidenceAudit(receiptId, authorize) }
+
     /** Recover a lost reply with the original request and authenticated actor, without contacting the sender. */
     suspend fun lookupEvidenceDecision(command: ResultEvidenceCommand, actor: String,
         authorize: suspend () -> Boolean): AuthorityLookup<ResultEvidenceAudit> =
-        lookupExactResultDecision(command, actor) { lookupEvidenceAudit(command.receiptId, authorize) }
+        lookupExactResultDecision(command, actor) {
+            lookupEvidenceDecision(command.receiptId, command.commandId, actor, authorize)
+        }
 
     internal suspend fun evidenceAuditAt(receiptId: String, proof: MigrationActivationReceipt?): ResultEvidenceAudit? =
         db.transaction {

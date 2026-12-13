@@ -476,6 +476,15 @@ def native(binary):
         sql("""
             INSERT INTO nd_async_result_pool VALUES ('single',1);
             INSERT INTO nd_async_result_pool_member VALUES ('reserved-boundary','local','sender','receiver','single');
+            CREATE FUNCTION fixture_deferred_committed_change() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                UPDATE nd_dc03_inbox SET receipt_id=gen_random_uuid() WHERE receipt_id=NEW.receipt_id;
+                RETURN NULL;
+            END $$;
+            CREATE CONSTRAINT TRIGGER fixture_committed_at_commit AFTER INSERT ON nd_dc03_inbox
+                DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+                WHEN (NEW.namespace='prepared-sync' AND NEW.message_id='defer-sync')
+                EXECUTE FUNCTION fixture_deferred_committed_change();
             CREATE FUNCTION fixture_deferred_inbox_change() RETURNS trigger LANGUAGE plpgsql AS $$
             BEGIN
                 IF NEW.result = 'defer-terminal' THEN
@@ -497,6 +506,7 @@ def native(binary):
         print(result.stdout, end="")
         result.check_returncode()
         for marker in ("NETON_INBOX_POSTGRES_COMMITTED_EXECUTED", "NETON_INBOX_POSTGRES_ASYNC_EXECUTED",
+                       "NETON_INBOX_POSTGRES_PREPARED_COMMITTED_EXECUTED",
                        "NETON_INBOX_POSTGRES_PREPARED_RECOVERY_EXECUTED",
                        "NETON_INBOX_POSTGRES_RESERVATION_EXECUTED", "NETON_INBOX_POSTGRES_EXIT_LEASE_EXECUTED",
                        "[  PASSED  ] 4 tests."):

@@ -37,7 +37,7 @@ import neton.routing.routing
 @Serializable
 private data class PoolFixtureRequest(val plan: ResultPoolMigrationPlan, val version: Long = 0,
     val scope: InboxScope? = null, val receipt: String? = null,
-    val command: ResultEvidenceCommand? = null,
+    val command: ResultEvidenceCommand? = null, val commandId: String? = null,
     val group: String? = null, val members: List<MigrationGroupMember> = emptyList())
 
 @Serializable
@@ -90,7 +90,7 @@ internal fun resultPoolFixture(args: Array<String>, port: Int, auth: String, sou
             get("/ready") { it.response.text("control") }
             val groupOps = if (peers.isNotEmpty()) listOf("group-digest", "open-grouped") else emptyList()
             for (op in listOf("reserve", "freeze", "copy", "retire", "retirement", "retire-plan-only", "open", "activation",
-                "lookup", "audit", "decision") + groupOps) {
+                "lookup", "audit", "decision", "decision-key") + groupOps) {
                 post("/pool/$op") { ctx ->
                     if (ctx.request.headers["Authorization"] != auth) {
                         ctx.response.status = HttpStatus.UNAUTHORIZED
@@ -158,10 +158,13 @@ internal fun resultPoolFixture(args: Array<String>, port: Int, auth: String, sou
                                             from.retirement(plan)
                                         }
                                         val authorize = { ctx.request.headers["Authorization"] == auth }
-                                        if (op != "lookup") when (val row = if (op == "decision")
-                                            lookup.lookupResultDecision(checkNotNull(input.command),
+                                        if (op != "lookup") when (val row = when (op) {
+                                            "decision-key" -> lookup.lookupResultDecision(checkNotNull(input.receipt),
+                                                checkNotNull(input.commandId), "fixture-result-operator", authorize)
+                                            "decision" -> lookup.lookupResultDecision(checkNotNull(input.command),
                                                 "fixture-result-operator", authorize)
-                                        else lookup.lookupResultAudit(checkNotNull(input.receipt), authorize)) {
+                                            else -> lookup.lookupResultAudit(checkNotNull(input.receipt), authorize)
+                                        }) {
                                             is AuthorityLookup.Found -> Json.encodeToString(row.value)
                                             AuthorityLookup.NotFound -> "NOT_FOUND"
                                             AuthorityLookup.Unknown -> "UNKNOWN"

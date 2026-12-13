@@ -39,7 +39,9 @@ class SerialSagaArchive internal constructor(private val db: DbContext, private 
         return DurableCommands(writer, domain)
             .execute(actor, command.commandId, fingerprint, authorize) decide@{
             val saga = fetchAll("""
-                SELECT s.revision,s.state,$identityProof AS identity_proof
+                SELECT s.revision,s.state,$identityProof AS identity_proof,
+                    (SELECT jsonb_object_agg(i.invocation_id,encode(sha256(convert_to(i.payload_json,'UTF8')),'hex'))::text
+                     FROM ns_serial_saga_intent i WHERE i.saga_id=s.saga_id) AS original_payloads
                 FROM ns_serial_saga s JOIN ns_saga_start b USING(saga_id)
                 WHERE s.saga_id=CAST(:id AS uuid) AND b.namespace=:ns AND b.tenant=:tenant AND b.caller_scope=:caller
                 FOR UPDATE OF s
@@ -76,6 +78,12 @@ class SerialSagaArchive internal constructor(private val db: DbContext, private 
                       i.lease_until_ms IS NOT NULL OR (i.result_json IS NULL AND NOT i.abandoned)))
             """.trimIndent(), key + ("millis" to minimumRetentionMillis))
             if (archived != 1L) return@decide CommandDecision.CONFLICT
+            // FOR UPDATE skips rows deleted during the wait. Do not seal a reduced or rebound set.
+            val payloads = fetchAll("""
+                SELECT intent_payload_digests::text AS payloads FROM ns_serial_saga_retention
+                WHERE saga_id=CAST(:id AS uuid)
+            """.trimIndent(), key).single().string("payloads")
+            if (payloads != saga.stringOrNull("original_payloads")) throw SerialSagaWriterFenced()
             pinArchiveIdentity(key, saga.string("identity_proof"))
             if (!authorize()) throw CommandDenied()
             expected = proof ?: throw SerialSagaWriterFenced()

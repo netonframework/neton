@@ -226,10 +226,15 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
             val disposition = applyResult(saga, invocation, result, now())
             // Authenticated ingress on the active writer may leave one bounded
             // diagnostic. A stale worker never enters this path.
-            if (disposition == SagaResultDisposition.CONFLICT) execute("""
-                UPDATE ns_serial_saga_intent SET conflicting_result_seen=true
-                WHERE invocation_id=:inv AND NOT conflicting_result_seen
-            """.trimIndent(), mapOf("inv" to ref.invocationId))
+            if (disposition == SagaResultDisposition.CONFLICT && !invocation.conflictSeen) {
+                val expected = serialDecisionProof(saga.id, mark = ref.invocationId)
+                if (execute("""
+                    UPDATE ns_serial_saga_intent SET conflicting_result_seen=true
+                    WHERE saga_id=CAST(:id AS uuid) AND invocation_id=:inv AND NOT conflicting_result_seen
+                """.trimIndent(), saga.args + ("inv" to ref.invocationId)) != 1L) throw SerialSagaWriterFenced()
+                execute("SET CONSTRAINTS ALL IMMEDIATE")
+                if (serialDecisionProof(saga.id) != expected) throw SerialSagaWriterFenced()
+            }
             disposition
         }
     }
@@ -412,8 +417,12 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
     suspend fun recoverWithEvidence(commandScope: String, command: SerialSagaRecoveryCommand, actor: String,
         authorize: suspend () -> Boolean): CommandReceipt {
         val (scope, fingerprint) = recoveryBinding(commandScope, command, actor, authorize)
+        var expected: String? = null
         val writer = SerialSagaWriterDb(writeDb, this.scope, writerEpoch, scope, SerialCommandKind.RECOVERY, verifyBeforeCommit = {
-            verifyRecoveryReceipt(this@SerialSagaRuntime.scope, checkNotNull(it), fingerprint)
+            val receipt = checkNotNull(it)
+            verifyRecoveryReceipt(this@SerialSagaRuntime.scope, receipt, fingerprint)
+            if (expected != null && serialDecisionProof(command.ref.sagaId, receipt = receipt.receiptId) != expected)
+                throw SerialSagaWriterFenced()
         })
         return DurableCommands(writer, scope)
             .execute(actor, command.commandId, fingerprint, authorize) decide@{
@@ -425,6 +434,7 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
             if (row.intent.ref != command.ref || action(definition(saga), row) == null) return@decide CommandDecision.CONFLICT
             if (applyResult(saga, row, command.result, now()) != SagaResultDisposition.APPLIED)
                 return@decide CommandDecision.CONFLICT
+            expected = serialDecisionProof(saga.id)
             check(execute("""
                 INSERT INTO ns_serial_saga_recovery_evidence(receipt_id,saga_id,invocation_id,expected_revision,evidence_id)
                 SELECT receipt_id,CAST(:saga AS uuid),:invocation,:revision,:evidence FROM nd_management_command
@@ -843,6 +853,7 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
             int("lease_ms"), longOrNull("lease_until_ms"), boolean("abandoned"),
             stringOrNull("result_json")?.let { Json.decodeFromString<SagaStepResult>(it) },
             if (includeDrain) stringOrNull("drain_result")?.let { Json.decodeFromString<SagaStepResult>(it) } else null,
+            boolean("conflicting_result_seen"),
         )
     }
 
@@ -864,7 +875,7 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
 
     private data class Invocation(val intent: SagaStepIntent, val ordinal: Int, val attempt: Int, val limit: Int,
         val due: Long, val retryMillis: Int, val leaseMillis: Int, val leaseUntil: Long?, val abandoned: Boolean,
-        val result: SagaStepResult?, val drainResult: SagaStepResult?) {
+        val result: SagaStepResult?, val drainResult: SagaStepResult?, val conflictSeen: Boolean = false) {
         val args get() = mapOf("inv" to intent.ref.invocationId, "attempt" to attempt)
     }
 

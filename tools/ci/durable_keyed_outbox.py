@@ -109,6 +109,10 @@ def verify_persisted_event(binary):
                 receipt = request(port, "/outbox/submit", wire, auth)
                 expect(receipt[0], 200)
                 expect(request(port, "/outbox/submit", wire, auth), receipt)
+            before = sql("SELECT jsonb_agg(message_id ORDER BY operation_id) FROM nd_outbox;")
+            expect(request(port, "/outbox/late-id", wires[0], auth), (409, b"ADMISSION_REJECTED"))
+            expect(sql("SELECT jsonb_agg(message_id ORDER BY operation_id) FROM nd_outbox;"), before)
+            expect(sql("SELECT count(*) FROM outbox_fixture_business;"), "0")
             expect(sql("SELECT count(*) FROM nd_outbox;"), str(progress))
             if slots:
                 expect(sql("SELECT count(operation_id) FROM nd_submission_slot;"), str(progress))

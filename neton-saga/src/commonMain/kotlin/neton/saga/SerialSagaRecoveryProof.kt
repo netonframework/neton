@@ -21,6 +21,29 @@ internal const val RECOVERY_JOINS = """
 
 internal fun SerialSagaRecoveryCommand.digestInput(): String = Json.encodeToString(this)
 
+// The checkpoint is locked by the caller. Only the new receipt (verified separately)
+// or the first conflict bit may differ across evidence and deferred audit writes.
+internal suspend fun DbContext.serialDecisionProof(id: String, mark: String? = null, receipt: String? = null): String {
+    val retention = if (fetchAll("SELECT to_regclass('ns_serial_saga_retention') IS NOT NULL AS installed")
+            .single().boolean("installed"))
+        "(SELECT to_jsonb(r) FROM ns_serial_saga_retention r WHERE r.saga_id=s.saga_id)" else "NULL::jsonb"
+    return fetchAll("""
+        SELECT encode(sha256(convert_to(jsonb_build_array(b,s,$retention,
+            (SELECT jsonb_agg(CASE WHEN i.invocation_id=CAST(:mark AS text)
+                THEN to_jsonb(i)||jsonb_build_object('conflicting_result_seen',true) ELSE to_jsonb(i) END
+                ORDER BY i.invocation_id) FROM ns_serial_saga_intent i WHERE i.saga_id=s.saga_id),
+            (SELECT jsonb_agg(jsonb_build_array(e,c,a) ORDER BY e.receipt_id)
+             FROM ns_serial_saga_recovery_evidence e
+             LEFT JOIN nd_management_command c USING(receipt_id)
+             LEFT JOIN nd_management_audit a USING(receipt_id)
+             WHERE e.saga_id=s.saga_id AND e.receipt_id IS DISTINCT FROM CAST(CAST(:receipt AS text) AS uuid))
+        )::text,'UTF8')),'hex') AS proof
+        FROM ns_serial_saga s JOIN ns_saga_start b USING(saga_id)
+        WHERE s.saga_id=CAST(CAST(:id AS text) AS uuid)
+    """.trimIndent(), mapOf("id" to id, "mark" to mark, "receipt" to receipt))
+        .singleOrNull()?.string("proof") ?: throw SerialSagaWriterFenced()
+}
+
 internal fun Row.recoveryRequest(): String {
     val id = stringOrNull("recovery_saga") ?: throw CommandEvidenceUnavailable()
     val body = stringOrNull("result_json") ?: throw CommandEvidenceUnavailable()

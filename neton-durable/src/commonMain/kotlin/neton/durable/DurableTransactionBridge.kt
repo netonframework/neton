@@ -49,7 +49,7 @@ internal class DurableTransactionBridge(private val db: DbContext, private val w
             requireEnlisted()
             return db.joinedMutation(block)
         }
-        return open(write = true, block, prepared = true)
+        return open(write = true, block)
     }
 
     suspend fun <R> standalone(write: Boolean, block: suspend DbContext.() -> R): R {
@@ -136,7 +136,7 @@ internal class DurableTransactionBridge(private val db: DbContext, private val w
     // Nested JOINs must wait for the outer business block, including any subsequent SQL.
     suspend fun verifyAtOwnerExit(check: suspend () -> Unit) {
         requireEnlisted()
-        checkNotNull(currentCoroutineContext()[Enlistment]).checks?.add(check)
+        checkNotNull(currentCoroutineContext()[Enlistment]).checks.add(check)
     }
 
     suspend fun recordCallbackAttachment(operation: String) {
@@ -160,10 +160,8 @@ internal class DurableTransactionBridge(private val db: DbContext, private val w
         }
     }
 
-    private suspend fun <R> open(write: Boolean, block: suspend DbContext.() -> R, rejectDrain: Boolean = write,
-        prepared: Boolean = false): R =
+    private suspend fun <R> open(write: Boolean, block: suspend DbContext.() -> R, rejectDrain: Boolean = write): R =
         enlisted(write) {
-            if (prepared) checkNotNull(currentCoroutineContext()[Enlistment]).checks = mutableListOf()
             val shared = lockWriter(write, rejectDrain)
             if (shared) checkNotNull(currentCoroutineContext()[Enlistment]).shared = true
             if (write) outboxContinuationAdmission { block() } else block()
@@ -176,20 +174,22 @@ internal class DurableTransactionBridge(private val db: DbContext, private val w
                 check(this === db) { "Outbox requires its exact bound DbContext" }
                 val identity = checkNotNull(db.transactionIdentity()) { "Database did not provide an active transaction" }
                 val proof = Enlistment(db, writer, identity, write)
-                withContext(proof) {
+                val value = withContext(proof) {
                     proof.owner = checkNotNull(currentCoroutineContext()[Job])
                     try {
-                        val value = block(db)
-                        proof.failure?.let { throw it }
-                        proof.checks?.forEach { it() }
-                        currentCoroutineContext().ensureActive()
-                        value
+                        block(db)
                     } finally {
-                        proof.checks = null
-                        proof.attachments.clear()
                         proof.owner = null
                     }
                 }
+                proof.failure?.let { throw it }
+                // All children have joined. Keep attachment evidence visible, but never revive enqueue rights.
+                if (proof.checks.isNotEmpty()) withContext(proof) {
+                    db.execute("SET CONSTRAINTS ALL IMMEDIATE")
+                    proof.checks.forEach { it() }
+                }
+                currentCoroutineContext().ensureActive()
+                value
             }
         }
     }
@@ -214,7 +214,7 @@ internal class DurableTransactionBridge(private val db: DbContext, private val w
         AbstractCoroutineContextElement(Enlistment) {
         var owner: Job? = null
         var shared = false
-        var checks: MutableList<suspend () -> Unit>? = null
+        val checks = mutableListOf<suspend () -> Unit>()
         val attachments = mutableSetOf<String>()
         var failure: Throwable? = null
         companion object Key : CoroutineContext.Key<Enlistment>

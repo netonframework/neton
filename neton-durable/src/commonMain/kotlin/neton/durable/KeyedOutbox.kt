@@ -113,7 +113,7 @@ class DurableClient(
     suspend fun submit(submission: Submission): SubmissionReceipt {
         check(!db.inTransaction()) { "Outbox submit requires its own transaction boundary; use enqueue" }
         return bridge.standalone(write = true) {
-            SubmissionReceipt(append(submission))
+            SubmissionReceipt(append(submission, standalone = true))
         }
     }
 
@@ -210,34 +210,60 @@ class DurableClient(
     internal suspend fun <R> transaction(context: DbContext, block: suspend DbContext.() -> R): R =
         bridge.transaction(context, block)
 
-    private suspend fun append(submission: Submission): String =
-        if (bridge.hasSharedAdmission()) appendFresh(submission, shared = true)
-        else existing(submission) ?: appendFresh(submission)
+    private suspend fun append(submission: Submission, standalone: Boolean = false): String =
+        appendFresh(submission, shared = bridge.hasSharedAdmission(), standalone = standalone)
 
-    private suspend fun existing(submission: Submission): String? {
+    private suspend fun existing(submission: Submission, standalone: Boolean = false): String? {
         val key = keyArgs(submission.key)
         val input = submission.digestInput()
-        val prior = db.fetchAll("""
+        // Delivery state and leases may advance under shared admission. Pin only the original envelope.
+        val envelope = if (standalone) "" else """, (
+            SELECT encode(sha256(convert_to(jsonb_build_array(o.message_id,o.destination,o.target_id,
+                o.subscription_version,o.operation_type,o.schema_version,o.kind,o.reply_mode,o.payload,
+                o.accept_until,o.execute_until,o.delivery_trace_id,o.delivery_parent_span_id,
+                to_jsonb(o)->>'fanout_invocation_id',nd_submission.retention_until)::text,'UTF8')),'hex')
+            FROM nd_outbox o WHERE o.operation_id=nd_submission.operation_id
+              AND o.namespace=nd_submission.namespace AND o.tenant=nd_submission.tenant
+              AND o.caller_scope=nd_submission.caller_scope
+        ) AS fingerprint"""
+        suspend fun read() = db.fetchAll("""
             SELECT operation_id::text AS id, request_digest = $OUTBOX_SUBMISSION_DIGEST AS matches,
                 $HAS_EVENT AS published,
                 (details_compacted OR retention_until <= extract(epoch FROM clock_timestamp())) AS expired
+                $envelope
             FROM nd_submission WHERE $SCOPED_KEY
         """.trimIndent(), key + ("input" to input)).singleOrNull()
-        if (prior == null) return null
+        val prior = read() ?: return null
         if (!prior.boolean("matches")) throw SubmissionConflict()
         if (prior.boolean("expired")) throw SubmissionExpired()
         if (!prior.boolean("published")) throw OutboxWriterUnavailable()
-        return prior.string("id")
+        val id = prior.string("id")
+        if (!standalone) {
+            val fingerprint = prior.stringOrNull("fingerprint") ?: throw OutboxWriterUnavailable()
+            bridge.verifyAtOwnerExit {
+                val saved = read() ?: throw OutboxAdmissionRejected()
+                if (!saved.boolean("matches") || saved.boolean("expired") || saved.string("id") != id ||
+                    saved.stringOrNull("fingerprint") != fingerprint) throw OutboxAdmissionRejected()
+            }
+        }
+        return id
     }
 
     private suspend fun appendFresh(submission: Submission, reservedId: String? = null,
-        continuationParent: Boolean = false, inheritedTrace: OutboxDeliveryTrace? = null, shared: Boolean = false): String {
+        continuationParent: Boolean = false, inheritedTrace: OutboxDeliveryTrace? = null, shared: Boolean = false,
+        standalone: Boolean = false): String {
         // Check persisted values, not just row counts: a trigger can redirect a reserved write.
         // Legacy single-event writers do not require the V029 fan-out column.
         val singleTarget = if (continuationParent || reservedId != null) "AND fanout_invocation_id IS NULL" else ""
         // V079 owns the physical bound. Avoid a second key lookup and an unprotected count.
-        val admission = if (shared) "NOT EXISTS (SELECT 1 FROM nd_submission WHERE $SCOPED_KEY)"
-            else "(SELECT count(*) FROM nd_submission) < $MAX_OUTBOX_SUBMISSIONS"
+        val ordinary = !continuationParent && reservedId == null
+        val unused = "NOT EXISTS (SELECT 1 FROM nd_submission WHERE $SCOPED_KEY)"
+        val capacity = "(SELECT count(*) FROM nd_submission) < $MAX_OUTBOX_SUBMISSIONS"
+        val admission = when {
+            shared -> unused
+            ordinary -> "$unused AND $capacity"
+            else -> capacity // Continuation callers already checked their exact reservation.
+        }
         // A delayed redemption can run in an unrelated request or a worker with no HTTP context.
         val trace = if (reservedId == null) currentHttpTrace() else null
         val row = db.fetchAll("""
@@ -283,10 +309,10 @@ class DurableClient(
             "trace" to (inheritedTrace?.traceId ?: trace?.traceId),
             "parent" to (inheritedTrace?.parentSpanId ?: trace?.spanId),
         )).singleOrNull()
-        if (shared && row?.stringOrNull("id") == null) {
+        if (ordinary && (row == null || shared && row.stringOrNull("id") == null)) {
             // A concurrent insert can win after the initial lookup. READ COMMITTED
             // needs a new statement to see its receipt. Never replay a continuation effect.
-            existing(submission)?.let { return it }
+            existing(submission, standalone)?.let { return it }
         }
         // No candidate means a read-only refusal. A candidate without a key means an
         // INSERT was attempted: a suppressing BEFORE trigger may already have written.
@@ -301,7 +327,7 @@ class DurableClient(
                 verifyEvent(id, submission, traceId, parentSpan, fresh = true, message = message)
             }
             // Continuations verify after the reservation or enlisted effect instead.
-            if (!continuationParent && reservedId == null)
+            if (!standalone && !continuationParent && reservedId == null)
                 verifyEvent(id, submission, traceId, parentSpan, fresh = true, message = message)
             id
         }

@@ -19,7 +19,7 @@ class DeliveryConflict : Exception()
 class DeliveryExpired : Exception()
 
 /** Synchronous local-effect profile only. Authenticate scope and verify the canonical payload digest before entry. */
-class CommittedDelivery(private val db: DbContext) {
+class CommittedDelivery(internal val db: DbContext) {
     init { require(db.dialect is PostgresDialect) }
 
     suspend fun receive(id: DeliveryIdentity, expiresAt: Long, effect: suspend DbContext.() -> Unit): DeliveryReceipt =
@@ -38,7 +38,7 @@ class CommittedDelivery(private val db: DbContext) {
 
     /** Join without a wire ACK. A failed effect makes the caller's transaction rollback-only. */
     suspend fun applyInTransaction(id: DeliveryIdentity, expiresAt: Long, effect: suspend DbContext.() -> Unit) {
-        db.joinCommittedInbox(id.inboxScope()) {
+        db.joinCommittedInbox(id.inboxScope(), this) {
             receiveInTransaction(id, expiresAt, effect)
         }
     }
@@ -61,12 +61,25 @@ class CommittedDelivery(private val db: DbContext) {
             }
             throw DeliveryExpired()
         }
-        suspend fun verifyNew(inserted: Row, alias: Boolean): Row {
+        suspend fun verifyStored(rid: String, alias: Boolean): Row {
             val stored = find(id) ?: throw InboxUnavailable()
-            if (stored.string("rid") != inserted.string("rid") || stored.boolean("alias_row") != alias ||
+            if (stored.string("rid") != rid || stored.boolean("alias_row") != alias ||
                 stored.string("invocation_id") != id.invocationId || stored.string("digest") != id.requestDigest ||
                 stored.long("expires_at") != expiresAt) throw InboxUnavailable()
             return stored
+        }
+        suspend fun staged(row: Row): String {
+            val rid = row.string("rid")
+            val alias = row.boolean("alias_row")
+            val canonical = row.string("canonical_rid")
+            val message = row.string("canonical_msg")
+            db.atCommittedInboxExit(id.inboxScope()) {
+                val stored = verifyStored(rid, alias)
+                if (stored.string("canonical_rid") != canonical || stored.string("canonical_msg") != message) {
+                    throw InboxUnavailable()
+                }
+            }
+            return rid
         }
         return with(db) {
             val inserted = fetchAll("""
@@ -77,9 +90,10 @@ class CommittedDelivery(private val db: DbContext) {
             checkNew(inserted)
             if (inserted != null) return@with joinedMutation {
                 // The effect can run arbitrary local SQL. A changed receipt must abort even a caught JOIN.
-                verifyNew(inserted, alias = false)
+                val rid = inserted.string("rid")
+                verifyStored(rid, alias = false)
                 effect()
-                verifyNew(inserted, alias = false).string("rid")
+                staged(verifyStored(rid, alias = false))
             }
             val row = find(id) ?: run {
                 // A different message can refer to the same committed operation, but must have its own receipt.
@@ -94,23 +108,26 @@ class CommittedDelivery(private val db: DbContext) {
                     ON CONFLICT DO NOTHING RETURNING $rowFields,expires_at>extract(epoch FROM clock_timestamp()) AS in_window
                 """.trimIndent(), parameters).singleOrNull().also { checkNew(it) }
                 if (alias == null) find(id) ?: throw DeliveryExpired()
-                else joinedMutation { verifyNew(alias, alias = true) }
+                else joinedMutation {
+                    val stored = verifyStored(alias.string("rid"), alias = true)
+                    if (stored.string("canonical_rid") != canonical.string("rid")) throw InboxUnavailable()
+                    stored
+                }
             }
             if (row.string("invocation_id") != id.invocationId || row.string("digest") != id.requestDigest ||
                 row.long("expires_at") != expiresAt) throw DeliveryConflict()
-            row.string("rid")
+            staged(row)
         }
     }
 
     // A missing canonical row is not a missing message. Never acknowledge an orphan alias.
     private suspend fun find(id: DeliveryIdentity): Row? = db.fetchAll("""
         SELECT a.invocation_id,a.digest,a.expires_at,a.receipt_id::text AS rid,a.is_alias IS TRUE AS alias_row,
-               (a.is_alias IS NULL OR EXISTS (
-                   SELECT 1 FROM nd_dc03_inbox c WHERE c.namespace=a.namespace AND c.tenant=a.tenant
-                     AND c.source_id=a.source_id AND c.target_id=a.target_id AND c.is_alias IS NULL
-                     AND c.invocation_id=a.invocation_id AND c.digest=a.digest AND c.expires_at=a.expires_at
-               )) AS valid_binding
+               c.receipt_id IS NOT NULL AS valid_binding,c.receipt_id::text AS canonical_rid,c.message_id AS canonical_msg
         FROM nd_dc03_inbox a
+        LEFT JOIN nd_dc03_inbox c ON c.namespace=a.namespace AND c.tenant=a.tenant
+            AND c.source_id=a.source_id AND c.target_id=a.target_id AND c.is_alias IS NULL
+            AND c.invocation_id=a.invocation_id AND c.digest=a.digest AND c.expires_at=a.expires_at
         WHERE a.namespace=:ns AND a.tenant=:tenant AND a.source_id=:src AND a.target_id=:dst AND a.message_id=:msg
     """.trimIndent(), id.inboxScope().params() + ("msg" to id.messageId)).singleOrNull()?.also {
         if (!it.boolean("valid_binding")) throw InboxUnavailable()

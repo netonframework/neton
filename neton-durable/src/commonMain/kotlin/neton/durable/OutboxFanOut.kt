@@ -175,7 +175,7 @@ class OutboxFanOut(private val db: DbContext, private val scope: OutboxScope, wr
             }
             // A replay can already have receipts, leases or compacted bodies. Pin their
             // actual state under the writer lock rather than requiring a fresh READY row.
-            val snapshot = if (enlisted) """
+            val snapshot = if (enlisted || prior == null) """
                 encode(sha256(convert_to(jsonb_build_array(o,s)::text,'UTF8')),'hex')
             """ else "NULL::text"
             suspend fun readMembers(): List<Pair<OutboxFanOutMember, String?>> {
@@ -205,14 +205,14 @@ class OutboxFanOut(private val db: DbContext, private val scope: OutboxScope, wr
                 return saved
             }
             val expected = readMembers()
-            if (enlisted) {
+            if (enlisted || prior == null) {
                 bridge.verifyAtOwnerExit {
                     if (readMembers() != expected) throw OutboxAdmissionRejected()
                 }
             }
             if (prior == null && effect != null) {
                 effect.invoke(this, invocation)
-                if (readMembers() != expected) throw OutboxAdmissionRejected()
+                if (enlisted && readMembers() != expected) throw OutboxAdmissionRejected()
             }
             OutboxFanOutReceipt(invocation, expected.map { it.first })
         }

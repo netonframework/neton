@@ -79,7 +79,8 @@ import neton.routing.routing
 
 @Serializable
 internal data class QueryCommandInput(val key: String, val commands: List<DurableQueryCommand>, val retentionUntil: Long,
-    val localEffect: Boolean = false, val rollBack: Boolean = false, val prepared: Boolean = false)
+    val localEffect: Boolean = false, val rollBack: Boolean = false, val prepared: Boolean = false,
+    val lateMutation: Boolean = false)
 
 @Serializable
 internal data class CallbackCommandInput(val operationId: String, val commands: List<DurableCommand>,
@@ -381,10 +382,15 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
                         }
                         val operationId = if (input.prepared) {
                             db.transaction(queryCommands) {
-                                transaction(queryCommands) { enlisted ->
+                                val operation = transaction(queryCommands) { enlisted ->
                                     enlisted.enqueue(input.key, input.commands, input.retentionUntil,
                                         effect.takeIf { input.localEffect }).operationId
                                 }
+                                if (input.lateMutation) check(execute("""
+                                    UPDATE nd_result_target SET query_wire='{}'
+                                    WHERE operation_id=CAST(:id AS uuid) AND target_id='other'
+                                """.trimIndent(), mapOf("id" to operation)) == 1L)
+                                operation
                             }
                         } else if (input.localEffect) {
                             queryCommands.enqueueQueryCommands(input.key, input.commands, input.retentionUntil, effect).operationId

@@ -1002,9 +1002,12 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
             expect(len(set(row[3] for row in ends)), attempts)
             expect(request(port, "/fixture/result-worker/stop", "", status_token), (200, b"stopped"))
             stop(receiver)
-            _, port = boot()
-            expect(reconcile(), decision)
+            restarted, port = boot()
+            # Recover the original reply before any resubmission can mask a missing decision.
+            expect(request(port, "/async/delivery-decision", json.dumps(command), status_token), decision)
             expect(request(port, "/async/delivery-audit", receipt, status_token), decision)
+            expect(reconcile(), decision)
+            expect(completed_lookups(restarted), [])
             expect(receiver_sql(charges), "")
             expect(receiver_sql(snapshot), f"CONFIRMED|{attempts}|t|t|f")
             expect(receiver_sql("SELECT balance,applies FROM ledger;"), "7|1")
@@ -1114,7 +1117,28 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
             expect(receiver_sql("SELECT state,attempts,last_failure IS NULL FROM nd_async_result_outbox;"), "CONFIRMED|8|t")
             expect(json.loads(receiver_sql("SELECT recovery_audit FROM nd_async_result_outbox;")), audit)
             expect(request(active_port, audit_path, receipt, status_token), one)
-            expect(request(active_port, reconcile, json.dumps(dict(command, reasonCode="CHANGED")), status_token),
+            other_key = dict(command, commandId="other-command")
+            other_receipt = dict(command, receiptId="00000000-0000-4000-8000-000000000000")
+            changed = dict(command, reasonCode="CHANGED")
+
+            def decision_at(endpoint, body):
+                return request(endpoint, decision_path, json.dumps(body), status_token)
+
+            expect(request(active_port, "/fixture/result-worker/stop", "", status_token), (200, b"stopped"))
+            # The reader passed initial authorization but cannot inspect the audit yet.
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                for body in (command, changed, other_key):
+                    with _hold_fixture_lock(receiver_sql, """
+                        LOCK TABLE nd_async_result_outbox IN ACCESS EXCLUSIVE MODE;
+                        SELECT pg_backend_pid();
+                    """, "RESULT decision authorization") as blocked:
+                        pending = pool.submit(decision_at, active_port, body)
+                        blocked(1)
+                        expect(request(active_port, policy, "deny", policy_token), (200, b"deny"))
+                    expect(pending.result(timeout=6)[0], 401)
+                    expect(request(active_port, policy, "allow", policy_token), (200, b"allow"))
+            expect(decision_at(active_port, command), one)
+            expect(request(active_port, reconcile, json.dumps(changed), status_token),
                    (409, b"UNRESOLVED"))
             stop(active)
             stop(sender_process)
@@ -1133,7 +1157,16 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                 expect(request(retired, reconcile, json.dumps(command), status_token), (503, b"UNKNOWN"))
                 expect(request(retired, audit_path, receipt, status_token), (503, b"UNKNOWN"))
                 expect(request(retired, decision_path, json.dumps(command), status_token), (503, b"UNKNOWN"))
+                for body in (changed, other_key, other_receipt):
+                    expect(decision_at(retired, body), (503, b"UNKNOWN"))
             migrated, active_port = boot(target_db)
+            for body in (other_key, other_receipt):
+                expect(decision_at(active_port, body), (404, b"NOT_FOUND"))
+            for body in (changed, stale):
+                expect(decision_at(active_port, body), (409, b"ID_CONFLICT"))
+            expect(decision_at(active_port, command), one)
+            expect(completed_lookups(migrated), [])
+            print("DC-31/DC-39 RESULT PASS: authorization precedes matches, misses and conflicts across cutover")
             expect(target_sql(trace_select), original_context)
             expect(request(active_port, audit_path, receipt, status_token), one)
             confirmed = delivery_status(active_port)
@@ -1157,6 +1190,7 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                 target_sql(f"UPDATE nd_async_result_outbox SET recovery_audit=recovery_audit || {change};")
                 expect(delivery_status(active_port), (503, b"UNKNOWN"))
                 expect(request(active_port, decision_path, json.dumps(command), status_token), (503, b"UNKNOWN"))
+                expect(decision_at(active_port, other_key), (503, b"UNKNOWN"))
                 expect(request(active_port, audit_path, receipt, status_token), (503, b"UNKNOWN"))
                 expect(request(active_port, reconcile, json.dumps(command), status_token), (503, b"UNKNOWN"))
                 target_sql("UPDATE nd_async_result_outbox SET recovery_audit=(SELECT recovery_audit FROM fixture_audit);")

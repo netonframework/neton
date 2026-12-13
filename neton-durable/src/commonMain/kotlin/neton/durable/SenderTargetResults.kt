@@ -137,6 +137,7 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
                     FROM nd_result_plan p WHERE operation_id=$OP
                 """.trimIndent(), id).single().boolean("local")
                 if (local != (effect != null)) throw SubmissionConflict()
+                if (enlisted) pinReplay(operationId, attachable = false)
                 return@attach SubmissionReceipt(operationId)
             }
             val trace = currentHttpTrace()
@@ -161,7 +162,7 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
             val attached = fixed.mapIndexed { i, target -> target.identity.target to wires[i] }.toMap()
             if (enlisted) bridge.recordCallbackAttachment(operationId)
             verifySubmission(operationId, snapshot.first().string("submission_key"), input, retention, fixed,
-                attached, trace?.traceId, trace?.spanId, effect != null, enlisted)
+                attached, trace?.traceId, trace?.spanId, effect != null)
             SubmissionReceipt(operationId)
         }
         return if (enlisted) bridge.enlistedMutation(attach) else bridge.standalone(write = true, attach)
@@ -230,6 +231,7 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
                         throw OutboxWriterUnavailable()
                     else -> throw OutboxWriterUnavailable()
                 }
+                if (enlisted) pinReplay(id, attachable = wires.isEmpty())
                 return@persist SubmissionReceipt(id)
             }
             for (command in commands.values) require(command.identity.requestDigest == queryCommandDigest(command))
@@ -273,15 +275,30 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
                     if (wire == null) emptyMap() else mapOf("wire" to wire)) == 1L)
             }
             effect?.invoke(this, id)
-            verifySubmission(id, key, input, retentionUntil, fixed, wires, trace?.traceId, trace?.spanId, false, enlisted)
+            verifySubmission(id, key, input, retentionUntil, fixed, wires, trace?.traceId, trace?.spanId, false)
             SubmissionReceipt(id)
         }
         return if (enlisted) bridge.enlistedMutation(persist) else bridge.standalone(write = true, persist)
     }
 
+    // A replay can already be in flight. Preserve that exact snapshot, not the fresh admission state.
+    private suspend fun DbContext.pinReplay(id: String, attachable: Boolean) {
+        suspend fun snapshot() = fetchAll("""
+            SELECT encode(sha256(convert_to(jsonb_build_array(s,p,t,r)::text,'UTF8')),'hex') AS fingerprint
+            $PLAN_FROM LEFT JOIN nd_remote_result r USING (operation_id,target_id)
+            WHERE s.operation_id=$OP ORDER BY t.target_id COLLATE "C" LIMIT 17
+        """.trimIndent(), mapOf("id" to id)).map { it.string("fingerprint") }
+        val expected = snapshot()
+        if (expected.size !in 1..16) throw OutboxAdmissionRejected()
+        bridge.verifyAtOwnerExit {
+            // A new CALLBACK attachment has its own complete wire and effect check.
+            if (!(attachable && bridge.callbackAttached(id)) && snapshot() != expected) throw OutboxAdmissionRejected()
+        }
+    }
+
     private suspend fun verifySubmission(id: String, key: String, input: String, retention: Long,
         fixed: List<InboxResultTarget>, wires: Map<String, String>, trace: String?, span: String?,
-        localCallback: Boolean, enlisted: Boolean) {
+        localCallback: Boolean) {
         val expected = fixed.associateBy { it.identity.target }
         val binding = args + mapOf("id" to id, "key" to key, "input" to input, "retain" to retention,
             "inv" to fixed.first().identity.invocationId)
@@ -314,7 +331,7 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
                     row.boolean("local") != localCallback)) throw OutboxAdmissionRejected()
             }
         }
-        if (enlisted) bridge.verifyAtOwnerExit { verify() } else verify()
+        bridge.verifyAtOwnerExit { verify() }
     }
 
     /** One SQL snapshot of the fixed local plan and all previously recorded terminals. */

@@ -77,10 +77,17 @@ class InboxAuthorityRead(
         }
     }
 
+    /** Only a proven target can establish that the original command key is absent. */
+    suspend fun lookupResultDecision(receiptId: String, commandId: String, actor: String,
+        authorize: suspend () -> Boolean): AuthorityLookup<ResultEvidenceAudit> =
+        lookupKeyedResultDecision(receiptId, commandId, actor) { lookupResultAudit(receiptId, authorize) }
+
     /** Read the original command on the proven target. Same key with changed actor or arguments conflicts. */
     suspend fun lookupResultDecision(command: ResultEvidenceCommand, actor: String,
         authorize: suspend () -> Boolean): AuthorityLookup<ResultEvidenceAudit> =
-        lookupExactResultDecision(command, actor) { lookupResultAudit(command.receiptId, authorize) }
+        lookupExactResultDecision(command, actor) {
+            lookupResultDecision(command.receiptId, command.commandId, actor, authorize)
+        }
 
     /** Missing authority is UNKNOWN, not an empty backlog. A proven scoped summary is always FOUND. */
     suspend fun lookupResultSummary(): AuthorityLookup<ResultDeliverySummary> {
