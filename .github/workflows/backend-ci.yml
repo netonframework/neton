@@ -271,6 +271,13 @@ jobs:
           distribution: temurin
           java-version: "17"
           cache: gradle
+          # Keep the reference binary's dependency set separate from other native jobs.
+          cache-dependency-path: |
+            **/*.gradle*
+            **/gradle-wrapper.properties
+            **/gradle.properties
+            **/*.versions.toml
+            tools/ci/reference_gate.py
       - uses: actions/setup-python@v7.1.0
         with:
           python-version: "3.12"
@@ -421,6 +428,13 @@ jobs:
           distribution: temurin
           java-version: "17"
           cache: gradle
+          # The PostgreSQL driver and test libraries are not in every Linux cache.
+          cache-dependency-path: |
+            **/*.gradle*
+            **/gradle-wrapper.properties
+            **/gradle.properties
+            **/*.versions.toml
+            tools/ci/verify-integration-report.py
       - name: Real PostgreSQL migration and transaction contracts (required)
         shell: bash
         env:
