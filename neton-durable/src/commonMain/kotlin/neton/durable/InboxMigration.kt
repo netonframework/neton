@@ -1,6 +1,7 @@
 package neton.durable
 
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
 import neton.database.api.DbContext
 import neton.database.api.Row
 import neton.database.sql.PostgresDialect
@@ -39,6 +40,7 @@ internal suspend fun DbContext.inboxAdmission(scope: InboxScope, profile: InboxP
         return
     }
     if (!fence.boolean("authoritative") || fence.string("profile") != profile.name) throw InboxUnavailable()
+    requirePoolEvidence(scope, fence)
 }
 
 /** A routed read is stricter than ordinary admission: an unprovisioned database is not the target. */
@@ -51,6 +53,39 @@ internal suspend fun DbContext.inboxAuthorityAdmission(scope: InboxScope, profil
         fence.string("activation_id") != proof.receiptId || fence.string("retirement_id") != proof.retirementId ||
         fence.long("manifest_version") != proof.manifestVersion || fence.string("source_snapshot_digest") != proof.manifestDigest)
         throw InboxUnavailable()
+    requirePoolEvidence(scope, fence)
+}
+
+// A pool activation covers several scopes. Bind this key to the immutable copy evidence,
+// not to the live Inbox rows or charges which may legitimately change after opening.
+private suspend fun DbContext.requirePoolEvidence(scope: InboxScope, fence: Row) {
+    if (!fence.boolean("pooled")) return
+    val raw = fetchAll("""
+        SELECT m.snapshot::text AS snapshot FROM nd_result_pool_move_scope s
+        JOIN nd_result_pool_move m USING (resource_id)
+        WHERE $inboxWhere AND m.resource_id=:resource AND m.standby AND m.snapshot->'offer'=m.offer
+          AND m.pool_id=m.offer->'move'->>'poolId' AND m.offer_id::text=m.offer->'move'->>'offerId'
+          AND m.outstanding_limit=(m.offer->'move'->>'outstandingLimit')::integer
+    """.trimIndent(), scope.params() + ("resource" to fence.string("resource_id")))
+        .singleOrNull()?.string("snapshot") ?: throw InboxUnavailable()
+    val snapshot = try {
+        Json.decodeFromString<ResultPoolSnapshot>(raw)
+    } catch (_: IllegalArgumentException) {
+        throw InboxUnavailable()
+    }
+    val move = snapshot.offer.move
+    if (fence.string("profile") != "ASYNC" || scope !in move.scopes ||
+        snapshot.scopes.map { it.scope } != move.scopes ||
+        snapshot.scopes.sumOf { it.rows } != fence.long("cursor_pos")) throw InboxUnavailable()
+    // Use the same canonical serialization as ResultPoolMigration.digestPlan, not jsonb::text.
+    val digest = fence.string("source_snapshot_digest")
+    val plan = fence.string("plan_digest")
+    if (!fence.matchesPlan(MigrationCutoverPlan(move.migration, plan, move.sourceResource, move.sourceEpoch,
+            move.targetResource, move.targetIncarnation, move.targetEpoch, digest)) ||
+        fetchAll("SELECT 1 WHERE encode(sha256(convert_to(:snapshot,'UTF8')),'hex')=:digest",
+            mapOf("snapshot" to ("neton-result-pool-snapshot-v1:" +
+                Json.encodeToString(ResultPoolSnapshot.serializer(), snapshot)), "digest" to digest)).isEmpty())
+        throw InboxUnavailable()
 }
 
 internal suspend fun DbContext.isInboxSource(resource: String): Boolean =
@@ -61,14 +96,21 @@ internal suspend fun DbContext.isInboxSource(resource: String): Boolean =
 // A damaged control chain must not make a fenced scope look like a never-migrated writer.
 private suspend fun DbContext.inboxFence(scope: InboxScope): Row? = fetchAll("""
     SELECT f.profile,f.standby,f.opened,f.resource_id,p.source_snapshot_digest,p.activation_group,c.plan_digest,c.cursor_pos,
+           kind.pooled,
            p.migration_id,p.source_resource,p.source_epoch,p.target_resource,p.target_epoch,p.target_incarnation::text AS incarnation,
            a.receipt_id::text AS activation_id,a.retirement_id::text AS retirement_id,a.manifest_version,
            (f.standby AND f.opened AND f.resource_id=p.target_resource AND NOT p.outbox_managed
             AND c.phase='ACTIVATED' AND c.verified_version=c.manifest_version AND c.verified_digest=p.source_snapshot_digest
+            AND c.plan_digest=encode(sha256(convert_to(CASE WHEN kind.pooled THEN
+                'neton-result-pool-plan-v1:' || p.source_snapshot_digest
+              ELSE jsonb_build_array('neton-inbox-plan-v1',f.namespace,f.tenant,f.source_id,f.target_id,f.profile,
+                p.migration_id,p.source_resource,p.source_epoch,p.target_resource,p.target_epoch,
+                p.target_incarnation::text,p.source_snapshot_digest)::text END,'UTF8')),'hex')
             AND a.manifest_version=c.manifest_version AND a.manifest_digest=p.source_snapshot_digest) IS TRUE AS authoritative
     FROM nd_inbox_cutover f LEFT JOIN nd_migration_cutover p USING (resource_id)
     LEFT JOIN nd_migration_control c USING (resource_id,migration_id)
     LEFT JOIN nd_migration_activation a USING (resource_id,migration_id)
+    CROSS JOIN LATERAL (SELECT coalesce((to_jsonb(f)->>'result_pool_managed')::boolean,false) AS pooled) kind
     WHERE $inboxWhere
 """.trimIndent(), scope.params()).singleOrNull()
 

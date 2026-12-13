@@ -443,11 +443,11 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
     }
 
     private suspend fun DbContext.hasNonSerialStarts(plan: SerialSagaMigrationPlan) = hasRows("""
-        SELECT 1 FROM ($starts) b WHERE NOT EXISTS (SELECT 1 FROM ns_serial_saga s WHERE s.saga_id=b.saga_id)
+        SELECT 1 FROM ($starts) b LEFT JOIN ns_serial_saga s USING(saga_id)
+        WHERE s.saga_id IS NULL OR (${serialInputIntact(retentionInstalled())}) IS NOT TRUE
     """.trimIndent(), plan)
 
-    private suspend fun DbContext.retentionInstalled(): Boolean =
-        fetchAll("SELECT to_regclass('ns_serial_saga_retention') IS NOT NULL AS installed").single().boolean("installed")
+    private suspend fun DbContext.retentionInstalled(): Boolean = serialRetentionInstalled()
 
     private suspend fun DbContext.capacityReady(plan: SerialSagaMigrationPlan): Boolean {
         val installed = fetchAll("SELECT to_regclass('ns_serial_saga_pending_capacity') IS NOT NULL AS installed")

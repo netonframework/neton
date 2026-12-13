@@ -209,6 +209,31 @@ class SerialSagaAuthorityRead(private val target: DbContext, private val plan: S
     }
 }
 
+internal suspend fun DbContext.serialRetentionInstalled(): Boolean =
+    fetchAll("SELECT to_regclass('ns_serial_saga_retention') IS NOT NULL AS installed").single().boolean("installed")
+
+// A terminal state alone does not authorize redaction. Legacy databases without
+// V014 must still have the original input. Aliases b/s refer to the start/checkpoint.
+internal fun serialInputIntact(retention: Boolean): String {
+    val original = "b.input_digest=encode(sha256(convert_to('neton-serial-saga-start-v1:' || s.input_json,'UTF8')),'hex')"
+    if (!retention) return original
+    return """
+        CASE WHEN s.state IN ('SUCCEEDED','COMPENSATED') THEN EXISTS (
+            SELECT 1 FROM ns_serial_saga_retention r WHERE r.saga_id=s.saga_id AND
+            CASE WHEN r.archived_at IS NULL THEN $original ELSE
+                s.input_json='null' AND (
+                    SELECT count(*)>0 AND bool_and(j.payload_json='null' AND j.lease_until_ms IS NULL
+                        AND (j.result_json IS NOT NULL OR j.abandoned)
+                        AND jsonb_typeof(r.intent_payload_digests->j.invocation_id)='string'
+                        AND (r.intent_payload_digests->>j.invocation_id) ~ '^[0-9a-f]{64}$')
+                        AND jsonb_object_agg(j.invocation_id,r.intent_payload_digests->j.invocation_id)=r.intent_payload_digests
+                    FROM ns_serial_saga_intent j WHERE j.saga_id=s.saga_id
+                )
+            END
+        ) ELSE $original END
+    """.trimIndent()
+}
+
 internal suspend fun DbContext.serialStartView(scope: SagaStartScope, pool: String?, effects: String,
     predicate: String, args: Map<String, String>): neton.database.api.Row? {
     // Only the host supplies SQL identifiers. Keep every per-start check in
@@ -232,8 +257,7 @@ internal suspend fun DbContext.serialStartView(scope: SagaStartScope, pool: Stri
         SELECT replace(b.saga_id::text,'-','') AS saga_id,b.flow_name,b.flow_version,b.input_digest,s.revision,s.state,s.current_invocation,
             (s.saga_id IS NOT NULL AND (s.current_invocation IS NULL OR i.invocation_id IS NOT NULL)
              $binding
-             AND (s.state IN ('SUCCEEDED','COMPENSATED') OR
-                 b.input_digest=encode(sha256(convert_to('neton-serial-saga-start-v1:' || s.input_json,'UTF8')),'hex'))
+             AND (${serialInputIntact(serialRetentionInstalled())})
              AND (s.state NOT IN ('WAITING','COMPENSATING') OR
                 (i.result_json IS NULL AND NOT i.abandoned AND
                  i.direction=CASE WHEN s.state='WAITING' THEN 'FORWARD' ELSE 'COMPENSATION' END))

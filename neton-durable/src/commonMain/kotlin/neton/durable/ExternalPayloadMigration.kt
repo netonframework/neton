@@ -2,6 +2,7 @@ package neton.durable
 
 import kotlinx.coroutines.CancellationException
 import neton.database.api.DbContext
+import neton.database.api.Row
 
 /** Authorized source identity and immutable byte metadata from the migration manifest. */
 data class MigrationPayloadSource(
@@ -164,8 +165,10 @@ class ExternalPayloadMigration(
     private suspend fun recoverResolved(authority: MigrationAuthority, batch: MigrationBatch, payload: MigrationPayloadSource,
         requireCurrentCursor: Boolean): MigrationBatchReceipt? {
         // One snapshot observes the control row, committed receipt and immutable binding together.
-        val row = targetDb.fetchAll("""
-            SELECT c.phase,c.cursor_pos,c.manifest_version AS current_version,
+        val rows = targetDb.fetchAll("""
+            SELECT audit.*,c.phase,c.cursor_pos,c.manifest_version AS current_version,
+                CASE WHEN c.verified_digest=a.manifest_digest AND c.verified_version=a.manifest_version
+                    AND c.manifest_version=a.manifest_version THEN a.manifest_digest END AS activated_digest,
                 b.request_digest,b.cursor_before,b.cursor_after,b.manifest_version,b.receipt_id::text AS receipt,
                 p.slot,p.tenant,p.object_key::text AS object_key,p.digest,p.size_bytes,
                 to_jsonb(p)->>'target_owner' AS target_owner,
@@ -177,18 +180,21 @@ class ExternalPayloadMigration(
                 to_jsonb(p)->>'source_retain_until_ms' AS source_retention,
                 to_jsonb(p)->>'source_multipart_store' AS source_store
             FROM nd_migration_control c
-            LEFT JOIN nd_migration_cutover cutover USING (resource_id,migration_id)
+            LEFT JOIN nd_migration_cutover cut USING (resource_id,migration_id)
+            LEFT JOIN nd_migration_activation a USING (resource_id,migration_id)
             LEFT JOIN nd_migration_batch b ON b.resource_id=c.resource_id AND b.migration_id=c.migration_id AND b.batch_id=:batch
             LEFT JOIN nd_migration_batch_payload p ON (p.resource_id,p.migration_id,p.batch_id)=(b.resource_id,b.migration_id,b.batch_id)
+            $activatedOwnerRows
             WHERE c.resource_id=:resource AND c.migration_id=:migration
                 AND c.plan_digest=:plan AND c.controller_token=:controller
                 AND (c.phase='ACTIVATED' OR (c.phase='FROZEN' AND c.controller_until>statement_timestamp()))
-                AND cutover.source_resource IS DISTINCT FROM c.resource_id
-                AND to_jsonb(cutover)->>'frozen_version_profile_digest' IS NULL
+                AND cut.source_resource IS DISTINCT FROM c.resource_id
+                AND to_jsonb(cut)->>'frozen_version_profile_digest' IS NULL
                 AND $migrationRestoreOpen
+            ORDER BY audit.audit_batch COLLATE "C",audit.audit_slot COLLATE "C" LIMIT 101
         """.trimIndent(), mapOf("resource" to targetResource, "migration" to authority.migration,
             "plan" to authority.planDigest, "controller" to authority.controllerToken, "batch" to batch.id))
-            .singleOrNull() ?: throw MigrationBatchConflict()
+        val row = targetDb.checkedOwnerBinding(rows, targetTenant)
         val receipt = row.stringOrNull("receipt")
         if (receipt == null) {
             if (requireCurrentCursor && (row.string("phase") != "FROZEN" || row.long("cursor_pos") != batch.cursor ||
@@ -277,4 +283,57 @@ class ExternalPayloadMigration(
     private fun hash(value: String) = value.length == 64 && value.all { it in '0'..'9' || it in 'a'..'f' }
 
     private val uuid = Regex("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+}
+
+// Read the signed inventory in the same statement snapshot as the requested key, even on a miss.
+// Frozen versions have a different manifest. Older generic schemas have no owner columns.
+internal const val activatedOwnerRows = """
+    LEFT JOIN LATERAL (
+        SELECT y.batch_id AS audit_batch,x.slot AS audit_slot,x.tenant AS audit_tenant,
+            x.object_key::text AS audit_key,x.digest AS audit_digest,x.size_bytes AS audit_size,
+            y.receipt_id::text AS audit_receipt,y.manifest_version AS audit_version,y.request_digest AS audit_input,
+            extract(epoch FROM z.retain_until)::text AS audit_retention,
+            to_jsonb(x)->>'target_owner' AS audit_owner,to_jsonb(x)->>'owner_source_tenant' AS audit_origin,
+            cut.source_resource AS audit_resource,to_jsonb(x)->>'owner_source_resource' AS audit_source,
+            to_jsonb(x)->>'source_object_key' AS audit_external,to_jsonb(x)->>'source_owner' AS audit_source_owner,
+            to_jsonb(x)->>'source_profile' AS audit_profile,to_jsonb(x)->>'source_retain_until_ms' AS audit_until,
+            to_jsonb(x)->>'source_multipart_store' AS audit_store,y.cursor_before AS audit_before,y.cursor_after AS audit_after
+        FROM nd_migration_batch_payload x JOIN nd_migration_batch y USING (resource_id,migration_id,batch_id)
+        JOIN nd_payload z USING (tenant,object_key)
+        WHERE (x.resource_id,x.migration_id)=(c.resource_id,c.migration_id) AND c.phase='ACTIVATED'
+          AND to_jsonb(cut)->>'activation_group' IS NOT NULL
+          AND to_jsonb(cut)->>'frozen_version_profile_digest' IS NULL
+          AND to_jsonb(x)->>'target_owner' IS NOT NULL
+        ORDER BY y.batch_id COLLATE "C",x.slot COLLATE "C" LIMIT 101
+    ) audit ON TRUE
+"""
+
+internal suspend fun DbContext.checkedOwnerBinding(rows: List<Row>, tenant: String): Row {
+    val first = rows.firstOrNull() ?: throw MigrationBatchConflict()
+    if (first.stringOrNull("audit_batch") == null) return rows.singleOrNull() ?: throw MigrationBatchConflict()
+    val expected = first.stringOrNull("activated_digest") ?: throw MigrationBatchConflict()
+    val resource = first.string("audit_resource")
+    val origin = first.string("audit_origin")
+    val closed = first.stringOrNull("audit_external") != null
+    if (rows.size > 100) throw MigrationBatchConflict()
+    val owners = rows.map { row ->
+        if (row.string("audit_tenant") != tenant || row.string("audit_source") != resource ||
+            row.string("audit_origin") != origin || (row.stringOrNull("audit_external") != null) != closed)
+            throw MigrationBatchConflict()
+        val binding = MigrationPayloadBinding(row.string("audit_slot"), tenant, row.string("audit_key"),
+            row.string("audit_digest"), row.long("audit_size"))
+        PendingOwner(MigrationOwnedPayload(binding, row.string("audit_owner")), row.string("audit_batch"),
+            row.string("audit_receipt"), row.long("audit_version"), row.string("audit_input"), row.string("audit_retention"))
+    }
+    val digest = if (closed) {
+        val entries = rows.zip(owners) { row, pending ->
+            val source = FrozenExternalPayload(row.string("audit_external"), row.string("audit_source_owner"),
+                pending.payload.binding.digest, MigrationExternalProfile.valueOf(row.string("audit_profile")),
+                row.string("audit_until").toLong(), row.stringOrNull("audit_store"))
+            ClosedExternalOwner(pending, source, row.long("audit_before"), row.long("audit_after"))
+        }
+        closedExternalDigest(ClosedExternalOwners(resource, origin, entries))
+    } else ownerManifestDigest(owners)
+    if (digest != expected) throw MigrationBatchConflict()
+    return first
 }

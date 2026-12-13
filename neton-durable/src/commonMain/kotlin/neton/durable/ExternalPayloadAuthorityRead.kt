@@ -96,7 +96,8 @@ class ExternalPayloadAuthorityRead(
     }
 
     private data class Binding(val key: String, val digest: String, val size: Int, val receipt: String, val owner: String?,
-        val readable: Boolean, val referenceGeneration: String?, val drainInstalled: Boolean)
+        val readable: Boolean, val referenceGeneration: String?, val drainInstalled: Boolean,
+        val bindingGeneration: String, val batchGeneration: String)
 
     private suspend fun binding(activation: MigrationActivationReceipt, batchId: String, slot: String): Binding? =
         targetDb.transaction {
@@ -114,8 +115,10 @@ class ExternalPayloadAuthorityRead(
             val scope = mapOf("resource" to plan.targetResource, "migration" to plan.migration)
             // A missing authority is not a missing slot. Keep both in one snapshot and retain the
             // reference's creating transaction across this bounded GET to detect detach/re-attach.
-            val row = fetchAll("""
-                SELECT p.object_key::text AS key,p.digest,p.size_bytes,b.receipt_id::text AS receipt,
+            val rows = fetchAll("""
+                SELECT audit.*,a.manifest_digest AS activated_digest,
+                    p.xmin::text AS binding_generation,b.xmin::text AS batch_generation,
+                    p.object_key::text AS key,p.digest,p.size_bytes,b.receipt_id::text AS receipt,
                     to_jsonb(p)->>'target_owner' AS target_owner,r.xmin::text AS reference_generation,
                     to_jsonb(p)->>'owner_source_tenant' AS source_tenant,
                     to_jsonb(p)->>'source_profile' IS NOT NULL AS external_source,
@@ -136,6 +139,7 @@ class ExternalPayloadAuthorityRead(
                 LEFT JOIN nd_payload o ON (o.tenant,o.object_key)=(p.tenant,p.object_key)
                 LEFT JOIN nd_payload_ref r ON (r.tenant,r.object_key)=(p.tenant,p.object_key)
                     AND r.owner=COALESCE(to_jsonb(p)->>'target_owner','neton-migration:'||b.receipt_id::text)
+                $activatedOwnerRows
                 WHERE cut.activation_group IS NOT DISTINCT FROM NULLIF(:activation_group,'')
                   AND c.resource_id=:resource AND c.migration_id=:migration AND c.phase='ACTIVATED'
                   AND c.plan_digest=:plan AND a.receipt_id=CAST(:receipt AS uuid)
@@ -143,11 +147,13 @@ class ExternalPayloadAuthorityRead(
                   AND c.manifest_version=a.manifest_version AND c.verified_version=a.manifest_version
                   AND c.verified_digest=a.manifest_digest AND cut.source_resource=:source
                   AND $migrationRestoreOpen
+                ORDER BY audit.audit_batch COLLATE "C",audit.audit_slot COLLATE "C" LIMIT 101
             """.trimIndent(), scope + mapOf("plan" to plan.planDigest, "receipt" to activation.receiptId,
                 "activation_group" to activation.activationGroup.orEmpty(), "source" to plan.sourceResource,
                 "retirement" to activation.retirementId, "digest" to activation.manifestDigest,
                 "batch" to batchId, "slot" to slot, "tenant" to targetTenant,
-                "version" to activation.manifestVersion)).singleOrNull() ?: throw MigrationBatchConflict()
+                "version" to activation.manifestVersion))
+            val row = checkedOwnerBinding(rows, targetTenant)
             val key = row.stringOrNull("key") ?: return@transaction null
             val owner = row.stringOrNull("target_owner")
             if (owner != null) {
@@ -172,7 +178,8 @@ class ExternalPayloadAuthorityRead(
             val size = row.long("size_bytes")
             if (size !in 0..1_048_576L) throw MigrationBatchConflict()
             Binding(key, row.string("digest"), size.toInt(), row.string("receipt"),
-                owner, row.boolean("readable"), row.stringOrNull("reference_generation"), drainInstalled)
+                owner, row.boolean("readable"), row.stringOrNull("reference_generation"), drainInstalled,
+                row.string("binding_generation"), row.string("batch_generation"))
         }
 
     private companion object {

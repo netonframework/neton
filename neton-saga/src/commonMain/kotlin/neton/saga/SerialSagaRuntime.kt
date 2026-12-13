@@ -867,8 +867,16 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
     private suspend fun DbContext.lock(id: String, skipLocked: Boolean = false): Checkpoint? {
         if (id.length != 32 || id.any { it !in '0'..'9' && it !in 'a'..'f' }) return null
         val policy = if (skipLocked) " SKIP LOCKED" else ""
-        return fetchAll("$checkpointSql WHERE $SCOPE AND s.saga_id=CAST(:id AS uuid) FOR UPDATE OF s$policy",
-            scopeArgs + ("id" to id)).singleOrNull()?.checkpoint()
+        val args = scopeArgs + ("id" to id)
+        val saga = fetchAll("$checkpointSql WHERE $SCOPE AND s.saga_id=CAST(:id AS uuid) FOR UPDATE OF s$policy",
+            args).singleOrNull()?.checkpoint() ?: return null
+        if (saga.state == SerialSagaState.SUCCEEDED || saga.state == SerialSagaState.COMPENSATED) {
+            if (fetchAll("""
+                SELECT 1 FROM ns_serial_saga s JOIN ns_saga_start b USING(saga_id)
+                WHERE $SCOPE AND s.saga_id=CAST(:id AS uuid) AND (${serialInputIntact(serialRetentionInstalled())})
+            """.trimIndent(), args).isEmpty()) throw SerialSagaWriterFenced()
+        }
+        return saga
     }
 
     private suspend fun DbContext.findInvocation(saga: Checkpoint, id: String, forUpdate: Boolean = false): Invocation? {

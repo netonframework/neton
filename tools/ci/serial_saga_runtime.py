@@ -2621,6 +2621,18 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                     terminal = authority(third_port, successor, "original")
                     expect(terminal, (200, f"{saga}|COMPENSATED|{third('SELECT revision FROM ns_serial_saga;')}".encode()))
                     expect(authority(third_port, successor), terminal)
+                    def incomplete_terminal():
+                        expect(authority(third_port, successor), unknown)
+                        expect(authority(third_port, successor, "original"), unknown)
+                        for route, value in (("start-status", "original"), ("status", saga), ("enqueue", start_wire)):
+                            expect(request(third_port, "/serial/" + route, value, token), fenced)
+                        expect(third(effects), f"{saga}|7")
+                        expect(third(pending), "")
+                    saved_input = third("SELECT input_json FROM ns_serial_saga;")
+                    third("UPDATE ns_serial_saga SET input_json='null';")
+                    incomplete_terminal()
+                    third("UPDATE ns_serial_saga SET input_json=:'saved';", saved=saved_input)
+                    expect(authority(third_port, successor, "original"), terminal)
                     third("UPDATE ns_serial_saga_retention SET terminal_at=clock_timestamp()-interval '2 minutes';")
                     third("UPDATE ns_serial_saga_intent SET deadline_ms=1,due_ms=0;")
                     snapshot = "SELECT revision,input_json FROM ns_serial_saga;"
@@ -2643,6 +2655,19 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                     expect(request(third_port, "/serial/archive", archive_request, operator), accepted)
                     expect(request(third_port, "/serial/start-status", "original", token), first)
                     expect(third("SELECT count(*) FROM ns_serial_saga_intent WHERE payload_json!='null';"), "0")
+                    archived = authority(third_port, successor, "original")
+                    expect(archived, (200, f"{saga}|COMPENSATED|{third('SELECT revision FROM ns_serial_saga;')}".encode()))
+                    third("CREATE TABLE retained AS SELECT * FROM ns_serial_saga_retention;")
+                    for mutation in ("DELETE FROM ns_serial_saga_retention",
+                                     "UPDATE ns_serial_saga_retention SET intent_payload_digests='{}'",
+                                     """UPDATE ns_serial_saga_retention SET intent_payload_digests=
+                                        intent_payload_digests || jsonb_build_object('extra',repeat('a',64))"""):
+                        third(mutation + ";")
+                        incomplete_terminal()
+                        third("DELETE FROM ns_serial_saga_retention; INSERT INTO ns_serial_saga_retention SELECT * FROM retained;")
+                        expect(authority(third_port, successor, "original"), archived)
+                    expect(request(third_port, "/serial/enqueue", start_wire, token), first)
+                    print("DC-28/29/35 terminal identity PASS: original input or exact archived roster required after two hops")
                     expect(request(third_port, "/serial/management-audit", audit, operator),
                            (200, f"{pre_terminal['receiptId']}|pre-terminal|CONFLICT".encode()))
                     print("DC-35/40 Saga authority PASS: incomplete business, checkpoint, pool or lane never reports valid status")
@@ -3129,6 +3154,20 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             expect(coordinator("SELECT phase,receipt_id IS NULL FROM ns_serial_saga_cutover;"), "SOURCE|t")
             expect(call("recover-status", wire, operator), (503, b"UNKNOWN"))
             coordinator("UPDATE ns_serial_saga_recovery_evidence SET expected_revision=expected_revision-1;")
+            coordinator("""
+                CREATE TABLE original_retention AS SELECT * FROM ns_serial_saga_retention;
+                UPDATE ns_serial_saga_retention SET intent_payload_digests='{}';
+            """)
+            expect(call("move-freeze", plan, operator), (409, b"FENCED"))
+            expect(coordinator("SELECT phase,receipt_id IS NULL,drain_deadline IS NULL FROM ns_serial_saga_cutover;"),
+                   "SOURCE|t|t")
+            expect(target("SELECT phase FROM ns_serial_saga_cutover;"), "STANDBY")
+            coordinator("""
+                DELETE FROM ns_serial_saga_retention;
+                INSERT INTO ns_serial_saga_retention SELECT * FROM original_retention;
+                DROP TABLE original_retention;
+            """)
+            expect((coordinator(audit_sql), coordinator(archived_sql)), before)
             retired = call("move-freeze", plan, operator)
             expect(retired[0], 200)
             expect(call("recover", wire, operator), (409, b"FENCED"))

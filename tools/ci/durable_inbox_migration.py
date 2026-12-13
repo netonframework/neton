@@ -107,6 +107,57 @@ def migrated_keys(binary):
         call("open", args)
         unavailable(old)
         available()
+
+        def incomplete_pool():
+            unavailable(new)
+            expect(read(new, keys[1], action="accept"), (503, b"UNKNOWN"))
+            expect(call("lookup", lookup), b"UNKNOWN")
+
+        # Keep activation and the Inbox fence intact. A different tenant's roster
+        # must not authorize this key, even when the number of members is unchanged.
+        def roster(tenant):
+            dst("""
+                ALTER TABLE nd_result_pool_move_scope DISABLE TRIGGER nd_keep_result_pool_move_scope;
+                UPDATE nd_result_pool_move_scope SET tenant=:'tenant';
+                ALTER TABLE nd_result_pool_move_scope ENABLE TRIGGER nd_keep_result_pool_move_scope;
+            """, tenant=tenant)
+
+        roster("other")
+        incomplete_pool()
+        roster(scope["tenant"])
+        available()
+
+        def pooled_marker(enabled):
+            dst("""
+                ALTER TABLE nd_inbox_cutover DISABLE TRIGGER nd_inbox_keep_cutover;
+                ALTER TABLE nd_inbox_cutover DISABLE TRIGGER nd_keep_result_pool_fence;
+                UPDATE nd_inbox_cutover SET result_pool_managed=:'enabled'::boolean;
+                ALTER TABLE nd_inbox_cutover ENABLE TRIGGER nd_keep_result_pool_fence;
+                ALTER TABLE nd_inbox_cutover ENABLE TRIGGER nd_inbox_keep_cutover;
+            """, enabled=enabled)
+
+        pooled_marker("false")
+        incomplete_pool()
+        pooled_marker("true")
+        available()
+
+        # Same scope, counts and offer, but not the snapshot that was verified.
+        def snapshot(digest):
+            dst("""
+                ALTER TABLE nd_result_pool_move DISABLE TRIGGER nd_keep_result_pool_move;
+                UPDATE nd_result_pool_move SET snapshot=jsonb_set(snapshot,'{scopes,0,digest}',to_jsonb(:'digest'::text));
+                ALTER TABLE nd_result_pool_move ENABLE TRIGGER nd_keep_result_pool_move;
+            """, digest=digest)
+
+        original = plan["snapshot"]["scopes"][0]["digest"]
+        snapshot(("0" if original[0] != "0" else "1") + original[1:])
+        incomplete_pool()
+        snapshot(original)
+        available()
+        dst("UPDATE nd_migration_control SET cursor_pos=cursor_pos+1;")
+        incomplete_pool()
+        dst("UPDATE nd_migration_control SET cursor_pos=cursor_pos-1;")
+        available()
         dst("UPDATE nd_migration_control SET verified_version=NULL,verified_digest=NULL;")
         unavailable(new)
         expect(call("lookup", lookup), b"UNKNOWN")
@@ -127,7 +178,7 @@ def migrated_keys(binary):
             expect(sql("SELECT balance,applies FROM ledger;"), "0|0")
             expect(sql("SELECT count(*) FROM nd_async_inbox;"), "2")
             expect(sql("SELECT receipt_id FROM nd_async_result_pool_charge;"), ids[0])
-        print("DC-29/DC-35/DC-40 PASS: original and alias retain distinct receipts; incomplete authority fails closed")
+        print("DC-29/DC-35/DC-40/DC-47 PASS: original and alias retain distinct receipts; incomplete authority fails closed")
 
 
 def verify_restored_control_proofs(binary, source, source_sql, target, target_sql, *, outbox=False):

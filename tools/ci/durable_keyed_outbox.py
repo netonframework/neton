@@ -272,6 +272,24 @@ def run(binary):
         expect(call("find-next", body("never")), (200, b"NOT_FOUND"))
         sql("UPDATE nd_outbox_writer SET generation=1;")
 
+        sql("""
+            CREATE SEQUENCE changed_writer;
+            CREATE FUNCTION change_writer() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                UPDATE nd_outbox_writer SET generation=generation+1;
+                IF FOUND THEN PERFORM nextval('changed_writer'); END IF;
+                RETURN NULL;
+            END $$;
+            CREATE CONSTRAINT TRIGGER change_writer AFTER INSERT ON nd_outbox
+                DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION change_writer();
+        """)
+        expect(call("join", body("writer-change", deadline=end)), (503, b"UNKNOWN"))
+        expect(sql("SELECT is_called FROM changed_writer;"), "t")
+        expect(sql("SELECT generation FROM nd_outbox_writer;"), "1")
+        expect(counts(), "1|4|4")
+        sql("DROP TRIGGER change_writer ON nd_outbox;")
+        expect(call("find", body("writer-change")), (200, b"NOT_FOUND"))
+
         # Fill the remaining key budget with fixture tombstones, then verify a replay still works.
         sql("""
             INSERT INTO nd_submission(namespace,tenant,caller_scope,submission_key,request_digest,retention_until)

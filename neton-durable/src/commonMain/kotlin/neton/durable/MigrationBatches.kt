@@ -304,20 +304,6 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
         return binding
     }
 
-    @Serializable
-    private data class PendingOwner(
-        val payload: MigrationOwnedPayload, val batch: String, val receipt: String,
-        val version: Long, val inputDigest: String, val retention: String,
-    )
-
-    @Serializable
-    private data class ClosedExternalOwner(val pending: PendingOwner, val source: FrozenExternalPayload,
-        val cursorBefore: Long, val cursorAfter: Long)
-
-    @Serializable
-    private data class ClosedExternalOwners(val sourceResource: String, val sourceTenant: String,
-        val owners: List<ClosedExternalOwner>)
-
     private data class PendingOwnerRow(val pending: PendingOwner, val source: FrozenExternalPayload?,
         val cursorBefore: Long, val cursorAfter: Long)
 
@@ -481,14 +467,6 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
             PendingOwnerRow(pending, source, row.long("cursor_before"), row.long("cursor_after"))
         }
     }
-
-    private suspend fun DbContext.ownerManifestDigest(owners: List<PendingOwner>): String =
-        fetchAll("SELECT encode(sha256(convert_to(:wire,'UTF8')),'hex') AS digest",
-            mapOf("wire" to ("neton-owned-payload-manifest-v1:" + Json.encodeToString(owners)))).single().string("digest")
-
-    private suspend fun DbContext.closedExternalDigest(manifest: ClosedExternalOwners): String =
-        fetchAll("SELECT encode(sha256(convert_to(:wire,'UTF8')),'hex') AS digest",
-            mapOf("wire" to ("neton-closed-external-owner-manifest-v1:" + Json.encodeToString(manifest)))).single().string("digest")
 
     private suspend fun DbContext.mapSource(query: Map<String, String>, record: MigrationSourceRecord): MigrationRecordMapping {
         val (resource, table, key, consumer) = record.identity

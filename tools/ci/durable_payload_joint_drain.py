@@ -500,6 +500,8 @@ def run_owned(binary):
         expect(target_exists(target_key), True)
         expect(call("external-payload/copy", f"owned-copy|owner-b|{copy}"), (409, b"REFUSED"))
 
+        # Make collection due before signing: retention is part of the immutable owner manifest.
+        target_sql("UPDATE nd_payload SET retain_until=now(),upload_until=now() WHERE object_key=:'key';", key=target_key)
         record = target_sql("""
             SELECT b.request_digest,extract(epoch FROM o.retain_until)::text,p.target_owner
             FROM nd_migration_batch_payload p
@@ -661,6 +663,28 @@ def run_owned(binary):
         expect(lookup(), (403, b"FORBIDDEN"))
         expect(lookup(original_batch="absent"), (404, b"NOT_FOUND"))
         expect(lookup(slot="absent"), (404, b"NOT_FOUND"))
+        # A renamed slot must neither manufacture a new authorized key nor prove the original absent.
+        def rename_slot(old, new):
+            expect(target_sql("UPDATE nd_migration_batch_payload SET slot=:'new' WHERE batch_id=:'batch' "
+                              "AND slot=:'old' RETURNING object_key;", old=old, new=new, batch=batch), target_key)
+
+        rename_slot("body", "alias")
+        try:
+            expect(lookup("owner-a", slot="alias"), (503, b"UNKNOWN"))
+            expect(lookup(), (503, b"UNKNOWN"))
+            expect(call("external-payload/copy", f"owned-copy|owner-a|{copy}"), (409, b"REFUSED"))
+        finally:
+            rename_slot("alias", "body")
+        # The request digest and the live owner reference still match a forged batch receipt.
+        expect(target_sql("UPDATE nd_migration_batch SET receipt_id=gen_random_uuid() WHERE batch_id=:'batch' "
+                          "RETURNING request_digest;", batch=batch), request_digest)
+        try:
+            expect(lookup("owner-a"), (503, b"UNKNOWN"))
+            for suffix in ("", f"|{uuid.uuid4()}"):
+                expect(call("external-payload/copy", f"owned-copy|owner-a|{copy}{suffix}"), (409, b"REFUSED"))
+        finally:
+            target_sql("UPDATE nd_migration_batch SET receipt_id=:'receipt' WHERE batch_id=:'batch';",
+                       receipt=copied["receiptId"], batch=batch)
         # A matching request digest alone cannot authenticate a different persisted source.
         for column, original in (("owner_source_resource", "origin"), ("owner_source_tenant", "local")):
             expect(target_sql(f"UPDATE nd_migration_batch_payload SET {column}='other' WHERE batch_id=:'batch' "
@@ -684,10 +708,20 @@ def run_owned(binary):
         expect(probe("read", "owner-a"), (200, value.encode()))
         expect(probe("read", pin), (409, b"REFUSED"))
         expect(probe("attach", "owner-b"), (409, b"REFUSED"))
-        target_sql("UPDATE nd_payload SET retain_until=now(),upload_until=now() WHERE object_key=:'key';", key=target_key)
         expect(call("external-payload/collect-key", target_key), (409, b"REFUSED"))
         expect(probe("detach", "owner-b"), (409, b"REFUSED"))
         with ThreadPoolExecutor(1) as reader:
+            with _hold_fixture_lock(target_sql, "SELECT pg_backend_pid() FROM payload_renew_gate FOR UPDATE;",
+                                    "original slot replaced and restored after MinIO GET") as reached:
+                replaced = reader.submit(lookup, "owner-a")
+                reached(1)
+                rename_slot("body", "alias")
+                rename_slot("alias", "body")
+            expect(replaced.result(timeout=8), (503, b"UNKNOWN"))
+            expect(target_sql("SELECT count(*) FROM nd_payload_reader;"), "0")
+            expect(target_sql("SELECT count(*) FROM fixture_verified_get;"), "2")
+            expect(json.loads(ok("external-payload/copy", f"owned-copy|owner-a|{copy}")), copied)
+            print("DC-29/DC-47 owner manifest PASS: renamed slot, substituted receipt and slot ABA after GET")
             with _hold_fixture_lock(target_sql, "SELECT pg_backend_pid() FROM payload_renew_gate FOR UPDATE;",
                                     "owner revoked and restored after MinIO GET") as reached:
                 stale = reader.submit(lookup, "owner-a")
@@ -705,7 +739,7 @@ def run_owned(binary):
             expect(stale.result(timeout=8), (503, b"UNKNOWN"))
             expect(target_sql("SELECT count(*) FROM nd_payload_reader;"), "0")
             expect(lookup("owner-a"), (200, value.encode()))
-            expect(target_sql("SELECT count(*) FROM fixture_verified_get;"), "3")
+            expect(target_sql("SELECT count(*) FROM fixture_verified_get;"), "4")
             with _hold_fixture_lock(target_sql, "SELECT pg_backend_pid() FROM payload_renew_gate FOR UPDATE;",
                                     "owned payload verified GET") as reached:
                 in_flight = reader.submit(lookup, "owner-a")
@@ -714,7 +748,7 @@ def run_owned(binary):
                 expect(call("external-payload/collect-key", target_key), (409, b"REFUSED"))
                 expect(target_exists(target_key), True)
             expect(in_flight.result(timeout=8), (503, b"UNKNOWN"))
-        expect(target_sql("SELECT count(*) FROM fixture_verified_get;"), "4")
+        expect(target_sql("SELECT count(*) FROM fixture_verified_get;"), "5")
         expect(target_sql("SELECT count(*) FROM nd_payload_reader;"), "0")
         expect(probe("detach", "owner-a"), (409, b"REFUSED"))
         expect(lookup("owner-a"), (503, b"UNKNOWN"))
@@ -735,7 +769,7 @@ def run_owned(binary):
         expect(lookup(slot="absent"), (503, b"UNKNOWN"))
         expect(lookup("owner-a"), (503, b"UNKNOWN"))
         expect(target_sql("SELECT count(*) FROM nd_payload_reader;"), "0")
-        expect(target_sql("SELECT count(*) FROM fixture_verified_get;"), "4")
+        expect(target_sql("SELECT count(*) FROM fixture_verified_get;"), "5")
         expect(json.loads(ok("external-payload/copy", f"owned-copy|owner-a|{copy}")), copied)
         expect(target_sql("SELECT count(*) FROM nd_payload_ref;"), "0")
         expect(target_exists(target_key), False)

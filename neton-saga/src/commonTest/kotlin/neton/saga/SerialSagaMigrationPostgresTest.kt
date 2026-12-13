@@ -333,10 +333,21 @@ class SerialSagaMigrationPostgresTest {
                     intent_payload_digests='{}'::jsonb WHERE saga_id=CAST(:id AS uuid)
             """.trimIndent(), mapOf("id" to id)) == 1L)
         }
+        assertNull(a.freeze(plan, b::reservation))
+        assertNull(a.retirement(plan))
+        assertFailsWith<SerialSagaWriterFenced> { from.findStart("flow", "retained") }
+        val key = mapOf("id" to id)
+        source.execute("""
+            UPDATE ns_serial_saga_retention SET terminal_at=clock_timestamp()-interval '1 second',
+                archived_at=NULL,input_sha256=NULL,intent_payload_digests=NULL WHERE saga_id=CAST(:id AS uuid)
+        """.trimIndent(), key)
+        source.execute("UPDATE ns_serial_saga_intent SET deadline_ms=1,due_ms=0 WHERE saga_id=CAST(:id AS uuid)", key)
+        val archive = SerialSagaArchiveCommand(id, "archive-retained", assertNotNull(from.status(id)).revision)
+        val decision = from.archiveStore(1).archive(archive, "operator") { true }
+        assertEquals(CommandDecision.APPLIED, decision.decision)
         assertNotNull(a.freeze(plan, b::reservation))
         assertNotNull(b.activate(plan, a::retirement))
         val query = "SELECT to_jsonb(r)::text AS doc FROM ns_serial_saga_retention r WHERE saga_id=CAST(:id AS uuid)"
-        val key = mapOf("id" to id)
         assertEquals(source.fetchAll(query, key).single().string("doc"), target.fetchAll(query, key).single().string("doc"))
     }
 

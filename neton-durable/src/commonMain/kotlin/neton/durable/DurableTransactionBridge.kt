@@ -206,7 +206,10 @@ internal class DurableTransactionBridge(private val db: DbContext, private val w
             proof.shared = write && eventOnly && binding.boolean("shared_gate")
             if (verifyWriter) {
                 val tuple = binding.string("writer_tuple")
-                proof.checks.add { db.verifyLockedOutboxWriter(tuple) }
+                val relation = if (write && eventOnly) binding.string("writer_relation") else null
+                proof.checks.add {
+                    if (relation == null || !db.writerLockUnchanged(relation)) db.verifyLockedOutboxWriter(tuple)
+                }
             }
             if (write) outboxContinuationAdmission { block() } else block()
         }
@@ -237,6 +240,18 @@ internal class DurableTransactionBridge(private val db: DbContext, private val w
             }
         }
     }
+
+    // EVENT already holds the singleton row lock. Any local DML (including
+    // deferred triggers) also holds RowExclusiveLock until transaction end.
+    // Only skip the second row read when we can prove the original read lock
+    // is still held and this backend acquired no stronger relation lock.
+    private suspend fun DbContext.writerLockUnchanged(relation: String): Boolean =
+        fetchAll("""
+            SELECT 1 FROM pg_catalog.pg_locks
+            WHERE pid=pg_backend_pid() AND locktype='relation' AND granted
+              AND relation=CAST(CAST(:relation AS text) AS oid)
+            HAVING bool_or(mode='RowShareLock') AND bool_and(mode IN ('AccessShareLock','RowShareLock'))
+        """.trimIndent(), mapOf("relation" to relation)).isNotEmpty()
 
     private suspend fun DbContext.transactionLimits(lockMillis: Int = 5_000) =
         limitDurableWaits(lockMillis = lockMillis, requireReadCommitted = true)
@@ -294,10 +309,12 @@ private const val EVENT_GATE = """
             WHERE k.attrelid=keys_table AND k.attname='operation_id' AND NOT k.attisdropped
         )
     ), parallel_writer AS MATERIALIZED (
-        SELECT resource_id,generation,writable,drain_deadline IS NOT NULL AS draining,true AS shared_gate,ctid::text AS writer_tuple
+        SELECT resource_id,generation,writable,drain_deadline IS NOT NULL AS draining,true AS shared_gate,
+            ctid::text AS writer_tuple,tableoid::text AS writer_relation
         FROM nd_outbox_writer WHERE singleton AND (SELECT enabled FROM profile) FOR SHARE
     ), serial_writer AS MATERIALIZED (
-        SELECT resource_id,generation,writable,drain_deadline IS NOT NULL AS draining,false AS shared_gate,ctid::text AS writer_tuple
+        SELECT resource_id,generation,writable,drain_deadline IS NOT NULL AS draining,false AS shared_gate,
+            ctid::text AS writer_tuple,tableoid::text AS writer_relation
         FROM nd_outbox_writer WHERE singleton AND NOT (SELECT enabled FROM profile) FOR UPDATE
     )
     SELECT * FROM parallel_writer UNION ALL SELECT * FROM serial_writer
