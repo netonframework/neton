@@ -127,7 +127,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
         first_dependency_status=409, settlement_lock=None, sustained=False, pool_race=False, nested_trace=False,
         terminal_wait=False, next_hop=False, prepare_successor=None, worker_fencing=False, enlisted_start=False,
         business_start=False, transition_integrity=False, retry_integrity=False, dynamic_commands=False,
-        late_after_stop=False, late_reconciliation=False):
+        late_after_stop=False, late_reconciliation=False, recovery_race=None):
     assert not late_after_stop or interruption == "CANCELLED"
     assert not dynamic_commands or manual
     assert not business_start or (migrate and (dependencies or next_hop))
@@ -718,7 +718,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             print(f"DC-05/N12-05 Saga HTTP {interruption} PASS: original capture queried once after restart")
             return
 
-        if late_reconciliation:
+        if late_reconciliation or recovery_race:
             start_wire = json.dumps(dict(key="late-reconciliation", version=1, input="order-7"))
             started = call("start", start_wire)
             expect(started[0], 200)
@@ -744,6 +744,55 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                     DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
                     WHEN (NEW.operation='capture') EXECUTE FUNCTION stall_capture();
             """)
+            if recovery_race:
+                # Exhaust the original policy without changing its definition. Both
+                # writers must preserve this stop even if the deferred UPDATE expires.
+                coordinator("""
+                    UPDATE ns_serial_saga_intent SET attempt=attempt_limit,due_ms=0
+                    WHERE operation='capture' AND attempt=1 AND result_json IS NULL;
+                """)
+                progress()
+                expect(call("status", saga), (200, b"NEEDS_ATTENTION|1|capture"))
+                revision = int(coordinator("SELECT revision FROM ns_serial_saga WHERE stop_reason='ATTEMPTS_EXHAUSTED';"))
+                wire = json.dumps(dict(evidence["capture"], commandId="recover-capture",
+                                       expectedRevision=revision, evidenceId="capture-proof"))
+                _, other = boot()
+                managed_first = recovery_race == "recovery-first"
+                writers = [(port, "/serial/recover", wire, operator), (other, "/serial/result", capture, token)]
+                if not managed_first:
+                    writers.reverse()
+                with ThreadPoolExecutor(2) as pool:
+                    with _hold_fixture_lock(coordinator, """
+                        UPDATE ns_serial_saga_intent SET deadline_ms=
+                            floor(extract(epoch FROM clock_timestamp())*1000)::bigint+2000
+                        WHERE operation='capture' AND result_json IS NULL;
+                        SELECT pg_backend_pid() FROM ns_serial_saga FOR UPDATE;
+                    """.strip(), recovery_race, commit_on_release=True) as blocked:
+                        first = pool.submit(request, *writers[0])
+                        blocked(1)
+                        second = pool.submit(request, *writers[1])
+                        blocked(2)
+                    replies = first.result(timeout=6), second.result(timeout=6)
+                receipt, callback = replies if managed_first else replies[::-1]
+                expect(callback, (200, b"DUPLICATE" if managed_first else b"APPLIED"))
+                expect(receipt[0], 200)
+                expect(json.loads(receipt[1])["decision"], "APPLIED" if managed_first else "CONFLICT")
+                expect(coordinator("SELECT last_value,is_called FROM crossed_deadline;"), "1|t")
+                expect(call("recover-status", wire, operator), receipt)
+                expect(call("recover", wire, operator), receipt)
+                expect(call("result", capture), (200, b"DUPLICATE"))
+                expect(call("status", saga), (200, b"COMPENSATING|1|refund"))
+                expect(coordinator("""
+                    SELECT revision,stop_reason,
+                        (SELECT count(*) FROM ns_serial_saga_recovery_evidence),
+                        (SELECT count(*) FROM nd_management_command JOIN nd_management_audit USING(receipt_id)
+                         WHERE nd_management_command.command_id='recover-capture'),
+                        (SELECT count(*) FROM ns_serial_saga_intent WHERE operation='refund' AND attempt=0),
+                        (SELECT count(*) FROM ns_serial_saga_pending_capacity WHERE lane='COMPENSATION')
+                    FROM ns_serial_saga;
+                """), f"{revision+1}|ATTEMPTS_EXHAUSTED|{int(managed_first)}|1|1|1")
+                print(f"DC-39 {recovery_race} PASS: deferred expiry preserves original stop and one refund")
+                return
             with ThreadPoolExecutor(1) as pool:
                 with _hold_fixture_lock(coordinator, """
                     UPDATE ns_serial_saga_intent SET due_ms=0,
@@ -4030,6 +4079,8 @@ if __name__ == "__main__":
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
     if args.recovery_proof_only:
+        for order in ("recovery-first", "callback-first"):
+            run(binary, recovery_race=order)
         run(binary, manual=True)
         run(binary, manual=True, dynamic_commands=True)
         raise SystemExit(0)
@@ -4069,6 +4120,8 @@ if __name__ == "__main__":
     run(binary, enlisted_start=True)
     run(binary, transition_integrity=True)
     run(binary, late_reconciliation=True)
+    for order in ("recovery-first", "callback-first"):
+        run(binary, recovery_race=order)
     run(binary, version_rollout=True)
     run(binary, manual=True)
     run(binary, manual=True, dynamic_commands=True)

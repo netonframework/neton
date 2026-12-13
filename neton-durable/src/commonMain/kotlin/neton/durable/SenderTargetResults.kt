@@ -342,6 +342,11 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
     suspend fun awaitResults(operationId: String, waitMillis: Long, access: OutboxReadAccess): SenderResultPlanStatus =
         pollResults(waitMillis) { status(operationId, access) }
 
+    /** A single target's terminal result does not imply completion of its siblings. */
+    suspend fun awaitResult(operationId: String, targetId: String, waitMillis: Long,
+        access: OutboxReadAccess): SenderResultPlanStatus =
+        pollTargetResult(targetId, waitMillis) { status(operationId, access) }
+
     internal suspend fun statusAt(operationId: String, access: OutboxReadAccess,
         verifyAuthority: (suspend () -> MigrationActivationReceipt?)?): SenderResultPlanStatus {
         boundary(operationId)

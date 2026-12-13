@@ -77,6 +77,11 @@ class OutboxAuthorityRead(
         } ?: OutboxOperationStatus.Unknown
     }
 
+    /** Resolve the current writer on every observation. A handoff is not a business result. */
+    suspend fun awaitHandoff(scope: OutboxScope, operationId: String, waitMillis: Long,
+        access: OutboxReadAccess): OutboxOperationStatus =
+        pollHandoff(waitMillis) { status(scope, operationId, access) }
+
     /** Observe the whole invocation only at the proven target under its current writer fence. */
     suspend fun fanOutStatus(scope: OutboxScope, invocationId: String, access: OutboxReadAccess): OutboxFanOutStatus =
         OutboxFanOut(targetDb, scope, writer).status(invocationId, access) { boundedResolver.resolve() }
@@ -89,6 +94,10 @@ class OutboxAuthorityRead(
     suspend fun awaitSenderResults(scope: OutboxScope, operationId: String, waitMillis: Long,
         access: OutboxReadAccess): SenderResultPlanStatus =
         pollResults(waitMillis) { senderResultStatus(scope, operationId, access) }
+
+    suspend fun awaitSenderResult(scope: OutboxScope, operationId: String, targetId: String, waitMillis: Long,
+        access: OutboxReadAccess): SenderResultPlanStatus =
+        pollTargetResult(targetId, waitMillis) { senderResultStatus(scope, operationId, access) }
 
     suspend fun awaitFanOutHandoff(scope: OutboxScope, invocationId: String, waitMillis: Long,
         access: OutboxReadAccess): OutboxFanOutStatus =

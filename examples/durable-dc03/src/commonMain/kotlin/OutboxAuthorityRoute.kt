@@ -409,11 +409,13 @@ internal fun RequestEngine.outboxAuthorityStatusRoute(db: DbContext, read: Outbo
         }
         val mode = ctx.request.text()
         var checks = 0
-        val observation = read.awaitSenderResults(scope, id, if (mode.isEmpty()) 0L else 2000L) { observedScope, observedId ->
+        val access = OutboxReadAccess { observedScope, observedId ->
             checks++
             observedScope == scope && observedId == id && ctx.request.headers["Authorization"] == auth &&
-                (mode != "revoke" || checks <= 3)
+                (mode.substringBefore(':') != "revoke" || checks <= 3)
         }
+        val observation = if (':' in mode) read.awaitSenderResult(scope, id, mode.substringAfter(':'), 2000L, access)
+            else read.awaitSenderResults(scope, id, if (mode.isEmpty()) 0L else 2000L, access)
         ctx.response.status = when (observation) {
             is SenderResultPlanStatus.Found -> HttpStatus.OK
             SenderResultPlanStatus.Unknown -> HttpStatus.SERVICE_UNAVAILABLE
@@ -436,8 +438,12 @@ internal fun RequestEngine.outboxAuthorityStatusRoute(db: DbContext, read: Outbo
             ctx.response.text("invalid operation id")
             return@post null
         }
-        val observation = read.status(scope, id, OutboxReadAccess { observedScope, observedId ->
-            observedScope == scope && observedId == id && ctx.request.headers["Authorization"] == auth
+        val mode = ctx.request.text()
+        var checks = 0
+        val observation = read.awaitHandoff(scope, id, if (mode.isEmpty()) 0L else 2000L, OutboxReadAccess { observedScope, observedId ->
+            checks++
+            observedScope == scope && observedId == id && ctx.request.headers["Authorization"] == auth &&
+                (mode != "revoke" || checks <= 3)
         })
         if (observation == OutboxOperationStatus.Unknown) ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
         if (observation == OutboxOperationStatus.Forbidden) ctx.response.status = HttpStatus.FORBIDDEN

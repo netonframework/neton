@@ -202,9 +202,7 @@ internal class OutboxReader(private val db: DbContext, private val bridge: Durab
 
     suspend fun awaitHandoff(operationId: String, waitMillis: Long, access: OutboxReadAccess): OutboxOperationStatus {
         checkBoundary(operationId)
-        return pollOutbox(waitMillis, OutboxOperationStatus.Unknown, { status(operationId, access) }) {
-            it is OutboxOperationStatus.Found && !it.view.handoffFinished()
-        }
+        return pollHandoff(waitMillis) { status(operationId, access) }
     }
 
     suspend fun reconcileHandoff(operationId: String, access: OutboxReadAccess,
@@ -312,6 +310,11 @@ internal class OutboxReader(private val db: DbContext, private val bridge: Durab
 private fun OutboxOperationView.handoffFinished() =
     deliveryState == OutboxDeliveryState.HANDED_OFF || deliveryState == OutboxDeliveryState.QUARANTINED
 
+internal suspend fun pollHandoff(waitMillis: Long, read: suspend () -> OutboxOperationStatus): OutboxOperationStatus =
+    pollOutbox(waitMillis, OutboxOperationStatus.Unknown, read) {
+        it is OutboxOperationStatus.Found && !it.view.handoffFinished()
+    }
+
 internal suspend fun pollFanOut(waitMillis: Long, read: suspend () -> OutboxFanOutStatus): OutboxFanOutStatus =
     pollOutbox(waitMillis, OutboxFanOutStatus.Unknown, read) {
         it is OutboxFanOutStatus.Found && it.members.any { member -> !member.handoffFinished() }
@@ -321,6 +324,21 @@ internal suspend fun pollResults(waitMillis: Long, read: suspend () -> SenderRes
     pollOutbox(waitMillis, SenderResultPlanStatus.Unknown, read) {
         it is SenderResultPlanStatus.Found && it.targets.any { target -> target.terminal == null }
     }
+
+/** Select only after validating the complete fixed plan; a missing member of a damaged plan is Unknown. */
+internal suspend fun pollTargetResult(targetId: String, waitMillis: Long,
+    read: suspend () -> SenderResultPlanStatus): SenderResultPlanStatus {
+    require(targetId.isNotBlank())
+    return pollResults(waitMillis) {
+        when (val plan = read()) {
+            is SenderResultPlanStatus.Found -> {
+                val target = plan.targets.singleOrNull { it.target.identity.target == targetId }
+                if (target == null) SenderResultPlanStatus.NotFound else SenderResultPlanStatus.Found(listOf(target))
+            }
+            else -> plan
+        }
+    }
+}
 
 /** Every observation includes fresh authorization and writer checks. Never reuse an earlier snapshot on timeout. */
 private suspend fun <T : Any> pollOutbox(budget: Long, unknown: T, read: suspend () -> T, pending: (T) -> Boolean): T {

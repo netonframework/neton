@@ -243,6 +243,11 @@ def run(binary):
         expect(status, 200)
         observations = json.loads(body)["targets"]
         expect(request(port, status_path, "wait", auth), (200, body))
+        for name, item in zip(("audit", "ledger"), observations):
+            code, selected = request(port, status_path, "wait:" + name, auth)
+            expect(code, 200)
+            expect(json.loads(selected)["targets"], [item])
+        expect(request(port, status_path, "wait:absent", auth)[0], 404)
         expect([(item["target"]["identity"], item["terminal"]["state"]) for item in observations],
                [(identities["audit"], "FAILED"), (identities["ledger"], "SUCCEEDED")])
         for name, observation in zip(("audit", "ledger"), observations):
@@ -289,6 +294,10 @@ def run(binary):
         revoked, hidden = request(port, f"/outbox/authority-result-status/{query_id}", "revoke", auth)
         expect(revoked, 403)
         expect(set(json.loads(hidden)), {"type"})
+        for name in ("ledger", "audit"):
+            revoked, hidden = request(port, f"/outbox/authority-result-status/{query_id}", "revoke:" + name, auth)
+            expect(revoked, 403)
+            expect(set(json.loads(hidden)), {"type"})
         expect(request(port, command_path + "query", json.dumps(query_payload), auth), (200, query_id.encode()))
         expect(request(port, command_path + "query-transaction", json.dumps(query_payload), auth), (200, query_id.encode()))
         changed = dict(query_payload, retentionUntil=expiry + 599)

@@ -139,13 +139,16 @@ internal fun RequestEngine.senderResultFixture(store: SenderTargetResults, clien
             } else {
                 val cmd = Json.decodeFromString<FixtureResultQuery>(wire)
                 var checks = 0
-                val response = if (op == "status") Json.encodeToString<SenderResultPlanStatus>(
-                    store.awaitResults(cmd.operationId, cmd.waitMillis) { _, id ->
+                val response = if (op == "status") {
+                    val access = neton.durable.OutboxReadAccess { _, id ->
                         checks++
                         if (cmd.waitMillis > 0 && checks == 3) firstSnapshot.complete(id)
                         true
-                    })
-                else store.reconcile(cmd.operationId, cmd.target, { _, _ -> true }) { target ->
+                    }
+                    val observation = if (cmd.target.isEmpty()) store.awaitResults(cmd.operationId, cmd.waitMillis, access)
+                        else store.awaitResult(cmd.operationId, cmd.target, cmd.waitMillis, access)
+                    Json.encodeToString<SenderResultPlanStatus>(observation)
+                } else store.reconcile(cmd.operationId, cmd.target, { _, _ -> true }) { target ->
                     val name = target.identity.target
                     val body = FixtureResultEnvelope(target.identity, if (name == "ledger") 7 else 13, target.acceptUntil)
                     val result = client.request(HttpClientRequest(HttpClientMethod.Post,

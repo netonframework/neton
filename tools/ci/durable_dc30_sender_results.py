@@ -105,6 +105,8 @@ def run(binary):
         expect(result(origin, "register", register), (503, b"UNKNOWN"))
         expect(call(origin, "/outbox/find", dict(key="original")), (200, b"UNKNOWN"))
         view(origin, "Unknown")
+        for name in ("audit", "ledger"):
+            expect(result(origin, "status", dict(q, target=name)), result(origin, "status", q))
         src("UPDATE nd_result_target SET message_id='substitute' WHERE target_id='ledger';")
         src("INSERT INTO nd_result_target SELECT * FROM saved_target; DROP TABLE saved_target;")
         expect(call(origin, "/outbox/find", dict(key="original")), (200, b"UNKNOWN"))
@@ -369,6 +371,14 @@ def run(binary):
 
         worker, destination = observer(target, bindings[1])
         expect(view(destination), before)
+        for name, item in zip(("audit", "ledger"), before["targets"]):
+            expect(item["target"]["identity"]["target"], name)
+            code, selected = result(destination, "status", dict(q, target=name, waitMillis=0))
+            expect(code, 200)
+            expect(json.loads(selected)["targets"], [item])
+        code, missing = result(destination, "status", dict(q, target="absent"))
+        expect(code, 200)
+        expect(json.loads(missing)["type"].endswith("NotFound"), True)
         expect(diagnostic(dst, "audit"), original_diagnostic)
         expect(result(destination, "register", register), (200, raw))
         expect(call(destination, "/outbox/find", dict(key="original")), (200, raw))
@@ -409,9 +419,11 @@ def run(binary):
         stack.callback(ack_thread.join, 5)
         stack.callback(ack_relay.shutdown)
         _, publisher = observer(source, bindings[0], ack_relay.server_port)
-        with ThreadPoolExecutor(max_workers=1) as pool:
+        with ThreadPoolExecutor(max_workers=2) as pool:
             waiting = pool.submit(result, destination, "status", dict(q, waitMillis=5000))
             expect(result(destination, "snapshot", {}), (200, raw))
+            completed = pool.submit(result, destination, "status", dict(q, target="audit", waitMillis=5000))
+            expect(json.loads(completed.result(timeout=2)[1])["targets"], [before["targets"][0]])
             expect(waiting.done(), False)
             expect(result(publisher, "transmit", dict(q, receipt=json.loads(success))), (503, b"UNKNOWN"))
             expect(waiting.result(timeout=6), result(destination, "status", q))
