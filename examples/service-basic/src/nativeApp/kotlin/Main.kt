@@ -1,6 +1,8 @@
 package sample
 
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.flow.first
+import neton.core.service.ServiceContext
 import neton.application.Neton
 import neton.core.annotations.Logic
 import neton.core.annotations.Service
@@ -21,8 +23,9 @@ class InboxService(private val state: SharedState, private val readiness: Servic
 }
 
 @Service(dependsOn = ["inbox"])
-class ProducerService(private val state: SharedState) : NetonService {
+class ProducerService(private val state: SharedState, private val context: ServiceContext) : NetonService {
     override suspend fun run() {
+        context.accepting.first { it }
         state.message.complete("Service message received")
     }
 }

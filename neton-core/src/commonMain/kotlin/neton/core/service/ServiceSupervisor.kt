@@ -10,15 +10,20 @@ internal class ServiceSupervisor(
     private val scope: CoroutineScope,
     private val plan: List<Pair<Definition, ServiceOptions>>,
     private val events: DomainEventBus,
+    private val clock: TimeSource = TimeSource.Monotonic,
     private val onError: (String, Throwable) -> Unit,
 ) : NetonLifecycle {
     private class Slot(val definition: Definition, val options: ServiceOptions) {
         val started = CompletableDeferred<Unit>()
+        var ready = false
+        var healthy = false
+        var current: ServiceReadiness? = null
         var instance: NetonService? = null
         lateinit var job: Job
     }
 
     private val slots = mutableListOf<Slot>()
+    private val byName = mutableMapOf<String, Slot>()
     private var stopping = false
     private var remaining = plan.size
     private var serving = false
@@ -32,7 +37,25 @@ internal class ServiceSupervisor(
 
     fun markServing() {
         checkFailure()
+        check(!stopping) { "Service runtime already stopping" }
+        slots.firstOrNull { it.definition.required && !it.healthy }?.let {
+            error("Required service ${it.definition.name} unavailable during startup")
+        }
         serving = true
+        refreshAdmission()
+    }
+
+    // Slots are in topological order. Recovery opens prerequisites before dependants.
+    private fun refreshAdmission() {
+        for (slot in slots) {
+            slot.healthy = slot.ready && slot.definition.dependsOn.all { byName[it]?.healthy == true }
+            slot.current?.admission?.value = serving && !stopping && slot.healthy
+        }
+    }
+
+    private fun retire(slot: Slot) {
+        slot.ready = false
+        refreshAdmission()
     }
 
     fun checkFailure() {
@@ -46,7 +69,7 @@ internal class ServiceSupervisor(
             for ((definition, options) in plan) {
                 checkFailure()
                 val unavailable = definition.dependsOn.firstOrNull { dependency ->
-                    slots.none { it.definition.name == dependency && it.instance != null }
+                    byName[dependency]?.healthy != true
                 }
                 if (unavailable != null) {
                     val error = IllegalStateException("Service ${definition.name} requires running service $unavailable")
@@ -57,6 +80,7 @@ internal class ServiceSupervisor(
                 }
                 val slot = Slot(definition, options)
                 slots += slot
+                byName[definition.name] = slot
                 slot.job = scope.launch {
                     try {
                         supervise(slot)
@@ -91,6 +115,9 @@ internal class ServiceSupervisor(
         while (!stopping && currentCoroutineContext().isActive) {
             val result = runGeneration(slot, ++generation)
             if (stopping) return
+            if (!serving && slot.definition.required && result.error == null) {
+                error("Service ${slot.definition.name} stopped during startup")
+            }
             val retry = serving && !result.cleanupFailed && result.reason != ServiceExit.CANCELLED &&
                 (options.restart == Restart.ALWAYS ||
                     (options.restart == Restart.ON_FAILURE && result.error != null))
@@ -116,8 +143,10 @@ internal class ServiceSupervisor(
     private suspend fun runGeneration(slot: Slot, generation: Int): Result {
         val definition = slot.definition
         val readiness = ServiceReadiness()
-        val since = TimeSource.Monotonic.markNow()
+        slot.current = readiness
+        val since = clock.markNow()
         var entered = false
+        var exited = false
         var readyAt: kotlin.time.TimeMark? = null
         val readyMillis: Long
         var error: Throwable? = null
@@ -137,6 +166,8 @@ internal class ServiceSupervisor(
                         instance.run()
                         check(readiness.signal.isCompleted) { "Service ${definition.name} exited before readiness" }
                     } finally {
+                        exited = true
+                        retire(slot)
                         // The parent task waits for the child job and its descendants even on cancellation.
                         children.cancel()
                     }
@@ -146,8 +177,13 @@ internal class ServiceSupervisor(
                     if (cause != null) readiness.signal.completeExceptionally(cause)
                 }
                 withTimeout(slot.options.startupTimeoutMs) { readiness.signal.await() }
-                if (task.isCompleted) task.await()
-                readyAt = TimeSource.Monotonic.markNow()
+                if (exited || !task.isActive) {
+                    task.await()
+                    return@coroutineScope
+                }
+                slot.ready = true
+                refreshAdmission()
+                readyAt = clock.markNow()
                 slot.started.complete(Unit)
                 task.await()
             }
@@ -161,6 +197,8 @@ internal class ServiceSupervisor(
                 else -> ServiceExit.FAILED
             }
         } finally {
+            retire(slot)
+            slot.current = null
             readyMillis = readyAt?.elapsedNow()?.inWholeMilliseconds ?: 0L
             val instance = slot.instance
             slot.instance = null
@@ -186,9 +224,17 @@ internal class ServiceSupervisor(
         return Result(reason, error, cleanupFailed, readyMillis)
     }
 
-    fun withdraw() { stopping = true }
+    fun withdraw() {
+        stopping = true
+        refreshAdmission()
+    }
+
+    private val stopped = CompletableDeferred<Unit>()
+    private var stoppingJobs = false
 
     override suspend fun stop() {
+        if (stoppingJobs) return stopped.await()
+        stoppingJobs = true
         withdraw()
         try {
             for (slot in slots.asReversed()) {
@@ -205,6 +251,7 @@ internal class ServiceSupervisor(
         } finally {
             // Even if the registry's stop deadline elapses, do not orphan earlier services.
             slots.forEach { it.job.cancel() }
+            stopped.complete(Unit)
         }
     }
 }

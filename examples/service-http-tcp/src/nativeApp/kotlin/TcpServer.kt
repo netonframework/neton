@@ -47,6 +47,8 @@ private class TcpServer(
         Framed(Io(stream), DemoCodec, DemoCodec).serveLoop { message ->
             try {
                 pipeline.dispatch(session, message)
+            } catch (_: ServiceUnavailableException) {
+                "UNAVAILABLE"
             } catch (_: MessageOverloadedException) {
                 "BUSY"
             }

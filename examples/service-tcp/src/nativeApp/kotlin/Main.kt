@@ -9,6 +9,7 @@ import neton.core.component.NetonContext
 import neton.core.config.ConfigLoader
 import neton.core.service.DrainableService
 import neton.core.service.ServiceReadiness
+import neton.core.service.ServiceContext
 import neton.io.bytes.Buffer
 import neton.io.core.IoStream
 import neton.io.net.listenGroup
@@ -31,11 +32,12 @@ class EchoSettings(ctx: NetonContext) {
 @Logic
 class EchoLogic {
     // Each connection stays on its owning reactor. TCP reads do not delimit messages.
-    suspend fun handle(stream: IoStream) {
+    suspend fun handle(stream: IoStream, context: ServiceContext) {
         val buffer = Buffer(4096)
         while (true) {
             buffer.clear()
             if (stream.read(buffer) < 0) return
+            if (!context.accepting.value) return
             stream.write(buffer)
         }
     }
@@ -43,6 +45,7 @@ class EchoLogic {
 
 @Service("echo")
 class EchoService(
+    private val context: ServiceContext,
     private val settings: EchoSettings,
     private val logic: EchoLogic,
     private val readiness: ServiceReadiness,
@@ -71,7 +74,7 @@ class EchoService(
 
     private fun serve() = runReactor {
         val group = listenGroup("127.0.0.1", settings.port, reactors = 1, maxConnections = settings.maxConnections)
-        val accepting = async { group.serve(logic::handle) }
+        val accepting = async { group.serve { stream -> logic.handle(stream, context) } }
         try {
             println("TCP echo listening on 127.0.0.1:${settings.port}")
             readiness.ready()

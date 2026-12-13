@@ -2489,6 +2489,8 @@ final class neton.core.service/NetonExecution { // neton.core.service/NetonExecu
 }
 
 final class neton.core.service/ServiceContext { // neton.core.service/ServiceContext|null[0]
+    final val accepting // neton.core.service/ServiceContext.accepting|{}accepting[0]
+        final fun <get-accepting>(): kotlinx.coroutines.flow/StateFlow<kotlin/Boolean> // neton.core.service/ServiceContext.accepting.<get-accepting>|<get-accepting>(){}[0]
     final val application // neton.core.service/ServiceContext.application|{}application[0]
         final fun <get-application>(): neton.core.component/NetonContext // neton.core.service/ServiceContext.application.<get-application>|<get-application>(){}[0]
     final val execution // neton.core.service/ServiceContext.execution|{}execution[0]
@@ -2503,6 +2505,8 @@ final class neton.core.service/ServiceContext { // neton.core.service/ServiceCon
         final fun <get-scope>(): kotlinx.coroutines/CoroutineScope // neton.core.service/ServiceContext.scope.<get-scope>|<get-scope>(){}[0]
     final val worker // neton.core.service/ServiceContext.worker|{}worker[0]
         final fun <get-worker>(): kotlinx.coroutines/CoroutineDispatcher // neton.core.service/ServiceContext.worker.<get-worker>|<get-worker>(){}[0]
+
+    final fun requireAccepting() // neton.core.service/ServiceContext.requireAccepting|requireAccepting(){}[0]
 }
 
 final class neton.core.service/ServiceReadiness { // neton.core.service/ServiceReadiness|null[0]
@@ -2540,6 +2544,13 @@ final class neton.core.service/ServiceTerminated : neton.core.event/DomainEvent 
     final fun equals(kotlin/Any?): kotlin/Boolean // neton.core.service/ServiceTerminated.equals|equals(kotlin.Any?){}[0]
     final fun hashCode(): kotlin/Int // neton.core.service/ServiceTerminated.hashCode|hashCode(){}[0]
     final fun toString(): kotlin/String // neton.core.service/ServiceTerminated.toString|toString(){}[0]
+}
+
+final class neton.core.service/ServiceUnavailableException : kotlin/IllegalStateException { // neton.core.service/ServiceUnavailableException|null[0]
+    constructor <init>(kotlin/String) // neton.core.service/ServiceUnavailableException.<init>|<init>(kotlin.String){}[0]
+
+    final val service // neton.core.service/ServiceUnavailableException.service|{}service[0]
+        final fun <get-service>(): kotlin/String // neton.core.service/ServiceUnavailableException.service.<get-service>|<get-service>(){}[0]
 }
 
 final class neton.core/KotlinApplication { // neton.core/KotlinApplication|null[0]

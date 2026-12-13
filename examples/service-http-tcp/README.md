@@ -27,8 +27,8 @@ HTTP 响应的 `data` 应为 `online`。两个入口共享由 KSP 装配的 Stat
 
 ## 调度与资源
 
-- [TcpServer.kt](src/commonMain/kotlin/TcpServer.kt) 由服务实例持有。两个 Reactor 管理最多 128 条连接。每个连接顺序调用 Framed.serveLoop。仅字符串和会话进入业务链，响应回到原 Reactor 编码写出。
-- [Main.kt](src/commonMain/kotlin/Main.kt) 中的共享 Handler 和 Dispatcher 使用构造注入。身份归每条连接独有的 DemoSession 管理。禁止将会话保存在共享组件字段中。
+- [TcpServer.kt](src/nativeApp/kotlin/TcpServer.kt) 由服务实例持有。两个 Reactor 管理最多 128 条连接。每个连接顺序调用 Framed.serveLoop。仅字符串和会话进入业务链，响应回到原 Reactor 编码写出。
+- [Messages.kt](src/nativeApp/kotlin/Messages.kt) 中的共享 Handler 和 Dispatcher 使用构造注入。身份归每条连接独有的 DemoSession 管理。禁止将会话保存在共享组件字段中。
 - 整个服务共享一个 MessagePipeline。默认 16 个在途、16 个排队，超出时返回 BUSY。等待期间暂停该连接后续分发。调整上限只影响该管道。应用可在启动时绑定 NetonExecution 并传入 Dispatchers.Default.limitedParallelism(n) 限制执行并行度。阻塞操作须显式切换到 execution.blocking。
 
 ## 回环验证
@@ -40,3 +40,14 @@ python3 smoke.py build/bin/macosArm64/debugExecutable/service-http-tcp.kexe
 脚本使用临时配置和端口，覆盖半包、粘包、非法长度、匿名拒绝、会话隔离、跨入口读取、过载后恢复、SIGTERM 和端口重绑。非法长度会触发一条预期的连接关闭日志。
 
 并发阶段故意收紧至 2 个在途和 1 个排队，48 个客户端各读 50 次。仅成功请求参与延迟统计。BUSY 数量随调度变化，确定性的拒绝和取消测试见 Core 的 MessagePipelineTest。进程 RSS 是并发前后的采样值。
+
+## Redis 与 SQLite 集成夹具
+
+默认入口使用内存值。以下命令从仓库根目录构建存储版本，切换入口并复用相同的 Controller、Service、Dispatcher 和 Handler。需要本机可运行的 redis-server，脚本在临时目录独立启动和停止 Redis，数据库为单连接 SQLite 内存库。
+
+```sh
+./gradlew -Pnetonstream.local=false -Pservice.storage=true -Pneton.database.driver=sqlite :examples:service-http-tcp:linkDebugExecutableMacosArm64
+python3 examples/service-http-tcp/smoke.py examples/service-http-tcp/build/bin/macosArm64/debugExecutable/service-http-tcp.kexe --redis-server redis-server --seconds 120
+```
+
+脚本分别占用两个端口验证启动回滚。TCP 写入后清理缓存，HTTP 从数据库读取并填充 Redis。脚本通过独立 Redis 连接核对并删除缓存，再次通过 HTTP 验证回源。并发阶段重复采样成功响应、BUSY、延迟和进程 RSS。还原默认入口时去掉两个存储参数重新编译。

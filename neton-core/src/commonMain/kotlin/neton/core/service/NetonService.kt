@@ -2,6 +2,7 @@ package neton.core.service
 
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.flow.MutableStateFlow
 import neton.core.component.NetonContext
 import neton.core.event.DomainEvent
 
@@ -19,6 +20,7 @@ interface DrainableService : NetonService {
 
 /** Inject this into a service that can only report readiness from inside run, e.g. after bind. */
 class ServiceReadiness internal constructor() {
+    internal val admission = MutableStateFlow(false)
     internal val signal = CompletableDeferred<Unit>()
     fun ready() { signal.complete(Unit) }
 }
@@ -65,7 +67,7 @@ class ServiceRegistry internal constructor(private val context: NetonContext) {
         factory: (ServiceReadiness, ServiceContext) -> NetonService,
     ) {
         add(name, dependsOn, required, explicitReady) { ready, generation, scope ->
-            factory(ready, ServiceContext(context, name, generation, scope))
+            factory(ready, ServiceContext(context, name, generation, scope, ready.admission))
         }
     }
 

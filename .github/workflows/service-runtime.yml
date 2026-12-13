@@ -1,0 +1,54 @@
+name: Service runtime
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'neton-core/**'
+      - 'neton-ksp/**'
+      - 'examples/service-*/**'
+      - '.github/workflows/service-runtime.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'neton-core/**'
+      - 'neton-ksp/**'
+      - 'examples/service-*/**'
+      - '.github/workflows/service-runtime.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-java@v6.3.0
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+      - name: Build and exercise Linux services
+        run: |
+          ulimit -c 0
+          bash tools/ci/retry-gradle-central.sh "$RUNNER_TEMP/service-gradle" \
+            ./gradlew -Pnetonstream.local=false :neton-core:linuxX64Test \
+            :examples:service-basic:runDebugExecutableLinuxX64 \
+            :examples:service-tcp:linkDebugExecutableLinuxX64 \
+            :examples:service-http-tcp:linkDebugExecutableLinuxX64 \
+            :examples:service-msgtrans:linkDebugExecutableLinuxX64
+          for name in service-tcp service-http-tcp service-msgtrans; do
+            python3 "examples/$name/smoke.py" "examples/$name/build/bin/linuxX64/debugExecutable/$name.kexe"
+          done
+      - name: Verify Redis invalidation and SQLite fallback
+        run: |
+          ulimit -c 0
+          sudo apt-get update
+          sudo apt-get install -y redis-server
+          bash tools/ci/retry-gradle-central.sh "$RUNNER_TEMP/service-storage" \
+            ./gradlew -Pnetonstream.local=false -Pservice.storage=true -Pneton.database.driver=sqlite \
+            :examples:service-http-tcp:linkDebugExecutableLinuxX64
+          python3 examples/service-http-tcp/smoke.py \
+            examples/service-http-tcp/build/bin/linuxX64/debugExecutable/service-http-tcp.kexe \
+            --redis-server redis-server --seconds 30

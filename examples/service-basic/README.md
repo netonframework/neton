@@ -9,7 +9,9 @@
 - 应用源码内的 `@Service` 可以和本地 `@Logic` 一起使用。库模块保留 `neton.moduleId`，在应用的 `neton.modules` 中显式选择模块。
 - `init()` 准备资源。`run()` 必须等待该实例全部工作结束，子任务使用结构化并发。不能在应用事件循环中执行阻塞式网络循环。默认在 init 成功并进入 run 后允许依赖启动。需等待监听成功的服务注入 `ServiceReadiness` 并调用一次 `ready()`。
 - 应用停止时，可选的 `DrainableService.beforeDrain()` 负责关闭准入、解除等待。服务取消后 `stop()` 清理资源，也要能处理部分初始化失败。所有超时依赖协作式取消。
-- `dependsOn` 指定启动顺序。不要在其他对象中缓存一个可重启的服务实例。默认必需服务失败会使应用退出，`required = false` 允许独立服务失败。订阅 `ServiceTerminated` 可以观测每一代的退出。
+- `dependsOn` 指定启动顺序和运行期准入依赖。`ServiceContext.accepting` 在全局就绪后打开，依赖中断时沿依赖链关闭，恢复就绪后重新打开。旧实例的准入不会恢复。任务入口可以等待 `accepting.first { it }` 或在每次接收新工作时调用 `requireAccepting()`。监听服务应先完成绑定并通知 ready，再检查准入，避免启动互等。
+- 使用 ServiceContext 或 SessionContext 的 MessagePipeline 自动检查准入，不可用时抛出 ServiceUnavailableException。其他自定义上下文和原始流由入口自行检查。已开始的调用继续按各自超时及取消策略收尾。
+- 必需服务在全局就绪之前返回会中止启动。不要在其他对象中缓存一个可重启的服务实例。默认必需服务失败会使应用退出，`required = false` 允许独立服务失败。订阅 `ServiceTerminated` 可以观测每一代的退出。
 - HTTP 混合运行时照常在入口安装 `http { }`、`routing { }`。最后一个业务服务正常返回不关闭仍在运行的 HTTP。
 
 可选的 `config/service.conf` 示例（时间单位为毫秒）：

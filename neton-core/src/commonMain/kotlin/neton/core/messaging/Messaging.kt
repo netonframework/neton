@@ -61,12 +61,25 @@ class MessagePipeline<C, M, R>(
     }
 
     override suspend fun dispatch(context: C, message: M): R {
+        val service = when (context) {
+            is ServiceContext -> context
+            is SessionContext<*> -> context.service
+            else -> null
+        }
+        service?.requireAccepting()
         if (!admitted.tryAcquire()) throw MessageOverloadedException()
         try {
             return running.withPermit {
+                // A dependency can disappear while queued. Do not start new work after withdrawal.
                 when (execution) {
-                    MessageExecution.DIRECT -> chain(context, message)
-                    MessageExecution.WORKER -> withContext(worker) { chain(context, message) }
+                    MessageExecution.DIRECT -> {
+                        service?.requireAccepting()
+                        chain(context, message)
+                    }
+                    MessageExecution.WORKER -> withContext(worker) {
+                        service?.requireAccepting()
+                        chain(context, message)
+                    }
                 }
             }
         } finally {
