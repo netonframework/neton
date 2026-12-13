@@ -155,9 +155,12 @@ internal class HttpSaga(private val db: DbContext, private val role: String, pri
         compensation.findRecovery("$saga:release:command", request, generation, version, "checkout-operator", evidence,
             authorize = ::allowRecovery)
 
-    private fun allowRecovery(actor: String, id: String, proof: String): Boolean =
+    private val observeRecoveryAccess = getEnv("DC03_SAGA_RECOVERY_ACCESS") == "1"
+
+    private suspend fun allowRecovery(actor: String, id: String, proof: String): Boolean =
         actor == "checkout-operator" && id.endsWith(":release:command") &&
-            proof.startsWith("receiver-idempotency-verified:") && proof.substringAfter(':').isNotBlank()
+            proof.startsWith("receiver-idempotency-verified:") && proof.substringAfter(':').isNotBlank() &&
+            (!observeRecoveryAccess || db.fetchAll("SELECT allowed FROM fixture_recovery_access").single().boolean("allowed"))
 
     suspend fun runDispatcher(): Unit {
         var delayMillis = 200L

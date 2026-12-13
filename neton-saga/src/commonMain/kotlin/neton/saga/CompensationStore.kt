@@ -31,6 +31,7 @@ class CompensationBackoff(private val baseMillis: Int, private val capMillis: In
  */
 class CompensationStore(private val db: DbContext) {
     private class FinishFenced : Exception()
+    private class RecoveryRevoked : Exception()
     init { require(db.dialect is PostgresDialect) }
 
     /** Register in the transaction that enqueues the immutable compensation command. */
@@ -73,20 +74,23 @@ class CompensationStore(private val db: DbContext) {
     suspend fun renew(claim: CompensationClaim.Acquired, leaseMillis: Int): Boolean {
         require(leaseMillis > 0)
         check(!db.inTransaction())
-        return db.transaction {
+        return try { db.transaction {
             // An admission scan cannot miss a concurrently extended lease.
             admission()
             val row = lock(claim.id)
             if (row.retired || draining(claim.id) || row.state != "LEASED" || row.generation != claim.generation) return@transaction false
-            execute("""
+            val renewed = execute("""
                 UPDATE ns_compensation SET lease_until=GREATEST(lease_until,clock_timestamp()+CAST(:ms AS bigint)*interval '1 millisecond')
                 WHERE id=:id AND lease_until > clock_timestamp()
             """.trimIndent(), mapOf("id" to claim.id, "ms" to leaseMillis)) == 1L
-        }
+            if (renewed) verifySettlement(claim.id, row, renewing = true)
+            renewed
+        } } catch (_: FinishFenced) { false }
     }
 
     /**
-     * Authorize with a trusted application principal and evidence policy, before reading command state.
+     * Authorize with a trusted application principal and a bounded, side-effect-free evidence policy.
+     * Authorization is repeated after waits and before returning a decision.
      * A successful restore adds exactly one attempt to the same command. The workflow CAS callback
      * must make no changes on false; it and the audit commit with enabling dispatch.
      */
@@ -97,10 +101,12 @@ class CompensationStore(private val db: DbContext) {
         check(!db.inTransaction())
         if (!authorize(actor, id, evidence)) return CompensationRecovery.FORBIDDEN
         require(requestId.length in 1..128 && actor.length in 1..128 && evidence.length in 1..1024)
-        return db.transaction {
+        val result = try { db.transaction {
+            limitSerialSagaWaits(lockMillis = 3_000, statementMillis = 8_000)
             val row = lockOrNull(id) ?: return@transaction CompensationRecovery.CONFLICT
             val key = mapOf("id" to id, "request" to requestId)
             val prior = recordedRecovery(key, generation, version, actor, evidence)
+            if (!authorize(actor, id, evidence)) throw RecoveryRevoked()
             if (prior != null) return@transaction if (prior == CompensationRecovery.RESUMED) CompensationRecovery.REPLAYED else prior
             // A displaced writer cannot mint a new decision that the destination would not see.
             if (row.retired || draining(id)) return@transaction CompensationRecovery.CONFLICT
@@ -116,8 +122,12 @@ class CompensationStore(private val db: DbContext) {
                 VALUES (:id,:request,:gen,:version,:actor,:evidence,:outcome)
             """.trimIndent(), key + mapOf("gen" to generation, "version" to version, "actor" to actor, "evidence" to evidence,
                 "outcome" to decision.name)) == 1L)
+            if (recordedRecovery(key, generation, version, actor, evidence, exact = true) != decision)
+                error("Compensation recovery decision was not persisted")
+            if (!authorize(actor, id, evidence)) throw RecoveryRevoked()
             decision
-        }
+        } } catch (_: RecoveryRevoked) { return CompensationRecovery.FORBIDDEN }
+        return if (authorize(actor, id, evidence)) result else CompensationRecovery.FORBIDDEN
     }
 
     /**
@@ -130,18 +140,22 @@ class CompensationStore(private val db: DbContext) {
         check(!db.inTransaction()) { "Recovery lookup must not observe uncommitted caller writes" }
         if (!authorize(actor, id, evidence)) return CompensationRecovery.FORBIDDEN
         require(requestId.length in 1..128 && actor.length in 1..128 && evidence.length in 1..1024)
-        return db.recordedRecovery(mapOf("id" to id, "request" to requestId), generation, version, actor, evidence)
+        val result = db.transaction {
+            limitSerialSagaWaits(lockMillis = 1_000, statementMillis = 3_000)
+            recordedRecovery(mapOf("id" to id, "request" to requestId), generation, version, actor, evidence)
+        }
+        return if (authorize(actor, id, evidence)) result else CompensationRecovery.FORBIDDEN
     }
 
     private suspend fun DbContext.recordedRecovery(key: Map<String, String>, generation: Int, version: Int,
-        actor: String, evidence: String): CompensationRecovery? {
+        actor: String, evidence: String, exact: Boolean = false): CompensationRecovery? {
         val prior = fetchAll("""
             SELECT generation,workflow_version,actor,evidence,outcome FROM ns_compensation_recovery
             WHERE id=:id AND request_id=:request
         """.trimIndent(), key).singleOrNull() ?: return null
         return if (prior.int("generation") == generation && prior.int("workflow_version") == version &&
             prior.string("actor") == actor && prior.string("evidence") == evidence
-        ) CompensationRecovery.valueOf(prior.string("outcome")) else CompensationRecovery.CONFLICT
+        ) CompensationRecovery.valueOf(prior.string("outcome")) else if (exact) null else CompensationRecovery.CONFLICT
     }
 
     /** Record a matched durable receipt, or report uncertainty without inventing a business result. */
@@ -160,7 +174,7 @@ class CompensationStore(private val db: DbContext) {
             if (row.retired || row.state != "LEASED" || row.generation != claim.generation || !unexpired(id) || drainExpired(id)) {
                 return@transaction CompensationFinish.FENCED
             }
-            when {
+            val outcome = when {
                 confirmed -> {
                     onHandoff()
                     finishOwned(claim, "HANDED_OFF")
@@ -177,7 +191,17 @@ class CompensationStore(private val db: DbContext) {
                     CompensationFinish.RETRY_READY
                 }
             }
+            verifySettlement(id, row, renewing = false)
+            outcome
         } } catch (_: FinishFenced) { CompensationFinish.FENCED }
+    }
+
+    // The last UPDATE replaces the lease. Check the locked original after all callbacks and audit writes.
+    private suspend fun DbContext.verifySettlement(id: String, original: Row, renewing: Boolean) {
+        val cutoff = original.cutoff ?: throw FinishFenced()
+        if (drainExists(id, expired = !renewing) || fetchAll("""
+                SELECT 1 WHERE extract(epoch FROM clock_timestamp()) < CAST(:cutoff AS numeric)
+            """.trimIndent(), mapOf("cutoff" to cutoff)).isEmpty()) throw FinishFenced()
     }
 
     private suspend fun DbContext.finishOwned(claim: CompensationClaim.Acquired, state: String, delay: Int = 0) {
@@ -362,6 +386,17 @@ class CompensationStore(private val db: DbContext) {
         } else {
             execute("INSERT INTO $table SELECT * FROM $rows", mapOf("payload" to payload))
         }
+        // Normalize timestamps using the destination's column types. Pre-V009 rows have no outcome.
+        val expected = if (table == "ns_compensation_recovery")
+            "to_jsonb(r) || jsonb_build_object('outcome',coalesce(r.outcome,'RESUMED'))" else "to_jsonb(r)"
+        check(fetchAll("""
+            WITH expected AS (SELECT $expected AS entry FROM $rows r),
+                 actual AS (SELECT to_jsonb(t) AS entry FROM $table t WHERE id=:id)
+            (SELECT * FROM expected EXCEPT ALL SELECT * FROM actual)
+            UNION ALL
+            (SELECT * FROM actual EXCEPT ALL SELECT * FROM expected)
+            LIMIT 1
+        """.trimIndent(), key).isEmpty()) { "Incomplete compensation history import" }
     }
 
     private suspend fun DbContext.insertHandoff(id: String, plan: String, source: String, target: String, payload: String,
@@ -385,7 +420,7 @@ class CompensationStore(private val db: DbContext) {
                 it.string("state"), it.string("audit"), it.string("recovery"))
         }
 
-    private data class Row(val state: String, val generation: Int, val max: Int, val retired: Boolean)
+    private data class Row(val state: String, val generation: Int, val max: Int, val retired: Boolean, val cutoff: String?)
 
     private suspend fun DbContext.admission(): Int =
         fetchAll("SELECT capacity FROM ns_compensation_admission WHERE singleton FOR UPDATE").single().int("capacity")
@@ -393,8 +428,12 @@ class CompensationStore(private val db: DbContext) {
     private suspend fun DbContext.lock(id: String): Row = checkNotNull(lockOrNull(id))
 
     private suspend fun DbContext.lockOrNull(id: String): Row? =
-        fetchAll("SELECT state,generation,max_attempts,retired FROM ns_compensation WHERE id=:id FOR UPDATE",
-            mapOf("id" to id)).singleOrNull()?.let { Row(it.string("state"), it.int("generation"), it.int("max_attempts"), it.boolean("retired")) }
+        fetchAll("""
+            SELECT state,generation,max_attempts,retired,extract(epoch FROM lease_until)::text AS cutoff
+            FROM ns_compensation WHERE id=:id FOR UPDATE
+        """.trimIndent(), mapOf("id" to id)).singleOrNull()?.let {
+            Row(it.string("state"), it.int("generation"), it.int("max_attempts"), it.boolean("retired"), it.stringOrNull("cutoff"))
+        }
 
     // Evaluate the lease against database time only after acquiring the row lock.
     private suspend fun DbContext.unexpired(id: String): Boolean =

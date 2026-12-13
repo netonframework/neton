@@ -22,12 +22,15 @@ def run(binary, scenario):
         saga = uuid.uuid4().hex
         stores = {role: stack.enter_context(database(role)) for role in roles}
         services, urls, seen, queried, deliveries = {}, {}, {}, {}, {}
+        late = scenario in ("renew-write", "handoff-write", "retry-write", "attention-write")
+        drain = scenario in ("drain-finish-expiry", "drain-write")
         losses = ({"release:command", "release:result"} if scenario == "replay" else
                   {"reserve:command", "charge:command"} if scenario == "forward-loss" else
-                  {"release:command"} if scenario in ("recovery", "schedule", "transfer", "migration") else set())
+                  {"release:command"} if scenario in ("recovery", "schedule", "transfer", "migration",
+                                                     "retry-write", "attention-write") else set())
         held_ack, resume_ack = threading.Event(), threading.Event()
-        hold_release = scenario in ("takeover", "expired", "schedule", "deadline-race", "finish-expiry", "drain-finish-expiry")
-        attempts = {"exhaustion": 2, "expired": 1, "recovery": 1, "migration": 1}.get(scenario, 8)
+        hold_release = late or drain or scenario in ("takeover", "expired", "schedule", "deadline-race", "finish-expiry")
+        attempts = {"exhaustion": 2, "expired": 1, "recovery": 1, "migration": 1, "attention-write": 1}.get(scenario, 8)
 
         def state():
             return stores["coordinator"][1]("SELECT state,version FROM saga_state WHERE id=:'id';", id=saga)
@@ -109,12 +112,13 @@ def run(binary, scenario):
         def boot(auto=False):
             # Start the compensation target before enabling the coordinator's one restored attempt.
             for role in (("stock", "payment", "coordinator") if auto else roles):
-                control = ({"RESOURCE": "source-1"} if role == "coordinator" and scenario in ("transfer", "migration", "drain-finish-expiry") else
+                control = ({"RESOURCE": "source-1"} if role == "coordinator" and (drain or scenario in ("transfer", "migration")) else
+                           {"RECOVERY_ACCESS": "1"} if role == "coordinator" and scenario == "recovery" else
                            {"ACCEPT_PAYMENT": "1"} if role == "payment" and scenario == "forward-loss" else None)
                 services[role] = start(stack, binary, role, stores[role][0], token, saga_urls=urls,
                                        attempts=attempts, operator=operator if role == "coordinator" else None,
                                        auto=auto, renew=hold_release or scenario == "migration",
-                                       scheduled=scenario in ("schedule", "transfer", "migration", "deadline-race", "finish-expiry"),
+                                       scheduled=late or scenario in ("schedule", "transfer", "migration", "deadline-race", "finish-expiry"),
                                        control=control)
 
         def crash_and_restart(auto=False):
@@ -175,7 +179,65 @@ def run(binary, scenario):
         coordinator_sql = stores["coordinator"][1]
         lease = "SELECT state,generation FROM ns_compensation;"
         audit = "SELECT generation,event,reason FROM ns_compensation_audit;"
-        if scenario in ("transfer", "migration", "drain-finish-expiry"):
+        def delay_write():
+            # The sequence proves we reached the final write even if the settlement rolls back.
+            table = "ns_compensation_audit" if scenario == "attention-write" else "ns_compensation"
+            event = "INSERT" if scenario == "attention-write" else "UPDATE"
+            deadline = "(SELECT deadline FROM ns_saga_snapshot)" if drain else "(SELECT cutoff FROM fixture_cutoff)"
+            coordinator_sql(f"""
+                CREATE SEQUENCE fixture_crossed;
+                CREATE TABLE fixture_cutoff AS SELECT lease_until AS cutoff FROM ns_compensation;
+                CREATE FUNCTION delayed_write() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    PERFORM pg_sleep_until({deadline}+interval '10 milliseconds');
+                    PERFORM nextval('fixture_crossed');
+                    RETURN NEW;
+                END $$;
+                CREATE TRIGGER delayed_write AFTER {event} ON {table} FOR EACH ROW EXECUTE FUNCTION delayed_write();
+            """)
+
+        if late:
+            port = services["coordinator"][1]
+            command = f"{saga}:release:command"
+            with ThreadPoolExecutor(1) as pool:
+                pending = pool.submit(request, port, "/saga/dispatch", command, token)
+                try:
+                    expect(held_ack.wait(7), True)
+                    expect(stock(), "f|1")
+                    coordinator_sql("UPDATE ns_compensation SET lease_until=clock_timestamp()+interval '1 second';")
+                    delay_write()
+                    if scenario == "renew-write":
+                        expect(request(port, "/saga/renew", command, token), (200, b"FENCED"))
+                    resume_ack.set()
+                    expect(pending.result(timeout=8), (200, b"FENCED"))
+                finally:
+                    resume_ack.set()
+            expect(coordinator_sql("SELECT last_value,is_called FROM fixture_crossed;"), "1|t")
+            expect(coordinator_sql("SELECT lease_until=cutoff,lease_until<=clock_timestamp() "
+                                   "FROM ns_compensation CROSS JOIN fixture_cutoff;"), "t|t")
+            expect(coordinator_sql(lease), "LEASED|1")
+            expect(state(), "COMPENSATING|2")
+            expect(coordinator_sql(audit), "")
+            expect(stored_receipt("coordinator", "release:command"), "")
+            expect(losses, set())
+            crash_and_restart()
+            if scenario == "attention-write":
+                dispatch("coordinator", "release:command", "NEEDS_ATTENTION")
+                expect(coordinator_sql(audit), "1|NEEDS_ATTENTION|LEASE_EXPIRED")
+                expect(state(), "NEEDS_ATTENTION|3")
+                restore = f"{saga}|restore-late|1|3|receiver-idempotency-verified:incident-17"
+                expect(request(services["coordinator"][1], "/saga/recover", restore, operator), (200, b"RESUMED"))
+                expect(request(services["coordinator"][1], "/saga/recover-status", restore, operator), (200, b"RESUMED"))
+            dispatch("coordinator", "release:command")
+            expect(coordinator_sql(lease), "HANDED_OFF|2")
+            expect(stored_receipt("coordinator", "release:command"), json.loads(seen[command][0][1])["receiptId"])
+            expect(len(queried[command]), 1)
+            expect(deliveries[command], 1)
+            expect(stock(), "f|1")
+            expect(state(), "COMPENSATED|5" if scenario == "attention-write" else "COMPENSATED|3")
+            print("DC-26 compensation PASS:", scenario, "rolled back; restart reconciled without resend")
+            return
+        if drain or scenario in ("transfer", "migration"):
             target_uri, target_sql = stack.enter_context(database("coordinator"))
             source_port = services["coordinator"][1]
             plan = uuid.uuid4().hex
@@ -190,7 +252,7 @@ def run(binary, scenario):
 
             target_proc, target_port = boot_target()
             expect(request(target_port, "/saga/activate", activation, operator), (409, b"CONFLICT"))
-            if scenario == "drain-finish-expiry":
+            if drain:
                 with ThreadPoolExecutor(1) as pool:
                     pending = pool.submit(request, source_port, "/saga/dispatch", cid, token)
                     try:
@@ -204,11 +266,17 @@ def run(binary, scenario):
                                 UPDATE ns_compensation SET lease_until=clock_timestamp()+interval '60 seconds';
                                 UPDATE ns_saga_snapshot SET deadline=clock_timestamp()+interval '3 seconds' WHERE phase='DRAINING';
                             """)
+                            if scenario == "drain-write":
+                                delay_write()
                             resume_ack.set()
                             blocked(1)
-                            coordinator_sql("SELECT pg_sleep_until(deadline+interval '1 millisecond') FROM ns_saga_snapshot;")
+                            if scenario == "drain-finish-expiry":
+                                coordinator_sql("SELECT pg_sleep_until(deadline+interval '1 millisecond') FROM ns_saga_snapshot;")
                             expect(coordinator_sql("SELECT lease_until>clock_timestamp() FROM ns_compensation;"), "t")
                         expect(pending.result(timeout=8), (200, b"FENCED"))
+                        if scenario == "drain-write":
+                            expect(coordinator_sql("SELECT last_value,is_called FROM fixture_crossed;"), "1|t")
+                            expect(coordinator_sql("SELECT lease_until>clock_timestamp() FROM ns_compensation;"), "t")
                     finally:
                         resume_ack.set()
                 expect(coordinator_sql(lease), "LEASED|1")
@@ -267,6 +335,26 @@ def run(binary, scenario):
                 expect(state(), "COMPENSATED|5")
                 expect(request(source_port, "/saga/retire", retire, operator)[0], 200)
                 expect(request(source_port, "/saga/retire", f"{saga}|{plan}|wrong", operator), (409, b"CONFLICT"))
+                for table, mutation in (
+                    ("ns_compensation_audit", "RETURN NULL;"),
+                    ("ns_compensation_recovery", "IF NEW.outcome='CONFLICT' THEN RETURN NULL; END IF; RETURN NEW;"),
+                    ("ns_compensation_recovery", "NEW.evidence := 'different'; RETURN NEW;"),
+                ):
+                    target_sql(f"""
+                        CREATE OR REPLACE FUNCTION damage_history() RETURNS trigger LANGUAGE plpgsql AS $$
+                        BEGIN PERFORM nextval('fixture_history_attempt'); {mutation} END $$;
+                        CREATE SEQUENCE fixture_history_attempt;
+                        CREATE TRIGGER damage_history BEFORE INSERT ON {table}
+                            FOR EACH ROW EXECUTE FUNCTION damage_history();
+                    """)
+                    expect(request(target_port, "/saga/activate", activation, operator)[0], 500)
+                    expect(target_sql("SELECT is_called FROM fixture_history_attempt;"), "t")
+                    for relation in ("ns_saga_snapshot", "ns_saga_compensation_member", "ns_compensation",
+                                     "ns_compensation_audit", "ns_compensation_recovery", "saga_state", "saga_queue"):
+                        expect(target_sql(f"SELECT count(*) FROM {relation};"), "0")
+                    expect(coordinator_sql("SELECT retired FROM ns_compensation;"), "t")
+                    target_sql(f"DROP TRIGGER damage_history ON {table}; DROP SEQUENCE fixture_history_attempt;")
+                print("DC-31/DC-47 compensation PASS: suppressed or changed audit rolls back the whole activation")
                 discarded = []
 
                 class DropActivation(BaseHTTPRequestHandler):
@@ -411,6 +499,8 @@ def run(binary, scenario):
             print("Saga scheduling PASS: shared concurrency cap, persisted jittered backoff, restart reconciles committed result without resend")
             return
         if scenario == "recovery":
+            coordinator_sql("CREATE TABLE fixture_recovery_access(allowed boolean NOT NULL); "
+                            "INSERT INTO fixture_recovery_access VALUES (true);")
             dispatch("coordinator", "release:command", "NEEDS_ATTENTION")
             expect(stock(), "f|1")
             expect(state(), "NEEDS_ATTENTION|3")
@@ -421,6 +511,29 @@ def run(binary, scenario):
             expect(request(port, lookup, base, token), (403, b"FORBIDDEN"))
             expect(request(port, lookup, base, operator), (404, b"UNKNOWN"))
             expect(request(port, restore, base, token), (403, b"FORBIDDEN"))
+
+            def wait_at(path, barrier, revoke):
+                with ThreadPoolExecutor(1) as pool:
+                    with _hold_fixture_lock(coordinator_sql, barrier + "; SELECT pg_backend_pid();", path) as blocked:
+                        job = pool.submit(request, port, path, base, operator)
+                        blocked(1)
+                        if revoke:
+                            coordinator_sql("UPDATE fixture_recovery_access SET allowed=false;")
+                        else:
+                            expect(job.result(timeout=6), (503, b"RECOVERY_UNKNOWN"))
+                    if revoke:
+                        expect(job.result(timeout=5), (403, b"FORBIDDEN"))
+                        coordinator_sql("UPDATE fixture_recovery_access SET allowed=true;")
+
+            # SHARE permits the replay SELECT, but blocks INSERT after the workflow CAS.
+            for barrier, revoke in (("LOCK TABLE ns_compensation IN EXCLUSIVE MODE", True),
+                                    ("LOCK TABLE ns_compensation_recovery IN SHARE MODE", True),
+                                    ("LOCK TABLE ns_compensation_recovery IN SHARE MODE", False)):
+                wait_at(restore, barrier, revoke)
+                expect(state(), "NEEDS_ATTENTION|3")
+                expect(coordinator_sql("SELECT state,generation,max_attempts FROM ns_compensation;"), "NEEDS_ATTENTION|1|1")
+                expect(coordinator_sql("SELECT count(*) FROM ns_compensation_recovery;"), "0")
+                expect(request(port, lookup, base, operator), (404, b"UNKNOWN"))
             stale_version = f"{saga}|stale-version|1|2|receiver-idempotency-verified:incident-17"
             stale_generation = f"{saga}|stale-generation|0|3|receiver-idempotency-verified:incident-17"
             for rejected in (stale_version, stale_generation):
@@ -445,6 +558,11 @@ def run(binary, scenario):
             expect(request(port, lookup, base, operator), (200, b"RESUMED"))
             expect(state(), "COMPENSATING|4")
             expect(coordinator_sql("SELECT state,generation,max_attempts FROM ns_compensation;"), "READY|1|2")
+            for revoke in (True, False):
+                wait_at(lookup, "LOCK TABLE ns_compensation_recovery IN ACCESS EXCLUSIVE MODE", revoke)
+                expect(request(port, lookup, base, operator), (200, b"RESUMED"))
+                expect(state(), "COMPENSATING|4")
+            print("DC-36/DC-42 compensation PASS: revocation and lock timeout preserve original budget and decision")
             crash_and_restart(auto=True)
             count_pending = "SELECT count(*) FROM saga_queue WHERE receipt IS NULL;"
             deadline = time.monotonic() + 15
@@ -666,5 +784,6 @@ if __name__ == "__main__":
     parser.add_argument("binary", type=Path)
     binary = parser.parse_args().binary.resolve(strict=True)
     for scenario in ("forward-loss", "replay", "exhaustion", "takeover", "expired", "deadline-race", "finish-expiry",
-                     "recovery", "schedule", "transfer", "migration", "drain-finish-expiry"):
+                     "recovery", "schedule", "transfer", "migration", "drain-finish-expiry",
+                     "renew-write", "handoff-write", "retry-write", "attention-write", "drain-write"):
         run(binary, scenario)
