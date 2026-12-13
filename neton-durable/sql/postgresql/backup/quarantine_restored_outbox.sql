@@ -140,6 +140,36 @@ BEGIN
 END;
 $$;
 
+-- Pre-V029 archives have no fanout identity. For newer archives mirror
+-- OUTBOX_GROUP_BINDING under the nd_outbox lock held above.
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT FROM pg_attribute WHERE attrelid='public.nd_outbox'::regclass
+                   AND attname='fanout_invocation_id' AND NOT attisdropped) THEN
+        RETURN;
+    END IF;
+    LOCK TABLE public.nd_submission IN ACCESS EXCLUSIVE MODE NOWAIT;
+    IF EXISTS (
+        SELECT FROM public.nd_outbox m
+        LEFT JOIN public.nd_submission k USING (namespace,tenant,caller_scope,operation_id)
+        WHERE m.fanout_invocation_id IS NOT NULL
+        GROUP BY m.fanout_invocation_id
+        HAVING count(*) NOT BETWEEN 2 AND 16
+            OR count(*) FILTER (WHERE m.operation_id=m.fanout_invocation_id)<>1
+            OR count(DISTINCT m.target_id)<>count(*) OR count(k.operation_id)<>count(*)
+            OR count(DISTINCT (m.namespace,m.tenant,m.caller_scope,k.request_digest,k.retention_until,
+                m.operation_type,m.schema_version,m.accept_until,m.execute_until,
+                m.delivery_trace_id,m.delivery_parent_span_id))<>1
+            OR count(DISTINCT m.payload) FILTER (WHERE NOT k.details_compacted)>1
+            OR bool_or(m.operation_id<>m.fanout_invocation_id AND k.submission_key IS DISTINCT FROM
+                'fanout:v1:' || encode(sha256(convert_to(m.fanout_invocation_id::text || ':' || m.target_id,
+                                                       'UTF8')), 'hex'))
+    ) THEN
+        RAISE EXCEPTION 'Inconsistent restored Outbox fanout group';
+    END IF;
+END;
+$$;
+
 DO $$
 DECLARE
     archived_generation bigint;

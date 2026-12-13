@@ -194,6 +194,15 @@ class Dc30OutboxDeliveryContractTest {
         val secondBatch = MigrationBatch("second", second.digest, 1, 1, 2)
         targetControl.copyOutbox(authority, plan, secondBatch, second)
         assertTrue(targetControl.recordVerified(authority, 2, digest))
+        standby.execute("""
+            UPDATE nd_outbox SET delivery_trace_id=repeat('c',32),delivery_parent_span_id=repeat('d',16)
+            WHERE target_id='beta'
+        """.trimIndent())
+        assertFailsWith<neton.durable.MigrationBatchConflict> {
+            targetControl.activateOutbox(authority, plan, 2, digest) { retirement }
+        }
+        assertEquals(0L, standby.fetchAll("SELECT count(*) AS n FROM nd_outbox_writer WHERE writable").single().long("n"))
+        standby.execute("UPDATE nd_outbox SET delivery_trace_id=NULL,delivery_parent_span_id=NULL WHERE target_id='beta'")
         targetControl.activateOutbox(authority, plan, 2, digest) { retirement }
         assertEquals(original, submit(standby, destination))
     }

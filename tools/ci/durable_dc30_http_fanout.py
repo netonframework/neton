@@ -31,6 +31,54 @@ def wait_for(read, expected):
         time.sleep(.025)
 
 
+def verify_group_integrity(binary):
+    with ExitStack() as stack:
+        token = secrets.token_hex(32)
+        source, sql = stack.enter_context(database("outbox"))
+        remote, ledger = stack.enter_context(database("receiver"))
+        _, receiver = start(stack, binary, "receiver", remote, token)
+        _, port = start(stack, binary, "outbox", source, token, outbox_fanout=True)
+        deadline = int(sql("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint+600;"))
+        wire = json.dumps(dict(key="group", payload="7", deadline=deadline))
+        endpoint = "/outbox/submit-fanout"
+        original = request(port, endpoint, wire, token)
+        expect(original[0], 200)
+        invocation = json.loads(original[1])["invocationId"]
+
+        def status():
+            code, raw = request(port, "/outbox/status-fanout", invocation, token)
+            expect(code, 200)
+            return json.loads(raw)
+
+        # Alter just the peer. Neither target may dispatch, including the untouched anchor.
+        sql("""UPDATE nd_outbox SET delivery_trace_id=repeat('c',32),delivery_parent_span_id=repeat('d',16)
+               WHERE target_id='ledger';""")
+        expect(status()["type"].rsplit(".", 1)[-1], "Unknown")
+        expect(set(status()), {"type"})
+        expect(request(port, "/outbox/find", wire, token), (200, b"UNKNOWN"))
+        for member in json.loads(original[1])["members"]:
+            probe = json.dumps(dict(operationId=member["operationId"]))
+            code, raw = request(port, "/outbox/status", probe, token)
+            expect(code, 200)
+            expect(json.loads(raw)["type"].rsplit(".", 1)[-1], "Unknown")
+            expect(request(port, "/outbox/reconcile", probe, token), (200, b"UNKNOWN"))
+        expect(request(port, endpoint, wire, token), (503, b"ADMISSION_REJECTED"))
+        other = json.dumps(dict(key="unrelated", payload="3", deadline=deadline))
+        expect(request(port, "/outbox/submit", other, token)[0], 200)
+        worker, _ = start(stack, binary, "outbox", source, token, receiver, outbox_fanout=True)
+        wait_for(lambda: sql("SELECT delivery_state FROM nd_outbox WHERE fanout_invocation_id IS NULL;"), "HANDED_OFF")
+        stop(worker)
+        expect(ledger("SELECT balance,applies FROM ledger;"), "3|1")
+        expect(sql("""SELECT count(*) FROM nd_outbox WHERE fanout_invocation_id IS NOT NULL
+                      AND delivery_state='READY' AND attempts=0 AND lease_token IS NULL;"""), "2")
+        sql("""UPDATE nd_outbox SET delivery_trace_id=NULL,delivery_parent_span_id=NULL
+               WHERE fanout_invocation_id IS NOT NULL;""")
+        expect(request(port, endpoint, wire, token), original)
+        expect(request(port, "/outbox/find", wire, token), (200, invocation.encode()))
+        expect(status()["type"].rsplit(".", 1)[-1], "Found")
+        print("DC-30 group integrity PASS: divergent lineage blocked both claims, independent EVENT delivered")
+
+
 def run(binary):
     with ExitStack() as stack:
         token = secrets.token_hex(32)
@@ -278,6 +326,24 @@ def verify_prepared_cutover(binary):
         expect(request(origin, initial_path, json.dumps(dict(request_data, prepared=False)), token), (409, b"CONFLICT"))
         expect(request(origin, "/outbox/drain", "1000", token)[0], 200)
         expect(request(origin, "/outbox/freeze", "", token), (200, b"true"))
+        snapshot = request(origin, "/outbox/manifest", "", token)
+        expect(snapshot[0], 200)
+        for change, repair in (
+            ("delivery_trace_id=repeat('a',32),delivery_parent_span_id=repeat('b',16)",
+             "delivery_trace_id=NULL,delivery_parent_span_id=NULL"),
+            ("payload='8'", "payload='7'"),
+            ("schema_version=2", "schema_version=1"),
+        ):
+            src(f"UPDATE nd_outbox SET {change} WHERE target_id='ledger';")
+            expect(request(origin, "/outbox/manifest", "", token), (409, b"CONFLICT"))
+            src(f"UPDATE nd_outbox SET {repair} WHERE target_id='ledger';")
+            expect(request(origin, "/outbox/manifest", "", token), snapshot)
+        member_key = src("""SELECT submission_key FROM nd_submission JOIN nd_outbox USING(operation_id)
+                            WHERE target_id='ledger';""")
+        src("UPDATE nd_submission SET submission_key='other' WHERE submission_key=:'key';", key=member_key)
+        expect(request(origin, "/outbox/manifest", "", token), (409, b"CONFLICT"))
+        src("UPDATE nd_submission SET submission_key=:'key' WHERE submission_key='other';", key=member_key)
+        expect(request(origin, "/outbox/manifest", "", token), snapshot)
         routed_path = "/outbox/authority-fanout"
         status_path = routed_path + "-status/" + first["invocationId"]
 
@@ -299,6 +365,13 @@ def verify_prepared_cutover(binary):
         expect(json.loads(replay), first)
         migrated = read_group(port)
         expect(migrated["invocationId"], first["invocationId"])
+        tgt("UPDATE nd_outbox SET payload='drift' WHERE target_id='ledger';")
+        expect(read_group(port)["type"].rsplit(".", 1)[-1], "Unknown")
+        lookup = json.dumps(dict(key=request_data["key"]))
+        expect(request(port, "/outbox/authority-find", lookup, token), (503, b"UNKNOWN"))
+        tgt("UPDATE nd_outbox SET payload='7' WHERE target_id='ledger';")
+        expect(read_group(port), migrated)
+        expect(request(port, "/outbox/authority-find", lookup, token), (200, first["invocationId"].encode()))
         expect(sorted(m["operationId"] for m in migrated["members"]),
                sorted(m["operationId"] for m in first["members"]))
         revoked = read_group(port, "revoke")
@@ -373,6 +446,7 @@ if __name__ == "__main__":
     parser.add_argument("binary", type=Path)
     parser.add_argument("--native-tests", type=Path)
     args = parser.parse_args()
+    verify_group_integrity(args.binary.resolve(strict=True))
     run(args.binary.resolve(strict=True))
     verify_prepared_cutover(args.binary.resolve(strict=True))
     if args.native_tests is not None:

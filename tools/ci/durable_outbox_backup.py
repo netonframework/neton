@@ -78,6 +78,85 @@ def verify_slot_rollback(source_uri, source, restored, restore, work):
     print("DC-18/21 V079 restore PASS: wrong FK endpoints and incomplete slot structure rolled back")
 
 
+def verify_fanout_restore(binary, token, work, single_target_script):
+    with ExitStack() as stack:
+        uri, source = stack.enter_context(database("outbox"))
+        target_uri, target = stack.enter_context(database("outbox"))
+        target("UPDATE nd_outbox_writer SET writable=false;")
+        sender, port = start(stack, binary, "outbox", uri, token, outbox_fanout=True,
+                             trace={"PROPAGATE": "1"})
+        deadline = int(source("SELECT extract(epoch FROM clock_timestamp())::bigint + 600;"))
+        body = json.dumps({"key": "backup-fanout", "payload": "7", "deadline": deadline})
+        status, _ = request(port, "/outbox/submit-fanout", body, token,
+                            traceparent="00-1234567890abcdef1234567890abcdef-1234567890abcdef-01")
+        expect(status, 200)
+        stop(sender)
+        expect(source("SELECT count(*),count(delivery_trace_id) FROM nd_outbox;"), "2|2")
+        archive, script = work / "fanout.dump", work / "fanout.sql"
+        subprocess.run(["pg_dump", "--format=custom", "--file", archive, uri], check=True)
+        subprocess.run(["pg_restore", "--clean", "--if-exists", "--no-owner", "--no-privileges",
+                        "--file", script, archive], check=True)
+        name = target("SELECT current_database();")
+
+        def restore(generation, archive_sql, changes):
+            return ["psql", "-Xq", "-v", "ON_ERROR_STOP=1", "--single-transaction", "-d", target_uri,
+                    "-v", f"restored_database={name}", "-v", "restored_resource=outbox-fixture",
+                    "-v", f"restored_generation={generation}", "-f", PREPARE, "-f", archive_sql,
+                    "-c", changes, "-f", QUARANTINE]
+
+        def reject(fault):
+            result = subprocess.run(restore(2, script, fault), capture_output=True, text=True)
+            assert result.returncode and "Inconsistent restored Outbox fanout group" in result.stderr, (
+                fault, result.stderr)
+            expect(target("SELECT generation,writable,(SELECT count(*) FROM nd_submission),"
+                          "(SELECT count(*) FROM nd_outbox) FROM nd_outbox_writer;"), "1|f|0|0")
+
+        member = "operation_id<>fanout_invocation_id"
+        key = f"operation_id IN (SELECT operation_id FROM public.nd_outbox WHERE {member})"
+        for change in ("delivery_trace_id=repeat('a',32)", "delivery_parent_span_id=repeat('b',16)",
+                       "delivery_trace_id=NULL,delivery_parent_span_id=NULL", "operation_type='other'",
+                       "schema_version=schema_version+1", "accept_until=accept_until-1",
+                       "execute_until=execute_until+1", "payload='8'"):
+            reject(f"UPDATE public.nd_outbox SET {change} WHERE {member}")
+        for change in ("submission_key='fanout:v1:' || repeat('a',64)",
+                       "request_digest='v1:sha256:' || repeat('b',64)", "retention_until=retention_until+1"):
+            reject(f"UPDATE public.nd_submission SET {change} WHERE {key}")
+        # Keep both derived keys correct, leaving only the anchor missing.
+        reject("""
+            UPDATE public.nd_outbox SET fanout_invocation_id='11111111-1111-1111-1111-111111111111';
+            UPDATE public.nd_submission s SET submission_key='fanout:v1:' ||
+                encode(sha256(convert_to(o.fanout_invocation_id::text || ':' || o.target_id,'UTF8')),'hex')
+            FROM public.nd_outbox o WHERE s.operation_id=o.operation_id;
+        """)
+        # Move both sides of the scoped FK together.
+        reject(f"""
+            CREATE TEMP TABLE moved AS SELECT * FROM public.nd_outbox WHERE {member};
+            DELETE FROM public.nd_outbox WHERE {member};
+            UPDATE public.nd_submission SET tenant='other' WHERE operation_id IN (SELECT operation_id FROM moved);
+            UPDATE moved SET tenant='other';
+            INSERT INTO public.nd_outbox SELECT * FROM moved;
+        """)
+        compact = f"""
+            UPDATE public.nd_submission SET details_compacted=true WHERE {key};
+            UPDATE public.nd_outbox SET payload='' WHERE {member};
+        """
+        subprocess.run(restore(2, script, compact), check=True)
+        expect(target("SELECT generation,writable FROM nd_outbox_writer;"), "2|f")
+        expect(target("SELECT count(*),count(*) FILTER (WHERE details_compacted AND payload=''),"
+                      "count(*) FILTER (WHERE NOT details_compacted AND payload='7') "
+                      "FROM nd_outbox JOIN nd_submission USING(operation_id);"), "2|1|1")
+        print("DC-21/30 fanout restore PASS: inconsistent groups rolled back; partial compaction preserved")
+
+        # Restore the pre-ack single-target archive without the V029 schema.
+        subprocess.run(restore(3, single_target_script, """
+            DROP FUNCTION public.nd_require_fanout_dispatcher() CASCADE;
+            ALTER TABLE public.nd_outbox DROP COLUMN fanout_invocation_id;
+        """), check=True)
+        expect(target("SELECT generation,writable FROM nd_outbox_writer;"), "3|f")
+        expect(target("SELECT delivery_state,payload FROM nd_outbox;"), "READY|7")
+        print("DC-21 pre-V029 restore PASS: single-target envelope preserved without fanout columns")
+
+
 def run(binary):
     with ExitStack() as stack:
         source_uri, source = stack.enter_context(database("outbox"))
@@ -115,6 +194,7 @@ def run(binary):
         # The scratch target has the same fixture schema, so replace it atomically.
         subprocess.run(["pg_restore", "--clean", "--if-exists", "--no-owner", "--no-privileges",
                         "--file", restore_sql, backup], check=True)
+        verify_fanout_restore(binary, token, work, restore_sql)
         prepared = ["psql", "-Xq", "-v", "ON_ERROR_STOP=1", "-v", "restored_generation=2", "--single-transaction",
                     "-d", restored_uri, "-f", PREPARE]
         restore = prepared + ["-f", restore_sql]

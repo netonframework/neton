@@ -142,6 +142,7 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
     """.trimIndent()
     private val claimFingerprint = fingerprint("o.attempts")
     private val nextFingerprint = fingerprint("o.attempts+1")
+    private val groupIntact = "(o.fanout_invocation_id IS NULL OR ${outboxGroupIntact("o.fanout_invocation_id")})"
 
     private val binding = mapOf("resource" to writer.resourceId, "generation" to writer.generation)
 
@@ -187,6 +188,7 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
                 SELECT o.message_id,$nextFingerprint AS expected FROM nd_outbox o
                 WHERE attempts < CASE WHEN replay_limit>0 THEN replay_limit ELSE :attempts END
                   AND accept_until > extract(epoch FROM clock_timestamp())
+                  AND $groupIntact
                   AND ((delivery_state IN ('READY','RETRY_WAIT') AND next_attempt_at <= clock_timestamp())
                     OR (delivery_state='LEASED' AND lease_until <= clock_timestamp()))
                 ORDER BY next_attempt_at,message_id LIMIT 1 FOR UPDATE SKIP LOCKED
@@ -209,6 +211,7 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
             SELECT encode(sha256(convert_to(:input,'UTF8')),'hex') AS digest FROM nd_outbox o
             WHERE message_id=CAST(:message AS uuid) AND lease_token=CAST(:token AS uuid)
               AND delivery_state='LEASED' AND $claimFingerprint=:fingerprint
+              AND $groupIntact
         """.trimIndent(), mapOf("input" to event.digestInput(), "message" to event.identity.messageId,
             "token" to token, "fingerprint" to expected)).single().string("digest")
         val trace = row.stringOrNull("delivery_trace_id")?.let { OutboxDeliveryTrace(it, row.string("delivery_parent_span_id")) }
@@ -228,6 +231,7 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
                   AND w.resource_id=:resource AND w.generation=:generation
                   AND o.message_id=CAST(:message AS uuid) AND o.lease_token=CAST(:token AS uuid)
                   AND o.delivery_state='LEASED' AND $claimFingerprint=:fingerprint
+                  AND $groupIntact
             """.trimIndent(), binding + key + ("fingerprint" to claim.fingerprint)).singleOrNull()?.long("millis")
         } ?: return true
         val permitted = (budget - beforeAuthorization.elapsedNow().inWholeMilliseconds).coerceAtMost(sendMillis)
@@ -271,6 +275,7 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
                   AND lease_token IS NULL AND lease_until IS NULL
                   AND receipt_id IS NOT DISTINCT FROM CAST(:receipt AS text)
                   AND $claimFingerprint=:fingerprint
+                  AND $groupIntact
                   AND delivery_state=CASE WHEN CAST(:receipt AS text) IS NOT NULL THEN 'HANDED_OFF'
                       WHEN attempts>=CASE WHEN replay_limit>0 THEN replay_limit ELSE :attempts END THEN 'QUARANTINED'
                       ELSE 'RETRY_WAIT' END

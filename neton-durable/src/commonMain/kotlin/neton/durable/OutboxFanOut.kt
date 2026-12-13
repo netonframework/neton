@@ -160,7 +160,7 @@ class OutboxFanOut(private val db: DbContext, private val scope: OutboxScope, wr
                 AND o.last_outcome IS NULL AND NOT o.evidence_applied AND o.evidence_conflict IS NULL
                 AND o.delivery_trace_id IS NOT DISTINCT FROM CAST(:trace AS text)
                 AND o.delivery_parent_span_id IS NOT DISTINCT FROM CAST(:parent AS text)
-            """ else ""
+            """ else "AND ${outboxGroupIntact("CAST(CAST(:invocation AS text) AS uuid)")}"
             val args = lookup + mapOf("invocation" to invocation, "targets" to rows.toString(),
                 "operation" to operationType, "schema" to schemaVersion, "retain" to retentionUntil,
                 "accept" to acceptUntil, "execute" to executeUntil) + if (prior == null)
@@ -205,3 +205,37 @@ internal const val MAX_OUTBOX_FANOUT_TARGETS = 16
 
 internal fun outboxFanOutMemberKey(invocationSql: String, targetSql: String) =
     "'fanout:v1:' || encode(sha256(convert_to($invocationSql::text || ':' || $targetSql,'UTF8')),'hex')"
+
+// Delivery state, receipts and attempts are per target. Retention can redact one body
+// at a time, but the remaining bodies and the original delivery context must agree.
+internal val OUTBOX_GROUP_BINDING = """
+    count(*) BETWEEN 2 AND $MAX_OUTBOX_FANOUT_TARGETS
+    AND count(*) FILTER (WHERE m.operation_id=m.fanout_invocation_id)=1
+    AND count(DISTINCT m.target_id)=count(*) AND count(k.operation_id)=count(*)
+    AND count(DISTINCT (m.namespace,m.tenant,m.caller_scope,k.request_digest,k.retention_until,
+        m.operation_type,m.schema_version,m.accept_until,m.execute_until,
+        m.delivery_trace_id,m.delivery_parent_span_id))=1
+    AND count(DISTINCT m.payload) FILTER (WHERE NOT k.details_compacted)<=1
+    AND bool_and(m.operation_id=m.fanout_invocation_id OR
+        k.submission_key=(${outboxFanOutMemberKey("m.fanout_invocation_id", "m.target_id")}))
+""".trimIndent()
+
+internal fun outboxGroupIntact(invocation: String) = """
+    (
+        SELECT $OUTBOX_GROUP_BINDING
+        FROM nd_outbox m LEFT JOIN nd_submission k USING(namespace,tenant,caller_scope,operation_id)
+        WHERE m.fanout_invocation_id=$invocation
+    )
+""".trimIndent()
+
+// Single-event lookups also support databases predating V029. Only query the
+// fan-out index when the optional column actually contains a group identity.
+internal suspend fun DbContext.intactMembership(operation: String, invocation: String?): Boolean {
+    if (invocation == null) return true
+    return fetchAll("""
+        SELECT 1 AS intact FROM nd_outbox o
+        WHERE o.operation_id=CAST(CAST(:operation AS text) AS uuid)
+          AND o.fanout_invocation_id=CAST(CAST(:invocation AS text) AS uuid)
+          AND ${outboxGroupIntact("o.fanout_invocation_id")}
+    """.trimIndent(), mapOf("operation" to operation, "invocation" to invocation)).size == 1
+}

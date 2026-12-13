@@ -125,10 +125,9 @@ internal object OutboxCopy {
             row.boolean("invalid_history") || row.boolean("invalid_grants") ||
             row.long("leased_count") != 0L) throw MigrationBatchConflict()
         if (db.fetchAll("""
-            SELECT 1 $joined WHERE o.fanout_invocation_id IS NOT NULL
-            GROUP BY o.fanout_invocation_id HAVING count(*) NOT BETWEEN 2 AND 16
-              OR count(*) FILTER (WHERE o.operation_id=o.fanout_invocation_id)<>1
-              OR count(DISTINCT (o.namespace,o.tenant,o.caller_scope,s.request_digest,s.retention_until))<>1
+            SELECT 1 FROM nd_outbox m LEFT JOIN nd_submission k USING(namespace,tenant,caller_scope,operation_id)
+            WHERE m.fanout_invocation_id IS NOT NULL
+            GROUP BY m.fanout_invocation_id HAVING NOT ($OUTBOX_GROUP_BINDING)
             LIMIT 1
         """.trimIndent()).isNotEmpty()) throw MigrationBatchConflict()
         if (plans > 0 && db.fetchAll("""

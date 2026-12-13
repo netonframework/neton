@@ -67,7 +67,8 @@ internal class OutboxReader(private val db: DbContext, private val bridge: Durab
             bridge.standalone(write = false) {
                 val row = fetchAll("""
                     SELECT (s.details_compacted OR s.retention_until<=extract(epoch FROM clock_timestamp())) AS expired,
-                      o.message_id::text AS message_id,o.target_id,o.delivery_state,o.receipt_id,o.attempts
+                      o.message_id::text AS message_id,o.target_id,o.delivery_state,o.receipt_id,o.attempts,
+                      to_jsonb(o)->>'fanout_invocation_id' AS group_id
                     FROM nd_submission s LEFT JOIN nd_outbox o USING(namespace,tenant,caller_scope,operation_id)
                     WHERE s.namespace=:namespace AND s.tenant=:tenant AND s.caller_scope=:caller
                       AND s.operation_id=CAST(CAST(:id AS text) AS uuid)
@@ -76,6 +77,8 @@ internal class OutboxReader(private val db: DbContext, private val bridge: Durab
                     ?: return@standalone OutboxOperationStatus.NotFound(writer)
                 if (row.boolean("expired")) return@standalone OutboxOperationStatus.Expired
                 val messageId = row.stringOrNull("message_id") ?: return@standalone OutboxOperationStatus.Unknown
+                if (!intactMembership(operationId, row.stringOrNull("group_id")))
+                    return@standalone OutboxOperationStatus.Unknown
                 OutboxOperationStatus.Found(OutboxOperationView(operationId, messageId, row.string("target_id"),
                     OutboxDeliveryState.valueOf(row.string("delivery_state")), row.stringOrNull("receipt_id"),
                     row.int("attempts"), writer))
@@ -125,14 +128,10 @@ internal class OutboxReader(private val db: DbContext, private val bridge: Durab
         val rows = fetchAll("""
             SELECT o.operation_id::text AS operation_id,o.message_id::text AS message_id,
               o.target_id,o.delivery_state,o.receipt_id,o.attempts,
-              (s.request_digest=a.request_digest AND s.retention_until=a.retention_until
-                AND (o.operation_id=o.fanout_invocation_id OR
-                  s.submission_key=(${outboxFanOutMemberKey("o.fanout_invocation_id", "o.target_id")}))) IS TRUE AS bound,
+              ${outboxGroupIntact("CAST(CAST(:id AS text) AS uuid)")} IS TRUE AS bound,
               (s.details_compacted OR s.retention_until<=extract(epoch FROM statement_timestamp())) AS expired
             FROM nd_outbox o
             LEFT JOIN nd_submission s USING(namespace,tenant,caller_scope,operation_id)
-            LEFT JOIN nd_submission a ON a.namespace=o.namespace AND a.tenant=o.tenant
-              AND a.caller_scope=o.caller_scope AND a.operation_id=o.fanout_invocation_id
             WHERE o.namespace=:namespace AND o.tenant=:tenant AND o.caller_scope=:caller
               AND o.fanout_invocation_id=CAST(CAST(:id AS text) AS uuid)
             LIMIT ${MAX_OUTBOX_FANOUT_TARGETS + 1}
@@ -231,6 +230,7 @@ internal class OutboxReader(private val db: DbContext, private val bridge: Durab
         FROM nd_outbox o JOIN nd_submission s USING(namespace,tenant,caller_scope,operation_id)
         WHERE o.namespace=:namespace AND o.tenant=:tenant AND o.caller_scope=:caller
           AND o.operation_id=CAST(CAST(:id AS text) AS uuid) AND NOT s.details_compacted
+          AND (o.fanout_invocation_id IS NULL OR ${outboxGroupIntact("o.fanout_invocation_id")})
           AND s.retention_until>extract(epoch FROM clock_timestamp())
     """.trimIndent(), outboxOperationKey(scope, operationId)).singleOrNull()
 
