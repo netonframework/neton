@@ -15,6 +15,86 @@ from unittest.mock import patch
 from durable_dc03 import ROOT, _hold_fixture_lock, database, expect, request, start
 
 
+def atomic_verification(binary):
+    from durable_outbox_copy import wait_for
+
+    with ExitStack() as stack:
+        source, src = stack.enter_context(database("receiver"))
+        target, dst = stack.enter_context(database("receiver"))
+        for sql in (src, dst):
+            for number in (32, 33, 37, 47):
+                migration, = (ROOT / "neton-durable/sql/postgresql").glob(f"V{number:03d}__*.sql")
+                sql(migration.read_text())
+            sql("CREATE TABLE receipt_gate(id integer PRIMARY KEY); INSERT INTO receipt_gate VALUES (1),(2);")
+        token = secrets.token_hex(32)
+        expiry = int(src("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint+3600;"))
+        identity = dict(protocolVersion=1, namespace="dc03", tenant="local", source="orders", target="ledger",
+                        messageId="original", invocationId="credit", requestDigest=hashlib.sha256(b"credit:v1:7").hexdigest())
+        envelope = json.dumps(dict(identity=identity, amount=7, expiresAt=expiry))
+        # Let the business worker commit a real terminal, but never let the RESULT leave the source.
+        with _hold_fixture_lock(src, "SELECT pg_backend_pid() FROM receipt_gate WHERE id=2 FOR UPDATE;",
+                                "standby RESULT scanner") as blocked:
+            with patch.dict(os.environ, DC03_RESULT_SCAN_GATE="2", DC03_ASYNC_RESULT_OPERATION=str(uuid.uuid4()),
+                            DC03_ASYNC_RESULT_DEADLINE=str(expiry+600), DC03_ASYNC_RESULT_TOKEN=secrets.token_hex(32),
+                            DC03_ASYNC_RESULT_URL="http://127.0.0.1:1/result"):
+                worker, port = start(stack, binary, "receiver", source, token, async_inbox=True)
+            blocked(1)
+            code, accepted = request(port, "/async/accept", envelope, token)
+            expect(code, 202)
+            receipt = json.loads(accepted)["receiptId"]
+            wait_for(lambda: src("SELECT receipt_id,state,attempts FROM nd_async_result_outbox;"),
+                     lambda row: row == f"{receipt}|PENDING|0", "source terminal and original RESULT")
+            original = request(port, "/async/result", envelope, token)
+            expect(original[0], 200)
+            worker.kill()
+            worker.wait(timeout=5)
+
+        def cutover(stage, reject=False):
+            result = subprocess.run([binary, f"--{stage}-result-cutover"], timeout=30, capture_output=True, text=True,
+                                    env=dict(os.environ, DC03_INBOX_SOURCE=source, DC03_INBOX_TARGET=target))
+            if reject:
+                assert result.returncode and "neton.durable.MigrationBatchConflict" in result.stderr, result.stderr
+            else:
+                result.check_returncode()
+
+        dst("""
+            CREATE SEQUENCE drift_seen;
+            CREATE FUNCTION drift_key() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                UPDATE nd_async_inbox SET message_id='substituted' WHERE message_id='original';
+                IF FOUND THEN PERFORM nextval('drift_seen'); END IF;
+                RETURN NULL;
+            END $$;
+        """)
+        for stage, event, condition in (
+                ("prepare", "verified_version", "NEW.verified_version IS NOT NULL"),
+                ("activate", "phase", "NEW.phase='ACTIVATED'")):
+            dst(f"""
+                ALTER SEQUENCE drift_seen RESTART;
+                CREATE CONSTRAINT TRIGGER drift_key AFTER UPDATE OF {event} ON nd_migration_control
+                    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN ({condition}) EXECUTE FUNCTION drift_key();
+            """)
+            cutover(stage, reject=True)
+            expect(dst("SELECT last_value,is_called FROM drift_seen;"), "1|t")
+            expect(dst("SELECT message_id,receipt_id,result FROM nd_async_inbox;"), f"original|{receipt}|credited:7")
+            expect(dst("SELECT receipt_id,state,attempts FROM nd_async_result_outbox;"), f"{receipt}|PENDING|0")
+            expect(dst("SELECT phase,cursor_pos,manifest_version,verified_version,verified_digest IS NULL "
+                       "FROM nd_migration_control;"), "FROZEN|1|1||t" if stage == "prepare" else "FROZEN|1|1|1|f")
+            expect(dst("SELECT opened FROM nd_inbox_cutover;"), "f")
+            expect(dst("SELECT count(*) FROM nd_migration_activation;"), "0")
+            expect(src("SELECT count(*) FROM nd_migration_retirement;"), "0" if stage == "prepare" else "1")
+            dst("DROP TRIGGER drift_key ON nd_migration_control;")
+            cutover(stage)
+        _, port = start(stack, binary, "receiver", target, token, async_inbox=True)
+        for path in ("/async/result", "/async/accept"):
+            expect(request(port, path, envelope, token), original)
+        expect(src("SELECT balance,applies FROM ledger;"), "7|1")
+        expect(dst("SELECT balance,applies FROM ledger;"), "0|0")
+        expect(dst("SELECT count(*) FROM nd_migration_batch;"), "1")
+        expect(dst("SELECT count(*) FROM nd_migration_activation;"), "1")
+        print("DC-47/49/54 Inbox PASS: deferred key drift rolls back verification and opening; original receipt resumes")
+
+
 def migrated_keys(binary):
     with ExitStack() as stack:
         src_uri, src = stack.enter_context(database("receiver"))
@@ -251,6 +331,7 @@ def verify_restored_control_proofs(binary, source, source_sql, target, target_sq
 
 if __name__ == "__main__":
     binary = Path(sys.argv[1]).resolve(strict=True)
+    atomic_verification(binary)
     migrated_keys(binary)
     with database("receiver") as (source, source_sql), database("receiver") as (target, target_sql):
         migration = (ROOT / "neton-durable/sql/postgresql/V032__async_result_outbox.sql").read_text()

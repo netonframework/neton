@@ -7,6 +7,8 @@ import neton.core.config.getEnv
 import neton.core.http.HttpHeaders
 import neton.core.http.HttpStatus
 import neton.database.api.DbContext
+import neton.database.api.DbTransactionBridgeApi
+import neton.database.api.markTransactionRollbackOnly
 import neton.durable.MigrationActivationReceipt
 import neton.durable.MigrationAuthority
 import neton.durable.MigrationBatch
@@ -58,6 +60,7 @@ private data class OutboxCopyRequest(
 
 internal class CutoverPeerUnavailable : IllegalStateException()
 
+@OptIn(DbTransactionBridgeApi::class)
 internal fun migrationFixture(args: Array<String>, port: Int, auth: String, db: DbContext,
     resource: String = "target", cutoverPeer: String? = null,
 ) {
@@ -217,7 +220,8 @@ internal fun migrationFixture(args: Array<String>, port: Int, auth: String, db: 
                         ctx.response.text("INVALID")
                     }
                 }
-            for (operation in listOf("batch", "verify", "activate", "takeover", "renew", "misuse", "copy", "collect")) post("/migration/$operation") { ctx ->
+            for (operation in listOf("batch", "verify", "activate", "takeover", "renew", "misuse", "copy", "collect",
+                "abort-batch", "abort-activate")) post("/migration/$operation") { ctx ->
                 if (ctx.request.headers["Authorization"] != auth) {
                     ctx.response.status = HttpStatus.UNAUTHORIZED
                     ctx.response.text("unauthorized")
@@ -256,7 +260,7 @@ internal fun migrationFixture(args: Array<String>, port: Int, auth: String, db: 
                                 throw error
                             }
                         }
-                        "batch" -> {
+                        "batch", "abort-batch" -> {
                             require(fields.size in setOf(6, 9) && fields[5].matches(Regex("[a-z]{1,32}")))
                             val cursor = fields[3].toLong()
                             val next = fields[4].toLong()
@@ -284,6 +288,7 @@ internal fun migrationFixture(args: Array<String>, port: Int, auth: String, db: 
                                         mapOf("id" to next, "value" to value, "target" to mapping.targetId,
                                             "external" to mapping.source.externalIdempotencyKey))
                                 }
+                                if (operation == "abort-batch") markTransactionRollbackOnly(MigrationBatchConflict())
                             })
                         }
                         "verify" -> {
@@ -297,6 +302,7 @@ internal fun migrationFixture(args: Array<String>, port: Int, auth: String, db: 
                                     // Fixture target only: no deployment or source retirement proof is implied.
                                     check(execute("UPDATE nd_migration_control SET phase='ACTIVATED' WHERE resource_id=:resource",
                                         mapOf("resource" to resource)) == 1L)
+                                    if (operation == "abort-activate") markTransactionRollbackOnly(MigrationBatchConflict())
                                 }) throw MigrationBatchConflict()
                             "ACTIVATED"
                         }

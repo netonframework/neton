@@ -1,5 +1,7 @@
 package neton.durable
 
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import neton.database.api.DbContext
@@ -202,14 +204,24 @@ class InboxMigration(private val db: DbContext, private val resource: String, pr
     }
 
     suspend fun verify(authority: MigrationAuthority, plan: InboxMigrationPlan, version: Long): Boolean {
-        val digest = maintenance {
+        val digest = plan.cutover.sourceSnapshotDigest
+        var originalCutover: String? = null
+        return batches.recordVerifiedChecked(authority, version, digest, lockMillis = 2_000) {
+            currentCoroutineContext().ensureActive()
             validatePlan(plan, standby = true)
             requireAuthority(authority, plan)
-            inboxLock(plan.move.scope)
-            standbyManifest(plan)
+            if (originalCutover == null) {
+                inboxLock(plan.move.scope, exclusive = true)
+            }
+            val cutover = fetchAll("""
+                SELECT to_jsonb(p)::text AS binding FROM nd_migration_cutover p
+                WHERE resource_id=:resource AND migration_id=:migration AND NOT outbox_managed
+            """.trimIndent(), mapOf("resource" to resource, "migration" to authority.migration))
+                .singleOrNull()?.string("binding") ?: throw MigrationBatchConflict()
+            if (originalCutover != null && originalCutover != cutover) throw MigrationBatchConflict()
+            originalCutover = cutover
+            if (standbyManifest(plan) != digest) throw MigrationBatchConflict()
         }
-        if (digest != plan.cutover.sourceSnapshotDigest) throw MigrationBatchConflict()
-        return batches.recordVerified(authority, version, digest)
     }
 
     private suspend fun DbContext.standbyManifest(plan: InboxMigrationPlan): String {

@@ -359,14 +359,14 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
                 writeDb.transaction {
                     if (serialSagaWriterAuthorized(scope, writerEpoch, runtime = writeDb, settling = true)) finish(work, result)
                     else {
-                        work.permit?.let { checkNotNull(serialCapacityGate).releaseWorker(it) }
+                        work.permit?.let { checkNotNull(serialCapacityGate()).releaseWorker(it) }
                         SagaDiscardedReplyReason.FENCED_WRITER.takeIf { result != null }
                     }
                 }
             } catch (late: LateSettlement) {
                 // Rollback restored the permit too. Only release this attempt's token.
                 work.permit?.let { permit ->
-                    writeDb.transaction { checkNotNull(serialCapacityGate).releaseWorker(permit) }
+                    writeDb.transaction { checkNotNull(serialCapacityGate()).releaseWorker(permit) }
                 }
                 late.reason.takeIf { result != null }
             }
@@ -387,7 +387,7 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
             withTimeoutOrNull(1_000) {
                 writeDb.transaction {
                     requireSerialSagaLiveRestoreBoundary()
-                    checkNotNull(serialCapacityGate).releaseWorker(permit)
+                    checkNotNull(serialCapacityGate()).releaseWorker(permit)
                 }
             }
         } catch (_: Exception) {
@@ -553,7 +553,7 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
     }
 
     private suspend fun DbContext.claim(recoverCapacity: Boolean): Work? {
-        val capacity = serialCapacityGate
+        val capacity = serialCapacityGate()
         val lanes = capacity?.availableWorkerLanes()
         val recordedEvidence = "i.attempt>0 AND to_jsonb(i)->>'drain_result_json' IS NOT NULL"
         val evidenceEligible = if (writerEpoch == 0L) "" else "OR ($recordedEvidence)"
@@ -603,6 +603,7 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
             """.trimIndent(), scopeArgs).isNotEmpty()) return Work.Paused
             return null
         }
+        requireUnsealed(saga)
         val pending = invocation(saga, checkNotNull(saga.current))
         val time = now()
         if (time < pending.due || (pending.leaseUntil ?: 0) > time) return null
@@ -653,16 +654,16 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
         permit: SerialSagaWorkerPermit? = null) {
         val ownership = when {
             permit != null -> "AND EXISTS (SELECT 1 FROM ns_serial_saga_worker_capacity WHERE $WORKER_BINDING)"
-            serialCapacityGate != null -> """
+            serialCapacityGate() != null -> """
                 AND NOT EXISTS (SELECT 1 FROM ns_serial_saga_worker_capacity WHERE scope=:pool AND invocation_id=:inv)
             """
             else -> ""
         }
-        val released = if (serialCapacityGate == null) "" else """
+        val released = if (serialCapacityGate() == null) "" else """
             AND NOT EXISTS (SELECT 1 FROM ns_serial_saga_pending_capacity WHERE scope=:pool AND invocation_id=:inv)
         """
         val args = scopeArgs + saga.args + expected.args + (permit?.binding
-            ?: if (serialCapacityGate != null) mapOf("pool" to writeDb.poolKey) else emptyMap())
+            ?: if (serialCapacityGate() != null) mapOf("pool" to writeDb.poolKey) else emptyMap())
         execute("SET CONSTRAINTS ALL IMMEDIATE")
         val stored = fetchAll("""
             SELECT c.*,i.*,to_jsonb(i)->>'drain_result_json' AS drain_result
@@ -681,7 +682,7 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
     private suspend fun DbContext.finish(call: Work.Call, result: SagaStepResult?): SagaDiscardedReplyReason? {
         val ref = call.invocation.intent.ref
         val stale = SagaDiscardedReplyReason.STALE_CLAIM.takeIf { result != null }
-        call.permit?.let { if (!checkNotNull(serialCapacityGate).releaseWorker(it)) return stale }
+        call.permit?.let { if (!checkNotNull(serialCapacityGate()).releaseWorker(it)) return stale }
         val saga = lock(ref.sagaId) ?: return stale
         val current = checkNotNull(findInvocation(saga, ref.invocationId, forUpdate = true))
         // The writer fence stabilizes the phase, not the clock. Either row lock may
@@ -849,7 +850,7 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
         check(!row.boolean("conflicting_result_seen") && row.invocation(saga, includeDrain = true) == expected) {
             "Serial Saga pending intent changed before commit"
         }
-        if (capacityEnabled) check(checkNotNull(serialCapacityGate).pendingLane(intent.ref.invocationId) ==
+        if (capacityEnabled) check(checkNotNull(serialCapacityGate()).pendingLane(intent.ref.invocationId) ==
             initialLane(intent, ordinal)) { "Serial Saga pending reservation changed before commit" }
     }
 
@@ -867,7 +868,7 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
     }
 
     private suspend fun DbContext.insert(intent: SagaStepIntent, policy: SagaStepPolicy, ordinal: Int) {
-        serialCapacityGate?.reservePending(intent.ref.invocationId, initialLane(intent, ordinal))
+        serialCapacityGate()?.reservePending(intent.ref.invocationId, initialLane(intent, ordinal))
         check(execute("""
             INSERT INTO ns_serial_saga_intent(invocation_id,saga_id,ordinal,step_id,direction,participant,operation,
                 input_schema,result_schema,payload_json,compensation_contract,deadline_ms,due_ms,attempt_limit,retry_ms,lease_ms)
@@ -892,7 +893,7 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
     }
 
     private suspend fun DbContext.releasePending(row: Invocation) {
-        serialCapacityGate?.let {
+        serialCapacityGate()?.let {
             check(it.releasePending(row.intent.ref.invocationId, initialLane(row.intent, row.ordinal))) {
                 "Missing or mismatched Saga pending reservation"
             }
@@ -902,7 +903,16 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
     private suspend fun DbContext.attention(saga: Checkpoint, reason: String, stop: String?, current: String? = saga.current) =
         save(saga.copy(stop = stop), SerialSagaState.NEEDS_ATTENTION, current, reason)
 
+    // V014 preserves an existing terminal_at on conflict. An active checkpoint must
+    // never inherit a retention clock started before the last effect settled.
+    private suspend fun DbContext.requireUnsealed(saga: Checkpoint) {
+        if (serialRetentionInstalled() && fetchAll("""
+            SELECT 1 FROM ns_serial_saga_retention WHERE saga_id=CAST(:id AS uuid)
+        """.trimIndent(), saga.args).isNotEmpty()) throw SerialSagaWriterFenced()
+    }
+
     private suspend fun DbContext.save(saga: Checkpoint, state: SerialSagaState, current: String?, attention: String? = null) {
+        if (state == SerialSagaState.SUCCEEDED || state == SerialSagaState.COMPENSATED) requireUnsealed(saga)
         check(execute("""
             UPDATE ns_serial_saga SET revision=revision+1,state=:state,
                 current_invocation=CAST(:current AS text),stop_reason=CAST(:stop AS text),

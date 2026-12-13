@@ -99,6 +99,8 @@ class DurableCommands(private val db: DbContext, private val scope: String) {
         if (scope != outboxRecoveryCommandScope && !tryTimerCommandWrite(scope)) throw TimerTransactionPaused()
         if (!authorize()) throw CommandDenied()
         val decision = decide(receipt)
+        // A joined mutation may have failed even if the callback caught its exception.
+        requireDurableCommit()
         val decided = managementSql {
             if (execute("UPDATE nd_management_command SET outcome=:outcome WHERE $where AND outcome IS NULL",
                 key + ("outcome" to decision.name)) != 1L) throw CommandEvidenceUnavailable()
@@ -124,7 +126,9 @@ class DurableCommands(private val db: DbContext, private val scope: String) {
         if (persisted != CommandAudit(expected, decided)) throw CommandEvidenceUnavailable()
         verifyEvidence(expected)
         if (!authorize()) throw CommandDenied()
-        currentCoroutineContext().ensureActive()
+        requireDurableCommit()
+        if (!timerRestoreAvailable()) throw CommandEvidenceUnavailable()
+        managementSql { requireLocalCommandHistory(scope) }
         expected
     }
 

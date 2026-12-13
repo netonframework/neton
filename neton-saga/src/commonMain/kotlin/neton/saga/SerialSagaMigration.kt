@@ -181,7 +181,7 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
                 UPDATE ns_serial_saga_cutover SET phase='RETIRED', receipt_id=CAST(:receipt AS uuid),
                     digest=:digest,snapshot=:snapshot WHERE $SERIAL_SCOPE
             """.trimIndent(), plan.scope.serialArgs + mapOf("receipt" to receipt, "digest" to digest, "snapshot" to snapshot)) == 1L)
-            serialCapacityGate?.let { gate ->
+            serialCapacityGate()?.let { gate ->
                 for (row in fetchAll(pending.rows, plan.scope.serialArgs))
                     check(gate.releasePending(row.string("invocation_id"), RecoveryQueueLane.valueOf(row.string("lane"))))
             }
@@ -273,7 +273,7 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
                     continue
                 }
                 if (part == pending) {
-                    val gate = checkNotNull(serialCapacityGate)
+                    val gate = checkNotNull(serialCapacityGate())
                     for (row in fetchAll("SELECT scope,invocation_id,lane FROM $records ORDER BY invocation_id COLLATE \"C\"",
                             mapOf("snapshot" to proof.snapshot))) {
                         check(row.string("scope") == plan.capacityPool)
@@ -316,7 +316,12 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
             // Flush deferred writes before the last comparison. Only the two clock-local
             // changes above may differ from the authenticated source image.
             execute("SET CONSTRAINTS ALL IMMEDIATE")
-            check(readSerialActivation(plan) == expected) { "Serial Saga activation evidence changed during import" }
+            // The exported image excludes local policy, pool bindings and worker permits.
+            // Deferred cutover triggers run after the initial admission checks.
+            check(readSerialActivation(plan) == expected && pinnedRetention(plan) == standby.retentionEnabled &&
+                serialSagaPoolMatches(plan.scope, plan.capacityPool) == true && capacityReady(plan)) {
+                "Serial Saga activation evidence changed during import"
+            }
             check(snapshot(plan, parts) == activatedSnapshot(proof.snapshot)) {
                 "Serial Saga data changed after transfer verification"
             }

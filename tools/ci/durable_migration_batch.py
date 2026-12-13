@@ -57,6 +57,29 @@ def run(binary):
         first = "controller|first|0|0|1|one||legacy-a|message-a:42"
         initial = "0|0|-|FROZEN|0|0"
         expect(request(port, "/migration/batch", first), (401, b"unauthorized"))
+
+        def reject_failed_join(operation, body, table):
+            before = sql("SELECT to_jsonb(c) FROM nd_migration_control c;")
+            sql(f"""
+                CREATE SEQUENCE fixture_migration_flush;
+                CREATE FUNCTION witness_migration_flush() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    PERFORM nextval('fixture_migration_flush');
+                    RETURN NEW;
+                END $$;
+                CREATE CONSTRAINT TRIGGER witness_flush AFTER INSERT OR UPDATE ON {table}
+                    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION witness_migration_flush();
+            """)
+            expect(call("abort-" + operation, body), (409, b"CONFLICT"))
+            expect(sql("SELECT is_called FROM fixture_migration_flush;"), "f")
+            expect(sql("SELECT to_jsonb(c) FROM nd_migration_control c;"), before)
+            sql(f"DROP TRIGGER witness_flush ON {table}; DROP FUNCTION witness_migration_flush(); "
+                "DROP SEQUENCE fixture_migration_flush;")
+
+        reject_failed_join("batch", first, "fixture_import")
+        reject_deferred_change(sql, call, "batch", first, "CREATE TABLE public.nd_inbox_restore_quarantine(reason text)")
+        expect(snapshot(), initial)
+        expect(sql("SELECT count(*) FROM nd_migration_mapping;"), "0")
         with ThreadPoolExecutor(max_workers=1) as pool:
             with hold_table(sql, "migration_commit_gate") as blocked:
                 pending = pool.submit(call, "batch", first, port)
@@ -205,6 +228,9 @@ def run(binary):
         reject_deferred_change(sql, call, "verify", f"controller|2|{digest}",
                                "UPDATE nd_migration_control SET verified_digest=repeat('c',64)")
         expect(call("verify", f"controller|2|{digest}"), (200, b"VERIFIED"))
+        reject_failed_join("activate", f"controller|2|{digest}", "nd_migration_control")
+        reject_deferred_change(sql, call, "activate", f"controller|2|{digest}",
+                               "CREATE TABLE public.nd_payload_restore_quarantine(reason text)")
         reject_deferred_change(sql, call, "activate", f"controller|2|{digest}",
                                "UPDATE nd_migration_control SET cursor_pos=cursor_pos+1")
         expect(call("activate", f"controller|2|{digest}"), (200, b"ACTIVATED"))

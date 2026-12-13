@@ -49,7 +49,7 @@ internal suspend fun DbContext.serialDecisionProof(id: String, mark: String? = n
         "(SELECT to_jsonb(m) FROM ns_serial_saga_command_scope m WHERE m.command_scope=:archive)" else "NULL::jsonb"
     // The gate stabilizes this pool across the decision and its deferred audit.
     // Include only grants for this Saga, never the mutable backlog of other workflows.
-    val capacity = if (serialCapacityGate == null) "NULL::jsonb" else """
+    val capacity = if (serialCapacityGate() == null) "NULL::jsonb" else """
         (SELECT jsonb_build_array(binding,profile,(
             SELECT jsonb_agg(jsonb_build_array(i.invocation_id,p,w) ORDER BY i.invocation_id)
             FROM ns_serial_saga_intent i

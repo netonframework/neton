@@ -183,6 +183,7 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
                 .map { bindPayload(query, receipt, it, retainUntilEpochMillis, targetOwner, frozen) }.sortedBy { it.slot }
             val mappings = records.map { mapSource(query, it) }
             apply(mappings.toList())
+            requireDurableCommit()
             if (execute("""
                 UPDATE nd_migration_control SET cursor_pos=:cursor,manifest_version=:version,verified_version=NULL,verified_digest=NULL
                 WHERE resource_id=:resource AND migration_id=:migration AND phase='FROZEN'
@@ -212,6 +213,7 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
             WHERE c.resource_id=:resource AND c.migration_id=:migration AND b.batch_id=:batch
               AND c.plan_digest=:plan AND c.controller_token=:token AND c.phase='FROZEN'
               AND c.controller_until=CAST(:cutoff AS timestamptz)
+              AND $migrationRestoreOpen
               AND c.verified_version IS NULL AND c.verified_digest IS NULL
               AND c.cursor_pos=:after AND c.manifest_version=:version
               AND b.request_digest=:digest AND b.cursor_before=:before AND b.cursor_after=c.cursor_pos
@@ -497,13 +499,21 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
     }
 
     /** Persist verification only if the independently checked data is still the current version. */
-    suspend fun recordVerified(authority: MigrationAuthority, version: Long, digest: String): Boolean {
+    suspend fun recordVerified(authority: MigrationAuthority, version: Long, digest: String): Boolean =
+        recordVerifiedChecked(authority, version, digest) {}
+
+    /** Lock the resource and controller before the domain. Re-read after deferred writes in the same transaction. */
+    internal suspend fun recordVerifiedChecked(authority: MigrationAuthority, version: Long, digest: String,
+        lockMillis: Int = 5_000,
+        verifyDomain: suspend DbContext.() -> Unit): Boolean {
         require(hash(digest))
-        return controlled(authority) { row ->
+        return controlled(authority, lockMillis = lockMillis) { row ->
+            verifyDomain()
             if (row.boolean("frozen_version_target") || row.long("manifest_version") != version) return@controlled false
             if (execute("UPDATE nd_migration_control SET verified_version=:version,verified_digest=:digest WHERE resource_id=:resource AND migration_id=:migration",
                     scope(authority) + mapOf("version" to version, "digest" to digest)) != 1L) throw MigrationBatchConflict()
             checkManifest(authority, row, digest, activating = false)
+            verifyDomain()
             true
         }
     }
@@ -520,11 +530,13 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
 
     private suspend fun DbContext.checkManifest(authority: MigrationAuthority, before: Row, digest: String,
         activating: Boolean) {
+        requireDurableCommit()
         execute("SET CONSTRAINTS ALL IMMEDIATE")
         if (fetchAll("""
             SELECT 1 FROM nd_migration_control WHERE resource_id=:resource AND migration_id=:migration
               AND plan_digest=:plan AND controller_token=:token AND controller_until=CAST(:cutoff AS timestamptz)
               AND manifest_version=:version AND cursor_pos=:cursor AND verified_version=manifest_version
+              AND $migrationRestoreOpen
               AND verified_digest=:digest AND (phase='FROZEN' OR (:activating AND phase='ACTIVATED'))
         """.trimIndent(), scope(authority) + mapOf("plan" to authority.planDigest, "token" to authority.controllerToken,
             "cutoff" to before.string("cutoff"), "version" to before.long("manifest_version"),
@@ -1091,13 +1103,13 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
     }
 
     private suspend fun <T> controlled(authority: MigrationAuthority, exclusive: Boolean = false, requireLive: Boolean = true,
-        terminalPhase: String? = null,
+        terminalPhase: String? = null, lockMillis: Int = 5_000,
         work: suspend DbContext.(Row) -> T): T {
         check(!db.inTransaction()) { "Migration writes own their transaction boundary" }
         require(hash(authority.planDigest) && authority.migration.length in 1..128 && authority.controllerToken.length in 1..128)
         return storageTransaction {
             execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-            limitDurableWaits(lockMillis = 5_000, statementMillis = 8_000)
+            limitDurableWaits(lockMillis = lockMillis, statementMillis = 8_000)
             val gate = if (exclusive) "pg_try_advisory_xact_lock" else "pg_try_advisory_xact_lock_shared"
             if (!fetchAll("SELECT $gate(hashtextextended(:gate_key,0)) AS held", mapOf("gate_key" to "neton-durable:$resource"))
                     .single().boolean("held")) throw MigrationBatchConflict()

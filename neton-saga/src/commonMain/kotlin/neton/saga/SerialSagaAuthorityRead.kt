@@ -230,6 +230,7 @@ internal fun serialInputIntact(retention: Boolean): String {
             CASE WHEN r.archived_at IS NULL THEN $original ELSE
                 s.input_json='null' AND (
                     SELECT count(*)>0 AND bool_and(j.payload_json='null' AND j.lease_until_ms IS NULL
+                        AND j.deadline_ms<=floor(extract(epoch FROM r.archived_at)*1000)::bigint
                         AND (j.result_json IS NOT NULL OR j.abandoned)
                         AND jsonb_typeof(r.intent_payload_digests->j.invocation_id)='string'
                         AND (r.intent_payload_digests->>j.invocation_id) ~ '^[0-9a-f]{64}$')
@@ -237,7 +238,9 @@ internal fun serialInputIntact(retention: Boolean): String {
                     FROM ns_serial_saga_intent j WHERE j.saga_id=s.saga_id
                 )
             END
-        ) ELSE $original END
+        ) ELSE $original AND NOT EXISTS (
+            SELECT 1 FROM ns_serial_saga_retention r WHERE r.saga_id=s.saga_id
+        ) END
     """.trimIndent()
 }
 

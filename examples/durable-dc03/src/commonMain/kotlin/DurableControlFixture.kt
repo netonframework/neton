@@ -5,6 +5,8 @@ import kotlinx.serialization.json.Json
 import neton.core.Neton
 import neton.core.http.HttpStatus
 import neton.database.api.DbContext
+import neton.database.api.DbTransactionBridgeApi
+import neton.database.api.markTransactionRollbackOnly
 import neton.durable.CommandDecision
 import neton.durable.CommandDenied
 import neton.durable.CommandEvidenceUnavailable
@@ -41,6 +43,7 @@ private suspend fun DbContext.timerBridgeSession(): TimerBridgeSession {
     return TimerBridgeSession(row.int("pid"), row.string("xid"))
 }
 
+@OptIn(DbTransactionBridgeApi::class)
 internal fun durableControlFixture(args: Array<String>, port: Int, auth: String, db: DbContext) {
     val timers = DurableTimers(db, "fixture")
     val commands = DurableCommands(db, "fixture")
@@ -50,6 +53,31 @@ internal fun durableControlFixture(args: Array<String>, port: Int, auth: String,
         http { this.port = port }
         routing {
             get("/ready") { it.response.text("control") }
+            post("/control/plain-command") { ctx ->
+                if (ctx.request.headers["Authorization"] != auth) {
+                    ctx.response.status = HttpStatus.UNAUTHORIZED
+                    return@post ctx.response.text("unauthorized")
+                }
+                val rejected = IllegalStateException("joined operation failed")
+                try {
+                    val result = commands.execute("operator", ctx.request.text(), "b".repeat(64), ::allowed) {
+                        val row = fetchAll("UPDATE fixture_decision SET effects=effects+1 RETURNING abort_join").single()
+                        if (row.boolean("abort_join")) {
+                            markTransactionRollbackOnly(rejected)
+                            fetchAll("SELECT nextval('fixture_failed_join')")
+                        }
+                        CommandDecision.APPLIED
+                    }
+                    ctx.response.text(Json.encodeToString(result))
+                } catch (_: CommandEvidenceUnavailable) {
+                    ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                    ctx.response.text("UNKNOWN")
+                } catch (failure: IllegalStateException) {
+                    if (failure !== rejected) throw failure
+                    ctx.response.status = HttpStatus.CONFLICT
+                    ctx.response.text("ROLLBACK_ONLY")
+                }
+            }
             post("/control/prepared-timer") { ctx ->
                 if (ctx.request.headers["Authorization"] != auth) {
                     ctx.response.status = HttpStatus.UNAUTHORIZED

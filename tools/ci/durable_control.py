@@ -13,6 +13,53 @@ from durable_dc03 import ROOT, _hold_fixture_lock, database, expect, hold_table,
 from management_decision_integrity import verify as verify_decisions
 
 
+def command_commit_fence(binary):
+    with ExitStack() as stack:
+        uri, sql = stack.enter_context(database("control"))
+        auth = secrets.token_hex(32)
+        sql("""
+            CREATE TABLE fixture_decision(effects int,abort_join boolean,restore boolean);
+            INSERT INTO fixture_decision VALUES (0,true,false);
+            CREATE SEQUENCE fixture_failed_join;
+            CREATE SEQUENCE fixture_audit_flush;
+            CREATE FUNCTION witness_command_exit() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                PERFORM nextval('fixture_audit_flush');
+                IF (SELECT restore FROM fixture_decision) THEN
+                    CREATE TABLE public.nd_timer_restore_quarantine(reason text);
+                END IF;
+                RETURN NEW;
+            END $$;
+            CREATE CONSTRAINT TRIGGER witness_exit AFTER INSERT ON nd_management_audit
+                DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION witness_command_exit();
+        """)
+        _, port = start(stack, binary, "control", uri, auth)
+
+        def submit():
+            return request(port, "/control/plain-command", "original", auth)
+
+        state = """SELECT effects,(SELECT count(*) FROM nd_management_command),
+                   (SELECT count(*) FROM nd_management_audit),
+                   to_regclass('public.nd_timer_restore_quarantine') IS NULL FROM fixture_decision;"""
+        expect(submit(), (409, b"ROLLBACK_ONLY"))
+        expect(sql("SELECT is_called FROM fixture_failed_join;"), "t")
+        expect(sql("SELECT is_called FROM fixture_audit_flush;"), "f")
+        expect(sql(state), "0|0|0|t")
+        sql("UPDATE fixture_decision SET abort_join=false,restore=true;")
+        expect(submit(), (503, b"UNKNOWN"))
+        expect(sql("SELECT is_called FROM fixture_audit_flush;"), "t")
+        expect(sql(state), "0|0|0|t")
+        sql("UPDATE fixture_decision SET restore=false;")
+        status, receipt = submit()
+        expect(status, 200)
+        expect(json.loads(receipt)["decision"], "APPLIED")
+        expect(submit(), (200, receipt))
+        expect(request(port, "/control/receipt", "original", auth), (200, receipt))
+        expect(sql(state), "1|1|1|t")
+        expect(sql("SELECT last_value FROM fixture_audit_flush;"), "2")
+        print("DC-31/54 PASS: no rollback-only flush, restore fence rolls back audit, original receipt once")
+
+
 def timer_integrity(binary, exhaust=None, *, deferred=False):
     with ExitStack() as stack:
         uri, sql = stack.enter_context(database("control"))
@@ -935,6 +982,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
     if not args.prepared_timer_only:
+        command_commit_fence(binary)
         timer_waits(binary)
         timer_integrity(binary)
         timer_integrity(binary, deferred=True)

@@ -2705,6 +2705,18 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             expect(coordinator(release_slot), slot)
             expect(traffic, seen_traffic)
             print("DC-18/DC-39 PASS: recovery audit preserves one compensation slot across lost reply and replay")
+            # V014 uses ON CONFLICT DO NOTHING. A pre-existing clock must not age
+            # the pending release before its effect has even been dispatched.
+            coordinator("""
+                INSERT INTO ns_serial_saga_retention(saga_id,terminal_at)
+                SELECT saga_id,clock_timestamp()-interval '1 day' FROM ns_serial_saga;
+            """)
+            expect(call("start-status", "original"), (409, b"FENCED"))
+            expect(call("tick"), (409, b"FENCED"))
+            expect(coordinator(release_slot), slot)
+            expect(traffic, seen_traffic)
+            coordinator("DELETE FROM ns_serial_saga_retention;")
+            expect(call("start-status", "original"), first)
             expect(call("recover", json.dumps(dict(command, evidenceId="proof-02")), operator), (409, b"CONFLICT"))
             expect(coordinator("""
                 SELECT count(*),min(evidence_id),min(expected_revision) FROM ns_serial_saga_recovery_evidence
@@ -3080,6 +3092,15 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             expect(coordinator("SELECT count(*) FROM ns_serial_saga_command_scope JOIN missing_domain USING(command_scope);"), "0")
             coordinator("INSERT INTO ns_serial_saga_command_scope SELECT * FROM missing_domain; DROP TABLE missing_domain;")
             expect(call("recover-status", wire, operator), (200, body))
+            if dynamic_commands:
+                coordinator("""
+                    CREATE TABLE prior_recovery AS SELECT * FROM ns_serial_saga_recovery_evidence;
+                    DELETE FROM ns_serial_saga_recovery_evidence;
+                """)
+                expect(call("archive", archive_wire, operator), (409, b"FENCED"))
+                check_archive_rollback()
+                coordinator("INSERT INTO ns_serial_saga_recovery_evidence SELECT * FROM prior_recovery; DROP TABLE prior_recovery;")
+                expect(coordinator(identity_sql), original_identity)
             for mutation in (
                 "UPDATE ns_saga_start SET start_key='rebound'",
                 "UPDATE ns_saga_start SET input_digest=repeat('0',64)",
@@ -3090,6 +3111,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 "UPDATE ns_serial_saga SET input_json='{}'",
                 "UPDATE ns_serial_saga_intent SET payload_json='{}'",
                 "UPDATE ns_serial_saga_retention SET input_sha256=repeat('0',64)",
+                "UPDATE ns_serial_saga_retention SET archived_at=terminal_at",
                 "UPDATE ns_serial_saga_retention SET intent_payload_digests='{}'",
                 "UPDATE ns_serial_saga_intent SET result_json='{}' WHERE result_json IS NOT NULL",
             ):
@@ -3480,6 +3502,43 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             expect(call("move-freeze", plan, operator), retired)
             _, port = boot(target_uri, target_endpoint)
             expect(call("move-activate", plan.replace("move-archived", "other-plan"), operator), (409, b"FENCED"))
+            # None of these target-local fields belongs to the transferred JSON.
+            # Drift only after import verification, on the STANDBY -> ACTIVE update.
+            target("CREATE SEQUENCE late_activation_seen;")
+            for n, damage in enumerate((
+                "UPDATE ns_serial_saga_cutover SET retention_enabled=false",
+                "UPDATE ns_serial_saga_scope_capacity SET pool=NULL",
+                """INSERT INTO ns_serial_saga_worker_capacity(scope,invocation_id,lane,attempt,lease_until_ms)
+                   SELECT 'serial-fixture',invocation_id,'COMPENSATION',attempt,253402300799000
+                   FROM ns_serial_saga_intent WHERE operation='refund'""",
+            ), 1):
+                target(f"""
+                    CREATE FUNCTION alter_activation() RETURNS trigger LANGUAGE plpgsql AS $$
+                    BEGIN
+                        {damage};
+                        IF FOUND THEN PERFORM nextval('late_activation_seen'); END IF;
+                        RETURN NULL;
+                    END $$;
+                    CREATE CONSTRAINT TRIGGER alter_activation AFTER UPDATE ON ns_serial_saga_cutover
+                        DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+                        WHEN (OLD.phase='STANDBY' AND NEW.phase='ACTIVE') EXECUTE FUNCTION alter_activation();
+                """)
+                expect(call("move-activate", plan, operator)[0], 500)
+                expect(target("SELECT last_value,is_called FROM late_activation_seen;"), f"{n}|t")
+                expect(target("""
+                    SELECT phase,retention_enabled,receipt_id IS NULL,source_receipt_id IS NULL,
+                        (SELECT pool FROM ns_serial_saga_scope_capacity),
+                        (SELECT count(*) FROM ns_serial_saga_worker_capacity),
+                        (SELECT count(*) FROM ns_saga_start),
+                        (SELECT count(*) FROM ns_serial_saga_recovery_evidence)
+                    FROM ns_serial_saga_cutover;
+                """), "STANDBY|t|t|t|serial-fixture|0|0|0")
+                expect((target(audit_sql), target(archived_sql)), ("", ""))
+                expect(call("recover-status", wire, operator), (409, b"FENCED"))
+                expect(call("archive-status", archive_wire, operator), (409, b"FENCED"))
+                expect(traffic, seen)
+                target("DROP TRIGGER alter_activation ON ns_serial_saga_cutover; DROP FUNCTION alter_activation();")
+            print("DC-28/DC-31/DC-47 PASS: activation rejects deferred retention, pool and worker drift")
             activated = call("move-activate", plan, operator)
             expect(activated[0], 200)
             expect(call("move-activation", plan, operator), activated)
@@ -3560,6 +3619,21 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
 
             unknown_audit = (503, b"UNKNOWN")
             check_archive_audit(archive_found)
+            # The roster is intact, but the archived payload was still protected
+            # at the recorded redaction time. Validate against that instant, not now.
+            expect(target("""
+                UPDATE ns_serial_saga_intent i
+                SET deadline_ms=floor(extract(epoch FROM r.archived_at)*1000)::bigint+1
+                FROM ns_serial_saga_retention r WHERE i.saga_id=r.saga_id AND i.operation='refund'
+                AND i.deadline_ms=1 RETURNING i.operation;
+            """), "refund")
+            for action in ("archive-status", "archive"):
+                expect(call(action, archive_wire, operator), (409, b"FENCED"))
+            expect(call("start-status", "original"), (409, b"FENCED"))
+            check_archive_audit(unknown_audit)
+            target("UPDATE ns_serial_saga_intent SET deadline_ms=1 WHERE operation='refund';")
+            check_archive_audit(archive_found)
+            expect(call("start-status", "original"), first)
             target("""
                 CREATE TABLE intact_roster AS SELECT saga_id,intent_payload_digests FROM ns_serial_saga_retention;
                 UPDATE ns_serial_saga_retention SET intent_payload_digests=intent_payload_digests-
@@ -3683,6 +3757,9 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             check_invalid_recovery()
             target("DELETE FROM ns_serial_saga_recovery_evidence;")
             check_invalid_recovery()
+            for route in ("archive-status", "archive"):
+                expect(call(route, archive_wire, operator), (409, b"FENCED"))
+            check_archive_audit(unknown_audit)
             target("""
                 INSERT INTO ns_serial_saga_recovery_evidence(receipt_id,saga_id,invocation_id,expected_revision,evidence_id)
                 SELECT CAST(:'receipt' AS uuid),saga_id,invocation_id,:'revision'::integer,'proof-01'
