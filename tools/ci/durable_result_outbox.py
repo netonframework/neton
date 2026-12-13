@@ -621,6 +621,40 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
             if trace:
                 expect(request(port, accept_path, json.dumps(wire), traceparent=other_trace)[0], 401)
                 expect(receiver_sql("SELECT count(*) FROM nd_async_inbox;"), "0")
+            if migrate and not proof_mode and not corrupt:
+                receiver_sql("""
+                    CREATE SEQUENCE ingress_witness;
+                    CREATE FUNCTION alter_ingress() RETURNS trigger LANGUAGE plpgsql AS $$
+                    BEGIN
+                        IF TG_ARGV[0]='missing' THEN
+                            UPDATE nd_async_inbox SET receiver_trace_id=NULL,receiver_parent_span_id=NULL
+                                WHERE receipt_id=NEW.receipt_id;
+                        ELSIF TG_ARGV[0]='parent' THEN
+                            UPDATE nd_async_inbox SET receiver_parent_span_id=CASE
+                                WHEN receiver_parent_span_id=repeat('a',16) THEN repeat('b',16)
+                                ELSE repeat('a',16) END WHERE receipt_id=NEW.receipt_id;
+                        ELSE
+                            UPDATE nd_async_inbox SET result='phantom' WHERE receipt_id=NEW.receipt_id;
+                        END IF;
+                        PERFORM nextval('ingress_witness');
+                        RETURN NEW;
+                    END $$;
+                """)
+                for mode in (("missing", "parent") if reserved_sink else ("terminal",)):
+                    receiver_sql("""
+                        ALTER SEQUENCE ingress_witness RESTART;
+                        CREATE TRIGGER alter_ingress AFTER INSERT ON nd_async_inbox
+                        FOR EACH ROW EXECUTE FUNCTION alter_ingress(:'mode');
+                    """, mode=mode)
+                    expect(request(port, accept_path, json.dumps(wire), token, traceparent=original_trace),
+                           (503, b"UNKNOWN"))
+                    expect(receiver_sql("SELECT is_called FROM ingress_witness;"), "t")
+                    expect(receiver_sql("SELECT count(*) FROM nd_async_inbox;"), "0")
+                    expect(receiver_sql("SELECT count(*) FROM nd_async_result_outbox;"), "0")
+                    expect(receiver_sql("SELECT balance,applies FROM ledger;"), "0|0")
+                    expect(wires, [])
+                    receiver_sql("DROP TRIGGER alter_ingress ON nd_async_inbox;")
+                    print(f"N12-05/DC-14 Inbox PASS: ingress fault {mode} rolled back")
             if reserved_sink and migrate and not proof_mode:
                 receiver_sql("""
                     CREATE SEQUENCE binding_witness;

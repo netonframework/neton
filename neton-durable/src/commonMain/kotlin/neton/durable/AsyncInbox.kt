@@ -152,7 +152,17 @@ class AsyncInbox private constructor(private val db: DbContext, private val scop
                 if (reservedSink != null) reservedSink.reserve(this, inserted.string("rid"), acceptUntil)
                 else resultQueue?.reserveAccepted(this, acceptUntil)
             }
-            val row = find(id) ?: run {
+            // Only a new canonical receipt owns this ingress. Replays may arrive on another trace.
+            val verifyTrace = inserted != null && (trace != null || traceEffects)
+            val stored = find(id, verifyTrace)
+            if (inserted != null) {
+                if (stored == null || stored.string("rid") != inserted.string("rid") ||
+                    !stored.boolean("pending_canonical") || stored.stringOrNull("result") != null ||
+                    stored.stringOrNull("rejection") != null) throw InboxUnavailable()
+                if (verifyTrace && (stored.stringOrNull("receiver_trace_id") != trace?.traceId ||
+                        stored.stringOrNull("receiver_parent_span_id") != trace?.parentSpanId)) throw InboxUnavailable()
+            }
+            val row = stored ?: run {
                 val canonical = fetchAll("""
                     SELECT message_id,digest,accept_until,payload FROM nd_async_inbox
                     WHERE $where AND invocation_id=:inv AND canonical_message_id IS NULL
@@ -297,8 +307,10 @@ class AsyncInbox private constructor(private val db: DbContext, private val scop
     private fun identity(row: Row) = DeliveryIdentity(1, scope.namespace, scope.tenant, scope.source, scope.target,
         row.string("message_id"), row.string("invocation_id"), row.string("digest"))
 
-    private suspend fun find(id: DeliveryIdentity): Row? = db.fetchAll("""
-        SELECT a.invocation_id,a.digest,a.accept_until,a.receipt_id::text AS rid,c.payload,c.result,c.rejection
+    private suspend fun find(id: DeliveryIdentity, verifyTrace: Boolean = false): Row? = db.fetchAll("""
+        SELECT a.invocation_id,a.digest,a.accept_until,a.receipt_id::text AS rid,c.payload,c.result,c.rejection,
+               (a.canonical_message_id IS NULL AND a.owner_token IS NULL AND a.owner_until IS NULL) AS pending_canonical
+               ${if (verifyTrace) ",a.receiver_trace_id,a.receiver_parent_span_id" else ""}
         FROM nd_async_inbox a JOIN nd_async_inbox c ON c.namespace=a.namespace AND c.tenant=a.tenant
           AND c.source_id=a.source_id AND c.target_id=a.target_id AND c.message_id=coalesce(a.canonical_message_id,a.message_id)
         WHERE a.namespace=:ns AND a.tenant=:tenant AND a.source_id=:src AND a.target_id=:dst AND a.message_id=:msg
