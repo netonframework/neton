@@ -315,9 +315,7 @@ class ResultPoolMigration private constructor(
         readTrustedRetirement: suspend (ResultPoolMigrationPlan) -> MigrationRetirementReceipt?): MigrationActivationReceipt {
         requireAuthority(authority, plan)
         activation(plan, version)?.let { return it }
-        val receipt = batches.activate(authority, plan.cutover, version, plan.cutover.sourceSnapshotDigest, {
-            readTrustedRetirement(plan)
-        }) {
+        val receipt = batches.activatePool(authority, plan, version, this, null, null, readTrustedRetirement) {
             installPool(plan, version, null)
         }
         db.requireBound(plan, standby = true, opened = true)
@@ -336,7 +334,7 @@ class ResultPoolMigration private constructor(
         if (barrier == null) return activationWithGroup(plan, version, group) ?: throw MigrationBatchConflict()
         val proof = barrier.retirement(member) ?: throw MigrationBatchConflict()
         if (proof.outboxManifest != null || !barrier.matches(group, member, proof)) throw MigrationBatchConflict()
-        val committed = batches.activateGrouped(authority, member, barrier) {
+        val committed = batches.activatePool(authority, plan, version, this, group, barrier, { proof }) {
             installPool(plan, version, group)
         }
         // Generic activation does not attach the group for this profile. Re-read the committed
@@ -373,8 +371,19 @@ class ResultPoolMigration private constructor(
     suspend fun renewController(authority: MigrationAuthority, leaseMillis: Long) =
         batches.renewController(authority, leaseMillis)
 
-    private suspend fun DbContext.ready(plan: ResultPoolMigrationPlan, version: Long, activationGroup: String?) {
-        requireBound(plan, standby = true, activationGroup = activationGroup)
+    internal suspend fun checkInstalledPool(tx: DbContext, plan: ResultPoolMigrationPlan, version: Long,
+        activationGroup: String?) = with(tx) {
+        check(this === db)
+        ready(plan, version, activationGroup, opened = true)
+        val move = plan.snapshot.offer.move
+        if (enrolled(move) != move.scopes || storedCharges(move) != plan.snapshot.chargeIds ||
+            fetchAll("SELECT outstanding_limit FROM nd_async_result_pool WHERE pool_id=:pool", pool(move))
+                .singleOrNull()?.int("outstanding_limit") != move.outstandingLimit) throw MigrationBatchConflict()
+    }
+
+    private suspend fun DbContext.ready(plan: ResultPoolMigrationPlan, version: Long, activationGroup: String?,
+        opened: Boolean = false) {
+        requireBound(plan, standby = true, opened = opened, activationGroup = activationGroup)
         val checkpoint = fetchAll("""
             SELECT cursor_pos,manifest_version FROM nd_migration_control WHERE resource_id=:resource
         """.trimIndent(), key).single()

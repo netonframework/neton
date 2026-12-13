@@ -624,6 +624,36 @@ def run(binary, *, mixed=False, successor=False, regroup=False, regroup_continua
             def open_pool():
                 nonlocal proc, port
                 verify_restore(activated=False)
+                # A nontransactional sequence proves the fault ran after the phase
+                # change, rather than a missing peer receipt refusing admission.
+                target("""
+                    CREATE SEQUENCE activation_fault;
+                    CREATE FUNCTION damage_activation() RETURNS trigger LANGUAGE plpgsql AS $$
+                    BEGIN
+                        UPDATE nd_async_inbox SET receiver_trace_id=NULL,receiver_parent_span_id=NULL
+                            WHERE receiver_trace_id IS NOT NULL;
+                        IF NOT FOUND THEN RAISE EXCEPTION 'no trace to change'; END IF;
+                        PERFORM nextval('activation_fault');
+                        RETURN NEW;
+                    END $$;
+                    CREATE TRIGGER damage_activation AFTER UPDATE OF phase ON nd_migration_control
+                        FOR EACH ROW WHEN (NEW.phase='ACTIVATED') EXECUTE FUNCTION damage_activation();
+                """)
+                expect(pool("open-grouped", bindings), refused)
+                expect(target("SELECT is_called FROM activation_fault;"), "t")
+                expect(target(trace_sql), original_traces)
+                expect(target("SELECT phase FROM nd_migration_control;"), "FROZEN")
+                expect(target("SELECT count(*) FROM nd_migration_activation;"), "0")
+                expect(target("SELECT count(*) FROM nd_inbox_cutover WHERE opened;"), "0")
+                expect(target("SELECT count(*) FROM nd_async_result_pool;"), "0")
+                expect(charges(target), [])
+                expect(pool("lookup", lookup), (200, b"UNKNOWN"))
+                target("""
+                    DROP TRIGGER damage_activation ON nd_migration_control;
+                    DROP FUNCTION damage_activation();
+                    DROP SEQUENCE activation_fault;
+                """)
+                print("DC-47 RESULT pool PASS: post-phase trace loss rolls back receipt, fences and charges")
                 with unread_post(port, "/pool/open-grouped", json.dumps(bindings), auth):
                     receipt = wait_for(lambda: target("SELECT receipt_id FROM nd_migration_activation;"),
                                        bool, "whole pool commits activation before its lost reply")

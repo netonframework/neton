@@ -745,6 +745,18 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
         activatePlan(authority, member.plan, member.manifestVersion, member.manifestDigest, readTrustedRetirement, null,
             frozenProfile = profile, frozenGroup = expectedGroup, acquireFrozenBarrier = acquireBarrier, admit = admit)
 
+    internal suspend fun activatePool(authority: MigrationAuthority, plan: ResultPoolMigrationPlan, version: Long,
+        pool: ResultPoolMigration, group: String?, barrier: MigrationActivationBarrier?,
+        readTrustedRetirement: suspend (ResultPoolMigrationPlan) -> MigrationRetirementReceipt?,
+        admit: suspend DbContext.() -> Unit): MigrationActivationReceipt {
+        val cutover = plan.cutover
+        if (cutover.outboxManaged || (group == null) != (barrier == null)) throw MigrationBatchConflict()
+        return activatePlan(authority, cutover, version, cutover.sourceSnapshotDigest,
+            { readTrustedRetirement(plan) }, barrier, checkInstalled = {
+                pool.checkInstalledPool(this, plan, version, group)
+            }, admit = admit)
+    }
+
     private suspend fun activatePlan(authority: MigrationAuthority, plan: MigrationCutoverPlan, version: Long, digest: String,
         readTrustedRetirement: suspend (MigrationCutoverPlan) -> MigrationRetirementReceipt?,
         barrier: MigrationActivationBarrier?,
@@ -752,6 +764,7 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
         frozenProfile: String? = null,
         frozenGroup: String? = null,
         acquireFrozenBarrier: (suspend () -> MigrationActivationBarrier?)? = null,
+        checkInstalled: (suspend DbContext.() -> Unit)? = null,
         admit: suspend DbContext.() -> Unit,
     ): MigrationActivationReceipt {
         requireAuthorityPlan(authority, plan)
@@ -823,6 +836,8 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
                 (frozenGroup?.let { mapOf("frozen_group" to it) } ?: emptyMap()))
                 .single().string("receipt")
             setCutoverPhase(authority, "ACTIVATED")
+            // Only the first opening owns a frozen snapshot. Replays may observe legitimate new work.
+            checkInstalled?.invoke(this)
             MigrationActivationReceipt(plan, proof.receiptId, receipt, version, digest, frozenGroup)
         }
     }
