@@ -279,6 +279,8 @@ class AsyncInbox private constructor(private val db: DbContext, private val scop
         publishInboxTerminal(scope, receipt, checkNotNull(terminalSink))
         // A sink may consume shutdown while unwinding after the RESULT insert.
         currentCoroutineContext().ensureActive()
+        // Let the sink finish its local SQL, but never publish a rollback-only decision.
+        requireDurableCommit()
     }
 
     /** The row lock is the claim. Only bounded local transactional effects are allowed; do not perform network I/O here. */
@@ -293,6 +295,7 @@ class AsyncInbox private constructor(private val db: DbContext, private val scop
             val identity = identity(row)
             val result = runEffect(row, identity, effect)
             currentCoroutineContext().ensureActive()
+            requireDurableCommit()
             requireInline(result)
             val receiptId = row.string("rid")
             // Do not extend the terminal index-update window in which alias inserts may wait.
@@ -382,6 +385,7 @@ class AsyncInbox private constructor(private val db: DbContext, private val scop
                     throw HandlerRejection(rejected, deadline)
                 }
                 currentCoroutineContext().ensureActive()
+                requireDurableCommit()
                 requireInline(result)
                 if (terminalSink != null) {
                     // Local effect SQL can invalidate the grant. Do not enter the sink on stale evidence.

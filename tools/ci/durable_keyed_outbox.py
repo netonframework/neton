@@ -240,7 +240,27 @@ def run(binary):
         expect(call("find", body("killed-after")), (200, b"NOT_FOUND"))
         sql("DROP TRIGGER fixture_skip_event ON nd_outbox; DROP FUNCTION fixture_skip_event();")
         print("DC-54 Outbox PASS: a suppressed event cannot leave a submitted key or business write")
+        # Sequences survive rollback: the caller ran its subsequent SQL, but the
+        # doomed transaction must not explicitly fire deferred business effects.
+        sql("""
+            CREATE SEQUENCE joined_business_seen;
+            CREATE SEQUENCE joined_deferred_seen;
+            CREATE FUNCTION witness_failed_join() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                PERFORM nextval(TG_ARGV[0]::regclass);
+                RETURN NEW;
+            END $$;
+            CREATE TRIGGER witness_join AFTER INSERT ON outbox_fixture_business
+                FOR EACH ROW EXECUTE FUNCTION witness_failed_join('joined_business_seen');
+            CREATE CONSTRAINT TRIGGER witness_deferred AFTER INSERT ON outbox_fixture_business
+                DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION witness_failed_join('joined_deferred_seen');
+        """)
         expect(call("caught-join", original, second), (409, b"ROLLED_BACK"))
+        expect(sql("SELECT a.is_called,b.is_called FROM joined_business_seen a,joined_deferred_seen b;"), "t|f")
+        sql("""DROP TRIGGER witness_join ON outbox_fixture_business;
+               DROP TRIGGER witness_deferred ON outbox_fixture_business;
+               DROP FUNCTION witness_failed_join();
+               DROP SEQUENCE joined_business_seen,joined_deferred_seen;""")
         expect(call("find", body("killed-after")), (200, b"NOT_FOUND"))
         expect(counts(), "0|0|0")
         print("DC-54 Outbox PASS: caught JOIN failure cannot commit an envelope or subsequent business write")

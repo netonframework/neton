@@ -256,6 +256,9 @@ private suspend fun <R> DbContext.inInboxTransaction(identity: Any, scope: Inbox
     }
     // withContext has joined structured children. No user work may follow these checks.
     currentCoroutineContext().ensureActive()
+    // A caught JOIN can leave valid staged rows in a rollback-only transaction.
+    // Check the owning session before firing deferred triggers or reading exit evidence.
+    requireDurableCommit()
     if (boundary.checks.isNotEmpty()) execute("SET CONSTRAINTS ALL IMMEDIATE")
     for (verify in boundary.checks) {
         currentCoroutineContext().ensureActive()

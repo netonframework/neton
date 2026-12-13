@@ -8,6 +8,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import neton.database.api.DbContext
 import neton.database.api.markTransactionRollbackOnly
+import neton.database.api.requireTransactionCommittable
 import neton.database.api.transactionIdentity
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
@@ -23,7 +24,6 @@ private class StartScope(val runtime: SerialSagaRuntime) : AbstractCoroutineCont
     var owner: Job? = null
     var identity: Any? = null
     var writer: DbContext? = null
-    var rollbackCause: Throwable? = null
     val checks = mutableListOf<suspend DbContext.() -> Unit>()
 }
 
@@ -62,7 +62,7 @@ internal suspend fun <T> prepareSagaStart(runtime: SerialSagaRuntime, db: DbCont
                 // Revoke JOIN rights before running any exit checks.
                 proof.owner = null
                 // The DB runner checks rollback-only after this block. Never flush a failed JOIN.
-                proof.rollbackCause?.let { throw it }
+                db.requireTransactionCommittable()
                 // Admission itself can bind the scope even when no start was enqueued.
                 execute("SET CONSTRAINTS ALL IMMEDIATE")
                 currentCoroutineContext().ensureActive()
@@ -75,7 +75,6 @@ internal suspend fun <T> prepareSagaStart(runtime: SerialSagaRuntime, db: DbCont
                 result
             } finally {
                 proof.checks.clear()
-                proof.rollbackCause = null
                 proof.owner = null
                 proof.writer = null
                 proof.identity = null
@@ -91,14 +90,13 @@ internal suspend fun <T> enlistedSagaStart(runtime: SerialSagaRuntime, db: DbCon
     val proof = context[StartScope]
     check(proof != null && proof.runtime === runtime && proof.owner != null && proof.owner === context[Job] &&
         proof.identity === db.transactionIdentity()) { "Saga enqueue requires its owning prepared transaction" }
-    proof.rollbackCause?.let { throw it }
+    db.requireTransactionCommittable()
     return try {
         block(checkNotNull(proof.writer)).also {
             context.ensureActive()
-            proof.rollbackCause?.let { throw it }
+            db.requireTransactionCommittable()
         }
     } catch (failure: Throwable) {
-        if (proof.rollbackCause == null) proof.rollbackCause = failure
         db.markTransactionRollbackOnly(failure)
         throw failure
     }

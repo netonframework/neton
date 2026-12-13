@@ -57,9 +57,21 @@ internal suspend fun DbSessionProvider.transactionIdentity(): Any? {
 /** A joined framework mutation failed after writes. Only the outer runner may roll back. */
 @DbTransactionBridgeApi
 suspend fun DbContext.markTransactionRollbackOnly(cause: Throwable) {
+    boundTransactionSession().markFailed(cause)
+}
+
+/** Check before flushing deferred effects. The runner still checks again before COMMIT. */
+@DbTransactionBridgeApi
+suspend fun DbContext.requireTransactionCommittable() {
+    currentCoroutineContext().ensureActive()
+    boundTransactionSession().requireCommittable()
+}
+
+@OptIn(DbTransactionBridgeApi::class)
+private suspend fun DbContext.boundTransactionSession(): ScopedDbSession {
     val session = checkNotNull(currentCoroutineContext()[TransactionSession]).session
     check(transactionIdentity() === session.identity)
-    session.markFailed(cause)
+    return session
 }
 
 /** Shared coroutine-scoping behavior used by every database adapter. */

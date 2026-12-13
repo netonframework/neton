@@ -699,6 +699,62 @@ def native(binary):
                 WHEN (NEW.namespace='prepared-sync' AND NEW.message_id='defer-sync')
                 EXECUTE FUNCTION fixture_deferred_committed_change();
             CREATE TABLE joined_writes(kind text NOT NULL, tx xid8 NOT NULL DEFAULT pg_current_xact_id());
+            -- Immediate sequences survive rollback. The deferred one must stay untouched
+            -- even if a later validation or the transaction runner would also abort.
+            CREATE SEQUENCE sync_after_catch;
+            CREATE SEQUENCE async_conflict;
+            CREATE SEQUENCE result_sink_write;
+            CREATE SEQUENCE doomed_inbox_flush;
+            CREATE TABLE inbox_exit_probe(kind text PRIMARY KEY);
+            CREATE FUNCTION witness_inbox_exit() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                IF NEW.kind <> 'result-3' THEN
+                    PERFORM nextval('doomed_inbox_flush');
+                    RAISE EXCEPTION 'unexpected deferred Inbox write: %', NEW.kind;
+                END IF;
+                INSERT INTO joined_writes(kind) VALUES (NEW.kind);
+                RETURN NULL;
+            END $$;
+            CREATE CONSTRAINT TRIGGER witness_inbox_exit AFTER INSERT ON inbox_exit_probe
+                DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION witness_inbox_exit();
+            CREATE FUNCTION witness_caught_inbox_write() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                -- The nested sync credit and the post-catch credit run in one transaction.
+                -- Exclude the separate deferred alias corruption case, which also credits twice.
+                IF NEW.applies <> OLD.applies AND EXISTS (
+                    SELECT FROM nd_dc03_inbox WHERE namespace='prepared-sync' AND message_id='original'
+                        AND xmin=pg_current_xact_id()::xid
+                ) AND NOT EXISTS (
+                    SELECT FROM nd_dc03_inbox WHERE namespace='prepared-sync' AND message_id='defer-sync'
+                ) THEN
+                    IF current_setting('fixture.sync_credit',true)='seen' THEN
+                        PERFORM nextval('sync_after_catch');
+                        INSERT INTO inbox_exit_probe VALUES ('sync');
+                    END IF;
+                    PERFORM set_config('fixture.sync_credit','seen',true);
+                END IF;
+                -- Same receipt: caught invalid RESULT then valid enqueue, cancelled sink,
+                -- finally a successful retry. Each sink writes the ledger after enqueue.
+                IF NEW.balance <> OLD.balance AND EXISTS (
+                    SELECT FROM nd_async_result_outbox WHERE namespace='inbox-boundary'
+                        AND xmin=pg_current_xact_id()::xid
+                ) THEN
+                    INSERT INTO inbox_exit_probe VALUES ('result-'||nextval('result_sink_write'));
+                END IF;
+                RETURN NULL;
+            END $$;
+            CREATE TRIGGER witness_caught_inbox_write AFTER UPDATE ON ledger
+                FOR EACH ROW EXECUTE FUNCTION witness_caught_inbox_write();
+            -- BEFORE INSERT also runs for the conflicting ON CONFLICT DO NOTHING attempt.
+            CREATE FUNCTION witness_async_conflict() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                PERFORM nextval('async_conflict');
+                INSERT INTO inbox_exit_probe VALUES ('async');
+                RETURN NEW;
+            END $$;
+            CREATE TRIGGER witness_async_conflict BEFORE INSERT ON nd_async_inbox
+                FOR EACH ROW WHEN (NEW.namespace='prepared-boundary' AND NEW.message_id='prepared'
+                    AND NEW.payload='changed') EXECUTE FUNCTION witness_async_conflict();
             CREATE FUNCTION witness_joined_credit() RETURNS trigger LANGUAGE plpgsql AS $$
             BEGIN INSERT INTO joined_writes(kind) VALUES ('credit'); RETURN NEW; END $$;
             CREATE TRIGGER witness_joined_credit AFTER UPDATE OF balance ON ledger
@@ -726,6 +782,12 @@ def native(binary):
                                 env=dict(os.environ, NETON_INBOX_TEST_URI=uri), text=True, capture_output=True, timeout=60)
         print(result.stdout, end="")
         result.check_returncode()
+        expect(sql("SELECT last_value,is_called FROM sync_after_catch;"), "1|t")
+        expect(sql("SELECT last_value,is_called FROM async_conflict;"), "1|t")
+        expect(sql("SELECT last_value,is_called FROM result_sink_write;"), "3|t")
+        expect(sql("SELECT is_called FROM doomed_inbox_flush;"), "f")
+        expect(sql("SELECT kind FROM inbox_exit_probe;"), "result-3")
+        expect(sql("SELECT kind FROM joined_writes WHERE kind LIKE 'result-%';"), "result-3")
         # Only the committed prepared pair survives. Both rows and the owner credit share one physical transaction.
         expect(sql("""
             SELECT count(*),count(DISTINCT tx),count(DISTINCT kind),

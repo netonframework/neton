@@ -8,6 +8,7 @@ import neton.database.api.DbContext
 import neton.database.api.DbTransactionBridgeApi
 import neton.database.api.Row
 import neton.database.api.markTransactionRollbackOnly
+import neton.database.api.requireTransactionCommittable
 import neton.database.api.transactionIdentity
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
@@ -27,6 +28,9 @@ internal suspend fun DbContext.lockOutboxOperation(scope: OutboxScope, operation
     SELECT 1 FROM nd_outbox WHERE namespace=:namespace AND tenant=:tenant AND caller_scope=:caller
       AND operation_id=CAST(CAST(:id AS text) AS uuid) FOR UPDATE
 """.trimIndent(), outboxOperationKey(scope, operationId)).isNotEmpty()
+
+@OptIn(DbTransactionBridgeApi::class)
+internal suspend fun DbContext.requireDurableCommit() = requireTransactionCommittable()
 
 /** Only wrap admitted mutations, never a read-only conflict or pre-admission rejection. */
 @OptIn(DbTransactionBridgeApi::class)
@@ -184,6 +188,7 @@ internal class DurableTransactionBridge(private val db: DbContext, private val w
             "Outbox enqueue requires an active, prepared transaction in the owning coroutine"
         }
         check(!proof.shared || eventOnly) { "Cannot upgrade shared event admission to a composite writer" }
+        db.requireDurableCommit()
     }
 
     suspend fun hasSharedAdmission(): Boolean = currentCoroutineContext()[Enlistment]?.shared == true
@@ -212,14 +217,7 @@ internal class DurableTransactionBridge(private val db: DbContext, private val w
     /** A multi-statement enlistment must not leave partial writes when its caller catches a failure. */
     suspend fun <R> enlistedMutation(block: suspend DbContext.() -> R): R {
         requireEnlisted()
-        val proof = checkNotNull(currentCoroutineContext()[Enlistment])
-        check(proof.failure == null) { "Durable transaction must roll back" }
-        return try {
-            outboxContinuationAdmission { block(db) }
-        } catch (failure: Throwable) {
-            proof.failure = failure
-            throw failure
-        }
+        return db.joinedMutation { outboxContinuationAdmission { block(db) } }
     }
 
     private suspend fun <R> open(write: Boolean, block: suspend DbContext.() -> R, rejectDrain: Boolean = write,
@@ -253,7 +251,7 @@ internal class DurableTransactionBridge(private val db: DbContext, private val w
                         proof.owner = null
                     }
                 }
-                proof.failure?.let { throw it }
+                if (write) db.requireDurableCommit()
                 // All children have joined. Keep attachment evidence visible, but never revive enqueue rights.
                 if (proof.checks.isNotEmpty()) withContext(proof) {
                     db.execute("SET CONSTRAINTS ALL IMMEDIATE")
@@ -312,7 +310,6 @@ internal class DurableTransactionBridge(private val db: DbContext, private val w
         var lastDeadline: Long? = null
         val checks = mutableListOf<suspend () -> Unit>()
         val attachments = mutableSetOf<String>()
-        var failure: Throwable? = null
         companion object Key : CoroutineContext.Key<Enlistment>
     }
 }

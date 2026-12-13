@@ -176,7 +176,28 @@ def run(binary):
         expect(call("put", f"{key}|hello"), (200, b"STORED"))
         expect(call("stage", f"{key}|{upload_token}"), (200, b"STAGED"))
         verify_attach_atomicity(sql, call, "attach", f"{key}|owner")
+        # Sequence increments survive rollback. Both the explicit outer failure and
+        # the caught JOIN insert a reference; neither may flush deferred writes.
+        sql("""
+            CREATE SEQUENCE fixture_ref_inserted;
+            CREATE SEQUENCE fixture_ref_deferred;
+            CREATE SEQUENCE fixture_post_join;
+            CREATE FUNCTION fixture_ref_witness() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                PERFORM nextval(TG_ARGV[0]::regclass);
+                RETURN NULL;
+            END $$;
+            CREATE TRIGGER fixture_ref_inserted AFTER INSERT ON nd_payload_ref
+                FOR EACH ROW EXECUTE FUNCTION fixture_ref_witness('fixture_ref_inserted');
+            CREATE TRIGGER fixture_post_join AFTER UPDATE ON fixture_payload_owner
+                FOR EACH ROW EXECUTE FUNCTION fixture_ref_witness('fixture_post_join');
+            CREATE CONSTRAINT TRIGGER fixture_ref_deferred AFTER INSERT ON nd_payload_ref
+                DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION fixture_ref_witness('fixture_ref_deferred');
+        """)
         expect(call("reference-bridge-check", f"{key}|owner"), (200, b"VERIFIED"))
+        expect(sql("SELECT last_value FROM fixture_ref_inserted;"), "2")
+        expect(sql("SELECT last_value,is_called FROM fixture_post_join;"), "1|t")
+        expect(sql("SELECT is_called FROM fixture_ref_deferred;"), "f")
         expect(state(key), "STAGED")
         expect(sql("SELECT count(*) FROM nd_payload_ref;"), "0")
         print("DC-54 ordinary payload bridge PASS: unprepared and foreign joins rejected, outer rollback leaves no reference")
@@ -195,6 +216,16 @@ def run(binary):
                 blocked(2)
             expect(attaching.result(), (200, b"ATTACHED"))
             expect(collecting.result(), (409, b"REFUSED"))
+            expect(sql("SELECT last_value FROM fixture_ref_inserted;"), "3")
+            expect(sql("SELECT last_value,is_called FROM fixture_ref_deferred;"), "1|t")
+            sql("""
+                DROP TRIGGER fixture_ref_inserted ON nd_payload_ref;
+                DROP TRIGGER fixture_ref_deferred ON nd_payload_ref;
+                DROP TRIGGER fixture_post_join ON fixture_payload_owner;
+                DROP FUNCTION fixture_ref_witness();
+                DROP SEQUENCE fixture_ref_inserted,fixture_ref_deferred,fixture_post_join;
+            """)
+            print("DC-54 payload PASS: caught JOIN preserves original failure without flushing deferred writes")
             expect(exists(key), True)
             expect(call("read", f"{alias}|owner|{uuid.uuid4()}"), (409, b"REFUSED"))
             expect(call("detach", f"{alias}|owner"), (409, b"REFUSED"))

@@ -444,6 +444,7 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
             """.trimIndent(), args + mapOf("id" to command.receiptId, "state" to row.string("state"),
                 "attempts" to command.expectedAttempts, "audit" to Json.encodeToString(audit)))
             if (changed != 1L) throw InboxUnavailable()
+            requireDurableCommit()
             execute("SET CONSTRAINTS ALL IMMEDIATE")
             // Audit and pool release must describe the same decision even after trigger execution.
             val saved = recoveryRow(command.receiptId, lock = false) ?: throw InboxUnavailable()
@@ -650,6 +651,7 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
             FROM exhausted e LEFT JOIN changed c USING (receipt_id)
         """.trimIndent(), args)
         if (selected.isEmpty()) return 0
+        requireDurableCommit()
         execute("SET CONSTRAINTS ALL IMMEDIATE")
         check(selected.all { it.boolean("updated") })
         val ids = selected.joinToString(",") { it.string("id") }
@@ -744,6 +746,7 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
                 // A suppressed UPDATE can still have trigger side effects. Only an empty selection is idle.
                 check(claim.boolean("written"))
                 // Flush deferred writes before comparing the stored decision with the locked selection.
+                requireDurableCommit()
                 execute("SET CONSTRAINTS ALL IMMEDIATE")
                 check(fetchAll("SELECT 1 FROM nd_async_result_outbox WHERE $intact", claim.claimArgs()).size == 1)
                 check(resultChargesMatch(scope, claim.string("id"), released = false))
@@ -760,6 +763,7 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
 
         // Roll back late settlement including any capacity released by the update.
         suspend fun DbContext.verifySettlement(state: String, failure: String?, cutoff: String, scheduled: String) {
+            requireDurableCommit()
             execute("SET CONSTRAINTS ALL IMMEDIATE")
             check(resultChargesMatch(scope, row.string("id"), released = state == "CONFIRMED"))
             val saved = fetchAll("""

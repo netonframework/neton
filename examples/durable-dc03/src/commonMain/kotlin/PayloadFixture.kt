@@ -546,6 +546,8 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
                                             }
                                         }.exceptionOrNull()
                                         check(failure === rollback)
+                                        check(execute("UPDATE fixture_payload_owner SET id=id WHERE id=:id",
+                                            mapOf("id" to owner)) == 1L)
                                     }
                                 }.exceptionOrNull() === rollback)
                                 "VERIFIED"

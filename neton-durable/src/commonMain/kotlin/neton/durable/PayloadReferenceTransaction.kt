@@ -44,6 +44,8 @@ internal class PayloadReferenceTransaction(private val db: DbContext, private va
                         proof.owner = null
                     }
                     currentCoroutineContext().ensureActive()
+                    // A caught JOIN failure must win before any deferred reference writes run.
+                    db.requireDurableCommit()
                     if (proof.checks.isNotEmpty()) {
                         db.execute("SET CONSTRAINTS ALL IMMEDIATE")
                         proof.checks.values.forEach { it() }

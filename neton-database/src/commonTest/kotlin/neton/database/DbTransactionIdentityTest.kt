@@ -14,6 +14,7 @@ import neton.database.api.DbTransactionBridgeApi
 import neton.database.api.DbTransactionRunner
 import neton.database.api.Row
 import neton.database.api.markTransactionRollbackOnly
+import neton.database.api.requireTransactionCommittable
 import neton.database.api.transactionIdentity
 import neton.database.sql.PostgresDialect
 import kotlin.coroutines.CoroutineContext
@@ -32,17 +33,21 @@ class DbTransactionIdentityTest {
         val foreign: DbContext = dbWith(BridgeRunner())
         val first = IllegalStateException("first")
         assertFailsWith<IllegalStateException> { db.markTransactionRollbackOnly(first) }
+        assertFailsWith<IllegalStateException> { db.requireTransactionCommittable() }
         db.transaction {
             assertFailsWith<IllegalStateException> { foreign.markTransactionRollbackOnly(first) }
+            assertFailsWith<IllegalStateException> { foreign.requireTransactionCommittable() }
+            requireTransactionCommittable()
         }
         val failure = assertFailsWith<IllegalStateException> {
             db.transaction {
                 transaction { markTransactionRollbackOnly(first) }
                 markTransactionRollbackOnly(IllegalStateException("later"))
+                assertSame(first, assertFailsWith<IllegalStateException> { requireTransactionCommittable() })
             }
         }
         assertSame(first, failure)
-        assertEquals(42, db.transaction { 42 })
+        assertEquals(42, db.transaction { requireTransactionCommittable(); 42 })
     }
 
     @Test
