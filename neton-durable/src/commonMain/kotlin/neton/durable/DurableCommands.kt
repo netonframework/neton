@@ -73,15 +73,26 @@ class DurableCommands(private val db: DbContext, private val scope: String) {
         limitDurableWaits(requireReadCommitted = true)
         fence()
         if (!timerRestoreAvailable()) throw CommandEvidenceUnavailable()
-        // ON CONFLICT suppresses the row, not writes made by BEFORE INSERT triggers.
-        // Keep the authority fences but discard all speculative work on a replay.
+        // A committed replay needs neither an INSERT lock nor a speculative trigger invocation.
+        // Keep the authority fence and domain verification even on this read-only path.
         execute("SAVEPOINT nd_command_reservation")
-        val inserted = fetchAll("""
-            INSERT INTO nd_management_command(scope,actor,command_id,digest) VALUES (:scope,:actor,:id,:digest)
-            ON CONFLICT DO NOTHING RETURNING receipt_id::text AS receipt,
-                ($where AND digest=:digest AND outcome IS NULL) AS matches
-        """.trimIndent(), key + ("digest" to digest)).singleOrNull()
+        limitDurableWaits(lockMillis = 1_000)
+        val saved = find(key, digest)
+        if (saved != null) {
+            verifyEvidence(saved.receipt)
+            return@transaction saved.receipt
+        }
+        // Restore the write wait budget. A concurrent first submission can still win after the miss.
+        execute("ROLLBACK TO SAVEPOINT nd_command_reservation")
+        val inserted = managementSql {
+            fetchAll("""
+                INSERT INTO nd_management_command(scope,actor,command_id,digest) VALUES (:scope,:actor,:id,:digest)
+                ON CONFLICT DO NOTHING RETURNING receipt_id::text AS receipt,
+                    ($where AND digest=:digest AND outcome IS NULL) AS matches
+            """.trimIndent(), key + ("digest" to digest)).singleOrNull()
+        }
         if (inserted == null) {
+            // ON CONFLICT suppresses the row, not writes made by BEFORE INSERT triggers.
             execute("ROLLBACK TO SAVEPOINT nd_command_reservation")
             val original = find(key, digest)?.receipt ?: throw CommandEvidenceUnavailable()
             verifyEvidence(original)
@@ -94,21 +105,29 @@ class DurableCommands(private val db: DbContext, private val scope: String) {
         if (scope != outboxRecoveryCommandScope && !tryTimerCommandWrite(scope)) throw TimerTransactionPaused()
         if (!authorize()) throw CommandDenied()
         val decision = decide(receipt)
-        if (execute("UPDATE nd_management_command SET outcome=:outcome WHERE $where AND outcome IS NULL",
-            key + ("outcome" to decision.name)) != 1L) throw CommandEvidenceUnavailable()
-        if (execute("INSERT INTO nd_management_audit(receipt_id,outcome) VALUES (CAST(:receipt AS uuid),:outcome)",
-            mapOf("receipt" to receipt, "outcome" to decision.name)) != 1L) throw CommandEvidenceUnavailable()
+        val decided = managementSql {
+            if (execute("UPDATE nd_management_command SET outcome=:outcome WHERE $where AND outcome IS NULL",
+                key + ("outcome" to decision.name)) != 1L) throw CommandEvidenceUnavailable()
+            // Capture the database clock once, independently of any trigger rewriting NEW.decided_at.
+            fetchAll("""
+                WITH stamp AS (SELECT clock_timestamp() AS instant)
+                INSERT INTO nd_management_audit(receipt_id,outcome,decided_at)
+                SELECT CAST(:receipt AS uuid),:outcome,instant FROM stamp
+                RETURNING to_char((SELECT instant FROM stamp) AT TIME ZONE 'UTC',$auditFormat) AS decided
+            """.trimIndent(), mapOf("receipt" to receipt, "outcome" to decision.name))
+                .singleOrNull()?.string("decided") ?: throw CommandEvidenceUnavailable()
+        }
         // This command owns its transaction. Run deferred audit effects before
         // comparing the final command, domain evidence and business decision.
         execute("SET CONSTRAINTS ALL IMMEDIATE")
         // Affected-row counts cannot prove that the first response will match a later lookup.
         val expected = CommandReceipt(receipt, decision)
         val persisted = try {
-            find(key, digest)?.receipt
+            find(key, digest)
         } catch (_: CommandIdentityConflict) {
             throw CommandEvidenceUnavailable()
         }
-        if (persisted != expected) throw CommandEvidenceUnavailable()
+        if (persisted != CommandAudit(expected, decided)) throw CommandEvidenceUnavailable()
         verifyEvidence(expected)
         if (!authorize()) throw CommandDenied()
         currentCoroutineContext().ensureActive()
@@ -186,23 +205,33 @@ class DurableCommands(private val db: DbContext, private val scope: String) {
         return mapOf("scope" to scope, "actor" to actor, "id" to id)
     }
 
-    private suspend fun DbContext.find(key: Map<String, String>, digest: String?): CommandAudit? {
+    // Never translate the SQLSTATE of an enlisted business callback or its deferred effects.
+    @OptIn(InternalNetonApi::class)
+    private suspend fun <T> managementSql(block: suspend () -> T): T = try {
+        block()
+    } catch (failure: Exception) {
+        if (failure.isPostgresLockUnavailable()) throw CommandEvidenceUnavailable()
+        throw failure
+    }
+
+    private suspend fun DbContext.find(key: Map<String, String>, digest: String?): CommandAudit? = managementSql {
         // An inner join would turn a damaged decision into a missing command.
         val row = fetchAll("""
             SELECT c.digest,c.receipt_id::text AS receipt,c.outcome,a.outcome AS audited,
                 CASE WHEN isfinite(a.decided_at) THEN
-                    to_char(a.decided_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') END AS decided
+                    to_char(a.decided_at AT TIME ZONE 'UTC',$auditFormat) END AS decided
             FROM nd_management_command c LEFT JOIN nd_management_audit a USING (receipt_id)
             WHERE $where
-        """.trimIndent(), key).singleOrNull() ?: return null
+        """.trimIndent(), key).singleOrNull() ?: return@managementSql null
         val outcome = row.stringOrNull("outcome") ?: throw CommandEvidenceUnavailable()
         if (row.stringOrNull("audited") != outcome) throw CommandEvidenceUnavailable()
         val decided = row.stringOrNull("decided") ?: throw CommandEvidenceUnavailable()
         val stored = row.string("digest")
         if (!digestPattern.matches(stored)) throw CommandEvidenceUnavailable()
         if (digest != null && stored != digest) throw CommandIdentityConflict()
-        return CommandAudit(CommandReceipt(row.string("receipt"), CommandDecision.valueOf(outcome)), decided)
+        CommandAudit(CommandReceipt(row.string("receipt"), CommandDecision.valueOf(outcome)), decided)
     }
 
+    private val auditFormat = """'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'"""
     private val where = "scope=:scope AND actor=:actor AND command_id=:id"
 }

@@ -319,11 +319,34 @@ def run(binary, scenario):
                         time.sleep(.025)
                 expect(request(source_port, "/saga/recover-status", recovery, operator), (200, b"RESUMED"))
                 expect(request(target_port, "/saga/recover-status", recovery, operator), (404, b"UNKNOWN"))
+                with _hold_fixture_lock(coordinator_sql, "SELECT pg_backend_pid() FROM ns_compensation FOR UPDATE;",
+                                        "retire waiting for member") as blocked:
+                    with ThreadPoolExecutor(1) as pool:
+                        waiting = pool.submit(request, source_port, "/saga/retire", retire, operator)
+                        blocked(1)
+                        expect(waiting.result(timeout=4), (503, b"HANDOFF_BUSY"))
+                expect(coordinator_sql("SELECT phase,plan IS NULL FROM ns_saga_snapshot;"), "OWNED|t")
+                coordinator_sql("""
+                    CREATE SEQUENCE drain_witness;
+                    CREATE FUNCTION shift_drain() RETURNS trigger LANGUAGE plpgsql AS $$
+                    BEGIN
+                        PERFORM nextval('drain_witness');
+                        UPDATE ns_saga_snapshot SET deadline=deadline+interval '1 hour' WHERE saga_id=NEW.saga_id;
+                        RETURN NULL;
+                    END $$;
+                    CREATE CONSTRAINT TRIGGER shift_drain AFTER UPDATE ON ns_saga_snapshot
+                        DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+                        WHEN (OLD.phase='OWNED' AND NEW.phase='DRAINING') EXECUTE FUNCTION shift_drain();
+                """)
                 with ThreadPoolExecutor(1) as pool:
                     pending = pool.submit(request, source_port, "/saga/dispatch", cid, token)
                     try:
                         expect(held_ack.wait(7), True)
                         expect(coordinator_sql(lease), "LEASED|2")
+                        expect(request(source_port, "/saga/retire", retire, operator)[0], 500)
+                        expect(coordinator_sql("SELECT last_value,is_called FROM drain_witness;"), "1|t")
+                        expect(coordinator_sql("SELECT phase,plan IS NULL,deadline IS NULL FROM ns_saga_snapshot;"), "OWNED|t|t")
+                        coordinator_sql("DROP TRIGGER shift_drain ON ns_saga_snapshot;")
                         expect(request(source_port, "/saga/retire", retire, operator), (409, b"CONFLICT"))
                         expect(request(source_port, "/saga/retirement", saga, operator), (409, b"CONFLICT"))
                         expect(request(target_port, "/saga/activate", activation, operator), (409, b"CONFLICT"))
@@ -335,6 +358,17 @@ def run(binary, scenario):
                 expect(state(), "COMPENSATED|5")
                 expect(request(source_port, "/saga/retire", retire, operator)[0], 200)
                 expect(request(source_port, "/saga/retire", f"{saga}|{plan}|wrong", operator), (409, b"CONFLICT"))
+                retired = request(source_port, "/saga/retirement", saga, operator)
+                expect(retired[0], 200)
+                coordinator_sql("UPDATE ns_compensation_recovery SET evidence='changed' WHERE request_id='recovery-01';")
+                expect(request(source_port, "/saga/retirement", saga, operator)[0], 500)
+                expect(request(source_port, "/saga/retire", retire, operator)[0], 500)
+                expect(request(target_port, "/saga/activate", activation, operator), (409, b"CONFLICT"))
+                expect(target_sql("SELECT count(*) FROM ns_saga_snapshot;"), "0")
+                coordinator_sql("UPDATE ns_compensation_recovery SET evidence='receiver-idempotency-verified:migration' "
+                                "WHERE request_id='recovery-01';")
+                expect(request(source_port, "/saga/retire", retire, operator), retired)
+                print("DC-42/DC-47 handoff PASS: bounded member wait, deferred deadline rollback and retired audit proof")
                 for table, mutation in (
                     ("ns_compensation_audit", "RETURN NULL;"),
                     ("ns_compensation_recovery", "IF NEW.outcome='CONFLICT' THEN RETURN NULL; END IF; RETURN NEW;"),

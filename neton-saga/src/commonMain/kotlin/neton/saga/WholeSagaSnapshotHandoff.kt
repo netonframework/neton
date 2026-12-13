@@ -1,5 +1,7 @@
 package neton.saga
 
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.Serializable
@@ -59,26 +61,40 @@ class WholeSagaSnapshotHandoff<T : Any>(
         onAttention: suspend DbContext.(String) -> Unit, capture: suspend DbContext.() -> T): SagaSnapshotTransfer? {
         check(!db.inTransaction() && validId(plan.id))
         return db.transaction {
+            limitSerialSagaWaits(lockMillis = 1_000, statementMillis = 8_000)
             val args = plan.args()
-            val row = fetchAll("SELECT phase,plan,source,target,payload FROM ns_saga_snapshot WHERE saga_id=:id FOR UPDATE",
+            val row = fetchAll("SELECT phase,plan,source,target,payload,deadline::text AS cutoff FROM ns_saga_snapshot WHERE saga_id=:id FOR UPDATE",
                 mapOf("id" to plan.id)).singleOrNull() ?: return@transaction null
             val phase = row.string("phase")
             if (phase == "ACTIVE") return@transaction null
             if (phase != "OWNED" && (row.string("plan") != plan.plan || row.string("source") != plan.source ||
                     row.string("target") != plan.target)) return@transaction null
-            if (phase == "RETIRED") return@transaction plan.proof(row.string("payload"))
-            val ids = fetchAll("SELECT command_id FROM ns_saga_compensation_member WHERE saga_id=:id",
-                mapOf("id" to plan.id)).map { it.string("command_id") }.sorted()
+            if (phase == "RETIRED") return@transaction verifiedRetirement(plan.proof(row.string("payload")))
+            val ids = memberIds(plan.id)
             check(validMembers(ids))
             store.lockMembers(ids)
-            if (phase == "OWNED") {
+            val cutoff = if (phase == "OWNED") {
                 if (!lockCheckpoint()) return@transaction null
-                check(execute("""
+                fetchAll("""
+                    WITH proposed AS (SELECT clock_timestamp()+interval '30 seconds' AS cutoff)
                     UPDATE ns_saga_snapshot SET phase='DRAINING',plan=:plan,source=:source,target=:target,
-                        deadline=clock_timestamp()+interval '30 seconds' WHERE saga_id=:id
-                """.trimIndent(), args) == 1L)
+                        deadline=proposed.cutoff FROM proposed WHERE saga_id=:id
+                    RETURNING proposed.cutoff::text AS cutoff
+                """.trimIndent(), args).single().string("cutoff")
+            } else row.string("cutoff")
+            val binding = args + ("cutoff" to cutoff)
+            // Drain intent may commit on its own while a worker still owns a live claim.
+            if (!store.membersDrained(ids)) {
+                execute("SET CONSTRAINTS ALL IMMEDIATE")
+                check(fetchAll("""
+                    SELECT 1 FROM ns_saga_snapshot WHERE saga_id=:id AND phase='DRAINING' AND plan=:plan
+                      AND source=:source AND target=:target AND deadline=CAST(:cutoff AS timestamptz)
+                """.trimIndent(), binding).size == 1)
+                check(memberIds(plan.id) == ids)
+                currentCoroutineContext().ensureActive()
+                return@transaction null
             }
-            if (!store.membersDrained(ids) || (phase == "DRAINING" && !lockCheckpoint())) return@transaction null
+            if (phase == "DRAINING" && !lockCheckpoint()) return@transaction null
             val members = store.freezeMembers(ids, onAttention)
             val payload = Json.encodeToString(Wire(schemaVersion, members, Json.encodeToString(codec, capture())))
             require(bounded(payload)) { "Whole-Saga snapshot exceeds the transfer budget" }
@@ -87,19 +103,32 @@ class WholeSagaSnapshotHandoff<T : Any>(
             execute("SET CONSTRAINTS ALL IMMEDIATE")
             check(fetchAll("""
                 SELECT 1 FROM ns_saga_snapshot WHERE saga_id=:id AND phase='RETIRED' AND plan=:plan
-                  AND source=:source AND target=:target AND payload=:payload
-            """.trimIndent(), args + ("payload" to payload)).size == 1)
+                  AND source=:source AND target=:target AND payload=:payload AND deadline=CAST(:cutoff AS timestamptz)
+            """.trimIndent(), binding + ("payload" to payload)).size == 1)
             verifyMembers(plan.id, members, retired = true)
+            currentCoroutineContext().ensureActive()
             plan.proof(payload)
         }
     }
 
     suspend fun retirement(sagaId: String): SagaSnapshotTransfer? {
         check(!db.inTransaction())
-        return db.fetchAll("SELECT plan,source,target,payload FROM ns_saga_snapshot WHERE saga_id=:id AND phase='RETIRED'",
-            mapOf("id" to sagaId)).singleOrNull()?.let {
-            SagaSnapshotTransfer(sagaId, it.string("plan"), it.string("source"), it.string("target"), it.string("payload"))
+        return db.transaction {
+            execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            limitSerialSagaWaits(lockMillis = 1_000, statementMillis = 8_000)
+            val row = fetchAll("SELECT plan,source,target,payload FROM ns_saga_snapshot WHERE saga_id=:id AND phase='RETIRED'",
+                mapOf("id" to sagaId)).singleOrNull() ?: return@transaction null
+            verifiedRetirement(SagaSnapshotTransfer(sagaId, row.string("plan"), row.string("source"),
+                row.string("target"), row.string("payload")))
         }
+    }
+
+    private suspend fun DbContext.verifiedRetirement(proof: SagaSnapshotTransfer): SagaSnapshotTransfer {
+        check(bounded(proof.payload))
+        val members = Json.decodeFromString<Wire>(proof.payload).members
+        check(validMembers(members.map { it.id }) && members.all { it.valid() })
+        verifyMembers(proof.id, members, retired = true)
+        return proof
     }
 
     /** Verify the schema and application/member binding before opening the destination transaction. */
@@ -112,7 +141,10 @@ class WholeSagaSnapshotHandoff<T : Any>(
         verify: suspend (T, List<String>) -> Boolean, verifyInstalled: suspend DbContext.(T) -> Unit,
         apply: suspend DbContext.(T) -> Unit): String? {
         check(!db.inTransaction() && validId(plan.id))
-        db.activation(plan)?.let { return it }
+        db.transaction {
+            limitSerialSagaWaits(lockMillis = 1_000, statementMillis = 8_000)
+            activation(plan)
+        }?.let { return it }
         val proof = withTimeoutOrNull(8_000) { trustedRetirement(plan) } ?: return null
         if (proof != plan.proof(proof.payload) || !bounded(proof.payload)) return null
         val (members, snapshot) = try {
@@ -123,6 +155,7 @@ class WholeSagaSnapshotHandoff<T : Any>(
         val ids = members.map { it.id }
         if (!validMembers(ids) || ids != ids.sorted() || !members.all { it.valid() } || !verify(snapshot, ids)) return null
         return db.transaction {
+            limitSerialSagaWaits(lockMillis = 1_000, statementMillis = 8_000)
             execute("SAVEPOINT ns_snapshot_activation")
             val inserted = fetchAll("""
                 INSERT INTO ns_saga_snapshot(saga_id,phase,plan,source,target,payload,activation_id)
@@ -143,6 +176,7 @@ class WholeSagaSnapshotHandoff<T : Any>(
             verifyInstalled(snapshot)
             verifyMembers(plan.id, members, retired = false)
             check(activation(plan, proof.payload) == inserted.string("activation"))
+            currentCoroutineContext().ensureActive()
             inserted.string("activation")
         }
     }
@@ -154,10 +188,12 @@ class WholeSagaSnapshotHandoff<T : Any>(
         """.trimIndent(), plan.args()).singleOrNull()?.takeIf { payload == null || it.string("payload") == payload }
             ?.string("activation")
 
-    private suspend fun DbContext.verifyMembers(sagaId: String, members: List<FrozenCompensation>, retired: Boolean) {
-        val ids = fetchAll("SELECT command_id FROM ns_saga_compensation_member WHERE saga_id=:id",
+    private suspend fun DbContext.memberIds(sagaId: String) =
+        fetchAll("SELECT command_id FROM ns_saga_compensation_member WHERE saga_id=:id",
             mapOf("id" to sagaId)).map { it.string("command_id") }.sorted()
-        check(ids == members.map { it.id })
+
+    private suspend fun DbContext.verifyMembers(sagaId: String, members: List<FrozenCompensation>, retired: Boolean) {
+        check(memberIds(sagaId) == members.map { it.id })
         for (member in members) store.verifyMember(member, retired)
     }
 

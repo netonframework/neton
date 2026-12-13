@@ -76,8 +76,11 @@ internal suspend fun DbContext.requireAsyncEnlistment(scope: InboxScope, enliste
     check(asyncInboxOwner(scope).enlisted === enlisted) { "Expired Async Inbox enlistment" }
 }
 
-internal suspend fun DbContext.atAsyncInboxExit(scope: InboxScope, verify: suspend () -> Unit) {
-    asyncInboxOwner(scope).checks.add(verify)
+internal suspend fun DbContext.atAsyncInboxExit(scope: InboxScope, freshDeadline: Long? = null,
+    verify: suspend () -> Unit) {
+    val owner = asyncInboxOwner(scope)
+    if (freshDeadline != null) owner.acceptUntil = minOf(owner.acceptUntil ?: freshDeadline, freshDeadline)
+    owner.checks.add(verify)
 }
 
 @OptIn(DbTransactionBridgeApi::class)
@@ -99,6 +102,7 @@ internal suspend fun <R> DbContext.inboxTransaction(
     val bound = this
     return durableStorageBoundary {
         transaction {
+            currentCoroutineContext().ensureActive()
             check(this === bound) { "Inbox requires its exact bound DbContext" }
             val identity = checkNotNull(transactionIdentity()) { "Inbox requires an active database transaction" }
             inInboxTransaction(identity, scope, profile) {
@@ -217,7 +221,15 @@ private suspend fun <R> DbContext.inInboxTransaction(identity: Any, scope: Inbox
     // withContext has joined structured children. No user work may follow these checks.
     currentCoroutineContext().ensureActive()
     if (boundary.checks.isNotEmpty()) execute("SET CONSTRAINTS ALL IMMEDIATE")
-    for (verify in boundary.checks) verify()
+    for (verify in boundary.checks) {
+        currentCoroutineContext().ensureActive()
+        verify()
+    }
+    // A later JOIN's reservation checks may outlive an earlier fresh enqueue. Replays do not expire.
+    boundary.acceptUntil?.let {
+        currentCoroutineContext().ensureActive()
+        if (!withinOriginalLease(it.toString())) throw DeliveryExpired()
+    }
     currentCoroutineContext().ensureActive()
     return completed
 }
@@ -228,6 +240,7 @@ private class InboxTransaction(val db: DbContext, val identity: Any, val scope: 
     var enlisted: EnlistedAsyncInbox? = null
     var committed: EnlistedCommittedDelivery? = null
     val checks = mutableListOf<suspend () -> Unit>()
+    var acceptUntil: Long? = null
     var terminal: AsyncInboxReceipt? = null
     var verifyResult: (suspend () -> Unit)? = null
     companion object Key : CoroutineContext.Key<InboxTransaction>

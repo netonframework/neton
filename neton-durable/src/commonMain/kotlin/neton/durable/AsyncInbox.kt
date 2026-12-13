@@ -217,7 +217,7 @@ class AsyncInbox private constructor(private val db: DbContext, private val scop
             if (fresh) {
                 val fingerprint = row.string("fingerprint")
                 val canonical = inserted != null
-                atAsyncInboxExit(scope) {
+                atAsyncInboxExit(scope, acceptUntil.takeIf { enlisted != null }) {
                     if (canonical && !resultChargesMatch(scope, receipt.receiptId, released = false))
                         throw ResultOutboxUnavailable()
                     val saved = find(id, snapshot = true) ?: throw InboxUnavailable()
@@ -306,10 +306,8 @@ class AsyncInbox private constructor(private val db: DbContext, private val scop
         }
     }
 
-    /** Use for handlers with definitive rejection. A persisted claim fences the separate failure transaction. */
-    suspend fun processNextDeciding(leaseMillis: Long, effect: suspend DbContext.(DeliveryIdentity, String) -> String): Boolean {
-        require(leaseMillis in 1..60_000)
-        val claim = db.inboxTransaction(scope, InboxProfile.ASYNC) {
+    private suspend fun claimDecision(leaseMillis: Long): Row? = try {
+        db.inboxTransaction(scope, InboxProfile.ASYNC) {
             fetchAll("""
             WITH candidate AS (
                 SELECT receipt_id,$inputDigest AS input_digest,gen_random_uuid() AS token,
@@ -317,27 +315,40 @@ class AsyncInbox private constructor(private val db: DbContext, private val scop
                 FROM nd_async_inbox WHERE $where AND canonical_message_id IS NULL AND result IS NULL AND rejection IS NULL
                   AND (owner_until IS NULL OR owner_until<=clock_timestamp())
                 ORDER BY received_at,message_id LIMIT 1 FOR NO KEY UPDATE SKIP LOCKED
-            ) UPDATE nd_async_inbox i SET owner_token = c.token,
-                owner_until = c.cutoff
-            FROM candidate c WHERE i.receipt_id=c.receipt_id
-            RETURNING c.receipt_id::text AS rid,c.token::text AS token,c.input_digest,
-                      extract(epoch FROM c.cutoff)::text AS cutoff
+            ), installed AS (
+                UPDATE nd_async_inbox i SET owner_token=c.token,owner_until=c.cutoff
+                FROM candidate c WHERE i.receipt_id=c.receipt_id RETURNING 1
+            ) SELECT c.receipt_id::text AS rid,c.token::text AS token,c.input_digest,
+                     extract(epoch FROM c.cutoff)::text AS cutoff,EXISTS (SELECT FROM installed) AS written
+              FROM candidate c
             """.trimIndent(), scope.params() + ("lease" to leaseMillis)).singleOrNull()?.also {
+                // A suppressed UPDATE may have trigger writes; only an empty candidate can commit as idle.
+                if (!it.boolean("written")) throw DecisionClaimExpired()
                 suspend fun checkGrant(comparison: String) {
-                    check(fetchAll("""
-                        SELECT 1 FROM nd_async_inbox WHERE $original AND owner_token=CAST(:token AS uuid)
+                    val grant = fetchAll("""
+                        SELECT owner_until>clock_timestamp() AS live FROM nd_async_inbox
+                        WHERE $original AND owner_token=CAST(:token AS uuid)
                           AND extract(epoch FROM owner_until)$comparison CAST(:cutoff AS numeric)
                           AND result IS NULL AND rejection IS NULL
                     """.trimIndent(), scope.params() + mapOf("rid" to it.string("rid"), "token" to it.string("token"),
-                        "input" to it.string("input_digest"), "cutoff" to it.string("cutoff"))).size == 1) {
-                        "Inbox claim changed"
-                    }
+                        "input" to it.string("input_digest"), "cutoff" to it.string("cutoff"))).singleOrNull()
+                    checkNotNull(grant) { "Inbox claim changed" }
+                    if (!grant.boolean("live")) throw DecisionClaimExpired()
                 }
                 checkGrant("=")
                 // Drain may shorten the grant at commit, never extend it or replace its token.
                 atAsyncInboxExit(scope) { checkGrant("<=") }
             }
-        } ?: return false
+        }
+    } catch (_: DecisionClaimExpired) {
+        currentCoroutineContext().ensureActive()
+        null
+    }
+
+    /** Use for handlers with definitive rejection. A persisted claim fences the separate failure transaction. */
+    suspend fun processNextDeciding(leaseMillis: Long, effect: suspend DbContext.(DeliveryIdentity, String) -> String): Boolean {
+        require(leaseMillis in 1..60_000)
+        val claim = claimDecision(leaseMillis) ?: return false
         val key = scope.params() + mapOf("rid" to claim.string("rid"), "token" to claim.string("token"),
             "input" to claim.string("input_digest"), "cutoff" to claim.string("cutoff"))
         val owns = """$original AND owner_token=CAST(:token AS uuid) AND result IS NULL AND rejection IS NULL
@@ -373,8 +384,12 @@ class AsyncInbox private constructor(private val db: DbContext, private val scop
                 }
                 currentCoroutineContext().ensureActive()
                 requireInline(result)
-                if (terminalSink != null) publishTerminal(
-                    AsyncInboxReceipt(identity, claim.string("rid"), AsyncInboxState.SUCCEEDED, result))
+                if (terminalSink != null) {
+                    // Local effect SQL can invalidate the grant. Do not enter the sink on stale evidence.
+                    if (fetchAll("SELECT 1 FROM nd_async_inbox WHERE $live AND extract(epoch FROM owner_until)=CAST(:locked AS numeric)",
+                            key + ("locked" to deadline)).isEmpty()) throw DecisionClaimExpired()
+                    publishTerminal(AsyncInboxReceipt(identity, claim.string("rid"), AsyncInboxState.SUCCEEDED, result))
+                }
                 val updated = execute("""
                     UPDATE nd_async_inbox SET result=:result,owner_token=NULL,owner_until=NULL
                     WHERE $live AND extract(epoch FROM owner_until)=CAST(:locked AS numeric)
@@ -383,6 +398,7 @@ class AsyncInbox private constructor(private val db: DbContext, private val scop
                 true
             }
         } catch (_: DecisionClaimExpired) {
+            currentCoroutineContext().ensureActive()
             false
         } catch (failed: HandlerRejection) {
             // The effect transaction has unwound; never persist FAILED in that transaction.
@@ -390,7 +406,10 @@ class AsyncInbox private constructor(private val db: DbContext, private val scop
                 val deadline = lockDeadline() ?: return@inboxTransaction false
                 if (!withinOriginalLease(failed.cutoff)) return@inboxTransaction false
                 if (terminalSink != null) {
-                    val row = fetchAll("SELECT message_id,invocation_id,digest FROM nd_async_inbox WHERE $live", key)
+                    val row = fetchAll("""
+                        SELECT message_id,invocation_id,digest FROM nd_async_inbox WHERE $live
+                          AND extract(epoch FROM owner_until)<=CAST(:effect_cutoff AS numeric)
+                    """.trimIndent(), key + ("effect_cutoff" to failed.cutoff))
                         .singleOrNull() ?: return@inboxTransaction false
                     publishTerminal(
                         AsyncInboxReceipt(identity(row), claim.string("rid"), AsyncInboxState.FAILED, null, failed.rejection.code))
@@ -403,7 +422,10 @@ class AsyncInbox private constructor(private val db: DbContext, private val scop
                     "effect_cutoff" to failed.cutoff))
                 verifyDecision(updated, null, failed.rejection.code, deadline)
                 true
-            } } catch (_: DecisionClaimExpired) { false }
+            } } catch (_: DecisionClaimExpired) {
+                currentCoroutineContext().ensureActive()
+                false
+            }
         }
     }
 

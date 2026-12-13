@@ -306,6 +306,15 @@ def worker_recovers_in_place(binary):
         print("DC-14 Inbox PASS: same worker recovered from transaction failure; canonical effect committed once")
 
 
+def witness_sink(sql):
+    sql("""
+        CREATE SEQUENCE sink_attempt;
+        CREATE FUNCTION witness_sink() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN PERFORM nextval('sink_attempt'); RETURN NEW; END $$;
+        CREATE TRIGGER witness_sink BEFORE INSERT ON fixture_result_intent FOR EACH ROW EXECUTE FUNCTION witness_sink();
+    """)
+
+
 def interrupted_effect(binary, mode):
     with ExitStack() as stack:
         uri, sql = stack.enter_context(database("receiver"))
@@ -320,6 +329,7 @@ def interrupted_effect(binary, mode):
             BEGIN PERFORM nextval('effect_seen'); RETURN NEW; END $$;
             CREATE TRIGGER mark_effect AFTER UPDATE ON ledger FOR EACH ROW EXECUTE FUNCTION mark_effect();
         """)
+        witness_sink(sql)
         if mode == "drain":
             sql("""
                 CREATE SEQUENCE retry_seen;
@@ -368,6 +378,7 @@ def interrupted_effect(binary, mode):
         expect(request(port, "/fixture/inbox-worker/stop", "{}", control), (200, b"stopped"))
         expect(sql("SELECT last_value,is_called FROM effect_seen;"), "1|t")
         expect(sql("SELECT balance,applies FROM ledger FOR UPDATE NOWAIT;"), "0|0")
+        expect(sql("SELECT is_called FROM sink_attempt;"), "f")
         expect(sql("SELECT count(*) FROM fixture_result_intent;"), "0")
         expect(sql("SELECT receipt_id,result IS NULL,rejection IS NULL,owner_token IS NOT NULL "
                    "FROM nd_async_inbox FOR UPDATE NOWAIT;"), f"{receipt}|t|t|{'t' if deciding else 'f'}")
@@ -396,9 +407,95 @@ def interrupted_effect(binary, mode):
         expect(request(port, "/async/accept", wire(), token), (200, body))
         expect(sql("SELECT receipt_id,owner_token IS NULL,owner_until IS NULL FROM nd_async_inbox;"), f"{receipt}|t|t")
         expect(sql("SELECT last_value FROM effect_seen;"), "2")
+        expect(sql("SELECT last_value,is_called FROM sink_attempt;"), "1|t")
         expect(sql("SELECT balance,applies FROM ledger;"), "7|1")
         expect(json.loads(sql("SELECT receipt FROM fixture_result_intent;")), terminal)
         print(f"DC-05/DC-17 {mode} PASS: interrupted effect rolled back; original receipt alone settled after expiry")
+
+
+def grant_rollback(binary):
+    with ExitStack() as stack:
+        uri, sql = stack.enter_context(database("receiver"))
+        token = secrets.token_hex(32)
+        # Sequences witness attempts across rollbacks; the log must contain committed grants only.
+        sql("""
+            CREATE TABLE receipt_gate(id integer PRIMARY KEY);
+            INSERT INTO receipt_gate VALUES (1);
+            CREATE TABLE fixture_result_intent(receipt_id uuid PRIMARY KEY,receipt jsonb NOT NULL);
+            CREATE TABLE grant_log(attempt bigint PRIMARY KEY, token uuid NOT NULL);
+            CREATE SEQUENCE grant_attempt;
+            CREATE SEQUENCE effect_attempt;
+            CREATE FUNCTION intercept_grant() RETURNS trigger LANGUAGE plpgsql AS $$
+            DECLARE n bigint := nextval('grant_attempt');
+            BEGIN
+                INSERT INTO grant_log VALUES (n,NEW.owner_token);
+                IF n=1 THEN RETURN NULL; END IF;
+                RETURN NEW;
+            END $$;
+            CREATE TRIGGER intercept_grant BEFORE UPDATE OF owner_token ON nd_async_inbox
+                FOR EACH ROW WHEN (NEW.owner_token IS NOT NULL) EXECUTE FUNCTION intercept_grant();
+            CREATE FUNCTION expire_grant() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                IF currval('grant_attempt')=2 THEN
+                    UPDATE nd_async_inbox SET owner_until=clock_timestamp()-interval '1 second'
+                    WHERE receipt_id=NEW.receipt_id;
+                END IF;
+                RETURN NULL;
+            END $$;
+            CREATE CONSTRAINT TRIGGER expire_grant AFTER UPDATE ON nd_async_inbox
+                DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+                WHEN (NEW.owner_token IS NOT NULL AND NEW.owner_token IS DISTINCT FROM OLD.owner_token)
+                EXECUTE FUNCTION expire_grant();
+            CREATE FUNCTION intercept_effect() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                IF nextval('effect_attempt')=1 THEN
+                    UPDATE nd_async_inbox SET owner_until=clock_timestamp()-interval '1 second';
+                END IF;
+                RETURN NEW;
+            END $$;
+            CREATE TRIGGER intercept_effect AFTER UPDATE ON ledger FOR EACH ROW EXECUTE FUNCTION intercept_effect();
+        """)
+        witness_sink(sql)
+        with patch.dict(os.environ, DC03_SHORT_DECISION_LEASE="0"):
+            worker, port = start(stack, binary, "receiver", uri, token, async_inbox=True,
+                                 async_reject=True, async_terminal_intent=True)
+        identity = dict(protocolVersion=1, namespace="dc03", tenant="local", source="orders", target="ledger",
+                        messageId="grant", invocationId="grant-credit",
+                        requestDigest=hashlib.sha256(b"credit:v1:7").hexdigest())
+        wire = json.dumps(dict(identity=identity, amount=7,
+                               expiresAt=int(sql("SELECT extract(epoch FROM clock_timestamp())::bigint+120;"))))
+        status, pending = request(port, "/async/accept", wire, token)
+        expect(status, 202)
+        receipt = json.loads(pending)["receiptId"]
+        end = time.monotonic() + 8
+        while sql("SELECT is_called FROM effect_attempt;") != "t":
+            assert time.monotonic() < end, "worker did not retry the rolled-back grants"
+            time.sleep(.025)
+        # Wait on the worker's row lock before inspecting the failed effect.
+        expect(sql("""SET lock_timeout='2s';
+            SELECT receipt_id,owner_until>clock_timestamp(),result IS NULL,rejection IS NULL
+            FROM nd_async_inbox FOR UPDATE;"""), f"{receipt}|t|t|t")
+        expect(sql("SELECT attempt FROM grant_log;"), "3")
+        expect(sql("SELECT is_called FROM sink_attempt;"), "f")
+        expect(sql("SELECT balance,applies FROM ledger;"), "0|0")
+        expect(request(port, "/async/result", wire, token), (202, pending))
+        sql("UPDATE nd_async_inbox SET owner_until=clock_timestamp()-interval '1 second';")
+        end = time.monotonic() + 8
+        while True:
+            status, body = request(port, "/async/result", wire, token)
+            if status == 200:
+                break
+            expect((status, body), (202, pending))
+            assert time.monotonic() < end, "original receipt did not recover"
+            time.sleep(.025)
+        expect(worker.poll(), None)
+        expect(json.loads(body), dict(json.loads(pending), state="SUCCEEDED", result="credited:7"))
+        expect(sql("SELECT string_agg(attempt::text,',' ORDER BY attempt),count(DISTINCT token) FROM grant_log;"), "3,4|2")
+        expect(sql("SELECT last_value FROM effect_attempt;"), "2")
+        expect(sql("SELECT last_value,is_called FROM sink_attempt;"), "1|t")
+        expect(sql("SELECT balance,applies FROM ledger;"), "7|1")
+        expect(json.loads(sql("SELECT receipt FROM fixture_result_intent;")), json.loads(body))
+        print("DC-42/DC-54 PASS: suppressed and expired grants rolled back; only the live retry entered the sink")
 
 
 def decision_deadline(binary, shortened=False, during_sink=False):
@@ -601,8 +698,16 @@ def native(binary):
                 DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
                 WHEN (NEW.namespace='prepared-sync' AND NEW.message_id='defer-sync')
                 EXECUTE FUNCTION fixture_deferred_committed_change();
+            CREATE TABLE joined_writes(kind text NOT NULL, tx xid8 NOT NULL DEFAULT pg_current_xact_id());
+            CREATE FUNCTION witness_joined_credit() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN INSERT INTO joined_writes(kind) VALUES ('credit'); RETURN NEW; END $$;
+            CREATE TRIGGER witness_joined_credit AFTER UPDATE OF balance ON ledger
+                FOR EACH ROW EXECUTE FUNCTION witness_joined_credit();
             CREATE FUNCTION fixture_deferred_inbox_change() RETURNS trigger LANGUAGE plpgsql AS $$
             BEGIN
+                IF TG_OP='INSERT' THEN
+                    INSERT INTO joined_writes(kind) VALUES (NEW.message_id);
+                END IF;
                 IF NEW.result = 'defer-terminal' THEN
                     UPDATE nd_async_inbox SET result='changed' WHERE receipt_id=NEW.receipt_id;
                 ELSIF NEW.result = 'defer-result' THEN
@@ -621,6 +726,12 @@ def native(binary):
                                 env=dict(os.environ, NETON_INBOX_TEST_URI=uri), text=True, capture_output=True, timeout=60)
         print(result.stdout, end="")
         result.check_returncode()
+        # Only the committed prepared pair survives. Both rows and the owner credit share one physical transaction.
+        expect(sql("""
+            SELECT count(*),count(DISTINCT tx),count(DISTINCT kind),
+                   count(*) FILTER (WHERE EXISTS (SELECT FROM joined_writes c WHERE c.kind='credit' AND c.tx=i.tx))
+            FROM joined_writes i WHERE kind IN ('prepared','prepared-alias');
+        """), "2|1|2|2")
         for marker in ("NETON_INBOX_POSTGRES_COMMITTED_EXECUTED", "NETON_INBOX_POSTGRES_ASYNC_EXECUTED",
                        "NETON_INBOX_POSTGRES_PREPARED_COMMITTED_EXECUTED",
                        "NETON_INBOX_POSTGRES_PREPARED_RECOVERY_EXECUTED",
@@ -689,6 +800,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
     worker_recovers_in_place(binary)
+    grant_rollback(binary)
     for mode in ("row-lock", "shutdown", "drain"):
         interrupted_effect(binary, mode)
     decision_deadline(binary)

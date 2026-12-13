@@ -336,6 +336,31 @@ def run(binary):
         sql("""
             DROP TRIGGER replace_delayed_audit ON nd_management_audit;
             DROP FUNCTION replace_delayed_audit();
+            CREATE FUNCTION shift_audit_time() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                PERFORM nextval('delayed_audit_attempt');
+                IF TG_WHEN='BEFORE' THEN
+                    NEW.decided_at := NEW.decided_at + interval '1 second';
+                    RETURN NEW;
+                END IF;
+                UPDATE nd_management_audit SET decided_at=decided_at + interval '1 second'
+                    WHERE receipt_id=NEW.receipt_id;
+                RETURN NULL;
+            END $$;
+        """)
+        # A finite but substituted decision time must not survive a successful owner mutation.
+        for attempt, timing, deferred in ((2, "TRIGGER shift_time BEFORE", ""),
+                                          (3, "CONSTRAINT TRIGGER shift_time AFTER", "DEFERRABLE INITIALLY DEFERRED")):
+            sql(f"CREATE {timing} INSERT ON nd_management_audit {deferred} FOR EACH ROW EXECUTE FUNCTION shift_audit_time();")
+            expect(call("command", cancel), (503, b"UNKNOWN"))
+            expect(sql("SELECT last_value FROM delayed_audit_attempt;"), str(attempt))
+            expect(call("lookup", cancel, other), (404, b"UNKNOWN"))
+            expect(call("receipt", cancel["id"], other), (404, b"UNKNOWN"))
+            expect(sql("SELECT (SELECT count(*) FROM nd_management_command),count(*) FROM nd_management_audit;"), "0|0")
+            expect(timer_state(scheduled), f"LEASED|{queued['version']}")
+            sql("DROP TRIGGER shift_time ON nd_management_audit;")
+        sql("""
+            DROP FUNCTION shift_audit_time();
             DROP SEQUENCE delayed_audit_attempt;
             CREATE TABLE fixture_reservation_write(id text NOT NULL);
             CREATE SEQUENCE fixture_reservation_attempt;
@@ -348,25 +373,32 @@ def run(binary):
             CREATE TRIGGER witness_reservation BEFORE INSERT ON nd_management_command
                 FOR EACH ROW EXECUTE FUNCTION witness_reservation();
         """)
-        with ThreadPoolExecutor(max_workers=4) as pool:
+        with ThreadPoolExecutor(max_workers=5) as pool:
             with hold_table(sql, "command_commit_gate") as blocked:
                 first = pool.submit(call, "command", cancel, port)
                 blocked(1)
                 replay = pool.submit(call, "command", cancel, other)
+                peer = pool.submit(call, "command", cancel, port)
                 changed = pool.submit(call, "command", dict(cancel, reason="changed"), other)
                 racing_fire = pool.submit(call, "fire", queued, other)
-                blocked(4)
+                blocked(5)
+                expect(sql("SELECT last_value FROM fixture_reservation_attempt;"), "4")
                 expect(call("lookup", cancel), (404, b"UNKNOWN"))
                 expect(sql("SELECT count(*) FROM nd_management_command;"), "0")
                 expect(timer_state(scheduled), f"LEASED|{queued['version']}")
             code, body = first.result()
             expect(code, 200)
             expect(replay.result(), (200, body))
+            expect(peer.result(), (200, body))
             expect(changed.result(), (409, b"ID_CONFLICT"))
             expect(racing_fire.result(), (409, b"FENCED"))
         expect(json.loads(body)["decision"], "APPLIED")
         expect(call("receipt", cancel["id"], other), (200, body))
         expect(call("command", cancel, other), (200, body))
+        with _hold_fixture_lock(sql, "LOCK TABLE nd_management_command IN SHARE MODE; SELECT pg_backend_pid();",
+                                "committed replay cannot acquire an insert lock"):
+            expect(call("command", cancel, other), (200, body))
+            expect(call("command", dict(cancel, reason="different"), port), (409, b"ID_CONFLICT"))
         expect(sql("SELECT last_value FROM fixture_reservation_attempt;"), "4")
         expect(sql("SELECT id FROM fixture_reservation_write;"), cancel["id"])
         sql("""
@@ -583,16 +615,21 @@ def run(binary):
             expect(sql("SELECT count(*) FROM nd_management_audit;"), "5")
         verify_decisions(sql)
         with _hold_fixture_lock(sql, "LOCK TABLE nd_management_audit IN ACCESS EXCLUSIVE MODE; SELECT pg_backend_pid();",
-                                "management audit read") as waiting, ThreadPoolExecutor(2) as readers:
+                                "management audit read") as waiting, ThreadPoolExecutor(4) as readers:
             results = [readers.submit(call, "lookup", command, other) for command in (gate_command, missing)]
-            waiting(2)
+            results.extend(readers.submit(call, "command", command, port) for command in
+                           (gate_command, dict(gate_command, reason="different")))
+            waiting(4)
             for pending in results:
                 expect(pending.result(timeout=3), (503, b"UNKNOWN"))
         expect(call("lookup", gate_command, other), committed)
+        expect(call("command", gate_command, port), committed)
+        expect(call("command", dict(gate_command, reason="different"), port), (409, b"ID_CONFLICT"))
         expect(call("lookup", missing, other), (404, b"UNKNOWN"))
         expect(command_counts(), "5|0")
         expect(witness(), "2|t")
         print("DC-31/DC-36/DC-42 management integrity PASS: immutable decisions and bounded audit lookup")
+        print("DC-31/DC-42 PASS: audit time substitution rolls back; committed replay needs no insert lock or trigger")
         print("DC-42/DC-54 timer command PASS: pause rolls back key reservation without an owner write; existing receipt replays under gate")
         print("DC-36 authorization PASS: revocation rolls back the action and audit; a newly authorized retry commits once")
         print("DC-31/DC-36 PASS: first-command concurrency, one audit, durable conflict replay and reauthorization")

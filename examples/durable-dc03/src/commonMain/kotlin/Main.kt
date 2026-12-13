@@ -816,6 +816,10 @@ fun main(args: Array<String>) {
                                 ctx.response.text(result ?: "CONFLICT")
                             } catch (error: CheckoutRecoveryQueueUnavailable) {
                                 ctx.recoveryQueuePaused(error)
+                            } catch (failure: Exception) {
+                                if (!failure.isPostgresLockUnavailable()) throw failure
+                                ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                                ctx.response.text("HANDOFF_BUSY")
                             }
                         }
                     }
