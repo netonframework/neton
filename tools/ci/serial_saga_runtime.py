@@ -1458,6 +1458,13 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             """)
             rejected_claim(3)
             coordinator("DROP TRIGGER lose_grant ON ns_serial_saga_intent;")
+            coordinator("""
+                CREATE CONSTRAINT TRIGGER lose_grant AFTER UPDATE ON ns_serial_saga_intent
+                    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.attempt > OLD.attempt)
+                    EXECUTE FUNCTION lose_grant();
+            """)
+            rejected_claim(4)
+            coordinator("DROP TRIGGER lose_grant ON ns_serial_saga_intent;")
 
             replacement = str(uuid.uuid4())
             live = """
@@ -1507,7 +1514,9 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             """), f"{invocation}|2|t|t|t")
             expect(coordinator(workers), "0")
             expect(call("status", saga), (200, b"WAITING|1|capture"))
-            # Change the grant at COMMIT, after all claim-side checks but before transport admission.
+            # Deferred grant replacement must now roll back before transport admission.
+            capture = coordinator("SELECT invocation_id FROM ns_serial_saga_intent WHERE operation='capture';")
+            before_capture = coordinator(checkpoint)
             coordinator("""
                 CREATE FUNCTION replace_grant() RETURNS trigger LANGUAGE plpgsql AS $$
                 BEGIN
@@ -1519,15 +1528,25 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 CREATE CONSTRAINT TRIGGER replace_grant AFTER INSERT ON ns_serial_saga_worker_capacity
                     DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION replace_grant();
             """)
-            progress()
-            expect(coordinator("SELECT last_value FROM corrupted_claim;"), "4")
+            expect(call("tick")[0], 500)
+            expect(coordinator("SELECT last_value FROM corrupted_claim;"), "5")
             expect(permit_requests, [("stock", "/serial/dispatch"), ("stock", "/serial/query")])
             expect(payment(effect), "")
+            expect(coordinator(checkpoint), before_capture)
+            expect(coordinator(workers), "0")
+            expect(coordinator(pending), f"serial-fixture|{capture}|RESULT")
             expect(coordinator("""
-                SELECT i.operation,i.attempt,w.lane,i.result_json IS NULL
-                FROM ns_serial_saga_intent i JOIN ns_serial_saga_worker_capacity w
-                  USING(invocation_id,attempt,lease_until_ms);
-            """), "capture|1|RESULT|t")
+                SELECT invocation_id,attempt,lease_until_ms IS NULL,result_json IS NULL
+                FROM ns_serial_saga_intent WHERE operation='capture';
+            """), f"{capture}|0|t|t")
+            stop(proc)
+            coordinator("DROP TRIGGER replace_grant ON ns_serial_saga_worker_capacity;")
+            proc, port = boot()
+            progress()
+            expect(payment(effect), f"{capture}|{saga}|capture")
+            expect(order, [("/serial/dispatch", "reserve"), ("/serial/query", "reserve"),
+                           ("/serial/dispatch", "capture")])
+            expect(coordinator(workers), "0")
             print("Serial Saga worker fencing PASS: corrupt claim rolled back, stale ACK discarded, original queried once")
             return
         if settlement_lock:

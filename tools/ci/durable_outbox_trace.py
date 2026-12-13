@@ -309,6 +309,7 @@ def run(binary):
                     WHEN 'trace' THEN NEW.delivery_trace_id := NULL; NEW.delivery_parent_span_id := NULL;
                     WHEN 'payload' THEN NEW.payload := '8';
                     WHEN 'budget' THEN NEW.replay_limit := 64;
+                    WHEN 'writer' THEN UPDATE nd_outbox_writer SET generation=generation+1;
                     WHEN 'retry', 'retry-time' THEN
                         IF NEW.delivery_state <> 'RETRY_WAIT' THEN RAISE EXCEPTION 'expected retry'; END IF;
                         IF TG_ARGV[0]='retry' THEN
@@ -331,7 +332,9 @@ def run(binary):
                 FROM trace_fixture_sender_attempt WHERE parent_span_id=:'parent';
             """, parent=parent), ",".join(f"{TRACE}/{span}" for span in spans))
 
-        settlement_faults = ("trace", "payload", "budget", "retry", "retry-time", "held-lease")
+        writer_sql = "SELECT to_jsonb(w) FROM nd_outbox_writer w FOR SHARE;"
+        original_writer = sender_sql(writer_sql)
+        settlement_faults = ("trace", "payload", "budget", "retry", "retry-time", "writer", "held-lease")
         for index, fault in enumerate(settlement_faults, start=1):
             attempt = count + 1
             rejected = fault in ("retry", "retry-time")
@@ -339,6 +342,13 @@ def run(binary):
                 reject_attempts.add(attempt)
             if fault == "held-lease":
                 held_valid_attempt = attempt
+            elif fault == "writer":
+                sender_sql("""
+                    CREATE CONSTRAINT TRIGGER zz_change_event_decision AFTER UPDATE ON nd_outbox
+                        DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (OLD.delivery_state='LEASED'
+                            AND OLD.attempts=1 AND NEW.delivery_state='HANDED_OFF')
+                        EXECUTE FUNCTION change_event_decision('writer');
+                """)
             else:
                 sender_sql("""
                     CREATE TRIGGER zz_change_event_decision BEFORE UPDATE ON nd_outbox
@@ -382,6 +392,7 @@ def run(binary):
                        receipt_id IS NULL,payload,replay_limit,delivery_trace_id,delivery_parent_span_id
                 FROM nd_outbox WHERE operation_id=:'op' FOR UPDATE;
             """, op=op), f"LEASED|1|t|t|t|7|0|{TRACE}|{parent}")
+            expect(sender_sql(writer_sql), original_writer)
             if fault == "retry-time":
                 expect(sender_sql("""
                     SELECT next_attempt_at <= clock_timestamp(),last_outcome IS NULL
@@ -404,7 +415,8 @@ def run(binary):
             expect(count, attempt + 1)
             expect(receiver_sql("SELECT balance,applies FROM ledger"), f"{7 * (5 + index)}|{5 + index}")
             print(f"DC-05 EVENT {fault} PASS: altered settlement rolls back; restart delivers original once")
-        claim_faults = (("BEFORE", "payload"), ("AFTER", "trace"), ("BEFORE", "token"), ("AFTER", "lease"))
+        claim_faults = (("BEFORE", "payload"), ("AFTER", "trace"), ("BEFORE", "token"), ("AFTER", "lease"),
+                        ("AFTER", "writer"), ("BEFORE", "suppressed"))
         for index, (timing, fault) in enumerate(claim_faults, start=1):
             sender_sql(f"""
                 CREATE SEQUENCE event_claim_witness;
@@ -413,6 +425,12 @@ def run(binary):
                     IF TG_ARGV[0]='token' THEN
                         NEW.lease_token := (CASE WHEN NEW.lease_token::text LIKE '0%' THEN '1' ELSE '0' END
                                             || substr(NEW.lease_token::text, 2))::uuid;
+                    ELSIF TG_ARGV[0]='suppressed' THEN
+                        UPDATE nd_outbox_writer SET generation=generation+1;
+                        PERFORM nextval('event_claim_witness');
+                        RETURN NULL;
+                    ELSIF TG_ARGV[0]='writer' THEN
+                        UPDATE nd_outbox_writer SET generation=generation+1;
                     ELSIF TG_ARGV[0]='lease' THEN
                         UPDATE nd_outbox SET lease_until=NEW.lease_until + interval '1 hour'
                             WHERE message_id=NEW.message_id;
@@ -441,6 +459,7 @@ def run(binary):
                 FROM nd_outbox WHERE operation_id=:'op' FOR UPDATE;
             """, op=op), f"READY|0|t|t|7|{TRACE}|{parent}")
             stop(proc)
+            expect(sender_sql(writer_sql), original_writer)
             expect(count, before)
             applies = 5 + len(settlement_faults) + index - 1
             expect(receiver_sql("SELECT balance,applies FROM ledger"), f"{7 * applies}|{applies}")

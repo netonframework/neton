@@ -1,5 +1,8 @@
 package neton.durable
 
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+
 /** Trusted identity of an admitted exact DELETE, never supplied by an upload client. */
 data class PayloadVersionDeleteAttempt(
     val tenant: String, val objectKey: String, val storageId: String, val versionId: String, val attemptId: String,
@@ -28,6 +31,15 @@ class PayloadVersionCollection internal constructor(
     internal val storageId = storage.storageId.also {
         require(it.isNotBlank() && it.length <= 1024 && '\u0000' !in it)
         require(multipartStore == null || multipartStore == it)
+    }
+
+    // A provider or verifier may return normally after cancellation. Do not start another
+    // request or publish a late result; the next worker must recover the original attempt.
+    internal suspend fun confirmAbsence(attempt: PayloadVersionDeleteAttempt): Boolean {
+        currentCoroutineContext().ensureActive()
+        val absent = storage.proveAbsent(attempt)
+        currentCoroutineContext().ensureActive()
+        return absent
     }
 
     suspend fun collect(objectKey: String): Boolean = catalog.collectRecoverableVersion(objectKey, multipartStore, this)

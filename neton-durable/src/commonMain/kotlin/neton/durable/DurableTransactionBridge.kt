@@ -39,6 +39,13 @@ internal suspend fun DbContext.outboxLifetime(): suspend () -> Unit {
     return { check(transactionIdentity() === identity) { "Outbox enlistment has expired" } }
 }
 
+// The writer row stays locked until commit. Its tuple location is meaningful only
+// inside that transaction: even our own deferred triggers must not replace it.
+internal suspend fun DbContext.verifyLockedOutboxWriter(tuple: String) {
+    if (fetchAll("SELECT 1 FROM nd_outbox_writer WHERE singleton AND ctid::text=:tuple",
+            mapOf("tuple" to tuple)).size != 1) throw OutboxWriterUnavailable()
+}
+
 /** A local PostgreSQL writer gate. DbContext alone owns commit and rollback. */
 @OptIn(DbTransactionBridgeApi::class)
 internal class DurableTransactionBridge(private val db: DbContext, private val writer: OutboxWriter,
@@ -92,7 +99,10 @@ internal class DurableTransactionBridge(private val db: DbContext, private val w
     }
 
     /** Evidence may settle an existing delivery under the shared writer fence, including during drain. */
-    suspend fun <R> settleEvidence(block: suspend DbContext.() -> R): R = standalone(write = false, block)
+    suspend fun <R> settleEvidence(block: suspend DbContext.() -> R): R {
+        check(db.transactionIdentity() == null) { "Evidence requires its own transaction boundary" }
+        return open(write = false, block = block, verifyWriter = true)
+    }
 
     /** Only cutover maintenance may lock the exact binding even after writes have been disabled. */
     suspend fun <R> maintenance(read: Boolean, block: suspend DbContext.(Row) -> R): R {
@@ -188,10 +198,16 @@ internal class DurableTransactionBridge(private val db: DbContext, private val w
         }
     }
 
-    private suspend fun <R> open(write: Boolean, block: suspend DbContext.() -> R, rejectDrain: Boolean = write): R =
+    private suspend fun <R> open(write: Boolean, block: suspend DbContext.() -> R, rejectDrain: Boolean = write,
+        verifyWriter: Boolean = write || rejectDrain): R =
         enlisted(write) {
-            val shared = lockWriter(write, rejectDrain)
-            if (shared) checkNotNull(currentCoroutineContext()[Enlistment]).shared = true
+            val binding = lockWriter(write, rejectDrain)
+            val proof = checkNotNull(currentCoroutineContext()[Enlistment])
+            proof.shared = write && eventOnly && binding.boolean("shared_gate")
+            if (verifyWriter) {
+                val tuple = binding.string("writer_tuple")
+                proof.checks.add { db.verifyLockedOutboxWriter(tuple) }
+            }
             if (write) outboxContinuationAdmission { block() } else block()
         }
 
@@ -225,17 +241,18 @@ internal class DurableTransactionBridge(private val db: DbContext, private val w
     private suspend fun DbContext.transactionLimits(lockMillis: Int = 5_000) =
         limitDurableWaits(lockMillis = lockMillis, requireReadCommitted = true)
 
-    private suspend fun DbContext.lockWriter(write: Boolean, rejectDrain: Boolean = write): Boolean {
+    private suspend fun DbContext.lockWriter(write: Boolean, rejectDrain: Boolean = write): Row {
         transactionLimits()
         val binding = if (write && eventOnly) fetchAll(EVENT_GATE).singleOrNull() else fetchAll("""
-            SELECT resource_id, generation, writable, drain_deadline IS NOT NULL AS draining FROM nd_outbox_writer
+            SELECT resource_id, generation, writable, drain_deadline IS NOT NULL AS draining, ctid::text AS writer_tuple
+            FROM nd_outbox_writer
             WHERE singleton FOR ${if (write) "UPDATE" else "SHARE"}
         """.trimIndent()).singleOrNull()
         if (binding == null || !binding.boolean("writable") || (rejectDrain && binding.boolean("draining")) ||
             binding.string("resource_id") != writer.resourceId || binding.long("generation") != writer.generation) {
             throw OutboxWriterUnavailable()
         }
-        return write && eventOnly && binding.boolean("shared_gate")
+        return binding
     }
 
     private class Route(val authority: OutboxAuthorityRead, val scope: OutboxScope, val handle: EnlistedRoutedOutbox)
@@ -277,10 +294,10 @@ private const val EVENT_GATE = """
             WHERE k.attrelid=keys_table AND k.attname='operation_id' AND NOT k.attisdropped
         )
     ), parallel_writer AS MATERIALIZED (
-        SELECT resource_id,generation,writable,drain_deadline IS NOT NULL AS draining,true AS shared_gate
+        SELECT resource_id,generation,writable,drain_deadline IS NOT NULL AS draining,true AS shared_gate,ctid::text AS writer_tuple
         FROM nd_outbox_writer WHERE singleton AND (SELECT enabled FROM profile) FOR SHARE
     ), serial_writer AS MATERIALIZED (
-        SELECT resource_id,generation,writable,drain_deadline IS NOT NULL AS draining,false AS shared_gate
+        SELECT resource_id,generation,writable,drain_deadline IS NOT NULL AS draining,false AS shared_gate,ctid::text AS writer_tuple
         FROM nd_outbox_writer WHERE singleton AND NOT (SELECT enabled FROM profile) FOR UPDATE
     )
     SELECT * FROM parallel_writer UNION ALL SELECT * FROM serial_writer

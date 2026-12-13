@@ -1,6 +1,7 @@
 package neton.durable
 
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
@@ -8,6 +9,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import neton.core.annotations.InternalNetonApi
 import neton.core.config.getEnv
@@ -22,9 +24,12 @@ import neton.http.client.HttpClientResponse
 import neton.http.client.create
 import neton.storage.SourceConfig
 import neton.storage.StorageException
+import neton.storage.StorageObjectVersion
 import neton.storage.StorageOperatorFactory
+import neton.storage.StorageVersionAbsence
 import neton.storage.s3.S3CompletedPart
 import neton.storage.s3.S3MultipartStorage
+import neton.storage.s3.S3VersionedMultipartStorage
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -51,6 +56,13 @@ class PayloadMultipartMinioTest {
         val config = DatabaseConfig(DatabaseDriver.POSTGRESQL, uri)
         try {
             when (getEnv("NETON_MULTIPART_CRASH_PHASE")) {
+                "cancel-delete" -> {
+                    for (multipart in listOf(false, true)) {
+                        cancelDeleteWorker(config, storage as S3VersionedMultipartStorage, multipart)
+                    }
+                    println("NETON_PAYLOAD_CANCEL_DELETE_EXECUTED")
+                    return@runBlocking
+                }
                 "seed" -> seedBeforeCrash(config, storage)
                 "recover" -> {
                     recoverAfterCrash(config, storage, transport)
@@ -367,6 +379,108 @@ class PayloadMultipartMinioTest {
             assertEquals("ABORTING", db.row(uncertain).string("multipart_step"))
             assertFalse(db.row(uncertain).boolean("cleanup_final"))
         }
+
+    private suspend fun cancelDeleteWorker(config: DatabaseConfig, storage: S3VersionedMultipartStorage,
+        multipart: Boolean) {
+        val tenant = if (multipart) "cancel-multipart" else "cancel-direct"
+        val deleted = CompletableDeferred<PayloadVersionDeleteAttempt>()
+        val release = CompletableDeferred<Unit>()
+        val deletes = mutableListOf<PayloadVersionDeleteAttempt>()
+        val probes = mutableListOf<PayloadVersionDeleteAttempt>()
+        val collector = object : PayloadVersionCollectionStorage {
+            override val storageId = storage.multipartNamespace
+            override suspend fun deleteOnce(attempt: PayloadVersionDeleteAttempt) {
+                deletes.add(attempt)
+                storage.deleteVersion(attempt.objectKey, StorageObjectVersion(attempt.versionId))
+                // Model a provider returning its successful receipt despite a concurrent stop.
+                withContext(NonCancellable) {
+                    deleted.complete(attempt)
+                    release.await()
+                }
+            }
+            override suspend fun proveAbsent(attempt: PayloadVersionDeleteAttempt): Boolean {
+                probes.add(attempt)
+                return storage.probeVersionAbsence(attempt.objectKey, StorageObjectVersion(attempt.versionId)) ==
+                    StorageVersionAbsence.CONFIRMED_ABSENT
+            }
+        }
+        var drained = false
+        val verifier = PayloadDeleteQuiescenceVerifier { drained && it == deleted.await() }
+        val attempt = SqlxDatabase.withIsolatedContext(config) { db ->
+            var finished: PayloadUpload? = null
+            val catalog = PayloadCatalog.closedExternalDrain(db, tenant, PayloadUploadClosureVerifier { scope, upload ->
+                scope == tenant && upload == finished
+            })
+            val broker = catalog.versionedMultipart(storage, collector, verifier)
+            val direct = catalog.recoverableVersionCollection(collector, verifier)
+            val upload = if (multipart) {
+                val session = broker.begin(OWNER, 60_000, 60_000)
+                val part = assertNotNull(broker.putPart(OWNER, session, 1, BYTES))
+                assertTrue(broker.complete(OWNER, session, listOf(part)))
+                assertTrue(broker.stage(OWNER, session, HELLO_DIGEST))
+                session
+            } else {
+                val session = catalog.beginExternal(OWNER, 60_000, 60_000)
+                assertTrue(catalog.claimExternalUpload(OWNER, session))
+                val version = storage.writeVersioned(session.key, BYTES)
+                finished = session
+                assertTrue(catalog.closeExternalUpload(OWNER, session))
+                assertTrue(catalog.stageExternalVersion(OWNER, session, version.id) { key, id ->
+                    assertTrue(storage.readVersion(key, StorageObjectVersion(id), BYTES.size).contentEquals(BYTES))
+                    HELLO_DIGEST
+                })
+                session
+            }
+            db.expire(upload)
+            coroutineScope {
+                val worker = launch {
+                    if (multipart) broker.runCleanup(limit = 1, pollMillis = 100, retryMillis = 500)
+                    else direct.cleanupBatch(1, 500)
+                }
+                try {
+                    val original = withTimeout(10_000) { deleted.await() }
+                    assertEquals(upload.key, original.objectKey)
+                    worker.cancel()
+                    release.complete(Unit)
+                    withTimeout(5_000) { worker.join() }
+                    assertTrue(worker.isCancelled)
+                    assertTrue(probes.isEmpty(), "Cancelled worker started a version probe")
+                    original
+                } finally {
+                    release.complete(Unit)
+                    worker.cancelAndJoin()
+                }
+            }
+        }
+        SqlxDatabase.withIsolatedContext(config) { db ->
+            val catalog = PayloadCatalog.closedExternalDrain(db, tenant)
+            val broker = catalog.versionedMultipart(storage, collector, verifier)
+            val direct = catalog.recoverableVersionCollection(collector, verifier)
+            suspend fun recover() = if (multipart) broker.recoverCollection(attempt.objectKey) else direct.recover(attempt.objectKey)
+            suspend fun evidence(settled: Boolean) {
+                val row = db.fetchAll("""
+                    SELECT state,cleanup_final,attempt_id::text AS attempt,version_id,settled_at IS NOT NULL AS settled
+                    FROM nd_payload JOIN nd_payload_version_delete USING (tenant,object_key)
+                    WHERE tenant=:tenant AND object_key=CAST(:key AS uuid)
+                """.trimIndent(), mapOf("tenant" to tenant, "key" to attempt.objectKey)).single()
+                assertEquals(attempt.attemptId, row.string("attempt"))
+                assertEquals(attempt.versionId, row.string("version_id"))
+                assertEquals(if (settled) "DELETED" else "RETIRING", row.string("state"))
+                assertEquals(settled, row.boolean("cleanup_final"))
+                assertEquals(settled, row.boolean("settled"))
+            }
+            evidence(false)
+            assertFalse(recover())
+            assertTrue(probes.isEmpty())
+            evidence(false)
+            drained = true
+            assertTrue(recover())
+            assertTrue(recover())
+            evidence(true)
+            assertEquals(listOf(attempt), deletes)
+            assertEquals(listOf(attempt), probes)
+        }
+    }
 
     private suspend fun DbContext.crashUpload(owner: String): PayloadUpload = fetchAll("""
         SELECT object_key::text AS key,upload_token::text AS token FROM nd_payload

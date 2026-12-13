@@ -1,5 +1,7 @@
 package neton.saga
 
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import neton.core.annotations.InternalNetonApi
 import neton.database.api.DbContext
 import neton.durable.withDurableStorageBoundary
@@ -11,13 +13,15 @@ internal class SerialSagaCapacityDb(private val db: DbContext, private val capac
     val poolKey get() = capacity?.poolKey
 
     suspend fun <R> evidenceTransaction(block: suspend DbContext.() -> R): R =
-        withDurableStorageBoundary { db.transaction(block) }
+        withDurableStorageBoundary { db.transaction { block().also { currentCoroutineContext().ensureActive() } } }
 
     override suspend fun <R> transaction(block: suspend DbContext.() -> R): R = withDurableStorageBoundary {
         db.transaction {
             val owner = this
-            if (capacity == null) block(owner)
+            val result = if (capacity == null) block(owner)
             else capacity.withGate(owner) { block(CapacityTransaction(owner, this)) }
+            currentCoroutineContext().ensureActive()
+            result
         }
     }
 }

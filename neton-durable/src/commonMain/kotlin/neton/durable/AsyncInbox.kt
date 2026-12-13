@@ -1,6 +1,7 @@
 package neton.durable
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -119,12 +120,13 @@ class AsyncInbox private constructor(private val db: DbContext, private val scop
                     else processNextDeciding(rejectionLeaseMillis, effect)
                 backoff = pollMillis
                 if (!processed) delay(pollMillis)
-            } catch (cancelled: CancellationException) {
-                throw cancelled
             } catch (_: InboxUnavailable) {
                 delay(250)
                 backoff = pollMillis
             } catch (failure: Exception) {
+                // A nested handler/sink timeout rolled back one attempt, not the worker.
+                currentCoroutineContext().ensureActive()
+                if (failure is CancellationException && failure !is TimeoutCancellationException) throw failure
                 reportWorkerFailure(if (failure is DurableStoragePaused) onStoragePaused else onWorkerFailure)
                 delay(backoff)
                 backoff = (backoff * 2).coerceAtMost(5_000L)
@@ -274,6 +276,12 @@ class AsyncInbox private constructor(private val db: DbContext, private val scop
         """.trimIndent(), mapOf("rid" to input.string("rid"))).size != 1) throw ResultOutboxUnavailable()
     }
 
+    private suspend fun DbContext.publishTerminal(receipt: AsyncInboxReceipt) {
+        publishInboxTerminal(scope, receipt, checkNotNull(terminalSink))
+        // A sink may consume shutdown while unwinding after the RESULT insert.
+        currentCoroutineContext().ensureActive()
+    }
+
     /** The row lock is the claim. Only bounded local transactional effects are allowed; do not perform network I/O here. */
     suspend fun processNext(effect: suspend DbContext.(DeliveryIdentity, String) -> String): Boolean {
         return db.inboxTransaction(scope, InboxProfile.ASYNC) {
@@ -289,8 +297,8 @@ class AsyncInbox private constructor(private val db: DbContext, private val scop
             requireInline(result)
             val receiptId = row.string("rid")
             // Do not extend the terminal index-update window in which alias inserts may wait.
-            if (terminalSink != null) publishInboxTerminal(scope,
-                AsyncInboxReceipt(identity, receiptId, AsyncInboxState.SUCCEEDED, result), terminalSink)
+            if (terminalSink != null) publishTerminal(
+                AsyncInboxReceipt(identity, receiptId, AsyncInboxState.SUCCEEDED, result))
             check(execute("UPDATE nd_async_inbox SET result=:result,owner_token=NULL,owner_until=NULL WHERE receipt_id=CAST(:rid AS uuid) AND result IS NULL",
                 mapOf("result" to result, "rid" to receiptId)) == 1L)
             verifyTerminal(row, result, null)
@@ -365,8 +373,8 @@ class AsyncInbox private constructor(private val db: DbContext, private val scop
                 }
                 currentCoroutineContext().ensureActive()
                 requireInline(result)
-                if (terminalSink != null) publishInboxTerminal(scope,
-                    AsyncInboxReceipt(identity, claim.string("rid"), AsyncInboxState.SUCCEEDED, result), terminalSink)
+                if (terminalSink != null) publishTerminal(
+                    AsyncInboxReceipt(identity, claim.string("rid"), AsyncInboxState.SUCCEEDED, result))
                 val updated = execute("""
                     UPDATE nd_async_inbox SET result=:result,owner_token=NULL,owner_until=NULL
                     WHERE $live AND extract(epoch FROM owner_until)=CAST(:locked AS numeric)
@@ -384,8 +392,8 @@ class AsyncInbox private constructor(private val db: DbContext, private val scop
                 if (terminalSink != null) {
                     val row = fetchAll("SELECT message_id,invocation_id,digest FROM nd_async_inbox WHERE $live", key)
                         .singleOrNull() ?: return@inboxTransaction false
-                    publishInboxTerminal(scope,
-                        AsyncInboxReceipt(identity(row), claim.string("rid"), AsyncInboxState.FAILED, null, failed.rejection.code), terminalSink)
+                    publishTerminal(
+                        AsyncInboxReceipt(identity(row), claim.string("rid"), AsyncInboxState.FAILED, null, failed.rejection.code))
                 }
                 val updated = execute("""
                     UPDATE nd_async_inbox SET rejection=:code,owner_token=NULL,owner_until=NULL

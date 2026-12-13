@@ -715,7 +715,9 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
                 UPDATE nd_result_target SET query_dispatch=jsonb_set(query_dispatch,'{leaseUntil}',
                     to_jsonb(floor(extract(epoch FROM clock_timestamp())*1000)::bigint+3000));
             """)
-            corrupt = settle_wait in ("changed-receipt", "changed-trace")
+            corrupt = settle_wait in ("changed-receipt", "changed-trace", "changed-writer")
+            writer_sql = "SELECT to_jsonb(w) FROM nd_outbox_writer w FOR SHARE;"
+            original_writer = src(writer_sql)
             if settle_wait == "in-flight":
                 src("""
                     UPDATE nd_result_target SET command_trace_id=repeat('c',32);
@@ -737,7 +739,9 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
                     CREATE FUNCTION change_query_ack() RETURNS trigger LANGUAGE plpgsql AS $$
                     BEGIN
                         PERFORM nextval('query_ack_witness');
-                        IF TG_ARGV[0]='changed-trace' THEN
+                        IF TG_ARGV[0]='changed-writer' THEN
+                            UPDATE nd_outbox_writer SET generation=generation+1;
+                        ELSIF TG_ARGV[0]='changed-trace' THEN
                             NEW.command_trace_id := NULL;
                             NEW.command_parent_span_id := NULL;
                         ELSE
@@ -753,13 +757,17 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
                     CREATE FUNCTION change_query_poll() RETURNS trigger LANGUAGE plpgsql AS $$
                     BEGIN
                         PERFORM nextval('query_poll_witness');
-                        NEW.query_dispatch := jsonb_set(NEW.query_dispatch,'{attempts}','99'::jsonb);
+                        IF TG_ARGV[0]='changed-writer' THEN
+                            UPDATE nd_outbox_writer SET drain_deadline=clock_timestamp();
+                        ELSE
+                            NEW.query_dispatch := jsonb_set(NEW.query_dispatch,'{attempts}','99'::jsonb);
+                        END IF;
                         RETURN NEW;
                     END $$;
                     CREATE TRIGGER change_query_poll BEFORE UPDATE ON nd_result_target
                         FOR EACH ROW WHEN (OLD.query_dispatch->>'state'='HANDED_OFF'
                             AND OLD.query_dispatch->>'token' IS NOT NULL AND NEW.query_dispatch->>'token' IS NULL)
-                        EXECUTE FUNCTION change_query_poll();
+                        EXECUTE FUNCTION change_query_poll(:'fault');
                 """, fault=settle_wait)
                 snapshot = "SELECT query_dispatch,command_trace_id,command_parent_span_id FROM nd_result_target FOR UPDATE;"
                 original = src(snapshot)
@@ -767,6 +775,7 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
                 wait_for(lambda: src("SELECT is_called FROM query_ack_witness;"),
                          lambda called: called == "t", "first handoff reached the receipt trigger")
                 expect(src(snapshot), original)
+                expect(src(writer_sql), original_writer)
                 expect(lookups, [])
             elif settle_wait in ("after-update", "deferred"):
                 src("""
@@ -814,6 +823,7 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
                            query_dispatch->>'token' IS NOT NULL,command_trace_id
                     FROM nd_result_target FOR UPDATE;
                 """), f"{receipts[0]}|2|t|{trace_id}")
+                expect(src(writer_sql), original_writer)
                 stop(sender)
                 expect(src("SELECT count(*) FROM nd_remote_result;"), "0")
                 src("""
@@ -1038,6 +1048,7 @@ if __name__ == "__main__":
     verify_dispatch(executable, settle_wait="deferred")
     verify_dispatch(executable, settle_wait="changed-receipt")
     verify_dispatch(executable, settle_wait="changed-trace")
+    verify_dispatch(executable, settle_wait="changed-writer")
     verify_dispatch(executable, settle_wait="in-flight")
     verify_dispatch(executable, accept_cutoff=True)
     verify_dispatch(executable, migrate=True, retention_cutoff=True)

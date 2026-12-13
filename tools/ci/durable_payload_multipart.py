@@ -10,7 +10,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from xml.etree import ElementTree
 
-from durable_dc03 import ROOT, database, stop
+from durable_dc03 import ROOT, database, expect, stop
 from durable_payload_external_closure import Minio
 
 
@@ -47,6 +47,30 @@ def crash_recovery(task, env, sql, minio):
     absent = minio.aws("list-parts", "--key", open_key, "--upload-id", open_id)
     assert absent.returncode and "NoSuchUpload" in absent.stderr, absent.stderr
     print("MinIO independently confirmed the recovered upload ID no longer exists", flush=True)
+
+    # Keep the legacy crash fixture unversioned until all its assertions have completed.
+    with database("payload") as (cancel_uri, catalog):
+        migrations = ROOT / "neton-durable/sql/postgresql"
+        for number in (5, 14, 16, 20, 27, 31, 38, 40, 41, 42, 43, 52, 58, 60, 61):
+            migration, = migrations.glob(f"V{number:03d}__*.sql")
+            catalog(migration.read_text())
+        minio.aws("put-bucket-versioning", "--versioning-configuration", "Status=Enabled", check=True)
+        result = subprocess.run(command, cwd=ROOT, check=True, timeout=60, stdout=subprocess.PIPE, text=True,
+                                env=dict(env, NETON_MULTIPART_TEST_URI=cancel_uri,
+                                         NETON_MULTIPART_CRASH_PHASE="cancel-delete"))
+        print(result.stdout, end="")
+        assert "NETON_PAYLOAD_CANCEL_DELETE_EXECUTED" in result.stdout
+        receipts = catalog("""
+            SELECT tenant,object_key,version_id FROM nd_payload JOIN nd_payload_version_delete USING (tenant,object_key)
+            WHERE state='DELETED' AND cleanup_final AND settled_at IS NOT NULL ORDER BY tenant;
+        """).splitlines()
+        expect([row.split("|")[0] for row in receipts], ["cancel-direct", "cancel-multipart"])
+        expect(catalog("SELECT count(*) FROM nd_payload_external_probe;"), "0")
+        for row in receipts:
+            _, key, version = row.split("|")
+            missing = minio.aws("head-object", "--key", key, "--version-id", version)
+            assert missing.returncode and "(404)" in missing.stderr, missing.stderr
+        print("DC-05/DC-33/DC-38 cancelled DELETE PASS: both workers stopped before GET; exact recovery without retry")
 
 
 def run(task, gradle_args):

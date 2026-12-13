@@ -157,21 +157,22 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
         durableStorageBoundary {
             db.transaction {
                 limitDurableWaits(lockMillis = 2_000, statementMillis = leaseMillis.coerceAtMost(8_000).toInt())
-                block()
+                block().also { currentCoroutineContext().ensureActive() }
             }
         }
 
-    private suspend fun DbContext.authoritative(claim: Boolean): Int? {
+    private suspend fun DbContext.authoritative(claim: Boolean): Row? {
         return fetchAll("""
-            SELECT dispatch_limit FROM nd_outbox_writer WHERE singleton AND writable AND resource_id=:resource
+            SELECT dispatch_limit,ctid::text AS writer_tuple FROM nd_outbox_writer WHERE singleton AND writable AND resource_id=:resource
               AND generation=:generation ${if (claim) "AND drain_deadline IS NULL" else ""}
               FOR ${if (claim) "UPDATE SKIP LOCKED" else "SHARE"}
-        """.trimIndent(), binding).singleOrNull()?.int("dispatch_limit")
+        """.trimIndent(), binding).singleOrNull()
     }
 
     private suspend fun claim(): Claim? = dispatchTransaction {
         // The shared writer binding serializes only short claim transactions, so the cap is cross-process.
-        val limit = authoritative(claim = true) ?: return@dispatchTransaction null
+        val admission = authoritative(claim = true) ?: return@dispatchTransaction null
+        val limit = admission.int("dispatch_limit")
         currentCoroutineContext().ensureActive()
         val limits = mapOf("attempts" to maxAttempts, "lease" to leaseMillis)
         execute("""
@@ -190,7 +191,10 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
             SELECT count(*) AS n FROM nd_outbox WHERE delivery_state='LEASED'
               AND LEAST(lease_until,to_timestamp(accept_until))>clock_timestamp()
         """.trimIndent())
-            .single().long("n") >= limit) return@dispatchTransaction null
+            .single().long("n") >= limit) {
+            verifyAdmission(admission)
+            return@dispatchTransaction null
+        }
         val row = fetchAll("""
             WITH dispatcher AS MATERIALIZED (SELECT set_config('neton.outbox_fanout_dispatch','1',true)), due AS (
                 SELECT o.message_id,$nextFingerprint AS expected,o.next_attempt_at,gen_random_uuid() AS token,
@@ -211,14 +215,19 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
               due.granted::text AS granted,due.next_attempt_at::text AS scheduled,
               o.delivery_trace_id,o.delivery_parent_span_id,due.expected AS fingerprint,
               ($claimFingerprint=due.expected) AS intact
-        """.trimIndent(), limits).singleOrNull() ?: return@dispatchTransaction null
+        """.trimIndent(), limits).singleOrNull()
+        if (row == null) {
+            // Even a suppressed UPDATE can run triggers that replace the writer.
+            verifyAdmission(admission)
+            return@dispatchTransaction null
+        }
         check(row.boolean("intact")) { "EVENT claim changed the selected delivery" }
         val event = row.unsignedEvent()
         val key = mapOf("message" to event.identity.messageId, "token" to row.string("lease_token"),
             "granted" to row.string("granted"), "scheduled" to row.string("scheduled"),
             "fingerprint" to row.string("fingerprint"))
         // Include deferred triggers in the wire digest check before commit.
-        execute("SET CONSTRAINTS ALL IMMEDIATE")
+        verifyAdmission(admission)
         val digest = fetchAll("""
             SELECT encode(sha256(convert_to(:input,'UTF8')),'hex') AS digest FROM nd_outbox o
             WHERE $ownedClaim AND o.lease_until=CAST(CAST(:granted AS text) AS timestamptz)
@@ -227,8 +236,13 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
         Claim(event.copy(identity = event.identity.copy(requestDigest = digest)), row.int("attempts"), trace, key)
     }
 
+    private suspend fun DbContext.verifyAdmission(admission: Row) {
+        execute("SET CONSTRAINTS ALL IMMEDIATE")
+        verifyLockedOutboxWriter(admission.string("writer_tuple"))
+    }
+
     private suspend fun renew(key: Map<String, String>): Map<String, String>? = dispatchTransaction {
-        if (authoritative(claim = false) == null) return@dispatchTransaction null
+        val admission = authoritative(claim = false) ?: return@dispatchTransaction null
         val row = fetchAll("""
             SELECT w.drain_deadline IS NOT NULL AS draining,
                 LEAST(to_timestamp(o.accept_until),
@@ -241,13 +255,14 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
         val proposed = row.string("proposed")
         if (row.boolean("draining") || proposed == key.getValue("granted")) return@dispatchTransaction key
         currentCoroutineContext().ensureActive()
-        if (execute("""
+        val updated = execute("""
             UPDATE nd_outbox o SET lease_until=CAST(CAST(:proposed AS text) AS timestamptz)
             WHERE $ownedClaim AND o.lease_until=CAST(CAST(:granted AS text) AS timestamptz)
               AND o.lease_until>clock_timestamp() AND o.lease_until<CAST(CAST(:proposed AS text) AS timestamptz)
-        """.trimIndent(), key + ("proposed" to proposed)) != 1L) return@dispatchTransaction null
+        """.trimIndent(), key + ("proposed" to proposed))
+        verifyAdmission(admission)
+        if (updated != 1L) return@dispatchTransaction null
         val renewed = key + ("granted" to proposed)
-        execute("SET CONSTRAINTS ALL IMMEDIATE")
         // A trigger may have blocked past the old grant, or rewritten the new one.
         check(fetchAll("""
             SELECT 1 FROM nd_outbox o WHERE $ownedClaim AND o.lease_until=CAST(CAST(:granted AS text) AS timestamptz)
@@ -287,7 +302,7 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
 
     private suspend fun settle(key: Map<String, String>, receiptId: String?, jitter: Long) {
         dispatchTransaction {
-            if (authoritative(claim = false) == null) return@dispatchTransaction
+            val admission = authoritative(claim = false) ?: return@dispatchTransaction
             val cutoff = fetchAll("""
                 SELECT LEAST(o.lease_until,to_timestamp(o.accept_until),w.drain_deadline)::text AS cutoff
                 FROM nd_outbox o CROSS JOIN nd_outbox_writer w
@@ -313,9 +328,10 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
                 RETURNING schedule.due::text AS scheduled
             """.trimIndent(), mapOf("message" to key.getValue("message"), "token" to key.getValue("token"),
                 "receipt" to receiptId, "attempts" to maxAttempts, "delay" to jitter))
-                .singleOrNull()?.string("scheduled") ?: return@dispatchTransaction
+                .singleOrNull()?.string("scheduled")
             // The update clears the lease. Recheck its original deadline after any trigger waits.
-            execute("SET CONSTRAINTS ALL IMMEDIATE")
+            verifyAdmission(admission)
+            if (scheduled == null) return@dispatchTransaction
             check(fetchAll("""
                 SELECT 1 FROM nd_outbox o WHERE message_id=CAST(:message AS uuid)
                   AND lease_token IS NULL AND lease_until IS NULL

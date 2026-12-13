@@ -590,6 +590,9 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
         """.trimIndent(), pending.args + ("lease" to lease)) == 1L)
         val claimed = pending.copy(attempt = pending.attempt + 1, leaseUntil = lease, due = lease)
         verifyDelivery(saga, claimed, permit)
+        check(serialSagaWriterAuthorized(scope, writerEpoch, runtime = writeDb)) {
+            "Serial Saga writer changed before commit"
+        }
         return Work.Call(saga, claimed, permit)
     }
 
@@ -609,6 +612,7 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
         """
         val args = scopeArgs + saga.args + expected.args + (permit?.binding
             ?: if (serialCapacityGate != null) mapOf("pool" to writeDb.poolKey) else emptyMap())
+        execute("SET CONSTRAINTS ALL IMMEDIATE")
         val stored = fetchAll("""
             SELECT c.*,i.*,to_jsonb(i)->>'drain_result_json' AS drain_result
             FROM ($checkpointSql WHERE $SCOPE AND s.saga_id=CAST(:id AS uuid)) c

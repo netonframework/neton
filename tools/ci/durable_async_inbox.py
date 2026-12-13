@@ -633,6 +633,18 @@ def native(binary):
         sql("""
             INSERT INTO nd_async_result_pool VALUES ('bridge',257);
             INSERT INTO nd_async_result_pool_member VALUES ('bridge-reserve','local','sender','receiver','bridge');
+            INSERT INTO nd_async_result_pool VALUES ('stop',1);
+            INSERT INTO nd_async_result_pool_member VALUES ('bridge-stop','local','sender','receiver','stop');
+            -- Sequence advances survive rollback. Only the replacement may attempt the terminal UPDATE.
+            CREATE SEQUENCE stop_terminal_attempt;
+            CREATE FUNCTION witness_stop_terminal() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                PERFORM nextval('stop_terminal_attempt');
+                RETURN NEW;
+            END $$;
+            CREATE TRIGGER witness_stop_terminal BEFORE UPDATE OF result,rejection ON nd_async_inbox
+                FOR EACH ROW WHEN (NEW.namespace='bridge-stop' AND (NEW.result IS NOT NULL OR NEW.rejection IS NOT NULL))
+                EXECUTE FUNCTION witness_stop_terminal();
             CREATE SEQUENCE bridge_witness;
             CREATE FUNCTION bridge_late_write() RETURNS trigger LANGUAGE plpgsql AS $$
             DECLARE mode text := current_setting('fixture.reservation');
@@ -664,8 +676,10 @@ def native(binary):
         print(bridge.stdout, end="")
         bridge.check_returncode()
         expect("NETON_INBOX_RESERVATION_EXIT_EXECUTED" in bridge.stdout.splitlines(), True)
-        expect([line for line in bridge.stdout.splitlines() if line.startswith("[  PASSED  ]")]
-               in (["[  PASSED  ] 1 test."], ["[  PASSED  ] 1 tests."]), True)
+        expect("NETON_INBOX_RESULT_STOP_RECOVERY_EXECUTED" in bridge.stdout.splitlines(), True)
+        expect([line for line in bridge.stdout.splitlines() if line.startswith("[  PASSED  ]")],
+               ["[  PASSED  ] 2 tests."])
+        expect(sql("SELECT last_value,is_called FROM stop_terminal_attempt;"), "1|t")
 
 
 if __name__ == "__main__":

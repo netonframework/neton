@@ -1430,14 +1430,15 @@ class PayloadCatalog private constructor(
     private suspend fun collectScoped(objectKey: String, store: String?, versioned: Boolean,
         recovery: PayloadVersionCollection? = null,
         delete: suspend (String, String?) -> Unit): Boolean {
+        currentCoroutineContext().ensureActive()
         outsideTransaction()
         val proof = claimCollection(objectKey, store, versioned, recovery?.storageId) ?: return false
         if (proof.phase == "FINAL") return true
         currentCoroutineContext().ensureActive()
         proof.attempt?.let {
-            val storage = checkNotNull(recovery).storage
-            storage.deleteOnce(it)
-            if (!storage.proveAbsent(it)) return false
+            val collection = checkNotNull(recovery)
+            collection.storage.deleteOnce(it)
+            if (!collection.confirmAbsence(it)) return false
             return settleExactDelete(it, store)
         }
         delete(objectKey, proof.version)
@@ -1564,6 +1565,7 @@ class PayloadCatalog private constructor(
     }
 
     internal suspend fun recoverExactDelete(objectKey: String, store: String?, collection: PayloadVersionCollection): Boolean {
+        currentCoroutineContext().ensureActive()
         outsideTransaction()
         val scope = if (store == null) unboundUpload else "multipart_store=:storage"
         val args = key(objectKey) + ("storage" to collection.storageId)
@@ -1576,7 +1578,10 @@ class PayloadCatalog private constructor(
         if (attempt.boolean("settled")) return db.exactDeleteSettled(objectKey, identity.storageId, store,
             identity.versionId, identity.attemptId)
         return externalProbe("VERSION_DELETE_PROOF", key(objectKey), "$predicate AND state='RETIRING' AND NOT cleanup_final") {
-            if (!collection.quiescence.verify(identity) || !collection.storage.proveAbsent(identity)) return@externalProbe false
+            currentCoroutineContext().ensureActive()
+            val drained = collection.quiescence.verify(identity)
+            currentCoroutineContext().ensureActive()
+            if (!drained || !collection.confirmAbsence(identity)) return@externalProbe false
             settleExactDelete(identity, store, it)
         } == true
     }
