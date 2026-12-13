@@ -135,7 +135,8 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
         SerialSagaRuntime(db, scope, definitions, epoch, capacity)
     }
     val archive = client?.let { SerialSagaArchive(db, scope, 60_000, epoch) }
-    val migration = endpoint?.let { SerialSagaMigration(db, it, capacity) }
+    val businessTables = if (getEnv("DC03_TRACE_SERIAL_BUSINESS") == "1") listOf("fixture_start_effect") else emptyList()
+    val migration = endpoint?.let { SerialSagaMigration(db, it, capacity, businessTables) }
     val controlOrigin = getEnv("DC03_TRACE_MIGRATION_PEER")
 
     suspend fun controlRead(operation: String, body: String): String? = try {

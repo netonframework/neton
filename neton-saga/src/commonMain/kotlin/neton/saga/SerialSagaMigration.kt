@@ -31,8 +31,10 @@ data class SerialSagaMigrationPlan(
     val dependencies: List<MigrationGroupMember> = emptyList(),
     val timerDependencies: List<TimerMove> = emptyList(),
     @EncodeDefault(EncodeDefault.Mode.NEVER) val dependencyGroup: String? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER) val businessTables: List<String> = emptyList(),
 ) {
     init {
+        validateBusinessTables(businessTables)
         require(serialKey(migrationId) && source.resource != target.resource && source.epoch < target.epoch)
         require(legacyCommandScopes.size <= 64 && legacyCommandScopes.all(::serialKey) &&
             legacyCommandScopes == legacyCommandScopes.distinct().sorted())
@@ -90,9 +92,18 @@ data class SerialSagaActivation(
  * the target, and authenticated late evidence can be routed to the target using the original ref.
  */
 class SerialSagaMigration(private val db: DbContext, private val endpoint: SerialSagaMigrationEndpoint,
-    private val capacity: SerialSagaCapacity?) {
+    private val capacity: SerialSagaCapacity?, businessTables: List<String>) {
+    constructor(db: DbContext, endpoint: SerialSagaMigrationEndpoint, capacity: SerialSagaCapacity?) :
+        this(db, endpoint, capacity, emptyList())
     constructor(db: DbContext, endpoint: SerialSagaMigrationEndpoint) : this(db, endpoint, null)
 
+    // Only local configuration supplies identifiers. Each public table has one immutable
+    // row per start, inserted through the same prepared transaction as enqueueStart.
+    private val registered = businessTables.toList().also(::validateBusinessTables)
+    private val businessParts = registered.map { name ->
+        val table = "public.\"$name\""
+        Part("business_$name", table, "SELECT e.* FROM $table e JOIN ($starts) b USING(saga_id)", "r.saga_id")
+    }
     private val writeDb = if (capacity == null) db else SerialSagaCapacityDb(db, capacity)
     init { require(db.dialect is PostgresDialect) }
 
@@ -104,7 +115,8 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
     suspend fun prepareNextSource(plan: SerialSagaMigrationPlan, previous: SerialSagaActivation): Boolean {
         boundary(plan.source)
         val prior = previous.plan
-        if (prior.target != endpoint || prior.scope != plan.scope || prior.capacityPool != plan.capacityPool ||
+        if (prior.businessTables != registered || plan.businessTables != registered ||
+            prior.target != endpoint || prior.scope != plan.scope || prior.capacityPool != plan.capacityPool ||
             prior.migrationId == plan.migrationId || !plan.legacyCommandScopes.containsAll(prior.legacyCommandScopes) ||
             (prior.dependencyGroup != null && prior.dependencyGroup == plan.dependencyGroup) ||
             previous.dependencyEvidence.size != prior.dependencies.size ||
@@ -122,7 +134,7 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
                 SELECT 1 FROM ns_serial_saga_cutover WHERE $SERIAL_SCOPE AND plan=:next
                   AND predecessor_activation=:previous AND phase IN ('SOURCE','DRAINING','RETIRED')
             """.trimIndent(), args).isNotEmpty()
-            if (readActivation(prior) != previous) return@maintenance false
+            if (readActivation(prior) != previous || !businessReady(plan)) return@maintenance false
             // Standalone deployments need neither optional dependency evidence column.
             val clearDependencies = if (previous.dependencyEvidence.isEmpty()) "" else ",dependency_evidence=NULL"
             val clearTimers = if (previous.timerDependencyEvidence.isEmpty()) "" else ",timer_dependency_evidence=NULL"
@@ -141,6 +153,7 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
 
     suspend fun freeze(plan: SerialSagaMigrationPlan,
         trustedReservation: suspend (SerialSagaMigrationPlan) -> SerialSagaReservation?): SerialSagaRetirement? {
+        if (plan.businessTables != registered) return null
         retirement(plan)?.let { return it }
         if (!readBoundary(plan.source) { phase(plan, "SOURCE") || phase(plan, "DRAINING") }) return retirement(plan)
         val reservation = withTimeoutOrNull(8_000) { trustedReservation(plan) } ?: return retirement(plan)
@@ -153,6 +166,7 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
                 WHERE $SERIAL_SCOPE AND phase='SOURCE'
             """.trimIndent(), plan.scope.serialArgs) == 1L)
             if (!phase(plan, "DRAINING") || hasLiveLease(plan) || !capacityReady(plan)) return@maintenance null
+            if (!businessReady(plan)) return@maintenance null
             registerLegacyScopes(plan)
             check(completeManagement(plan)) { "Serial Saga transfer is missing management audit or evidence bindings" }
             val snapshot = snapshot(plan, snapshotParts(plan, reservation.retentionEnabled))
@@ -196,6 +210,7 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
         trustedRetirement: suspend (SerialSagaMigrationPlan) -> SerialSagaRetirement?,
         trustedActivation: suspend (MigrationGroupMember) -> MigrationActivationReceipt?,
         trustedTimerActivation: suspend (TimerMove) -> TimerActivationReceipt?): SerialSagaActivation? {
+        if (plan.businessTables != registered) return null
         activation(plan)?.let { return it }
         val standby = reservation(plan) ?: return activation(plan)
         val dependencies = plan.dependencies.toList()
@@ -256,7 +271,7 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
                 """.trimIndent(), mapOf("snapshot" to proof.snapshot))
             }
             // Every imported row must be visible in the scoped re-export; no extras or silent merges.
-            check(capacityReady(plan) && !hasNonSerialStarts(plan) &&
+            check(businessReady(plan) && capacityReady(plan) && !hasNonSerialStarts(plan) &&
                 completeManagement(plan) && snapshot(plan, parts) == proof.snapshot) {
                 "Serial Saga transfer does not round-trip in the reserved scope"
             }
@@ -297,6 +312,7 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
 
     private suspend fun pin(plan: SerialSagaMigrationPlan, expected: SerialSagaMigrationEndpoint,
         initial: String, committed: String): Boolean {
+        if (plan.businessTables != registered) return false
         if (plan.dependencyGroup != null) {
             boundary(expected)
             if (!matchesDependencyGroup(plan, plan.dependencies)) return false
@@ -308,6 +324,7 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
                     (initial == "SOURCE" && row.string("phase") == "DRAINING") ||
                     (row.string("phase") == initial && row.boolean("retention_enabled") == retentionInstalled()))
             if (initial == "STANDBY" && !emptyTarget(plan)) return@maintenance false
+            if (!businessReady(plan)) return@maintenance false
             if (serialSagaPoolMatches(plan.scope, plan.capacityPool, bind = true) != true) return@maintenance false
             execute("""
                 INSERT INTO ns_serial_saga_cutover(namespace,tenant,caller_scope,plan,writer_epoch,phase,retention_enabled)
@@ -322,7 +339,9 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
         if (row.string("plan") != canonical(plan) || row.long("writer_epoch") != endpoint.epoch ||
             row.string("phase") != "STANDBY") return null
         val enabled = row.boolean("retention_enabled")
-        return SerialSagaReservation(plan, enabled).takeIf { enabled == retentionInstalled() }
+        return SerialSagaReservation(plan, enabled).takeIf {
+            enabled == retentionInstalled() && plan.businessTables == registered && businessReady(plan)
+        }
     }
 
     private suspend fun DbContext.pinnedRetention(plan: SerialSagaMigrationPlan): Boolean? =
@@ -381,6 +400,24 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
             requireSerialSagaLiveRestoreBoundary()
             read()
         }
+    }
+
+    private suspend fun DbContext.businessReady(plan: SerialSagaMigrationPlan): Boolean {
+        for (part in businessParts) {
+            val valid = fetchAll("""
+                SELECT 1 FROM pg_attribute a
+                JOIN pg_constraint p ON p.conrelid=a.attrelid AND p.contype='p' AND p.conkey=ARRAY[a.attnum]
+                JOIN pg_constraint f ON f.conrelid=a.attrelid AND f.contype='f' AND f.conkey=p.conkey
+                JOIN pg_attribute b ON b.attrelid=f.confrelid AND f.confkey=ARRAY[b.attnum]
+                WHERE a.attrelid=to_regclass(:relation) AND a.attname='saga_id'
+                  AND b.attrelid='ns_saga_start'::regclass AND b.attname='saga_id' AND f.convalidated
+            """.trimIndent(), mapOf("relation" to part.table))
+            if (valid.isEmpty() || hasRows("""
+                SELECT 1 FROM ($starts) s WHERE NOT EXISTS
+                    (SELECT 1 FROM ${part.table} e WHERE e.saga_id=s.saga_id)
+            """.trimIndent(), plan)) return false
+        }
+        return true
     }
 
     private suspend fun DbContext.emptyTarget(plan: SerialSagaMigrationPlan): Boolean {
@@ -471,7 +508,7 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
     private fun canonical(plan: SerialSagaMigrationPlan) = Json.encodeToString(plan)
 
     private fun snapshotParts(plan: SerialSagaMigrationPlan, retentionEnabled: Boolean) =
-        parts + listOfNotNull(retention.takeIf { retentionEnabled }, pending.takeIf { plan.capacityPool != null })
+        parts + businessParts + listOfNotNull(retention.takeIf { retentionEnabled }, pending.takeIf { plan.capacityPool != null })
 
     private companion object {
         const val MAX_ROWS = 4096
@@ -506,6 +543,14 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
             JOIN ($starts) b USING(saga_id)
         """.trimIndent(), "r.invocation_id COLLATE \"C\",r.scope COLLATE \"C\"")
     }
+}
+
+private fun validateBusinessTables(names: List<String>) {
+    require(names.size <= 8 && names == names.distinct().sorted())
+    require(names.all { name ->
+        name.matches(Regex("[a-z][a-z0-9_]{0,62}")) &&
+            !name.startsWith("ns_") && !name.startsWith("nd_") && !name.startsWith("pg_")
+    })
 }
 
 private data class Part(val key: String, val table: String, val rows: String, val order: String,

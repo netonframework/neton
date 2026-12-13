@@ -116,7 +116,9 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
         capacity_expiry=False, result_race=None, backup=False, interruption=None, dependencies=(), timer_dependency=None,
         late_drain=None, version_rollout=False, compensation_query_reserve=False, dependency_group=None,
         first_dependency_status=409, settlement_lock=None, sustained=False, pool_race=False, nested_trace=False,
-        terminal_wait=False, next_hop=False, prepare_successor=None, worker_fencing=False, enlisted_start=False):
+        terminal_wait=False, next_hop=False, prepare_successor=None, worker_fencing=False, enlisted_start=False,
+        business_start=False):
+    assert not business_start or (migrate and (dependencies or next_hop))
     assert not terminal_wait or migrate
     assert not next_hop or migrate
     assert not settlement_lock or (migrate and settlement_lock in ("checkpoint", "intent", "live", "write", "lease"))
@@ -149,6 +151,13 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
         if migrate or manual:
             target_uri, target = stack.enter_context(database("coordinator"))
             install(target)
+            if business_start:
+                effect_schema = """CREATE TABLE fixture_start_effect(
+                        saga_id uuid PRIMARY KEY REFERENCES ns_saga_start(saga_id), amount integer NOT NULL DEFAULT 7);
+                    """
+                for store in (coordinator, target):
+                    store(effect_schema)
+                effects = "SELECT replace(saga_id::text,'-',''),amount FROM fixture_start_effect;"
             if next_hop:
                 integrity = (ROOT / "neton-durable/sql/postgresql/V077__management_decision_integrity.sql").read_text()
                 for store in (coordinator, target):
@@ -351,6 +360,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
         def boot(database_uri=uri, endpoint=source_endpoint, auto=False, versions=None, capacity_pool=None):
             proc, started_port = start(stack, binary, "coordinator", database_uri, token, operator=operator, trace={
                 "SERIAL_SAGA": "1", "STOCK": stock_url, "PAYMENT": payment_url,
+                **({"SERIAL_BUSINESS": "1"} if business_start else {}),
                 **({"SERIAL_VERSIONS": versions} if versions else {}),
                 **({"SERIAL_PROPAGATE": "1", "SERIAL_ATTEMPTS": "1", "SERIAL_STOP_CONTROL": "1"}
                    if nested_trace and versions else {}),
@@ -1003,14 +1013,17 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             print("DC-18/DC-54 Saga enqueue PASS: isolated JOIN, caught conflict, capacity and restart retain one start")
             return
         trace_headers = {"traceparent": f"00-{trace_id}-{'b' * 16}-01"} if migrate else {}
+        start_route = "enqueue" if business_start else "start"
         with ThreadPoolExecutor(2) as pool:
             first, second = [job.result(timeout=10) for job in (
-                pool.submit(call, "start", start_wire, **trace_headers),
-                pool.submit(call, "start", start_wire, **trace_headers))]
+                pool.submit(call, start_route, start_wire, **trace_headers),
+                pool.submit(call, start_route, start_wire, **trace_headers))]
         expect(first[0], 200)
         expect(second, first)
         expect(call("start", start_wire.replace("order-7", "other")), (409, b"CONFLICT"))
         saga = first[1].decode()
+        if business_start:
+            expect(coordinator(effects), f"{saga}|7")
         if backup:
             command = json.dumps(dict(sagaId=saga, commandId="archived-conflict", expectedRevision=0))
             archived_receipt = call("archive", command, operator)
@@ -1441,10 +1454,16 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                                "scope": {"namespace": "serial-fixture", "tenant": "local", "caller": "checkout"},
                                "source": source_endpoint, "target": target_endpoint, "legacyCommandScopes": ["checkout"],
                                "capacityPool": "serial-fixture",
+                               **({"businessTables": ["fixture_start_effect"]} if business_start else {}),
                                **({"dependencies": [member for member, _, _ in members]} if members else {}),
                                **({"dependencyGroup": dependency_group} if dependency_group else {}),
                                **({"timerDependencies": [timer_dependency[0]]} if timer_dependency else {})})
             target_proc, target_port = boot(target_uri, target_endpoint)
+            if business_start:
+                for tables in ([], ["different_table"]):
+                    wrong = json.dumps(dict(json.loads(plan), businessTables=tables))
+                    expect(call("move-prepare", wrong, operator), (409, b"FENCED"))
+                    expect(request(target_port, "/serial/move-reserve", wrong, operator), (409, b"FENCED"))
             if not members and not late_drain and not settlement_lock:
                 wrong_proc, wrong_port = boot(capacity_pool="disabled")
                 unmetered = json.loads(plan)
@@ -1573,6 +1592,16 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 proc, port = boot()
                 expect(call("result", capture_wire), (200, b"DUPLICATE") if evidence_first
                        else (503, b"RETRY_AUTHORITY"))
+            if business_start:
+                target("ALTER TABLE fixture_start_effect DROP CONSTRAINT fixture_start_effect_saga_id_fkey;")
+                expect(call("move-freeze", plan, operator), (409, b"FENCED"))
+                expect(coordinator("SELECT phase FROM ns_serial_saga_cutover;"), "SOURCE")
+                target("ALTER TABLE fixture_start_effect ADD FOREIGN KEY(saga_id) REFERENCES ns_saga_start(saga_id);")
+                coordinator("DELETE FROM fixture_start_effect;")
+                expect(call("move-freeze", plan, operator), (409, b"FENCED"))
+                expect(coordinator("SELECT phase,receipt_id IS NULL FROM ns_serial_saga_cutover;"), "DRAINING|t")
+                expect(coordinator(pending), source_pending)
+                coordinator("INSERT INTO fixture_start_effect SELECT saga_id,7 FROM ns_saga_start;")
             expect(call("move-freeze", plan, operator)[0], 200)
             print("DC-49 serial Saga maintenance PASS: busy scope returns without changing phase; original plan retries")
             expect(coordinator(pending), "")
@@ -1632,6 +1661,18 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                     reduced = dict(json.loads(plan), timerDependencies=[])
                     expect(request(target_port, activate, json.dumps(reduced), operator), (409, b"FENCED"))
                     timer_dependency[2]()
+            if business_start:
+                expect(call("enqueue", start_wire), (409, b"FENCED"))
+                target("""CREATE FUNCTION skip_effect() RETURNS trigger LANGUAGE plpgsql AS $$
+                    BEGIN RETURN NULL; END $$;
+                    CREATE TRIGGER skip_effect BEFORE INSERT ON fixture_start_effect
+                    FOR EACH ROW EXECUTE FUNCTION skip_effect();""")
+                expect(request(target_port, "/serial/move-activate", plan, operator)[0], 500)
+                expect(target("SELECT phase FROM ns_serial_saga_cutover;"), "STANDBY")
+                expect(target("SELECT count(*) FROM ns_saga_start;"), "0")
+                expect(target(effects), "")
+                expect(target(pending), "")
+                target("DROP TRIGGER skip_effect ON fixture_start_effect; DROP FUNCTION skip_effect();")
             # A target without V016 must not silently discard the durable diagnostic.
             target("ALTER TABLE ns_serial_saga_intent DROP COLUMN conflicting_result_seen;")
             expect(request(target_port, "/serial/move-activate", plan, operator)[0], 500)
@@ -1737,6 +1778,13 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             if receipt_checks:
                 print("DC-39 Saga command lookup PASS: standby and retired deny; activated target returns original decisions")
             expect(call("start", start_wire, traceparent=f"00-{'c' * 32}-{'d' * 16}-01"), first)
+            if business_start:
+                expect(target(effects), f"{saga}|7")
+                expect(call("enqueue", start_wire), first)
+                expect(call("start-status", "original"), first)
+                expect(target(effects), f"{saga}|7")
+                expect(coordinator(effects), f"{saga}|7")
+                print("DC-40/41/54 enlisted start PASS: business row, original key and pending charge survive cutover")
             coordinator = target
             expect(coordinator("SELECT trace_id,start_span_id FROM ns_serial_saga;"), original_trace)
             expect(coordinator("SELECT conflicting_result_seen,succeeded FROM ns_serial_saga_intent WHERE operation='reserve';"),
@@ -1902,6 +1950,8 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 target((ROOT / "neton-saga/sql/postgresql/V022__serial_saga_migration_predecessor.sql").read_text())
                 third_uri, third = stack.enter_context(database("coordinator"))
                 install(third)
+                if business_start:
+                    third(effect_schema)
                 third("BEGIN;\n" + integrity + "\nCOMMIT;")
                 endpoint = dict(resource="third", incarnation="third-db", epoch=2)
                 _, third_port = boot(third_uri, endpoint)
@@ -1914,6 +1964,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 successor = dict(migrationId="serial-next", source=target_endpoint, target=endpoint,
                                  scope=prior["scope"], legacyCommandScopes=prior["legacyCommandScopes"],
                                  capacityPool=prior["capacityPool"], dependencies=[m for m, _, _ in members],
+                                 **({"businessTables": prior["businessTables"]} if business_start else {}),
                                  **({"dependencyGroup": next_group} if next_group else {}))
                 wire = json.dumps(successor)
                 prepared = json.dumps(dict(plan=successor, previous=previous))
@@ -1922,6 +1973,10 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 original = target(pending)
                 assert original.endswith("|COMPENSATION"), original
                 expect(call("move-prepare", wire, operator), fenced)
+                if business_start:
+                    dropped = dict(successor, businessTables=[])
+                    expect(call("move-next", json.dumps(dict(plan=dropped, previous=previous)), operator), fenced)
+                    expect(target("SELECT phase FROM ns_serial_saga_cutover;"), "ACTIVE")
                 wrong = dict(previous, receiptId=str(uuid.uuid4()))
                 expect(call("move-next", json.dumps(dict(plan=successor, previous=wrong)), operator), fenced)
                 if dependency_group:
@@ -1973,6 +2028,10 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 expect(call("move-activate", plan, operator), fenced)
                 expect(target("SELECT phase FROM ns_serial_saga_cutover;"), "RETIRED")
                 expect(request(third_port, "/serial/start", start_wire, token), first)
+                if business_start:
+                    expect(request(third_port, "/serial/enqueue", start_wire, token), first)
+                    expect(third(effects), f"{saga}|7")
+                    expect(call("enqueue", start_wire), fenced)
                 audit = json.dumps(dict(json.loads(audit_wire), plan=successor))
                 expect(request(third_port, "/serial/management-audit", audit, operator),
                        (200, f"{pre_terminal['receiptId']}|pre-terminal|CONFLICT".encode()))
@@ -2348,6 +2407,7 @@ if __name__ == "__main__":
         raise SystemExit(0)
     if args.next_hop_only:
         run(binary, migrate=True, next_hop=True)
+        run(binary, migrate=True, next_hop=True, business_start=True)
         raise SystemExit(0)
     if args.terminal_wait_only:
         run(binary, migrate=True, terminal_wait=True)
@@ -2370,6 +2430,7 @@ if __name__ == "__main__":
     run(binary, manual=True)
     run(binary, migrate=True, terminal_wait=True)
     run(binary, migrate=True, next_hop=True)
+    run(binary, migrate=True, next_hop=True, business_start=True)
     for relation in ("checkpoint", "intent", "live", "write", "lease"):
         run(binary, migrate=True, settlement_lock=relation)
     run(binary, takeover=True)
