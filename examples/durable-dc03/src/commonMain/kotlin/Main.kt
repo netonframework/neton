@@ -19,6 +19,7 @@ import neton.core.http.HttpHeaders
 import neton.core.http.HttpContext
 import neton.core.http.HttpStatus
 import neton.database.adapter.sqlx.SqlxDatabase
+import neton.database.adapter.sqlx.isPostgresLockUnavailable
 import neton.durable.DurableStoragePaused
 import neton.database.api.DbContext
 import neton.database.config.DatabaseConfig
@@ -530,6 +531,10 @@ fun main(args: Array<String>) {
                     } catch (_: IllegalArgumentException) {
                         ctx.response.status = HttpStatus.BAD_REQUEST
                         ctx.response.text("INVALID")
+                    } catch (failure: Exception) {
+                        if (failure is CancellationException || !failure.isPostgresLockUnavailable()) throw failure
+                        ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                        ctx.response.text("INBOX_LOCK_TIMEOUT")
                     }
                 }
                 if (queryCommandInbox != null || callbackInbox != null || queryCommandTransport != null) for (op in listOf("accept", "query")) {
@@ -971,6 +976,10 @@ fun main(args: Array<String>) {
                         println("DURABLE_STORAGE_PAUSED reason=DISK_FULL sqlstate=53100")
                         ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
                         ctx.response.text("STORAGE_PAUSED:DISK_FULL")
+                    } catch (failure: Exception) {
+                        if (failure is CancellationException || !failure.isPostgresLockUnavailable()) throw failure
+                        ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                        ctx.response.text("INBOX_LOCK_TIMEOUT")
                     }
                 }
                 if (role == "sender") post("/produce") { ctx ->

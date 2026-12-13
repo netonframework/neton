@@ -99,6 +99,7 @@ class ExternalPayloadAuthorityRead(
     private suspend fun binding(activation: MigrationActivationReceipt, batchId: String, slot: String): Binding? =
         targetDb.transaction {
             execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            limitDurableWaits(lockMillis = 1_000, statementMillis = AUTHORITY_READ_MILLIS.toInt())
             // Use the migration controller's gate, but never hold it across object-store I/O.
             val gate = fetchAll("""
                 SELECT pg_try_advisory_xact_lock_shared(hashtextextended(:gate,0)) AS held,

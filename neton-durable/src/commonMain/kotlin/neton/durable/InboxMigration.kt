@@ -13,10 +13,12 @@ class InboxUnavailable : IllegalStateException("Inbox is unavailable on this wri
 
 internal const val inboxWhere = "namespace=:ns AND tenant=:tenant AND source_id=:src AND target_id=:dst"
 
-internal suspend fun DbContext.inboxLock(scope: InboxScope, exclusive: Boolean = false): Boolean {
+internal suspend fun DbContext.inboxLock(scope: InboxScope, exclusive: Boolean = false,
+    authorityRead: Boolean = false): Boolean {
     check(inTransaction())
-    check(fetchAll("SELECT current_setting('transaction_isolation') AS isolation").single().string("isolation") ==
-        "read committed") { "Inbox requires READ COMMITTED" }
+    if (authorityRead) {
+        limitDurableWaits(lockMillis = 1_000, statementMillis = AUTHORITY_READ_MILLIS.toInt(), requireReadCommitted = true)
+    } else limitDurableWaits(requireReadCommitted = true)
     val lock = if (exclusive) "pg_try_advisory_xact_lock" else "pg_try_advisory_xact_lock_shared"
     val row = fetchAll("""
         SELECT CASE WHEN to_regclass('public.nd_inbox_restore_quarantine') IS NULL THEN
@@ -42,7 +44,7 @@ internal suspend fun DbContext.inboxAdmission(scope: InboxScope, profile: InboxP
 /** A routed read is stricter than ordinary admission: an unprovisioned database is not the target. */
 internal suspend fun DbContext.inboxAuthorityAdmission(scope: InboxScope, profile: InboxProfile,
     proof: MigrationActivationReceipt) {
-    inboxLock(scope)
+    inboxLock(scope, authorityRead = true)
     val plan = proof.plan
     if (fetchAll("""
         SELECT 1 FROM nd_inbox_cutover f JOIN nd_migration_cutover p USING (resource_id)

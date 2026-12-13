@@ -8,6 +8,7 @@ import secrets
 import subprocess
 import threading
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -338,6 +339,8 @@ def run(binary, *, mixed=False, successor=False, regroup=False, regroup_continua
             for number in (32, 33, 37, 44, 45, 48, 57, 59) + ((69, 70) if successor else ()):
                 file, = migrations.glob(f"V{number:03d}__*.sql")
                 sql(file.read_text())
+            if not mixed:
+                sql((migrations / "V047__async_result_recovery_audit.sql").read_text())
             sql("CREATE TABLE receipt_gate(id integer PRIMARY KEY); INSERT INTO receipt_gate VALUES (1);")
         install_target_timeout_checks(target, "nd_result_pool_move", "nd_migration_batch", "nd_migration_activation")
         a, b, empty = "dc03", "dc03-alt", "dc03-empty"
@@ -772,6 +775,18 @@ def run(binary, *, mixed=False, successor=False, regroup=False, regroup_continua
             verify_restore(activated=True)
         print("DC-21 RESULT pool restore PASS: standby and active archives preserve evidence without authority")
         lookup = dict(bindings, scope=scopes[a], receipt=receipt_a)
+        if not mixed:
+            lock_sql = "LOCK TABLE nd_inbox_cutover IN ACCESS EXCLUSIVE MODE; SELECT pg_backend_pid();"
+            with ThreadPoolExecutor(2) as readers:
+                with _hold_fixture_lock(target, lock_sql, "RESULT authority") as blocked:
+                    pending = [readers.submit(pool, op, lookup) for op in ("lookup", "audit")]
+                    blocked(2)
+                    for result in pending:
+                        expect(result.result(timeout=2), (200, b"UNKNOWN"))
+            expect(pool("lookup", lookup), (200, b"PENDING"))
+            expect(pool("audit", lookup), (200, b"NOT_FOUND"))
+            expect(charges(target), original_charges)
+            print("DC-42 RESULT authority PASS: blocked status and audit are unknown, pending charges preserved")
         _, former = boot(source_uri, b)
         expect(accept(former, b), (503, b"UNKNOWN"))
         expect(target("SELECT balance,applies FROM ledger;"), "0|0")

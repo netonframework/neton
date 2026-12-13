@@ -529,7 +529,7 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
     suspend fun retirement(plan: MigrationCutoverPlan): MigrationRetirementReceipt? {
         check(!db.inTransaction())
         requirePlan(plan, resource == plan.sourceResource)
-        return retirementReceipt(plan, db.cutover(plan))
+        return retirementReceipt(plan, receiptSnapshot(plan, includeGroupedEvidence = false))
     }
 
     /**
@@ -618,12 +618,19 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
         }
     }
 
+    // Do not rely on coroutine cancellation alone to interrupt a driver waiting on a relation lock.
+    private suspend fun receiptSnapshot(plan: MigrationCutoverPlan, includeGroupedEvidence: Boolean): Row =
+        db.transaction {
+            limitDurableWaits(lockMillis = 1_000, statementMillis = AUTHORITY_READ_MILLIS.toInt())
+            cutover(plan, includeGroupedEvidence)
+        }
+
     private suspend fun readActivation(plan: MigrationCutoverPlan, version: Long, digest: String,
         standaloneOnly: Boolean): MigrationActivationReceipt? {
         check(!db.inTransaction())
         requirePlan(plan, resource == plan.targetResource)
         require(version >= 0 && hash(digest))
-        val row = db.cutover(plan, includeGroupedEvidence = true)
+        val row = receiptSnapshot(plan, includeGroupedEvidence = true)
         if (standaloneOnly && row.stringOrNull("activation_group") != null) return null
         return activationReceipt(plan, version, digest, row)?.takeIf { matchesFrozenGroupReceipt(row, it) }
     }
@@ -635,7 +642,7 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
         requirePlan(plan, resource == plan.targetResource)
         require(version >= 0 && hash(digest) && hash(expectedActivationGroup))
         // One snapshot binds the target, committed receipt, and the persisted activation requirement.
-        val row = db.cutover(plan, includeGroupedEvidence = true)
+        val row = receiptSnapshot(plan, includeGroupedEvidence = true)
         val group = row.stringOrNull("activation_group")?.takeIf { it == expectedActivationGroup } ?: return null
         val receipt = activationReceipt(plan, version, digest, row) ?: return null
         val profile = row.stringOrNull("closed_external_profile_digest")

@@ -17,7 +17,7 @@ from tempfile import TemporaryDirectory
 from threading import Event, Lock, Thread
 from urllib.parse import urlsplit
 
-from durable_dc03 import ROOT, database, expect, hold_table, request, start, stop
+from durable_dc03 import ROOT, _hold_fixture_lock, database, expect, hold_table, request, start, stop
 from durable_outbox_copy import wait_for
 from durable_payload import minio
 from durable_payload_external_closure import Minio
@@ -1398,13 +1398,13 @@ def run_closed_external_activation(binary, *, stale, grouped=False, live_saga=Fa
                     "SELECT receipt_id FROM nd_migration_activation WHERE resource_id='target';"),
                     bool, "joined owned activation committed before closing its HTTP response")
                 kill(proc)
-            if grouped:
-                for pin in (None, "0" * 64):
-                    proc, port = boot(pin)
-                    batch = sources[0][0]
-                    expect(lookup(batch, "target-" + batch), (503, b"UNKNOWN"))
-                    kill(proc)
-            proc, port = boot(group_digest if grouped else None)
+            for pin in (None, "0" * 64):
+                proc, port = boot(pin)
+                batch = sources[0][0]
+                expect(lookup(batch, "target-" + batch), (503, b"UNKNOWN"))
+                kill(proc)
+            # V053 pins the standalone profile in activation_group; V054 pins the roster digest.
+            proc, port = boot(group_digest if grouped else profile)
             return committed
 
         if live_saga:
@@ -1457,6 +1457,18 @@ def run_closed_external_activation(binary, *, stale, grouped=False, live_saga=Fa
             reads_before = len(target_wire)
             expect(lookup(batch, "wrong-owner"), (403, b"FORBIDDEN"))
             expect(lookup(batch, None), (403, b"FORBIDDEN"))
+            if not grouped and batch == "direct":
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    for sql, table in ((origin, "nd_migration_retirement"), (destination, "nd_migration_activation"),
+                                       (destination, "nd_migration_batch_payload")):
+                        lock = f"LOCK TABLE {table} IN ACCESS EXCLUSIVE MODE; SELECT pg_backend_pid();"
+                        with _hold_fixture_lock(sql, lock, table) as blocked:
+                            read = pool.submit(lookup, batch, "target-" + batch)
+                            blocked(1)
+                            # SQL must return before the three-second authority deadline.
+                            expect(read.result(timeout=2), (503, b"UNKNOWN"))
+                            expect(len(target_wire), reads_before)
+                print("DC-42 payload lookup PASS: retirement, activation and binding waits bounded before object I/O")
             expect(len(target_wire), reads_before)
             expect(lookup(batch, "target-" + batch), (200, content))
             expect([(verb, urlsplit(path).path.rsplit("/", 1)[-1]) for verb, path in target_wire[reads_before:]],

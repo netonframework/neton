@@ -9,7 +9,65 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
 
-from durable_dc03 import database, expect, hold_table, request, start, stop
+from durable_dc03 import _hold_fixture_lock, database, expect, hold_table, install_target_timeout_checks, request, start, stop
+
+
+def bounded_admission(binary, async_profile):
+    with ExitStack() as stack, ThreadPoolExecutor(1) as executor:
+        uri, sql = stack.enter_context(database("receiver"))
+        sql("""
+            CREATE TABLE receipt_gate(id integer PRIMARY KEY);
+            INSERT INTO receipt_gate VALUES (1);
+            CREATE TABLE receipt_outbox(message_id text PRIMARY KEY);
+            ALTER DATABASE :"DBNAME" SET lock_timeout = 0;
+            ALTER DATABASE :"DBNAME" SET statement_timeout = 0;
+        """)
+        table = "nd_async_inbox" if async_profile else "nd_dc03_inbox"
+        if async_profile:
+            install_target_timeout_checks(sql, table)
+            sql("""
+                CREATE FUNCTION block_accept() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    PERFORM id FROM ledger WHERE id=1 FOR UPDATE;
+                    RETURN NEW;
+                END $$;
+                CREATE TRIGGER wait_before_accept BEFORE INSERT ON nd_async_inbox
+                    FOR EACH ROW EXECUTE FUNCTION block_accept();
+            """)
+        token = secrets.token_hex(32)
+        _, port = start(stack, binary, "receiver", uri, token, async_inbox=async_profile)
+        wire = json.dumps(dict(identity=dict(protocolVersion=1, namespace="dc03", tenant="local",
+            source="orders", target="ledger", messageId="bounded", invocationId="bounded",
+            requestDigest=hashlib.sha256(b"credit:v1:7").hexdigest()), amount=7,
+            expiresAt=int(sql("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint + 3600;"))))
+        send, lookup = ("/async/accept", "/async/result") if async_profile else ("/receive", "/lookup")
+        with _hold_fixture_lock(sql, "SELECT pg_backend_pid() FROM ledger WHERE id=1 FOR UPDATE;", "credit") as blocked:
+            paths = [send] if async_profile else ["/nested", send]
+            for path in paths:
+                pending = executor.submit(request, port, path, wire, token)
+                blocked(1)
+                expect(pending.result(timeout=3 if async_profile else 7), (503, b"INBOX_LOCK_TIMEOUT"))
+                expect(request(port, lookup, wire, token), (404, b"UNKNOWN"))
+                expect(sql(f"SELECT count(*) FROM {table};"), "0")
+                expect(sql("SELECT count(*) FROM receipt_outbox;"), "0")
+                expect(sql("SELECT balance,applies FROM ledger;"), "0|0")
+        status, body = request(port, send, wire, token)
+        expect(status, 202 if async_profile else 200)
+        original = json.loads(body)
+        deadline = time.monotonic() + 10
+        while True:
+            status, body = request(port, lookup, wire, token)
+            expect(json.loads(body)["receiptId"], original["receiptId"])
+            if status == 200:
+                break
+            expect(status, 202)
+            if time.monotonic() >= deadline:
+                raise AssertionError("no terminal Inbox result after releasing the ledger")
+            time.sleep(.02)
+        expect(request(port, send, wire, token), (200, body))
+        expect(sql("SELECT balance,applies FROM ledger;"), "7|1")
+        expect(sql(f"SELECT count(*) FROM {table};"), "1")
+        print(f"DC-42 {table} PASS: bounded wait, no premature receipt, one effect after retry")
 
 
 def run(binary):
@@ -173,5 +231,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     binary = parser.parse_args().binary.resolve(strict=True)
+    bounded_admission(binary, False)
+    bounded_admission(binary, True)
     run(binary)
     tenant_isolation(binary)
