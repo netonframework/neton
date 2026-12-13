@@ -520,7 +520,7 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
                                   AND $fenced
                             """.trimIndent(), proof + ("fingerprint" to fingerprint))
                             if (recorded != 1L) return@settleEvidence SenderResultReconciliation.UNKNOWN
-                            execute("SET CONSTRAINTS ALL IMMEDIATE")
+                            flushDurableWrites()
                             check(fetchAll("""
                                 SELECT 1 FROM nd_result_target
                                 WHERE operation_id=$OP AND target_id=:target
@@ -541,7 +541,7 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
                     ON CONFLICT (operation_id,target_id) DO NOTHING
                 """.trimIndent(), outcome)
                 if (inserted != 1L) return@settleEvidence SenderResultReconciliation.UNKNOWN
-                execute("SET CONSTRAINTS ALL IMMEDIATE")
+                flushDurableWrites()
                 // AFTER triggers and insert-time waits run after the original WHERE fence.
                 // Throw inside the transaction so uncertain() cannot commit a substituted or late fact.
                 check(fetchAll("""

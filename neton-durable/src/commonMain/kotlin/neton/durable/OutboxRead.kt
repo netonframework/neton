@@ -291,7 +291,7 @@ internal class OutboxReader(private val db: DbContext, private val bridge: Durab
         else bridge.settleEvidence(activation, block)
 
     private suspend fun DbContext.verifySettlement(operationId: String, planned: Row): Row {
-        execute("SET CONSTRAINTS ALL IMMEDIATE")
+        flushDurableWrites()
         val saved = checkNotNull(delivery(operationId))
         check(saved.string("image") == planned.string("image"))
         return saved

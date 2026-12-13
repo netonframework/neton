@@ -32,6 +32,67 @@ def wait_for(read, expected):
         time.sleep(.025)
 
 
+def verify_wal_durability(binary):
+    with ExitStack() as stack:
+        token = secrets.token_hex(32)
+        source, sql = stack.enter_context(database("outbox"))
+        sql('ALTER DATABASE :"DBNAME" SET synchronous_commit TO off;')
+        expect(sql("SHOW synchronous_commit;"), "off")
+        start(stack, binary, "outbox", source, token, outbox_fanout=True,
+              expected_start_failure="IllegalStateException: Durable requires local WAL durability")
+        sql('ALTER DATABASE :"DBNAME" SET synchronous_commit TO on;')
+        expect(sql("SHOW synchronous_commit;"), "on")
+        sql("ALTER TABLE nd_outbox SET UNLOGGED;")
+        start(stack, binary, "outbox", source, token, outbox_fanout=True,
+              expected_start_failure="IllegalStateException: Durable requires local WAL durability")
+        sql("ALTER TABLE nd_outbox SET LOGGED; CREATE TABLE fixture_fanout_effect(invocation_id uuid PRIMARY KEY);")
+        sender, port = start(stack, binary, "outbox", source, token, outbox_fanout=True)
+        deadline = int(sql("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint+600;"))
+        event = json.dumps(dict(key="wal-event", payload="7", deadline=deadline))
+        fanout = json.dumps(dict(key="wal-fanout", payload="7", deadline=deadline, prepared=True))
+        counts = "SELECT (SELECT count(*) FROM nd_submission), (SELECT count(*) FROM nd_outbox);"
+
+        # Sequence advances survive rollback, proving each request reached the deferred fault.
+        sql("""
+            CREATE SEQUENCE wal_fault;
+            CREATE FUNCTION downgrade_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                SET LOCAL synchronous_commit = off;
+                PERFORM nextval('wal_fault');
+                RETURN NULL;
+            END $$;
+            CREATE CONSTRAINT TRIGGER downgrade_commit AFTER INSERT ON nd_outbox
+                DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.target_id='ledger')
+                EXECUTE FUNCTION downgrade_commit();
+        """)
+        expect(request(port, "/outbox/submit", event, token), (503, b"UNKNOWN"))
+        expect(sql("SELECT last_value,is_called FROM wal_fault;"), "1|t")
+        expect(sql(counts), "0|0")
+        expect(request(port, "/outbox/submit-fanout", fanout, token), (503, b"UNKNOWN"))
+        expect(sql("SELECT last_value FROM wal_fault;"), "2")
+        expect(sql(counts), "0|0")
+        expect(sql("SELECT count(*) FROM fixture_fanout_effect;"), "0")
+        sql("DROP TRIGGER downgrade_commit ON nd_outbox;")
+
+        single = request(port, "/outbox/submit", event, token)
+        expect(single[0], 200)
+        expect(sql("SELECT operation_id FROM nd_outbox;"), single[1].decode())
+        group = request(port, "/outbox/submit-fanout", fanout, token)
+        expect(group[0], 200)
+        receipt = json.loads(group[1])
+        expect(sql("""SELECT target_id,operation_id FROM nd_outbox
+                      WHERE fanout_invocation_id=:'id' ORDER BY target_id;""", id=receipt["invocationId"]),
+               "\n".join(sorted(f"{m['targetId']}|{m['operationId']}" for m in receipt["members"])))
+        expect(sql(counts), "3|3")
+        stop(sender)
+        _, port = start(stack, binary, "outbox", source, token, outbox_fanout=True)
+        expect(request(port, "/outbox/submit", event, token), single)
+        expect(request(port, "/outbox/submit-fanout", fanout, token), group)
+        expect(sql(counts), "3|3")
+        expect(sql("SELECT invocation_id FROM fixture_fanout_effect;"), receipt["invocationId"])
+        print("DC-30 WAL durability PASS: startup refused, deferred downgrade rolled back, retries replayed")
+
+
 def verify_group_integrity(binary):
     with ExitStack() as stack:
         token = secrets.token_hex(32)
@@ -776,6 +837,7 @@ if __name__ == "__main__":
     parser.add_argument("binary", type=Path)
     parser.add_argument("--native-tests", type=Path)
     args = parser.parse_args()
+    verify_wal_durability(args.binary.resolve(strict=True))
     verify_group_integrity(args.binary.resolve(strict=True))
     verify_member_recovery(args.binary.resolve(strict=True))
     verify_missing_member(args.binary.resolve(strict=True))

@@ -247,7 +247,7 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
     }
 
     private suspend fun DbContext.verifyAdmission(admission: Row) {
-        execute("SET CONSTRAINTS ALL IMMEDIATE")
+        flushDurableWrites()
         verifyLockedOutboxWriter(admission.string("writer_tuple"))
     }
 

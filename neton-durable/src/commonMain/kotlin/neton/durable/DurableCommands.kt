@@ -115,7 +115,7 @@ class DurableCommands(private val db: DbContext, private val scope: String) {
         }
         // This command owns its transaction. Run deferred audit effects before
         // comparing the final command, domain evidence and business decision.
-        execute("SET CONSTRAINTS ALL IMMEDIATE")
+        flushDurableWrites()
         // Affected-row counts cannot prove that the first response will match a later lookup.
         val expected = CommandReceipt(receipt, decision)
         val persisted = try {

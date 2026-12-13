@@ -143,7 +143,7 @@ class PayloadMigrationCutover(
         }
         // Promotion, owner insertion and pin removal can themselves fire deferred writes.
         requireDurableCommit()
-        execute("SET CONSTRAINTS ALL IMMEDIATE")
+        flushDurableWrites()
         if (ownerSnapshot(tenant, published = true) != locked) throw MigrationBatchConflict()
         return locked
     }

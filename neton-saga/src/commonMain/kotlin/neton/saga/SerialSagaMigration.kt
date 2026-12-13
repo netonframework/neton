@@ -153,7 +153,7 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
             """.trimIndent(), args + ("prior" to canonical(prior)))
             // A trigger can replace the predecessor on the one transition V022 permits.
             if (changed != 1L) throw SerialSagaWriterFenced()
-            execute("SET CONSTRAINTS ALL IMMEDIATE")
+            flushSagaWrites()
             if (pinned() != "SOURCE" || pinnedRetention(plan) != row.boolean("retention_enabled") ||
                 serialSagaPoolMatches(plan.scope, plan.capacityPool) != true || !businessReady(plan))
                 throw SerialSagaWriterFenced()
@@ -198,7 +198,7 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
                     check(gate.releasePending(row.string("invocation_id"), RecoveryQueueLane.valueOf(row.string("lane"))))
             }
             val proof = SerialSagaRetirement(plan, receipt, digest, snapshot)
-            execute("SET CONSTRAINTS ALL IMMEDIATE")
+            flushSagaWrites()
             // Releasing pending reservations is the only permitted change after export.
             val retired = if (capacity == null) snapshot else fetchAll("""
                 SELECT jsonb_set(CAST(CAST(:body AS text) AS jsonb), '{pending}', '[]'::jsonb)::text AS expected
@@ -338,7 +338,7 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
             val expected = SerialSagaActivation(plan, row.string("id"), proof.receiptId, proof.digest, evidence, timerEvidence)
             // Flush deferred writes before the last comparison. Only the two clock-local
             // changes above may differ from the authenticated source image.
-            execute("SET CONSTRAINTS ALL IMMEDIATE")
+            flushSagaWrites()
             // The exported image excludes local policy, pool bindings and worker permits.
             // Deferred cutover triggers run after the initial admission checks.
             check(readSerialActivation(plan) == expected && pinnedRetention(plan) == standby.retentionEnabled &&

@@ -445,7 +445,7 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
                 "attempts" to command.expectedAttempts, "audit" to Json.encodeToString(audit)))
             if (changed != 1L) throw InboxUnavailable()
             requireDurableCommit()
-            execute("SET CONSTRAINTS ALL IMMEDIATE")
+            flushDurableWrites()
             // Audit and pool release must describe the same decision even after trigger execution.
             val saved = recoveryRow(command.receiptId, lock = false) ?: throw InboxUnavailable()
             if (saved.checkedAudit() != audit || !saved.sameDelivery() ||
@@ -656,7 +656,7 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
         """.trimIndent(), args)
         if (selected.isEmpty()) return 0
         requireDurableCommit()
-        execute("SET CONSTRAINTS ALL IMMEDIATE")
+        flushDurableWrites()
         check(selected.all { it.boolean("updated") })
         val ids = selected.joinToString(",") { it.string("id") }
         val stored = fetchAll("""
@@ -751,7 +751,7 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
                 check(claim.boolean("written"))
                 // Flush deferred writes before comparing the stored decision with the locked selection.
                 requireDurableCommit()
-                execute("SET CONSTRAINTS ALL IMMEDIATE")
+                flushDurableWrites()
                 check(resultChargesMatch(scope, claim.string("id"), released = false))
                 inboxAdmission(scope, InboxProfile.ASYNC)
                 // A claim already expired at exit must not spend an attempt without a send.
@@ -771,7 +771,7 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
         // Roll back late settlement including any capacity released by the update.
         suspend fun DbContext.verifySettlement(state: String, failure: String?, cutoff: String, scheduled: String) {
             requireDurableCommit()
-            execute("SET CONSTRAINTS ALL IMMEDIATE")
+            flushDurableWrites()
             check(resultChargesMatch(scope, row.string("id"), released = state == "CONFIRMED"))
             val saved = fetchAll("""
                 SELECT 1 FROM nd_async_result_outbox o WHERE $inboxWhere AND receipt_id=CAST(:receipt AS uuid)

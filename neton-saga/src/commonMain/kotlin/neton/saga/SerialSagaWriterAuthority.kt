@@ -11,6 +11,10 @@ import neton.database.api.DbContext
 import neton.durable.CommandEvidenceUnavailable
 import neton.durable.CommandReceipt
 import neton.durable.limitDurableMaintenanceWaits
+import neton.durable.flushDurableMaintenanceWrites
+
+@OptIn(neton.core.annotations.InternalNetonApi::class)
+internal suspend fun DbContext.flushSagaWrites() = flushDurableMaintenanceWrites()
 
 class SerialSagaWriterFenced : IllegalStateException("Serial Saga writer is not authoritative for this scope and epoch")
 class SerialSagaMaintenanceBusy : IllegalStateException("Serial Saga maintenance did not acquire the scope lock")

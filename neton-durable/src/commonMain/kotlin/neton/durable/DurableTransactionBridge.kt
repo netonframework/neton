@@ -254,7 +254,7 @@ internal class DurableTransactionBridge(private val db: DbContext, private val w
                 if (write) db.requireDurableCommit()
                 // All children have joined. Keep attachment evidence visible, but never revive enqueue rights.
                 if (proof.checks.isNotEmpty()) withContext(proof) {
-                    db.execute("SET CONSTRAINTS ALL IMMEDIATE")
+                    db.flushDurableWrites { throw OutboxWriterUnavailable() }
                     for (verify in proof.checks) {
                         currentCoroutineContext().ensureActive()
                         verify()

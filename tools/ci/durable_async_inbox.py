@@ -214,7 +214,24 @@ def deadline_on_insert(binary, async_profile):
                                    operationType="order-created", schemaVersion=1, payload="7",
                                    acceptUntil=expiry, executeUntil=expiry))
 
+        sql(f"""
+            CREATE SEQUENCE wal_inbox_seen;
+            CREATE FUNCTION wal_inbox() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                SET LOCAL synchronous_commit = off;
+                PERFORM nextval('wal_inbox_seen');
+                RETURN NULL;
+            END $$;
+            CREATE CONSTRAINT TRIGGER wal_inbox AFTER INSERT ON {table}
+                DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION wal_inbox();
+        """)
         original = envelope("deadline-original", "deadline-credit")
+        expect(request(port, accept, original, token), (503, b"UNKNOWN"))
+        expect(sql("SELECT last_value,is_called FROM wal_inbox_seen;"), "1|t")
+        expect(sql(f"SELECT count(*) FROM {table};"), "0")
+        expect(sql("SELECT balance,applies FROM ledger;"), "0|0")
+        expect(request(port, lookup, original, token), (404, b"UNKNOWN"))
+        sql(f"DROP TRIGGER wal_inbox ON {table}; DROP FUNCTION wal_inbox();")
         fresh = envelope("deadline-new", "deadline-other-credit")
         alias = envelope("deadline-alias", "deadline-credit")
         expect(request(port, accept, original, token)[0], 202 if async_profile else 200)

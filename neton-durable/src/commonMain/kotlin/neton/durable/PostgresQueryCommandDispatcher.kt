@@ -70,7 +70,7 @@ class PostgresQueryCommandDispatcher(private val db: DbContext, private val scop
             currentCoroutineContext().ensureActive()
             val row = acquire() ?: return@standalone null
             check(row.boolean("installed")) { "QUERY claim skipped a locked target" }
-            execute("SET CONSTRAINTS ALL IMMEDIATE")
+            flushDurableWrites()
             val id = row.string("id")
             check(fetchAll("SELECT 1 FROM nd_result_target t WHERE $intact", row.claimKey()).size == 1)
             if (hasCompleteSenderPlan(id)) return@standalone row
@@ -119,7 +119,7 @@ class PostgresQueryCommandDispatcher(private val db: DbContext, private val scop
                 RETURNING (CAST(:dispatch AS jsonb) || CAST(:patch AS jsonb))::text AS expected
             """.trimIndent(), key + ("patch" to patch)).single().string("expected")
             val renewed = key + ("dispatch" to expected)
-            execute("SET CONSTRAINTS ALL IMMEDIATE")
+            flushDurableWrites()
             check(fetchAll("""
                 SELECT 1 FROM nd_result_target t WHERE $intact AND $now<CAST(:previousMillis AS bigint)
             """.trimIndent(), renewed + ("previousMillis" to previous)).size == 1)
@@ -297,7 +297,7 @@ class PostgresQueryCommandDispatcher(private val db: DbContext, private val scop
                   AND $now<CAST(:cutoff AS bigint) AND $now<$window * 1000
                   AND (w.drain_deadline IS NULL OR w.drain_deadline>clock_timestamp())
             """.trimIndent(), args) == 1L) { "QUERY settlement lost the locked lease" }
-            execute("SET CONSTRAINTS ALL IMMEDIATE")
+            flushDurableWrites()
             check(fetchAll("""
                 SELECT 1 FROM nd_result_target t WHERE t.operation_id=CAST(:id AS uuid)
                   AND t.target_id=:target AND t.query_dispatch=CAST(:expected AS jsonb)

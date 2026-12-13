@@ -137,7 +137,7 @@ class OutboxRetention(private val db: DbContext, writer: OutboxWriter) {
                 ) UPDATE nd_outbox o SET payload='' FROM guarded WHERE o.operation_id=guarded.operation_id
             """.trimIndent(), args).toInt()
             if (changed != selected.size) throw OutboxCompactionRejected()
-            execute("SET CONSTRAINTS ALL IMMEDIATE")
+            flushDurableWrites()
             val installed = fetchAll("""
                 SELECT o.operation_id::text AS id,$fingerprint AS witness
                 FROM nd_submission s JOIN nd_outbox o USING (namespace,tenant,caller_scope,operation_id)

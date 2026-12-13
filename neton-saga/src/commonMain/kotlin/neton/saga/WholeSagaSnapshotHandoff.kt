@@ -85,7 +85,7 @@ class WholeSagaSnapshotHandoff<T : Any>(
             val binding = args + ("cutoff" to cutoff)
             // Drain intent may commit on its own while a worker still owns a live claim.
             if (!store.membersDrained(ids)) {
-                execute("SET CONSTRAINTS ALL IMMEDIATE")
+                flushSagaWrites()
                 check(fetchAll("""
                     SELECT 1 FROM ns_saga_snapshot WHERE saga_id=:id AND phase='DRAINING' AND plan=:plan
                       AND source=:source AND target=:target AND deadline=CAST(:cutoff AS timestamptz)
@@ -100,7 +100,7 @@ class WholeSagaSnapshotHandoff<T : Any>(
             require(bounded(payload)) { "Whole-Saga snapshot exceeds the transfer budget" }
             check(execute("UPDATE ns_saga_snapshot SET phase='RETIRED',payload=:payload WHERE saga_id=:id",
                 mapOf("id" to plan.id, "payload" to payload)) == 1L)
-            execute("SET CONSTRAINTS ALL IMMEDIATE")
+            flushSagaWrites()
             check(fetchAll("""
                 SELECT 1 FROM ns_saga_snapshot WHERE saga_id=:id AND phase='RETIRED' AND plan=:plan
                   AND source=:source AND target=:target AND payload=:payload AND deadline=CAST(:cutoff AS timestamptz)
@@ -172,7 +172,7 @@ class WholeSagaSnapshotHandoff<T : Any>(
                 link(plan.id, member.id)
             }
             apply(snapshot)
-            execute("SET CONSTRAINTS ALL IMMEDIATE")
+            flushSagaWrites()
             verifyInstalled(snapshot)
             verifyMembers(plan.id, members, retired = false)
             check(activation(plan, proof.payload) == inserted.string("activation"))

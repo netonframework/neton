@@ -160,6 +160,7 @@ fun main(args: Array<String>) {
     require(role in setOf("sender", "receiver", "coordinator", "stock", "payment", "projection", "payload", "migration", "control", "outbox"))
     val auth = "Bearer " + env("TOKEN").also { require(it.length >= 32) }
     val db = SqlxDatabase.initialize(DatabaseConfig(DatabaseDriver.POSTGRESQL, env("DB")))
+    runBlocking { db.verifyPostgresDurability() }
     if (getEnv("DC03_TRACE_SERIAL_SAGA") == "1") {
         try { serialSagaFixture(args, role, env("PORT").toInt(), auth, db) }
         finally { runBlocking { SqlxDatabase.close() } }

@@ -72,6 +72,7 @@ import neton.saga.SerialSagaMaintenanceBusy
 import neton.saga.SagaResultDisposition
 import neton.saga.authorityProof
 import neton.durable.DurableStoragePaused
+import neton.durable.DurableCommitUnavailable
 import neton.durable.MigrationActivationReceipt
 import neton.durable.MigrationGroupMember
 import neton.durable.TimerActivationReceipt
@@ -422,6 +423,9 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
                     println("SERIAL_SAGA_STORAGE_PAUSED reason=DISK_FULL")
                     ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
                     return@post ctx.response.text("STORAGE_PAUSED:DISK_FULL")
+                } catch (_: DurableCommitUnavailable) {
+                    ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                    return@post ctx.response.text("STORAGE_PAUSED:WAL")
                 } catch (_: RecoveryQueueGateBusy) {
                     ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
                     return@post ctx.response.text("CAPACITY_BUSY")

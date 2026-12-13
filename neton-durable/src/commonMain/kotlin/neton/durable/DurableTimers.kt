@@ -311,7 +311,7 @@ class DurableTimers internal constructor(
         c.next_version AS version,c.due_ms,c.cutoff::text AS cutoff"""
 
     private suspend fun DbContext.verifiedClaim(row: Row): TimerClaim {
-        execute("SET CONSTRAINTS ALL IMMEDIATE")
+        flushDurableWrites()
         verifyWriteFence()
         val claim = readClaim(row)
         val stored = fetchAll("""

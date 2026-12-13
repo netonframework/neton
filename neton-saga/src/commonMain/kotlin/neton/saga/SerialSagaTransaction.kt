@@ -64,7 +64,7 @@ internal suspend fun <T> prepareSagaStart(runtime: SerialSagaRuntime, db: DbCont
                 // The DB runner checks rollback-only after this block. Never flush a failed JOIN.
                 db.requireTransactionCommittable()
                 // Admission itself can bind the scope even when no start was enqueued.
-                execute("SET CONSTRAINTS ALL IMMEDIATE")
+                flushSagaWrites()
                 currentCoroutineContext().ensureActive()
                 verifyWriter()
                 for (verify in proof.checks) {

@@ -273,7 +273,7 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
                     UPDATE ns_serial_saga_intent SET conflicting_result_seen=true
                     WHERE saga_id=CAST(:id AS uuid) AND invocation_id=:inv AND NOT conflicting_result_seen
                 """.trimIndent(), saga.args + ("inv" to ref.invocationId)) != 1L) throw SerialSagaWriterFenced()
-                execute("SET CONSTRAINTS ALL IMMEDIATE")
+                flushSagaWrites()
                 if (serialDecisionProof(saga.id, archiveDomain = archiveDomain) != expected) throw SerialSagaWriterFenced()
             }
             disposition
@@ -677,7 +677,7 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
         """
         val args = scopeArgs + saga.args + expected.args + (permit?.binding
             ?: if (serialCapacityGate() != null) mapOf("pool" to writeDb.poolKey) else emptyMap())
-        execute("SET CONSTRAINTS ALL IMMEDIATE")
+        flushSagaWrites()
         val stored = fetchAll("""
             SELECT c.*,i.*,to_jsonb(i)->>'drain_result_json' AS drain_result
             FROM ($checkpointSql WHERE $SCOPE AND s.saga_id=CAST(:id AS uuid)) c
@@ -717,7 +717,7 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
             verifyDelivery(saga, current.copy(leaseUntil = null, due = due))
         }
         // Deferred writes can also wait past the grant after both row locks were acquired.
-        execute("SET CONSTRAINTS ALL IMMEDIATE")
+        flushSagaWrites()
         currentCoroutineContext().ensureActive()
         if (!serialSagaWriterAuthorized(scope, writerEpoch, runtime = writeDb, settling = true))
             throw LateSettlement(SagaDiscardedReplyReason.FENCED_WRITER)
@@ -755,7 +755,7 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
         // the next step so later triggers also run before checkpoint and grant checks.
         // Managed recovery must first complete its V077 command/audit pair; its
         // transaction owner flushes and verifies the whole decision instead.
-        if (!managed) execute("SET CONSTRAINTS ALL IMMEDIATE")
+        if (!managed) flushSagaWrites()
         val time = now()
         val stop = saga.stop ?: when {
             !forward -> null

@@ -1434,6 +1434,23 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 coordinator("DROP TRIGGER alter_enlisted ON fixture_start_effect; DROP FUNCTION alter_enlisted();")
             # Run after the application's final write, not during the immediate INSERT.
             coordinator("""
+                CREATE SEQUENCE wal_start_seen;
+                CREATE FUNCTION wal_start() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    SET LOCAL synchronous_commit = off;
+                    PERFORM nextval('wal_start_seen');
+                    RETURN NULL;
+                END $$;
+                CREATE CONSTRAINT TRIGGER wal_start AFTER INSERT ON fixture_start_effect
+                    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION wal_start();
+            """)
+            expect(call("enqueue", start_wire), (503, b"STORAGE_PAUSED:WAL"))
+            expect(coordinator("SELECT last_value,is_called FROM wal_start_seen;"), "1|t")
+            expect(counts(), "0|0|0|0|0")
+            expect(traffic, Counter())
+            expect(call("start-status", "original"), (404, b"UNKNOWN"))
+            coordinator("DROP TRIGGER wal_start ON fixture_start_effect; DROP FUNCTION wal_start();")
+            coordinator("""
                 CREATE SEQUENCE rebound_start_seen;
                 CREATE FUNCTION rebound_start() RETURNS trigger LANGUAGE plpgsql AS $$
                 BEGIN

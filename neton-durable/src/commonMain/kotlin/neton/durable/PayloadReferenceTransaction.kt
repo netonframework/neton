@@ -47,7 +47,7 @@ internal class PayloadReferenceTransaction(private val db: DbContext, private va
                     // A caught JOIN failure must win before any deferred reference writes run.
                     db.requireDurableCommit()
                     if (proof.checks.isNotEmpty()) {
-                        db.execute("SET CONSTRAINTS ALL IMMEDIATE")
+                        db.flushDurableWrites()
                         proof.checks.values.forEach { it() }
                         // Shared admission excludes other drainers, not deferred effects in this transaction.
                         if (!admit(db)) throw PayloadReferencePaused()

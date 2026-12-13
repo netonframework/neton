@@ -215,7 +215,7 @@ class CompensationStore(private val db: DbContext) {
 
     // Deferred effects must run before proving the command and its audit still agree.
     private suspend fun DbContext.verifyWrite(id: String, expected: Row, attention: String? = null) {
-        execute("SET CONSTRAINTS ALL IMMEDIATE")
+        flushSagaWrites()
         if (lockOrNull(id) != expected) throw FinishFenced()
         if (attention != null && fetchAll("""
             SELECT 1 FROM ns_compensation_audit WHERE id=:id AND generation=:gen

@@ -201,7 +201,7 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
                   AND cursor_pos=:before AND manifest_version=:previous
             """.trimIndent(), scope(authority) + mapOf("cursor" to batch.nextCursor, "version" to version,
                 "before" to batch.cursor, "previous" to batch.expectedVersion)) != 1L) throw MigrationBatchConflict()
-            execute("SET CONSTRAINTS ALL IMMEDIATE")
+            flushDurableWrites()
             verifyPage?.invoke(this)
             if (payloads != payloadCheckpoint(query, receipt, bindings.size, targetOwner, retainUntilEpochMillis))
                 throw MigrationBatchConflict()
@@ -586,7 +586,7 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
     private suspend fun DbContext.checkManifest(authority: MigrationAuthority, before: Row, digest: String,
         activating: Boolean) {
         requireDurableCommit()
-        execute("SET CONSTRAINTS ALL IMMEDIATE")
+        flushDurableWrites()
         if (fetchAll("""
             SELECT 1 FROM nd_migration_control WHERE resource_id=:resource AND migration_id=:migration
               AND plan_digest=:plan AND controller_token=:token AND controller_until=CAST(:cutoff AS timestamptz)
@@ -1100,7 +1100,7 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
             UPDATE nd_migration_control SET phase=:phase
             WHERE resource_id=:resource AND migration_id=:migration AND phase='FROZEN'
         """.trimIndent(), scope(authority) + ("phase" to phase)) != 1L) throw MigrationBatchConflict()
-        execute("SET CONSTRAINTS ALL IMMEDIATE")
+        flushDurableWrites()
     }
 
     private fun verified(row: Row, version: Long, digest: String) =
@@ -1150,7 +1150,7 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
             RETURNING p.token,p.cutoff::text AS cutoff,p.checkpoint::text AS checkpoint
         """.trimIndent(), key + mapOf("lease" to leaseMillis, "takeover" to takeover)).singleOrNull()
             ?: throw MigrationBatchConflict()
-        execute("SET CONSTRAINTS ALL IMMEDIATE")
+        flushDurableWrites()
         val token = proposed.string("token")
         if (fetchAll("""
             SELECT 1 FROM nd_migration_control c WHERE resource_id=:resource AND migration_id=:migration

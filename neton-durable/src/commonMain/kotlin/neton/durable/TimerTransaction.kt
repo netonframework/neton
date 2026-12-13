@@ -160,7 +160,7 @@ internal class TimerTransaction(
                     // Command owners flush after inserting the audit, not before it.
                     if (commandEvidence == null) {
                         db.requireDurableCommit()
-                        db.execute("SET CONSTRAINTS ALL IMMEDIATE")
+                        db.flushDurableWrites()
                         scope.evidence.verify()
                         scope.requireOwner()
                     }

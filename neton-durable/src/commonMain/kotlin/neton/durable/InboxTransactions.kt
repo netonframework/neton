@@ -259,7 +259,7 @@ private suspend fun <R> DbContext.inInboxTransaction(identity: Any, scope: Inbox
     // A caught JOIN can leave valid staged rows in a rollback-only transaction.
     // Check the owning session before firing deferred triggers or reading exit evidence.
     requireDurableCommit()
-    if (boundary.checks.isNotEmpty()) execute("SET CONSTRAINTS ALL IMMEDIATE")
+    if (boundary.checks.isNotEmpty()) flushDurableWrites { throw InboxUnavailable() }
     for (verify in boundary.checks) {
         currentCoroutineContext().ensureActive()
         verify()

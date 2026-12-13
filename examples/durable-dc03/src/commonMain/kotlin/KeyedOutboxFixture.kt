@@ -527,6 +527,9 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
                 } catch (_: OutboxAdmissionRejected) {
                     ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
                     ctx.response.text("ADMISSION_REJECTED")
+                } catch (_: OutboxWriterUnavailable) {
+                    ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                    ctx.response.text("UNKNOWN")
                 } catch (_: SubmissionConflict) {
                     ctx.response.status = HttpStatus.CONFLICT
                     ctx.response.text("CONFLICT")

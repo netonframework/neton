@@ -178,7 +178,7 @@ class TimerMigration(private val db: DbContext, private val resource: String) {
     // Maintenance owns the transaction. Drain deferred triggers before the final evidence read,
     // not at COMMIT when a late timer or audit write could escape snapshot verification.
     private suspend fun DbContext.flushCutoverConstraints() {
-        execute("SET CONSTRAINTS ALL IMMEDIATE")
+        flushDurableWrites()
     }
 
     private class ProofRead<T>(val value: T)

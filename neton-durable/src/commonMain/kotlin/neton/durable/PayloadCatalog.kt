@@ -215,7 +215,7 @@ class PayloadCatalog private constructor(
 
     private suspend fun DbContext.verifyReservation(params: Map<String, String>, binding: String) {
         // RETURNING precedes deferred writes. Never issue a handle or start S3 CREATE on a changed grant.
-        execute("SET CONSTRAINTS ALL IMMEDIATE")
+        flushDurableWrites()
         if (fetchAll("""
             SELECT 1 FROM nd_payload WHERE $binding AND $migrationRestoreOpen AND state='UPLOADING'
               AND NOT cleanup_final AND integrity_problem IS NULL AND upload_until>clock_timestamp()
@@ -1145,7 +1145,7 @@ class PayloadCatalog private constructor(
     // RETURNING precedes deferred triggers. The tuple location is only compared inside this
     // transaction; the immutable hard deadline fences token reuse across transactions.
     private suspend fun DbContext.installedReader(params: Map<String, String>, written: Row): ReaderGrant {
-        execute("SET CONSTRAINTS ALL IMMEDIATE")
+        flushDurableWrites()
         val row = fetchAll("""
             SELECT version,extract(epoch FROM hard_until)::text AS deadline,
                 floor(extract(epoch FROM expires_at-clock_timestamp())*1000)::bigint AS remaining
@@ -1357,7 +1357,7 @@ class PayloadCatalog private constructor(
                         DELETE FROM nd_payload_reader WHERE $predicate AND token=CAST(:token AS uuid)
                           AND version=:version AND NOT available AND extract(epoch FROM hard_until)::text=:deadline
                     """.trimIndent(), identity + ("version" to version))
-                    execute("SET CONSTRAINTS ALL IMMEDIATE")
+                    flushDurableWrites()
                     // Delivery still has its original monotonic cutoff, independent of sweep eligibility.
                     if (released != 1L) deliveryClosed = true
                     else if (lockReader(params)) throw PayloadLeaseExpired()
@@ -1455,7 +1455,7 @@ class PayloadCatalog private constructor(
                 PayloadVersionDeleteAttempt(tenant, objectKey, recoveryStore, version, it.string("attempt"))
             }
             // A deferred write may have restored a reference or reader after the mark.
-            execute("SET CONSTRAINTS ALL IMMEDIATE")
+            flushDurableWrites()
             if (fetchAll("""
                 SELECT 1 FROM nd_payload WHERE $collectible AND state=:marked AND upload_phase=:phase
                   AND NOT cleanup_final AND integrity_problem IS NULL AND $migrationRestoreOpen AND $collectionBinding=:binding
@@ -1610,7 +1610,7 @@ class PayloadCatalog private constructor(
         probe?.finish(this)
         // Flush deferred changes before accepting the receipt. On failure the original RETIRING
         // obligation and any already committed proof probe survive together.
-        execute("SET CONSTRAINTS ALL IMMEDIATE")
+        flushDurableWrites()
         if (fetchAll("SELECT 1 FROM nd_payload WHERE $predicate AND $collectionBinding=:binding",
                 key(attempt.objectKey) + ("binding" to binding)).isEmpty() ||
             !exactDeleteSettled(attempt.objectKey, attempt.storageId, store, attempt.versionId, attempt.attemptId) ||
