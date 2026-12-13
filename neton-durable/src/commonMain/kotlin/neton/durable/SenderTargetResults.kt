@@ -331,7 +331,7 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
                     row.boolean("local") != localCallback)) throw OutboxAdmissionRejected()
             }
         }
-        bridge.verifyAtOwnerExit { verify() }
+        bridge.verifyAtOwnerExit(fixed.minOf { it.acceptUntil }, multipleTargets = fixed.size > 1) { verify() }
     }
 
     /** One SQL snapshot of the fixed local plan and all previously recorded terminals. */

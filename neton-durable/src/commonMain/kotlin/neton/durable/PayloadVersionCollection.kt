@@ -42,13 +42,19 @@ class PayloadVersionCollection internal constructor(
         return absent
     }
 
-    suspend fun collect(objectKey: String): Boolean = catalog.collectRecoverableVersion(objectKey, multipartStore, this)
+    // PostgreSQL accepts UUID aliases (including omitted hyphens), but storage addresses
+    // objects by exact bytes. Reject aliases before reserving a DELETE or an absence probe.
+    private val canonicalKey = Regex("[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+
+    suspend fun collect(objectKey: String): Boolean =
+        canonicalKey.matches(objectKey) && catalog.collectRecoverableVersion(objectKey, multipartStore, this)
 
     suspend fun cleanupBatch(limit: Int, retryMillis: Long): Int =
         catalog.cleanupRecoverableVersions(limit, retryMillis, multipartStore, this)
 
     /** After independently proven quiescence, settle the original attempt by exact absence only. */
-    suspend fun recover(objectKey: String): Boolean = catalog.recoverExactDelete(objectKey, multipartStore, this)
+    suspend fun recover(objectKey: String): Boolean =
+        canonicalKey.matches(objectKey) && catalog.recoverExactDelete(objectKey, multipartStore, this)
 
     /** Bounded recovery candidates are rescheduled durably even when proof is not yet available. */
     suspend fun reconcile(limit: Int, retryMillis: Long): Int =

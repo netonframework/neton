@@ -36,18 +36,45 @@ class OutboxRetention(private val db: DbContext, writer: OutboxWriter) {
         require(limit in 1..64)
         return bridge.retain {
             // V026 introduced retention before V029 added the fan-out column.
-            val hasGroups = fetchAll("""
-                SELECT 1 AS present FROM pg_catalog.pg_attribute
-                WHERE attrelid='nd_outbox'::regclass AND attname='fanout_invocation_id' AND NOT attisdropped
-            """.trimIndent()).isNotEmpty()
+            val schema = fetchAll("""
+                SELECT EXISTS (SELECT FROM pg_catalog.pg_attribute WHERE attrelid='nd_outbox'::regclass
+                    AND attname='fanout_invocation_id' AND NOT attisdropped) AS grouped,
+                    to_regclass('nd_outbox_continuation') IS NOT NULL AS reserved,
+                    to_regclass('nd_submission_slot') IS NOT NULL AS charged
+            """.trimIndent()).single()
+            val hasGroups = schema.boolean("grouped")
+            val reserved = schema.boolean("reserved")
+            val charged = schema.boolean("charged")
+            if (reserved && !hasGroups) throw OutboxCompactionRejected()
             fun intact(alias: String): String {
-                if (!hasGroups) return "TRUE"
                 val invocation = "$alias.fanout_invocation_id"
-                return "($invocation IS NULL OR ${outboxGroupIntact(invocation)})"
+                val group = if (hasGroups) "($invocation IS NULL OR ${outboxGroupIntact(invocation)})" else "TRUE"
+                val identity = if (charged)
+                    "$group AND EXISTS (SELECT FROM nd_submission_slot WHERE operation_id=$alias.operation_id)" else group
+                if (!reserved) return identity
+                // An unspent reservation or an unresolved peer still needs the original evidence.
+                return """
+                    $identity AND NOT EXISTS (
+                        SELECT FROM nd_outbox_continuation c
+                        LEFT JOIN nd_submission k ON k.operation_id=c.child_operation_id
+                        LEFT JOIN nd_outbox child ON child.operation_id=c.child_operation_id
+                        LEFT JOIN nd_outbox parent ON parent.operation_id=c.parent_operation_id
+                        WHERE $alias.operation_id IN (c.parent_operation_id,c.child_operation_id)
+                          AND ((k.namespace,k.tenant,k.caller_scope,k.submission_key,k.request_digest)=
+                               (c.namespace,c.tenant,c.caller_scope,c.child_key,c.child_digest)
+                            AND parent.delivery_state='HANDED_OFF' AND child.delivery_state='HANDED_OFF'
+                            AND parent.evidence_conflict IS NULL AND child.evidence_conflict IS NULL
+                            AND parent.delivery_trace_id IS NOT DISTINCT FROM child.delivery_trace_id
+                            AND parent.delivery_parent_span_id IS NOT DISTINCT FROM child.delivery_parent_span_id
+                            AND parent.fanout_invocation_id IS NULL AND child.fanout_invocation_id IS NULL) IS NOT TRUE
+                    )
+                """.trimIndent()
             }
+            // V079 charges permanent identities, including compacted ones.
+            val charge = if (charged) ",(SELECT slot FROM nd_submission_slot WHERE operation_id=s.operation_id)" else ""
             // Only these two fields may change. Keep compact fingerprints, not retained bodies, in memory.
             val fingerprint = """encode(sha256(convert_to(jsonb_build_array(
-                to_jsonb(s)-'details_compacted',to_jsonb(o)-'payload')::text,'UTF8')),'hex')"""
+                to_jsonb(s)-'details_compacted',to_jsonb(o)-'payload'$charge)::text,'UTF8')),'hex')"""
             val selected = fetchAll("""
                 SELECT o.operation_id::text AS id,$fingerprint AS witness
                 FROM nd_submission s JOIN nd_outbox o USING (namespace,tenant,caller_scope,operation_id)
@@ -61,7 +88,18 @@ class OutboxRetention(private val db: DbContext, writer: OutboxWriter) {
             // A batch may redact just one member. Do not lock busy siblings, but
             // reject a changed sibling (including a previously compacted receipt).
             suspend fun peerWitnesses(): Map<String, String> {
-                if (!hasGroups) return emptyMap()
+                if (!hasGroups && !reserved) return emptyMap()
+                val continuations = if (!reserved) "" else """
+                    UNION ALL
+                    SELECT 'reservation:'||c.parent_operation_id::text AS id,
+                        encode(sha256(convert_to(jsonb_build_array(c,s,o$charge)::text,'UTF8')),'hex') AS witness
+                    FROM nd_outbox_continuation c
+                    LEFT JOIN nd_submission s ON s.operation_id IN (c.parent_operation_id,c.child_operation_id)
+                        AND NOT EXISTS (SELECT FROM chosen WHERE chosen.operation_id=s.operation_id)
+                    LEFT JOIN nd_outbox o ON o.operation_id=s.operation_id
+                    WHERE c.parent_operation_id IN (SELECT operation_id FROM chosen)
+                       OR c.child_operation_id IN (SELECT operation_id FROM chosen)
+                """.trimIndent()
                 return fetchAll("""
                     WITH chosen AS (
                         SELECT operation_id,fanout_invocation_id FROM nd_outbox
@@ -72,6 +110,7 @@ class OutboxRetention(private val db: DbContext, writer: OutboxWriter) {
                     FROM nd_outbox o JOIN nd_submission s USING(operation_id)
                     WHERE o.fanout_invocation_id IN (SELECT fanout_invocation_id FROM chosen)
                       AND NOT EXISTS (SELECT 1 FROM chosen WHERE chosen.operation_id=o.operation_id)
+                    $continuations
                 """.trimIndent(), args).associate { it.string("id") to it.string("witness") }
             }
             val peers = peerWitnesses()

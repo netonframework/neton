@@ -1,4 +1,4 @@
-"""DC-18: preclaimed child keys and concurrent redemption at the V055 writer limit."""
+"""DC-18/DC-28: full V055 writer, concurrent redemption and retention with permanent identities."""
 import argparse
 import json
 import os
@@ -12,10 +12,12 @@ from unittest.mock import patch
 from durable_dc03 import ROOT, database, expect, request, start
 
 
-def run(binary):
+def run(binary, slots=False):
     with ExitStack() as stack:
         uri, sql = stack.enter_context(database("outbox_migration"))
         sql((ROOT / "neton-durable/sql/postgresql/V055__outbox_continuation_admission.sql").read_text())
+        if slots:
+            sql((ROOT / "neton-durable/sql/postgresql/V079__outbox_submission_slots.sql").read_text())
         sql("""
             INSERT INTO nd_outbox_continuation_profile
             SELECT singleton,resource_id,generation,4,1 FROM nd_outbox_writer WHERE singleton;
@@ -30,6 +32,7 @@ def run(binary):
         with patch.dict(os.environ, DC03_OUTBOX_CONTINUATION_FIXTURE="1"):
             _, first = start(stack, binary, "outbox", uri, auth)
             _, second = start(stack, binary, "outbox", uri, auth)
+        _, maintenance = start(stack, binary, "outbox", uri, auth)
 
         def call(port, namespace, op, **fields):
             body = json.dumps(dict(deadline=deadline, **fields))
@@ -75,6 +78,25 @@ def run(binary):
         expect(call(first, "alpha", "normal", key="overflow"), paused)
         expect(counts(), "3|3|1|1|0")
 
+        def compact():
+            return request(maintenance, "/outbox/compact", "1", auth)
+
+        def charges():
+            if not slots:
+                return ""
+            return sql("SELECT slot,operation_id FROM nd_submission_slot WHERE operation_id IS NOT NULL ORDER BY slot;")
+
+        # The parent alone is confirmed. Advance only its retention clock, not the child deadline.
+        sql("""
+            UPDATE nd_outbox SET delivery_state='HANDED_OFF',attempts=1,receipt_id='parent-proof'
+                WHERE operation_id=:'parent';
+            UPDATE nd_submission SET retention_until=1 WHERE operation_id=:'parent';
+        """, parent=parent)
+        expect(compact(), (200, b"0"))
+        expect(sql("SELECT payload FROM nd_outbox WHERE operation_id=:'id';", id=parent), "7")
+        sql("UPDATE nd_submission SET retention_until=:'retain' WHERE operation_id=:'id';",
+            retain=deadline + 600, id=parent)
+
         barrier = Barrier(2, timeout=5)
 
         def redeem(port):
@@ -100,8 +122,93 @@ def run(binary):
         """, parent=parent), child)
         print("DC-18 Outbox reservation PASS: preclaimed key rollback, full writer, concurrent original-ID redemption once")
 
+        original_slots = charges()
+        if slots:
+            expect(len(original_slots.splitlines()), 4)
+        # A stored digest alone does not prove the spent child is still the promised envelope.
+        sql("UPDATE nd_outbox SET payload='substituted' WHERE operation_id=:'id';", id=child)
+        expect(call(second, "beta", "redeem", parent=parent), paused)
+        expect(call(first, "beta", "begin", key="order"), paused)
+        sql("UPDATE nd_outbox SET payload='7' WHERE operation_id=:'id';", id=child)
+        expect(accepted(first, "beta", "redeem", parent=parent), child)
+        expect(counts(), "4|4|1|1|1")
+        sql("UPDATE nd_submission SET retention_until=1 WHERE operation_id=:'id';", id=parent)
+        expect(compact(), (200, b"0"))  # Spent, but still READY.
+        sql("""
+            UPDATE nd_outbox SET delivery_state='HANDED_OFF',attempts=1,receipt_id='child-proof'
+                WHERE operation_id=:'child';
+            CREATE SEQUENCE retention_fault;
+            CREATE SEQUENCE retention_fault_completed;
+            CREATE FUNCTION disturb_child() RETURNS trigger LANGUAGE plpgsql AS $$
+            DECLARE child_id uuid; attempt bigint; prior_slot integer;
+            BEGIN
+                SELECT child_operation_id INTO STRICT child_id FROM nd_outbox_continuation
+                    WHERE parent_operation_id=NEW.operation_id;
+                attempt := nextval('retention_fault');
+                IF attempt=1 THEN
+                    UPDATE nd_outbox SET receipt_id='substituted' WHERE operation_id=child_id;
+                ELSIF attempt=3 THEN
+                    -- Keep both foreign keys and the total charge count valid, but reassign the parent.
+                    SELECT slot INTO STRICT prior_slot FROM nd_submission_slot WHERE operation_id=NEW.operation_id;
+                    DELETE FROM nd_submission_slot WHERE slot=4096 AND operation_id IS NULL;
+                    UPDATE nd_submission_slot SET slot=4096 WHERE operation_id=NEW.operation_id;
+                    INSERT INTO nd_submission_slot(slot) VALUES (prior_slot);
+                ELSE
+                    DELETE FROM nd_outbox WHERE operation_id=child_id;
+                    IF to_regclass('nd_submission_slot') IS NOT NULL THEN
+                        -- SET CONSTRAINTS ALL IMMEDIATE is draining this trigger. Both directions
+                        -- of the slot FK must hold at the end of this single SQL statement.
+                        WITH released AS (
+                            UPDATE nd_submission_slot SET operation_id=NULL WHERE operation_id=child_id RETURNING slot
+                        )
+                        DELETE FROM nd_submission WHERE operation_id=child_id AND EXISTS (SELECT FROM released);
+                    ELSE
+                        DELETE FROM nd_submission WHERE operation_id=child_id;
+                    END IF;
+                    IF NOT FOUND THEN RAISE EXCEPTION 'missing child charge'; END IF;
+                END IF;
+                PERFORM nextval('retention_fault_completed');
+                RETURN NULL;
+            END $$;
+            CREATE CONSTRAINT TRIGGER disturb_child AFTER UPDATE OF details_compacted ON nd_submission
+                DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION disturb_child();
+        """, child=child)
+
+        def pair():
+            return sql("""
+                SELECT s.operation_id,s.details_compacted,o.payload,o.receipt_id
+                FROM nd_submission s JOIN nd_outbox o USING(operation_id)
+                WHERE s.namespace='beta' ORDER BY s.submission_key;
+            """)
+
+        intact = f"{parent}|f|7|parent-proof\n{child}|f|7|child-proof"
+        expect(pair(), intact)
+        for attempt in range(1, 4 if slots else 3):
+            response = compact()
+            expect(sql("SELECT last_value,is_called FROM retention_fault;"), f"{attempt}|t")
+            expect(sql("SELECT last_value,is_called FROM retention_fault_completed;"), f"{attempt}|t")
+            expect(response, (503, b"UNKNOWN"))
+            expect(pair(), intact)
+            expect(charges(), original_slots)
+            expect(counts(), "4|4|1|1|1")
+            expect(call(first, "alpha", "normal", key="overflow"), paused)
+        sql("DROP TRIGGER disturb_child ON nd_submission; DROP FUNCTION disturb_child();")
+        expect(compact(), (200, b"1"))
+        expect(pair(), f"{parent}|t||parent-proof\n{child}|f|7|child-proof")
+        expect(accepted(second, "beta", "redeem", parent=parent), child)
+        sql("UPDATE nd_submission SET retention_until=2 WHERE operation_id=:'id';", id=child)
+        expect(compact(), (200, b"1"))
+        expect(compact(), (200, b"0"))
+        expect(pair(), f"{parent}|t||parent-proof\n{child}|t||child-proof")
+        expect(call(first, "alpha", "normal", key="overflow"), paused)
+        expect(counts(), "4|4|1|1|1")
+        expect(charges(), original_slots)
+        print(f"DC-18/DC-28 PASS: continuation retention preserves both receipts and charges, V079={slots}")
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
-    run(parser.parse_args().binary.resolve(strict=True))
+    binary = parser.parse_args().binary.resolve(strict=True)
+    run(binary)
+    run(binary, slots=True)

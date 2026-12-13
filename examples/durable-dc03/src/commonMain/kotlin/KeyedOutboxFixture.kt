@@ -95,6 +95,7 @@ private data class OutboxInput(
     val destination: String = "notifications", val target: String = "ledger",
     val subscriptionVersion: Int = 1, val schemaVersion: Int = 1,
     val retentionDeadline: Long? = null,
+    val firstDeadline: Long? = null,
 ) {
     fun submission() = Submission(key, destination, target, subscriptionVersion, "order-created",
         schemaVersion, payload, deadline, deadline, retentionDeadline ?: deadline)
@@ -719,7 +720,8 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
                             check(execute("INSERT INTO outbox_fixture_business(submission_key) VALUES (:key)",
                                 mapOf("key" to input.key)) == 1L)
                             val ids = List(8) { index ->
-                                val event = input.copy(key = "${input.key}-$index").submission()
+                                val event = input.copy(key = "${input.key}-$index",
+                                    deadline = if (index == 0) input.firstDeadline ?: input.deadline else input.deadline).submission()
                                 val receipt = if (op == "batch-join") transaction(outbox) { outbox.enqueue(event) }
                                     else outbox.enqueue(event)
                                 receipt.operationId

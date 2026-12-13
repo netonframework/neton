@@ -34,6 +34,11 @@ def run(binary, multipart):
             CREATE TABLE fixture_external_version (object_key uuid,token uuid,version text,PRIMARY KEY(object_key,token));
             CREATE TABLE fixture_delete_quiescence (tenant text,object_key uuid,attempt_id uuid,storage_id text,version_id text);
             CREATE TABLE probe_commits(kind text PRIMARY KEY);
+            CREATE SEQUENCE delete_probe_attempts;
+            CREATE FUNCTION witness_delete_probe() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN PERFORM nextval('delete_probe_attempts'); RETURN NEW; END $$;
+            CREATE TRIGGER witness_delete_probe BEFORE INSERT ON nd_payload_external_probe
+                FOR EACH ROW WHEN (NEW.kind='VERSION_DELETE_PROOF') EXECUTE FUNCTION witness_delete_probe();
             CREATE FUNCTION observe_probe_commit() RETURNS trigger LANGUAGE plpgsql AS $$
             BEGIN
                 -- A negative observation may retire a probe without changing the catalog.
@@ -74,6 +79,7 @@ def run(binary, multipart):
             if method != "DELETE" or not pinned(path):
                 return False
             expect(reply.status, 204)
+            expect(urlsplit(path).path.rsplit("/", 1)[-1], key)
             committed.set()
             assert release.wait(8), "DELETE response barrier did not release"
             exited.set()
@@ -151,16 +157,27 @@ def run(binary, multipart):
         assert original
         alternate = json.loads(store.aws("put-object", "--key", key, "--body", str(store.body), check=True).stdout)["VersionId"]
         assert alternate != original
+        # An independent writer starts before retirement but completes only after the DELETE executor dies.
+        late_upload = json.loads(store.aws("create-multipart-upload", "--key", key, check=True).stdout)["UploadId"]
+        late_part = json.loads(store.aws("upload-part", "--key", key, "--upload-id", late_upload,
+                                         "--part-number", "1", "--body", str(store.body), check=True).stdout)["ETag"]
         sql("UPDATE nd_payload SET retain_until=clock_timestamp(),upload_until=clock_timestamp() WHERE object_key=:'key';", key=key)
         collect = "multipart-collect" if multipart else "direct-collect-version"
         recover = f"{prefix}-recover-delete"
         refused = (409, b"REFUSED")
+        # PostgreSQL resolves the compact spelling to this row; MinIO would see a different key.
+        alias = uuid.UUID(key).hex
+        expect(sql("SELECT object_key FROM nd_payload WHERE object_key=:'alias'::uuid;", alias=alias), key)
+        expect(call(collect, alias), refused)
+        expect(sql("SELECT count(*) FROM nd_payload_version_delete;"), "0")
+        expect((len(deletes), len(probes)), (0, 0))
         with unread_post(port, f"/payload/{collect}", key, auth):
             assert committed.wait(8), "MinIO never committed the exact DELETE"
             attempt, storage_id, version = sql("""
                 SELECT attempt_id,storage_id,version_id FROM nd_payload_version_delete WHERE object_key=:'key' AND settled_at IS NULL;
             """, key=key).split("|")
             expect(version, original)
+            expect(call(f"{prefix}-attach", upload), refused)
             expect(call(recover, key), refused)
             expect(call(collect, key), refused)
             expect(call("io-drain/start", "test-cut|10000"), refused)
@@ -168,7 +185,13 @@ def run(binary, multipart):
             kill(proc)
         release.set()
         assert exited.wait(5), "original executor response is not drained"
+        late = json.loads(store.aws("complete-multipart-upload", "--key", key, "--upload-id", late_upload,
+                                    "--multipart-upload", json.dumps({"Parts": [{"PartNumber": 1, "ETag": late_part}]}),
+                                    check=True).stdout)["VersionId"]
+        assert late not in (original, alternate)
         proc, port = boot()
+        expect(call(f"{prefix}-attach", upload), refused)
+        expect(sql("SELECT state,provider_version,cleanup_final FROM nd_payload;"), f"RETIRING|{original}|f")
         sql("INSERT INTO fixture_delete_quiescence VALUES (:'tenant',:'key',:'attempt',:'store',:'version');",
             tenant=tenant, key=key, attempt=str(uuid.uuid4()), store=storage_id, version=original)
         expect(call(recover, key), refused)
@@ -176,6 +199,13 @@ def run(binary, multipart):
         sql("INSERT INTO fixture_delete_quiescence VALUES (:'tenant',:'key',:'attempt',:'store',:'version');",
             tenant=tenant, key=key, attempt=attempt, store=storage_id, version=original)
         fake_404.set()
+        # The correct executor proof must not authorize a probe against an alias after restart.
+        attempts = sql("SELECT last_value,is_called FROM delete_probe_attempts;")
+        assert attempts.endswith("|t")
+        expect(call(recover, alias), refused)
+        expect(sql("SELECT last_value,is_called FROM delete_probe_attempts;"), attempts)
+        expect(len(probes), 0)
+        expect(sql("SELECT count(*) FROM nd_payload_external_probe;"), "0")
         expect(call(recover, key), refused)
         expect(len(probes), 1)
         expect(sql("SELECT state,cleanup_final FROM nd_payload WHERE object_key=:'key';", key=key), "RETIRING|f")
@@ -288,12 +318,19 @@ def run(binary, multipart):
         expect(sql("DELETE FROM nd_payload_ref WHERE object_key=:'key' RETURNING owner;", key=key), "owner")
         expect(ok(recover, key), "COLLECTED")
         expect(ok(collect, key), "COLLECTED")
+        expect(call(recover, alias), refused)
+        expect(call(collect, alias), refused)
+        expect(call(f"{prefix}-attach", upload), refused)
         expect(len(deletes), 1)
         expect(len(probes), 4 if multipart else 5)
+        for path in deletes + probes:
+            expect(urlsplit(path).path.rsplit("/", 1)[-1], key)
+            expect(pinned(path), True)
         expect(sql("SELECT state,cleanup_final FROM nd_payload WHERE object_key=:'key';", key=key), "DELETED|t")
         stages = ["MULTIPART_VERIFY"] if multipart else ["DIRECT_CLOSE", "DIRECT_VERIFY"]
         expect(sql("SELECT kind FROM probe_commits ORDER BY kind;").splitlines(), stages + ["VERSION_DELETE_PROOF"])
         store.aws("head-object", "--key", key, "--version-id", alternate, check=True)
+        expect(json.loads(store.aws("head-object", "--key", key, check=True).stdout)["VersionId"], late)
         wait_for(lambda: call("io-drain/start", "test-cut|10000"), lambda response: response == (200, b"QUIESCENT"),
                  "ordinary drain only opens after the recovery probe retires")
         print(f"DC-33/DC-38 exact DELETE recovery PASS: {prefix}; one DELETE, original tombstone settled, newer version intact")

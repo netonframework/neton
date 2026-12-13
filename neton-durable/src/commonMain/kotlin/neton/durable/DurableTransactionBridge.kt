@@ -172,9 +172,16 @@ internal class DurableTransactionBridge(private val db: DbContext, private val w
     suspend fun hasSharedAdmission(): Boolean = currentCoroutineContext()[Enlistment]?.shared == true
 
     // Nested JOINs must wait for the outer business block, including any subsequent SQL.
-    suspend fun verifyAtOwnerExit(check: suspend () -> Unit) {
+    suspend fun verifyAtOwnerExit(acceptUntil: Long? = null, multipleTargets: Boolean = false, check: suspend () -> Unit) {
         requireEnlisted()
-        checkNotNull(currentCoroutineContext()[Enlistment]).checks.add(check)
+        val proof = checkNotNull(currentCoroutineContext()[Enlistment])
+        proof.checks.add(check)
+        if (acceptUntil != null) {
+            proof.earliest = minOf(proof.earliest ?: acceptUntil, acceptUntil)
+        }
+        // A single final row check already compares the database clock. A later
+        // check, or a scan across multiple targets, can outlive that comparison.
+        proof.lastDeadline = if (multipleTargets) null else acceptUntil
     }
 
     suspend fun recordCallbackAttachment(operation: String) {
@@ -233,7 +240,14 @@ internal class DurableTransactionBridge(private val db: DbContext, private val w
                 // All children have joined. Keep attachment evidence visible, but never revive enqueue rights.
                 if (proof.checks.isNotEmpty()) withContext(proof) {
                     db.execute("SET CONSTRAINTS ALL IMMEDIATE")
-                    proof.checks.forEach { it() }
+                    for (verify in proof.checks) {
+                        currentCoroutineContext().ensureActive()
+                        verify()
+                    }
+                    proof.earliest?.let { cutoff ->
+                        if (cutoff != proof.lastDeadline && !db.withinOriginalLease(cutoff.toString()))
+                            throw OutboxAdmissionRejected()
+                    }
                 }
                 currentCoroutineContext().ensureActive()
                 value
@@ -277,6 +291,8 @@ internal class DurableTransactionBridge(private val db: DbContext, private val w
         var owner: Job? = null
         var shared = false
         var route: Route? = null
+        var earliest: Long? = null
+        var lastDeadline: Long? = null
         val checks = mutableListOf<suspend () -> Unit>()
         val attachments = mutableSetOf<String>()
         var failure: Throwable? = null

@@ -119,6 +119,60 @@ def verify_persisted_event(binary):
         print("DC-18/DC-54 EVENT PASS: AFTER drift rolls back business, key and slot; original keys replay once")
 
 
+def mixed_deadlines(binary):
+    with ExitStack() as stack:
+        uri, sql = stack.enter_context(database("outbox"))
+        token = secrets.token_hex(32)
+        # Only stall the last envelope read after deferred writes have run.
+        # The sequence survives rollback and proves the first check was in time.
+        sql("""
+            ALTER TABLE nd_outbox RENAME TO fixture_envelopes;
+            CREATE SEQUENCE exit_checks;
+            CREATE FUNCTION arm_exit() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                IF NEW.submission_key LIKE '%-0' THEN
+                    PERFORM set_config('fixture.first_id',NEW.operation_id::text,true);
+                ELSIF NEW.submission_key LIKE '%-7' THEN
+                    PERFORM set_config('fixture.last_id',NEW.operation_id::text,true);
+                END IF;
+                RETURN NULL;
+            END $$;
+            CREATE CONSTRAINT TRIGGER arm_exit AFTER INSERT ON nd_submission
+                DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION arm_exit();
+            CREATE FUNCTION hold_exit(op uuid, cutoff bigint) RETURNS boolean LANGUAGE plpgsql AS $$
+            BEGIN
+                IF op::text=current_setting('fixture.first_id',true) AND clock_timestamp()<to_timestamp(cutoff) THEN
+                    PERFORM set_config('fixture.cutoff',cutoff::text,true);
+                    PERFORM nextval('exit_checks');
+                ELSIF op::text=current_setting('fixture.last_id',true) AND
+                      nullif(current_setting('fixture.cutoff',true),'') IS NOT NULL THEN
+                    PERFORM pg_sleep_until(to_timestamp(current_setting('fixture.cutoff')::bigint)+interval '10 milliseconds');
+                    PERFORM nextval('exit_checks');
+                END IF;
+                RETURN true;
+            END $$;
+            CREATE VIEW nd_outbox AS SELECT * FROM fixture_envelopes WHERE hold_exit(operation_id,accept_until);
+        """)
+        _, port = start(stack, binary, "outbox", uri, token)
+        for index, route in enumerate(("batch", "batch-join"), 1):
+            cutoff = int(sql("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint+2;"))
+            wire = json.dumps(dict(key=route, deadline=cutoff+600, firstDeadline=cutoff))
+            expect(request(port, "/outbox/"+route, wire, token), (409, b"ADMISSION_REJECTED"))
+            expect(sql("SELECT last_value,is_called FROM exit_checks;"), f"{2*index}|t")
+            expect(sql("SELECT (SELECT count(*) FROM outbox_fixture_business),"
+                       "(SELECT count(*) FROM nd_submission),count(*) FROM fixture_envelopes;"), "0|0|0")
+        sql("DROP TRIGGER arm_exit ON nd_submission; DROP VIEW nd_outbox; ALTER TABLE fixture_envelopes RENAME TO nd_outbox;")
+        for route in ("batch", "batch-join"):
+            wire = json.dumps(dict(key=route, deadline=cutoff+600))
+            status, saved = request(port, "/outbox/"+route, wire, token)
+            expect(status, 200)
+            expect(len(set(json.loads(saved))), 8)
+            for i, receipt in enumerate(json.loads(saved)):
+                lookup = json.dumps(dict(key=f"{route}-{i}"))
+                expect(request(port, "/outbox/find", lookup, token), (200, receipt.encode()))
+        print("DC-17/DC-54 PASS: mixed deadlines fence the whole batch; original keys recover after rollback")
+
+
 def run(binary):
     with ExitStack() as stack:
         uri, sql = stack.enter_context(database("outbox"))
@@ -308,4 +362,5 @@ if __name__ == "__main__":
     parser.add_argument("binary", type=Path)
     binary = str(parser.parse_args().binary.resolve())
     verify_persisted_event(binary)
+    mixed_deadlines(binary)
     run(binary)

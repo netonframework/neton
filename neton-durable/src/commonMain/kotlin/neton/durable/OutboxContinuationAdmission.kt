@@ -61,6 +61,13 @@ internal class OutboxContinuationAdmission(private val db: DbContext, scope: Out
              (child.operation_id IS NOT NULL AND keyed.operation_id IS NOT DISTINCT FROM child.operation_id
               AND child.request_digest=c.child_digest AND event.operation_id IS NOT NULL
               AND event.fanout_invocation_id IS NULL AND event.kind='EVENT' AND event.reply_mode='NONE'
+              AND event.destination=:destination AND event.target_id=:target
+              AND event.subscription_version=:subscription AND event.operation_type=:operation
+              AND event.schema_version=:schema AND event.accept_until=:accept AND event.execute_until=:execute
+              AND child.retention_until=:retain
+              AND ((NOT child.details_compacted AND event.payload=:payload) OR
+                   (child.details_compacted AND event.payload='' AND event.delivery_state='HANDED_OFF'
+                    AND event.receipt_id IS NOT NULL AND child.retention_until<=extract(epoch FROM clock_timestamp())))
               AND event.delivery_trace_id IS NOT DISTINCT FROM o.delivery_trace_id
               AND event.delivery_parent_span_id IS NOT DISTINCT FROM o.delivery_parent_span_id)) AS consistent
         FROM nd_outbox_continuation c
@@ -77,7 +84,12 @@ internal class OutboxContinuationAdmission(private val db: DbContext, scope: Out
           (c.namespace,c.tenant,c.caller_scope,c.child_operation_id)
         WHERE c.parent_operation_id=CAST(CAST(:parent AS text) AS uuid)
           AND c.namespace=:ns AND c.tenant=:tenant AND c.caller_scope=:caller
-    """.trimIndent(), args(parent, continuation) + ("accept" to continuation.acceptUntil)).singleOrNull()?.let { row ->
+    """.trimIndent(), args(parent, continuation) + mapOf(
+        "destination" to continuation.destination, "target" to continuation.targetId,
+        "subscription" to continuation.subscriptionVersion, "operation" to continuation.operationType,
+        "schema" to continuation.schemaVersion, "payload" to continuation.payload,
+        "accept" to continuation.acceptUntil, "execute" to continuation.executeUntil,
+        "retain" to continuation.retentionUntil)).singleOrNull()?.let { row ->
         if (!row.boolean("matches")) throw SubmissionConflict()
         if (!row.boolean("parent_present") || row.stringOrNull("resource_id") == null) throw OutboxWriterUnavailable()
         if (!row.boolean("consistent")) throw OutboxAdmissionRejected()

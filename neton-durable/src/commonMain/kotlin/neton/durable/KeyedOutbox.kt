@@ -323,7 +323,7 @@ class DurableClient(
             val message = row.string("message")
             val traceId = inheritedTrace?.traceId ?: trace?.traceId
             val parentSpan = inheritedTrace?.parentSpanId ?: trace?.spanId
-            bridge.verifyAtOwnerExit {
+            bridge.verifyAtOwnerExit(submission.acceptUntil) {
                 verifyEvent(id, submission, traceId, parentSpan, fresh = true, message = message)
             }
             // Continuations verify after the reservation or enlisted effect instead.

@@ -181,6 +181,11 @@ def run(binary):
         expect(sql("SELECT count(*) FROM nd_payload_ref;"), "0")
         print("DC-54 ordinary payload bridge PASS: unprepared and foreign joins rejected, outer rollback leaves no reference")
         expire(key)
+        alias = key.replace("-", "")
+        expect(call("attach", f"{alias}|owner"), (409, b"REFUSED"))
+        expect(call("collect", alias), (409, b"REFUSED"))
+        expect(state(key), "STAGED")
+        expect(exists(key), True)
 
         with ThreadPoolExecutor(max_workers=2) as pool:
             with hold_table(sql, "payload_attach_gate") as blocked:
@@ -191,6 +196,11 @@ def run(binary):
             expect(attaching.result(), (200, b"ATTACHED"))
             expect(collecting.result(), (409, b"REFUSED"))
             expect(exists(key), True)
+            expect(call("read", f"{alias}|owner|{uuid.uuid4()}"), (409, b"REFUSED"))
+            expect(call("detach", f"{alias}|owner"), (409, b"REFUSED"))
+            expect(state(key), "LIVE")
+            expect(sql("SELECT count(*) FROM nd_payload_ref;"), "1")
+            print("DC-33/DC-38 PASS: UUID aliases cannot attach, read, detach or retire a different object address")
             expect(call("read-in-transaction", f"{key}|owner|{uuid.uuid4()}"), (409, b"REFUSED"))
             expect(sql("SELECT count(*) FROM nd_payload_reader;"), "0")
             with hold_table(sql, "payload_read_gate") as blocked:

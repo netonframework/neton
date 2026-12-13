@@ -76,7 +76,9 @@ class PayloadCatalog private constructor(
         require(tenant.isNotBlank())
     }
 
-    private val predicate = "tenant=:tenant AND object_key=CAST(:key AS uuid)"
+    // PostgreSQL accepts alternate UUID spellings, but external I/O uses the literal object key.
+    // Keep the indexed lookup and require the same canonical address before issuing any grant.
+    private val predicate = "tenant=:tenant AND object_key=CAST(:key AS uuid) AND object_key::text=CAST(:key AS text)"
     private val ioDrain = if (ioDrainEnabled) PayloadIoDrain(db, tenant, closedExternal) else null
     private val references = PayloadReferenceTransaction(db, ::requireReferenceIsolation)
     // Old catalog profiles do not require V040.
