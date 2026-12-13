@@ -13,6 +13,7 @@ import kotlinx.serialization.json.JsonElement
 import neton.database.adapter.sqlx.isPostgresLockUnavailable
 import neton.database.api.DbContext
 import neton.database.api.Row
+import neton.durable.AuthorityLookup
 import neton.durable.CommandDecision
 import neton.durable.CommandDenied
 import neton.durable.CommandReceipt
@@ -179,6 +180,47 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
                 }
             }
         } ?: SerialSagaAuthorityStatus.Unknown
+    }
+
+    suspend fun awaitStartTerminal(flow: String, originalKey: String, waitMillis: Long,
+        authorize: suspend () -> Boolean): SerialSagaAuthorityStatus =
+        awaitSerialStartTerminal(waitMillis) { findStart(flow, originalKey, authorize) }
+
+    /** Original decision only. Never submit a command to recover a lost reply. */
+    suspend fun managementAudit(receiptId: String, actor: String,
+        authorize: suspend () -> Boolean): AuthorityLookup<SerialSagaManagementAudit> {
+        validateSerialReceipt(receiptId, actor)
+        return localAudit(authorize) {
+            readSerialAudit(scope, effects, actor, "c.receipt_id=CAST(:receipt AS uuid)", mapOf("receipt" to receiptId))
+        }
+    }
+
+    suspend fun findManagementAudit(key: SerialSagaCommandKey, actor: String,
+        authorize: suspend () -> Boolean): AuthorityLookup<SerialSagaManagementAudit> {
+        validateSerialCommand(key, actor)
+        return localAudit(authorize) { readSerialCommand(scope, effects, actor, key) }
+    }
+
+    private suspend fun localAudit(authorize: suspend () -> Boolean,
+        read: suspend DbContext.() -> AuthorityLookup<SerialSagaManagementAudit>): AuthorityLookup<SerialSagaManagementAudit> {
+        boundary()
+        return withTimeoutOrNull(5_000) {
+            if (!authorize()) throw CommandDenied()
+            val result = try {
+                db.transaction {
+                    requireSerialSagaLocalRead(scope, writerEpoch, writeDb)
+                    read()
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                currentCoroutineContext().ensureActive()
+                AuthorityLookup.Unknown
+            }
+            if (!authorize()) throw CommandDenied()
+            currentCoroutineContext().ensureActive()
+            result
+        } ?: AuthorityLookup.Unknown
     }
 
     suspend fun status(sagaId: String): SerialSagaStatus? {

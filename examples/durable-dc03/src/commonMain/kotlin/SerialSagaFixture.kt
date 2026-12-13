@@ -96,7 +96,7 @@ private data class SerialWait(val sagaId: String? = null, val waitMillis: Long, 
     val startKey: String? = null)
 
 @Serializable
-private data class SerialAuditQuery(val plan: SerialSagaMigrationPlan, val receiptId: String? = null,
+private data class SerialAuditQuery(val plan: SerialSagaMigrationPlan? = null, val receiptId: String? = null,
     val kind: String? = null, val commandId: String? = null)
 
 internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, auth: String, db: DbContext) {
@@ -199,7 +199,7 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
             else listOf("dispatch", "query")
             val cutoverRoutes = if (migration != null) listOf("move-prepare", "move-next", "move-reserve", "move-reservation", "move-freeze",
                 "move-retirement", "move-activate", "move-activation") else emptyList()
-            val auditRoutes = if (migration != null) listOf("management-audit", "await-terminal") else emptyList()
+            val auditRoutes = if (migration != null) listOf("management-audit", "local-management-audit", "await-terminal") else emptyList()
             val workerRoutes = if (saga != null && getEnv("DC03_TRACE_SERIAL_STOP_CONTROL") == "1")
                 listOf("worker-stop", "nested-tick") else emptyList()
             for (operation in routes + cutoverRoutes + auditRoutes + workerRoutes) post("/serial/$operation") { ctx ->
@@ -328,13 +328,13 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
                             }
                         }
                         val result = when {
-                            plan == null && query.startKey != null -> checkNotNull(saga).findStart("checkout", query.startKey, allowed)
+                            plan == null && query.startKey != null -> checkNotNull(saga).awaitStartTerminal("checkout", query.startKey, query.waitMillis, allowed)
                             plan == null -> checkNotNull(saga).awaitTerminal(requireNotNull(query.sagaId), query.waitMillis, allowed)
                             plan.scope != scope || plan.target != endpoint -> SerialSagaAuthorityStatus.Unknown
                             else -> SerialSagaAuthorityRead(db, plan, businessTables) { pinned ->
                                 proof("move-retirement", pinned)?.let { json.decodeFromString<SerialSagaRetirement>(it).authorityProof() }
                             }.let { reader ->
-                                if (query.startKey != null) reader.findStart("checkout", query.startKey, allowed)
+                                if (query.startKey != null) reader.awaitStartTerminal("checkout", query.startKey, query.waitMillis, allowed)
                                 else reader.awaitTerminal(requireNotNull(query.sagaId), query.waitMillis, allowed)
                             }
                         }
@@ -348,13 +348,14 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
                             }
                         }
                     }
-                    "management-audit" -> {
+                    "management-audit", "local-management-audit" -> {
                         val query = json.decodeFromString<SerialAuditQuery>(raw)
-                        if (query.plan.scope != scope || query.plan.target != endpoint) {
+                        require((operation == "local-management-audit") == (query.plan == null))
+                        if (query.plan != null && (query.plan.scope != scope || query.plan.target != endpoint)) {
                             ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
                             return@post ctx.response.text("UNKNOWN")
                         }
-                        val reader = SerialSagaAuthorityRead(db, query.plan, businessTables) { plan ->
+                        val reader = if (query.plan == null) null else SerialSagaAuthorityRead(db, query.plan, businessTables) { plan ->
                             proof("move-retirement", plan)?.let { json.decodeFromString<SerialSagaRetirement>(it).authorityProof() }
                         }
                         val allowed: suspend () -> Boolean = {
@@ -362,7 +363,8 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
                         }
                         val audit = if (query.receiptId != null) {
                             require(query.kind == null && query.commandId == null)
-                            reader.managementAudit(query.receiptId, "operator", allowed)
+                            if (reader == null) checkNotNull(saga).managementAudit(query.receiptId, "operator", allowed)
+                            else reader.managementAudit(query.receiptId, "operator", allowed)
                         } else {
                             val id = requireNotNull(query.commandId)
                             val key = when (query.kind) {
@@ -371,7 +373,8 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
                                 "recover" -> SerialSagaCommandKey.Recovery("checkout", id)
                                 else -> throw IllegalArgumentException()
                             }
-                            reader.findManagementAudit(key, "operator", allowed)
+                            if (reader == null) checkNotNull(saga).findManagementAudit(key, "operator", allowed)
+                            else reader.findManagementAudit(key, "operator", allowed)
                         }
                         when (audit) {
                             is AuthorityLookup.Found -> "${audit.value.receipt.receiptId}|${audit.value.commandId}|${audit.value.receipt.decision}"

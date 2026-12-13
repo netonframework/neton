@@ -53,6 +53,16 @@ class SerialSagaMigrationPostgresTest {
         val conflict = from.cancel("legacy", staleCancel, "operator") { true }
         assertEquals(CommandDecision.APPLIED, cancellation.decision)
         assertEquals(CommandDecision.CONFLICT, conflict.decision)
+        val cancelKey = SerialSagaCommandKey.Cancel("legacy", cancel.commandId)
+        val cancelAudit = assertIs<AuthorityLookup.Found<SerialSagaManagementAudit>>(
+            from.findManagementAudit(cancelKey, "operator") { true })
+        assertEquals(cancellation, cancelAudit.value.receipt)
+        assertEquals(cancel.commandId, cancelAudit.value.commandId)
+        assertEquals(cancelAudit, from.managementAudit(cancellation.receiptId, "operator") { true })
+        val conflictAudit = assertIs<AuthorityLookup.Found<SerialSagaManagementAudit>>(
+            from.findManagementAudit(cancelKey.copy(commandId = staleCancel.commandId), "operator") { true })
+        assertEquals(conflict, conflictAudit.value.receipt)
+        assertEquals(conflictAudit, from.managementAudit(conflict.receiptId, "operator") { true })
         // Simulate receipts written before V013 could record their hashed scope.
         source.execute("DELETE FROM ns_serial_saga_command_scope WHERE command_scope=:scope",
             mapOf("scope" to source.serialSagaCommandScope(plan.scope, "cancel", "legacy")))
@@ -72,6 +82,23 @@ class SerialSagaMigrationPostgresTest {
         val recovery = from.recoverWithEvidence("dynamic", recover, "operator") { true }
         assertEquals(CommandDecision.CONFLICT, recoveryConflict.decision)
         assertEquals(CommandDecision.APPLIED, recovery.decision)
+        val recoveryKey = SerialSagaCommandKey.Recovery("dynamic", recover.commandId)
+        val recoveryAudit = assertIs<AuthorityLookup.Found<SerialSagaManagementAudit>>(
+            from.findManagementAudit(recoveryKey, "operator") { true })
+        assertEquals(recovery, recoveryAudit.value.receipt)
+        assertEquals(recover.commandId, recoveryAudit.value.commandId)
+        assertEquals(recoveryAudit, from.managementAudit(recovery.receiptId, "operator") { true })
+        assertEquals(AuthorityLookup.NotFound, from.findManagementAudit(recoveryKey.copy(commandId = "absent"), "operator") { true })
+        assertEquals(AuthorityLookup.NotFound, from.managementAudit("00000000-0000-4000-8000-000000000000", "operator") { true })
+        assertEquals(AuthorityLookup.NotFound, from.findManagementAudit(recoveryKey, "another") { true })
+        assertEquals(AuthorityLookup.NotFound, from.managementAudit(recovery.receiptId, "another") { true })
+        // Permit entry, then revoke before either lookup can deliver the stored decision.
+        var checks = 0
+        assertFailsWith<CommandDenied> { from.findManagementAudit(recoveryKey, "operator") { ++checks == 1 } }
+        assertEquals(2, checks)
+        checks = 0
+        assertFailsWith<CommandDenied> { from.managementAudit(recovery.receiptId, "operator") { ++checks == 1 } }
+        assertEquals(2, checks)
         assertEquals(source.serialSagaDigest(Json.encodeToString(recover)), source.fetchAll("""
             SELECT digest FROM nd_management_command WHERE receipt_id=CAST(:receipt AS uuid)
         """.trimIndent(), mapOf("receipt" to recovery.receiptId)).single().string("digest"))
@@ -86,6 +113,11 @@ class SerialSagaMigrationPostgresTest {
         assertFailsWith<SerialSagaWriterFenced> { to.start("flow", "new", 1, payload) }
         val proof = assertNotNull(a.freeze(plan, b::reservation))
         assertNull(b.activation(plan))
+        // Neither the retired source nor the empty standby is authoritative for a negative read.
+        for (closed in listOf(from, to)) {
+            assertEquals(AuthorityLookup.Unknown, closed.managementAudit(recovery.receiptId, "operator") { true })
+            assertEquals(AuthorityLookup.Unknown, closed.findManagementAudit(recoveryKey, "operator") { true })
+        }
         assertEquals(proof, SerialSagaMigration(source, plan.source).freeze(plan) { error("Retirement already committed") })
         val changed = plan.copy(migrationId = "other")
         assertFalse(a.prepareSource(changed))
@@ -130,6 +162,10 @@ class SerialSagaMigrationPostgresTest {
         assertEquals(otherKey, other.findStart("flow", "recover"))
         assertEquals(checkpoint, to.status(key.sagaId))
         assertEquals(history, to.history(key.sagaId))
+        assertEquals(cancelAudit, to.findManagementAudit(cancelKey, "operator") { true })
+        assertEquals(conflictAudit, to.managementAudit(conflict.receiptId, "operator") { true })
+        assertEquals(recoveryAudit, to.managementAudit(recovery.receiptId, "operator") { true })
+        assertEquals(recoveryAudit, to.findManagementAudit(recoveryKey, "operator") { true })
         assertEquals(cancellation, to.findCancel("legacy", cancel, "operator") { true })
         assertEquals(conflict, to.cancel("legacy", staleCancel, "operator") { true })
         assertEquals(recoveryConflict, to.findEvidenceRecovery("dynamic", invalid, "operator") { true })
@@ -147,7 +183,11 @@ class SerialSagaMigrationPostgresTest {
         }
         val reader = SerialSagaAuthorityRead(target, plan) { proof.authorityProof() }
         assertEquals(AuthorityLookup.Unknown, reader.managementAudit(recovery.receiptId, "operator") { true })
+        assertEquals(AuthorityLookup.Unknown, to.managementAudit(recovery.receiptId, "operator") { true })
+        assertEquals(AuthorityLookup.Unknown, to.findManagementAudit(recoveryKey, "operator") { true })
         assertEquals(1L, target.execute(changeProof, args + ("proof" to "proof")))
+        assertEquals(recoveryAudit, reader.findManagementAudit(recoveryKey, "operator") { true })
+        assertEquals(recoveryAudit, to.findManagementAudit(recoveryKey, "operator") { true })
         assertEquals(recovery, to.findEvidenceRecovery("dynamic", recover, "operator") { true })
         val audit = "SELECT outcome,decided_at::text AS decided FROM nd_management_audit WHERE receipt_id=CAST(:receipt AS uuid)"
         assertEquals(source.fetchAll(audit, args).single().string("decided"),
@@ -404,6 +444,10 @@ class SerialSagaMigrationPostgresTest {
             reader.managementAudit(receipt.receiptId, "operator") { true }).value
         assertEquals(receipt, audit.receipt)
         assertEquals(archive.commandId, audit.commandId)
+        val archiveKey = SerialSagaCommandKey.Archive(archive.commandId)
+        assertEquals(AuthorityLookup.Found(audit), to.findManagementAudit(archiveKey, "operator") { true })
+        assertEquals(AuthorityLookup.Found(audit), to.managementAudit(receipt.receiptId, "operator") { true })
+        assertEquals(AuthorityLookup.NotFound, to.managementAudit(otherReceipt.receiptId, "operator") { true })
         assertEquals(source.fetchAll("""
             SELECT floor(extract(epoch FROM decided_at)*1000)::bigint AS decided
             FROM nd_management_audit WHERE receipt_id=CAST(:receipt AS uuid)

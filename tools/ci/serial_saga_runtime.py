@@ -186,6 +186,8 @@ def verify_terminal_wait(sql, call, operator, saga, plan, control_reads, progres
         expect(observe(lane, 0, "original"), (200, f"{saga}|COMPENSATING|{before}".encode()))
         expect(observe(lane, 0, "missing"), (404, b"UNKNOWN"))
         expect(observe(lane, 60001), (400, b"INVALID"))
+        expect(observe(lane, 60001, "original"), (400, b"INVALID"))
+        expect(observe(lane, 350, "original"), (503, b"UNKNOWN"))
         expect(observe(lane, 0), (200, f"{saga}|COMPENSATING|{before}".encode()))
         expect(observe(lane, 350), (503, b"UNKNOWN"))
     expect(revision(), before)
@@ -193,10 +195,10 @@ def verify_terminal_wait(sql, call, operator, saga, plan, control_reads, progres
     # Each authorization is independently committed. Wait for a second
     # observation on both paths, without relying on a sleep or a notification.
     with ThreadPoolExecutor(2) as pool:
-        for revoke in (True, False):
+        for revoke, key in ((True, None), (True, "original"), (False, None)):
             sql("UPDATE serial_fixture_wait_access SET granted=true,checks=0;")
             proofs = control_reads["/serial/move-retirement"]
-            pending = [pool.submit(observe, lane, 5000) for lane in lanes]
+            pending = [pool.submit(observe, lane, 5000, key) for lane in lanes]
             wait_for(lambda: int(sql("SELECT min(checks) FROM serial_fixture_wait_access;")),
                      lambda n: n >= 5, "local and authoritative Saga rereads")
             if revoke:
@@ -211,6 +213,8 @@ def verify_terminal_wait(sql, call, operator, saga, plan, control_reads, progres
                 expect(revision(), before)
             else:
                 expect(control_reads["/serial/move-retirement"] - proofs >= 2, True)
+                for lane in lanes:
+                    expect(observe(lane, 5000, "original"), expected)
     # Permit the pre-read checks only. The terminal snapshot must not escape on the final check.
     for grant in (0, 1):
         sql("UPDATE serial_fixture_wait_access SET checks=0,grant_limit=:'n' WHERE lane='local';", n=str(grant))
@@ -2367,6 +2371,11 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 binding = coordinator(binding_query)
                 expect(json.loads(binding)["receiptId"], rid)
                 expect("customer cancelled" in binding, False)
+                local_cancel = [json.dumps(dict(receiptId=rid)), json.dumps(dict(kind="cancel", commandId=command_id))]
+                decision_view = (200, f"{rid}|{command_id}|APPLIED".encode())
+                for query in local_cancel:
+                    expect(call("local-management-audit", query), (401, b"UNAUTHORIZED"))
+                    expect(call("local-management-audit", query, operator), decision_view)
                 target("ALTER TABLE ns_serial_saga RENAME COLUMN cancel_binding TO absent_binding;")
                 expect(call("move-freeze", plan, operator), (409, b"FENCED"))
                 expect(coordinator("SELECT phase,drain_deadline IS NULL FROM ns_serial_saga_cutover;"), "SOURCE|t")
@@ -2407,12 +2416,16 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 def verify_cancel():
                     expect(call("cancel", cancel, operator), applied)
                     expect(call("cancel-status", cancel, operator), applied)
+                    for query in local_cancel:
+                        expect(call("local-management-audit", query, operator), decision_view)
                     for query in audits:
                         expect(call("management-audit", query, operator),
                                (200, f"{rid}|{command_id}|APPLIED".encode()))
 
                 verify_cancel()
                 target("UPDATE ns_serial_saga SET cancel_binding=jsonb_set(cancel_binding,'{proof}',to_jsonb(repeat('0',64)));")
+                for query in local_cancel:
+                    expect(call("local-management-audit", query, operator), (503, b"UNKNOWN"))
                 for route in ("cancel", "cancel-status"):
                     expect(call(route, cancel, operator), (409, b"FENCED"))
                 for query in audits:
@@ -2421,6 +2434,8 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 target("DELETE FROM fixture_start_effect;")
                 for query in audits:
                     expect(call("management-audit", query, operator), (503, b"UNKNOWN"))
+                for query in local_cancel:
+                    expect(call("local-management-audit", query, operator), (503, b"UNKNOWN"))
                 target("INSERT INTO fixture_start_effect SELECT saga_id,7 FROM ns_saga_start;")
                 verify_cancel()
 
@@ -2919,6 +2934,11 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             for route, wire, reply in receipt_checks:
                 command_id = json.loads(wire)["commandId"]
                 key = json.dumps(dict(plan=json.loads(plan), kind=route.removesuffix("-status"), commandId=command_id))
+                local_key = json.dumps(dict(kind=route.removesuffix("-status"), commandId=command_id))
+                expect(call("local-management-audit", local_key, operator),
+                       (200, f"{json.loads(reply[1])['receiptId']}|{command_id}|CONFLICT".encode()))
+                expect(request(ports["source"], "/serial/local-management-audit", local_key, operator),
+                       (503, b"UNKNOWN"))
                 expect(call("management-audit", key, operator),
                        (200, f"{json.loads(reply[1])['receiptId']}|{command_id}|CONFLICT".encode()))
                 expect(call(route, wire, operator), reply)
@@ -4359,6 +4379,14 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                                          ("result", json.dumps(capture), token)):
                 expect(request(replica, "/serial/" + route, payload, auth), (409, b"FENCED"))
             expect(request(replica, "/serial/management-audit", lookup, operator), (503, b"UNKNOWN"))
+            def local_selector(query):
+                selector = json.loads(query)
+                del selector["plan"]
+                return json.dumps(selector)
+
+            for query in (lookup, archive_key, recovery_key):
+                expect(request(replica, "/serial/local-management-audit", local_selector(query), operator),
+                       (503, b"UNKNOWN"))
             for key in (archive_key, recovery_key):
                 expect(request(replica, "/serial/management-audit", key, operator), (503, b"UNKNOWN"))
             stop(worker)
@@ -4378,6 +4406,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             def check_archive_audit(reply):
                 for query in (archive_key, archive_lookup):
                     expect(call("management-audit", query, operator), reply)
+                    expect(call("local-management-audit", local_selector(query), operator), reply)
 
             unknown_audit = (503, b"UNKNOWN")
             check_archive_audit(archive_found)
@@ -4537,6 +4566,8 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             expect(call("recover-status", wire, operator), (503, b"UNKNOWN"))
             expect(call("management-audit", recovery_key, operator), (503, b"UNKNOWN"))
             expect(call("management-audit", recovery_lookup, operator), unknown_audit)
+            for query in (recovery_key, recovery_lookup):
+                expect(call("local-management-audit", local_selector(query), operator), unknown_audit)
             expect(call("archive-status", archive_wire, operator), (409, b"FENCED"))
             check_archive_audit(unknown_audit)
             print("DC-31/DC-39 PASS: archive command, key and UUID require the original roster, revision and recovery audit")
@@ -4545,6 +4576,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                    receipt=json.loads(archived_receipt)["receiptId"])
             for query in (archive_key, archive_lookup):
                 expect(call("management-audit", query, operator), (503, b"UNKNOWN"))
+                expect(call("local-management-audit", local_selector(query), operator), unknown_audit)
             expect(traffic, seen)
             print("DC-31/DC-39 audit key PASS: original decisions after restore; missing audit or registry stays unknown")
             print("DC-21 archived restore PASS: evidence, capacity and audit sealed; only live target serves original keys")

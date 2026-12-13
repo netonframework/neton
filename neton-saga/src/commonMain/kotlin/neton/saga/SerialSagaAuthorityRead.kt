@@ -110,84 +110,29 @@ class SerialSagaAuthorityRead(private val target: DbContext, private val plan: S
         return observe("b.flow_name=:flow AND b.start_key=:key", mapOf("flow" to flow, "key" to originalKey), authorize)
     }
 
+    suspend fun awaitStartTerminal(flow: String, originalKey: String, waitMillis: Long,
+        authorize: suspend () -> Boolean): SerialSagaAuthorityStatus =
+        awaitSerialStartTerminal(waitMillis) { findStart(flow, originalKey, authorize) }
+
     /** Read a known receipt for the authenticated actor, only on the proven target. A missing
      * proof is Unknown, not permission to retry a management command or read from the source.
      */
     suspend fun managementAudit(receiptId: String, actor: String, authorize: suspend () -> Boolean): AuthorityLookup<SerialSagaManagementAudit> {
-        require(receiptId.matches(Regex("[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")))
-        require(actor.length in 1..128 && '\u0000' !in actor)
+        validateSerialReceipt(receiptId, actor)
         return atTarget({ throw CommandDenied() }, AuthorityLookup.Unknown, authorize) {
             // A receipt UUID alone cannot identify the scope. Hide unrelated domains.
-            readAudit(actor, "c.receipt_id=CAST(:receipt AS uuid)",
-                mapOf("receipt" to receiptId))
+            readSerialAudit(plan.scope, effects, actor, "c.receipt_id=CAST(:receipt AS uuid)",
+                mapOf("receipt" to receiptId), plan = plan)
         }
     }
 
     /** Lost response lookup, not a retry or a check that a new payload matches the original. */
     suspend fun findManagementAudit(key: SerialSagaCommandKey, actor: String,
         authorize: suspend () -> Boolean): AuthorityLookup<SerialSagaManagementAudit> {
-        require(actor.length in 1..128 && '\u0000' !in actor)
-        when (key) {
-            is SerialSagaCommandKey.Cancel -> require(serialKey(key.commandScope) &&
-                key.commandId.length in 1..128 && '\u0000' !in key.commandId)
-            is SerialSagaCommandKey.Recovery -> require(serialKey(key.commandScope) && serialKey(key.commandId))
-            is SerialSagaCommandKey.Archive -> require(serialKey(key.commandId))
-        }
+        validateSerialCommand(key, actor)
         return atTarget({ throw CommandDenied() }, AuthorityLookup.Unknown, authorize) {
-            val (domain, kind) = when (key) {
-                is SerialSagaCommandKey.Cancel -> serialSagaCommandScope(plan.scope, "cancel", key.commandScope) to SerialCommandKind.CANCEL
-                is SerialSagaCommandKey.Recovery -> serialSagaCommandScope(plan.scope, "recovery", key.commandScope) to SerialCommandKind.RECOVERY
-                is SerialSagaCommandKey.Archive -> serialSagaArchiveScope(plan.scope) to SerialCommandKind.ARCHIVE
-            }
-            readAudit(actor, "c.scope=:domain AND c.command_id=:cmd", mapOf("domain" to domain, "cmd" to key.commandId),
-                expected = kind)
+            readSerialCommand(plan.scope, effects, actor, key, plan)
         }
-    }
-
-    private suspend fun DbContext.readAudit(actor: String, predicate: String,
-        args: Map<String, String>, expected: SerialCommandKind? = null): AuthorityLookup<SerialSagaManagementAudit> {
-        val row = fetchAll("""
-            SELECT c.receipt_id::text AS receipt,c.command_id,c.outcome,c.scope,c.digest,${recoveryColumns(serialRetentionInstalled(), effects)},
-                   a.outcome AS audit_outcome,
-                   m.command_scope IS NOT NULL AS registered,to_jsonb(m)->>'command_kind' AS kind,
-                   floor(extract(epoch FROM a.decided_at)*1000)::bigint AS decided
-            FROM nd_management_command c LEFT JOIN nd_management_audit a USING (receipt_id)
-            $RECOVERY_JOINS
-            LEFT JOIN ns_serial_saga_command_scope m ON m.command_scope=c.scope
-              AND m.namespace=:ns AND m.tenant=:tenant AND m.caller_scope=:caller
-            WHERE $predicate AND c.actor=:actor
-        """.trimIndent(), plan.scope.serialArgs + args + ("actor" to actor)).singleOrNull()
-            ?: return AuthorityLookup.NotFound
-        val domain = row.string("scope")
-        val declared = legacyKinds(plan)[domain]
-        if (!row.boolean("registered")) {
-            // A scoped key, pinned domain or scoped recovery proof establishes ownership
-            // even when the registry was lost. Never disclose an unrelated UUID.
-            return if (expected != null || declared != null || row.stringOrNull("recovery_saga") != null)
-                AuthorityLookup.Unknown else AuthorityLookup.NotFound
-        }
-        val outcome = row.string("outcome")
-        check(row.stringOrNull("audit_outcome") == outcome) { "Incomplete Saga management audit" }
-        val receipt = CommandReceipt(row.string("receipt"), CommandDecision.valueOf(outcome))
-        val kind = row.stringOrNull("kind")?.let { SerialCommandKind.valueOf(it) } ?: declared
-        if (declared != null && declared != kind) return AuthorityLookup.Unknown
-        if (expected != null && kind != null && expected != kind) return AuthorityLookup.Unknown
-        // Unlike dynamic cancel/recovery domains, the archive domain is fixed by the writer scope.
-        if (kind == SerialCommandKind.ARCHIVE && declared != kind) return AuthorityLookup.Unknown
-        if (row.stringOrNull("evidence_id") != null) {
-            if ((kind ?: expected ?: SerialCommandKind.RECOVERY) != SerialCommandKind.RECOVERY ||
-                serialSagaDigest(row.recoveryRequest()) != row.string("digest"))
-                return AuthorityLookup.Unknown
-        } else if (receipt.decision == CommandDecision.APPLIED) {
-            when (kind) {
-                SerialCommandKind.ARCHIVE -> verifyArchiveAudit(plan.scope, domain, row.string("command_id"),
-                    row.string("digest"), effects)
-                SerialCommandKind.CANCEL -> if (!serialCancellationIntact(plan.scope, receipt.receiptId, effects))
-                    return AuthorityLookup.Unknown
-                SerialCommandKind.RECOVERY, null -> return AuthorityLookup.Unknown
-            }
-        }
-        return AuthorityLookup.Found(SerialSagaManagementAudit(receipt, row.string("command_id"), row.long("decided")))
     }
 
     private suspend fun observe(predicate: String, args: Map<String, String>,
@@ -230,6 +175,99 @@ class SerialSagaAuthorityRead(private val target: DbContext, private val plan: S
             if (authorize()) value else denied()
         } ?: unknown
     }
+}
+
+internal suspend fun awaitSerialStartTerminal(waitMillis: Long,
+    read: suspend () -> SerialSagaAuthorityStatus): SerialSagaAuthorityStatus {
+    var original: SerialSagaAuthorityView? = null
+    return awaitSerialSagaTerminal(waitMillis) {
+        val current = read()
+        val first = original
+        when {
+            current is SerialSagaAuthorityStatus.Found -> {
+                val view = current.view
+                if (first == null) original = view
+                if (first != null && (view.sagaId != first.sagaId || view.flowVersion != first.flowVersion ||
+                        view.writerEpoch != first.writerEpoch || view.revision < first.revision))
+                    SerialSagaAuthorityStatus.Unknown else current
+            }
+            first != null && current == SerialSagaAuthorityStatus.NotFound -> SerialSagaAuthorityStatus.Unknown
+            else -> current
+        }
+    }
+}
+
+internal fun validateSerialReceipt(receiptId: String, actor: String) {
+    require(receiptId.matches(Regex("[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")))
+    require(actor.length in 1..128 && '\u0000' !in actor)
+}
+
+internal fun validateSerialCommand(key: SerialSagaCommandKey, actor: String) {
+    require(actor.length in 1..128 && '\u0000' !in actor)
+    when (key) {
+        is SerialSagaCommandKey.Cancel -> require(serialKey(key.commandScope) &&
+            key.commandId.length in 1..128 && '\u0000' !in key.commandId)
+        is SerialSagaCommandKey.Recovery -> require(serialKey(key.commandScope) && serialKey(key.commandId))
+        is SerialSagaCommandKey.Archive -> require(serialKey(key.commandId))
+    }
+}
+
+internal suspend fun DbContext.readSerialCommand(scope: SagaStartScope, effects: String, actor: String,
+    key: SerialSagaCommandKey, plan: SerialSagaMigrationPlan? = null): AuthorityLookup<SerialSagaManagementAudit> {
+    val (domain, kind) = when (key) {
+        is SerialSagaCommandKey.Cancel -> serialSagaCommandScope(scope, "cancel", key.commandScope) to SerialCommandKind.CANCEL
+        is SerialSagaCommandKey.Recovery -> serialSagaCommandScope(scope, "recovery", key.commandScope) to SerialCommandKind.RECOVERY
+        is SerialSagaCommandKey.Archive -> serialSagaArchiveScope(scope) to SerialCommandKind.ARCHIVE
+    }
+    return readSerialAudit(scope, effects, actor, "c.scope=:domain AND c.command_id=:cmd",
+        mapOf("domain" to domain, "cmd" to key.commandId), kind, plan)
+}
+
+internal suspend fun DbContext.readSerialAudit(scope: SagaStartScope, effects: String, actor: String, predicate: String,
+    args: Map<String, String>, expected: SerialCommandKind? = null, plan: SerialSagaMigrationPlan? = null): AuthorityLookup<SerialSagaManagementAudit> {
+    val row = fetchAll("""
+        SELECT c.receipt_id::text AS receipt,c.command_id,c.outcome,c.scope,c.digest,${recoveryColumns(serialRetentionInstalled(), effects)},
+               a.outcome AS audit_outcome,
+               m.command_scope IS NOT NULL AS registered,to_jsonb(m)->>'command_kind' AS kind,
+               floor(extract(epoch FROM a.decided_at)*1000)::bigint AS decided
+        FROM nd_management_command c LEFT JOIN nd_management_audit a USING (receipt_id)
+        $RECOVERY_JOINS
+        LEFT JOIN ns_serial_saga_command_scope m ON m.command_scope=c.scope
+          AND m.namespace=:ns AND m.tenant=:tenant AND m.caller_scope=:caller
+        WHERE $predicate AND c.actor=:actor
+    """.trimIndent(), scope.serialArgs + args + ("actor" to actor)).singleOrNull()
+        ?: return AuthorityLookup.NotFound
+    val domain = row.string("scope")
+    val declared = if (plan != null) legacyKinds(plan)[domain]
+        else if (domain == serialSagaArchiveScope(scope)) SerialCommandKind.ARCHIVE else null
+    if (!row.boolean("registered")) {
+        // A scoped key, pinned domain or scoped recovery proof establishes ownership
+        // even when the registry was lost. Never disclose an unrelated UUID.
+        return if (expected != null || declared != null || row.stringOrNull("recovery_saga") != null)
+            AuthorityLookup.Unknown else AuthorityLookup.NotFound
+    }
+    val outcome = row.string("outcome")
+    check(row.stringOrNull("audit_outcome") == outcome) { "Incomplete Saga management audit" }
+    val receipt = CommandReceipt(row.string("receipt"), CommandDecision.valueOf(outcome))
+    val kind = row.stringOrNull("kind")?.let { SerialCommandKind.valueOf(it) } ?: declared
+    if (declared != null && declared != kind) return AuthorityLookup.Unknown
+    if (expected != null && kind != null && expected != kind) return AuthorityLookup.Unknown
+    // Unlike dynamic cancel/recovery domains, the archive domain is fixed by the writer scope.
+    if (kind == SerialCommandKind.ARCHIVE && declared != kind) return AuthorityLookup.Unknown
+    if (row.stringOrNull("evidence_id") != null) {
+        if ((kind ?: expected ?: SerialCommandKind.RECOVERY) != SerialCommandKind.RECOVERY ||
+            serialSagaDigest(row.recoveryRequest()) != row.string("digest"))
+            return AuthorityLookup.Unknown
+    } else if (receipt.decision == CommandDecision.APPLIED) {
+        when (kind) {
+            SerialCommandKind.ARCHIVE -> verifyArchiveAudit(scope, domain, row.string("command_id"),
+                row.string("digest"), effects)
+            SerialCommandKind.CANCEL -> if (!serialCancellationIntact(scope, receipt.receiptId, effects))
+                return AuthorityLookup.Unknown
+            SerialCommandKind.RECOVERY, null -> return AuthorityLookup.Unknown
+        }
+    }
+    return AuthorityLookup.Found(SerialSagaManagementAudit(receipt, row.string("command_id"), row.long("decided")))
 }
 
 internal suspend fun DbContext.serialRetentionInstalled(): Boolean =
