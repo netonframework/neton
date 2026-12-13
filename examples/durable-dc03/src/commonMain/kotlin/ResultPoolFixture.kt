@@ -38,8 +38,12 @@ private data class PoolFixtureRequest(val plan: ResultPoolMigrationPlan, val ver
     val group: String? = null, val members: List<MigrationGroupMember> = emptyList())
 
 @Serializable
-private data class CompletedPoolGroup(val members: List<MigrationGroupMember>,
-    val retirements: List<MigrationRetirementReceipt>, val activations: List<MigrationActivationReceipt>)
+internal data class CompletedPoolGroup(val members: List<MigrationGroupMember>,
+    val retirements: List<MigrationRetirementReceipt>, val activations: List<MigrationActivationReceipt>) {
+    suspend fun verify(db: DbContext, pin: String) = MultiResourceMigration(db, members).completion(pin,
+        { plan -> retirements.singleOrNull { it.plan == plan } },
+        { member -> activations.singleOrNull { it.plan == member.plan } })
+}
 
 internal fun resultPoolFixture(args: Array<String>, port: Int, auth: String, source: DbContext, target: DbContext) {
     val inbound = getEnv("DC03_POOL_PREVIOUS_ACTIVATION")?.let { Json.decodeFromString<MigrationActivationReceipt>(it) }
@@ -50,9 +54,7 @@ internal fun resultPoolFixture(args: Array<String>, port: Int, auth: String, sou
             // Pinned fixture snapshots of authenticated control responses, never from the request.
             val evidence = getEnv("DC03_POOL_COMPLETION")?.let { Json.decodeFromString<CompletedPoolGroup>(it) }
                 ?: return@runBlocking null
-            val proof = MultiResourceMigration(source, evidence.members).completion(pin,
-                { plan -> evidence.retirements.singleOrNull { it.plan == plan } },
-                { member -> evidence.activations.singleOrNull { it.plan == member.plan } }) ?: return@runBlocking null
+            val proof = evidence.verify(source, pin) ?: return@runBlocking null
             pool.successor(inbound, proof)
         }
     val to = if (inbound == null) ResultPoolMigration(target, "result-pool-target", 2, "8ccaab66-2096-4d8b-9e70-e4116257b588")

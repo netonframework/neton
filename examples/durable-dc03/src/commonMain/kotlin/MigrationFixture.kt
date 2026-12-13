@@ -21,6 +21,8 @@ import neton.durable.MigrationSourceRecord
 import neton.durable.MigrationStandbyReservation
 import neton.durable.MultiResourceMigration
 import neton.durable.OutboxCopyPage
+import neton.durable.OutboxMigrationGate
+import neton.durable.OutboxWriter
 import neton.durable.OutboxAuthorityRead
 import neton.durable.OutboxScope
 import neton.durable.PayloadCatalog
@@ -60,6 +62,8 @@ internal fun migrationFixture(args: Array<String>, port: Int, auth: String, db: 
     resource: String = "target", cutoverPeer: String? = null,
 ) {
     val batches = MigrationBatches(db, resource)
+    val predecessor = getEnv("DC03_PREVIOUS_OUTBOX")?.let { Json.decodeFromString<MigrationActivationReceipt>(it) }
+    val completion = getEnv("DC03_OUTBOX_COMPLETION")?.let { Json.decodeFromString<CompletedPoolGroup>(it) }
     val catalog = PayloadCatalog(db, "migration-target")
     val business = getEnv("DC03_MIGRATION_BUSINESS")?.let { side ->
         BusinessMigrationFixture(db, resource, side).also { runBlocking { it.initialize() } }
@@ -146,7 +150,7 @@ internal fun migrationFixture(args: Array<String>, port: Int, auth: String, db: 
                 }
             }
             for (operation in listOf("reservation", "standby", "verify", "retire", "retire-outbox", "retirement",
-                "retire-outbox-plan-only",
+                "retire-outbox-plan-only", "prepare-outbox-successor",
                 "activate", "activate-outbox", "activation", "activate-grouped-outbox", "grouped-activation"))
                 post("/migration/cutover/$operation") { ctx ->
                     if (ctx.request.headers["Authorization"] != auth) {
@@ -165,6 +169,15 @@ internal fun migrationFixture(args: Array<String>, port: Int, auth: String, db: 
                             business?.requireFrozenSource(plan, digest.takeIf { operation == "verify" })
                         }
                         val result = when (operation) {
+                            "prepare-outbox-successor" -> {
+                                val prior = predecessor ?: throw MigrationBatchConflict()
+                                val pin = prior.activationGroup ?: throw MigrationBatchConflict()
+                                if (plan.sourceResource != resource) throw MigrationBatchConflict()
+                                val proof = completion?.verify(db, pin) ?: throw MigrationBatchConflict()
+                                OutboxMigrationGate(db, OutboxWriter(prior.plan.targetResource, prior.plan.targetEpoch))
+                                    .prepareSuccessor(prior, proof, plan, token, 120_000)
+                                "PREPARED"
+                            }
                             "reservation" -> batches.reservation(plan)?.let { Json.encodeToString(it) }
                             "standby" -> batches.standbyReservation(plan)?.let { Json.encodeToString(it) }
                             "verify" -> {

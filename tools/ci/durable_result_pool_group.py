@@ -5,12 +5,14 @@ import json
 import os
 import re
 import secrets
+import subprocess
 import threading
 import uuid
 from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from queue import Queue
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from durable_dc03 import ROOT, _hold_fixture_lock, database, expect, request, start
@@ -32,16 +34,62 @@ def checked(result, action):
     return body
 
 
-def prepare_outbox(stack, binary, auth, deadline, migration):
-    source_uri, source = stack.enter_context(database("outbox_migration"))
+def verify_outbox_restore(stack, binary, auth, middle, plan):
+    uri, sql, (resource, epoch), _ = middle
+    standby, restored = stack.enter_context(database("outbox_migration"))
+    restored("UPDATE nd_outbox_writer SET resource_id=:'id',generation=:'epoch',writable=false;",
+             id=resource, epoch=epoch)
+    hooks = ROOT / "neton-durable/sql/postgresql/backup"
+    with TemporaryDirectory() as work:
+        archive = Path(work) / "middle.sql"
+        subprocess.run(["pg_dump", "--clean", "--if-exists", "--no-owner", "--no-privileges",
+                        "--file", archive, uri], check=True)
+        command = ["psql", "-Xqw", "-v", "ON_ERROR_STOP=1", "--single-transaction", "-d", standby,
+                   "-v", f"restored_database={restored('SELECT current_database();')}", "-v", f"restored_resource={resource}",
+                   "-v", f"restored_generation={epoch+1}", "-f", hooks / "prepare_outbox_restore.sql", "-f", archive]
+        cleanup = ["-f", hooks / "quarantine_restored_outbox.sql"]
+        for fault in (
+            "UPDATE public.nd_outbox_successor SET group_receipts=jsonb_set(group_receipts,'{0,manifestVersion}','99')",
+            "DELETE FROM public.nd_outbox_successor",
+        ):
+            damaged = subprocess.run(command + ["-c", f"""
+                ALTER TABLE public.nd_outbox_successor DISABLE TRIGGER nd_keep_outbox_successor;
+                {fault};
+                ALTER TABLE public.nd_outbox_successor ENABLE TRIGGER nd_keep_outbox_successor;
+            """] + cleanup, capture_output=True, text=True)
+            assert damaged.returncode and "Inconsistent restored Outbox successor" in damaged.stderr, damaged.stderr
+            expect(restored("SELECT generation FROM nd_outbox_writer;"), str(epoch))
+            expect(restored("SELECT count(*) FROM nd_migration_activation;"), "0")
+        subprocess.run(command + cleanup, check=True, capture_output=True)
+    expect(restored("SELECT generation,writable FROM nd_outbox_writer;"), f"{epoch+1}|f")
+    for table in ("nd_outbox_successor", "nd_migration_retirement", "nd_migration_activation", "nd_submission"):
+        query = f"SELECT to_jsonb(t) FROM {table} t ORDER BY 1;"
+        expect(restored(query), sql(query))
+    _, control = start(stack, binary, "migration", standby, auth, cutover={"RESOURCE": plan["sourceResource"]})
+    expect(post(control, "/migration/cutover/retirement", auth, dict(plan=plan)), (409, b"CONFLICT"))
+    print("DC-21 Outbox successor PASS: damaged restore rolled back, complete archive is not authoritative")
+
+
+def prepare_outbox(stack, binary, auth, deadline, migration, *, prior=None):
     target_uri, target = stack.enter_context(database("outbox_migration"))
-    src, dst, token = ("group-outbox-source", 7), ("group-outbox-target", 8), "group-outbox-controller"
-    for sql, (resource, epoch), writable in ((source, src, "true"), (target, dst, "false")):
-        sql("UPDATE nd_outbox_writer SET resource_id=:'resource',generation=:'epoch',writable=:'writable';",
-            resource=resource, epoch=epoch, writable=writable)
-    _, writer = start(stack, binary, "outbox", source_uri, auth, outbox_binding=src, outbox_drain=True)
+    token = "group-outbox-controller"
+    if prior:
+        (source_uri, source, writer_binding, original), previous, proof = prior
+        source((ROOT / "neton-durable/sql/postgresql/V071__outbox_successor.sql").read_text())
+        src, dst = ("outbox-next:" + previous["receiptId"], 8), ("group-outbox-third", 9)
+    else:
+        source_uri, source = stack.enter_context(database("outbox_migration"))
+        src, dst = ("group-outbox-source", 7), ("group-outbox-target", 8)
+        writer_binding = src
+        source("UPDATE nd_outbox_writer SET resource_id=:'resource',generation=:'epoch',writable=true;",
+               resource=src[0], epoch=src[1])
+    target("UPDATE nd_outbox_writer SET resource_id=:'resource',generation=:'epoch',writable=false;",
+           resource=dst[0], epoch=dst[1])
+    _, writer = start(stack, binary, "outbox", source_uri, auth, outbox_binding=writer_binding, outbox_drain=True)
     operation = checked(post(writer, "/outbox/submit", auth,
                              dict(key="group-peer-event", payload="7", deadline=deadline)), "submit")
+    if prior:
+        expect(operation, original)
     checked(post(writer, "/outbox/drain", auth, "60000"), "drain")
     source("UPDATE nd_outbox_writer SET drain_deadline=clock_timestamp()-interval '1 millisecond';")
     expect(post(writer, "/outbox/freeze", auth), (200, b"true"))
@@ -54,15 +102,47 @@ def prepare_outbox(stack, binary, auth, deadline, migration):
     plan["planDigest"] = hashlib.sha256(json.dumps(plan, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     member = dict(plan=plan, manifestVersion=1, manifestDigest=digest)
     _, reserve = start(stack, binary, "migration", target_uri, auth, cutover={"RESOURCE": dst[0]})
-    _, origin = start(stack, binary, "migration", source_uri, auth,
-                      cutover={"RESOURCE": src[0], "PEER": f"http://127.0.0.1:{reserve}"})
+    def source_control():
+        return start(stack, binary, "migration", source_uri, auth,
+                     cutover={"RESOURCE": src[0], "PEER": f"http://127.0.0.1:{reserve}"})
+
+    if prior:
+        route = "/migration/cutover/prepare-outbox-successor"
+        request_body = dict(plan=plan, token=token)
+        controls = "SELECT to_jsonb(c) FROM nd_migration_control c ORDER BY resource_id;"
+        before = source(controls)
+        with patch.dict(os.environ, DC03_PREVIOUS_OUTBOX=json.dumps(previous),
+                        DC03_OUTBOX_COMPLETION=json.dumps(dict(proof, activations=[previous]))):
+            controller, origin = source_control()
+            expect(post(origin, route, auth, request_body), (409, b"CONFLICT"))
+            kill(controller)
+        with patch.dict(os.environ, DC03_PREVIOUS_OUTBOX=json.dumps(previous), DC03_OUTBOX_COMPLETION=json.dumps(proof)):
+            controller, origin = source_control()
+            expect(post(origin, route, auth, dict(request_body, plan=dict(plan, sourceSnapshotDigest="0" * 64))),
+                   (409, b"CONFLICT"))
+            expect(source(controls), before)
+            expect(source("SELECT count(*) FROM nd_outbox_successor;"), "0")
+            with unread_post(origin, route, json.dumps(request_body), auth):
+                wait_for(lambda: source("SELECT count(*) FROM nd_outbox_successor;"), lambda n: n == "1",
+                         "commit Outbox successor before controller stop")
+                kill(controller)
+            _, origin = source_control()
+            expect(post(origin, route, auth, request_body), (200, b"PREPARED"))
+            expect(post(origin, route, auth, dict(request_body, plan=dict(plan, targetResource="different"))),
+                   (409, b"CONFLICT"))
+        expect(source("SELECT receipt_id FROM nd_migration_activation;"), previous["receiptId"])
+        expect(source("SELECT count(*) FROM nd_outbox;"), "1")
+    else:
+        _, origin = source_control()
 
     def cut(port, action, version, **extra):
         return post(port, f"/migration/cutover/{action}", auth,
                     dict(plan=plan, token=token, version=version, digest=digest, **extra))
 
-    def bind(group, members, pool_retirement_origin, extra_origins):
+    def bind(group, members, pool_retirement_origin, extra_origins, pool_resource="result-pool-source"):
         for sql, resource, pinned in ((source, src[0], ""), (target, dst[0], group)):
+            if prior and sql is source:
+                continue
             sql("""
                 INSERT INTO nd_migration_control(resource_id,migration_id,plan_digest,controller_token,controller_until,phase)
                 VALUES (:'resource',:'migration',:'planDigest',:'token',clock_timestamp()+interval '10 min','FROZEN');
@@ -71,7 +151,7 @@ def prepare_outbox(stack, binary, auth, deadline, migration):
                 VALUES (:'resource',:'migration',:'sourceResource',:'sourceEpoch',:'targetResource',
                     :'targetIncarnation',:'targetEpoch',:'sourceSnapshotDigest',true,NULLIF(:'pinned',''));
             """, resource=resource, token=token, pinned=pinned, **plan)
-        peer_urls = {src[0]: f"http://127.0.0.1:{origin}", "result-pool-source": pool_retirement_origin}
+        peer_urls = {src[0]: f"http://127.0.0.1:{origin}", pool_resource: pool_retirement_origin}
         peer_urls.update(extra_origins)
         with patch.dict(os.environ, DC03_MIGRATION_GROUP_RETIREMENT_PEERS=json.dumps(peer_urls)):
             _, importer = start(stack, binary, "migration", target_uri, auth, cutover={"RESOURCE": dst[0]})
@@ -109,10 +189,11 @@ def prepare_outbox(stack, binary, auth, deadline, migration):
 
         return retire, lookup, activate
 
-    return member, origin, bind
+    return member, origin, bind, (target_uri, target, dst, operation)
 
 
-def run(binary, *, mixed=False, successor=False):
+def run(binary, *, mixed=False, successor=False, regroup=False):
+    assert not regroup or successor
     assert not (mixed and successor)
     with ExitStack() as stack:
         source_uri, source = stack.enter_context(database("receiver"))
@@ -139,7 +220,7 @@ def run(binary, *, mixed=False, successor=False):
         auth, push_auth = secrets.token_hex(32), secrets.token_hex(32)
         expiry = int(source("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint+600;"))
         migration = "frozen-versions" if mixed else "result-pool-saga-group"
-        peer, peer_port, bind_peer = prepare_outbox(stack, binary, auth, expiry, migration)
+        peer, peer_port, bind_peer, middle_outbox = prepare_outbox(stack, binary, auth, expiry, migration)
         senders, operations, envelopes = {}, {}, {}
         for namespace in (a, b):
             with patch.dict(os.environ, DC03_RESULT_NAMESPACE=namespace,
@@ -326,7 +407,7 @@ def run(binary, *, mixed=False, successor=False):
                 expect(self.path, "/migration/cutover/retirement")
                 expect(self.headers["Authorization"], "Bearer " + auth)
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-                expect(body["plan"], member["plan"])
+                expect(body["plan"], bindings["plan"]["cutover"])
                 status, raw = pool("retirement", bindings)
                 if (status, raw) == (200, b"UNKNOWN"):
                     status = 404
@@ -420,10 +501,17 @@ def run(binary, *, mixed=False, successor=False):
                           targetResource="result-pool-third", targetEpoch=3,
                           targetIncarnation="7817dc15-68e2-48b0-8a4b-340e18c501e3")
 
+            next_peer_env = {}
+            if regroup:
+                next_peer, next_origin, bind_next, _ = prepare_outbox(
+                    stack, binary, auth, expiry, "serial-next", prior=(middle_outbox, remote, proof))
+                next_peer_env = dict(DC03_POOL_PEER_PLAN=json.dumps(next_peer["plan"]),
+                                     DC03_POOL_PEER_ORIGIN=f"http://127.0.0.1:{next_origin}")
+
             def resume(evidence):
                 with patch.dict(os.environ, DC03_RESULT_POOL_TARGET_DB=third_uri,
                                 DC03_POOL_PREVIOUS_ACTIVATION=json.dumps(previous),
-                                DC03_POOL_COMPLETION=json.dumps(evidence)):
+                                DC03_POOL_COMPLETION=json.dumps(evidence), **next_peer_env):
                     return start(stack, binary, "control", middle_uri, auth)
 
             controller, port = resume(proof)
@@ -461,11 +549,25 @@ def run(binary, *, mixed=False, successor=False):
             expect(middle("SELECT receipt_id FROM nd_migration_activation;"), previous["receiptId"])
             _, closed = boot(middle_uri, b)
             expect(accept(closed, b), (503, b"UNKNOWN"))
-            expect(checked(pool("copy", dict(plan=next_plan)), "copy original pool"), b"2")
             bindings = dict(plan=next_plan, version=2)
+            next_member = dict(plan=next_plan["cutover"], manifestVersion=2,
+                               manifestDigest=next_plan["cutover"]["sourceSnapshotDigest"])
+            if regroup:
+                bindings["members"] = [next_peer, next_member]
+                next_group = checked(pool("group-digest", bindings), "derive successor group").decode()
+                assert next_group != previous["activationGroup"]
+                bindings["group"] = next_group
+                retire_next, read_outbox, activate_outbox = bind_next(
+                    next_group, bindings["members"], retirement_origin, {}, onward["sourceResource"])
+                expect(pool("copy", dict(bindings, group=previous["activationGroup"])), (409, b"REFUSED"))
+            expect(checked(pool("copy", bindings), "copy original pool"), b"2")
             lookup = dict(bindings, scope=scopes[a], receipt=receipt_a)
             expect(pool("open", bindings), (409, b"REFUSED"))
             checked(pool("retire", bindings), "retire middle")
+            if regroup:
+                expect(pool("open-grouped", bindings), (409, b"REFUSED"))
+                retire_next()
+                verify_outbox_restore(stack, binary, auth, middle_outbox, next_peer["plan"])
             restore_pool(stack, middle_uri, middle, original_charges, True, successor=True, grouped=True)
             def lookup_next(_):
                 result = pool("activation", bindings)
@@ -473,14 +575,16 @@ def run(binary, *, mixed=False, successor=False):
 
             def open_next():
                 nonlocal target, target_uri
-                opened = checked(pool("open", bindings), "activate third")
+                opened = checked(pool("open-grouped" if regroup else "open", bindings), "activate third")
                 expect(pool("activation", bindings), (200, opened))
                 expect(pool("lookup", lookup), (200, b"PENDING"))
                 target, target_uri = third, third_uri
                 print("DC-41 grouped RESULT predecessor PASS: complete linked evidence, restart, original reservations")
 
-            return (dict(plan=next_plan["cutover"], manifestVersion=2,
-                         manifestDigest=next_plan["cutover"]["sourceSnapshotDigest"]), lookup_next, open_next)
+            dependencies = [(next_member, lookup_next, open_next)]
+            if regroup:
+                dependencies.insert(0, (next_peer, read_outbox, activate_outbox))
+            return dependencies, bindings.get("group")
 
         if mixed:
             from durable_frozen_version_copy import run as frozen_versions
@@ -578,5 +682,6 @@ if __name__ == "__main__":
     parser.add_argument("binary", type=Path)
     parser.add_argument("--mixed", action="store_true")
     parser.add_argument("--successor", action="store_true")
+    parser.add_argument("--regroup", action="store_true")
     args = parser.parse_args()
-    run(args.binary.resolve(strict=True), mixed=args.mixed, successor=args.successor)
+    run(args.binary.resolve(strict=True), mixed=args.mixed, successor=args.successor or args.regroup, regroup=args.regroup)

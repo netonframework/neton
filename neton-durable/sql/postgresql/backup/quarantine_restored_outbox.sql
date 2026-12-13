@@ -49,6 +49,33 @@ BEGIN
     IF reserved_generation <= archived_generation THEN
         RAISE EXCEPTION 'Restored generation must exceed the archive generation';
     END IF;
+    IF to_regclass('public.nd_migration_cutover') IS NOT NULL THEN
+        IF EXISTS (SELECT FROM public.nd_migration_cutover
+                   WHERE outbox_managed AND source_resource LIKE 'outbox-next:%' AND resource_id=source_resource)
+           AND to_regclass('public.nd_outbox_successor') IS NULL THEN
+            RAISE EXCEPTION 'Inconsistent restored Outbox successor';
+        END IF;
+    END IF;
+    IF to_regclass('public.nd_outbox_successor') IS NOT NULL THEN
+        IF EXISTS (
+            SELECT FROM public.nd_migration_cutover n
+            LEFT JOIN public.nd_outbox_successor s USING(resource_id)
+            WHERE n.outbox_managed AND n.source_resource LIKE 'outbox-next:%'
+              AND n.resource_id=n.source_resource AND s.resource_id IS NULL
+        ) OR EXISTS (
+            SELECT FROM public.nd_outbox_successor s
+            LEFT JOIN public.nd_migration_activation a ON a.receipt_id=s.activation_id
+            LEFT JOIN public.nd_migration_cutover p ON p.resource_id=s.predecessor
+            LEFT JOIN public.nd_migration_cutover n ON n.resource_id=s.resource_id
+            WHERE s.predecessor<>archived_resource OR a.resource_id IS DISTINCT FROM s.predecessor
+               OR p.activation_group IS DISTINCT FROM s.group_digest OR n.source_resource IS DISTINCT FROM s.resource_id
+               OR p.target_epoch IS DISTINCT FROM n.source_epoch OR n.source_epoch>archived_generation
+               OR public.nd_outbox_complete_group(s) IS NOT TRUE
+               OR NOT (s.group_receipts @> jsonb_build_array(jsonb_build_object(
+                   'receiptId',a.receipt_id,'retirementId',a.retirement_id,'activationGroup',p.activation_group,
+                   'manifestVersion',a.manifest_version,'manifestDigest',a.manifest_digest)))
+        ) THEN RAISE EXCEPTION 'Inconsistent restored Outbox successor'; END IF;
+    END IF;
     IF profile_present<>reservations_present OR move_present<>import_present
        OR (move_present AND NOT profile_present) THEN
         RAISE EXCEPTION 'Incomplete restored Outbox continuation schema';

@@ -23,6 +23,8 @@ import neton.durable.MigrationOwnedPayload
 import neton.durable.MigrationPayloadCopyRejected
 import neton.durable.MigrationRetirementReceipt
 import neton.durable.MultiResourceMigration
+import neton.durable.PayloadCatalog
+import neton.durable.transaction
 import neton.http.client.HttpClient
 import neton.http.client.HttpClientBody
 import neton.http.client.HttpClientException
@@ -82,6 +84,7 @@ internal class FrozenVersionFixture(private val source: DbContext, private val t
     })
     private val sourceBatches = MigrationBatches(source, scope.plan.sourceResource)
     private val targetBatches = MigrationBatches(targetDb, scope.plan.targetResource)
+    private val targetCatalog = PayloadCatalog(targetDb, scope.targetTenant)
     private val keys = mapOf("source" to scope.plan.sourceResource, "migration" to scope.plan.migration)
     private val managedReader: (suspend (String, Int) -> ByteArray)? = scope.managedStore?.let { store ->
         require(store == sourceStore.multipartNamespace)
@@ -145,11 +148,43 @@ internal class FrozenVersionFixture(private val source: DbContext, private val t
             mapOf("owner" to owner.owner, "key" to owner.binding.objectKey)) == 1L)
     }
 
+    private suspend fun maintainOwner(req: FrozenFxLookup, collect: Boolean): String {
+        val group = req.expectedGroup
+        val ready = (if (group == null) target.ready() else target.groupedReady(group))
+            ?: throw MigrationBatchConflict()
+        val activation = (if (group == null)
+            targetBatches.activation(scope.plan, ready.manifestVersion, ready.manifestDigest)
+        else targetBatches.activation(scope.plan, ready.manifestVersion, ready.manifestDigest, group))
+            ?: throw MigrationBatchConflict()
+        // Resolve only a committed target binding. Never accept a physical key from the caller.
+        val key = targetDb.fetchAll("""
+            SELECT p.object_key::text AS key FROM nd_migration_batch_payload p
+            JOIN nd_migration_activation a USING(resource_id,migration_id)
+            JOIN nd_migration_control c USING(resource_id,migration_id)
+            WHERE p.resource_id=:resource AND p.migration_id=:migration AND p.tenant=:tenant
+              AND p.batch_id=:batch AND p.slot=:slot AND p.target_owner=:owner
+              AND c.phase='ACTIVATED' AND a.receipt_id=CAST(:receipt AS uuid)
+        """.trimIndent(), mapOf("resource" to scope.plan.targetResource, "migration" to scope.plan.migration,
+            "tenant" to scope.targetTenant, "batch" to req.batch, "slot" to req.slot, "owner" to req.owner,
+            "receipt" to activation.receiptId)).singleOrNull()?.string("key") ?: throw MigrationBatchConflict()
+        if (collect) {
+            if (!targetCatalog.collect(key) { targetStore.delete(it) }) throw MigrationBatchConflict()
+            return "COLLECTED"
+        }
+        return targetDb.transaction(targetCatalog) {
+            if (execute("""
+                DELETE FROM fixture_installed_payload_owner WHERE owner=:owner AND object_key=CAST(:key AS uuid)
+            """.trimIndent(), mapOf("owner" to req.owner, "key" to key)) != 1L ||
+                !targetCatalog.detach(key, req.owner)) throw MigrationBatchConflict()
+            "DETACHED"
+        }
+    }
+
     fun routes(router: RequestEngine, auth: String) = with(router) {
         for (op in listOf("profile", "pin-source", "publish", "proof", "source-takeover", "target-takeover",
             "target-pin", "copy", "seal", "retire", "plain-retire", "activate", "plain-activate", "lookup", "roster",
             "seal-grouped", "group-digest", "pin-grouped", "retire-grouped", "activate-grouped", "activation-grouped",
-            "plain-activate-grouped")) post("/frozen-versions/$op") { ctx ->
+            "detach", "collect", "plain-activate-grouped")) post("/frozen-versions/$op") { ctx ->
             if (ctx.request.headers["Authorization"] != auth) {
                 ctx.response.status = HttpStatus.UNAUTHORIZED
                 return@post ctx.response.text("unauthorized")
@@ -158,6 +193,7 @@ internal class FrozenVersionFixture(private val source: DbContext, private val t
                 val body = ctx.request.text()
                 fun authority() = Json.decodeFromString<FrozenFixtureAuthority>(body).authority()
                 val result = when (op) {
+                    "detach", "collect" -> maintainOwner(Json.decodeFromString<FrozenFxLookup>(body), op == "collect")
                     "profile" -> target.profileDigest()
                     "pin-source" -> "PINNED".also { inventory.pinSource(authority()) }
                     "publish" -> Json.encodeToString(inventory.publish(authority()))

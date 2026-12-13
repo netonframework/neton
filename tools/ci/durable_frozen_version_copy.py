@@ -44,8 +44,8 @@ def run(binary, grouped_outbox=None, *, mixed=False, grouped_pool=None):
                                              lambda method, path: source_wire.append((method, path)),
                                              inject_status=exact_get_fault)
         target_wire = []
-        target_endpoint, _ = object_relay(stack, f"http://127.0.0.1:{target.port}",
-                                           lambda method, path: target_wire.append((method, path)))
+        target_endpoint, hold_target = object_relay(stack, f"http://127.0.0.1:{target.port}",
+                                                     lambda method, path: target_wire.append((method, path)))
         uri, source = stack.enter_context(database("migration"))
         target_uri, dest = stack.enter_context(database("migration"))
         source((ROOT / "examples/durable-dc03/sql/payload.sql").read_text())
@@ -471,6 +471,10 @@ def run(binary, grouped_outbox=None, *, mixed=False, grouped_pool=None):
             expect(ok("frozen-versions/lookup", json.dumps(dict(batch=entry["batch"]["id"], slot="body",
                                                             token=str(uuid.uuid4()), owner=entry["targetOwner"],
                                                             expectedGroup=None if group_request is None else expected_group))), contents)
+        def owner_request(entry):
+            return dict(batch=entry["batch"]["id"], slot=entry["slot"], token=str(uuid.uuid4()),
+                        owner=entry["targetOwner"], expectedGroup=None if group_request is None else expected_group)
+
         if group_request is not None:
             archive = work / "grouped-activated.pgdump"
             archive_target(target_uri, dest, archive, profile="payload")
@@ -481,12 +485,95 @@ def run(binary, grouped_outbox=None, *, mixed=False, grouped_pool=None):
             expect(restored("SELECT count(*) FROM fixture_installed_payload_owner;"), str(count))
             before_restore_request = (len(source_wire), len(target_wire))
             for op, data in (("activation-grouped", group_request), ("activate-grouped", group_request),
+                             ("detach", owner_request(first)), ("collect", owner_request(first)),
                              ("lookup", dict(batch=first["batch"]["id"], slot="body", token=str(uuid.uuid4()),
                                              owner=first["targetOwner"], expectedGroup=expected_group))):
                 expect(request(restored_port, f"/frozen-versions/{op}", json.dumps(data), auth), refused)
             expect((len(source_wire), len(target_wire)), before_restore_request)
             stop(restored_proc)
             print("DC-21/DC-41 frozen version grouped restore PASS: ready and active backups preserve evidence without authority")
+
+        def audit():
+            return dest("""
+                SELECT to_jsonb(a),to_jsonb(b),to_jsonb(p)
+                FROM nd_migration_activation a JOIN nd_migration_batch b USING(resource_id,migration_id)
+                JOIN nd_migration_batch_payload p USING(resource_id,migration_id,batch_id)
+                ORDER BY b.batch_id,p.slot;
+            """)
+
+        saved_audit = audit()
+        expect(len(saved_audit.splitlines()), count)
+        # Suppress the catalog delete after the application owner was removed.
+        # A failed detach must roll both changes back in the owner transaction.
+        dest("""
+            CREATE FUNCTION fixture_skip_detach() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN RETURN NULL; END $$;
+            CREATE TRIGGER fixture_skip_detach BEFORE DELETE ON nd_payload_ref
+                FOR EACH ROW WHEN (OLD.owner='target-direct-owner') EXECUTE FUNCTION fixture_skip_detach();
+        """)
+        expect(command("detach", owner_request(first)), refused)
+        dest("DROP TRIGGER fixture_skip_detach ON nd_payload_ref; DROP FUNCTION fixture_skip_detach();")
+        expect(dest("""
+            SELECT count(*) FROM fixture_installed_payload_owner i JOIN nd_payload_ref r USING(object_key,owner)
+            WHERE r.tenant=:'tenant';
+        """, tenant=scope["targetTenant"]), str(count))
+        expect(command("lookup", owner_request(first)), (200, direct_text.encode()))
+        before_cleanup = len(source_wire), len(target_wire)
+        for entry, source_key, contents, version, receipt in copied:
+            key = receipt["bindings"][0]["objectKey"]
+            req = owner_request(entry)
+            wrong = dict(req, owner=second["targetOwner"] if entry == first else first["targetOwner"])
+            expect(command("detach", wrong), refused)
+            expect(command("collect", wrong), refused)
+            # Advance only this target's retention clock. Both the owner and a live GET
+            # must independently prevent collection even after retention has expired.
+            dest("UPDATE nd_payload SET upload_until=now(),retain_until=now() WHERE object_key=:'key';", key=key)
+            expect(command("collect", req), refused)
+            with ThreadPoolExecutor(1) as pool:
+                with hold_target("GET") as blocked:
+                    reading = pool.submit(command, "lookup", req)
+                    expect(blocked(), key)
+                    expect(command("detach", req), (200, b"DETACHED"))
+                    expect(command("collect", req), refused)
+                    expect(dest("""
+                        SELECT (SELECT count(*) FROM nd_payload_reader WHERE object_key=:'key'),
+                               (SELECT count(*) FROM nd_payload_ref WHERE object_key=:'key'),
+                               (SELECT count(*) FROM fixture_installed_payload_owner WHERE object_key=:'key');
+                    """, key=key), "1|0|0")
+                expect(reading.result(timeout=8), (200, b"UNKNOWN"))
+            expect(dest("SELECT count(*) FROM nd_payload_reader WHERE object_key=:'key';", key=key), "0")
+            expect(command("detach", req), refused)
+            expect(command("lookup", owner_request(entry)), (200, b"UNKNOWN"))
+            expect(target.call("exists", key), "present")
+            expect(command("collect", req), (200, b"COLLECTED"))
+            expect(target.call("exists", key), "missing")
+            expect(dest("SELECT state FROM nd_payload WHERE object_key=:'key';", key=key), "DELETED")
+            original = work / source_key
+            exact = ("--version-id", version) if version is not None else ()
+            store.aws("get-object", "--key", source_key, *exact, str(original), check=True)
+            expect(original.read_bytes(), contents.encode())
+        expect(len(source_wire), before_cleanup[0])
+        expect([urlsplit(path).path.rsplit("/", 1)[1] for method, path in target_wire[before_cleanup[1]:]
+                if method == "DELETE"], [row[-1]["bindings"][0]["objectKey"] for row in copied])
+        store.aws("get-object", "--key", direct_key, str(work / "latest-after-gc"), check=True)
+        expect((work / "latest-after-gc").read_bytes(), store.body.read_bytes())
+
+        # Receipts remain queryable after physical deletion, but replay must not
+        # repeat installation, fetch source bytes or resurrect a detached owner.
+        kill(proc)
+        proc, port = boot()
+        before_replay = len(source_wire), len(target_wire)
+        expect(json.loads(ok(f"frozen-versions/{activation_op}", json.dumps(activation_request))), activation)
+        for entry, _, _, _, receipt in copied:
+            expect(json.loads(ok("frozen-versions/copy", json.dumps(entry))), receipt)
+            expect(command("lookup", owner_request(entry)), (200, b"UNKNOWN"))
+        expect((len(source_wire), len(target_wire)), before_replay)
+        expect(audit(), saved_audit)
+        expect(dest("""
+            SELECT (SELECT count(*) FROM fixture_installed_payload_owner),
+                   (SELECT count(*) FROM nd_payload_ref JOIN fixture_frozen_copy USING(object_key));
+        """), "0|0")
+        print("DC-51 frozen owner PASS: in-flight GET revoked, target-only GC, exact sources and audit survive replay")
         print("DC-44/DC-51 frozen version cross-store PASS: exact GET after seal, stale controller fenced, original activation and owners recover")
         if mixed:
             print("DC-41/DC-51 mixed inventory PASS: managed immutable key and exact versions retain original bindings after restart")

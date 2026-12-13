@@ -6,12 +6,66 @@ import neton.database.api.Row
 import neton.database.sql.PostgresDialect
 
 /** Source-side maintenance for one PostgreSQL Outbox writer. Authorize callers before using this API. */
-class OutboxMigrationGate(db: DbContext, writer: OutboxWriter) {
+class OutboxMigrationGate(private val db: DbContext, private val writer: OutboxWriter) {
     init { require(db.dialect is PostgresDialect) }
 
     private val binding = mapOf("resource" to writer.resourceId, "generation" to writer.generation)
     private val matchingWriter = "singleton AND resource_id=:resource AND generation=:generation"
     private val bridge = DurableTransactionBridge(db, writer)
+
+    /** V071. Provision a new, immutable source identity without changing the frozen writer.
+     * Only inline Outboxes are supported. The original activation alone cannot close a group.
+     */
+    suspend fun prepareSuccessor(previous: MigrationActivationReceipt, completion: MigrationGroupCompletion,
+        plan: MigrationCutoverPlan, controller: String, leaseMillis: Long) {
+        require(leaseMillis in 1..120_000 && controller.length in 1..128)
+        val prior = previous.plan
+        val group = previous.activationGroup ?: throw MigrationBatchConflict()
+        if (!completion.contains(previous) || !prior.outboxManaged || !plan.outboxManaged ||
+            writer.resourceId != prior.targetResource || writer.generation != prior.targetEpoch ||
+            plan.sourceResource != "outbox-next:" + previous.receiptId || plan.sourceEpoch != writer.generation ||
+            plan.targetEpoch <= plan.sourceEpoch || plan.targetResource == writer.resourceId ||
+            plan.migration == prior.migration || plan.targetIncarnation == prior.targetIncarnation ||
+            !inboxHash(plan.planDigest) || plan.migration.length !in 1..128 ||
+            MigrationBatches(db, writer.resourceId).activation(prior, previous.manifestVersion,
+                previous.manifestDigest, group) != previous) throw MigrationBatchConflict()
+        bridge.maintenance(read = false) { row ->
+            requireFrozen(row.longOrNull("deadline"), row.boolean("writable"))
+            if (OutboxContinuationTransfer.hasProfile(this) || OutboxCopy.manifest(this) != plan.sourceSnapshotDigest ||
+                fetchAll("SELECT 1 WHERE $migrationRestoreOpen").isEmpty()) throw MigrationBatchConflict()
+            val args = mapOf("resource" to plan.sourceResource, "migration" to plan.migration,
+                "digest" to plan.planDigest, "target" to plan.targetResource, "incarnation" to plan.targetIncarnation,
+                "epoch" to plan.targetEpoch, "snapshot" to plan.sourceSnapshotDigest, "generation" to plan.sourceEpoch,
+                "prior" to writer.resourceId, "activation" to previous.receiptId, "pin" to group,
+                "roster" to completion.roster, "receipts" to completion.evidence)
+            if (fetchAll("SELECT 1 FROM nd_outbox_successor WHERE predecessor=:prior",
+                    mapOf("prior" to writer.resourceId)).isEmpty()) {
+                check(execute("""
+                    INSERT INTO nd_migration_control(resource_id,migration_id,plan_digest,controller_token,controller_until,phase)
+                    VALUES (:resource,:migration,:digest,:token,clock_timestamp()+CAST(:lease AS bigint)*interval '1 millisecond','FROZEN')
+                """.trimIndent(), mapOf("resource" to plan.sourceResource, "migration" to plan.migration,
+                    "digest" to plan.planDigest, "token" to controller, "lease" to leaseMillis)) == 1L)
+                check(execute("""
+                    INSERT INTO nd_migration_cutover(resource_id,migration_id,source_resource,source_epoch,target_resource,
+                        target_incarnation,target_epoch,source_snapshot_digest,outbox_managed)
+                    VALUES (:resource,:migration,:resource,:generation,:target,CAST(:incarnation AS uuid),:epoch,:snapshot,true)
+                """.trimIndent(), args.filterKeys { it in setOf("resource","migration","generation","target","incarnation","epoch","snapshot") }) == 1L)
+                check(execute("""
+                    INSERT INTO nd_outbox_successor(resource_id,predecessor,activation_id,group_digest,group_roster,group_receipts)
+                    VALUES (:resource,:prior,CAST(:activation AS uuid),:pin,:roster,CAST(:receipts AS jsonb))
+                """.trimIndent(), args.filterKeys { it in setOf("resource","prior","activation","pin","roster","receipts") }) == 1L)
+            }
+            if (fetchAll("""
+                SELECT 1 FROM nd_outbox_successor s JOIN nd_migration_cutover p USING(resource_id)
+                JOIN nd_migration_control c USING(resource_id,migration_id)
+                WHERE s.resource_id=:resource AND s.predecessor=:prior AND s.activation_id=CAST(:activation AS uuid)
+                  AND s.group_digest=:pin AND s.group_roster=:roster AND s.group_receipts=CAST(:receipts AS jsonb)
+                  AND p.migration_id=:migration AND c.plan_digest=:digest AND p.target_resource=:target
+                  AND p.target_incarnation=CAST(:incarnation AS uuid) AND p.target_epoch=:epoch
+                  AND p.source_epoch=:generation AND p.source_snapshot_digest=:snapshot
+            """.trimIndent(), args).isEmpty()) throw MigrationBatchConflict()
+        }
+    }
 
     /** Start a bounded drain; a repeat returns the original database deadline, including after a lost response. */
     suspend fun beginDrain(graceMillis: Long): Long {

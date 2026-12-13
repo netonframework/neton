@@ -1711,10 +1711,11 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 expect(code, 200)
                 previous = json.loads(body)
                 # Pin only the new plan's dependencies. Prior receipts cannot satisfy this gate.
-                members = [prepare_successor()] if prepare_successor else []
+                members, next_group = prepare_successor() if prepare_successor else ([], None)
                 successor = dict(migrationId="serial-next", source=target_endpoint, target=endpoint,
                                  scope=prior["scope"], legacyCommandScopes=prior["legacyCommandScopes"],
-                                 capacityPool=prior["capacityPool"], dependencies=[m for m, _, _ in members])
+                                 capacityPool=prior["capacityPool"], dependencies=[m for m, _, _ in members],
+                                 **({"dependencyGroup": next_group} if next_group else {}))
                 wire = json.dumps(successor)
                 prepared = json.dumps(dict(plan=successor, previous=previous))
                 fenced = (409, b"FENCED")
@@ -1756,8 +1757,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 expect(stale_retirement.is_set(), False)
                 expect(third("SELECT phase FROM ns_serial_saga_cutover;"), "STANDBY")
                 expect(third(pending), "")
-                if members:
-                    member, lookup, activate = members[0]
+                for member, lookup, activate in members:
                     expect(request(third_port, "/serial/move-activate", wire, operator), fenced)
                     expect(dependency_reads[-1], (member["plan"]["sourceResource"], 404))
                     expect(third("SELECT phase FROM ns_serial_saga_cutover;"), "STANDBY")
@@ -1767,7 +1767,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 code, activated = request(third_port, "/serial/move-activate", wire, operator)
                 expect(code, 200)
                 if members:
-                    expect(json.loads(activated)["dependencyEvidence"], [json.loads(lookup(None)[1])])
+                    expect(json.loads(activated)["dependencyEvidence"], [json.loads(read(None)[1]) for _, read, _ in members])
                 expect(json.loads(activated)["retirementId"], json.loads(retired)["receiptId"])
                 expect(third(pending), original)
                 expect(call("move-next", prepared, operator), (200, b"PREPARED"))

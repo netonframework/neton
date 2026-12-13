@@ -170,10 +170,15 @@ internal object OutboxCopy {
         if (standby != null && (!standby.move.matches(plan) || !OutboxContinuationTransfer.installed(db) ||
                 OutboxContinuationTransfer.offer(db, "SOURCE") != standby))
             throw MigrationBatchConflict()
+        val source = if (plan.sourceResource.startsWith("outbox-next:") &&
+            db.fetchAll("SELECT 1 WHERE to_regclass('public.nd_outbox_successor') IS NOT NULL").isNotEmpty()) {
+            db.fetchAll("SELECT predecessor FROM nd_outbox_successor WHERE resource_id=:resource",
+                mapOf("resource" to plan.sourceResource)).singleOrNull()?.string("predecessor") ?: plan.sourceResource
+        } else plan.sourceResource
         if (db.fetchAll("""
             SELECT 1 FROM nd_outbox_writer WHERE singleton AND resource_id=:resource AND generation=:epoch
               AND NOT writable AND drain_deadline IS NOT NULL FOR SHARE
-        """.trimIndent(), mapOf("resource" to plan.sourceResource, "epoch" to plan.sourceEpoch)).isEmpty() ||
+        """.trimIndent(), mapOf("resource" to source, "epoch" to plan.sourceEpoch)).isEmpty() ||
             manifest(db) != plan.sourceSnapshotDigest) throw MigrationBatchConflict()
     }
 
