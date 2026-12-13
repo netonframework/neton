@@ -18,3 +18,17 @@ V077 does not establish writer authority or replace domain-specific evidence.
 key returns null. Inconsistent evidence or a PostgreSQL lock timeout raises
 `CommandEvidenceUnavailable`; retain the original command and retry lookup
 on the authoritative writer. Do not interpret a storage error as a rejection.
+
+For Outbox recovery, apply V078 after V017 and V077 on both sides of a
+cutover. Keep V019 installed for history reads. V078 validates existing
+bindings under a write-excluding lock, then requires the domain audit in the
+same transaction as the decision. The digest covers namespace, tenant,
+caller, operation ID, attempt count and reason, encoded as six JSON strings.
+Conflicts for nonexistent operations still require this binding.
+
+After a lost response, use `OutboxRecovery.lookup` on the current writer or
+`OutboxAuthorityRead.lookupRecoveryAudit` on a pinned migration target.
+The exact request returns the original decision; a different caller scope
+or different arguments do not match. A missing or inconsistent domain audit
+for a stored command raises `CommandEvidenceUnavailable` locally or yields
+`Unknown` on the routed read. Replaying the command cannot repair that audit.

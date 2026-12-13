@@ -45,6 +45,7 @@ import neton.durable.OutboxContinuationOffer
 import neton.durable.OutboxOperationStatus
 import neton.durable.OutboxReadAccess
 import neton.durable.OutboxRecovery
+import neton.durable.CommandEvidenceUnavailable
 import neton.durable.OutboxRecoveryCommand
 import neton.durable.OutboxRetention
 import neton.durable.CommandDenied
@@ -109,7 +110,7 @@ private data class OutboxStatusRequest(
 )
 
 @Serializable
-private data class OutboxReplayRequest(val operationId: String, val commandId: String, val expectedAttempts: Int,
+internal data class OutboxReplayRequest(val operationId: String, val commandId: String, val expectedAttempts: Int,
     val hold: Boolean = false)
 
 private class OutboxStatusCheckpoint(val revoked: Boolean) {
@@ -449,6 +450,9 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
                         op == "recover"
                     }
                     ctx.response.text(Json.encodeToString(result))
+                } catch (_: CommandEvidenceUnavailable) {
+                    ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                    ctx.response.text("UNKNOWN")
                 } catch (_: CommandDenied) {
                     ctx.response.status = HttpStatus.FORBIDDEN
                     ctx.response.text("DENIED")
@@ -476,6 +480,9 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
                     }
                     if (receipt == null) ctx.response.status = HttpStatus.NOT_FOUND
                     ctx.response.text(receipt?.let { Json.encodeToString(it) } ?: "UNKNOWN")
+                } catch (_: CommandEvidenceUnavailable) {
+                    ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                    ctx.response.text("UNKNOWN")
                 } catch (_: CommandDenied) {
                     ctx.response.status = HttpStatus.FORBIDDEN
                     ctx.response.text("DENIED")

@@ -16,15 +16,22 @@ from pathlib import Path
 from durable_dc03 import ROOT, database, expect, hold_outbox_row, hold_table, request, start, stop
 from durable_outbox_drain import hold_receipt
 from durable_outbox_copy import wait_for
+from outbox_recovery_integrity import verify as verify_recovery
+from saga_forward_cutover import kill, unread_post
 
 
-def protect_commands(sql):
+RECOVERY_GUARD = ROOT / "neton-durable/sql/postgresql/V078__outbox_recovery_integrity.sql"
+
+
+def protect_commands(sql, *, legacy=False):
     sql((ROOT / "neton-durable/sql/postgresql/V077__management_decision_integrity.sql").read_text())
+    if not legacy:
+        sql(RECOVERY_GUARD.read_text())
 
 
 def migrate_recovery_history(stack, binary, token, send_uri, send_sql, sender, receipts, *, saturated=False):
     target_uri, target_sql = stack.enter_context(database("outbox_migration"))
-    protect_commands(target_sql)
+    protect_commands(target_sql, legacy=not saturated)
     target_sql("UPDATE nd_outbox_writer SET resource_id='recovery-target',generation=2,writable=false;")
     plan = dict(migration="recovery-copy", sourceResource="recovery-source", sourceEpoch=1,
                 targetResource="recovery-target", targetEpoch=2, targetIncarnation=str(uuid.uuid4()),
@@ -46,6 +53,8 @@ def migrate_recovery_history(stack, binary, token, send_uri, send_sql, sender, r
 
     def launch(uri, resource, peer=None):
         config = {"RESOURCE": resource}
+        if peer is not None and uri == target_uri:
+            config.update(AUTHORITY_PLAN=json.dumps(plan), AUTHORITY_VERSION=str(512 if saturated else 2))
         if peer is not None:
             config["PEER"] = f"http://127.0.0.1:{peer}"
         return start(stack, binary, "migration", uri, token, cutover=config)
@@ -124,6 +133,10 @@ def migrate_recovery_history(stack, binary, token, send_uri, send_sql, sender, r
     expect(cutover(origin, "retire-outbox", control)[0], 200)
     control["version"] = len(sizes)
     expect(cutover(importer, "verify", control), (200, b"VERIFIED"))
+    def routed(body):
+        return request(importer, "/outbox/authority-recovery", body, token)
+
+    expect(routed(receipts[0][0]), (503, b"UNKNOWN"))
     # Simulate a damaged archive independently of the online write guard.
     def drift(sign):
         target_sql(f"""
@@ -140,11 +153,39 @@ def migrate_recovery_history(stack, binary, token, send_uri, send_sql, sender, r
     drift("-")
     expect(cutover(importer, "activate-outbox", control)[0], 200)
     for command, original in receipts:
+        expect(routed(command), (200, original))
         expect(request(target, "/outbox/recover", command, token), (200, original))
         changed = json.dumps(dict(json.loads(command), expectedAttempts=4))
         expect(request(target, "/outbox/recover", changed, token), (409, b"ID_CONFLICT"))
         expect(request(target, "/outbox/recover-denied", command, token), (403, b"DENIED"))
         expect(request(sender, "/outbox/recover", command, token), (503, b"UNKNOWN"))
+    command, original = receipts[0]
+    absent = json.dumps(dict(json.loads(command), commandId="never-issued"))
+    expect(routed(absent), (404, b"NOT_FOUND"))
+    if not saturated:
+        target_sql("CREATE TABLE saved_recovery AS SELECT * FROM nd_outbox_recovery_audit;")
+        migration = RECOVERY_GUARD.read_text()
+        for mutation in ("DELETE FROM nd_outbox_recovery_audit",
+                         "UPDATE nd_outbox_recovery_audit SET reason_code='CHANGED'"):
+            target_sql(mutation)
+            target_sql(f"""
+                DO $probe$
+                BEGIN
+                    EXECUTE $ddl$ {migration} $ddl$;
+                    RAISE EXCEPTION 'V078 accepted a broken archive';
+                EXCEPTION WHEN SQLSTATE 'P0078' THEN NULL;
+                END $probe$;
+            """)
+            for body, _ in receipts:
+                expect(routed(body), (503, b"UNKNOWN"))
+                for op in ("recover", "recover-status"):
+                    expect(request(target, f"/outbox/{op}", body, token), (503, b"UNKNOWN"))
+            expect(routed(absent), (404, b"NOT_FOUND"))
+            target_sql("DELETE FROM nd_outbox_recovery_audit; INSERT INTO nd_outbox_recovery_audit SELECT * FROM saved_recovery;")
+        target_sql(migration)
+        expect(routed(command), (200, original))
+        verify_recovery(target_sql)
+        print("DC-31/DC-39 routed Outbox recovery PASS: damaged domain evidence stays unknown, original key survives repair")
     expect(history(target_sql), frozen_history)
     if saturated:
         original_id = json.loads(receipts[0][0])["operationId"]
@@ -255,11 +296,25 @@ def run_case(binary, manual_first):
         expect(len(fingerprint), 64)
         mode = "normal"
         if manual_first:
+            admin, admin_port = start(stack, binary, "outbox", send_uri, token, outbox_drain=True,
+                                      outbox_binding=binding)
             mode = "hold"
             pending = pool.submit(reconcile, "APPLIED")
             try:
                 expect(received.wait(8), True)
-                applied = recover("APPLIED")
+                with unread_post(admin_port, "/outbox/recover", command, token):
+                    receipt_id = wait_for(lambda: send_sql("""
+                        SELECT receipt_id FROM nd_outbox_recovery_history
+                        WHERE command_id='manual' AND outcome='APPLIED';
+                    """), bool, "committed manual decision before dropping the response")
+                    kill(admin)
+                _, restarted = start(stack, binary, "outbox", send_uri, token, outbox_drain=True,
+                                     outbox_binding=binding)
+                observed = request(restarted, "/outbox/recover-status", command, token)
+                expect(observed[0], 200)
+                expect(json.loads(observed[1])["receiptId"], receipt_id)
+                applied = recover("APPLIED", observed)
+                expect(request(restarted, "/outbox/recover", command, token), observed)
                 expect(send_sql("SELECT delivery_state,attempts,replay_limit FROM nd_outbox;"), "READY|3|4")
                 missing = json.dumps(dict(operationId=str(uuid.uuid4()), commandId="absent", expectedAttempts=3))
                 status, conflict = request(sender, "/outbox/recover", missing, token)
@@ -304,6 +359,7 @@ def run_case(binary, manual_first):
         expect(len(set(traces)), 1)
         expect(recv_sql("SELECT balance,applies FROM ledger;"), "7|1")
         if manual_first:
+            verify_recovery(send_sql)
             migrate_recovery_history(stack, binary, token, send_uri, send_sql, sender,
                                      [(command, applied), (missing, conflict)])
 
@@ -667,14 +723,16 @@ def independent_recovery_capacity(binary):
             FROM nd_submission s CROSS JOIN nd_outbox o WHERE s.submission_key<>'original';
             WITH seeded AS (
                 INSERT INTO nd_management_command(scope,actor,command_id,digest,outcome)
-                SELECT 'outbox-recovery-v1','fixture-operator','seed-'||n,repeat('a',64),'CONFLICT'
+                SELECT 'outbox-recovery-v1','fixture-operator','seed-'||n,:'digest','CONFLICT'
                 FROM generate_series(1,4095) n RETURNING receipt_id
             ), audited AS (
                 INSERT INTO nd_management_audit(receipt_id,outcome) SELECT receipt_id,'CONFLICT' FROM seeded
             )
             INSERT INTO nd_outbox_recovery_audit(receipt_id,namespace,tenant,caller_scope,operation_id,expected_attempts,reason_code)
             SELECT receipt_id,'dc03','local','orders',:'id',1,'OPERATOR_RETRY' FROM seeded;
-        """, id=operation.decode())
+        """, id=operation.decode(), digest=hashlib.sha256(json.dumps(
+            ["dc03", "local", "orders", operation.decode(), "1", "OPERATOR_RETRY"],
+            separators=(",", ":")).encode()).hexdigest())
         expect(request(a, "/outbox/submit", json.dumps(dict(key="overflow", payload="7", deadline=deadline)),
                        token), (409, b"ADMISSION_REJECTED"))
 

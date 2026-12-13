@@ -26,7 +26,10 @@ class OutboxRecovery(private val db: DbContext, private val scope: OutboxScope, 
         validateLookup(command, actor)
         if (!authorize()) throw CommandDenied()
         val digest = db.commandDigest(command)
-        return commands.executeGuarded(actor, command.commandId, digest, authorize, { gate.fenceManagementWrite() }) { receipt ->
+        return commands.executeGuarded(actor, command.commandId, digest, authorize, { gate.fenceManagementWrite() },
+            verifyReplay = { original ->
+                if (readAudit(command, actor)?.receipt != original) throw CommandEvidenceUnavailable()
+            }) { receipt ->
             // The writer lock serializes this check. Include the new command's uncommitted reservation.
             val used = fetchAll("""
                 SELECT count(*) AS used FROM nd_management_command WHERE scope='$outboxRecoveryCommandScope'
@@ -54,7 +57,7 @@ class OutboxRecovery(private val db: DbContext, private val scope: OutboxScope, 
     suspend fun lookup(command: OutboxRecoveryCommand, actor: String, authorize: suspend () -> Boolean): CommandReceipt? {
         validateLookup(command, actor)
         if (!authorize()) throw CommandDenied()
-        val audit = gate.standalone(write = false) { readAudit(command, actor) }
+        val audit = auditAtWriter(command, actor)
         // Reauthorize after storage waits and outside the transaction, even on a miss.
         if (!authorize()) throw CommandDenied()
         return audit?.receipt
@@ -65,17 +68,25 @@ class OutboxRecovery(private val db: DbContext, private val scope: OutboxScope, 
 
     private suspend fun DbContext.readAudit(command: OutboxRecoveryCommand, actor: String): OutboxRecoveryAudit? =
         fetchAll("""
-            SELECT receipt_id::text AS receipt,outcome,operation_id::text AS operation,expected_attempts,reason_code,
-                to_char(decided_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS decided_at_utc
-            FROM nd_outbox_recovery_history
-            WHERE actor=:actor AND command_id=:key AND digest=:digest
-              AND namespace=:namespace AND tenant=:tenant AND caller_scope=:caller
-              AND operation_id=CAST(:id AS uuid) AND expected_attempts=:attempts AND reason_code=:reason
-        """.trimIndent(), outboxOperationKey(scope, command.operationId) + mapOf("actor" to actor,
-            "key" to command.commandId, "digest" to commandDigest(command), "attempts" to command.expectedAttempts,
-            "reason" to command.reasonCode)).singleOrNull()?.let {
-            OutboxRecoveryAudit(CommandReceipt(it.string("receipt"), CommandDecision.valueOf(it.string("outcome"))),
-                it.string("operation"), it.int("expected_attempts"), it.string("reason_code"), it.string("decided_at_utc"))
+            SELECT c.digest,h.receipt_id::text AS receipt,h.outcome,h.operation_id::text AS operation,
+                h.namespace,h.tenant,h.caller_scope,h.expected_attempts,h.reason_code,
+                to_char(h.decided_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS decided_at_utc
+            FROM nd_management_command c LEFT JOIN nd_outbox_recovery_history h USING (receipt_id)
+            WHERE c.scope='$outboxRecoveryCommandScope' AND c.actor=:actor AND c.command_id=:key
+        """.trimIndent(), mapOf("actor" to actor, "key" to command.commandId)).singleOrNull()?.let {
+            // Check the stored tuple before filtering: a broken join is not an absent command.
+            val receipt = it.stringOrNull("receipt") ?: throw CommandEvidenceUnavailable()
+            val storedScope = try {
+                OutboxScope(it.string("namespace"), it.string("tenant"), it.string("caller_scope"))
+            } catch (_: IllegalArgumentException) {
+                throw CommandEvidenceUnavailable()
+            }
+            val stored = OutboxRecoveryCommand(it.string("operation"), command.commandId,
+                it.int("expected_attempts"), it.string("reason_code"))
+            if (commandDigest(stored, storedScope) != it.string("digest")) throw CommandEvidenceUnavailable()
+            if (storedScope != scope || stored != command) return@let null
+            OutboxRecoveryAudit(CommandReceipt(receipt, CommandDecision.valueOf(it.string("outcome"))),
+                stored.operationId, stored.expectedAttempts, stored.reasonCode, it.string("decided_at_utc"))
         }
 
     internal suspend fun validateLookup(command: OutboxRecoveryCommand, actor: String) {
@@ -85,8 +96,8 @@ class OutboxRecovery(private val db: DbContext, private val scope: OutboxScope, 
         require(command.reasonCode.matches(Regex("[A-Z][A-Z0-9_]{0,63}")))
     }
 
-    private suspend fun DbContext.commandDigest(command: OutboxRecoveryCommand): String {
-        val input = JsonArray(listOf(scope.namespace, scope.tenant, scope.caller, command.operationId,
+    private suspend fun DbContext.commandDigest(command: OutboxRecoveryCommand, binding: OutboxScope = scope): String {
+        val input = JsonArray(listOf(binding.namespace, binding.tenant, binding.caller, command.operationId,
             command.expectedAttempts.toString(), command.reasonCode).map(::JsonPrimitive)).toString()
         return fetchAll("SELECT encode(sha256(convert_to(:input,'UTF8')),'hex') AS digest",
             mapOf("input" to input)).single().string("digest")

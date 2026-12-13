@@ -9,6 +9,8 @@ import neton.durable.EnlistedSenderCommands
 import neton.durable.DurableCommand
 import neton.durable.DurableQueryCommand
 import neton.durable.OutboxAuthorityRead
+import neton.durable.AuthorityLookup
+import neton.durable.OutboxRecoveryCommand
 import neton.durable.OutboxAdmissionRejected
 import neton.durable.OutboxFanOutReceipt
 import neton.durable.OutboxFanOutTarget
@@ -50,6 +52,28 @@ private class AuthorityQueryRollback : Exception()
 
 /** Fixture registration only; applications provide their own current scope and permission policy. */
 internal fun RequestEngine.outboxAuthorityStatusRoute(db: DbContext, read: OutboxAuthorityRead, scope: OutboxScope, auth: String) {
+    post("/outbox/authority-recovery") { ctx ->
+        ctx.response.header("Cache-Control", "no-store")
+        if (ctx.request.headers["Authorization"] != auth) {
+            ctx.response.status = HttpStatus.UNAUTHORIZED
+            return@post ctx.response.text("unauthorized")
+        }
+        val input = Json.decodeFromString<OutboxReplayRequest>(ctx.request.text())
+        val command = OutboxRecoveryCommand(input.operationId, input.commandId, input.expectedAttempts, "OPERATOR_RETRY")
+        when (val audit = read.lookupRecoveryAudit(scope, command, "fixture-operator") {
+            ctx.request.headers["Authorization"] == auth
+        }) {
+            is AuthorityLookup.Found -> ctx.response.text(Json.encodeToString(audit.value.receipt))
+            AuthorityLookup.NotFound -> {
+                ctx.response.status = HttpStatus.NOT_FOUND
+                ctx.response.text("NOT_FOUND")
+            }
+            AuthorityLookup.Unknown -> {
+                ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                ctx.response.text("UNKNOWN")
+            }
+        }
+    }
     require(auth.isNotBlank())
     post("/outbox/authority-fanout-status/{invocationId}") { ctx ->
         ctx.response.header("Cache-Control", "no-store")

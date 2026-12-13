@@ -43,14 +43,16 @@ class DurableCommands(private val db: DbContext, private val scope: String) {
     }
 
     internal suspend fun executeGuarded(actor: String, commandId: String, digest: String, authorize: suspend () -> Boolean,
-        fence: suspend DbContext.() -> Unit, decide: suspend DbContext.(String) -> CommandDecision): CommandReceipt {
+        fence: suspend DbContext.() -> Unit, verifyReplay: suspend DbContext.(CommandReceipt) -> Unit = {},
+        decide: suspend DbContext.(String) -> CommandDecision): CommandReceipt {
         val key = preflight(actor, commandId, digest, authorize)
         return deliverAuthorized(authorize) {
-            durableStorageBoundary { commit(key, digest, authorize, fence, decide) }
+            durableStorageBoundary { commit(key, digest, authorize, fence, verifyReplay, decide) }
         }
     }
 
     private suspend fun commit(key: Map<String, String>, digest: String, authorize: suspend () -> Boolean, fence: suspend DbContext.() -> Unit,
+        verifyReplay: suspend DbContext.(CommandReceipt) -> Unit,
         decide: suspend DbContext.(String) -> CommandDecision): CommandReceipt = db.transaction {
         limitDurableWaits(requireReadCommitted = true)
         fence()
@@ -58,7 +60,11 @@ class DurableCommands(private val db: DbContext, private val scope: String) {
             INSERT INTO nd_management_command(scope,actor,command_id,digest) VALUES (:scope,:actor,:id,:digest)
             ON CONFLICT DO NOTHING RETURNING receipt_id::text AS receipt
         """.trimIndent(), key + ("digest" to digest)).singleOrNull()
-        if (inserted == null) return@transaction checkNotNull(find(key, digest))
+        if (inserted == null) {
+            val original = find(key, digest) ?: throw CommandEvidenceUnavailable()
+            verifyReplay(original)
+            return@transaction original
+        }
         val receipt = inserted.string("receipt")
         if (!authorize()) throw CommandDenied()
         val decision = decide(receipt)
