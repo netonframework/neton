@@ -95,8 +95,6 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
             val policy = definition.ordered.first().forward.policy
             insert(first, policy, 0)
             val expected = saga.copy(current = first.ref.invocationId, traceId = trace?.traceId, startSpanId = trace?.spanId)
-            val initial = Invocation(first, 0, 0, policy.maxAttempts, first.deadlineEpochMillis - policy.timeoutMillis,
-                policy.retryMillis, policy.leaseMillis, null, false, null, null)
             verifyNewSagaBeforeCommit {
                 val stored = fetchAll("""
                     $CHECKPOINT WHERE $SCOPE AND s.saga_id=CAST(:id AS uuid)
@@ -105,15 +103,7 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
                 check(stored?.checkpoint() == expected && stored.string("input_json") == payload) {
                     "Serial Saga start binding or checkpoint changed before commit"
                 }
-                val row = fetchAll("""
-                    SELECT $INTENT_COLUMNS,to_jsonb(i)->>'drain_result_json' AS drain_result
-                    FROM ns_serial_saga_intent i WHERE saga_id=CAST(:id AS uuid)
-                """.trimIndent(), saga.args).single()
-                check(!row.boolean("conflicting_result_seen") && row.invocation(expected, includeDrain = true) == initial) {
-                    "Serial Saga initial intent changed before commit"
-                }
-                if (capacityEnabled) check(checkNotNull(serialCapacityGate).pendingLane(first.ref.invocationId) ==
-                    RecoveryQueueLane.NORMAL) { "Serial Saga initial reservation changed before commit" }
+                verifyPending(expected, first, policy, 0)
             }
         }
         if (!created) {
@@ -597,6 +587,15 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
             row.ordinal == definition.ordered.lastIndex -> save(saga, SerialSagaState.SUCCEEDED, null)
             else -> advance(saga, definition, row.ordinal + 1, SagaStepDirection.FORWARD, time)
         }
+        // A successor or checkpoint write may have changed the result after its UPDATE.
+        val settled = fetchAll("""
+            SELECT $INTENT_COLUMNS,succeeded,to_jsonb(i)->>'drain_result_json' AS drain_result
+            FROM ns_serial_saga_intent i WHERE saga_id=CAST(:id AS uuid) AND invocation_id=:inv
+        """.trimIndent(), saga.args + ("inv" to row.intent.ref.invocationId)).single()
+        check(settled.boolean("succeeded") == result.succeeded &&
+            settled.invocation(saga, includeDrain = true) == row.copy(result = result, leaseUntil = null, drainResult = null)) {
+            "Serial Saga settled result changed before commit"
+        }
         return SagaResultDisposition.APPLIED
     }
 
@@ -669,10 +668,27 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
             return
         }
         val step = definition.ordered[ordinal]
-        insert(next, if (direction == SagaStepDirection.FORWARD) step.forward.policy
-            else checkNotNull(step.compensation).policy, ordinal)
+        val policy = if (direction == SagaStepDirection.FORWARD) step.forward.policy else checkNotNull(step.compensation).policy
+        insert(next, policy, ordinal)
         save(saga, if (direction == SagaStepDirection.FORWARD) SerialSagaState.WAITING
             else SerialSagaState.COMPENSATING, next.ref.invocationId)
+        verifyPending(saga, next, policy, ordinal)
+    }
+
+    private suspend fun DbContext.verifyPending(saga: Checkpoint, intent: SagaStepIntent, policy: SagaStepPolicy, ordinal: Int) {
+        val expected = Invocation(intent, ordinal, 0, policy.maxAttempts, intent.deadlineEpochMillis - policy.timeoutMillis,
+            policy.retryMillis, policy.leaseMillis, null, false, null, null)
+        val row = fetchAll("""
+            SELECT $INTENT_COLUMNS,to_jsonb(i)->>'drain_result_json' AS drain_result
+            FROM ns_serial_saga_intent i WHERE saga_id=CAST(:id AS uuid) AND
+                (:initial OR invocation_id=:inv)
+        """.trimIndent(), saga.args + mapOf("initial" to (initialLane(intent, ordinal) == RecoveryQueueLane.NORMAL),
+            "inv" to intent.ref.invocationId)).single()
+        check(!row.boolean("conflicting_result_seen") && row.invocation(saga, includeDrain = true) == expected) {
+            "Serial Saga pending intent changed before commit"
+        }
+        if (capacityEnabled) check(checkNotNull(serialCapacityGate).pendingLane(intent.ref.invocationId) ==
+            initialLane(intent, ordinal)) { "Serial Saga pending reservation changed before commit" }
     }
 
     private fun prepare(saga: Checkpoint, definition: SerialSagaDefinition, ordinal: Int,
@@ -714,7 +730,11 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
     }
 
     private suspend fun DbContext.releasePending(row: Invocation) {
-        serialCapacityGate?.let { check(it.releasePending(row.intent.ref.invocationId)) { "Missing Saga pending reservation" } }
+        serialCapacityGate?.let {
+            check(it.releasePending(row.intent.ref.invocationId, initialLane(row.intent, row.ordinal))) {
+                "Missing or mismatched Saga pending reservation"
+            }
+        }
     }
 
     private suspend fun DbContext.attention(saga: Checkpoint, reason: String, stop: String?, current: String? = saga.current) =
@@ -728,6 +748,9 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
             WHERE saga_id=CAST(:id AS uuid) AND revision=:revision
         """.trimIndent(), saga.args + mapOf("revision" to saga.revision, "state" to state.name, "current" to current,
             "stop" to saga.stop, "attention" to attention)) == 1L)
+        check(lock(saga.id) == saga.copy(revision = saga.revision + 1, state = state, current = current, attention = attention)) {
+            "Serial Saga checkpoint changed before commit"
+        }
     }
 
     private suspend fun DbContext.lock(id: String, skipLocked: Boolean = false): Checkpoint? {

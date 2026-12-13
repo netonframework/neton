@@ -117,7 +117,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
         late_drain=None, version_rollout=False, compensation_query_reserve=False, dependency_group=None,
         first_dependency_status=409, settlement_lock=None, sustained=False, pool_race=False, nested_trace=False,
         terminal_wait=False, next_hop=False, prepare_successor=None, worker_fencing=False, enlisted_start=False,
-        business_start=False):
+        business_start=False, transition_integrity=False):
     assert not business_start or (migrate and (dependencies or next_hop))
     assert not terminal_wait or migrate
     assert not next_hop or migrate
@@ -268,7 +268,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                     if capacity_pressure and operation == "capture":
                         capture_lanes.append(coordinator("SELECT lane FROM ns_serial_saga_worker_capacity ORDER BY lane;"))
                     with lock:
-                        if migrate or interruption or nested_trace or enlisted_start:
+                        if migrate or interruption or nested_trace or enlisted_start or transition_integrity:
                             delivery_traces.append((self.path, operation, dict(self.headers)))
                         key = (self.path, operation)
                         traffic[key] += 1
@@ -277,6 +277,9 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                         if status == 200:
                             evidence[operation] = {"ref": intent["ref"], "result": json.loads(result)["result"]}
                         order.append(key)
+                    if transition_integrity and self.path == "/serial/dispatch":
+                        self.send_error(503)
+                        return
                     if (settlement_lock or worker_fencing) and key == ("/serial/dispatch", "reserve"):
                         normal_committed.set()
                         expect(release_normal_reply.wait(timeout=8), True)
@@ -366,7 +369,8 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                    if nested_trace and versions else {}),
                 **({"SERIAL_CAPACITY_POOL": capacity_pool} if capacity_pool else {}),
                 **({"SERIAL_AUTO": "1"} if auto else {}),
-                **({"SERIAL_PROPAGATE": "1", "SERIAL_ATTEMPTS": "1"} if migrate or interruption or enlisted_start else {}),
+                **({"SERIAL_PROPAGATE": "1", "SERIAL_ATTEMPTS": "1"}
+                   if migrate or interruption or enlisted_start or transition_integrity else {}),
                 **({"SERIAL_LEASE_MS": "2000" if interruption == "TIMEOUT" else "30000",
                     "SERIAL_STOP_CONTROL": "1"} if interruption else {}),
                 **({"SERIAL_HTTP_TIMEOUT_MS": "2000"} if interruption == "CLIENT_TIMEOUT" else {}),
@@ -975,6 +979,73 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             return
 
         start_wire = json.dumps({"key": "original", "version": 1, "input": "order-7"})
+        if transition_integrity:
+            original = call("start", start_wire, traceparent=f"00-{trace_id}-{'b' * 16}-01")
+            expect(original[0], 200)
+            saga = original[1].decode()
+            snapshot = """
+                SELECT to_jsonb(s), (SELECT jsonb_agg(i ORDER BY invocation_id) FROM ns_serial_saga_intent i),
+                    (SELECT jsonb_agg(p ORDER BY invocation_id) FROM ns_serial_saga_pending_capacity p)
+                FROM ns_serial_saga s;
+            """
+            lane_sql = "SELECT lane FROM ns_serial_saga_pending_capacity;"
+            operations = ("reserve", "capture", "reject-shipment", "refund", "release")
+            for index, operation in enumerate(operations):
+                lane = ("NORMAL", "RESULT", "RESULT", "COMPENSATION", "COMPENSATION")[index]
+                expect(coordinator(lane_sql), lane)
+                if index in (1, 3):
+                    coordinator("UPDATE ns_serial_saga_pending_capacity SET lane='NORMAL';")
+                    before = coordinator(snapshot)
+                    expect(call("tick")[0], 500)
+                    expect(coordinator(snapshot), before)
+                    expect(coordinator("SELECT count(*) FROM ns_serial_saga_worker_capacity;"), "0")
+                    expect(len(order), index)
+                    coordinator(f"UPDATE ns_serial_saga_pending_capacity SET lane='{lane}';")
+                progress()
+                expect(order[-1], ("/serial/dispatch", operation))
+                wire = json.dumps(evidence[operation])
+                before = coordinator(snapshot)
+                mutations = [
+                    "UPDATE ns_serial_saga SET trace_id=repeat('d',32)",
+                    f"UPDATE ns_serial_saga_intent SET succeeded=NOT succeeded WHERE operation='{operation}'",
+                ]
+                if index + 1 < len(operations):
+                    mutations += [
+                        "UPDATE ns_serial_saga_intent SET attempt=1 WHERE invocation_id=NEW.current_invocation",
+                        "UPDATE ns_serial_saga_pending_capacity SET lane='NORMAL'",
+                        "DELETE FROM ns_serial_saga_pending_capacity",
+                    ]
+                for mutation in mutations:
+                    coordinator(f"""
+                        CREATE FUNCTION alter_transition() RETURNS trigger LANGUAGE plpgsql AS $$
+                        BEGIN {mutation}; RETURN NEW; END $$;
+                        CREATE TRIGGER alter_transition AFTER UPDATE OF revision ON ns_serial_saga
+                        FOR EACH ROW EXECUTE FUNCTION alter_transition();
+                    """)
+                    expect(call("result", wire)[0], 500)
+                    expect(coordinator(snapshot), before)
+                    coordinator("DROP TRIGGER alter_transition ON ns_serial_saga; DROP FUNCTION alter_transition();")
+                kill(proc)
+                proc, port = boot()
+                expect(call("result", wire), (200, b"APPLIED"))
+                expect(call("result", wire), (200, b"DUPLICATE"))
+                expect(call("start", start_wire), original)
+            expect(call("status", saga), (200, b"COMPENSATED|1|"))
+            expect(call("tick"), (200, b"IDLE"))
+            expect(coordinator(lane_sql), "")
+            expect(order, [("/serial/dispatch", op) for op in operations])
+            expect(payment("SELECT string_agg(operation,',' ORDER BY operation) FROM serial_fixture_effect;"), "capture,refund")
+            expect(stock("SELECT string_agg(operation,',' ORDER BY operation) FROM serial_fixture_effect;"),
+                   "reject-shipment,release,reserve")
+            spans = set()
+            for _, _, headers in delivery_traces:
+                parent = {k.lower(): v for k, v in headers.items()}["traceparent"]
+                _, observed, span, _ = parent.split("-")
+                expect(observed, trace_id)
+                spans.add(span)
+            expect(len(spans), len(operations))
+            print("DC-18/23 serial transitions PASS: write drift rolls back, original results resume once with distinct spans")
+            return
         if enlisted_start:
             coordinator("CREATE TABLE fixture_start_effect(saga_id uuid PRIMARY KEY);")
             def counts():
@@ -2469,8 +2540,12 @@ if __name__ == "__main__":
     parser.add_argument("--compensation-query-reserve-only", action="store_true")
     parser.add_argument("--worker-fencing-only", action="store_true")
     parser.add_argument("--enlisted-start-only", action="store_true")
+    parser.add_argument("--transition-integrity-only", action="store_true")
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
+    if args.transition_integrity_only:
+        run(binary, transition_integrity=True)
+        raise SystemExit(0)
     if args.enlisted_start_only:
         run(binary, enlisted_start=True)
         raise SystemExit(0)
@@ -2498,6 +2573,7 @@ if __name__ == "__main__":
     run(binary)
     run(binary, pool_race=True)
     run(binary, enlisted_start=True)
+    run(binary, transition_integrity=True)
     run(binary, version_rollout=True)
     run(binary, manual=True)
     run(binary, migrate=True, terminal_wait=True)

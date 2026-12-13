@@ -178,7 +178,7 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
             """.trimIndent(), plan.scope.serialArgs + mapOf("receipt" to receipt, "digest" to digest, "snapshot" to snapshot)) == 1L)
             serialCapacityGate?.let { gate ->
                 for (row in fetchAll(pending.rows, plan.scope.serialArgs))
-                    check(gate.releasePending(row.string("invocation_id")))
+                    check(gate.releasePending(row.string("invocation_id"), RecoveryQueueLane.valueOf(row.string("lane"))))
             }
             SerialSagaRetirement(plan, receipt, digest, snapshot)
         }

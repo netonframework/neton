@@ -110,6 +110,10 @@ class SerialSagaCapacity(
             tx.execute("DELETE FROM $PENDING WHERE scope=:scope AND invocation_id=:inv",
                 invocationKey(invocationId)) == 1L
 
+        internal suspend fun releasePending(invocationId: String, lane: RecoveryQueueLane): Boolean =
+            tx.execute("DELETE FROM $PENDING WHERE scope=:scope AND invocation_id=:inv AND lane=:lane",
+                invocationKey(invocationId) + ("lane" to lane.name)) == 1L
+
         /** Use before candidate selection so a full normal lane cannot hide recovery work. */
         suspend fun availableWorkerLanes(): Set<RecoveryQueueLane> {
             reapExpired()
