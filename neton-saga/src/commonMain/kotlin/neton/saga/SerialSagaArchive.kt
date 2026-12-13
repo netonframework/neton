@@ -78,20 +78,29 @@ class SerialSagaArchive internal constructor(private val db: DbContext, private 
             // Use one database instant for eligibility, redaction and the post-audit proof.
             val stamp = fetchAll("SELECT clock_timestamp()::text AS stamp").single().string("stamp")
             val proof = archiveProof(key, stamp)
-            val archived = execute("""
-                UPDATE ns_serial_saga_retention r SET archived_at=CAST(:stamp AS timestamptz),
-                    input_sha256=encode(sha256(convert_to(s.input_json,'UTF8')),'hex'),
-                    intent_payload_digests=(SELECT coalesce(jsonb_object_agg(i.invocation_id,
-                        encode(sha256(convert_to(i.payload_json,'UTF8')),'hex')),'{}'::jsonb)
-                        FROM ns_serial_saga_intent i WHERE i.saga_id=r.saga_id)
-                FROM ns_serial_saga s WHERE s.saga_id=r.saga_id AND r.saga_id=CAST(:id AS uuid) AND r.archived_at IS NULL
-                  AND isfinite(r.terminal_at)
-                  AND r.terminal_at+CAST(:millis AS bigint)*interval '1 millisecond'<=CAST(:stamp AS timestamptz)
-                  AND NOT EXISTS (SELECT 1 FROM ns_serial_saga_intent i WHERE i.saga_id=r.saga_id AND (
-                      i.deadline_ms>floor(extract(epoch FROM CAST(:stamp AS timestamptz))*1000)::bigint OR
-                      i.lease_until_ms IS NOT NULL OR (i.result_json IS NULL AND NOT i.abandoned)))
+            // Only an empty candidate is a conflict. A suppressed UPDATE may have trigger writes.
+            val archived = fetchAll("""
+                WITH eligible AS MATERIALIZED (
+                    SELECT r.saga_id FROM ns_serial_saga_retention r
+                    WHERE r.saga_id=CAST(:id AS uuid) AND r.archived_at IS NULL AND isfinite(r.terminal_at)
+                      AND r.terminal_at+CAST(:millis AS bigint)*interval '1 millisecond'<=CAST(:stamp AS timestamptz)
+                      AND NOT EXISTS (SELECT 1 FROM ns_serial_saga_intent i WHERE i.saga_id=r.saga_id AND (
+                          i.deadline_ms>floor(extract(epoch FROM CAST(:stamp AS timestamptz))*1000)::bigint OR
+                          i.lease_until_ms IS NOT NULL OR (i.result_json IS NULL AND NOT i.abandoned)))
+                    FOR UPDATE
+                ), changed AS (
+                    UPDATE ns_serial_saga_retention r SET archived_at=CAST(:stamp AS timestamptz),
+                        input_sha256=encode(sha256(convert_to(s.input_json,'UTF8')),'hex'),
+                        intent_payload_digests=(SELECT coalesce(jsonb_object_agg(i.invocation_id,
+                            encode(sha256(convert_to(i.payload_json,'UTF8')),'hex')),'{}'::jsonb)
+                            FROM ns_serial_saga_intent i WHERE i.saga_id=r.saga_id)
+                    FROM eligible e JOIN ns_serial_saga s USING(saga_id)
+                    WHERE r.saga_id=e.saga_id RETURNING r.saga_id
+                )
+                SELECT EXISTS (SELECT FROM changed c WHERE c.saga_id=e.saga_id) AS written FROM eligible e
             """.trimIndent(), key + mapOf("millis" to minimumRetentionMillis, "stamp" to stamp))
-            if (archived != 1L) return@decide CommandDecision.CONFLICT
+                .singleOrNull() ?: return@decide CommandDecision.CONFLICT
+            if (!archived.boolean("written")) throw SerialSagaWriterFenced()
             // FOR UPDATE skips rows deleted during the wait. Do not seal a reduced or rebound set.
             val payloads = fetchAll("""
                 SELECT intent_payload_digests::text AS payloads FROM ns_serial_saga_retention

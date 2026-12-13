@@ -2645,6 +2645,30 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                     (SELECT bool_and(amount=7) FROM fixture_start_effect) FROM ns_serial_saga_cutover;"""),
                        "DRAINING|t|t|t|t")
                 expect(coordinator(pending), source_pending)
+                # Worker permits are local to the source and absent from the exported snapshot.
+                coordinator("""
+                    CREATE SEQUENCE retirement_permit_seen;
+                    CREATE FUNCTION late_retirement_permit() RETURNS trigger LANGUAGE plpgsql AS $$
+                    BEGIN
+                        INSERT INTO ns_serial_saga_worker_capacity(scope,invocation_id,lane,attempt,lease_until_ms)
+                        SELECT 'serial-fixture',invocation_id,'NORMAL',1,
+                               floor(extract(epoch FROM clock_timestamp())*1000)::bigint+60000
+                        FROM ns_serial_saga_intent WHERE operation='reserve';
+                        IF FOUND THEN PERFORM nextval('retirement_permit_seen'); END IF;
+                        RETURN NULL;
+                    END $$;
+                    CREATE CONSTRAINT TRIGGER late_retirement_permit AFTER UPDATE ON ns_serial_saga_cutover
+                        DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+                        WHEN (NEW.phase='RETIRED') EXECUTE FUNCTION late_retirement_permit();
+                """)
+                expect(call("move-freeze", plan, operator)[0], 500)
+                expect(coordinator("SELECT is_called FROM retirement_permit_seen;"), "t")
+                expect(coordinator("""SELECT phase,receipt_id IS NULL,digest IS NULL,snapshot IS NULL
+                    FROM ns_serial_saga_cutover;"""), "DRAINING|t|t|t")
+                expect(coordinator("SELECT count(*) FROM ns_serial_saga_worker_capacity;"), "0")
+                expect(coordinator(pending), source_pending)
+                coordinator("DROP TRIGGER late_retirement_permit ON ns_serial_saga_cutover;")
+                print("DC-39/DC-47 retirement PASS: deferred source permit rolls back retirement and slot release")
                 expect(call("tick"), (200, b"IDLE"))
                 expect(target("SELECT phase FROM ns_serial_saga_cutover;"), "STANDBY")
             expect(call("move-freeze", plan, operator)[0], 200)
@@ -3691,6 +3715,25 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 expect(coordinator("SELECT count(*) FROM nd_management_audit;"), audit_count)
                 expect(coordinator("SELECT count(*) FROM nd_management_command WHERE command_id='archive-first';"), "0")
                 expect(call("archive-status", archive_wire, operator), (404, b"UNKNOWN"))
+
+            coordinator("""
+                CREATE SEQUENCE archive_suppression_seen;
+                CREATE FUNCTION suppress_archive() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    UPDATE ns_serial_saga_intent SET payload_json=payload_json||' '
+                    WHERE saga_id=NEW.saga_id AND operation='capture';
+                    IF FOUND THEN PERFORM nextval('archive_suppression_seen'); END IF;
+                    RETURN NULL;
+                END $$;
+                CREATE TRIGGER suppress_archive BEFORE UPDATE OF archived_at ON ns_serial_saga_retention
+                    FOR EACH ROW EXECUTE FUNCTION suppress_archive();
+            """)
+            expect(call("archive", archive_wire, operator), (409, b"FENCED"))
+            expect(coordinator("SELECT is_called FROM archive_suppression_seen;"), "t")
+            expect(coordinator("SELECT revision FROM ns_serial_saga;"), str(revision))
+            check_archive_rollback()
+            coordinator("DROP TRIGGER suppress_archive ON ns_serial_saga_retention;")
+            print("DC-12/DC-39 archive PASS: suppressed eligible update leaves no payload change or conflict receipt")
 
             with ThreadPoolExecutor(1) as pool:
                 coordinator("CREATE TABLE saved_capture AS SELECT * FROM ns_serial_saga_intent WHERE operation='capture';")

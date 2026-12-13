@@ -38,7 +38,7 @@ internal class OutboxContinuationAdmission(private val db: DbContext, scope: Out
         if (!checkingExit) {
             // JOIN returns before the owner's remaining business SQL. Allow redemption, never rebinding.
             DurableTransactionBridge(db, saved.writer, eventOnly = true).verifyAtOwnerExit {
-                val final = read(parent, continuation, verifyCapacity = fresh) ?: throw OutboxAdmissionRejected()
+                val final = read(parent, continuation) ?: throw OutboxAdmissionRejected()
                 if (final.writer != saved.writer || final.reservation.id != saved.reservation.id ||
                     final.reservation.trace?.traceId != saved.reservation.trace?.traceId ||
                     final.reservation.trace?.parentSpanId != saved.reservation.trace?.parentSpanId ||
@@ -52,21 +52,11 @@ internal class OutboxContinuationAdmission(private val db: DbContext, scope: Out
 
     private class Binding(val reservation: Reservation, val writer: OutboxWriter, val spent: Boolean, val open: Boolean)
 
-    // A later BEFORE trigger can consume the same headroom before our INSERT is visible.
-    // Together the two lane limits also bound submissions plus unspent reservations.
-    private val capacityCheck = """
-        (SELECT count(*) <= p.continuation_reserve
-            AND (SELECT count(*) FROM nd_submission) - count(s.operation_id)
-                <= p.physical_limit - p.continuation_reserve
-         FROM nd_outbox_continuation r LEFT JOIN nd_submission s ON s.operation_id=r.child_operation_id)
-    """
-
-    private suspend fun read(parent: String, continuation: Submission, verifyCapacity: Boolean = false): Binding? = db.fetchAll("""
+    private suspend fun read(parent: String, continuation: Submission): Binding? = db.fetchAll("""
         SELECT c.child_operation_id::text AS id,c.child_key=:key AND c.child_digest=$OUTBOX_SUBMISSION_DIGEST AS matches,
             o.operation_id IS NOT NULL AS parent_present,o.delivery_trace_id,o.delivery_parent_span_id,
             w.resource_id,w.generation,:accept>extract(epoch FROM clock_timestamp()) AS still_open,
             child.operation_id IS NOT NULL AS spent,
-            ${if (verifyCapacity) capacityCheck else "true"} AS fits,
             ((child.operation_id IS NULL AND keyed.operation_id IS NULL) OR
              (child.operation_id IS NOT NULL AND keyed.operation_id IS NOT DISTINCT FROM child.operation_id
               AND child.request_digest=c.child_digest AND event.operation_id IS NOT NULL
@@ -102,7 +92,7 @@ internal class OutboxContinuationAdmission(private val db: DbContext, scope: Out
         "retain" to continuation.retentionUntil)).singleOrNull()?.let { row ->
         if (!row.boolean("matches")) throw SubmissionConflict()
         if (!row.boolean("parent_present") || row.stringOrNull("resource_id") == null) throw OutboxWriterUnavailable()
-        if (!row.boolean("consistent") || !row.boolean("fits")) throw OutboxAdmissionRejected()
+        if (!row.boolean("consistent")) throw OutboxAdmissionRejected()
         val reservation = Reservation(row.string("id"), row.stringOrNull("delivery_trace_id")?.let {
             OutboxDeliveryTrace(it, row.string("delivery_parent_span_id"))
         })

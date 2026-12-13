@@ -248,6 +248,11 @@ internal class DurableTransactionBridge(private val db: DbContext, private val w
             val binding = lockWriter(write, rejectDrain)
             val proof = checkNotNull(currentCoroutineContext()[Enlistment])
             proof.shared = write && eventOnly && binding.boolean("shared_gate")
+            if (write && binding.boolean("continuations")) {
+                proof.checks.add {
+                    if (proof.earliest != null) db.verifyContinuationBudget()
+                }
+            }
             if (verifyWriter) {
                 val tuple = binding.string("writer_tuple")
                 val relation = if (write && eventOnly) binding.string("writer_relation") else null
@@ -292,6 +297,25 @@ internal class DurableTransactionBridge(private val db: DbContext, private val w
         }
     }
 
+    // A nested INSERT can consume the same last slot as its enclosing INSERT.
+    // Check both lanes once per fresh writer, after deferred effects and before expiry checks.
+    private suspend fun DbContext.verifyContinuationBudget() {
+        if (fetchAll("""
+            WITH usage AS (
+                SELECT count(*) AS reserved, count(s.operation_id) AS spent
+                FROM nd_outbox_continuation r LEFT JOIN nd_submission s ON
+                    (s.namespace,s.tenant,s.caller_scope,s.submission_key,s.request_digest,s.operation_id)=
+                    (r.namespace,r.tenant,r.caller_scope,r.child_key,r.child_digest,r.child_operation_id)
+            )
+            SELECT 1 FROM usage LEFT JOIN nd_outbox_continuation_profile p ON p.singleton
+            WHERE (p.singleton IS NULL AND reserved=0)
+               OR (p.resource_id=:resource AND p.generation=:generation
+                   AND reserved<=p.continuation_reserve
+                   AND (SELECT count(*) FROM nd_submission)-spent<=p.physical_limit-p.continuation_reserve)
+        """.trimIndent(), mapOf("resource" to writer.resourceId, "generation" to writer.generation)).isEmpty())
+            throw OutboxAdmissionRejected()
+    }
+
     // EVENT already holds the singleton row lock. Any local DML (including
     // deferred triggers) also holds RowExclusiveLock until transaction end.
     // Only skip the second row read when we can prove the original read lock
@@ -314,7 +338,8 @@ internal class DurableTransactionBridge(private val db: DbContext, private val w
 
     private suspend fun DbContext.fetchWriterBinding(write: Boolean, rejectDrain: Boolean): Row {
         val binding = if (write && eventOnly) fetchAll(EVENT_GATE).singleOrNull() else fetchAll("""
-            SELECT resource_id, generation, writable, drain_deadline IS NOT NULL AS draining, ctid::text AS writer_tuple
+            SELECT resource_id, generation, writable, drain_deadline IS NOT NULL AS draining, ctid::text AS writer_tuple,
+                to_regclass('nd_outbox_continuation_profile') IS NOT NULL AS continuations
             FROM nd_outbox_writer
             WHERE singleton FOR ${if (write) "UPDATE" else "SHARE"}
         """.trimIndent()).singleOrNull()
@@ -373,5 +398,6 @@ private const val EVENT_GATE = """
             ctid::text AS writer_tuple,tableoid::text AS writer_relation
         FROM nd_outbox_writer WHERE singleton AND NOT (SELECT enabled FROM profile) FOR UPDATE
     )
-    SELECT * FROM parallel_writer UNION ALL SELECT * FROM serial_writer
+    SELECT *,false AS continuations FROM parallel_writer
+    UNION ALL SELECT *,to_regclass('nd_outbox_continuation_profile') IS NOT NULL AS continuations FROM serial_writer
 """

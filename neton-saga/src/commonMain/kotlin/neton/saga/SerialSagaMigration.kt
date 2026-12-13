@@ -209,7 +209,8 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
                 SELECT jsonb_set(CAST(CAST(:body AS text) AS jsonb), '{pending}', '[]'::jsonb)::text AS expected
             """.trimIndent(), mapOf("body" to snapshot)).single().string("expected")
             check(readRetirement(plan) == proof && pinnedRetention(plan) == reservation.retentionEnabled &&
-                serialSagaPoolMatches(plan.scope, plan.capacityPool) == true && snapshot(plan, parts) == retired) {
+                serialSagaPoolMatches(plan.scope, plan.capacityPool) == true && snapshot(plan, parts) == retired &&
+                capacityReady(plan, retired = true)) {
                 "Serial Saga retirement changed after export"
             }
             proof
@@ -505,7 +506,7 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
 
     private suspend fun DbContext.retentionInstalled(): Boolean = serialRetentionInstalled()
 
-    private suspend fun DbContext.capacityReady(plan: SerialSagaMigrationPlan): Boolean {
+    private suspend fun DbContext.capacityReady(plan: SerialSagaMigrationPlan, retired: Boolean = false): Boolean {
         val installed = fetchAll("SELECT to_regclass('ns_serial_saga_pending_capacity') IS NOT NULL AS installed")
             .single().boolean("installed")
         if (!installed) return capacity == null
@@ -513,7 +514,8 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
             SELECT 1 FROM ns_serial_saga_worker_capacity w JOIN ns_serial_saga_intent i USING(invocation_id)
             JOIN ($starts) b USING(saga_id) WHERE w.lease_until_ms>floor(extract(epoch FROM clock_timestamp())*1000)::bigint
         """.trimIndent(), plan)) return false
-        if (capacity == null) return !hasRows(pending.rows, plan)
+        // Worker permits are not exported. After retirement the source must also hold no pending slots.
+        if (capacity == null || retired) return !hasRows(pending.rows, plan)
         return fetchAll("""
             WITH wanted AS (
                 SELECT i.invocation_id, CASE WHEN i.direction='COMPENSATION' THEN 'COMPENSATION'

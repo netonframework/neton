@@ -1,5 +1,6 @@
 """DC-18/DC-28: full V055 writer, concurrent redemption and retention with permanent identities."""
 import argparse
+import hashlib
 import json
 import os
 import secrets
@@ -10,6 +11,64 @@ from threading import Barrier
 from unittest.mock import patch
 
 from durable_dc03 import ROOT, advance_retention_clock, database, expect, request, start
+
+
+def composite_budget(binary, fanout):
+    with ExitStack() as stack:
+        uri, sql = stack.enter_context(database("outbox_migration"))
+        migrations = ROOT / "neton-durable/sql/postgresql"
+        sql((migrations / "V034__sender_query_command_intent.sql").read_text())
+        sql((migrations / "V055__outbox_continuation_admission.sql").read_text())
+        effect = "fixture_fanout_effect" if fanout else "fixture_query_effect"
+        sql("""
+            CREATE TABLE fixture_fanout_effect(invocation_id uuid PRIMARY KEY);
+            CREATE TABLE fixture_query_effect(operation_id uuid PRIMARY KEY);
+            INSERT INTO nd_outbox_continuation_profile
+                SELECT singleton,resource_id,generation,:'physical',1 FROM nd_outbox_writer;
+            CREATE SEQUENCE nested_submission;
+            CREATE FUNCTION insert_peer() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                IF (SELECT count(*) FROM nd_submission) <
+                    (SELECT physical_limit-continuation_reserve-1 FROM nd_outbox_continuation_profile)
+                THEN RETURN NEW; END IF;
+                INSERT INTO nd_submission(namespace,tenant,caller_scope,submission_key,request_digest,retention_until)
+                VALUES (NEW.namespace,NEW.tenant,NEW.caller_scope,'nested',NEW.request_digest,NEW.retention_until);
+                PERFORM nextval('nested_submission');
+                RETURN NEW;
+            END $$;
+            CREATE TRIGGER zz_insert_peer BEFORE INSERT ON nd_submission FOR EACH ROW
+                WHEN (NEW.submission_key<>'nested') EXECUTE FUNCTION insert_peer();
+        """, physical=3 if fanout else 2)
+        auth = secrets.token_hex(32)
+        with patch.dict(os.environ, DC03_QUERY_COMMAND_ENQUEUE="1"):
+            _, port = start(stack, binary, "outbox", uri, auth, outbox_fanout=fanout)
+        deadline = int(sql("SELECT extract(epoch FROM clock_timestamp())::bigint+600;"))
+        if fanout:
+            path = "/outbox/submit-fanout"
+            body = dict(key="prepared-fanout", deadline=deadline, payload="7", prepared=True)
+        else:
+            path = "/outbox/query-commands"
+            digest = hashlib.sha256(b'["neton-command-query-v1", "credit", 1, "7"]').hexdigest()
+            identity = dict(protocolVersion=1, namespace="dc03-command", tenant="local", source="orders", target="ledger",
+                            messageId="command-a", invocationId="command-intent", requestDigest=digest)
+            command = dict(identity=identity, operationType="credit", schemaVersion=1, acceptUntil=deadline,
+                           payload="7", kind="COMMAND", replyMode="QUERY")
+            body = dict(key="original", commands=[command], retentionUntil=deadline + 600, localEffect=True, prepared=True)
+
+        def submit():
+            return request(port, path, json.dumps(body), auth)
+
+        expect(submit(), (503, b"ADMISSION_REJECTED"))
+        expect(sql("SELECT last_value,is_called FROM nested_submission;"), "1|t")
+        for table in (effect, "nd_submission", "nd_outbox", "nd_result_plan", "nd_result_target"):
+            expect(sql(f"SELECT count(*) FROM {table};"), "0")
+        sql("DROP TRIGGER zz_insert_peer ON nd_submission;")
+        accepted = submit()
+        expect(accepted[0], 200)
+        expect(submit(), accepted)
+        expect(sql(f"SELECT count(*) FROM {effect};"), "1")
+        expect(sql("SELECT count(*) FROM nd_submission;"), "2" if fanout else "1")
+        print(f"DC-18/DC-54 {path} PASS: nested overbooking rolled back, original key committed once")
 
 
 def run(binary, slots=False):
@@ -93,6 +152,26 @@ def run(binary, slots=False):
         expect(call(first, "alpha", "begin", key="last"), paused)
         expect(accepted(second, "alpha", "find", key="last"), "NOT_FOUND")
         expect(counts(), "2|2|1|1|0")
+        # Ordinary writes must not consume the unspent child's physical slot.
+        # Both INSERTs see the last ordinary slot before the outer row is visible.
+        sql("""
+            CREATE SEQUENCE nested_ordinary;
+            CREATE FUNCTION consume_ordinary() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                INSERT INTO nd_submission(namespace,tenant,caller_scope,submission_key,request_digest,retention_until)
+                VALUES (NEW.namespace,NEW.tenant,NEW.caller_scope,'nested',NEW.request_digest,NEW.retention_until);
+                PERFORM nextval('nested_ordinary');
+                RETURN NEW;
+            END $$;
+            CREATE TRIGGER zz_consume_ordinary BEFORE INSERT ON nd_submission
+                FOR EACH ROW WHEN (NEW.submission_key='last') EXECUTE FUNCTION consume_ordinary();
+        """)
+        expect(call(first, "alpha", "normal", key="last"), paused)
+        expect(sql("SELECT last_value,is_called FROM nested_ordinary;"), "1|t")
+        expect(counts(), "2|2|1|1|0")
+        for key in ("last", "nested"):
+            expect(accepted(second, "alpha", "find", key=key), "NOT_FOUND")
+        sql("DROP TRIGGER zz_consume_ordinary ON nd_submission;")
         last = accepted(first, "alpha", "normal", key="last")
         expect(call(second, "beta", "child-rollback", parent=parent), rolled_back)
         expect(accepted(first, "beta", "find", key="order:next"), "NOT_FOUND")
@@ -248,3 +327,5 @@ if __name__ == "__main__":
     binary = parser.parse_args().binary.resolve(strict=True)
     run(binary)
     run(binary, slots=True)
+    for fanout in (False, True):
+        composite_budget(binary, fanout)
