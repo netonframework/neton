@@ -39,7 +39,7 @@ class CommittedDelivery(private val db: DbContext) {
     /** Join without a wire ACK. A failed effect makes the caller's transaction rollback-only. */
     suspend fun applyInTransaction(id: DeliveryIdentity, expiresAt: Long, effect: suspend DbContext.() -> Unit) {
         db.joinCommittedInbox(id.inboxScope()) {
-            receiveInTransaction(id, expiresAt) { joinedMutation(effect) }
+            receiveInTransaction(id, expiresAt, effect)
         }
     }
 
@@ -55,17 +55,32 @@ class CommittedDelivery(private val db: DbContext) {
             if (row?.boolean("in_window") != false) return
             // This entry point can join a caller transaction. Do not leave a late
             // receipt behind if the caller catches DeliveryExpired and commits.
-            check(db.execute("DELETE FROM nd_dc03_inbox WHERE $where AND message_id=:msg",
-                scope + ("msg" to id.messageId)) == 1L)
+            db.joinedMutation {
+                if (execute("DELETE FROM nd_dc03_inbox WHERE $where AND message_id=:msg AND receipt_id=CAST(:rid AS uuid)",
+                        scope + mapOf("msg" to id.messageId, "rid" to row.string("rid"))) != 1L) throw InboxUnavailable()
+            }
             throw DeliveryExpired()
+        }
+        suspend fun verifyNew(inserted: Row, alias: Boolean): Row {
+            val stored = find(id) ?: throw InboxUnavailable()
+            if (stored.string("rid") != inserted.string("rid") || stored.boolean("alias_row") != alias ||
+                stored.string("invocation_id") != id.invocationId || stored.string("digest") != id.requestDigest ||
+                stored.long("expires_at") != expiresAt) throw InboxUnavailable()
+            return stored
         }
         return with(db) {
             val inserted = fetchAll("""
                 INSERT INTO nd_dc03_inbox(namespace,tenant,source_id,target_id,message_id,invocation_id,digest,expires_at)
                 SELECT :ns,:tenant,:src,:dst,:msg,:op,:digest,:expiry WHERE :expiry > extract(epoch from clock_timestamp())
-                ON CONFLICT DO NOTHING RETURNING expires_at>extract(epoch FROM clock_timestamp()) AS in_window
-            """.trimIndent(), parameters)
-            checkNew(inserted.singleOrNull())
+                ON CONFLICT DO NOTHING RETURNING receipt_id::text AS rid,expires_at>extract(epoch FROM clock_timestamp()) AS in_window
+            """.trimIndent(), parameters).singleOrNull()
+            checkNew(inserted)
+            if (inserted != null) return@with joinedMutation {
+                // The effect can run arbitrary local SQL. A changed receipt must abort even a caught JOIN.
+                verifyNew(inserted, alias = false)
+                effect()
+                verifyNew(inserted, alias = false).string("rid")
+            }
             val row = find(id) ?: run {
                 // A different message can refer to the same committed operation, but must have its own receipt.
                 val canonical = fetchAll("SELECT $rowFields FROM nd_dc03_inbox WHERE $where AND invocation_id=:op AND is_alias IS NULL",
@@ -79,17 +94,10 @@ class CommittedDelivery(private val db: DbContext) {
                     ON CONFLICT DO NOTHING RETURNING $rowFields,expires_at>extract(epoch FROM clock_timestamp()) AS in_window
                 """.trimIndent(), parameters).singleOrNull().also { checkNew(it) }
                 if (alias == null) find(id) ?: throw DeliveryExpired()
-                else joinedMutation {
-                    val stored = find(id) ?: throw InboxUnavailable()
-                    if (stored.string("rid") != alias.string("rid") || !stored.boolean("alias_row") ||
-                        stored.string("invocation_id") != id.invocationId || stored.string("digest") != id.requestDigest ||
-                        stored.long("expires_at") != expiresAt) throw InboxUnavailable()
-                    stored
-                }
+                else joinedMutation { verifyNew(alias, alias = true) }
             }
             if (row.string("invocation_id") != id.invocationId || row.string("digest") != id.requestDigest ||
                 row.long("expires_at") != expiresAt) throw DeliveryConflict()
-            if (inserted.isNotEmpty()) effect()
             row.string("rid")
         }
     }

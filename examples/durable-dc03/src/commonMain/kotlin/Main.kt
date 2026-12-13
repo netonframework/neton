@@ -924,7 +924,7 @@ fun main(args: Array<String>) {
                     }
                 }
                 if (role == "receiver" && async == null) for (operation in listOf("receive", "lookup", "nested",
-                    "nested-ack", "nested-expiry", "caught-effect", "no-transaction", "foreign-transaction", "different-session")) post("/$operation") { ctx ->
+                    "nested-ack", "nested-expiry", "caught-effect", "caught-receipt", "no-transaction", "foreign-transaction", "different-session")) post("/$operation") { ctx ->
                     if (ctx.request.headers["Authorization"] != auth) {
                         ctx.response.status = HttpStatus.UNAUTHORIZED
                         ctx.response.text("unauthorized")
@@ -934,15 +934,18 @@ fun main(args: Array<String>) {
                         val delivery = CommittedDelivery(db)
                         val receipt = when (operation) {
                             "lookup" -> delivery.lookup(msg.identity, msg.expiresAt)
-                            "caught-effect" -> {
+                            "caught-effect", "caught-receipt" -> {
                                 db.transaction {
                                     try {
                                         transaction {
                                             delivery.applyInTransaction(msg.identity, msg.expiresAt) {
                                                 applyCredit(msg, receiptTenant)
-                                                throw OuterRollback()
+                                                if (operation == "caught-effect") throw OuterRollback()
                                             }
                                         }
+                                    } catch (_: InboxUnavailable) {
+                                        execute("INSERT INTO receipt_outbox(message_id) VALUES (:id)",
+                                            mapOf("id" to msg.identity.messageId))
                                     } catch (_: OuterRollback) {
                                         execute("INSERT INTO receipt_outbox(message_id) VALUES (:id)",
                                             mapOf("id" to msg.identity.messageId))
@@ -1005,6 +1008,9 @@ fun main(args: Array<String>) {
                     } catch (_: OuterRollback) {
                         ctx.response.status = HttpStatus.CONFLICT
                         ctx.response.text("ROLLED_BACK")
+                    } catch (_: InboxUnavailable) {
+                        ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                        ctx.response.text("UNKNOWN")
                     } catch (_: DeliveryConflict) {
                         ctx.response.status = HttpStatus.CONFLICT
                         ctx.response.text("ID_CONFLICT")

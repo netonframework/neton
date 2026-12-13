@@ -104,6 +104,46 @@ def run(binary):
         expect(call("/lookup", wire), (404, b"UNKNOWN"))
         untouched()
         print("DC-54 Inbox PASS: caught effect failure rolls back the receipt, ledger and subsequent outer write")
+        sql("""
+            CREATE SEQUENCE altered_receipt;
+            CREATE SEQUENCE outer_write;
+            CREATE FUNCTION damage_receipt() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                IF TG_ARGV[0]='replace' THEN
+                    UPDATE nd_dc03_inbox SET receipt_id=gen_random_uuid() WHERE message_id='nested';
+                ELSIF TG_ARGV[0]='remove' THEN
+                    DELETE FROM nd_dc03_inbox WHERE message_id='nested';
+                ELSE
+                    UPDATE nd_dc03_inbox SET digest=repeat('b',64) WHERE message_id='nested';
+                END IF;
+                IF NOT FOUND THEN RAISE EXCEPTION 'receipt not found'; END IF;
+                PERFORM nextval('altered_receipt');
+                RETURN NEW;
+            END $$;
+            CREATE FUNCTION witness_outer() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                PERFORM nextval('outer_write');
+                RETURN NEW;
+            END $$;
+            CREATE TRIGGER witness_outer AFTER INSERT ON receipt_outbox
+                FOR EACH ROW EXECUTE FUNCTION witness_outer();
+        """)
+        for phase, table, event in (("insert", "nd_dc03_inbox", "INSERT"), ("effect", "ledger", "UPDATE")):
+            for mode in ("replace", "remove", "digest"):
+                sql(f"""
+                    CREATE TRIGGER damage_receipt AFTER {event} ON {table}
+                    FOR EACH ROW EXECUTE FUNCTION damage_receipt(:'mode');
+                """, mode=mode)
+                for path in ("/receive", "/caught-receipt"):
+                    sql("ALTER SEQUENCE altered_receipt RESTART; ALTER SEQUENCE outer_write RESTART;")
+                    expect(call(path, wire), (503, b"UNKNOWN"))
+                    expect(sql("SELECT is_called FROM altered_receipt;"), "t")
+                    expect(sql("SELECT is_called FROM outer_write;"), "t" if path == "/caught-receipt" else "f")
+                    expect(call("/lookup", wire), (404, b"UNKNOWN"))
+                    untouched()
+                sql(f"DROP TRIGGER damage_receipt ON {table};")
+            print(f"DC-54 Inbox {phase} PASS: replaced, removed and changed receipts abort standalone and caught JOIN")
+        sql("DROP TRIGGER witness_outer ON receipt_outbox;")
         expect(call("/nested-ack", wire), (409, b"WRONG_TRANSACTION"))
         expect(call("/no-transaction", wire), (409, b"WRONG_TRANSACTION"))
         expect(call("/foreign-transaction", wire), (409, b"WRONG_TRANSACTION"))
