@@ -179,7 +179,10 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
         val limits = mapOf("attempts" to maxAttempts, "lease" to leaseMillis)
         val quarantine = fetchAll("""
             WITH expired AS MATERIALIZED (
-                SELECT message_id FROM nd_outbox WHERE
+                SELECT message_id,CASE WHEN attempts=0 THEN 'EXPIRED_UNSENT' ELSE 'UNCONFIRMED' END AS outcome,
+                    encode(sha256(convert_to((to_jsonb(o)-'delivery_state'-'lease_token'-'lease_until'-'last_outcome')::text,
+                        'UTF8')),'hex') AS digest
+                FROM nd_outbox o WHERE
                 ((delivery_state IN ('READY','RETRY_WAIT')) OR (delivery_state='LEASED'
                   AND LEAST(lease_until,to_timestamp(accept_until))<=clock_timestamp()))
                 AND (attempts >= CASE WHEN replay_limit>0 THEN replay_limit ELSE :attempts END
@@ -187,12 +190,27 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
                 ORDER BY next_attempt_at,message_id LIMIT 64 FOR UPDATE SKIP LOCKED
             ), fenced AS (
                 UPDATE nd_outbox o SET delivery_state='QUARANTINED', lease_token=NULL, lease_until=NULL,
-                last_outcome=CASE WHEN o.attempts=0 THEN 'EXPIRED_UNSENT' ELSE 'UNCONFIRMED' END
+                last_outcome=expired.outcome
                 FROM expired WHERE o.message_id=expired.message_id RETURNING o.message_id
             )
-            SELECT NOT EXISTS (SELECT message_id FROM expired EXCEPT SELECT message_id FROM fenced) AS intact
+            SELECT jsonb_agg(to_jsonb(e))::text AS proof,
+                NOT EXISTS (SELECT message_id FROM expired EXCEPT SELECT message_id FROM fenced) AS intact
+            FROM expired e
         """.trimIndent(), mapOf("attempts" to maxAttempts)).single()
         check(quarantine.boolean("intact")) { "EVENT quarantine skipped a locked delivery" }
+        val proof = quarantine.stringOrNull("proof")
+        if (proof != null) {
+            flushDurableWrites()
+            check(fetchAll("""
+                SELECT 1 FROM jsonb_to_recordset(CAST(:proof AS jsonb)) AS e(message_id uuid,outcome text,digest text)
+                LEFT JOIN nd_outbox o USING(message_id)
+                WHERE o.delivery_state IS DISTINCT FROM 'QUARANTINED' OR o.lease_token IS NOT NULL
+                  OR o.lease_until IS NOT NULL OR o.last_outcome IS DISTINCT FROM e.outcome
+                  OR encode(sha256(convert_to((to_jsonb(o)-'delivery_state'-'lease_token'-'lease_until'-'last_outcome')::text,
+                       'UTF8')),'hex') IS DISTINCT FROM e.digest
+                LIMIT 1
+            """.trimIndent(), mapOf("proof" to proof)).isEmpty()) { "EVENT quarantine changed a locked delivery" }
+        }
         if (fetchAll("""
             SELECT count(*) AS n FROM nd_outbox WHERE delivery_state='LEASED'
               AND LEAST(lease_until,to_timestamp(accept_until))>clock_timestamp()

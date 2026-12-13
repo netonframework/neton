@@ -509,14 +509,41 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
             expect(dst("SELECT balance,applies FROM ledger;"), "7|1")
             print("QUERY claim rollback PASS: original trace and receipt, one send and effect")
             return
+        def reject_changed_isolation(field):
+            snapshot = "SELECT to_jsonb(t) FROM nd_result_target t WHERE message_id='command-dispatch' FOR UPDATE;"
+            before = src(snapshot)
+            src("""
+                CREATE SEQUENCE isolation_witness;
+                CREATE FUNCTION change_isolation() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    UPDATE nd_result_target SET query_dispatch=query_dispatch-TG_ARGV[0]
+                    WHERE operation_id=NEW.operation_id AND target_id=NEW.target_id;
+                    PERFORM nextval('isolation_witness');
+                    RETURN NULL;
+                END $$;
+                CREATE CONSTRAINT TRIGGER change_isolation AFTER UPDATE ON nd_result_target
+                    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+                    WHEN (NEW.query_dispatch->>'state'='NEEDS_ATTENTION'
+                          AND NEW.query_dispatch->>:'field' IS NOT NULL)
+                    EXECUTE FUNCTION change_isolation(:'field');
+            """, field=field)
+            damaged, _ = boot_sender()
+            wait_for(lambda: src("SELECT is_called FROM isolation_witness;"), lambda seen: seen == "t",
+                     f"QUERY isolation reached deferred {field} change")
+            expect(src(snapshot), before)
+            stop(damaged)
+            src("DROP TRIGGER change_isolation ON nd_result_target;")
+
         if locked_expired:
-            live = dict(command, identity=dict(identity, messageId="unblocked", invocationId="unblocked"))
-            body = json.dumps(dict(key="live", commands=[live], retentionUntil=deadline + 600))
-            expect(request(sender_port, "/outbox/query-commands", body, send_token)[0], 200)
             src("""
                 UPDATE nd_result_target SET query_dispatch='{"state":"RETRY","attempts":8}'
                 WHERE message_id='command-dispatch';
             """)
+            reject_changed_isolation("attempts")
+            expect((wires, lookups), ([], []))
+            live = dict(command, identity=dict(identity, messageId="unblocked", invocationId="unblocked"))
+            body = json.dumps(dict(key="live", commands=[live], retentionUntil=deadline + 600))
+            expect(request(sender_port, "/outbox/query-commands", body, send_token)[0], 200)
             with _hold_fixture_lock(src, "SELECT pg_backend_pid() FROM nd_result_target "
                                     "WHERE message_id='command-dispatch' FOR UPDATE;",
                                     "exhausted QUERY row"):
@@ -546,15 +573,19 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
                      lambda state: state == "HANDED_OFF", "original receipt before integrity fault")
             stop_path = "/fixture/command-worker/stop"
             expect(request(sender_port, stop_path, "", stop_token), (200, b"stopped"))
+            src("""
+                UPDATE nd_submission SET request_digest='v1:sha256:'||repeat('0',64) WHERE submission_key='dispatch';
+                UPDATE nd_result_target SET query_dispatch=query_dispatch-'nextPollAt'-'token'-'leaseUntil'
+                    WHERE message_id='command-dispatch';
+            """)
+            reject_changed_isolation("receiptId")
             for key in ("broken-send", "healthy"):
                 item = dict(command, identity=dict(identity, messageId=key, invocationId=key))
                 body = json.dumps(dict(key=key, commands=[item], retentionUntil=retention))
                 expect(request(sender_port, "/outbox/query-commands", body, send_token)[0], 200)
             src("""
                 UPDATE nd_submission SET request_digest='v1:sha256:'||repeat('0',64)
-                    WHERE submission_key IN ('dispatch','broken-send');
-                UPDATE nd_result_target SET query_dispatch=query_dispatch-'nextPollAt'-'token'-'leaseUntil'
-                    WHERE message_id='command-dispatch';
+                    WHERE submission_key='broken-send';
             """)
             observed.clear()
             worker, port = boot_sender()

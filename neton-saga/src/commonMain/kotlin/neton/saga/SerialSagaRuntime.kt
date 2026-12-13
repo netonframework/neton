@@ -372,14 +372,14 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
                 writeDb.transaction {
                     if (serialSagaWriterAuthorized(scope, writerEpoch, runtime = writeDb, settling = true)) finish(work, result)
                     else {
-                        work.permit?.let { checkNotNull(serialCapacityGate()).releaseWorker(it) }
+                        work.permit?.let { releaseWithoutSettlement(work.saga, it) }
                         SagaDiscardedReplyReason.FENCED_WRITER.takeIf { result != null }
                     }
                 }
             } catch (late: LateSettlement) {
                 // Rollback restored the permit too. Only release this attempt's token.
                 work.permit?.let { permit ->
-                    writeDb.transaction { checkNotNull(serialCapacityGate()).releaseWorker(permit) }
+                    writeDb.transaction { releaseWithoutSettlement(work.saga, permit) }
                 }
                 late.reason.takeIf { result != null }
             }
@@ -387,7 +387,7 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
                 reportWorkerObservation { onDiscardedReply(discarded) }
             }
         } catch (cancelled: CancellationException) {
-            work.permit?.let { releaseCancelledWorker(it) }
+            work.permit?.let { releaseCancelledWorker(work.saga, it) }
             throw cancelled
         }
         return SagaWorkerOutcome.PROGRESSED
@@ -395,13 +395,28 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
 
     // The transport has unwound. Return only its physical slot, never shorten the
     // durable query-only lease or release a replacement worker's token.
-    private suspend fun releaseCancelledWorker(permit: SerialSagaWorkerPermit) = withContext(NonCancellable) {
+    private suspend fun DbContext.releaseWithoutSettlement(saga: Checkpoint, permit: SerialSagaWorkerPermit) {
+        limitSerialSagaWaits()
+        requireSerialSagaLiveRestoreBoundary()
+        val gate = checkNotNull(serialCapacityGate())
+        // A callback may already have settled the invocation. Preserve its current state.
+        val before = findInvocation(saga, permit.invocationId, forUpdate = true, includeDrain = true)
+        val released = gate.releaseWorker(permit)
+        flushSagaWrites()
+        check(findInvocation(saga, permit.invocationId, includeDrain = true) == before) {
+            "Serial Saga worker release changed delivery evidence"
+        }
+        if (released) check(fetchAll("""
+            SELECT 1 FROM ns_serial_saga_worker_capacity WHERE scope=:pool AND invocation_id=:inv
+        """.trimIndent(), mapOf("pool" to permit.scope, "inv" to permit.invocationId)).isEmpty()) {
+            "Serial Saga worker slot was not released"
+        }
+    }
+
+    private suspend fun releaseCancelledWorker(saga: Checkpoint, permit: SerialSagaWorkerPermit) = withContext(NonCancellable) {
         try {
             withTimeoutOrNull(1_000) {
-                writeDb.transaction {
-                    requireSerialSagaLiveRestoreBoundary()
-                    checkNotNull(serialCapacityGate()).releaseWorker(permit)
-                }
+                writeDb.transaction { releaseWithoutSettlement(saga, permit) }
             }
         } catch (_: Exception) {
             // Storage or the gate may already be unavailable. Lease expiry remains the fallback.

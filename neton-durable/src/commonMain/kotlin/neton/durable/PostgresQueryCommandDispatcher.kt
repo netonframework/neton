@@ -75,14 +75,19 @@ class PostgresQueryCommandDispatcher(private val db: DbContext, private val scop
             check(fetchAll("SELECT 1 FROM nd_result_target t WHERE $intact", row.claimKey()).size == 1)
             if (hasCompleteSenderPlan(id)) return@standalone row
             // No wire left the process. Undo the provisional send attempt, never a prior handoff.
-            check(execute("""
-                UPDATE nd_result_target t SET query_dispatch=
+            val isolation = fetchAll("""
+                WITH invalid AS MATERIALIZED (
+                    SELECT t.operation_id,t.target_id,$envelope AS envelope,
                     (t.query_dispatch-'token'-'leaseUntil'-'nextPollAt') || jsonb_build_object(
                         'state','NEEDS_ATTENTION','lastFailure','PLAN_INTEGRITY',
                         'attempts',(t.query_dispatch->>'attempts')::integer -
-                            CASE WHEN t.query_dispatch->>'state'='LEASED' THEN 1 ELSE 0 END)
-                WHERE $owned
-            """.trimIndent(), mapOf("id" to id, "target" to row.string("target_id"), "token" to row.string("token"))) == 1L)
+                            CASE WHEN t.query_dispatch->>'state'='LEASED' THEN 1 ELSE 0 END) AS expected
+                    FROM nd_result_target t WHERE $intact
+                )
+                $isolateTargets
+            """.trimIndent(), row.claimKey()).single()
+            check(isolation.stringOrNull("proof") != null)
+            verifyIsolation(isolation)
             isolated = true
             null
         }
@@ -126,27 +131,39 @@ class PostgresQueryCommandDispatcher(private val db: DbContext, private val scop
             renewed
         }
 
+    private suspend fun DbContext.verifyIsolation(isolation: Row) {
+        check(isolation.boolean("intact")) { "QUERY isolation skipped a locked target" }
+        val proof = isolation.stringOrNull("proof") ?: return
+        flushDurableWrites()
+        check(fetchAll("""
+            SELECT 1 FROM jsonb_to_recordset(CAST(:proof AS jsonb))
+                AS i(operation_id uuid,target_id text,envelope text,expected jsonb)
+            LEFT JOIN nd_result_target t USING(operation_id,target_id)
+            WHERE t.query_dispatch IS DISTINCT FROM i.expected OR $envelope IS DISTINCT FROM i.envelope
+            LIMIT 1
+        """.trimIndent(), mapOf("proof" to proof)).isEmpty()) { "QUERY isolation changed a locked target" }
+    }
+
     private suspend fun dispatch(onWorkerFailure: () -> Unit): Boolean {
         val row = claim(onWorkerFailure) {
             val isolation = fetchAll("""
-                WITH exhausted AS MATERIALIZED (
-                    SELECT t.operation_id,t.target_id FROM nd_result_target t JOIN nd_result_plan p USING (operation_id)
+                WITH invalid AS MATERIALIZED (
+                    SELECT t.operation_id,t.target_id,$envelope AS envelope,
+                        jsonb_build_object('state','NEEDS_ATTENTION',
+                            'attempts',coalesce((t.query_dispatch->>'attempts')::integer,0),
+                            'lastFailure',CASE WHEN t.accept_until*1000<=$now THEN 'DEADLINE_ELAPSED'
+                                ELSE 'ATTEMPTS_EXHAUSTED' END) AS expected
+                    FROM nd_result_target t JOIN nd_result_plan p USING (operation_id)
                     WHERE $scopeSql AND t.query_wire IS NOT NULL
                       AND coalesce(t.query_dispatch->>'state','RETRY') IN ('RETRY','LEASED')
                       AND coalesce((t.query_dispatch->>'leaseUntil')::bigint,0)<=$now
                       AND (t.accept_until*1000<=$now OR coalesce((t.query_dispatch->>'attempts')::integer,0)>=8)
                     ORDER BY t.accept_until,t.operation_id,t.target_id
                     LIMIT 32 FOR UPDATE OF t SKIP LOCKED
-                ), isolated AS (
-                UPDATE nd_result_target t SET query_dispatch=jsonb_build_object('state','NEEDS_ATTENTION',
-                    'attempts',coalesce((t.query_dispatch->>'attempts')::integer,0),
-                    'lastFailure',CASE WHEN t.accept_until*1000<=$now THEN 'DEADLINE_ELAPSED' ELSE 'ATTEMPTS_EXHAUSTED' END)
-                FROM exhausted WHERE t.operation_id=exhausted.operation_id AND t.target_id=exhausted.target_id
-                RETURNING t.operation_id,t.target_id
                 )
-                SELECT NOT EXISTS (SELECT * FROM exhausted EXCEPT SELECT * FROM isolated) AS intact
+                $isolateTargets
             """.trimIndent(), args).single()
-            check(isolation.boolean("intact")) { "QUERY isolation skipped a locked target" }
+            verifyIsolation(isolation)
             fetchAll("""
                 WITH due AS MATERIALIZED (
                     SELECT t.operation_id,t.target_id,t.message_id,t.request_digest,p.invocation_id,$envelope AS envelope,
@@ -313,6 +330,17 @@ class PostgresQueryCommandDispatcher(private val db: DbContext, private val scop
     }
 
     private companion object {
+        // Compare the locked intent, not RETURNING values that a trigger could already have changed.
+        const val isolateTargets = """
+            , isolated AS (
+                UPDATE nd_result_target t SET query_dispatch=i.expected
+                FROM invalid i WHERE t.operation_id=i.operation_id AND t.target_id=i.target_id
+                RETURNING t.operation_id,t.target_id
+            )
+            SELECT jsonb_agg(to_jsonb(i))::text AS proof,
+                NOT EXISTS (SELECT operation_id,target_id FROM invalid EXCEPT SELECT * FROM isolated) AS intact
+            FROM invalid i
+        """
         const val scopeSql = "p.namespace=:ns AND p.tenant=:tenant AND p.caller_scope=:caller"
         const val now = "floor(extract(epoch FROM clock_timestamp())*1000)::bigint"
         const val owned = "t.operation_id=CAST(:id AS uuid) AND t.target_id=:target AND t.query_dispatch->>'token'=:token"

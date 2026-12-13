@@ -151,7 +151,18 @@ class SerialSagaCapacity(
         suspend fun releaseWorker(permit: SerialSagaWorkerPermit): Boolean {
             requireOwner()
             require(permit.scope == scope)
-            return tx.execute("DELETE FROM $WORKER WHERE $WORKER_BINDING", permit.binding) == 1L
+            // A suppressed DELETE is not a stale token: a trigger may have written other rows.
+            val outcome = tx.fetchAll("""
+                WITH held AS MATERIALIZED (
+                    SELECT token FROM $WORKER WHERE $WORKER_BINDING FOR UPDATE
+                ), removed AS (
+                    DELETE FROM $WORKER WHERE $WORKER_BINDING AND token IN (SELECT token FROM held)
+                    RETURNING token
+                )
+                SELECT EXISTS(SELECT FROM held) AS owned, EXISTS(SELECT FROM removed) AS released
+            """.trimIndent(), permit.binding).single()
+            check(outcome.boolean("owned") == outcome.boolean("released")) { "Serial Saga worker release suppressed" }
+            return outcome.boolean("released")
         }
 
         /** Migration must not copy a live transport permit to another writer. */

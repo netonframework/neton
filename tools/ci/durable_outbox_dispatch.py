@@ -619,6 +619,28 @@ def recover_mixed_expiry(binary):
             FROM nd_outbox;
         """), "66|2")
 
+        snapshot = "SELECT to_jsonb(o) FROM nd_outbox o ORDER BY message_id FOR UPDATE;"
+        before = sql(snapshot)
+        sql("""
+            CREATE SEQUENCE quarantine_witness;
+            CREATE FUNCTION damage_quarantine() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                UPDATE nd_outbox SET payload=payload||'0' WHERE message_id=NEW.message_id;
+                PERFORM nextval('quarantine_witness');
+                RETURN NULL;
+            END $$;
+            CREATE CONSTRAINT TRIGGER damage_quarantine AFTER UPDATE OF delivery_state ON nd_outbox
+                DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.delivery_state='QUARANTINED')
+                EXECUTE FUNCTION damage_quarantine();
+        """)
+        damaged, _ = start(stack, binary, "outbox", sender_uri, auth, relay.server_port)
+        wait_for(lambda: sql("SELECT is_called FROM quarantine_witness;"), lambda value: value == "t",
+                 "EVENT quarantine reached deferred payload change")
+        expect(sql(snapshot), before)
+        stop(damaged)
+        expect(seen, [attempted])
+        sql("DROP TRIGGER damage_quarantine ON nd_outbox;")
+
         # Keep an older expired row locked across both live sends. One worker makes its first
         # sweep observable while the first healthy receipt is held at the relay.
         locked = unsent[0]

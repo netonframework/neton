@@ -150,7 +150,9 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
         first_dependency_status=409, settlement_lock=None, sustained=False, pool_race=False, nested_trace=False,
         terminal_wait=False, next_hop=False, prepare_successor=None, worker_fencing=False, enlisted_start=False,
         business_start=False, transition_integrity=False, retry_integrity=False, dynamic_commands=False,
-        late_after_stop=False, late_reconciliation=False, recovery_race=None):
+        late_after_stop=False, late_reconciliation=False, recovery_race=None, cancellation_drift=None):
+    assert cancellation_drift in (None, "deferred", "suppressed")
+    assert not cancellation_drift or interruption == "CANCELLED"
     assert not late_after_stop or interruption == "CANCELLED"
     assert not dynamic_commands or manual
     assert not business_start or (migrate and (dependencies or next_hop))
@@ -580,6 +582,21 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                                 traceparent=f"00-{trace_id}-{'b' * 16}-01")
             expect(status, 200)
             progress()  # Complete inventory before starting the capture exchange.
+            if cancellation_drift:
+                coordinator("""
+                    CREATE SEQUENCE changed_cancelled_lease;
+                    CREATE FUNCTION shorten_cancelled_lease() RETURNS trigger LANGUAGE plpgsql AS $$
+                    BEGIN
+                        UPDATE ns_serial_saga_intent SET lease_until_ms=1,due_ms=1
+                        WHERE invocation_id=OLD.invocation_id AND attempt=OLD.attempt AND operation='capture';
+                        IF FOUND THEN PERFORM nextval('changed_cancelled_lease'); END IF;
+                        RETURN NULL;
+                    END $$;
+                    CREATE :kind TRIGGER shorten_cancelled_lease :phase DELETE ON ns_serial_saga_worker_capacity
+                        :timing FOR EACH ROW EXECUTE FUNCTION shorten_cancelled_lease();
+                """, kind="CONSTRAINT" if cancellation_drift == "deferred" else "",
+                    phase="AFTER" if cancellation_drift == "deferred" else "BEFORE",
+                    timing="DEFERRABLE INITIALLY DEFERRED" if cancellation_drift == "deferred" else "")
             if interruption == "CANCELLED":
                 stop(proc)
                 proc, port = boot(auto=True)
@@ -602,7 +619,14 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                         expect(coordinator("SELECT count(*) FROM ns_serial_saga_worker_capacity;"), "1")
                         expect(call("worker-stop"), (401, b"UNAUTHORIZED"))
                         expect(call("worker-stop", auth=operator), (200, b"STOPPED"))
-                        expect(coordinator("SELECT count(*) FROM ns_serial_saga_worker_capacity;"), "0")
+                        if cancellation_drift:
+                            # The sequence survives rollback. The permit must survive until expiry.
+                            expect(coordinator("SELECT last_value,is_called FROM changed_cancelled_lease;"), "1|t")
+                            expect(coordinator(invocation), before)
+                            expect(coordinator("SELECT count(*) FROM ns_serial_saga_worker_capacity;"), "1")
+                            coordinator("DROP TRIGGER shorten_cancelled_lease ON ns_serial_saga_worker_capacity;")
+                        else:
+                            expect(coordinator("SELECT count(*) FROM ns_serial_saga_worker_capacity;"), "0")
                     expected = "TIMEOUT" if interruption == "CLIENT_TIMEOUT" else interruption
                     event = wait_for(lambda: diagnostics(proc.pid, "dispatch", expected), bool,
                                      f"Saga HTTP reports {interruption}")
@@ -4137,6 +4161,8 @@ if __name__ == "__main__":
         run(binary, enlisted_start=True)
         raise SystemExit(0)
     if args.worker_fencing_only:
+        for fault in ("deferred", "suppressed"):
+            run(binary, interruption="CANCELLED", cancellation_drift=fault)
         run(binary, worker_fencing=True)
         run(binary, retry_integrity=True)
         run(binary, interruption="CANCELLED", late_after_stop=True)
@@ -4179,6 +4205,8 @@ if __name__ == "__main__":
     run(binary, takeover=True)
     run(binary, automatic=True)
     run(binary, claim_expiry=True)
+    for fault in ("deferred", "suppressed"):
+        run(binary, interruption="CANCELLED", cancellation_drift=fault)
     run(binary, worker_fencing=True)
     run(binary, retry_integrity=True)
     run(binary, capacity_pressure=True)
