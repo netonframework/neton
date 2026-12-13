@@ -115,6 +115,12 @@ with the underlying table privileges. False means no witness was removed.
 Retain the immutable local audit with the source catalog. A successful release
 only permits a fresh lookup; it cannot certify the mutation or bypass MinIO.
 
+Apply V081 after V080 to use that same procedure for a versioned multipart
+completion lookup, stage verification, expired Part proof (V068), or exact
+version deletion proof (V061). Match the original probe kind and token, not
+just the upload ID. Direct uploads are not eligible. A failed attestation or
+missing independent proof must leave the witness in place.
+
 The object contract suite runs `tools/ci/durable_multipart_lifecycle.py`
 against real Neton HTTP, PostgreSQL and MinIO.
 

@@ -270,7 +270,7 @@ class PayloadCatalog private constructor(
             "EXTERNAL_CLAIMED" -> Unit
             else -> return false
         }
-        return externalProbe("DIRECT_CLOSE", params, "$scope AND upload_phase='EXTERNAL_CLAIMED'") {
+        return externalProbe("DIRECT_CLOSE", params, "$scope AND upload_phase='EXTERNAL_CLAIMED'") { probe ->
             val proof = try {
                 withTimeoutOrNull(EXTERNAL_PROOF_TIMEOUT_MILLIS) { verifier.verifyClosed(tenant, upload) }
             } catch (cancelled: CancellationException) {
@@ -285,7 +285,7 @@ class PayloadCatalog private constructor(
             updateCurrentUpload(params, """
                 UPDATE nd_payload SET upload_phase='EXTERNAL_CLOSED',next_cleanup_at=clock_timestamp()
                 WHERE $scope AND upload_phase='EXTERNAL_CLAIMED'
-            """.trimIndent(), lockPredicate = scope) || phase() == "EXTERNAL_CLOSED"
+            """.trimIndent(), lockPredicate = scope, probe = probe) || phase() == "EXTERNAL_CLOSED"
         } == true
     }
 
@@ -389,7 +389,7 @@ class PayloadCatalog private constructor(
         return externalProbe("DIRECT_VERIFY", directParams(owner, upload),
             "$scope AND state='UPLOADING' AND upload_phase='EXTERNAL_CLOSED' AND upload_until>clock_timestamp()") {
             val digest = verify(upload.key) ?: return@externalProbe false
-            markExternalStaged(owner, upload, digest)
+            markExternalStaged(owner, upload, digest, probe = it)
         } == true
     }
 
@@ -404,12 +404,12 @@ class PayloadCatalog private constructor(
         return externalProbe("DIRECT_VERIFY", directParams(owner, upload),
             "$scope AND state='UPLOADING' AND upload_phase='EXTERNAL_CLOSED' AND upload_until>clock_timestamp()") {
             val digest = verify(upload.key, version) ?: return@externalProbe false
-            markExternalStaged(owner, upload, digest, version)
+            markExternalStaged(owner, upload, digest, version, it)
         } == true
     }
 
     private suspend fun markExternalStaged(owner: String, upload: PayloadUpload, digest: String,
-        version: String? = null): Boolean {
+        version: String? = null, probe: ExternalProbe? = null): Boolean {
         if (externalClosureVerifier == null) return false
         require(digest.length == 64 && digest.all { it in '0'..'9' || it in 'a'..'f' })
         val scope = directScope(owner)
@@ -418,11 +418,11 @@ class PayloadCatalog private constructor(
             UPDATE nd_payload SET state='STAGED',digest=:digest ${if (version == null) "" else ",provider_version=:version"}
             WHERE $scope AND state='UPLOADING'
               AND upload_until>clock_timestamp() AND upload_phase='EXTERNAL_CLOSED'
-        """.trimIndent(), lockPredicate = scope)
+        """.trimIndent(), lockPredicate = scope, probe = probe)
     }
 
     private suspend fun updateCurrentUpload(params: Map<String, String>, update: String,
-        lockPredicate: String = "$predicate AND upload_token=CAST(:token AS uuid)"): Boolean =
+        lockPredicate: String = "$predicate AND upload_token=CAST(:token AS uuid)", probe: ExternalProbe? = null): Boolean =
         storageTransaction {
             if (ioDrain != null) execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
             limitDurableWaits(statementMillis = 5_000)
@@ -434,7 +434,9 @@ class PayloadCatalog private constructor(
             if (fetchAll("""
                 SELECT 1 FROM nd_payload WHERE $lockPredicate AND $migrationRestoreOpen FOR UPDATE
             """.trimIndent(), params - "digest" - "version").isEmpty()) return@storageTransaction false
-            execute(update, params) == 1L
+            if (execute(update, params) != 1L) return@storageTransaction false
+            probe?.finish(this)
+            true
         }
 
     internal suspend fun <R> referenceTransaction(context: DbContext, block: suspend DbContext.() -> R): R =
@@ -669,7 +671,11 @@ class PayloadCatalog private constructor(
         }
     }
 
-    internal suspend fun recordMultipartVersion(params: Map<String, String>, uploadId: String, version: String): Boolean {
+    internal suspend fun recordMultipartVersion(params: Map<String, String>, uploadId: String, version: String): Boolean =
+        recordMultipartVersion(params, uploadId, version, null)
+
+    private suspend fun recordMultipartVersion(params: Map<String, String>, uploadId: String, version: String,
+        probe: ExternalProbe?): Boolean {
         require(validProviderVersion(version))
         val scope = versionedMultipartScope(true)
         return storageTransaction {
@@ -682,11 +688,13 @@ class PayloadCatalog private constructor(
                 WHERE $scope AND multipart_id=:id AND $migrationRestoreOpen FOR UPDATE
             """.trimIndent(), args).singleOrNull() ?: return@storageTransaction false
             row.stringOrNull("multipart_completed_version")?.let { return@storageTransaction it == version }
-            execute("""
+            val changed = execute("""
                 UPDATE nd_payload SET multipart_step='COMPLETE',upload_phase='EXTERNAL_CLOSED',
                   multipart_completed_version=:version,multipart_receipts='{}'::jsonb,next_cleanup_at=clock_timestamp()
                 WHERE $scope AND multipart_id=:id AND multipart_step='COMPLETING'
             """.trimIndent(), args + ("version" to version)) == 1L
+            if (changed) probe?.finish(this)
+            changed
         }
     }
 
@@ -701,7 +709,7 @@ class PayloadCatalog private constructor(
         if (row.string("multipart_step") != "COMPLETING") return false
         return externalProbe("MULTIPART_FIND_VERSION", params, "$scope AND multipart_step='COMPLETING'") {
             val version = find(row.string("nonce")) ?: return@externalProbe false
-            recordMultipartVersion(params, row.string("multipart_id"), version)
+            recordMultipartVersion(params, row.string("multipart_id"), version, it)
         } == true
     }
 
@@ -747,7 +755,7 @@ class PayloadCatalog private constructor(
             row.string("nonce"), row.string("multipart_id"), row.string("attempt"), row.int("multipart_part_number"))
         val active = "$scope AND multipart_part_attempt=CAST(:attempt AS uuid)"
         val exact = params + ("attempt" to attempt.attemptId)
-        return externalProbe("MULTIPART_EXPIRED_PART", exact, active) {
+        return externalProbe("MULTIPART_EXPIRED_PART", exact, active) { probe ->
             val evidence = withTimeoutOrNull(EXTERNAL_PROOF_TIMEOUT_MILLIS) { verifier.verify(attempt) }
             if (evidence == null || evidence.length !in 1..128 || evidence.any { it !in '!'..'~' }) return@externalProbe false
             storageTransaction {
@@ -766,6 +774,7 @@ class PayloadCatalog private constructor(
                         next_cleanup_at=clock_timestamp()
                     WHERE $active
                 """.trimIndent(), exact) == 1L)
+                checkNotNull(probe).finish(this)
                 true
             }
         }.takeIf { it == true }?.let { attempt.uploadId }
@@ -844,15 +853,15 @@ class PayloadCatalog private constructor(
         if (!closedExternal && !canVerifyMultipart(params)) return false
         return externalProbe("MULTIPART_VERIFY", params,
             "${versionedMultipartScope(false)} AND multipart_step='COMPLETE' AND state='UPLOADING' AND upload_until>clock_timestamp()") {
-            verify() && stageMultipart(params, digest)
+            verify() && stageMultipart(params, digest, it)
         } == true
     }
 
-    private suspend fun stageMultipart(params: Map<String, String>, digest: String): Boolean =
+    private suspend fun stageMultipart(params: Map<String, String>, digest: String, probe: ExternalProbe?): Boolean =
         updateCurrentUpload(params + ("digest" to digest), """
             UPDATE nd_payload SET state='STAGED', multipart_step='VERIFIED', digest=:digest WHERE ${versionedMultipartScope(false)}
               AND multipart_step='COMPLETE' AND state='UPLOADING' AND upload_until>clock_timestamp()
-        """.trimIndent(), lockPredicate = multipartScope)
+        """.trimIndent(), lockPredicate = multipartScope, probe = probe)
 
     internal suspend fun verifyAndStageMultipartVersion(params: Map<String, String>, digest: String,
         verify: suspend (String) -> Boolean): Boolean {
@@ -868,7 +877,7 @@ class PayloadCatalog private constructor(
                 UPDATE nd_payload SET state='STAGED', multipart_step='VERIFIED', digest=:digest,
                   provider_version=multipart_completed_version WHERE $scope
                   AND multipart_step='COMPLETE' AND state='UPLOADING' AND upload_until>clock_timestamp()
-            """.trimIndent(), lockPredicate = scope)
+            """.trimIndent(), lockPredicate = scope, probe = it)
         } == true
     }
 
@@ -1038,13 +1047,26 @@ class PayloadCatalog private constructor(
     private suspend fun DbContext.lockReader(params: Map<String, String>): Boolean =
         fetchAll("SELECT 1 FROM nd_payload_reader WHERE $predicate AND token=CAST(:token AS uuid) FOR UPDATE", params).isNotEmpty()
 
+    // A successful mutation consumes its witness in the same transaction. Negative
+    // observations and idempotent reads have no mutation to join.
+    private inner class ExternalProbe(val params: Map<String, String>, val token: String) {
+        var consumed = false
+            private set
+
+        suspend fun finish(tx: DbContext) {
+            tx.deleteExternalProbe(params, token)
+            consumed = true
+        }
+    }
+
     private suspend fun <T : Any> externalProbe(kind: String, params: Map<String, String>, eligible: String,
-        work: suspend () -> T?): T? {
-        if (!closedExternal) return work()
+        work: suspend (ExternalProbe?) -> T?): T? {
+        if (!closedExternal) return work(null)
         val token = acquireExternalProbe(kind, params, eligible) ?: return null
+        val probe = ExternalProbe(params, token)
         // A timeout, cancellation, process loss or ambiguous commit leaves its durable witness.
-        val value = work() ?: return null
-        releaseExternalProbe(params, token)
+        val value = work(probe) ?: return null
+        if (!probe.consumed) releaseExternalProbe(params, token)
         return value
     }
 
@@ -1315,7 +1337,8 @@ class PayloadCatalog private constructor(
 
     private val deleteAttemptMatch get() = "$predicate AND attempt_id=CAST(:attempt AS uuid) AND storage_id=:storage AND version_id=:version"
 
-    private suspend fun settleExactDelete(attempt: PayloadVersionDeleteAttempt, store: String?): Boolean = storageTransaction {
+    private suspend fun settleExactDelete(attempt: PayloadVersionDeleteAttempt, store: String?,
+        probe: ExternalProbe? = null): Boolean = storageTransaction {
         execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
         limitDurableWaits(statementMillis = 5_000)
         if (!checkNotNull(ioDrain).admit(this)) return@storageTransaction false
@@ -1338,6 +1361,7 @@ class PayloadCatalog private constructor(
         check(execute("""
             UPDATE nd_payload_version_delete SET settled_at=clock_timestamp() WHERE $deleteAttemptMatch AND settled_at IS NULL
         """.trimIndent(), args) == 1L)
+        probe?.finish(this)
         true
     }
 
@@ -1354,7 +1378,7 @@ class PayloadCatalog private constructor(
         val identity = PayloadVersionDeleteAttempt(tenant, objectKey, collection.storageId, attempt.string("version_id"), attempt.string("attempt"))
         return externalProbe("VERSION_DELETE_PROOF", key(objectKey), "$predicate AND state='RETIRING' AND NOT cleanup_final") {
             if (!collection.quiescence.verify(identity) || !collection.storage.proveAbsent(identity)) return@externalProbe false
-            settleExactDelete(identity, store)
+            settleExactDelete(identity, store, it)
         } == true
     }
 

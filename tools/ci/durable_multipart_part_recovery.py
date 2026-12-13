@@ -13,6 +13,7 @@ from urllib.parse import parse_qs, urlsplit
 from durable_dc03 import ROOT, database, expect, request, start
 from durable_external_payload_migration import object_relay
 from durable_payload_external_closure import Minio
+from multipart_probe_fault import release_after_exit, suppress_release
 from saga_forward_cutover import kill, unread_post
 
 
@@ -182,6 +183,14 @@ def run(binary):
             INSERT INTO fixture_payload_part_quiescence VALUES
                 (:'tenant',:'key',:'nonce',:'store',:'id',:'attempt',1,'original-part-executor-drained');
         """, tenant=tenant, key=key, nonce=nonce, store=storage_id, id=upload_id, attempt=attempt_id)
+        suppress_release(sql, "MULTIPART_EXPIRED_PART", "ABORTING")
+        expect(call(part_route, upload)[0], 500)
+        kill(proc)
+        expect(state(), f"PART|{attempt_id}|1|{{}}")
+        expect(proof(), "")
+        expect(wire, [create, part])
+        release_after_exit(sql, key, "MULTIPART_EXPIRED_PART")
+        proc, port = boot()
         held = "ABORT"
         committed.clear()
         release.clear()

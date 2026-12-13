@@ -14,6 +14,7 @@ from durable_dc03 import ROOT, database, expect, request, start, stop
 from durable_external_payload_migration import object_relay
 from durable_outbox_copy import wait_for
 from durable_payload_external_closure import Minio
+from multipart_probe_fault import release_after_exit, suppress_release
 from durable_payload import verify_attach_atomicity
 from saga_forward_cutover import kill, unread_post
 
@@ -112,6 +113,14 @@ def run(binary):
         expect(sql("SELECT multipart_step FROM nd_payload WHERE object_key=:'key';", key=key), "COMPLETING")
         stop(proc)
         store.aws("delete-object", "--key", key, "--version-id", duplicate, check=True)
+        sql((migrations / "V065__payload_multipart_lifecycle_recovery.sql").read_text())
+        suppress_release(sql, "MULTIPART_FIND_VERSION", "COMPLETE")
+        proc, port = boot()
+        expect(call("multipart-recover-version", upload)[0], 500)
+        stop(proc)
+        expect(sql("SELECT multipart_step,multipart_completed_version IS NULL FROM nd_payload WHERE object_key=:'key';",
+                   key=key), "COMPLETING|t")
+        release_after_exit(sql, key, "MULTIPART_FIND_VERSION")
         proc, port = boot(auto=True)
         wait_for(lambda: sql("SELECT multipart_completed_version FROM nd_payload WHERE object_key=:'key';", key=key),
                  lambda version: version == original, "restart janitor pins original MinIO completion")

@@ -31,6 +31,25 @@ def run(binary, multipart):
             CREATE TABLE fixture_external_closure (tenant text,object_key uuid,token uuid);
             CREATE TABLE fixture_external_version (object_key uuid,token uuid,version text,PRIMARY KEY(object_key,token));
             CREATE TABLE fixture_delete_quiescence (tenant text,object_key uuid,attempt_id uuid,storage_id text,version_id text);
+            CREATE TABLE probe_commits(kind text PRIMARY KEY);
+            CREATE FUNCTION observe_probe_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                -- A negative observation may retire a probe without changing the catalog.
+                INSERT INTO probe_commits SELECT OLD.kind FROM nd_payload p
+                WHERE p.tenant=OLD.tenant AND p.object_key=OLD.object_key
+                  AND p.xmin=pg_current_xact_id()::xid
+                  AND CASE OLD.kind
+                    WHEN 'DIRECT_CLOSE' THEN p.upload_phase='EXTERNAL_CLOSED'
+                    WHEN 'DIRECT_VERIFY' THEN p.state='STAGED'
+                    WHEN 'MULTIPART_VERIFY' THEN p.state='STAGED'
+                    WHEN 'VERSION_DELETE_PROOF' THEN p.cleanup_final AND EXISTS (
+                        SELECT FROM nd_payload_version_delete d WHERE d.tenant=p.tenant AND d.object_key=p.object_key
+                            AND d.settled_at IS NOT NULL AND d.xmin=p.xmin)
+                    ELSE false END;
+                RETURN OLD;
+            END $$;
+            CREATE TRIGGER observe_probe_commit AFTER DELETE ON nd_payload_external_probe
+                FOR EACH ROW EXECUTE FUNCTION observe_probe_commit();
         """)
         tenant = "payload-external-proof"
         committed, release, exited, fake_404 = Event(), Event(), Event(), Event()
@@ -141,6 +160,8 @@ def run(binary, multipart):
         expect(len(deletes), 1)
         expect(len(probes), 2)
         expect(sql("SELECT state,cleanup_final FROM nd_payload WHERE object_key=:'key';", key=key), "DELETED|t")
+        stages = ["MULTIPART_VERIFY"] if multipart else ["DIRECT_CLOSE", "DIRECT_VERIFY"]
+        expect(sql("SELECT kind FROM probe_commits ORDER BY kind;").splitlines(), stages + ["VERSION_DELETE_PROOF"])
         store.aws("head-object", "--key", key, "--version-id", alternate, check=True)
         wait_for(lambda: call("io-drain/start", "test-cut|10000"), lambda response: response == (200, b"QUIESCENT"),
                  "ordinary drain only opens after the recovery probe retires")
