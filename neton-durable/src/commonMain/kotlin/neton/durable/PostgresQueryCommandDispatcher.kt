@@ -3,7 +3,6 @@ package neton.durable
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeoutOrNull
-import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import neton.database.api.DbContext
 import neton.database.api.Row
@@ -219,8 +218,7 @@ class PostgresQueryCommandDispatcher(private val db: DbContext, private val scop
     }
 
     private suspend fun <T> Row.withTrace(work: suspend () -> T): T {
-        val trace = stringOrNull("command_trace_id") ?: return work()
-        return withContext(OutboxDeliveryTrace(trace, string("command_parent_span_id"))) { work() }
+        return withDeliveryParent(stringOrNull("command_trace_id"), stringOrNull("command_parent_span_id")) { work() }
     }
 
     private companion object {

@@ -1,5 +1,6 @@
 package neton.durable
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.runBlocking
@@ -8,13 +9,39 @@ import neton.http.client.HttpClient
 import neton.http.client.HttpClientCapability
 import neton.http.client.HttpClientRequest
 import neton.http.client.HttpClientStreamChunk
+import neton.http.diagnostics.currentHttpTrace
+import neton.http.diagnostics.durableHttpTrace
 import neton.logging.LogContext
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 
 class NetonHttpDeliveryTraceTest {
+    @OptIn(neton.core.annotations.InternalNetonApi::class)
+    @Test
+    fun untracedClaimMasksWorkerAndRestoresItAfterCancellation() = runBlocking {
+        val ambient = durableHttpTrace("a".repeat(32), "b".repeat(16), "c".repeat(16))
+        val parent = OutboxDeliveryTrace("1".repeat(32), "2".repeat(16))
+        withContext(ambient + parent) {
+            val original = assertNotNull(currentHttpTrace())
+            assertFailsWith<CancellationException> {
+                withDeliveryParent(null, null) {
+                    assertNull(currentDeliveryTrace())
+                    withOutboxHttpAttempt(null) {
+                        assertNull(currentHttpTrace())
+                        assertNull(currentOutboxHttpAttempt())
+                        throw CancellationException("cancelled attempt")
+                    }
+                }
+            }
+            assertEquals(original, currentHttpTrace())
+            assertEquals(parent, currentDeliveryTrace())
+            assertNull(currentCoroutineContext()[LogContext])
+        }
+    }
+
     @Test
     fun nestedCallsDoNotBorrowTheEnclosingAttempt() = runBlocking {
         val id = DeliveryIdentity(1, "orders", "local", "sender", "ledger", "message", "invocation", "a".repeat(64))
@@ -38,13 +65,19 @@ class NetonHttpDeliveryTraceTest {
                 assertNull(log?.userId)
                 if (calls == 1) {
                     val outer = assertNotNull(currentOutboxHttpAttempt())
+                    val http = assertNotNull(currentHttpTrace())
+                    assertEquals(outer.traceId, http.traceId)
+                    assertEquals(outer.spanId, http.spanId)
+                    assertEquals(outer.parentSpanId, http.parentSpanId)
                     assertEquals(parent.traceId, outer.traceId)
                     assertEquals(parent.parentSpanId, outer.parentSpanId)
                     assertEquals("00-${outer.traceId}-${outer.spanId}-00", request.headers.get("traceparent"))
                     nested()
+                    assertEquals(http, currentHttpTrace())
                     assertEquals(outer, currentOutboxHttpAttempt())
                     assertEquals(log, currentCoroutineContext()[LogContext])
                 } else {
+                    assertNull(currentHttpTrace())
                     assertNull(currentOutboxHttpAttempt())
                     assertNull(request.headers.get("traceparent"))
                     assertNull(log?.spanId)

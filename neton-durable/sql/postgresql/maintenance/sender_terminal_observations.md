@@ -145,10 +145,19 @@ For local effect logs, opt in with `AsyncInbox.withEffectTracing()` or
 for both acceptance and processing. For CALLBACK, use
 `PostgresCallbackCommandInbox.runWithEffectTracing()`. These workers require
 V037. Enable Neton HTTP trace context at ingress. Inside the transactional
-effect, `logger.withCurrentContext()` binds the canonical trace ID and a fresh
-span per execution, including attempts that roll back. The effect context ends
+effect, `logger.withCurrentContext()` and `currentHttpTrace()` share the
+canonical trace ID and a fresh span per execution, including attempts that
+roll back. The parent is the original receiver span, not the span of a
+duplicate delivery or the coroutine that started the worker. For an untraced
+effect, `currentHttpTrace()` returns null even if the worker inherited an
+unrelated request. The effect context ends
 before terminal publication. It does not enable propagation to a peer, copy
 request or user IDs, or authorize network I/O inside the transaction.
+
+During a streamed EVENT, COMMAND or RESULT attempt, `currentHttpTrace()`
+matches `currentOutboxHttpAttempt()`. A nested untraced exchange does not
+borrow that span. This local correlation does not change the peer's
+`propagateDeliveryTrace` setting.
 
 The default RESULT transport does not emit attempt logs. To opt in, pass a
 nonblocking Neton `Logger` as `attemptLogger` to `NetonHttpResultTransport`.

@@ -4,6 +4,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withContext
 import neton.core.Neton
+import neton.core.annotations.InternalNetonApi
 import neton.core.component.NetonComponent
 import neton.core.component.NetonContext
 import neton.http.client.HttpClient
@@ -20,7 +21,20 @@ class HttpTraceContext internal constructor(val traceId: String, val spanId: Str
     companion object Key : CoroutineContext.Key<HttpTraceContext>
 }
 
-suspend fun currentHttpTrace(): HttpTraceContext? = currentCoroutineContext()[HttpTraceContext]
+private val noHttpTrace = HttpTraceContext("", "", null)
+
+suspend fun currentHttpTrace(): HttpTraceContext? =
+    currentCoroutineContext()[HttpTraceContext]?.takeUnless { it === noHttpTrace }
+
+/** Replace inherited correlation at a durable handoff, including records predating tracing. */
+@InternalNetonApi
+fun durableHttpTrace(traceId: String?, spanId: String?, parentSpanId: String?): CoroutineContext {
+    if (traceId == null && spanId == null && parentSpanId == null) return noHttpTrace
+    require(traceId != null && traceId.length == 32 && traceId.hex(0, 32, requireNonzero = true))
+    require(spanId != null && spanId.length == 16 && spanId.hex(0, 16, requireNonzero = true))
+    require(parentSpanId != null && parentSpanId.length == 16 && parentSpanId.hex(0, 16, requireNonzero = true))
+    return HttpTraceContext(traceId, spanId, parentSpanId)
+}
 
 /** Use transport peer identity, not forwarded headers or application credentials, to decide ingress trust. */
 fun Neton.LaunchBuilder.httpTraceContext(trustTransportPeer: (String) -> Boolean = { false }) =

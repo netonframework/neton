@@ -14,6 +14,8 @@ import neton.http.client.HttpClientException
 import neton.http.client.HttpClientMethod
 import neton.http.client.HttpClientRequest
 import neton.http.client.HttpClientStreamChunk
+import neton.http.diagnostics.currentHttpTrace
+import neton.http.diagnostics.durableHttpTrace
 import neton.logging.LogContext
 import neton.logging.LogLevel
 import neton.logging.Logger
@@ -53,13 +55,26 @@ internal class OutboxAttemptContext(val attempt: OutboxHttpAttempt?) : AbstractC
 /** Available to client instrumentation during the attempt, regardless of peer propagation opt-in. */
 suspend fun currentOutboxHttpAttempt(): OutboxHttpAttempt? = currentCoroutineContext()[OutboxAttemptContext]?.attempt
 
-internal suspend inline fun <T> withOutboxHttpAttempt(attempt: OutboxHttpAttempt?, crossinline exchange: suspend () -> T): T {
+@OptIn(InternalNetonApi::class)
+internal suspend fun durableCorrelation(traceId: String?, spanId: String?, parentSpanId: String?,
+    attempt: OutboxHttpAttempt? = null): CoroutineContext? {
     val ambient = currentCoroutineContext()
-    if (attempt == null && ambient[LogContext] == null && currentOutboxHttpAttempt() == null && currentDeliveryTrace() == null)
-        return exchange()
-    // Consume the claimed parent once. A nested exchange must supply its own durable parent.
-    val log = if (attempt != null) LogContext(attempt.traceId, attempt.spanId) else LogContext("")
-    return withContext(OutboxDeliveryTrace.absent + OutboxAttemptContext(attempt) + log) { exchange() }
+    if (traceId == null && ambient[LogContext] == null && currentHttpTrace() == null &&
+        currentOutboxHttpAttempt() == null && currentDeliveryTrace() == null) return null
+    return OutboxDeliveryTrace.absent + OutboxAttemptContext(attempt) +
+        LogContext(traceId.orEmpty(), spanId) + durableHttpTrace(traceId, spanId, parentSpanId)
+}
+
+internal suspend inline fun <T> withOutboxHttpAttempt(attempt: OutboxHttpAttempt?, crossinline exchange: suspend () -> T): T {
+    val context = durableCorrelation(attempt?.traceId, attempt?.spanId, attempt?.parentSpanId, attempt)
+        ?: return exchange()
+    return withContext(context) { exchange() }
+}
+
+internal suspend inline fun <T> withDeliveryParent(traceId: String?, parentSpanId: String?, crossinline work: suspend () -> T): T {
+    if (traceId == null && currentDeliveryTrace() == null) return work()
+    val parent = if (traceId == null) OutboxDeliveryTrace.absent else OutboxDeliveryTrace(traceId, checkNotNull(parentSpanId))
+    return withContext(parent) { work() }
 }
 
 /** Borrows the client and optional nonblocking logger. The logger observes HTTP delivery, not durable settlement. */

@@ -27,6 +27,8 @@ import neton.database.config.DatabaseDriver
 import neton.http.client.*
 import neton.http.http
 import neton.http.diagnostics.httpTraceContext
+import neton.http.diagnostics.currentHttpTrace
+import neton.http.diagnostics.durableHttpTrace
 import neton.logging.LogContext
 import neton.logging.Fields
 import neton.logging.LogLevel
@@ -254,6 +256,8 @@ fun main(args: Array<String>) {
                     return@flow resultClient.stream(request).collect { emit(it) }
                 }
                 val attempt = checkNotNull(currentOutboxHttpAttempt())
+                val http = checkNotNull(currentHttpTrace())
+                check(http.traceId == attempt.traceId && http.spanId == attempt.spanId && http.parentSpanId == attempt.parentSpanId)
                 val log = checkNotNull(currentCoroutineContext()[LogContext])
                 check(log.traceId == attempt.traceId && log.spanId == attempt.spanId && log.userId == null)
                 println("RESULT_ATTEMPT_LOG ${log.traceId} ${log.spanId}")
@@ -326,8 +330,17 @@ fun main(args: Array<String>) {
     }
     var worker: Job? = null
     suspend fun observeEffect() {
-        val log = currentCoroutineContext()[LogContext] ?: return
+        val log = currentCoroutineContext()[LogContext]
+        val http = currentHttpTrace()
+        check(currentOutboxHttpAttempt() == null)
+        if (http == null) {
+            check(log == null || log == LogContext(""))
+            println("INBOX_EFFECT_UNTRACED")
+            return
+        }
+        check(log != null && log.traceId == http.traceId && log.spanId == http.spanId)
         check((traceResult || traceQuery) && log.requestId == null && log.userId == null)
+        println("INBOX_EFFECT_PARENT ${http.traceId} ${http.spanId} ${http.parentSpanId}")
         println("INBOX_EFFECT_LOG ${log.traceId} ${log.spanId}")
     }
     val cancelInbox = getEnv("DC03_INBOX_CANCEL_FIXTURE") == "1"
@@ -413,7 +426,11 @@ fun main(args: Array<String>) {
             }
             if (queryCommandInbox != null && getEnv("DC03_QUERY_COMMAND_WORKER") == "1") onStart {
                 check(worker == null)
-                worker = CoroutineScope(Dispatchers.Default).launch {
+                val context = if (getEnv("DC03_QUERY_AMBIENT_TRACE") == "1")
+                    Dispatchers.Default + LogContext("f".repeat(32), "e".repeat(16), "unrelated-request", "unrelated-user") +
+                        durableHttpTrace("f".repeat(32), "e".repeat(16), "d".repeat(16))
+                else Dispatchers.Default
+                worker = CoroutineScope(context).launch {
                     queryCommandInbox.run { _, payload ->
                         observeEffect()
                         val amount = payload.toInt()

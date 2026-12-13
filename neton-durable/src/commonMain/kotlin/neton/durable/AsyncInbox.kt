@@ -9,7 +9,6 @@ import neton.database.api.DbContext
 import neton.database.api.Row
 import neton.database.sql.PostgresDialect
 import neton.http.diagnostics.currentHttpTrace
-import neton.logging.LogContext
 import kotlin.uuid.ExperimentalUuidApi
 import kotlin.uuid.Uuid
 
@@ -53,15 +52,16 @@ class AsyncInbox private constructor(private val db: DbContext, private val scop
     /** V037 required. Correlate local effect logs with the first committed ingress, not later retries. */
     fun withEffectTracing(): AsyncInbox = AsyncInbox(db, scope, terminalSink, true)
 
-    private val effectColumns = if (traceEffects) ",receiver_trace_id" else ""
+    private val effectColumns = if (traceEffects) ",receiver_trace_id,receiver_parent_span_id" else ""
 
     @OptIn(ExperimentalUuidApi::class)
     private suspend fun DbContext.runEffect(row: Row, id: DeliveryIdentity,
         effect: suspend DbContext.(DeliveryIdentity, String) -> String): String {
         val trace = if (traceEffects) row.stringOrNull("receiver_trace_id") else null
         val payload = row.string("payload")
-        if (trace == null) return effect(id, payload)
-        return tracedInboxEffect(scope, LogContext(trace, Uuid.random().toHexString().take(16))) {
+        val correlation = durableCorrelation(trace, trace?.let { Uuid.random().toHexString().take(16) },
+            trace?.let { row.string("receiver_parent_span_id") }) ?: return effect(id, payload)
+        return tracedInboxEffect(scope, correlation) {
             effect(id, payload)
         }
     }

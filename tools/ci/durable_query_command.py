@@ -30,6 +30,7 @@ def run(binary, trace=False):
 
         def receiver(worker, traced=trace):
             with patch.dict("os.environ", {"DC03_QUERY_COMMAND": "1", "DC03_QUERY_COMMAND_WORKER": str(int(worker)),
+                                           "DC03_QUERY_AMBIENT_TRACE": str(int(worker)),
                                            "DC03_QUERY_EFFECT_TRACE": str(int(traced))}):
                 return start(stack, binary, "receiver", receiver_db, receive_token)
 
@@ -112,12 +113,26 @@ def run(binary, trace=False):
         expect(request(sender, "/command/accept", raw, send_token), (200, value))
         expect(readback, [readback[0]] * 3)
         expect(sql("SELECT balance,applies FROM ledger;"), "7|1")
-        logs = re.findall(r"^INBOX_EFFECT_LOG (.+)$", process_log(worker.pid), re.MULTILINE)
+        observed = []
+
+        def expect_effect(trace_id=None, parent_id=None):
+            lines = [line for line in process_log(worker.pid).splitlines() if line.startswith("INBOX_EFFECT_")]
+            expect(lines[:len(observed)], observed)
+            effect = lines[len(observed):]
+            observed.extend(effect)
+            if trace_id is None:
+                expect(effect, ["INBOX_EFFECT_UNTRACED"])
+                return
+            logs = [line for line in effect if line.startswith("INBOX_EFFECT_LOG ")]
+            expect(len(logs), 1)
+            span = re.fullmatch(rf"INBOX_EFFECT_LOG {trace_id} ([0-9a-f]{{16}})", logs[0])
+            assert span and span[1] != parent_id and int(span[1], 16), logs
+            expect(sorted(effect), [logs[0], f"INBOX_EFFECT_PARENT {trace_id} {span[1]} {parent_id}"])
+            return span[1]
+
         if trace:
             expect(sql(lineage), original)
-            expect(len(logs), 1)
-            span = re.fullmatch(rf"{root} ([0-9a-f]{{16}})", logs[0])
-            assert span and span[1] != parent and int(span[1], 16)
+            first_span = expect_effect(root, parent)
             # An old producer can still commit an untraced receipt to the same worker.
             _, legacy = receiver(worker=False, traced=False)
             older = dict(command, identity=dict(identity, messageId="legacy", invocationId="legacy"))
@@ -126,10 +141,28 @@ def run(binary, trace=False):
                      "untraced work on the same worker")
             expect(sql("SELECT receiver_trace_id IS NULL AND receiver_parent_span_id IS NULL "
                        "FROM nd_async_inbox WHERE message_id='legacy';"), "t")
-            expect(re.findall(r"^INBOX_EFFECT_LOG (.+)$", process_log(worker.pid), re.MULTILINE), logs)
+            expect_effect()
+
+            later = dict(command, identity=dict(identity, messageId="after-legacy", invocationId="after-legacy"))
+            later_root = "d" * 32 if root != "d" * 32 else "e" * 32
+            upstream = "f" * 16
+            expect(request(target, "/command/accept", json.dumps(later), receive_token,
+                           traceparent=f"00-{later_root}-{upstream}-01")[0], 202)
+            wait_for(lambda: sql("SELECT balance,applies FROM ledger;"), lambda value: value == "21|3",
+                     "traced work after legacy on the same worker")
+            stored_root, later_parent = sql("""
+                SELECT receiver_trace_id,receiver_parent_span_id FROM nd_async_inbox WHERE message_id='after-legacy';
+            """).split("|")
+            expect(stored_root, later_root)
+            assert re.fullmatch("[0-9a-f]{16}", later_parent) and int(later_parent, 16)
+            assert later_parent not in (upstream, parent, first_span)
+            later_span = expect_effect(later_root, later_parent)
+            assert later_span not in (upstream, parent, first_span)
+            expect(sql("SELECT receiver_trace_id,receiver_parent_span_id FROM nd_async_inbox "
+                       "WHERE message_id='command-original';"), original)
             print("N12-05 QUERY effect PASS: first receiver trace survives duplicate admission and worker replacement")
         else:
-            expect(logs, [])
+            expect_effect()
         print("DC-30 QUERY COMMAND PASS: durable 202, lost/mismatched receipt stays unknown, original result after restart")
 
 

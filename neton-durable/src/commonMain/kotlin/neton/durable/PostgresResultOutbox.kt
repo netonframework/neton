@@ -3,7 +3,6 @@ package neton.durable
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeoutOrNull
-import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import neton.core.annotations.InternalNetonApi
@@ -507,8 +506,7 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
         val remaining = (budget - clock.elapsedNow().inWholeMilliseconds).coerceAtMost(5_000)
         val confirmed = remaining > 0 && withTimeoutOrNull(remaining) {
             val trace = row.stringOrNull("receiver_trace_id")
-            if (trace == null) transport.deliver(push)
-            else withContext(OutboxDeliveryTrace(trace, row.string("receiver_parent_span_id"))) { transport.deliver(push) }
+            withDeliveryParent(trace, row.stringOrNull("receiver_parent_span_id")) { transport.deliver(push) }
         } == true
         val ceiling = (250L shl (row.int("attempts") - 1)).coerceAtMost(5_000)
         val state = dispatchTransaction {
