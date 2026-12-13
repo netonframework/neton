@@ -7,6 +7,7 @@ import neton.core.http.HttpStatus
 import neton.database.api.DbContext
 import neton.durable.CommandDecision
 import neton.durable.CommandDenied
+import neton.durable.CommandEvidenceUnavailable
 import neton.durable.CommandIdentityConflict
 import neton.durable.DurableCommands
 import neton.durable.DurableTimers
@@ -203,6 +204,9 @@ internal fun durableControlFixture(args: Array<String>, port: Int, auth: String,
                 } catch (_: CommandDenied) {
                     ctx.response.status = HttpStatus.FORBIDDEN
                     ctx.response.text("FORBIDDEN")
+                } catch (_: CommandEvidenceUnavailable) {
+                    ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                    return@post ctx.response.text("UNKNOWN")
                 } catch (_: CommandIdentityConflict) {
                     ctx.response.status = HttpStatus.CONFLICT
                     ctx.response.text("ID_CONFLICT")

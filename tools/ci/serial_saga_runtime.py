@@ -149,6 +149,10 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
         if migrate or manual:
             target_uri, target = stack.enter_context(database("coordinator"))
             install(target)
+            if next_hop:
+                integrity = (ROOT / "neton-durable/sql/postgresql/V077__management_decision_integrity.sql").read_text()
+                for store in (coordinator, target):
+                    store("BEGIN;\n" + integrity + "\nCOMMIT;")
             if dependency_group:
                 install_target_timeout_checks(target, "ns_serial_saga_cutover")
 
@@ -1704,6 +1708,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 target((ROOT / "neton-saga/sql/postgresql/V022__serial_saga_migration_predecessor.sql").read_text())
                 third_uri, third = stack.enter_context(database("coordinator"))
                 install(third)
+                third("BEGIN;\n" + integrity + "\nCOMMIT;")
                 endpoint = dict(resource="third", incarnation="third-db", epoch=2)
                 _, third_port = boot(third_uri, endpoint)
                 prior = json.loads(plan)
@@ -2100,6 +2105,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             expect(traffic, seen)
             # Damage only the isolated destination after verifying the intact restore.
             target("""DELETE FROM nd_management_audit WHERE receipt_id=:'receipt';""", receipt=receipt)
+            expect(call("recover-status", wire, operator), (503, b"UNKNOWN"))
             expect(call("management-audit", recovery_key, operator), (503, b"UNKNOWN"))
             target("""DELETE FROM ns_serial_saga_command_scope WHERE command_scope=(
                         SELECT scope FROM nd_management_command WHERE receipt_id=:'receipt');""",

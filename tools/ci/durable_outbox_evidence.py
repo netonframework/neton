@@ -13,13 +13,18 @@ from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from durable_dc03 import database, expect, hold_outbox_row, hold_table, request, start, stop
+from durable_dc03 import ROOT, database, expect, hold_outbox_row, hold_table, request, start, stop
 from durable_outbox_drain import hold_receipt
 from durable_outbox_copy import wait_for
 
 
+def protect_commands(sql):
+    sql((ROOT / "neton-durable/sql/postgresql/V077__management_decision_integrity.sql").read_text())
+
+
 def migrate_recovery_history(stack, binary, token, send_uri, send_sql, sender, receipts, *, saturated=False):
     target_uri, target_sql = stack.enter_context(database("outbox_migration"))
+    protect_commands(target_sql)
     target_sql("UPDATE nd_outbox_writer SET resource_id='recovery-target',generation=2,writable=false;")
     plan = dict(migration="recovery-copy", sourceResource="recovery-source", sourceEpoch=1,
                 targetResource="recovery-target", targetEpoch=2, targetIncarnation=str(uuid.uuid4()),
@@ -119,10 +124,20 @@ def migrate_recovery_history(stack, binary, token, send_uri, send_sql, sender, r
     expect(cutover(origin, "retire-outbox", control)[0], 200)
     control["version"] = len(sizes)
     expect(cutover(importer, "verify", control), (200, b"VERIFIED"))
-    target_sql("UPDATE nd_management_audit SET decided_at=decided_at+interval '1 second';")
+    # Simulate a damaged archive independently of the online write guard.
+    def drift(sign):
+        target_sql(f"""
+            BEGIN;
+            ALTER TABLE nd_management_audit DISABLE TRIGGER nd_guard_management_audit;
+            UPDATE nd_management_audit SET decided_at=decided_at{sign}interval '1 second';
+            ALTER TABLE nd_management_audit ENABLE TRIGGER nd_guard_management_audit;
+            COMMIT;
+        """)
+
+    drift("+")
     expect(cutover(importer, "activate-outbox", control), (409, b"CONFLICT"))
     expect(target_sql("SELECT writable FROM nd_outbox_writer;"), "f")
-    target_sql("UPDATE nd_management_audit SET decided_at=decided_at-interval '1 second';")
+    drift("-")
     expect(cutover(importer, "activate-outbox", control)[0], 200)
     for command, original in receipts:
         expect(request(target, "/outbox/recover", command, token), (200, original))
@@ -146,6 +161,7 @@ def migrate_recovery_history(stack, binary, token, send_uri, send_sql, sender, r
 def run_case(binary, manual_first):
     with ExitStack() as stack:
         send_uri, send_sql = stack.enter_context(database("outbox_migration" if manual_first else "outbox"))
+        protect_commands(send_sql)
         recv_uri, recv_sql = stack.enter_context(database("receiver"))
         token = secrets.token_hex(32)
         _, receiver = start(stack, binary, "receiver", recv_uri, token)
@@ -252,8 +268,12 @@ def run_case(binary, manual_first):
                 expect(send_sql("SELECT count(*) FROM nd_outbox WHERE operation_id=:'op';",
                                 op=json.loads(missing)["operationId"]), "0")
                 send_sql("""
-                    INSERT INTO nd_management_command(scope,actor,command_id,digest,outcome)
-                    VALUES ('unrelated','fixture-operator','other',repeat('a',64),'APPLIED');
+                    WITH unrelated AS (
+                        INSERT INTO nd_management_command(scope,actor,command_id,digest,outcome)
+                        VALUES ('unrelated','fixture-operator','other',repeat('a',64),'APPLIED')
+                        RETURNING receipt_id,outcome
+                    )
+                    INSERT INTO nd_management_audit(receipt_id,outcome) SELECT * FROM unrelated;
                 """)
                 expect(request(sender, "/outbox/drain", "60000", token)[0], 200)
                 send_sql("UPDATE nd_outbox_writer SET drain_deadline=clock_timestamp()-interval '1 second';")
@@ -625,6 +645,7 @@ def expired_delivery_window(binary):
 def independent_recovery_capacity(binary):
     with ExitStack() as stack:
         uri, sql = stack.enter_context(database("outbox_migration"))
+        protect_commands(sql)
         token = secrets.token_hex(32)
         binding = ("recovery-source", 1)
         sql("UPDATE nd_outbox_writer SET resource_id='recovery-source';")

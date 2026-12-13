@@ -9,7 +9,8 @@ import secrets
 import socket
 import time
 
-from durable_dc03 import _hold_fixture_lock, database, expect, hold_table, request, start
+from durable_dc03 import ROOT, _hold_fixture_lock, database, expect, hold_table, request, start
+from management_decision_integrity import verify as verify_decisions
 
 
 def run(binary):
@@ -257,6 +258,30 @@ def run(binary):
             expect(command_counts(), "4|0")
             expect(sql("SELECT count(*) FROM nd_management_audit;"), "4")
 
+        # V006 legacy data: a receipt without its matching audit is neither absent nor replayable.
+        sql("CREATE TABLE fixture_saved_audit AS SELECT * FROM nd_management_audit;")
+        migration = (ROOT / "neton-durable/sql/postgresql/V077__management_decision_integrity.sql").read_text()
+        for mutation in ("DELETE FROM nd_management_audit",
+                         "UPDATE nd_management_audit SET outcome=CASE outcome WHEN 'APPLIED' THEN 'CONFLICT' ELSE 'APPLIED' END"):
+            sql(mutation)
+            sql(f"""
+                DO $probe$
+                BEGIN
+                    BEGIN
+                        EXECUTE $ddl$ {migration} $ddl$;
+                        RAISE EXCEPTION 'V077 accepted inconsistent history';
+                    EXCEPTION WHEN SQLSTATE 'P0077' THEN NULL;
+                    END;
+                END $probe$;
+            """)
+            expect(sql("SELECT to_regprocedure('nd_keep_management_decision()') IS NULL;"), "t")
+            for op in ("command", "lookup"):
+                for cmd in (revoked, conflict, dict(revoked, reason="changed under gate")):
+                    expect(call(op, cmd, other), (503, b"UNKNOWN"))
+            expect(command_counts(), "4|0")
+            expect(witness(), "1|f")
+            sql("DELETE FROM nd_management_audit; INSERT INTO nd_management_audit SELECT * FROM fixture_saved_audit;")
+        sql(migration)
         committed = call("command", gate_command, other)
         expect(committed[0], 200)
         gate_receipt = json.loads(committed[1])
@@ -276,6 +301,18 @@ def run(binary):
             expect(timer_state(gate_owner), cancelled_state)
             expect(command_counts(), "5|0")
             expect(sql("SELECT count(*) FROM nd_management_audit;"), "5")
+        verify_decisions(sql)
+        with _hold_fixture_lock(sql, "LOCK TABLE nd_management_audit IN ACCESS EXCLUSIVE MODE; SELECT pg_backend_pid();",
+                                "management audit read") as waiting, ThreadPoolExecutor(2) as readers:
+            results = [readers.submit(call, "lookup", command, other) for command in (gate_command, missing)]
+            waiting(2)
+            for pending in results:
+                expect(pending.result(timeout=3), (503, b"UNKNOWN"))
+        expect(call("lookup", gate_command, other), committed)
+        expect(call("lookup", missing, other), (404, b"UNKNOWN"))
+        expect(command_counts(), "5|0")
+        expect(witness(), "1|t")
+        print("DC-31/DC-36/DC-42 management integrity PASS: immutable decisions and bounded audit lookup")
         print("DC-42/DC-54 timer command PASS: pause rolls back key reservation without an owner write; existing receipt replays under gate")
         print("DC-36 authorization PASS: revocation rolls back the action and audit; a newly authorized retry commits once")
         print("DC-31/DC-36 PASS: first-command concurrency, one audit, durable conflict replay and reauthorization")

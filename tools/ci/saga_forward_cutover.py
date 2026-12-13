@@ -67,6 +67,8 @@ def run(binary, early=False, cancelled_unsent=False):
         auth, operator, controller = (secrets.token_hex(32) for _ in range(3))
         source_uri, source = stack.enter_context(database("coordinator"))
         target_uri, target = stack.enter_context(database("coordinator"))
+        for store in (source, target):
+            store((ROOT / "neton-durable/sql/postgresql/V077__management_decision_integrity.sql").read_text())
         names = ("stockSource", "stockTarget", "paymentSource", "paymentTarget")
         stores = {name: stack.enter_context(database(name.removesuffix("Source").removesuffix("Target"))) for name in names}
         stock, payment = stores["stockSource"][1], stores["paymentSource"][1]

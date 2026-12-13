@@ -14,6 +14,7 @@ import neton.core.http.HttpHeaders
 import neton.core.http.HttpStatus
 import neton.database.api.DbContext
 import neton.durable.CommandDenied
+import neton.durable.CommandEvidenceUnavailable
 import neton.durable.CommandIdentityConflict
 import neton.durable.AuthorityLookup
 import neton.http.client.HttpClient
@@ -387,6 +388,9 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
                 } catch (_: CommandDenied) {
                     ctx.response.status = HttpStatus.FORBIDDEN
                     return@post ctx.response.text("FORBIDDEN")
+                } catch (_: CommandEvidenceUnavailable) {
+                    ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                    return@post ctx.response.text("UNKNOWN")
                 } catch (_: CommandIdentityConflict) {
                     ctx.response.status = HttpStatus.CONFLICT
                     return@post ctx.response.text("CONFLICT")

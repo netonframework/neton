@@ -1,6 +1,8 @@
 package neton.durable
 
 import kotlinx.serialization.Serializable
+import neton.core.annotations.InternalNetonApi
+import neton.database.adapter.sqlx.isPostgresLockUnavailable
 import neton.database.api.DbContext
 import neton.database.sql.PostgresDialect
 
@@ -12,6 +14,8 @@ data class CommandReceipt(val receiptId: String, val decision: CommandDecision)
 
 class CommandDenied : Exception()
 class CommandIdentityConflict : Exception()
+/** The decision cannot be proven. Do not infer absence or issue a replacement command. */
+class CommandEvidenceUnavailable : IllegalStateException("Management decision unavailable")
 
 /** Fixed command outcomes plus one audit record, scoped to an authenticated actor. */
 class DurableCommands(private val db: DbContext, private val scope: String) {
@@ -66,9 +70,20 @@ class DurableCommands(private val db: DbContext, private val scope: String) {
         CommandReceipt(receipt, decision)
     }
 
+    @OptIn(InternalNetonApi::class)
     suspend fun lookup(actor: String, commandId: String, digest: String, authorize: suspend () -> Boolean): CommandReceipt? {
         val key = preflight(actor, commandId, digest, authorize)
-        return deliverAuthorized(authorize) { db.transaction { find(key, digest) } }
+        return deliverAuthorized(authorize) {
+            try {
+                db.transaction {
+                    limitDurableWaits(lockMillis = 1_000)
+                    find(key, digest)
+                }
+            } catch (failure: Exception) {
+                if (failure.isPostgresLockUnavailable()) throw CommandEvidenceUnavailable()
+                throw failure
+            }
+        }
     }
 
     private suspend fun <T> deliverAuthorized(authorize: suspend () -> Boolean, observe: suspend () -> T): T {
@@ -90,10 +105,16 @@ class DurableCommands(private val db: DbContext, private val scope: String) {
     }
 
     private suspend fun DbContext.find(key: Map<String, String>, digest: String): CommandReceipt? {
-        val row = fetchAll("SELECT digest,receipt_id::text AS receipt,outcome FROM nd_management_command WHERE $where",
-            key).singleOrNull() ?: return null
+        // An inner join would turn a damaged decision into a missing command.
+        val row = fetchAll("""
+            SELECT c.digest,c.receipt_id::text AS receipt,c.outcome,a.outcome AS audited
+            FROM nd_management_command c LEFT JOIN nd_management_audit a USING (receipt_id)
+            WHERE $where
+        """.trimIndent(), key).singleOrNull() ?: return null
+        val outcome = row.stringOrNull("outcome") ?: throw CommandEvidenceUnavailable()
+        if (row.stringOrNull("audited") != outcome) throw CommandEvidenceUnavailable()
         if (row.string("digest") != digest) throw CommandIdentityConflict()
-        return CommandReceipt(row.string("receipt"), CommandDecision.valueOf(row.string("outcome")))
+        return CommandReceipt(row.string("receipt"), CommandDecision.valueOf(outcome))
     }
 
     private val where = "scope=:scope AND actor=:actor AND command_id=:id"
