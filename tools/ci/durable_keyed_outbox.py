@@ -9,7 +9,55 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
 
-from durable_dc03 import database, expect, hold_table, request, start
+from durable_dc03 import ROOT, database, expect, hold_table, request, start
+
+
+def verify_persisted_event(binary):
+    with ExitStack() as stack:
+        uri, sql = stack.enter_context(database("outbox"))
+        auth = secrets.token_hex(32)
+        _, port = start(stack, binary, "outbox", uri, auth)
+        sql("""
+            CREATE SEQUENCE fixture_mutations;
+            CREATE FUNCTION fixture_change_event() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                UPDATE nd_outbox SET
+                    payload=CASE WHEN NEW.payload='body' THEN 'other' ELSE payload END,
+                    replay_limit=CASE WHEN NEW.payload='budget' THEN 1 ELSE replay_limit END,
+                    delivery_trace_id=CASE WHEN NEW.payload='trace' THEN repeat('c',32) ELSE delivery_trace_id END,
+                    delivery_parent_span_id=CASE WHEN NEW.payload='trace' THEN repeat('d',16) ELSE delivery_parent_span_id END
+                WHERE operation_id=NEW.operation_id;
+                IF FOUND THEN PERFORM nextval('fixture_mutations'); END IF;
+                RETURN NEW;
+            END $$;
+        """)
+        progress = 0
+        for slots in (False, True):
+            if slots:
+                sql((ROOT / "neton-durable/sql/postgresql/V079__outbox_submission_slots.sql").read_text())
+            sql("""CREATE TRIGGER fixture_change AFTER INSERT ON nd_outbox
+                   FOR EACH ROW EXECUTE FUNCTION fixture_change_event();""")
+            wires = []
+            for op in ("submit", "caught-admission"):
+                for fault in ("body", "trace", "budget"):
+                    wire = json.dumps(dict(key=f"{slots}-{op}-{fault}", payload=fault, deadline=int(time.time())+600))
+                    wires.append(wire)
+                    expect(request(port, "/outbox/" + op, wire, auth), (409, b"ADMISSION_REJECTED"))
+                    progress += 1
+                    expect(sql("SELECT last_value,is_called FROM fixture_mutations;"), f"{progress}|t")
+                    expect(request(port, "/outbox/find", wire, auth), (200, b"NOT_FOUND"))
+            expect(sql("SELECT count(*) FROM outbox_fixture_business;"), "0")
+            if slots:
+                expect(sql("SELECT count(operation_id) FROM nd_submission_slot;"), "6")
+            sql("DROP TRIGGER fixture_change ON nd_outbox;")
+            for wire in wires:
+                receipt = request(port, "/outbox/submit", wire, auth)
+                expect(receipt[0], 200)
+                expect(request(port, "/outbox/submit", wire, auth), receipt)
+            expect(sql("SELECT count(*) FROM nd_outbox;"), str(progress))
+            if slots:
+                expect(sql("SELECT count(operation_id) FROM nd_submission_slot;"), str(progress))
+        print("DC-18/DC-54 EVENT PASS: AFTER drift rolls back business, key and slot; original keys replay once")
 
 
 def run(binary):
@@ -181,4 +229,6 @@ def run(binary):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
-    run(str(parser.parse_args().binary.resolve()))
+    binary = str(parser.parse_args().binary.resolve())
+    verify_persisted_event(binary)
+    run(binary)

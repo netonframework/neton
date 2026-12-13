@@ -171,7 +171,7 @@ class DurableClient(
             val id = appendFresh(parent, continuationParent = true)
             reservations.reserve(id, continuation)
             val trace = currentHttpTrace()
-            reservations.verifyEvent(id, parent, trace?.traceId, trace?.spanId, fresh = true)
+            verifyEvent(id, parent, trace?.traceId, trace?.spanId, fresh = true)
             EnlistedMessage(id)
         }
 
@@ -196,7 +196,7 @@ class DurableClient(
                 if (persisted?.id != reserved.id || persisted.trace?.traceId != reserved.trace?.traceId ||
                     persisted.trace?.parentSpanId != reserved.trace?.parentSpanId) throw OutboxAdmissionRejected()
             }
-            reservations.verifyEvent(reserved.id, submission, reserved.trace?.traceId,
+            verifyEvent(reserved.id, submission, reserved.trace?.traceId,
                 reserved.trace?.parentSpanId, fresh = prior == null)
             message
         }
@@ -284,8 +284,38 @@ class DurableClient(
         }
         return db.joinedMutation {
             if (!row.boolean("published")) throw OutboxAdmissionRejected()
-            row.string("id")
+            val id = row.string("id")
+            // Continuations verify after the reservation or enlisted effect instead.
+            if (!continuationParent && reservedId == null)
+                verifyEvent(id, submission, trace?.traceId, trace?.spanId, fresh = true)
+            id
         }
+    }
+
+    // RETURNING precedes AFTER triggers and the enlisted effect. Replays may already be delivered.
+    private suspend fun verifyEvent(id: String, event: Submission, trace: String?, span: String?, fresh: Boolean) {
+        val envelope = if (fresh) """
+            AND o.delivery_state='READY' AND o.destination=:destination AND o.target_id=:target
+            AND o.subscription_version=:subscription AND o.operation_type=:operation AND o.schema_version=:schema
+            AND o.payload=:payload AND o.accept_until=:accept AND o.execute_until=:execute
+            AND s.retention_until=:retain AND NOT s.details_compacted
+            AND o.attempts=0 AND o.last_outcome IS NULL AND o.next_attempt_at<=clock_timestamp()
+            AND o.replay_limit=0 AND NOT o.evidence_applied AND o.evidence_conflict IS NULL
+        """ else ""
+        val fields = if (fresh) mapOf("destination" to event.destination, "target" to event.targetId,
+            "subscription" to event.subscriptionVersion, "operation" to event.operationType,
+            "schema" to event.schemaVersion, "payload" to event.payload, "accept" to event.acceptUntil,
+            "execute" to event.executeUntil, "retain" to event.retentionUntil) else emptyMap()
+        val saved = db.fetchAll("""
+            SELECT 1 AS verified FROM nd_submission s JOIN nd_outbox o USING(namespace,tenant,caller_scope,operation_id)
+            WHERE s.namespace=:ns AND s.tenant=:tenant AND s.caller_scope=:caller AND s.submission_key=:key
+              AND s.operation_id=CAST(CAST(:id AS text) AS uuid) AND s.request_digest=$OUTBOX_SUBMISSION_DIGEST
+              AND (to_jsonb(o)->>'fanout_invocation_id') IS NULL AND o.kind='EVENT' AND o.reply_mode='NONE'
+              AND o.delivery_trace_id IS NOT DISTINCT FROM CAST(:trace AS text)
+              AND o.delivery_parent_span_id IS NOT DISTINCT FROM CAST(:span AS text)
+              $envelope
+        """.trimIndent(), keyArgs(event.key) + mapOf("id" to id, "input" to event.digestInput()) + fields + mapOf("trace" to trace, "span" to span))
+        if (saved.size != 1) throw OutboxAdmissionRejected()
     }
 
     private fun keyArgs(key: String) =

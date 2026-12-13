@@ -435,6 +435,20 @@ jobs:
             **/gradle.properties
             **/*.versions.toml
             tools/ci/verify-integration-report.py
+      - name: Check for restored PostgreSQL dependencies
+        run: |
+          if [[ -d "$HOME/.gradle/caches/modules-2/files-2.1" ]]; then
+            echo "NETON_PG_MODULES_PRESENT=true" >> "$GITHUB_ENV"
+          fi
+      # Seed a cold PostgreSQL cache from the same Gradle inputs as durable-http-contracts.
+      # The first setup step still saves the complete job-specific cache on success.
+      - name: Seed missing Gradle modules from the shared Linux cache
+        if: env.NETON_PG_MODULES_PRESENT != 'true'
+        uses: actions/setup-java@v6.3.0
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
       - name: Real PostgreSQL migration and transaction contracts (required)
         shell: bash
         env:
