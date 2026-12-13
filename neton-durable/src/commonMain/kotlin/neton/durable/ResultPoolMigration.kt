@@ -89,6 +89,7 @@ class ResultPoolMigration private constructor(
                 requireOffer(existing, offer, standby = true)
                 requireRoster(offer.move)
             } else {
+                requirePoolGuards()
                 if (fetchAll("SELECT 1 FROM nd_async_result_pool WHERE pool_id=:pool", pool(offer.move)).isNotEmpty())
                     throw MigrationBatchConflict()
                 for (scope in offer.move.scopes) {
@@ -98,6 +99,7 @@ class ResultPoolMigration private constructor(
                     InboxSnapshot.requireEmpty(this, offer.move.inbox(scope))
                 }
                 insertMove(offer, standby = true)
+                requireRoster(offer.move)
             }
             offer
         }
@@ -129,6 +131,7 @@ class ResultPoolMigration private constructor(
             if (previous == null) {
                 expected.move.scopes.forEach { noExistingFence(it) }
                 insertMove(expected, standby = false)
+                requireRoster(expected.move)
             } else {
                 requireRoster(expected.move)
                 if (expected.move.targetEpoch <= epoch || expected.move.targetResource == previous.plan.targetResource ||
@@ -143,7 +146,7 @@ class ResultPoolMigration private constructor(
             val snapshot = ResultPoolSnapshot(expected, scopes, charges)
             val plan = digestPlan(snapshot)
             register(plan, controller, leaseMillis, standby = false)
-            if (previous != null) requireBound(plan, standby = false)
+            requireBound(plan, standby = false)
             plan
         }
     }
@@ -384,6 +387,7 @@ class ResultPoolMigration private constructor(
     private suspend fun DbContext.ready(plan: ResultPoolMigrationPlan, version: Long, activationGroup: String?,
         opened: Boolean = false) {
         requireBound(plan, standby = true, opened = opened, activationGroup = activationGroup)
+        if (!opened) requireVacantPool(plan.snapshot.offer.move)
         val checkpoint = fetchAll("""
             SELECT cursor_pos,manifest_version FROM nd_migration_control WHERE resource_id=:resource
         """.trimIndent(), key).single()
@@ -450,7 +454,72 @@ class ResultPoolMigration private constructor(
             throw MigrationBatchConflict()
     }
 
+    // A copied manifest alone cannot prove the target can enforce or release permits.
+    private suspend fun DbContext.requireVacantPool(move: ResultPoolMove) {
+        if (fetchAll("""
+            SELECT 1 WHERE EXISTS (SELECT FROM nd_async_result_pool WHERE pool_id=:pool)
+              OR EXISTS (SELECT FROM nd_async_result_pool_member WHERE pool_id=:pool)
+              OR EXISTS (SELECT FROM nd_async_result_pool_charge WHERE pool_id=:pool)
+              OR EXISTS (SELECT FROM nd_result_pool_move_scope s
+                  JOIN nd_async_result_pool_member m USING (namespace,tenant,source_id,target_id)
+                  WHERE s.resource_id=:resource)
+        """.trimIndent(), key + pool(move)).isNotEmpty()) throw MigrationBatchConflict()
+    }
+
+    private suspend fun DbContext.requirePoolGuards() {
+        // pg_trigger.tgtype encodes timing, row/statement level and the event mask.
+        if (fetchAll("""
+            SELECT 1 FROM (VALUES
+                ('nd_async_result_pool','nd_async_result_pool_config_insert','nd_async_result_pool_configuration',7),
+                ('nd_async_result_pool_member','nd_async_result_pool_member_insert','nd_async_result_pool_configuration',7),
+                ('nd_async_result_pool','nd_keep_async_result_pool','nd_async_result_pool_configuration',58),
+                ('nd_async_result_pool_member','nd_keep_async_result_pool_member','nd_async_result_pool_configuration',58),
+                ('nd_async_result_pool_charge','nd_guard_async_result_pool_charge','nd_async_result_pool_charge_guard',15),
+                ('nd_async_result_pool_charge','nd_keep_async_result_pool_charge','nd_async_result_pool_charge_guard',50),
+                ('nd_async_inbox','nd_async_inbox_pool_accept','nd_async_inbox_pool_accept',5),
+                ('nd_async_inbox','nd_keep_async_inbox_pool_binding','nd_keep_async_inbox_pool_binding',19),
+                ('nd_async_result_outbox','nd_guard_async_result_pool_materialization','nd_guard_async_result_pool_materialization',23),
+                ('nd_async_result_outbox','nd_release_confirmed_async_result_pool_charge','nd_release_confirmed_async_result_pool_charge',17),
+                ('nd_inbox_cutover','nd_guard_async_result_pool_scope_move','nd_guard_async_result_pool_scope_move',7),
+                ('nd_async_result_outbox','nd_keep_async_result_pool_history','nd_guard_async_result_pool_history',11),
+                ('nd_async_inbox','nd_keep_async_result_pool_inbox_bulk','nd_guard_async_result_pool_history',34),
+                ('nd_async_result_outbox','nd_keep_async_result_pool_outbox_bulk','nd_guard_async_result_pool_history',34),
+                ('nd_result_pool_move_work','nd_result_pool_no_committed_work','nd_result_pool_no_committed_work',5),
+                ('nd_result_pool_move','nd_keep_result_pool_move','nd_keep_result_pool_move_fact',27),
+                ('nd_result_pool_move_scope','nd_keep_result_pool_move_scope','nd_keep_result_pool_move_fact',27),
+                ('nd_result_pool_move','nd_keep_result_pool_move_bulk','nd_keep_result_pool_move_fact',34),
+                ('nd_result_pool_move_scope','nd_keep_result_pool_move_scope_bulk','nd_keep_result_pool_move_fact',34),
+                ('nd_result_pool_move','nd_result_pool_move_insert','nd_result_pool_move_insert',7),
+                ('nd_result_pool_move_scope','nd_result_pool_move_scope_insert','nd_result_pool_move_insert',7),
+                ('nd_result_pool_move_work','nd_result_pool_move_work_insert','nd_result_pool_move_insert',7),
+                ('nd_inbox_cutover','nd_keep_result_pool_fence','nd_keep_result_pool_fence',19),
+                ('nd_inbox_cutover','nd_require_result_pool_activation','nd_require_result_pool_activation',17),
+                ('nd_async_inbox','nd_guard_result_pool_move_async','nd_guard_result_pool_moving_inbox',31),
+                ('nd_dc03_inbox','nd_guard_result_pool_move_committed','nd_guard_result_pool_moving_inbox',31),
+                ('nd_async_result_outbox','nd_guard_result_pool_move_result','nd_guard_result_pool_moving_inbox',31),
+                ('nd_async_inbox','nd_guard_result_pool_move_async_bulk','nd_guard_result_pool_move_bulk',34),
+                ('nd_async_result_outbox','nd_guard_result_pool_move_result_bulk','nd_guard_result_pool_move_bulk',34),
+                ('nd_dc03_inbox','nd_guard_result_pool_move_committed_bulk','nd_guard_result_pool_move_bulk',34),
+                ('nd_inbox_cutover','nd_guard_result_pool_move_fence_bulk','nd_guard_result_pool_move_bulk',34),
+                ('nd_migration_control','nd_guard_result_pool_move_phase','nd_guard_result_pool_move_phase',19)
+            ) AS required(rel,guard,fn,mask)
+            WHERE current_setting('session_replication_role')='replica' OR NOT EXISTS (
+                SELECT FROM pg_catalog.pg_trigger t
+                WHERE t.tgrelid=to_regclass('public.' || required.rel)
+                  AND t.tgname=required.guard AND t.tgtype=required.mask
+                  AND t.tgfoid=to_regprocedure('public.' || required.fn || '()')
+                  AND t.tgenabled IN ('O','A') AND NOT t.tgisinternal
+            ) LIMIT 1
+        """.trimIndent()).isNotEmpty()) throw MigrationBatchConflict()
+    }
+
     private suspend fun DbContext.requireRoster(move: ResultPoolMove) {
+        requirePoolGuards()
+        if (fetchAll("""
+            SELECT 1 FROM nd_result_pool_move WHERE resource_id=:resource AND pool_id=:pool
+              AND outstanding_limit=:bound AND offer_id::text=offer->'move'->>'offerId'
+        """.trimIndent(), rosterKey + pool(move) + ("bound" to move.outstandingLimit)).isEmpty())
+            throw MigrationBatchConflict()
         val actual = fetchAll("""
             SELECT namespace,tenant,source_id,target_id FROM nd_result_pool_move_scope WHERE resource_id=:resource LIMIT 17
         """.trimIndent(), rosterKey).map(::scope).sortedWith(scopeOrder)

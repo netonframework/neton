@@ -49,7 +49,11 @@ def reconcile(stack, uri, sql, upload, kind, deletion=None, *, restore=False):
             expect(sealed(release, **args), "f")
             expect(sealed(audit, probe=probe), "0")
             if kind == "DIRECT_VERIFY":
-                expect(sealed("SELECT kind,evidence_id FROM nd_direct_probe_drain;"), "DIRECT_CLOSE|executor-drained")
+                expect(sealed("SELECT kind,evidence_id FROM nd_direct_probe_drain ORDER BY witnessed_at;"),
+                       "DIRECT_CLOSE|executor-drained\nDIRECT_CLOSE|exit-witness")
+                expect(sealed("SELECT count(*) FROM nd_direct_probe_attestation;"), "2")
+                expect(sealed("SELECT count(*) FROM pg_trigger WHERE tgrelid='nd_direct_probe_attestation'::regclass "
+                              "AND tgname='nd_restored_payload_seal' AND tgenabled='A';"), "1")
             expect(sealed("SELECT token FROM nd_payload_external_probe;"), probe)
             expect(sealed("SELECT count(*) FROM pg_trigger WHERE tgrelid='nd_direct_probe_drain'::regclass "
                           "AND tgname='nd_restored_payload_seal' AND tgenabled='A';"), "1")

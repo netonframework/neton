@@ -5,7 +5,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
-import kotlinx.serialization.json.Json
 import neton.database.api.DbContext
 import neton.database.sql.PostgresDialect
 import neton.durable.AuthorityLookup
@@ -205,10 +204,8 @@ class SerialSagaAuthorityRead(private val target: DbContext, private val plan: S
                 if (proof == null || proof.plan != plan) unknown else target.transaction {
                     limitSerialSagaWaits()
                     if (!serialSagaScopeLock(plan.scope, exclusive = false)) return@transaction unknown
-                    val live = serialSagaCutover(plan.scope) ?: return@transaction unknown
-                    if (live.string("phase") != "ACTIVE" || live.long("writer_epoch") != plan.target.epoch ||
-                        live.string("plan") != Json.encodeToString(plan) || live.string("source_receipt") != proof.receiptId ||
-                        live.string("digest") != proof.digest) return@transaction unknown
+                    val live = readSerialActivation(plan) ?: return@transaction unknown
+                    if (live.retirementId != proof.receiptId || live.digest != proof.digest) return@transaction unknown
                     if (serialSagaPoolMatches(plan.scope, plan.capacityPool) != true) return@transaction unknown
                     read()
                 }

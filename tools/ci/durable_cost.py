@@ -260,7 +260,7 @@ def shared_admission(binary):
                 # Both writers must reach the publication statement before either commits.
                 expect(sql("""
                     SELECT count(*) FROM pg_stat_activity WHERE datname=current_database()
-                      AND wait_event_type='Lock' AND query ILIKE '%WITH admitted AS%INSERT INTO nd_submission(%';
+                      AND wait_event_type='Lock' AND query ILIKE '%WITH eligible AS%admitted AS%INSERT INTO nd_submission(%';
                 """), "2")
             return [r.result(timeout=6) for r in requests]
 

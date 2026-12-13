@@ -58,6 +58,20 @@ UUID. False means no release, including on replay. Never infer closure,
 verified bytes or a successful DELETE from release. The original broker
 must still obtain those proofs. Restored archives cannot perform release.
 
+For a separate maintenance loop, apply V083 after V082. The independent
+operator inserts the same eight identifiers into `nd_direct_probe_attestation`
+using columns `tenant, object_key, direct_owner, upload_digest, kind, token,
+delete_attempt, evidence_id`. Leave the witness identity and time at their
+database defaults. Only attest after checking the exact live probe: decisions
+are append-only. Do not grant the loop INSERT on the attestation table.
+
+Run `PayloadCatalog.releaseDrainedDirectProbes(limit)` outside a transaction
+under the trusted V082 maintenance role with SELECT on the attestation table,
+not as an application worker. Poll with a bounded batch (1–100). The count
+is newly released probes, not collected objects. An attestation without a
+V082 receipt is not proof of release. Keep both records; after restart retry
+the same batch without issuing new provider mutations.
+
 This profile does not implement a provider's capability issuance/revocation
 adapter or claim support for copying live direct uploads between stores.
 

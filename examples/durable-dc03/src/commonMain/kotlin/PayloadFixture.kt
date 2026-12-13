@@ -72,6 +72,8 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
     val versionedDirect = getEnv("DC03_PAYLOAD_VERSIONED_DIRECT") == "1"
     val versionedMultipart = getEnv("DC03_PAYLOAD_VERSIONED_MULTIPART") == "1"
     val probeRecovery = getEnv("DC03_PAYLOAD_MULTIPART_PROBE_RECOVERY") == "1"
+    val directProbeRecovery = getEnv("DC03_PAYLOAD_DIRECT_PROBE_RECOVERY") == "1"
+    require(!directProbeRecovery || versionedDirect)
     require(!probeRecovery || versionedMultipart)
     val deleteRecovery = getEnv("DC03_PAYLOAD_VERSION_DELETE_RECOVERY") == "1"
     val multipartLifecycle = getEnv("DC03_PAYLOAD_MULTIPART_LIFECYCLE_RECOVERY") == "1"
@@ -242,6 +244,7 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
                     }
                     while (isActive) {
                         try {
+                            if (directProbeRecovery) catalog.releaseDrainedDirectProbes(1)
                             direct?.reconcileExpiredExternalUploads(1, 500) { println("PAYLOAD_EXTERNAL_PROOF_FAILED") }
                             directCollection?.reconcile(1, 500)
                             directCollection?.cleanupBatch(1, 500)
@@ -358,7 +361,7 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
                 val closedOps = if (closedExternalDrain) listOf("direct-stage-legacy", "direct-detach", "multipart-stage",
                     "multipart-attach", "multipart-detach", "multipart-sweep") else emptyList()
                 val versionedOps = if (versionedDirect) listOf("direct-put-version", "direct-stage-version", "direct-read-version",
-                    "direct-collect-version") else emptyList()
+                    "direct-collect-version", "direct-release-probes") else emptyList()
                 val multipartVersionOps = if (versionedMultipart) listOf("multipart-recover-version", "multipart-read-version") else emptyList()
                 val recoveryOps = buildList {
                     if (deleteRecovery && versionedDirect) add("direct-recover-delete")
@@ -403,6 +406,7 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
                             }
                             "multipart-abort" -> if (multipart?.abort("owner", PayloadUpload(key, fields[1])) == true) "ABORTED" else null
                             "multipart-abort-expired" -> multipart?.abortExpiredBatch(10)?.toString()
+                            "direct-release-probes" -> catalog.releaseDrainedDirectProbes(1).toString()
                             "multipart-release-probes" -> checkNotNull(multipart).releaseDrainedProbes(1).toString()
                             "multipart-abort-expired-part" -> if (multipart?.abortExpiredPart("owner", PayloadUpload(key, fields[1])) == true)
                                 "ABORTED" else null

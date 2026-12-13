@@ -22,6 +22,11 @@ import neton.durable.CommandDecision
 import neton.durable.CommandDenied
 import neton.durable.CommandEvidenceUnavailable
 import neton.durable.CommandIdentityConflict
+import neton.durable.MigrationActivationReceipt
+import neton.durable.MigrationCutoverPlan
+import neton.durable.MigrationGroupMember
+import neton.durable.TimerActivationReceipt
+import neton.durable.TimerMove
 import kotlin.random.Random
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -167,6 +172,72 @@ class SerialSagaMigrationPostgresTest {
         assertFailsWith<SerialSagaWriterFenced> { from.cancel("legacy", cancel.copy(commandId = "late"), "operator") { true } }
         assertFailsWith<SerialSagaWriterFenced> { from.recoverWithEvidence("dynamic", recover, "operator") { true } }
         assertFailsWith<SerialSagaWriterFenced> { runtime(target, plan.scope).start("flow", "stale", 1, payload) }
+        verifyDependencyReplay(source, target, plan)
+    }
+
+    private suspend fun verifyDependencyReplay(source: DbContext, target: DbContext, base: SerialSagaMigrationPlan) {
+        val member = MigrationGroupMember(MigrationCutoverPlan(base.migrationId, "a".repeat(64), "events", 1,
+            "events-new", "00000000-0000-0000-0000-000000000001", 2, "b".repeat(64)), 7, "c".repeat(64))
+        val timer = TimerMove("deadlines", base.migrationId, "timer", "timer-new", includeCommands = true)
+        val plan = base.copy(scope = base.scope.copy(caller = "mixed"), dependencies = listOf(member),
+            timerDependencies = listOf(timer))
+        val dependency = MigrationActivationReceipt(member.plan, "00000000-0000-0000-0000-000000000002",
+            "00000000-0000-0000-0000-000000000003", member.manifestVersion, member.manifestDigest)
+        val clock = TimerActivationReceipt(timer, "00000000-0000-0000-0000-000000000004",
+            "00000000-0000-0000-0000-000000000005", "d".repeat(64))
+        val runtime = runtime(source, plan.scope)
+        val start = runtime.start("flow", "mixed", 1, payload)
+        val command = SagaCancelCommand(start.sagaId, "cancel", 0, "requested")
+        val original = runtime.cancel("legacy", command, "operator") { true }
+        val from = SerialSagaMigration(source, plan.source)
+        val to = SerialSagaMigration(target, plan.target)
+        assertTrue(from.prepareSource(plan))
+        assertTrue(to.reserve(plan))
+        val retired = assertNotNull(from.freeze(plan, to::reservation))
+        val opened = assertNotNull(to.activateAfterDependencies(plan, from::retirement, { dependency }, { clock }))
+        val reader = SerialSagaAuthorityRead(target, plan) { from.retirement(it)?.authorityProof() }
+        val key = SerialSagaCommandKey.Cancel("legacy", command.commandId)
+        suspend fun byKey() = reader.findManagementAudit(key, "operator") { true }
+        suspend fun byId() = reader.managementAudit(original.receiptId, "operator") { true }
+        val audit = assertIs<AuthorityLookup.Found<SerialSagaManagementAudit>>(byKey())
+        assertEquals(original, audit.value.receipt)
+        assertEquals(audit.value, assertIs<AuthorityLookup.Found<SerialSagaManagementAudit>>(byId()).value)
+
+        val update = "UPDATE ns_serial_saga_cutover SET snapshot=:snapshot WHERE $SERIAL_SCOPE"
+        assertEquals(1L, source.execute(update, plan.scope.serialArgs + ("snapshot" to retired.snapshot + " ")))
+        assertFailsWith<IllegalStateException> { from.retirement(plan) }
+        assertEquals(AuthorityLookup.Unknown, byKey())
+        assertEquals(1L, source.execute(update, plan.scope.serialArgs + ("snapshot" to retired.snapshot)))
+
+        suspend fun replaceEvidence(event: MigrationActivationReceipt, time: TimerActivationReceipt) {
+            assertEquals(1L, target.execute("""
+                UPDATE ns_serial_saga_cutover SET dependency_evidence=CAST(CAST(:event AS text) AS jsonb),
+                    timer_dependency_evidence=CAST(CAST(:timer AS text) AS jsonb) WHERE $SERIAL_SCOPE
+            """.trimIndent(), plan.scope.serialArgs + mapOf("event" to Json.encodeToString(listOf(event)),
+                "timer" to Json.encodeToString(listOf(time)))))
+        }
+        val next = base.copy(scope = plan.scope, migrationId = "next", source = plan.target,
+            target = SerialSagaMigrationEndpoint("third", "third-db", 12))
+        for ((event, time) in listOf(
+            dependency.copy(manifestVersion = 8) to clock,
+            dependency to clock.copy(move = timer.copy(includeCommands = false)),
+            dependency to clock.copy(retirementId = dependency.receiptId),
+            dependency to clock.copy(receiptId = opened.receiptId),
+        )) {
+            replaceEvidence(event, time)
+            assertFailsWith<IllegalStateException> { to.activation(plan) }
+            assertFailsWith<IllegalStateException> { to.prepareNextSource(next, opened) }
+            assertEquals(AuthorityLookup.Unknown, byId())
+            assertEquals(AuthorityLookup.Unknown, byKey())
+            assertEquals(SerialSagaAuthorityStatus.Unknown, reader.status(start.sagaId) { true })
+        }
+        replaceEvidence(dependency, clock)
+        assertEquals(opened, SerialSagaMigration(target, plan.target).activate(plan) { error("No peer on replay") })
+        assertEquals(audit.value, assertIs<AuthorityLookup.Found<SerialSagaManagementAudit>>(byId()).value)
+        assertEquals(audit.value, assertIs<AuthorityLookup.Found<SerialSagaManagementAudit>>(byKey()).value)
+        assertFalse(to.prepareNextSource(next, opened.copy(timerDependencyEvidence = listOf(
+            clock.copy(retirementId = dependency.retirementId)))))
+        assertEquals(opened, to.activation(plan))
     }
 
     @Test

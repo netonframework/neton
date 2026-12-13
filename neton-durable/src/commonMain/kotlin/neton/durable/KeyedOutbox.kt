@@ -241,13 +241,15 @@ class DurableClient(
         // A delayed redemption can run in an unrelated request or a worker with no HTTP context.
         val trace = if (reservedId == null) currentHttpTrace() else null
         val row = db.fetchAll("""
-            WITH admitted AS (
+            WITH eligible AS (
+                SELECT 1 FROM (SELECT extract(epoch FROM clock_timestamp()) AS now) t
+                WHERE :accept > t.now AND :retain <= t.now + 2592000
+                    AND $admission
+            ), admitted AS (
                 INSERT INTO nd_submission(namespace, tenant, caller_scope, submission_key, request_digest, retention_until, operation_id)
                 SELECT :ns, :tenant, :caller, :key, $OUTBOX_SUBMISSION_DIGEST, :retain,
                        COALESCE(CAST(CAST(:reserved AS text) AS uuid),gen_random_uuid())
-                FROM (SELECT extract(epoch FROM clock_timestamp()) AS now) t
-                WHERE :accept > t.now AND :retain <= t.now + 2592000
-                    AND $admission
+                FROM eligible
                 ${if (shared) "ON CONFLICT (namespace,tenant,caller_scope,submission_key) DO NOTHING" else ""}
                 RETURNING operation_id, namespace, tenant, caller_scope,
                     namespace=:ns AND tenant=:tenant AND caller_scope=:caller AND submission_key=:key
@@ -270,7 +272,8 @@ class DurableClient(
                     AND delivery_parent_span_id IS NOT DISTINCT FROM CAST(:parent AS text) AS matches
             )
             SELECT a.operation_id::text AS id, p.message_id::text AS message, coalesce(p.matches,false) AS published
-            FROM admitted a LEFT JOIN published p USING (operation_id, namespace, tenant, caller_scope)
+            FROM eligible LEFT JOIN admitted a ON true
+            LEFT JOIN published p USING (operation_id, namespace, tenant, caller_scope)
         """.trimIndent(), keyArgs(submission.key) + mapOf(
             "input" to submission.digestInput(), "reserved" to reservedId,
             "destination" to submission.destination, "target" to submission.targetId,
@@ -279,12 +282,15 @@ class DurableClient(
             "execute" to submission.executeUntil, "retain" to submission.retentionUntil,
             "trace" to (inheritedTrace?.traceId ?: trace?.traceId),
             "parent" to (inheritedTrace?.parentSpanId ?: trace?.spanId),
-        )).singleOrNull() ?: run {
+        )).singleOrNull()
+        if (shared && row?.stringOrNull("id") == null) {
             // A concurrent insert can win after the initial lookup. READ COMMITTED
             // needs a new statement to see its receipt. Never replay a continuation effect.
-            if (shared) existing(submission)?.let { return it }
-            throw OutboxAdmissionRejected()
+            existing(submission)?.let { return it }
         }
+        // No candidate means a read-only refusal. A candidate without a key means an
+        // INSERT was attempted: a suppressing BEFORE trigger may already have written.
+        if (row == null) throw OutboxAdmissionRejected()
         return db.joinedMutation {
             if (!row.boolean("published")) throw OutboxAdmissionRejected()
             val id = row.string("id")

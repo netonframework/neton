@@ -25,7 +25,8 @@ def run(binary):
                      "V041__payload_multipart_part_receipts.sql", "V042__payload_direct_owner.sql",
                      "V043__payload_external_drain_exclusion.sql", "V052__payload_closed_external_drain.sql",
                      "V058__payload_provider_version.sql", "V060__payload_multipart_version.sql",
-                     "V061__payload_exact_delete_recovery.sql", "V082__direct_probe_reconciliation.sql"):
+                     "V061__payload_exact_delete_recovery.sql", "V082__direct_probe_reconciliation.sql",
+                     "V083__direct_probe_attestation.sql"):
             sql((migrations / name).read_text())
         sql("""
             CREATE TABLE fixture_external_closure (tenant text,object_key uuid,token uuid);
@@ -58,6 +59,42 @@ def run(binary):
                 raise AssertionError((op, code, raw, failed))
             return raw.decode()
 
+        def retry_after_worker_exit(op, kind, phase):
+            nonlocal proc, port
+            block_release(sql, kind)
+            expect(call(op, upload)[0], 500)
+            stop(proc)
+            probe = sql("SELECT token FROM nd_payload_external_probe WHERE kind=:'kind';", kind=kind)
+            uuid.UUID(probe)
+            sql("DROP TRIGGER block_direct_probe ON nd_payload_external_probe; DROP FUNCTION block_direct_probe();")
+            attest = """
+                INSERT INTO nd_direct_probe_attestation(tenant,object_key,direct_owner,upload_digest,kind,token,evidence_id)
+                SELECT tenant,object_key,direct_owner,encode(sha256(convert_to(upload_token::text,'UTF8')),'hex'),
+                       :'kind',:'probe','exit-witness' FROM nd_payload WHERE object_key=:'key';
+            """
+            sql(attest, key=key, kind=kind, probe=str(uuid.uuid4()))
+            proc, port = boot()
+            expect(ok("direct-release-probes"), "0")
+            expect(call(op, upload), refused)
+            expect(sql("SELECT token FROM nd_payload_external_probe;"), probe)
+            sql(attest, key=key, kind=kind, probe=probe)
+            sql("""
+                CREATE FUNCTION skip_release_receipt() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN RETURN NULL; END $$;
+                CREATE TRIGGER skip_release_receipt BEFORE INSERT ON nd_direct_probe_drain
+                    FOR EACH ROW EXECUTE FUNCTION skip_release_receipt();
+            """)
+            expect(call("direct-release-probes", "")[0], 500)
+            expect(sql("SELECT token FROM nd_payload_external_probe;"), probe)
+            stop(proc)
+            sql("DROP TRIGGER skip_release_receipt ON nd_direct_probe_drain; DROP FUNCTION skip_release_receipt();")
+            proc, port = boot()
+            expect(ok("direct-release-probes"), "1")
+            expect(ok("direct-release-probes"), "0")
+            expect(sql("SELECT evidence_id FROM nd_direct_probe_drain WHERE token=:'probe';", probe=probe), "exit-witness")
+            expect(sql("SELECT count(*) FROM nd_payload_external_probe;"), "0")
+            expect(sql("SELECT state,provider_version IS NULL,upload_phase FROM nd_payload;"), "UPLOADING|t|" + phase)
+
         upload = ok("direct-begin")
         key, token = upload.split("|")
         expect(ok("direct-claim", upload), "CLAIMED")
@@ -78,8 +115,9 @@ def run(binary):
         expect(sql("SELECT upload_phase FROM nd_payload;"), "EXTERNAL_CLAIMED")
         reconcile(stack, uri, sql, upload, "DIRECT_CLOSE", restore=True)
         proc, port = boot()
-        expect(ok("direct-close", upload), "CLOSED")
         refused = (409, b"REFUSED")
+        retry_after_worker_exit("direct-close", "DIRECT_CLOSE", "EXTERNAL_CLAIMED")
+        expect(ok("direct-close", upload), "CLOSED")
         expect(call("direct-stage", upload), refused)
         expect(call("direct-stage-version", upload), refused)
         sql("INSERT INTO fixture_external_version VALUES (:'key',:'token',:'version');", key=key, token=token, version=original)
@@ -89,6 +127,7 @@ def run(binary):
         expect(sql("SELECT state,provider_version IS NULL FROM nd_payload;"), "UPLOADING|t")
         reconcile(stack, uri, sql, upload, "DIRECT_VERIFY", restore=True)
         proc, port = boot()
+        retry_after_worker_exit("direct-stage-version", "DIRECT_VERIFY", "EXTERNAL_CLOSED")
         expect(ok("direct-stage-version", upload), "STAGED")
         verify_attach_atomicity(sql, call, "direct-attach", upload)
         expect(ok("direct-attach", upload), "ATTACHED")

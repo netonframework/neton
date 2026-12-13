@@ -26,7 +26,7 @@ def run(binary, multipart):
         sql((ROOT / "examples/durable-dc03/sql/payload.sql").read_text())
         migrations = ROOT / "neton-durable/sql/postgresql"
         extra = (65, 80, 81) if multipart else ()
-        for number in (27, 31, 38, 40, 41, 42, 43, 52, 58, 60, 61, *extra, 82):
+        for number in (27, 31, 38, 40, 41, 42, 43, 52, 58, 60, 61, *extra, 82, 83):
             migration, = migrations.glob(f"V{number:03d}__*.sql")
             sql(migration.read_text())
         sql("""
@@ -88,6 +88,7 @@ def run(binary, multipart):
             return start(stack, binary, "payload", uri, auth, payload={
                 "ENDPOINT": endpoint, "BUCKET": "neton-payload-proof", "ACCESS": access, "SECRET": secret,
                 "CLOSED_EXTERNAL_DRAIN": "1", "VERSION_DELETE_RECOVERY": "1",
+                "DIRECT_PROBE_RECOVERY": "0" if multipart else "1",
                 "MULTIPART_PROBE_RECOVERY": "1" if multipart else "0",
                 "VERSIONED_MULTIPART": "1" if multipart else "0", "VERSIONED_DIRECT": "0" if multipart else "1",
                 "DIRECT": "0" if multipart else "1", "AUTO": "1" if auto else "0",
@@ -187,6 +188,20 @@ def run(binary, multipart):
         expect(sql("SELECT settled_at IS NULL FROM nd_payload_version_delete;"), "t")
         if not multipart:
             reconcile(stack, uri, sql, upload, "VERSION_DELETE_PROOF", attempt)
+            proc, port = boot()
+            block_release(sql, "VERSION_DELETE_PROOF")
+            expect(call(recover, key)[0], 500)
+            expect(len(probes), 3)
+            kill(proc)
+            probe = abandoned_probe("VERSION_DELETE_PROOF")
+            sql("DELETE FROM fixture_delete_quiescence;")
+            sql("""
+                INSERT INTO nd_direct_probe_attestation(tenant,object_key,direct_owner,upload_digest,kind,token,
+                    delete_attempt,evidence_id)
+                SELECT tenant,object_key,direct_owner,encode(sha256(convert_to(upload_token::text,'UTF8')),'hex'),
+                    kind,token,:'attempt','verified-exit'
+                FROM nd_payload JOIN nd_payload_external_probe USING(tenant,object_key) WHERE token=:'probe';
+            """, attempt=attempt, probe=probe)
         else:
             probe = abandoned_probe("VERSION_DELETE_PROOF")
             proc, port = boot()
@@ -202,6 +217,15 @@ def run(binary, multipart):
             sql("DELETE FROM fixture_delete_quiescence;")
             attest(probe)
         _, port = boot(auto=True)
+        if not multipart:
+            wait_for(lambda: sql("SELECT evidence_id FROM nd_direct_probe_drain WHERE token=:'probe';", probe=probe),
+                     lambda value: value == "verified-exit", "direct worker releases witnessed GET")
+            expect(sql("SELECT count(*) FROM nd_payload_external_probe;"), "0")
+            expect(sql("SELECT state,cleanup_final FROM nd_payload;"), "RETIRING|f")
+            expect(sql("SELECT settled_at IS NULL FROM nd_payload_version_delete;"), "t")
+            expect(len(probes), 3)
+            sql("INSERT INTO fixture_delete_quiescence VALUES (:'tenant',:'key',:'attempt',:'store',:'version');",
+                tenant=tenant, key=key, attempt=attempt, store=storage_id, version=original)
         if multipart:
             wait_for(lambda: sql("SELECT count(*) FROM nd_payload_external_probe WHERE token=:'probe';", probe=probe),
                      lambda value: value == "0", "worker releases only the independently drained GET")
@@ -217,7 +241,7 @@ def run(binary, multipart):
         expect(ok(recover, key), "COLLECTED")
         expect(ok(collect, key), "COLLECTED")
         expect(len(deletes), 1)
-        expect(len(probes), 3)
+        expect(len(probes), 3 if multipart else 4)
         expect(sql("SELECT state,cleanup_final FROM nd_payload WHERE object_key=:'key';", key=key), "DELETED|t")
         stages = ["MULTIPART_VERIFY"] if multipart else ["DIRECT_CLOSE", "DIRECT_VERIFY"]
         expect(sql("SELECT kind FROM probe_commits ORDER BY kind;").splitlines(), stages + ["VERSION_DELETE_PROOF"])

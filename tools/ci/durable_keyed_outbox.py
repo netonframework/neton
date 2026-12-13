@@ -51,6 +51,37 @@ def verify_persisted_event(binary):
             if slots:
                 expect(sql("SELECT count(operation_id) FROM nd_submission_slot;"), "6")
             sql("DROP TRIGGER fixture_change ON nd_outbox;")
+            # Both sequence increments survive rollback: the key trigger wrote before
+            # suppressing INSERT, then the caller caught the error and wrote again.
+            sql("""
+                CREATE SEQUENCE fixture_business_writes;
+                CREATE FUNCTION fixture_count_write() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN PERFORM nextval('fixture_business_writes'); RETURN NEW; END $$;
+                CREATE TRIGGER fixture_count_write AFTER INSERT ON outbox_fixture_business
+                    FOR EACH ROW EXECUTE FUNCTION fixture_count_write();
+                CREATE FUNCTION fixture_skip_key() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    INSERT INTO outbox_fixture_business(submission_key) VALUES ('trigger-write');
+                    RETURN NULL;
+                END $$;
+                CREATE TRIGGER fixture_skip_key BEFORE INSERT ON nd_submission
+                    FOR EACH ROW EXECUTE FUNCTION fixture_skip_key();
+            """)
+            expect(request(port, "/outbox/caught-admission", wires[0], auth), (409, b"ADMISSION_REJECTED"))
+            expect(sql("SELECT last_value,is_called FROM fixture_business_writes;"), "2|t")
+            expect(request(port, "/outbox/find", wires[0], auth), (200, b"NOT_FOUND"))
+            expect(sql("SELECT count(*) FROM outbox_fixture_business;"), "0")
+            expect(sql("SELECT count(*) FROM nd_submission;"), str(progress - len(wires)))
+            expect(sql("SELECT count(*) FROM nd_outbox;"), str(progress - len(wires)))
+            if slots:
+                expect(sql("SELECT count(operation_id) FROM nd_submission_slot;"), "6")
+            sql("""
+                DROP TRIGGER fixture_skip_key ON nd_submission;
+                DROP FUNCTION fixture_skip_key();
+                DROP TRIGGER fixture_count_write ON outbox_fixture_business;
+                DROP FUNCTION fixture_count_write();
+                DROP SEQUENCE fixture_business_writes;
+            """)
             expect(request(port, "/outbox/late-id", wires[0], auth), (409, b"ADMISSION_REJECTED"))
             expect(request(port, "/outbox/find", wires[0], auth), (200, b"NOT_FOUND"))
             expect(sql("SELECT count(*) FROM outbox_fixture_business;"), "0")

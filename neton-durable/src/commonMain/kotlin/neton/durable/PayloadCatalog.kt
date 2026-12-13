@@ -713,6 +713,41 @@ class PayloadCatalog private constructor(
         } == true
     }
 
+    /** V083 operator job, never an upload callback. Only releases independently
+     * witnessed lookups; closure and exact-version absence still require fresh proof. */
+    suspend fun releaseDrainedDirectProbes(limit: Int): Int {
+        outsideTransaction()
+        check(closedExternal && externalClosureVerifier != null)
+        require(limit in 1..100)
+        return storageTransaction {
+            execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            limitDurableWaits(statementMillis = 5_000)
+            if (!checkNotNull(ioDrain).admit(this)) return@storageTransaction 0
+            // Filter stale witnesses before LIMIT. V082 rechecks under the same lock
+            // and commits each exact release receipt together with the probe removal.
+            fetchAll("""
+                WITH due AS MATERIALIZED (
+                    SELECT a.* FROM nd_payload p
+                    JOIN nd_payload_external_probe x USING (tenant,object_key)
+                    JOIN nd_direct_probe_attestation a ON (a.tenant,a.object_key,a.token,a.kind,a.direct_owner)
+                        =(p.tenant,p.object_key,x.token,x.kind,p.direct_owner)
+                    WHERE p.tenant=:tenant AND p.multipart_owner IS NULL AND $migrationRestoreOpen
+                      AND a.upload_digest=encode(sha256(convert_to(p.upload_token::text,'UTF8')),'hex')
+                      AND CASE x.kind
+                        WHEN 'DIRECT_CLOSE' THEN p.upload_phase='EXTERNAL_CLAIMED'
+                        WHEN 'DIRECT_VERIFY' THEN p.upload_phase='EXTERNAL_CLOSED' AND p.state='UPLOADING'
+                        WHEN 'VERSION_DELETE_PROOF' THEN p.state='RETIRING' AND NOT p.cleanup_final AND EXISTS (
+                            SELECT FROM nd_payload_version_delete d WHERE (d.tenant,d.object_key)=(p.tenant,p.object_key)
+                              AND d.attempt_id=a.delete_attempt AND d.version_id=p.provider_version AND d.settled_at IS NULL)
+                        ELSE false END
+                    ORDER BY a.witnessed_at,p.object_key LIMIT :limit FOR UPDATE OF p SKIP LOCKED
+                )
+                SELECT count(*) FILTER (WHERE nd_release_direct_probe(tenant,object_key,direct_owner,
+                    upload_digest,kind,token,delete_attempt,evidence_id)) AS released FROM due
+            """.trimIndent(), mapOf("tenant" to tenant, "limit" to limit)).single().long("released").toInt()
+        }
+    }
+
     internal suspend fun releaseDrainedMultipartProbes(store: String, limit: Int): Int {
         outsideTransaction()
         check(closedExternal)

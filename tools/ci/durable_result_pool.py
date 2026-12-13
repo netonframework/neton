@@ -6,6 +6,7 @@ import json
 import os
 import secrets
 import threading
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -18,14 +19,88 @@ from durable_outbox_copy import wait_for
 from saga_forward_cutover import kill
 
 
-def run(binary, cancel_effect=False, fault=None):
+def migrate_full_pool(stack, binary, source_uri, source, auth, receipt, alias, schema):
+    target_uri, target = stack.enter_context(database("receiver"))
+    migrations = ROOT / "neton-durable/sql/postgresql"
+    for file in schema:
+        target((migrations / file).read_text())
+    for sql in (source, target):
+        for file in ("V059__async_result_pool_transfer.sql", "V075__result_pool_checked_release.sql"):
+            sql((migrations / file).read_text())
+    with patch.dict(os.environ, DC03_RESULT_POOL_TARGET_DB=target_uri):
+        _, port = start(stack, binary, "control", source_uri, auth)
+
+    def call(op, data, status=200):
+        code, body = request(port, f"/pool/{op}", json.dumps(data), auth)
+        expect(code, status)
+        if status == 409:
+            expect(body, b"REFUSED")
+        return body
+
+    scopes = [dict(namespace=ns, tenant="local", source="orders", target="ledger")
+              for ns in ("dc03", "dc03-alt")]
+    move = dict(poolId="outcomes", outstandingLimit=1, scopes=scopes, offerId=str(uuid.uuid4()),
+                migration="full-pool", sourceResource="result-pool-source", sourceEpoch=1,
+                targetResource="result-pool-target", targetEpoch=2,
+                targetIncarnation="8ccaab66-2096-4d8b-9e70-e4116257b588")
+    call("reserve", move)
+    source("ALTER TABLE nd_async_result_pool_charge DISABLE TRIGGER nd_guard_async_result_pool_charge;")
+    call("freeze", move, 409)
+    expect(source("SELECT count(*) FROM nd_result_pool_move;"), "0")
+    source("ALTER TABLE nd_async_result_pool_charge ENABLE TRIGGER nd_guard_async_result_pool_charge;")
+    plan = json.loads(call("freeze", move))
+    expect(plan["snapshot"]["chargeIds"], [receipt])
+    args = dict(plan=plan, version=int(call("copy", dict(plan=plan))))
+
+    def refuse_retirement(status=409):
+        body = call("retire", args, status)
+        if status == 503:
+            expect(body, b"BUSY")
+        expect(source("SELECT phase FROM nd_migration_control;"), "FROZEN")
+        expect(source("SELECT count(*) FROM nd_migration_retirement;"), "0")
+        expect(source("SELECT receipt_id FROM nd_async_result_pool_charge;"), receipt)
+
+    with _hold_fixture_lock(target, """
+        SELECT pg_backend_pid() FROM pg_advisory_xact_lock(
+          hashtextextended(jsonb_build_array('neton-result-pool-v1','outcomes')::text,0));
+    """.strip(), "target pool contention must not strand the source"):
+        refuse_retirement(503)
+    target("ALTER TABLE nd_async_result_outbox DISABLE TRIGGER nd_release_confirmed_async_result_pool_charge;")
+    refuse_retirement()
+    target("ALTER TABLE nd_async_result_outbox ENABLE TRIGGER nd_release_confirmed_async_result_pool_charge;")
+    target("""
+        ALTER TABLE nd_async_result_pool DISABLE TRIGGER nd_async_result_pool_config_insert;
+        INSERT INTO nd_async_result_pool VALUES ('outcomes',1);
+        ALTER TABLE nd_async_result_pool ENABLE TRIGGER nd_async_result_pool_config_insert;
+    """)
+    refuse_retirement()
+    target("""
+        ALTER TABLE nd_async_result_pool DISABLE TRIGGER nd_keep_async_result_pool;
+        DELETE FROM nd_async_result_pool WHERE pool_id='outcomes';
+        ALTER TABLE nd_async_result_pool ENABLE TRIGGER nd_keep_async_result_pool;
+    """)
+    call("retire", args)
+    target("ALTER TABLE nd_async_inbox DISABLE TRIGGER nd_async_inbox_pool_accept;")
+    call("open", args, 409)
+    expect(target("SELECT count(*) FROM nd_inbox_cutover WHERE opened;"), "0")
+    expect(target("SELECT count(*) FROM nd_migration_activation;"), "0")
+    target("ALTER TABLE nd_async_inbox ENABLE TRIGGER nd_async_inbox_pool_accept;")
+    expect(call("open", args), call("activation", args))
+    expect(target("SELECT receipt_id FROM nd_async_result_pool_charge;"), receipt)
+    expect(target("SELECT receipt_id FROM nd_async_inbox WHERE canonical_message_id IS NOT NULL;"), alias)
+    expect(target("SELECT count(*) FROM nd_async_result_pool_member;"), "2")
+    print("DC-18/DC-42 full RESULT pool PASS: guard loss and occupied standby refused; original permit moved once")
+
+
+def run(binary, cancel_effect=False, fault=None, migrate=False):
     with ExitStack() as stack:
         sender_uri, sender = stack.enter_context(database("outbox"))
         receiver_uri, receiver = stack.enter_context(database("receiver"))
         migrations = ROOT / "neton-durable/sql/postgresql"
-        for file in ("V032__async_result_outbox.sql", "V033__async_result_failure.sql", "V037__callback_inbox_trace.sql",
-                     "V044__async_inbox_result_binding.sql", "V045__async_inbox_result_terminal_fence.sql",
-                     "V048__async_result_reservation_capacity.sql", "V057__async_result_outstanding_pool.sql"):
+        schema = ("V032__async_result_outbox.sql", "V033__async_result_failure.sql", "V037__callback_inbox_trace.sql",
+                  "V044__async_inbox_result_binding.sql", "V045__async_inbox_result_terminal_fence.sql",
+                  "V048__async_result_reservation_capacity.sql", "V057__async_result_outstanding_pool.sql")
+        for file in schema:
             receiver((migrations / file).read_text())
         receiver("""
             CREATE TABLE receipt_gate(id integer PRIMARY KEY);
@@ -206,6 +281,8 @@ def run(binary, cancel_effect=False, fault=None):
             for process, _ in workers.values():
                 kill(process)
             expect(charges(), winner_receipt)
+            if migrate:
+                return migrate_full_pool(stack, binary, receiver_uri, receiver, auth, winner_receipt, alias_receipt, schema)
             # Lose the charge after the materialization guard has already approved
             # INSERT. The business mutation and terminal receipt must roll back too.
             receiver("""
@@ -408,3 +485,4 @@ if __name__ == "__main__":
     run(binary, fault="attempts")
     run(binary, fault="trace")
     run(binary, fault="release")
+    run(binary, cancel_effect=True, migrate=True)
