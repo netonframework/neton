@@ -1,4 +1,4 @@
-"""Restore V077/V078 Outbox decisions without granting the archive writer authority."""
+"""Restore Outbox decisions and V079 charges without granting the archive writer authority."""
 
 import json
 import re
@@ -22,16 +22,22 @@ WRITER = "SELECT resource_id,generation,writable FROM nd_outbox_writer;"
 
 def snapshot(sql):
     # The history view alone hides orphaned rows.
-    return {table: sql(f"SELECT to_jsonb(r) FROM public.{table} r ORDER BY to_jsonb(r);")
+    rows = {table: sql(f"SELECT to_jsonb(r) FROM public.{table} r ORDER BY to_jsonb(r);")
             for table in (*AUDITS, "nd_outbox_recovery_history", "nd_submission", "nd_outbox")}
+    if sql("SELECT to_regclass('public.nd_submission_slot') IS NOT NULL;") == "t":
+        rows["slots"] = sql("SELECT count(*),jsonb_object_agg(slot,operation_id ORDER BY slot) "
+                            "FILTER (WHERE operation_id IS NOT NULL) FROM nd_submission_slot;")
+    return rows
 
 
-def run(binary):
+def run(binary, *, slots=False):
     with ExitStack() as stack:
         source_uri, source = stack.enter_context(database("outbox"))
         target_uri, target = stack.enter_context(database("outbox"))
         receiver_uri, receiver = stack.enter_context(database("receiver"))
         protect_commands(source)
+        if slots:
+            source((PREPARE.parent.parent / "V079__outbox_submission_slots.sql").read_text())
         token = secrets.token_hex(32)
         submitter, ingress = start(stack, binary, "outbox", source_uri, token, trace={"FIXTURE": "1"})
         deadline = int(source("SELECT extract(epoch FROM clock_timestamp())::bigint + 600;"))
@@ -57,6 +63,9 @@ def run(binary):
             receipts.append((command, body))
         expect(source("SELECT delivery_state,attempts,replay_limit FROM nd_outbox;"), "READY|3|4")
         original = snapshot(source)
+        if slots:
+            expect(source("SELECT count(*),count(operation_id) FROM nd_submission_slot;"), "4096|1")
+            expect(source("SELECT operation_id FROM nd_submission_slot WHERE operation_id IS NOT NULL;"), operation)
 
         work = Path(stack.enter_context(tempfile.TemporaryDirectory()))
         archive, script = work / "recovery.dump", work / "restore.sql"
@@ -78,6 +87,15 @@ def run(binary):
             expect(snapshot(target), before)
 
         reject("DROP TABLE public.nd_outbox_recovery_audit CASCADE", "schema")
+        if slots:
+            reject("DROP TABLE public.nd_submission_slot CASCADE", "slot schema")
+            reject("ALTER TABLE public.nd_submission DISABLE TRIGGER nd_charge_submission_slot", "slot schema")
+            reject("ALTER TABLE public.nd_submission DROP CONSTRAINT nd_submission_has_slot", "slot schema")
+            reject("ALTER TABLE public.nd_submission_slot DROP CONSTRAINT nd_submission_slot_operation_id_fkey",
+                   "slot schema")
+            reject("DELETE FROM public.nd_submission_slot WHERE slot=4096", "slot inventory")
+            reject("UPDATE public.nd_submission_slot SET operation_id=NULL WHERE operation_id IS NOT NULL",
+                   "slot inventory")
         for change in ("replay_limit=0", "replay_limit=5", "attempts=2", "attempts=5"):
             reject("UPDATE public.nd_outbox SET " + change, "allowance")
         # Damage only the disposable archive image, then reinstate its normal guards.
@@ -98,7 +116,7 @@ def run(binary):
         subprocess.run(restore + ["-f", QUARANTINE], check=True)
         expect(target(WRITER), "outbox-fixture|2|f")
         expect(snapshot(target), original)
-        for table in AUDITS:
+        for table in AUDITS + (("nd_submission_slot",) if slots else ()):
             # tgtype 62: BEFORE INSERT/UPDATE/DELETE/TRUNCATE, FOR EACH STATEMENT.
             expect(target("""
                 SELECT tgenabled,tgtype,tgnargs,tgattr::text='' AND tgqual IS NULL
@@ -130,4 +148,5 @@ def run(binary):
                 expect(request(live, "/outbox/" + route, command, token), (200, body))
         expect(source(WRITER), "outbox-fixture|1|t")
         expect(snapshot(source), original)
-        print("Outbox recovery backup PASS: corrupt restores rolled back; sealed history preserved both live decisions")
+        print("Outbox recovery backup PASS: corrupt restores rolled back; sealed history preserved both live decisions",
+              "V079" if slots else "legacy")

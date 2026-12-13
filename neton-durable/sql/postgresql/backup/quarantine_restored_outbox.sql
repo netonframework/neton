@@ -18,6 +18,47 @@ BEGIN
 END;
 $$;
 
+-- V079 slots are local to this database. Never reconstruct missing charges
+-- from a potentially older set of submission keys during quarantine.
+DO $$
+DECLARE
+    slots regclass := to_regclass('public.nd_submission_slot');
+    keys_table regclass := to_regclass('public.nd_submission');
+    charge regprocedure := to_regprocedure('public.nd_charge_submission_slot()');
+BEGIN
+    IF slots IS NULL AND charge IS NULL THEN RETURN; END IF;
+    IF slots IS NULL OR keys_table IS NULL OR charge IS NULL THEN
+        RAISE EXCEPTION 'Inconsistent restored Outbox recovery slot schema';
+    END IF;
+    LOCK TABLE public.nd_submission, public.nd_submission_slot IN ACCESS EXCLUSIVE MODE NOWAIT;
+    IF NOT EXISTS (
+        SELECT FROM pg_trigger WHERE tgrelid=keys_table AND tgfoid=charge
+            AND tgname='nd_charge_submission_slot' AND tgenabled IN ('O','A')
+            AND tgtype=5 AND tgqual IS NULL AND tgnargs=0
+    ) OR NOT EXISTS (
+        SELECT FROM pg_constraint WHERE conrelid=keys_table AND confrelid=slots
+            AND conname='nd_submission_has_slot' AND contype='f' AND convalidated
+            AND condeferrable AND condeferred
+    ) OR NOT EXISTS (
+        SELECT FROM pg_constraint WHERE conrelid=slots AND confrelid=keys_table
+            AND contype='f' AND convalidated AND confdeltype='r'
+    ) THEN
+        RAISE EXCEPTION 'Inconsistent restored Outbox recovery slot schema';
+    END IF;
+    IF (SELECT count(*) FROM public.nd_submission_slot) <> 4096 OR EXISTS (
+        SELECT FROM generate_series(1,4096) n
+        WHERE NOT EXISTS (SELECT FROM public.nd_submission_slot s WHERE s.slot=n)
+    ) OR EXISTS (
+        SELECT FROM public.nd_submission k FULL JOIN
+            (SELECT operation_id FROM public.nd_submission_slot WHERE operation_id IS NOT NULL) s
+            ON k.operation_id=s.operation_id
+        WHERE k.operation_id IS NULL OR s.operation_id IS NULL
+    ) THEN
+        RAISE EXCEPTION 'Inconsistent restored Outbox recovery slot inventory';
+    END IF;
+END;
+$$;
+
 -- Archive data is normally loaded before its triggers. Validate even when
 -- V077/V078 are present, and do not depend on a digest function from the dump.
 DO $$
@@ -292,10 +333,10 @@ DECLARE
     relation text;
 BEGIN
     FOREACH relation IN ARRAY ARRAY['nd_migration_control','nd_migration_cutover',
-        'nd_management_command','nd_management_audit','nd_outbox_recovery_audit',
+        'nd_management_command','nd_management_audit','nd_outbox_recovery_audit','nd_outbox_successor',
         'nd_migration_batch','nd_migration_retirement','nd_migration_activation',
         'nd_outbox_continuation_profile','nd_outbox_continuation',
-        'nd_outbox_continuation_move','nd_outbox_continuation_import','nd_submission'] LOOP
+        'nd_outbox_continuation_move','nd_outbox_continuation_import','nd_submission','nd_submission_slot'] LOOP
         IF to_regclass(format('public.%I',relation)) IS NULL THEN CONTINUE; END IF;
         EXECUTE format('LOCK TABLE public.%I IN ACCESS EXCLUSIVE MODE NOWAIT',relation);
         EXECUTE format('DROP TRIGGER IF EXISTS nd_restored_outbox_quarantine ON public.%I',relation);

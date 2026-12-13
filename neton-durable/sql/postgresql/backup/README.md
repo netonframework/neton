@@ -46,6 +46,11 @@ scopes sharing those tables. It also freezes the original Outbox envelope,
 attempt count and retry allowance. Use a dedicated offline restore target,
 not a database serving live management commands.
 
+For V079, restore the local submission slots together with the keys. The seal
+checks the charging trigger, both foreign keys, all 4096 slots and the charged
+operation set. It freezes even the free slots. Do not backfill or release slots
+on a restored writer. Pre-V079 archives do not acquire a new pool on restore.
+
 For a provisioned V055 continuation pool the seal checks the archived
 submissions, parent envelopes and reserved child identities before advancing
 the generation. A spent slot counts once only when the scoped key, operation

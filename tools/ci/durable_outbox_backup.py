@@ -434,3 +434,4 @@ if __name__ == "__main__":
     binary = parser.parse_args().binary.resolve(strict=True)
     run(binary)
     verify_recovery_backup(binary)
+    verify_recovery_backup(binary, slots=True)

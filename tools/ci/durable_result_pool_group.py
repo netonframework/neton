@@ -36,7 +36,7 @@ def checked(result, action):
     return body
 
 
-def verify_outbox_restore(stack, binary, auth, middle, plan, continuations):
+def verify_outbox_restore(stack, binary, auth, middle, plan, continuations, *, slots):
     uri, sql, (resource, epoch), _ = middle
     standby, restored = stack.enter_context(database("outbox_migration"))
     restored("UPDATE nd_outbox_writer SET resource_id=:'id',generation=:'epoch',writable=false;",
@@ -74,6 +74,21 @@ def verify_outbox_restore(stack, binary, auth, middle, plan, continuations):
         subprocess.run(command + cleanup, check=True, capture_output=True)
     expect(restored("SELECT generation,writable FROM nd_outbox_writer;"), f"{epoch+1}|f")
     tables = ["nd_outbox_successor", "nd_migration_retirement", "nd_migration_activation", "nd_submission"]
+    sealed = ["nd_outbox_successor"]
+    if slots:
+        sealed.append("nd_submission_slot")
+        inventory = ("SELECT count(*),jsonb_object_agg(slot,operation_id) "
+                     "FILTER (WHERE operation_id IS NOT NULL) FROM nd_submission_slot;")
+        expect(restored(inventory), sql(inventory))
+        expect(restored("SELECT count(*),count(operation_id) FROM nd_submission_slot;"), "4096|4")
+    for relation in sealed:
+        # DELETE on the successor hits the older statement-level immutability guard first.
+        expect(restored("SELECT tgenabled,tgtype FROM pg_trigger WHERE tgrelid=:'table'::regclass "
+                        "AND tgname='nd_restored_outbox_quarantine';", table="public." + relation), "A|62")
+        blocked = subprocess.run(["psql", "-Xqw", "-v", "ON_ERROR_STOP=1", "-d", standby,
+                                  "-c", f"INSERT INTO public.{relation} SELECT * FROM public.{relation} WHERE false"],
+                                 capture_output=True, text=True)
+        assert blocked.returncode and "quarantined" in blocked.stderr, (relation, blocked.stderr)
     if continuations:
         tables.extend(["nd_outbox_continuation_move", "nd_outbox_continuation", "nd_outbox_continuation_import",
                        "fixture_continuation_workflow", "fixture_continuation_effect"])
@@ -152,8 +167,10 @@ class RegroupContinuations:
         print(f"Grouped Outbox continuations PASS: original replies across {writer_count} writers, one redemption")
 
 
-def prepare_outbox(stack, binary, auth, deadline, migration, *, prior=None, continuations=None):
+def prepare_outbox(stack, binary, auth, deadline, migration, *, prior=None, continuations=None, slots=False):
     target_uri, target = stack.enter_context(database("outbox_migration"))
+    if slots:
+        target((ROOT / "neton-durable/sql/postgresql/V079__outbox_submission_slots.sql").read_text())
     token = "group-outbox-controller"
     if prior:
         (source_uri, source, writer_binding, original), previous, proof = prior
@@ -357,7 +374,7 @@ def run(binary, *, mixed=False, successor=False, regroup=False, regroup_continua
         migration = "frozen-versions" if mixed else "result-pool-saga-group"
         continuations = RegroupContinuations(auth, expiry) if regroup_continuations or mixed_continuations else None
         peer, peer_port, bind_peer, middle_outbox = prepare_outbox(
-            stack, binary, auth, expiry, migration, continuations=continuations)
+            stack, binary, auth, expiry, migration, continuations=continuations, slots=reclaim_middle)
         senders, operations, envelopes = {}, {}, {}
         for namespace in (a, b):
             with patch.dict(os.environ, DC03_RESULT_NAMESPACE=namespace,
@@ -647,7 +664,7 @@ def run(binary, *, mixed=False, successor=False, regroup=False, regroup_continua
             if regroup:
                 next_peer, next_origin, bind_next, _ = prepare_outbox(
                     stack, binary, auth, expiry, "serial-next", prior=(middle_outbox, remote, proof),
-                    continuations=continuations)
+                    continuations=continuations, slots=reclaim_middle)
                 next_peer_env = dict(DC03_POOL_PEER_PLAN=json.dumps(next_peer["plan"]),
                                      DC03_POOL_PEER_ORIGIN=f"http://127.0.0.1:{next_origin}")
 
@@ -737,7 +754,8 @@ def run(binary, *, mixed=False, successor=False, regroup=False, regroup_continua
             if regroup:
                 expect(pool("open-grouped", bindings), (409, b"REFUSED"))
                 retire_next()
-                verify_outbox_restore(stack, binary, auth, middle_outbox, next_peer["plan"], continuations)
+                verify_outbox_restore(stack, binary, auth, middle_outbox, next_peer["plan"], continuations,
+                                      slots=reclaim_middle)
             restore_pool(stack, middle_uri, middle, original_charges, True, successor=True, grouped=True)
             def lookup_next(_):
                 result = pool("activation", bindings)
@@ -773,6 +791,11 @@ def run(binary, *, mixed=False, successor=False, regroup=False, regroup_continua
                         prepare_successor=prepare_successor if successor else None)
         if continuations:
             continuations.redeem_final(3 if successor else 2)
+            if reclaim_middle:
+                for (_, store), charged in zip(continuations.writers[1:], (4, 5), strict=True):
+                    expect(store("SELECT count(*),count(operation_id) FROM nd_submission_slot;"), f"4096|{charged}")
+                    expect(store("SELECT count(*) FROM nd_submission_slot WHERE operation_id=:'child';",
+                                 child=continuations.reserved), str(charged - 4))
         if not successor:
             verify_restore(activated=True)
         print("DC-21 RESULT pool restore PASS: standby and active archives preserve evidence without authority")
