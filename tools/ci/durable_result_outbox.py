@@ -1123,14 +1123,22 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                     FOR EACH ROW EXECUTE FUNCTION stall_result_ack();
             """)
         if settle_wait:
-            # The matching ACK is still parked at the relay. Expire this lease before the
-            # dispatcher's lock timeout so a timeout cannot stand in for post-lock fencing.
-            expect(receiver_sql("""
-                UPDATE nd_async_result_outbox SET lease_until=clock_timestamp()+interval '2 seconds'
-                WHERE state='LEASED' AND attempts=1 AND lease_until>clock_timestamp()+interval '2 seconds'
-                RETURNING attempts;
-            """), "1")
-            if settle_wait == "changed-wire":
+            if settle_wait == "extended":
+                expect(receiver_sql("""
+                    UPDATE nd_async_result_outbox SET lease_until=lease_until+interval '100 milliseconds'
+                    WHERE state='LEASED' AND attempts=1 AND lease_until>clock_timestamp()
+                    RETURNING attempts;
+                """), "1")
+            else:
+                # Expire before lock timeout so a timeout cannot stand in for post-lock fencing.
+                expect(receiver_sql("""
+                    UPDATE nd_async_result_outbox SET lease_until=clock_timestamp()+interval '2 seconds'
+                    WHERE state='LEASED' AND attempts=1 AND lease_until>clock_timestamp()+interval '2 seconds'
+                    RETURNING attempts;
+                """), "1")
+            if settle_wait == "extended":
+                wake.set()
+            elif settle_wait == "changed-wire":
                 snapshot = "SELECT to_jsonb(o) FROM nd_async_result_outbox o FOR UPDATE;"
                 leased = receiver_sql(snapshot)
                 wake.set()
@@ -1163,6 +1171,10 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
             if settle_wait == "changed-wire":
                 expect(len(wires), 2)
                 print("DC-05/DC-23 RESULT wire PASS: altered bytes roll back; original envelope confirms once")
+                return
+            if settle_wait == "extended":
+                expect(len(wires), 2)
+                print("DC-05 RESULT PASS: extended lease rejects old ACK; fresh replay confirms once")
                 return
             phase = "after update" if settle_wait == "after-update" else "waiting for the row"
             print(f"DC-05/DC-26 RESULT settlement PASS: expired {phase}; fresh exact replay confirms once")
@@ -1404,6 +1416,7 @@ if __name__ == "__main__":
     run(binary, settle_wait=True)
     run(binary, settle_wait="after-update")
     run(binary, settle_wait="changed-wire")
+    run(binary, settle_wait="extended")
     run(binary, send_cutoff=True)
     run(binary, callback=True)
     run(binary, callback=True, cancel=True)

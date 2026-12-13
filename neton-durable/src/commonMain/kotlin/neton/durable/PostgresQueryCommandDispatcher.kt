@@ -10,6 +10,16 @@ import neton.database.sql.PostgresDialect
 import kotlin.random.Random
 import kotlin.time.TimeSource
 
+internal const val QUERY_ENVELOPE = """encode(sha256(convert_to(jsonb_build_array(t.operation_id,t.target_id,t.message_id,
+    t.request_digest,t.query_wire,t.accept_until,t.command_trace_id,t.command_parent_span_id)::text,'UTF8')),'hex')"""
+
+// A drain can shorten a lease while HTTP is in flight, but cannot enlarge it or rewrite the intent.
+internal const val QUERY_SETTLEMENT = """
+    t.query_dispatch->>'token'=:token AND $QUERY_ENVELOPE=:envelope
+    AND (t.query_dispatch-'leaseUntil')=(CAST(:dispatch AS jsonb)-'leaseUntil')
+    AND (t.query_dispatch->>'leaseUntil')::bigint<=(CAST(:dispatch AS jsonb)->>'leaseUntil')::bigint
+"""
+
 /** Sends queued QUERY intents and separately polls their pinned authoritative result endpoints. */
 class PostgresQueryCommandDispatcher(private val db: DbContext, private val scope: OutboxScope,
     writer: OutboxWriter, private val transport: NetonHttpQueryCommandTransport) {
@@ -125,7 +135,7 @@ class PostgresQueryCommandDispatcher(private val db: DbContext, private val scop
             row.string("message_id"), row.string("invocation_id"), row.string("request_digest")) &&
             command.acceptUntil == row.long("accept_until") &&
             (command.callbackOperationId == null || command.callbackOperationId == row.string("id")))
-        val key = mapOf<String, Any>("id" to row.string("id"), "target" to row.string("target_id"), "token" to row.string("token"))
+        val key = row.claimKey()
         val mark = TimeSource.Monotonic.markNow()
         val budget = bridge.standalone(write = false) {
             fetchAll("""
@@ -185,7 +195,7 @@ class PostgresQueryCommandDispatcher(private val db: DbContext, private val scop
             row.string("message_id"), row.string("invocation_id"), row.string("request_digest")) &&
             command.acceptUntil == row.long("accept_until") &&
             (command.callbackOperationId == null || command.callbackOperationId == row.string("id")))
-        val key = mapOf<String, Any>("id" to row.string("id"), "target" to row.string("target_id"), "token" to row.string("token"))
+        val key = row.claimKey()
         val mark = TimeSource.Monotonic.markNow()
         val budget = bridge.standalone(write = false) {
             fetchAll("""
@@ -198,7 +208,7 @@ class PostgresQueryCommandDispatcher(private val db: DbContext, private val scop
         val remaining = (budget - mark.elapsedNow().inWholeMilliseconds).coerceAtMost(5_000)
         val receipt = if (remaining > 0) withTimeoutOrNull(remaining) { row.withTrace { transport.query(command) } } else null
         if (receipt != null && receipt.receiptId == row.string("receipt_id") && receipt.state != AsyncInboxState.RECEIVED) {
-            results.settlePolled(row.string("id"), InboxResultTarget(command.identity, command.acceptUntil), receipt, row.string("token"))
+            results.settlePolled(row.string("id"), InboxResultTarget(command.identity, command.acceptUntil), receipt, key)
         }
         settleOwned(key, poll = true, next = """
             (t.query_dispatch-'token'-'leaseUntil')||jsonb_build_object(
@@ -216,26 +226,24 @@ class PostgresQueryCommandDispatcher(private val db: DbContext, private val scop
             val decision = fetchAll("""
                 SELECT LEAST((t.query_dispatch->>'leaseUntil')::bigint, $window * 1000,
                     floor(extract(epoch FROM w.drain_deadline)*1000)::bigint) AS cutoff,
-                    ($next)::text AS expected,t.command_trace_id,t.command_parent_span_id
+                    ($next)::text AS expected
                 FROM nd_result_target t JOIN nd_submission s USING(operation_id)
-                CROSS JOIN nd_outbox_writer w WHERE w.singleton AND $owned AND $phase FOR UPDATE OF t
+                CROSS JOIN nd_outbox_writer w WHERE w.singleton AND $owned AND $phase AND $QUERY_SETTLEMENT FOR UPDATE OF t
             """.trimIndent(), key + values).singleOrNull() ?: return@settleEvidence
             val args = key + mapOf("cutoff" to decision.long("cutoff"), "expected" to decision.string("expected"))
             if (execute("""
                 UPDATE nd_result_target t SET query_dispatch=CAST(:expected AS jsonb)
                 FROM nd_submission s, nd_outbox_writer w
-                WHERE w.singleton AND s.operation_id=t.operation_id AND $owned AND $phase
+                WHERE w.singleton AND s.operation_id=t.operation_id AND $owned AND $phase AND $QUERY_SETTLEMENT
                   AND $now<CAST(:cutoff AS bigint) AND $now<$window * 1000
                   AND (w.drain_deadline IS NULL OR w.drain_deadline>clock_timestamp())
             """.trimIndent(), args) == 1L) check(fetchAll("""
                 SELECT 1 FROM nd_result_target t WHERE t.operation_id=CAST(:id AS uuid)
                   AND t.target_id=:target AND t.query_dispatch=CAST(:expected AS jsonb)
-                  AND t.command_trace_id IS NOT DISTINCT FROM CAST(:trace AS text)
-                  AND t.command_parent_span_id IS NOT DISTINCT FROM CAST(:parent AS text)
+                  AND $QUERY_ENVELOPE=:envelope
                   AND t.query_dispatch->>'token' IS NULL AND t.query_dispatch->>'leaseUntil' IS NULL
                   AND $now<CAST(:cutoff AS bigint)
-            """.trimIndent(), (args - "token") + mapOf("trace" to decision.stringOrNull("command_trace_id"),
-                "parent" to decision.stringOrNull("command_parent_span_id"))).size == 1)
+            """.trimIndent(), args - "token" - "dispatch").size == 1)
         }
     }
 
@@ -247,8 +255,7 @@ class PostgresQueryCommandDispatcher(private val db: DbContext, private val scop
         const val scopeSql = "p.namespace=:ns AND p.tenant=:tenant AND p.caller_scope=:caller"
         const val now = "floor(extract(epoch FROM clock_timestamp())*1000)::bigint"
         const val owned = "t.operation_id=CAST(:id AS uuid) AND t.target_id=:target AND t.query_dispatch->>'token'=:token"
-        const val envelope = """encode(sha256(convert_to(jsonb_build_array(t.operation_id,t.target_id,t.message_id,
-            t.request_digest,t.query_wire,t.accept_until,t.command_trace_id,t.command_parent_span_id)::text,'UTF8')),'hex')"""
+        const val envelope = QUERY_ENVELOPE
         const val intact = "$owned AND t.query_dispatch=CAST(:dispatch AS jsonb) AND $envelope=:envelope"
     }
 }

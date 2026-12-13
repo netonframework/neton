@@ -364,10 +364,11 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
     }
 
     internal suspend fun settlePolled(operationId: String, expected: InboxResultTarget,
-        receipt: AsyncInboxReceipt, token: String): SenderResultReconciliation = settle(operationId, expected, receipt, token)
+        receipt: AsyncInboxReceipt, claim: Map<String, String>): SenderResultReconciliation =
+        settle(operationId, expected, receipt, claim)
 
     private suspend fun settle(operationId: String, expected: InboxResultTarget,
-        receipt: AsyncInboxReceipt, pollToken: String? = null,
+        receipt: AsyncInboxReceipt, claim: Map<String, String>? = null,
         authorizeConflict: () -> Boolean = { true }): SenderResultReconciliation {
         if (!receipt.matchesAsyncInboxResult(expected.identity)) return SenderResultReconciliation.CONFLICT
         if (receipt.state == AsyncInboxState.RECEIVED) return SenderResultReconciliation.NON_TERMINAL
@@ -383,9 +384,9 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
                 val knownReceipt = locked.stringOrNull("handoff_receipt")
                 if (knownReceipt != null && receipt.receiptId != knownReceipt)
                     return@settleEvidence SenderResultReconciliation.CONFLICT
-                val pollGuard = if (pollToken == null) "" else """
-                      AND EXISTS (SELECT 1 FROM nd_result_target WHERE operation_id=$OP AND target_id=:target
-                        AND query_dispatch->>'state'='HANDED_OFF' AND query_dispatch->>'token'=:poll
+                val pollGuard = if (claim == null) "" else """
+                      AND EXISTS (SELECT 1 FROM nd_result_target t WHERE operation_id=$OP AND target_id=:target
+                        AND query_dispatch->>'state'='HANDED_OFF' AND $QUERY_SETTLEMENT
                         AND query_dispatch->>'receiptId'=:receipt
                         AND (query_dispatch->>'leaseUntil')::bigint>floor(extract(epoch FROM clock_timestamp())*1000)::bigint)
                 """.trimIndent()
@@ -396,7 +397,7 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
                         AND (drain_deadline IS NULL OR drain_deadline>clock_timestamp()))
                       $pollGuard
                 """.trimIndent()
-                val proof = if (pollToken == null) id else id + mapOf("poll" to pollToken, "receipt" to receipt.receiptId)
+                val proof = if (claim == null) id else claim + id + ("receipt" to receipt.receiptId)
                 // Take a fresh snapshot after any lock wait; no candidate may win past retention.
                 when (val plan = readPlan(operationId)) {
                     SenderResultPlanStatus.Expired -> return@settleEvidence SenderResultReconciliation.EXPIRED

@@ -524,8 +524,8 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
         val key = mapOf("receipt" to row.string("id"), "token" to row.string("token"))
         suspend fun DbContext.lockCutoff(): String? = fetchAll("""
             SELECT LEAST(lease_until,to_timestamp(send_until))::text AS cutoff
-            FROM nd_async_result_outbox WHERE $owned FOR UPDATE
-        """.trimIndent(), key).singleOrNull()?.string("cutoff")
+            FROM nd_async_result_outbox WHERE $intact FOR UPDATE
+        """.trimIndent(), row.claimArgs()).singleOrNull()?.string("cutoff")
 
         // Roll back late settlement including any capacity released by the update.
         suspend fun DbContext.verifySettlement(state: String, failure: String?, cutoff: String) {

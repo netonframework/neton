@@ -643,7 +643,22 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
                     to_jsonb(floor(extract(epoch FROM clock_timestamp())*1000)::bigint+3000));
             """)
             corrupt = settle_wait in ("changed-receipt", "changed-trace")
-            if corrupt:
+            if settle_wait == "in-flight":
+                src("""
+                    UPDATE nd_result_target SET command_trace_id=repeat('c',32);
+                    CREATE SEQUENCE terminal_witness;
+                    CREATE FUNCTION change_terminal_claim() RETURNS trigger LANGUAGE plpgsql AS $$
+                    BEGIN
+                        UPDATE nd_result_target SET query_dispatch=jsonb_set(query_dispatch,'{attempts}','7'::jsonb)
+                            WHERE operation_id=NEW.operation_id AND target_id=NEW.target_id;
+                        PERFORM nextval('terminal_witness');
+                        RETURN NEW;
+                    END $$;
+                    CREATE TRIGGER change_terminal_claim AFTER INSERT ON nd_remote_result
+                        FOR EACH ROW EXECUTE FUNCTION change_terminal_claim();
+                """)
+                release.set()
+            elif corrupt:
                 src("""
                     CREATE SEQUENCE query_ack_witness;
                     CREATE FUNCTION change_query_ack() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -734,6 +749,25 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
             _, receiver_port = boot_receiver(worker=True)
             wait_for(lambda: dst("SELECT balance,applies FROM ledger;"), lambda value: value == "7|1",
                      "QUERY replay has one business effect")
+            if settle_wait == "in-flight":
+                allow_terminal.set()
+                wait_for(lambda: src("SELECT is_called FROM terminal_witness;"), lambda seen: seen == "t",
+                         "terminal write changed poll attempts")
+                stop(sender)
+                expect(src("SELECT count(*) FROM nd_remote_result;"), "0")
+                expect(src("SELECT query_dispatch->>'attempts',query_dispatch->>'receiptId' "
+                           "FROM nd_result_target;"), f"2|{receipts[0]}")
+                src("""
+                    DROP TRIGGER change_terminal_claim ON nd_remote_result;
+                    UPDATE nd_result_target SET query_dispatch=query_dispatch||'{"leaseUntil":0,"nextPollAt":0}'::jsonb;
+                """)
+                boot_sender()
+                wait_for(lambda: src("SELECT state FROM nd_remote_result;"), lambda state: state == "SUCCEEDED",
+                         "clean poll commits original terminal result")
+                expect(len(wires), 2)
+                expect(dst("SELECT balance,applies FROM ledger;"), "7|1")
+                print("DC-05 QUERY PASS: changed in-flight trace and terminal poll claim cannot settle")
+                return
             if corrupt:
                 allow_terminal.set()
                 boot_sender()
@@ -892,6 +926,7 @@ if __name__ == "__main__":
     verify_dispatch(executable, settle_wait="after-update")
     verify_dispatch(executable, settle_wait="changed-receipt")
     verify_dispatch(executable, settle_wait="changed-trace")
+    verify_dispatch(executable, settle_wait="in-flight")
     verify_dispatch(executable, accept_cutoff=True)
     verify_dispatch(executable, migrate=True, retention_cutoff=True)
     verify_dispatch(executable, locked_expired=True)
