@@ -56,9 +56,11 @@ internal suspend fun DbContext.serialSagaCutover(scope: SagaStartScope) = fetchA
     SELECT plan,plan::jsonb->>'capacityPool' AS capacity_pool,plan::jsonb->>'businessTables' AS business_tables,
            phase,writer_epoch,retention_enabled,
            receipt_id::text AS receipt,source_receipt_id::text AS source_receipt,
+           CASE WHEN phase='ACTIVE' THEN to_jsonb(c)->>'dependency_evidence' END AS evidence,
+           CASE WHEN phase='ACTIVE' THEN to_jsonb(c)->>'timer_dependency_evidence' END AS timer_evidence,
            digest,coalesce(drain_deadline>clock_timestamp(),false) AS drain_live
-    FROM ns_serial_saga_cutover WHERE $SERIAL_SCOPE
-""".trimIndent(), scope.serialArgs).singleOrNull()
+    FROM ns_serial_saga_cutover c WHERE $SERIAL_SCOPE
+""".trimIndent(), scope.serialArgs).singleOrNull()?.also { it.requireActiveRoster(scope) }
 
 /** Archive and runtime writers must take this lock before acquiring any checkpoint or intent locks. */
 internal suspend fun DbContext.serialSagaWriterAuthorized(scope: SagaStartScope, writerEpoch: Long,
@@ -135,7 +137,11 @@ internal suspend fun DbContext.serialSagaResultAdmission(scope: SagaStartScope, 
     limitSerialSagaWaits(500, 2000)
     val installed = try { serialSagaScopeLock(scope, exclusive = false, tryShared = true) }
     catch (_: SerialSagaMaintenanceBusy) { return SerialSagaResultAdmission.FENCED }
-    val cutover = if (installed) serialSagaCutover(scope) else null
+    val cutover = try {
+        if (installed) serialSagaCutover(scope) else null
+    } catch (_: SerialSagaWriterFenced) {
+        return SerialSagaResultAdmission.FENCED
+    }
     if (cutover == null) return if (writerEpoch == 0L && serialSagaPoolMatches(scope, runtime.poolKey) == true)
         SerialSagaResultAdmission.ACTIVE else SerialSagaResultAdmission.FENCED
     if (cutover.long("writer_epoch") != writerEpoch || !cutover.matchesTables(runtime) ||

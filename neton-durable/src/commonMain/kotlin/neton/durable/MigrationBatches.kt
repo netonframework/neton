@@ -191,15 +191,21 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
             """.trimIndent(), scope(authority) + mapOf("cursor" to batch.nextCursor, "version" to version,
                 "before" to batch.cursor, "previous" to batch.expectedVersion)) != 1L) throw MigrationBatchConflict()
             execute("SET CONSTRAINTS ALL IMMEDIATE")
-            checkCheckpoint(authority, batch, receipt, bindings, mappings, control.string("cutoff"))
+            checkCheckpoint(authority, batch, receipt, bindings, mappings, control)
             MigrationBatchReceipt(batch.id, receipt, batch.nextCursor, version, bindings)
         }
     }
 
     // Affected-row counts and RETURNING precede AFTER triggers. Check the installed
     // checkpoint under the original gate, without expiring a batch admitted while live.
+    // An absent plan is a binding too: a local migration cannot become a grouped cutover inside a callback.
+    private val sameCutover = """
+        COALESCE((SELECT to_jsonb(p)::text FROM nd_migration_cutover p
+            WHERE p.resource_id=:resource AND p.migration_id=:migration),'')=:binding
+    """.trimIndent()
+
     private suspend fun DbContext.checkCheckpoint(authority: MigrationAuthority, batch: MigrationBatch, receipt: String,
-        bindings: List<MigrationPayloadBinding>, mappings: List<MigrationRecordMapping>, cutoff: String) {
+        bindings: List<MigrationPayloadBinding>, mappings: List<MigrationRecordMapping>, control: Row) {
         val expected = JsonArray(mappings.map { mapping ->
             val record = mapping.source
             val id = record.identity
@@ -213,6 +219,7 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
             WHERE c.resource_id=:resource AND c.migration_id=:migration AND b.batch_id=:batch
               AND c.plan_digest=:plan AND c.controller_token=:token AND c.phase='FROZEN'
               AND c.controller_until=CAST(:cutoff AS timestamptz)
+              AND $sameCutover
               AND $migrationRestoreOpen
               AND c.verified_version IS NULL AND c.verified_digest IS NULL
               AND c.cursor_pos=:after AND c.manifest_version=:version
@@ -227,7 +234,8 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
               )
             LIMIT 101
         """.trimIndent(), scope(authority) + mapOf("batch" to batch.id, "plan" to authority.planDigest,
-            "token" to authority.controllerToken, "cutoff" to cutoff, "after" to batch.nextCursor, "version" to batch.expectedVersion + 1,
+            "token" to authority.controllerToken, "cutoff" to control.string("cutoff"), "binding" to control.string("binding"),
+            "after" to batch.nextCursor, "version" to batch.expectedVersion + 1,
             "digest" to batch.requestDigest, "before" to batch.cursor, "receipt" to receipt, "records" to expected.toString()))
         if (rows.isEmpty() || rows.mapNotNull { row ->
                 row.stringOrNull("slot")?.let { MigrationPayloadBinding(it, row.string("tenant"), row.string("object_key"),
@@ -536,11 +544,13 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
             SELECT 1 FROM nd_migration_control WHERE resource_id=:resource AND migration_id=:migration
               AND plan_digest=:plan AND controller_token=:token AND controller_until=CAST(:cutoff AS timestamptz)
               AND manifest_version=:version AND cursor_pos=:cursor AND verified_version=manifest_version
+              AND $sameCutover
               AND $migrationRestoreOpen
               AND verified_digest=:digest AND (phase='FROZEN' OR (:activating AND phase='ACTIVATED'))
         """.trimIndent(), scope(authority) + mapOf("plan" to authority.planDigest, "token" to authority.controllerToken,
             "cutoff" to before.string("cutoff"), "version" to before.long("manifest_version"),
-            "cursor" to before.long("cursor_pos"), "digest" to digest, "activating" to activating)).size != 1)
+            "binding" to before.string("binding"), "cursor" to before.long("cursor_pos"),
+            "digest" to digest, "activating" to activating)).size != 1)
             throw MigrationBatchConflict()
     }
 
@@ -779,6 +789,7 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
     internal suspend fun activatePayload(authority: MigrationAuthority, member: MigrationGroupMember,
         profile: String, readTrustedRetirement: suspend (MigrationCutoverPlan) -> MigrationRetirementReceipt?,
         barrier: MigrationActivationBarrier? = null,
+        checkInstalled: (suspend DbContext.() -> Unit)? = null,
         admit: suspend DbContext.() -> Unit): MigrationActivationReceipt {
         val row = db.cutover(member.plan)
         val profileColumn = if (barrier == null) "activation_group" else "closed_external_profile_digest"
@@ -786,7 +797,7 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
             (barrier == null && row.stringOrNull("closed_external_profile_digest") != null))
             throw MigrationBatchConflict()
         return activatePlan(authority, member.plan, member.manifestVersion, member.manifestDigest,
-            readTrustedRetirement, barrier, payloadProfile = profile, admit = admit)
+            readTrustedRetirement, barrier, payloadProfile = profile, checkInstalled = checkInstalled, admit = admit)
     }
 
     internal suspend fun pinGroupedClosedExternal(authority: MigrationAuthority, member: MigrationGroupMember,
@@ -926,6 +937,7 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
                     throw MigrationBatchConflict()
             } else if (barrier != null) throw MigrationBatchConflict()
             admit()
+            requireDurableCommit()
             val profileColumn = when {
                 frozenProfile != null -> ",frozen_version_profile_digest"
                 closedProfile != null -> ",closed_external_profile_digest"
@@ -1117,6 +1129,7 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
                 SELECT c.plan_digest,c.controller_token,c.controller_until::text AS cutoff,c.phase,c.cursor_pos,c.manifest_version,c.verified_digest,
                     c.verified_version=c.manifest_version AND c.verified_version IS NOT NULL AS verified,
                     p.resource_id IS NOT NULL AS cutover,
+                    COALESCE(to_jsonb(p)::text,'') AS binding,
                     (to_jsonb(p)->>'frozen_version_profile_digest' IS NOT NULL) AS frozen_version_target,
                     COALESCE(p.source_resource=c.resource_id,false) AS cutover_source
                 FROM nd_migration_control c LEFT JOIN nd_migration_cutover p USING (resource_id,migration_id)

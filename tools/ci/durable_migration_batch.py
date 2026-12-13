@@ -77,6 +77,13 @@ def run(binary):
                 "DROP SEQUENCE fixture_migration_flush;")
 
         reject_failed_join("batch", first, "fixture_import")
+        late_binding = """
+            INSERT INTO nd_migration_cutover(resource_id,migration_id,source_resource,source_epoch,
+                target_resource,target_incarnation,target_epoch,source_snapshot_digest,activation_group)
+            VALUES(NEW.resource_id,NEW.migration_id,'late-source',1,NEW.resource_id,gen_random_uuid(),2,
+                repeat('a',64),repeat('b',64))"""
+        reject_deferred_change(sql, call, "batch", first, late_binding)
+        expect(sql("SELECT count(*) FROM nd_migration_cutover;"), "0")
         reject_deferred_change(sql, call, "batch", first, "CREATE TABLE public.nd_inbox_restore_quarantine(reason text)")
         expect(snapshot(), initial)
         expect(sql("SELECT count(*) FROM nd_migration_mapping;"), "0")
@@ -227,7 +234,10 @@ def run(binary):
         digest = hashlib.sha256(f"{contents}|{manifest}|{first_target}|{second_target}".encode()).hexdigest()
         reject_deferred_change(sql, call, "verify", f"controller|2|{digest}",
                                "UPDATE nd_migration_control SET verified_digest=repeat('c',64)")
+        reject_deferred_change(sql, call, "verify", f"controller|2|{digest}", late_binding)
         expect(call("verify", f"controller|2|{digest}"), (200, b"VERIFIED"))
+        reject_deferred_change(sql, call, "activate", f"controller|2|{digest}", late_binding)
+        expect(sql("SELECT count(*) FROM nd_migration_cutover;"), "0")
         reject_failed_join("activate", f"controller|2|{digest}", "nd_migration_control")
         reject_deferred_change(sql, call, "activate", f"controller|2|{digest}",
                                "CREATE TABLE public.nd_payload_restore_quarantine(reason text)")

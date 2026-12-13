@@ -167,8 +167,9 @@ class ExternalPayloadMigration(
         // One snapshot observes the control row, committed receipt and immutable binding together.
         val rows = targetDb.fetchAll("""
             SELECT audit.*,c.phase,c.cursor_pos,c.manifest_version AS current_version,
-                CASE WHEN c.verified_digest=a.manifest_digest AND c.verified_version=a.manifest_version
-                    AND c.manifest_version=a.manifest_version THEN a.manifest_digest END AS activated_digest,
+                CASE WHEN c.phase='FROZEN' AND c.verified_version=c.manifest_version THEN c.verified_digest
+                    WHEN c.phase='ACTIVATED' AND c.verified_digest=a.manifest_digest AND c.verified_version=a.manifest_version
+                    AND c.manifest_version=a.manifest_version THEN a.manifest_digest END AS owner_manifest_digest,
                 b.request_digest,b.cursor_before,b.cursor_after,b.manifest_version,b.receipt_id::text AS receipt,
                 p.slot,p.tenant,p.object_key::text AS object_key,p.digest,p.size_bytes,
                 to_jsonb(p)->>'target_owner' AS target_owner,
@@ -184,7 +185,7 @@ class ExternalPayloadMigration(
             LEFT JOIN nd_migration_activation a USING (resource_id,migration_id)
             LEFT JOIN nd_migration_batch b ON b.resource_id=c.resource_id AND b.migration_id=c.migration_id AND b.batch_id=:batch
             LEFT JOIN nd_migration_batch_payload p ON (p.resource_id,p.migration_id,p.batch_id)=(b.resource_id,b.migration_id,b.batch_id)
-            $activatedOwnerRows
+            $verifiedOwnerRows
             WHERE c.resource_id=:resource AND c.migration_id=:migration
                 AND c.plan_digest=:plan AND c.controller_token=:controller
                 AND (c.phase='ACTIVATED' OR (c.phase='FROZEN' AND c.controller_until>statement_timestamp()))
@@ -287,7 +288,7 @@ class ExternalPayloadMigration(
 
 // Read the signed inventory in the same statement snapshot as the requested key, even on a miss.
 // Frozen versions have a different manifest. Older generic schemas have no owner columns.
-internal const val activatedOwnerRows = """
+internal const val verifiedOwnerRows = """
     LEFT JOIN LATERAL (
         SELECT y.batch_id AS audit_batch,x.slot AS audit_slot,x.tenant AS audit_tenant,
             x.object_key::text AS audit_key,x.digest AS audit_digest,x.size_bytes AS audit_size,
@@ -297,13 +298,23 @@ internal const val activatedOwnerRows = """
             cut.source_resource AS audit_resource,to_jsonb(x)->>'owner_source_resource' AS audit_source,
             to_jsonb(x)->>'source_object_key' AS audit_external,to_jsonb(x)->>'source_owner' AS audit_source_owner,
             to_jsonb(x)->>'source_profile' AS audit_profile,to_jsonb(x)->>'source_retain_until_ms' AS audit_until,
-            to_jsonb(x)->>'source_multipart_store' AS audit_store,y.cursor_before AS audit_before,y.cursor_after AS audit_after
+            to_jsonb(x)->>'source_multipart_store' AS audit_store,y.cursor_before AS audit_before,y.cursor_after AS audit_after,
+            (c.phase='ACTIVATED' OR (
+                z.state='STAGED' AND z.upload_phase='SETTLED' AND NOT z.cleanup_final AND z.digest=x.digest
+                AND to_jsonb(z)->>'integrity_problem' IS NULL AND to_jsonb(z)->>'migration_owner_pending'='true'
+                AND to_jsonb(z)->>'migration_bound_owner'=to_jsonb(x)->>'target_owner'
+                AND EXISTS (SELECT FROM nd_payload_ref r WHERE (r.tenant,r.object_key)=(z.tenant,z.object_key)
+                    AND r.owner='neton-migration:'||y.receipt_id::text)
+                AND NOT EXISTS (SELECT FROM nd_payload_ref r WHERE (r.tenant,r.object_key)=(z.tenant,z.object_key)
+                    AND r.owner<>'neton-migration:'||y.receipt_id::text)
+            )) IS TRUE AS audit_protected
         FROM nd_migration_batch_payload x JOIN nd_migration_batch y USING (resource_id,migration_id,batch_id)
         JOIN nd_payload z USING (tenant,object_key)
-        WHERE (x.resource_id,x.migration_id)=(c.resource_id,c.migration_id) AND c.phase='ACTIVATED'
+        WHERE (x.resource_id,x.migration_id)=(c.resource_id,c.migration_id)
+          AND (c.phase='ACTIVATED' OR (c.phase='FROZEN' AND c.verified_version IS NOT NULL))
           AND to_jsonb(cut)->>'activation_group' IS NOT NULL
           AND to_jsonb(cut)->>'frozen_version_profile_digest' IS NULL
-          AND to_jsonb(x)->>'target_owner' IS NOT NULL
+          AND (to_jsonb(x)->>'target_owner' IS NOT NULL OR to_jsonb(z)->>'migration_bound_owner' IS NOT NULL)
         ORDER BY y.batch_id COLLATE "C",x.slot COLLATE "C" LIMIT 101
     ) audit ON TRUE
 """
@@ -311,11 +322,12 @@ internal const val activatedOwnerRows = """
 internal suspend fun DbContext.checkedOwnerBinding(rows: List<Row>, tenant: String): Row {
     val first = rows.firstOrNull() ?: throw MigrationBatchConflict()
     if (first.stringOrNull("audit_batch") == null) return rows.singleOrNull() ?: throw MigrationBatchConflict()
-    val expected = first.stringOrNull("activated_digest") ?: throw MigrationBatchConflict()
+    val expected = first.stringOrNull("owner_manifest_digest") ?: throw MigrationBatchConflict()
+    if (rows.size > 100 || rows.any { !it.boolean("audit_protected") || it.stringOrNull("audit_owner") == null })
+        throw MigrationBatchConflict()
     val resource = first.string("audit_resource")
     val origin = first.string("audit_origin")
     val closed = first.stringOrNull("audit_external") != null
-    if (rows.size > 100) throw MigrationBatchConflict()
     val owners = rows.map { row ->
         if (row.string("audit_tenant") != tenant || row.string("audit_source") != resource ||
             row.string("audit_origin") != origin || (row.stringOrNull("audit_external") != null) != closed)

@@ -6,6 +6,7 @@ import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import neton.database.api.DbContext
+import neton.database.api.Row
 import neton.database.sql.PostgresDialect
 import neton.durable.CommandEvidenceUnavailable
 import neton.durable.MigrationActivationReceipt
@@ -133,19 +134,30 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
             if (row.long("writer_epoch") != endpoint.epoch || row.boolean("retention_enabled") != retentionInstalled() ||
                 serialSagaPoolMatches(plan.scope, plan.capacityPool) != true) return@maintenance false
             val args = plan.scope.serialArgs + mapOf("next" to canonical(plan), "previous" to evidence)
-            if (row.string("phase") != "ACTIVE") return@maintenance fetchAll("""
-                SELECT 1 FROM ns_serial_saga_cutover WHERE $SERIAL_SCOPE AND plan=:next
-                  AND predecessor_activation=:previous AND phase IN ('SOURCE','DRAINING','RETIRED')
-            """.trimIndent(), args).isNotEmpty()
+            suspend fun pinned() = fetchAll("""
+                SELECT phase FROM ns_serial_saga_cutover c WHERE $SERIAL_SCOPE AND plan=:next
+                  AND writer_epoch=:epoch AND predecessor_activation=:previous
+                  AND phase IN ('SOURCE','DRAINING','RETIRED')
+                  AND to_jsonb(c)->>'dependency_evidence' IS NULL
+                  AND to_jsonb(c)->>'timer_dependency_evidence' IS NULL
+            """.trimIndent(), args + ("epoch" to endpoint.epoch)).singleOrNull()?.string("phase")
+            if (row.string("phase") != "ACTIVE") return@maintenance pinned() != null
             if (readSerialActivation(prior) != previous || !businessReady(plan)) return@maintenance false
             // Standalone deployments need neither optional dependency evidence column.
             val clearDependencies = if (previous.dependencyEvidence.isEmpty()) "" else ",dependency_evidence=NULL"
             val clearTimers = if (previous.timerDependencyEvidence.isEmpty()) "" else ",timer_dependency_evidence=NULL"
-            execute("""
+            val changed = execute("""
                 UPDATE ns_serial_saga_cutover SET phase='SOURCE',plan=:next,predecessor_activation=:previous,
                     receipt_id=NULL,source_receipt_id=NULL,digest=NULL$clearDependencies$clearTimers
                 WHERE $SERIAL_SCOPE AND phase='ACTIVE' AND plan=:prior AND predecessor_activation IS NULL
-            """.trimIndent(), args + ("prior" to canonical(prior))) == 1L
+            """.trimIndent(), args + ("prior" to canonical(prior)))
+            // A trigger can replace the predecessor on the one transition V022 permits.
+            if (changed != 1L) throw SerialSagaWriterFenced()
+            execute("SET CONSTRAINTS ALL IMMEDIATE")
+            if (pinned() != "SOURCE" || pinnedRetention(plan) != row.boolean("retention_enabled") ||
+                serialSagaPoolMatches(plan.scope, plan.capacityPool) != true || !businessReady(plan))
+                throw SerialSagaWriterFenced()
+            true
         }
     }
 
@@ -252,6 +264,17 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
                     !uuid.matches(dependency.retirementId) || !receiptIds.add(dependency.receiptId) ||
                     !receiptIds.add(dependency.retirementId)) return@withTimeoutOrNull null
                 timers.add(dependency)
+            }
+            // A peer read can outlive an earlier member's authority. Recheck the
+            // exact receipts within the same budget, before taking any local gate.
+            if (matched.isNotEmpty() || timers.isNotEmpty()) {
+                if (trustedRetirement(plan) != proof) return@withTimeoutOrNull null
+                for ((index, member) in dependencies.withIndex()) {
+                    if (trustedActivation(member) != matched[index]) return@withTimeoutOrNull null
+                }
+                for ((index, move) in plan.timerDependencies.withIndex()) {
+                    if (trustedTimerActivation(move) != timers[index]) return@withTimeoutOrNull null
+                }
             }
             matched.toList() to timers.toList()
         } ?: return activation(plan)
@@ -662,12 +685,29 @@ internal suspend fun DbContext.readSerialActivation(plan: SerialSagaMigrationPla
         WHERE $SERIAL_SCOPE AND plan=:plan AND writer_epoch=:epoch AND phase='ACTIVE'
     """.trimIndent(), plan.scope.serialArgs + mapOf("plan" to Json.encodeToString(plan), "epoch" to plan.target.epoch))
         .singleOrNull() ?: return null
-    val evidence = row.stringOrNull("evidence")?.let { Json.decodeFromString<List<MigrationActivationReceipt>>(it) }
-    val timers = row.stringOrNull("timer_evidence")?.let { Json.decodeFromString<List<TimerActivationReceipt>>(it) }
-    val activation = SerialSagaActivation(plan, row.string("receipt"), row.string("source_receipt"),
-        row.string("digest"), evidence.orEmpty(), timers.orEmpty())
+    return row.checkedActivation(plan)
+}
+
+private fun Row.checkedActivation(plan: SerialSagaMigrationPlan): SerialSagaActivation {
+    val evidence = stringOrNull("evidence")?.let { Json.decodeFromString<List<MigrationActivationReceipt>>(it) }
+    val timers = stringOrNull("timer_evidence")?.let { Json.decodeFromString<List<TimerActivationReceipt>>(it) }
+    val activation = SerialSagaActivation(plan, string("receipt"), string("source_receipt"),
+        string("digest"), evidence.orEmpty(), timers.orEmpty())
     check(activation.matchesPlan()) { "Incomplete or inconsistent Serial Saga activation evidence" }
     return activation
+}
+
+internal fun Row.requireActiveRoster(scope: SagaStartScope) {
+    if (string("phase") != "ACTIVE") return
+    try {
+        val plan = Json.decodeFromString<SerialSagaMigrationPlan>(string("plan"))
+        check(plan.scope == scope && plan.target.epoch == long("writer_epoch"))
+        checkedActivation(plan)
+    } catch (_: IllegalArgumentException) {
+        throw SerialSagaWriterFenced()
+    } catch (_: IllegalStateException) {
+        throw SerialSagaWriterFenced()
+    }
 }
 
 // Correlated with the scoped start row b, never with a caller-supplied table name.

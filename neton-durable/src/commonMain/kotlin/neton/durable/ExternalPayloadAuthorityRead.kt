@@ -116,7 +116,7 @@ class ExternalPayloadAuthorityRead(
             // A missing authority is not a missing slot. Keep both in one snapshot and retain the
             // reference's creating transaction across this bounded GET to detect detach/re-attach.
             val rows = fetchAll("""
-                SELECT audit.*,a.manifest_digest AS activated_digest,
+                SELECT audit.*,a.manifest_digest AS owner_manifest_digest,
                     p.xmin::text AS binding_generation,b.xmin::text AS batch_generation,
                     p.object_key::text AS key,p.digest,p.size_bytes,b.receipt_id::text AS receipt,
                     to_jsonb(p)->>'target_owner' AS target_owner,r.xmin::text AS reference_generation,
@@ -139,7 +139,7 @@ class ExternalPayloadAuthorityRead(
                 LEFT JOIN nd_payload o ON (o.tenant,o.object_key)=(p.tenant,p.object_key)
                 LEFT JOIN nd_payload_ref r ON (r.tenant,r.object_key)=(p.tenant,p.object_key)
                     AND r.owner=COALESCE(to_jsonb(p)->>'target_owner','neton-migration:'||b.receipt_id::text)
-                $activatedOwnerRows
+                $verifiedOwnerRows
                 WHERE cut.activation_group IS NOT DISTINCT FROM NULLIF(:activation_group,'')
                   AND c.resource_id=:resource AND c.migration_id=:migration AND c.phase='ACTIVATED'
                   AND c.plan_digest=:plan AND a.receipt_id=CAST(:receipt AS uuid)

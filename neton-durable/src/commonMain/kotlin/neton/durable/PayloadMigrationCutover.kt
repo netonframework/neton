@@ -61,7 +61,8 @@ class PayloadMigrationCutover(
 
     /** First activation needs all three facts; replay returns the same committed target receipt. */
     suspend fun activate(authority: MigrationAuthority, admit: suspend DbContext.() -> Unit): MigrationActivationReceipt {
-        return activate(authority, profileDigest(), admit)
+        check(!sourceDb.inTransaction() && !targetDb.inTransaction())
+        return target.activatePayload(authority, member, profileDigest(), ::managedRetirement, admit = admit)
     }
 
     /**
@@ -70,9 +71,7 @@ class PayloadMigrationCutover(
      */
     suspend fun activateOwned(authority: MigrationAuthority, targetTenant: String,
         install: suspend DbContext.(List<MigrationOwnedPayload>) -> Unit): MigrationActivationReceipt =
-        activate(authority, ownerProfileDigest(targetTenant)) {
-            publishVerifiedOwners(authority, targetTenant, false, install)
-        }
+        activateOwners(authority, targetTenant, ownerProfileDigest(targetTenant), false, null, install, ::managedRetirement)
 
     /**
      * Before the first activation, revalidate every copied source object and owner against the
@@ -102,7 +101,7 @@ class PayloadMigrationCutover(
         install: suspend DbContext.(List<MigrationOwnedPayload>) -> Unit): MigrationActivationReceipt {
         check(!sourceDb.inTransaction() && !targetDb.inTransaction())
         val closedDrain = PayloadIoDrain(sourceDb, sourceTenant, closedExternal = true)
-        return target.activatePayload(authority, member, closedExternalOwnerProfileDigest(targetTenant), { plan ->
+        return activateOwners(authority, targetTenant, closedExternalOwnerProfileDigest(targetTenant), true, barrier, install) { plan ->
             withTimeoutOrNull(10_000) {
                 val inventory = target.closedExternalSources(authority, plan, sourceTenant, targetTenant, member.manifestDigest)
                 val retirement = source.retirement(plan) ?: return@withTimeoutOrNull null
@@ -110,13 +109,24 @@ class PayloadMigrationCutover(
                 if (!closedDrain.matchesFrozenExternal(retirement, inventory)) return@withTimeoutOrNull null
                 retirement.takeIf { verifyExternalWriteIsolation(member, sourceTenant) }
             }
-        }, barrier) {
-            publishVerifiedOwners(authority, targetTenant, true, install)
+        }
+    }
+
+    private suspend fun activateOwners(authority: MigrationAuthority, tenant: String, profile: String, external: Boolean,
+        barrier: MigrationActivationBarrier?, install: suspend DbContext.(List<MigrationOwnedPayload>) -> Unit,
+        retirement: suspend (MigrationCutoverPlan) -> MigrationRetirementReceipt?): MigrationActivationReceipt {
+        check(!sourceDb.inTransaction() && !targetDb.inTransaction())
+        // Only first publication verifies live ownership. A replay may follow a legitimate detach.
+        var published: List<String>? = null
+        return target.activatePayload(authority, member, profile, retirement, barrier, checkInstalled = {
+            if (ownerSnapshot(tenant, published = true) != published) throw MigrationBatchConflict()
+        }) {
+            published = publishVerifiedOwners(authority, tenant, external, install)
         }
     }
 
     private suspend fun DbContext.publishVerifiedOwners(authority: MigrationAuthority, tenant: String, external: Boolean,
-        install: suspend DbContext.(List<MigrationOwnedPayload>) -> Unit) {
+        install: suspend DbContext.(List<MigrationOwnedPayload>) -> Unit): List<String> {
         var locked = emptyList<String>()
         val installAndLock: suspend DbContext.(List<MigrationOwnedPayload>) -> Unit = { owners ->
             // Keep application owner -> payload lock order. MigrationBatches rechecks its
@@ -132,8 +142,10 @@ class PayloadMigrationCutover(
                 tenant, member.manifestDigest, installAndLock)
         }
         // Promotion, owner insertion and pin removal can themselves fire deferred writes.
+        requireDurableCommit()
         execute("SET CONSTRAINTS ALL IMMEDIATE")
         if (ownerSnapshot(tenant, published = true) != locked) throw MigrationBatchConflict()
+        return locked
     }
 
     private suspend fun DbContext.ownerSnapshot(tenant: String, published: Boolean): List<String> {
@@ -157,15 +169,10 @@ class PayloadMigrationCutover(
         return rows.map { it.string("binding") }
     }
 
-    private suspend fun activate(authority: MigrationAuthority, profile: String,
-        admit: suspend DbContext.() -> Unit): MigrationActivationReceipt {
-        check(!sourceDb.inTransaction() && !targetDb.inTransaction())
-        return target.activatePayload(authority, member, profile, { plan ->
-            withTimeoutOrNull(10_000) {
-                val retirement = source.retirement(plan) ?: return@withTimeoutOrNull null
-                if (!drain.seal(retirement)) return@withTimeoutOrNull null
-                retirement.takeIf { verifyExternalWriteIsolation(member, sourceTenant) }
-            }
-        }, admit = admit)
-    }
+    private suspend fun managedRetirement(plan: MigrationCutoverPlan): MigrationRetirementReceipt? =
+        withTimeoutOrNull(10_000) {
+            val retirement = source.retirement(plan) ?: return@withTimeoutOrNull null
+            if (!drain.seal(retirement)) return@withTimeoutOrNull null
+            retirement.takeIf { verifyExternalWriteIsolation(member, sourceTenant) }
+        }
 }

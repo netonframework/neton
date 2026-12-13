@@ -205,21 +205,20 @@ class InboxMigration(private val db: DbContext, private val resource: String, pr
 
     suspend fun verify(authority: MigrationAuthority, plan: InboxMigrationPlan, version: Long): Boolean {
         val digest = plan.cutover.sourceSnapshotDigest
-        var originalCutover: String? = null
+        var locked = false
         return batches.recordVerifiedChecked(authority, version, digest, lockMillis = 2_000) {
             currentCoroutineContext().ensureActive()
             validatePlan(plan, standby = true)
             requireAuthority(authority, plan)
-            if (originalCutover == null) {
+            if (!locked) {
                 inboxLock(plan.move.scope, exclusive = true)
+                locked = true
             }
-            val cutover = fetchAll("""
-                SELECT to_jsonb(p)::text AS binding FROM nd_migration_cutover p
+            if (fetchAll("""
+                SELECT 1 FROM nd_migration_cutover
                 WHERE resource_id=:resource AND migration_id=:migration AND NOT outbox_managed
-            """.trimIndent(), mapOf("resource" to resource, "migration" to authority.migration))
-                .singleOrNull()?.string("binding") ?: throw MigrationBatchConflict()
-            if (originalCutover != null && originalCutover != cutover) throw MigrationBatchConflict()
-            originalCutover = cutover
+            """.trimIndent(), mapOf("resource" to resource, "migration" to authority.migration)).size != 1)
+                throw MigrationBatchConflict()
             if (standbyManifest(plan) != digest) throw MigrationBatchConflict()
         }
     }

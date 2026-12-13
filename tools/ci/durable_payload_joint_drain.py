@@ -556,6 +556,12 @@ def run_owned(binary):
             expect(target_sql("SELECT count(*) FROM fixture_installed_payload_owner;"), "0")
             expect(target_sql("SELECT count(*) FROM nd_migration_activation;"), "0")
 
+        target_sql("UPDATE nd_payload SET retain_until=retain_until+interval '1 second' WHERE object_key=:'key';",
+                   key=target_key)
+        expect(call("external-payload/copy", f"owned-copy|owner-a|{copy}"), (409, b"REFUSED"))
+        target_sql("UPDATE nd_payload SET retain_until=retain_until-interval '1 second' WHERE object_key=:'key';",
+                   key=target_key)
+        expect(json.loads(ok("external-payload/copy", f"owned-copy|owner-a|{copy}")), copied)
         expect(lookup(), (503, b"UNKNOWN"))
         expect(lookup("owner-a"), (503, b"UNKNOWN"))
         for name in (pin, "owner-a", "owner-b"):
@@ -616,21 +622,39 @@ def run_owned(binary):
             expect(target_exists(target_key), True)
         target_sql("DROP TRIGGER fixture_drift_on_publish ON nd_payload_ref; "
                    "DROP FUNCTION fixture_drift_on_publish(); DROP SEQUENCE fixture_publication_fault;")
+        target_sql("""
+            CREATE SEQUENCE fixture_receipt_fault;
+            CREATE FUNCTION drift_on_receipt() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                UPDATE nd_payload SET retain_until=retain_until+interval '1 second'
+                    WHERE migration_bound_owner='owner-a' AND NOT migration_owner_pending;
+                IF FOUND THEN PERFORM nextval('fixture_receipt_fault'); END IF;
+                RETURN NULL;
+            END $$;
+            CREATE TRIGGER drift_on_receipt AFTER INSERT ON nd_migration_activation
+                FOR EACH ROW EXECUTE FUNCTION drift_on_receipt();
+        """)
+        expect(call(endpoint("activate"), wire), (409, b"REFUSED"))
+        expect(target_sql("SELECT is_called FROM fixture_receipt_fault;"), "t")
+        expect(witness(), "4|t")
+        pending()
+        expect(target_exists(target_key), True)
+        target_sql("DROP TRIGGER drift_on_receipt ON nd_migration_activation;")
         kill(proc)
         proc, port = service()
         pending()
         expect(json.loads(ok("external-payload/copy", f"owned-copy|owner-a|{copy}")), copied)
         expect(ok(endpoint("profile"), wire), manifest)
-        expect(decisions, [False, True, True, True])
+        expect(decisions, [False, True, True, True, True])
 
         with unread_post(port, "/" + endpoint("activate"), wire, token):
             committed = wait_for(lambda: target_sql("SELECT receipt_id FROM nd_migration_activation;"),
                                  bool, "owned activation committed before HTTP response is discarded")
             expect(target_state(), "LIVE|SETTLED|f|owner-a|owner-a")
             expect(target_sql("SELECT owner,object_key FROM fixture_installed_payload_owner;"), f"owner-a|{target_key}")
-            expect(witness(), "4|t")
+            expect(witness(), "5|t")
             kill(proc)
-        expect(decisions, [False, True, True, True, True])
+        expect(decisions, [False, True, True, True, True, True])
 
         verify_original = verify_store
         verify_store = None
@@ -647,8 +671,8 @@ def run_owned(binary):
         expect(call(endpoint("activate"), "owned|controller|" + placeholder), (409, b"REFUSED"))
         expect(ok(endpoint("activate"), wire), committed)
         expect(ok(endpoint("activate-rollback"), wire), committed)  # would fail if install ran again
-        expect(witness(), "4|t")
-        expect(decisions, [False, True, True, True, True])
+        expect(witness(), "5|t")
+        expect(decisions, [False, True, True, True, True, True])
         print("DC-47/DC-51 owner publication PASS: deferred retention and pin drift roll back; original plan recovers")
         receipt = json.loads(ok(endpoint("activation"), wire))
         expect(receipt["receiptId"], committed)

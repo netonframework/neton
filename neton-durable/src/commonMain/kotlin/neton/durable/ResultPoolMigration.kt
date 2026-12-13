@@ -251,11 +251,15 @@ class ResultPoolMigration private constructor(
     private suspend fun verifyWithGroup(authority: MigrationAuthority, plan: ResultPoolMigrationPlan, version: Long,
         activationGroup: String?): Boolean {
         requireAuthority(authority, plan)
-        maintenance {
+        var locked = false
+        return batches.recordVerifiedChecked(authority, version, plan.cutover.sourceSnapshotDigest, lockMillis = 2_000) {
             validate(plan, standby = true)
+            if (!locked) {
+                lockRoster(plan.snapshot.offer.move)
+                locked = true
+            }
             ready(plan, version, activationGroup)
         }
-        return batches.recordVerified(authority, version, plan.cutover.sourceSnapshotDigest)
     }
 
     suspend fun reservation(plan: ResultPoolMigrationPlan): ResultPoolMigrationPlan? = reservationWithGroup(plan, null)

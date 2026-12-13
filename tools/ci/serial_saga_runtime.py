@@ -156,6 +156,8 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             target_endpoint["resource"] = "saga-target"
         dependency_reads = []
         change_group_once = False
+        recheck_fault = None
+        recheck_reads = 0
         control_reads = Counter()
         stale_retirement = threading.Event()
         hold_retirement, retirement_ready, release_retirement = (threading.Event() for _ in range(3))
@@ -182,7 +184,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                     pass
 
                 def do_POST(self):
-                    nonlocal change_group_once
+                    nonlocal change_group_once, recheck_reads
                     expect(self.headers["Authorization"], "Bearer " + operator)
                     control_reads[self.path] += 1
                     wire = self.rfile.read(int(self.headers["Content-Length"]))
@@ -190,6 +192,17 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                         candidate = json.loads(wire)
                         member, lookup, _ = next(item for item in members if item[0] == candidate)
                         status, reply = lookup(wire)
+                        if recheck_fault and candidate == members[0][0]:
+                            expect(status, 200)
+                            recheck_reads += 1
+                            if recheck_reads == 2:
+                                if recheck_fault == "missing":
+                                    status, reply = 404, b"UNKNOWN"
+                                else:
+                                    # Same member, manifest and group, but not the original activation.
+                                    changed = json.loads(reply)
+                                    changed["receiptId"] = str(uuid.uuid4())
+                                    reply = json.dumps(changed).encode()
                         if change_group_once and candidate == members[-1][0] and status == 200:
                             evidence = json.loads(reply)
                             expect(evidence["activationGroup"], dependency_group)
@@ -2071,6 +2084,30 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                         expect(coordinator(snapshot), saved)
                         coordinator("DROP TRIGGER alter_evidence ON ns_serial_saga_intent; DROP FUNCTION alter_evidence();")
                     print("DC-49 drain evidence PASS: no RECORDED on dropped, replaced or misattributed result")
+                    binding = "SELECT to_jsonb(c) FROM ns_serial_saga_cutover c;"
+                    pinned = coordinator(binding)
+                    coordinator("CREATE SEQUENCE drain_fence_seen;")
+                    for count, damage in enumerate((
+                        "UPDATE ns_serial_saga_cutover SET drain_deadline=drain_deadline-interval '1 second'",
+                        "UPDATE ns_serial_saga_cutover SET drain_deadline=clock_timestamp()+interval '1 hour'",
+                        """UPDATE ns_serial_saga_cutover SET plan=jsonb_set(plan::jsonb,'{migrationId}',
+                           '"replaced"'::jsonb)::text""",
+                        "UPDATE ns_serial_saga_scope_capacity SET pool=NULL",
+                    ), 1):
+                        coordinator(f"""
+                            CREATE FUNCTION alter_drain_fence() RETURNS trigger LANGUAGE plpgsql AS $$
+                            BEGIN {damage}; IF FOUND THEN PERFORM nextval('drain_fence_seen'); END IF; RETURN NULL; END $$;
+                            CREATE CONSTRAINT TRIGGER alter_drain_fence AFTER UPDATE ON ns_serial_saga_intent
+                                DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.drain_result_json IS NOT NULL)
+                                EXECUTE FUNCTION alter_drain_fence();
+                        """)
+                        expect(call("result", capture_wire), (503, b"RETRY_AUTHORITY"))
+                        expect(coordinator("SELECT last_value,is_called FROM drain_fence_seen;"), f"{count}|t")
+                        expect(coordinator(binding), pinned)
+                        expect(coordinator("SELECT pool FROM ns_serial_saga_scope_capacity;"), "serial-fixture")
+                        expect(coordinator(snapshot), saved)
+                        coordinator("DROP TRIGGER alter_drain_fence ON ns_serial_saga_intent; DROP FUNCTION alter_drain_fence();")
+                    print("DC-41/DC-49 PASS: late evidence cannot replace the plan, move the drain deadline or detach the pool")
                 coordinator("""
                     CREATE TABLE fixture_serial_drain_commit (id int PRIMARY KEY);
                     INSERT INTO fixture_serial_drain_commit VALUES(1);
@@ -2251,6 +2288,22 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                         expect(request(target_port, "/serial/management-audit", audit_key, operator), (503, b"UNKNOWN"))
                         expect(call("management-audit", audit_key, operator), (503, b"UNKNOWN"))
                         print("DC-40/41/47 mixed activation: deferred business change rolls back all evidence before restart")
+                for fault in ("missing", "replaced"):
+                    recheck_fault, recheck_reads = fault, 0
+                    try:
+                        expect(request(target_port, activate, plan, operator), (409, b"FENCED"))
+                        expect(recheck_reads, 2)
+                    finally:
+                        recheck_fault = None
+                    expect(target("""
+                        SELECT phase,receipt_id IS NULL,dependency_evidence IS NULL,
+                               (SELECT count(*) FROM ns_saga_start),(SELECT count(*) FROM nd_management_audit)
+                        FROM ns_serial_saga_cutover;
+                    """), "STANDBY|t|t|0|0")
+                    expect(target(pending), "")
+                    expect(request(target_port, "/serial/result", json.dumps(evidence["capture"]), token),
+                           (503, b"RETRY_AUTHORITY"))
+                print("DC-41/DC-47 PASS: unavailable or replaced member on final read keeps coordinator closed")
             if business_start:
                 expect(call("enqueue", start_wire), (409, b"FENCED"))
                 target("""CREATE FUNCTION skip_effect() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -2341,6 +2394,22 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 if dependency_group:
                     expect([receipt["activationGroup"] for receipt in saved], [dependency_group] * len(members))
                     print("DC-39/DC-41 shared Saga dependency group PASS: coordinator opens last under the original group and audits each receipt")
+                expect(call("move-activation", plan, operator), (status, receipt))
+                # Local runtime admission must validate the same roster as the control read.
+                before_damage = traffic.copy()
+                captured = "SELECT to_jsonb(i) FROM ns_serial_saga_intent i WHERE operation='capture';"
+                before_capture = target(captured)
+                target("UPDATE ns_serial_saga_cutover SET dependency_evidence=NULL;")
+                try:
+                    expect(call("start-status", "original"), (409, b"FENCED"))
+                    expect(call("tick"), (409, b"FENCED"))
+                    expect(call("result", json.dumps(evidence["capture"])), (503, b"RETRY_AUTHORITY"))
+                    expect(call("management-audit", audit_key, operator), (503, b"UNKNOWN"))
+                    expect(target(captured), before_capture)
+                    expect(target(pending), source_pending)
+                    expect(traffic, before_damage)
+                finally:
+                    target("UPDATE ns_serial_saga_cutover SET dependency_evidence=:'saved'::jsonb;", saved=json.dumps(saved))
                 expect(call("move-activation", plan, operator), (status, receipt))
                 if timer_dependency:
                     saved_timers = json.loads(target("SELECT timer_dependency_evidence FROM ns_serial_saga_cutover;"))
@@ -2766,6 +2835,31 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                     expect(call("move-next", json.dumps(changed), operator), fenced)
                 expect(call("move-activation", plan, operator), (200, body))
                 expect(request(third_port, "/serial/move-reserve", wire, operator), (200, b"RESERVED"))
+                # V022 allows the initial predecessor write. A trigger can still
+                # substitute its receipt on that write, or change the plan at exit.
+                target("CREATE SEQUENCE next_drift_seen;")
+                for n, (timing, mutation) in enumerate((
+                    ("BEFORE", """NEW.predecessor_activation := jsonb_set(NEW.predecessor_activation::jsonb,
+                                  '{receiptId}',to_jsonb(OLD.source_receipt_id::text))::text"""),
+                    ("AFTER", "UPDATE ns_serial_saga_cutover SET plan=OLD.plan"),
+                ), 1):
+                    constraint = "CONSTRAINT" if timing == "AFTER" else ""
+                    deferred = "DEFERRABLE INITIALLY DEFERRED" if timing == "AFTER" else ""
+                    target(f"""
+                        CREATE FUNCTION drift_next() RETURNS trigger LANGUAGE plpgsql AS $$
+                        BEGIN {mutation}; PERFORM nextval('next_drift_seen'); RETURN NEW; END $$;
+                        CREATE {constraint} TRIGGER drift_next {timing} UPDATE ON ns_serial_saga_cutover
+                            {deferred} FOR EACH ROW WHEN (OLD.phase='ACTIVE' AND NEW.phase='SOURCE')
+                            EXECUTE FUNCTION drift_next();
+                    """)
+                    expect(call("move-next", prepared, operator), fenced)
+                    expect(target("SELECT last_value,is_called FROM next_drift_seen;"), f"{n}|t")
+                    expect(target("SELECT phase,predecessor_activation IS NULL FROM ns_serial_saga_cutover;"), "ACTIVE|t")
+                    expect(call("move-activation", plan, operator), (200, body))
+                    expect(target(pending), original)
+                    expect(third("SELECT phase FROM ns_serial_saga_cutover;"), "STANDBY")
+                    target("DROP TRIGGER drift_next ON ns_serial_saga_cutover; DROP FUNCTION drift_next();")
+                print("DC-40/DC-47 PASS: original activation survives predecessor and deferred successor substitution")
                 with unread_post(port, "/serial/move-next", prepared, operator):
                     wait_for(lambda: target("SELECT phase FROM ns_serial_saga_cutover;"),
                              lambda phase: phase == "SOURCE", "successor plan commit")

@@ -597,7 +597,34 @@ def run(binary, *, mixed=False, successor=False, regroup=False, regroup_continua
             refused = (409, b"REFUSED")
             expect(pool("copy", dict(bindings, group=wrong_group)), refused)
             expect(target("SELECT count(*) FROM nd_inbox_cutover;"), "0")
+            target("""
+                CREATE SEQUENCE verification_fault;
+                CREATE FUNCTION damage_verification() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    ALTER TRIGGER nd_guard_async_result_pool_charge ON nd_async_result_pool_charge
+                        RENAME TO changed_charge_contract;
+                    PERFORM nextval('verification_fault');
+                    RETURN NULL;
+                END $$;
+                CREATE CONSTRAINT TRIGGER damage_verification AFTER UPDATE OF verified_version ON nd_migration_control
+                    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.verified_version IS NOT NULL)
+                    EXECUTE FUNCTION damage_verification();
+            """)
+            expect(pool("copy", bindings), refused)
+            expect(target("SELECT is_called FROM verification_fault;"), "t")
+            expect(target("SELECT count(*) FROM pg_trigger WHERE tgrelid='nd_async_result_pool_charge'::regclass "
+                          "AND tgname='nd_guard_async_result_pool_charge';"), "1")
+            expect(target(trace_sql), original_traces)
+            expect(target("SELECT phase,manifest_version,verified_version IS NULL,verified_digest IS NULL "
+                          "FROM nd_migration_control;"), f"FROZEN|{version}|t|t")
+            expect(source("SELECT count(*) FROM nd_migration_retirement;"), "0")
+            expect(pool("retire", bindings), refused)
+            checkpoint = "SELECT batch_id,receipt_id FROM nd_migration_batch ORDER BY batch_id;"
+            copied = target(checkpoint)
+            expect(len(copied.splitlines()), version)
+            target("DROP TRIGGER damage_verification ON nd_migration_control;")
             expect(int(checked(pool("copy", bindings), "copy and verify grouped pool")), version)
+            expect(target(checkpoint), copied)
             expect(int(checked(pool("copy", bindings), "recover original grouped copy")), version)
             expect(pool("retire", dict(bindings, group=wrong_group)), refused)
             expect(source("SELECT count(*) FROM nd_migration_retirement;"), "0")

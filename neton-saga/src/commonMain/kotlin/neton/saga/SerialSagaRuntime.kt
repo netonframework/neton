@@ -236,7 +236,7 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
             recordLocalResult(ref, result)
         } catch (failure: Exception) {
             currentCoroutineContext().ensureActive()
-            if (!failure.isPostgresLockUnavailable()) throw failure
+            if (failure !is DrainAuthorityChanged && !failure.isPostgresLockUnavailable()) throw failure
             SagaResultDisposition.RETRY_AUTHORITY
         }
     }
@@ -280,11 +280,24 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
         }
     }
 
+    private class DrainAuthorityChanged : RuntimeException()
+
     private suspend fun DbContext.settleDrainResult(ref: SagaInvocationRef, result: SagaStepResult): SagaResultDisposition {
+        // The shared gate excludes maintenance, not the evidence write's own triggers.
+        // Bind the exact plan, predecessor and expired deadline without upgrading the lock.
+        suspend fun fence() = fetchAll("""
+            SELECT to_jsonb(c)::text AS binding FROM ns_serial_saga_cutover c
+            WHERE $SERIAL_SCOPE AND phase='DRAINING' AND writer_epoch=:epoch AND drain_deadline<=clock_timestamp()
+        """.trimIndent(), scopeArgs + ("epoch" to writerEpoch)).singleOrNull()?.string("binding")
+        val original = fence() ?: return SagaResultDisposition.RETRY_AUTHORITY
         val saga = lock(ref.sagaId, skipLocked = true) ?: return SagaResultDisposition.RETRY_AUTHORITY
         val invocation = findInvocation(saga, ref.invocationId) ?: return SagaResultDisposition.NOT_MATCHED
         if (invocation.intent.ref != ref) return SagaResultDisposition.NOT_MATCHED
-        return recordDrainResult(saga, invocation, result)
+        val decision = recordDrainResult(saga, invocation, result)
+        if (decision == SagaResultDisposition.RECORDED &&
+            (fence() != original || serialSagaResultAdmission(scope, writerEpoch, writeDb) != SerialSagaResultAdmission.EVIDENCE_ONLY))
+            throw DrainAuthorityChanged()
+        return decision
     }
 
     private suspend fun DbContext.recordDrainResult(saga: Checkpoint, row: Invocation, result: SagaStepResult): SagaResultDisposition {
