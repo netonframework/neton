@@ -8,7 +8,7 @@ import secrets
 import socket
 import time
 
-from durable_dc03 import database, expect, hold_table, request, start
+from durable_dc03 import _hold_fixture_lock, database, expect, hold_table, request, start
 
 
 def run(binary):
@@ -109,6 +109,34 @@ def run(binary):
         expect(call(port, "start-status", "lost"), (200, recovered))
         expect(counts(), "3|3|3")
         print("Saga start keys PASS: atomic start, concurrent replay, scope isolation, lost receipt and read failure")
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            retry = f"busy|1|{expiry}"
+            barrier = "LOCK TABLE ns_saga_start IN ACCESS EXCLUSIVE MODE; SELECT pg_backend_pid();"
+            with _hold_fixture_lock(sql, barrier, "Saga start lookup") as blocked:
+                known = pool.submit(call, port, "start-status", "lost")
+                missing = pool.submit(call, second, "start-status", "busy")
+                blocked(2)
+                for lookup in (known, missing):
+                    expect(lookup.result(timeout=4), (503, b"START_AUTHORITY_UNKNOWN"))
+                creating = pool.submit(call, second, "start", retry)
+                blocked(1)
+                expect(creating.result(timeout=6), (503, b"START_AUTHORITY_UNKNOWN"))
+            expect(call(port, "start-status", "lost"), (200, recovered))
+            expect(call(second, "start-status", "busy"), (404, b"NOT_FOUND"))
+            expect(counts(), "3|3|3")
+            with hold_table(sql, "saga_queue") as blocked:
+                writing = pool.submit(call, port, "start", retry)
+                blocked(1)
+                expect(writing.result(timeout=6), (503, b"RECOVERY_QUEUE_PAUSED:GATE_BUSY"))
+                expect(call(second, "start-status", "busy"), (404, b"NOT_FOUND"))
+        expect(counts(), "3|3|3")
+        status, resumed = call(second, "start", retry)
+        expect(status, 200)
+        expect(call(port, "start", retry), (200, resumed))
+        expect(call(port, "start-status", "busy"), (200, resumed))
+        expect(counts(), "4|4|4")
+        print("DC-29/DC-42 Saga start PASS: bounded reads return unknown; locked intent rolls back; original key retries once")
 
 
 if __name__ == "__main__":

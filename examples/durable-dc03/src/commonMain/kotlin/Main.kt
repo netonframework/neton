@@ -752,6 +752,10 @@ fun main(args: Array<String>) {
                         } catch (_: IllegalArgumentException) {
                             ctx.response.status = HttpStatus.BAD_REQUEST
                             ctx.response.text("INVALID")
+                        } catch (failure: Exception) {
+                            if (failure is CancellationException || !failure.isPostgresLockUnavailable()) throw failure
+                            ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                            ctx.response.text("START_AUTHORITY_UNKNOWN")
                         }
                     }
                     if (role == "coordinator") for (operation in listOf("cancel", "cancel-status", "reconcile")) post("/saga/$operation") { ctx ->

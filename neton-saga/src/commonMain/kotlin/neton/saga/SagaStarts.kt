@@ -29,6 +29,7 @@ class SagaStarts(private val db: DbContext, private val scope: SagaStartScope) {
         require(version > 0 && digest.length == 64 && digest.all { it in '0'..'9' || it in 'a'..'f' })
         val params = args(flow, key)
         return db.transaction {
+            limitSerialSagaWaits(lockMillis = 3_000, statementMillis = 8_000)
             val inserted = fetchAll("""
                 INSERT INTO ns_saga_start(namespace,tenant,caller_scope,flow_name,start_key,flow_version,input_digest)
                 VALUES (:ns,:tenant,:caller,:flow,:key,:version,:digest)
@@ -47,7 +48,11 @@ class SagaStarts(private val db: DbContext, private val scope: SagaStartScope) {
     /** An empty authoritative read is different from a storage error. Errors propagate. */
     suspend fun findStart(flow: String, key: String): SagaStartReceipt? {
         check(!db.inTransaction()) { "Start lookup must not observe uncommitted writes" }
-        return read(args(flow, key))?.let(::receipt)
+        val params = args(flow, key)
+        return db.transaction {
+            limitSerialSagaWaits(lockMillis = 1_000, statementMillis = 3_000)
+            read(params)?.let(::receipt)
+        }
     }
 
     /** Export the original binding under the caller's checkpoint lock, not a newly generated ID. */
