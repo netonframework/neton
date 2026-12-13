@@ -588,7 +588,7 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
         }
         val bound = schema.boolean("bound")
         val invalidFailure = if (schema.boolean("invalid_failure")) "INVALID_ENVELOPE" else null
-        val scan = ClaimScan()
+        val scan = DispatchScan()
         var idle = 50L
         while (true) {
             try {
@@ -651,19 +651,38 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
         (SELECT to_jsonb(i) FROM nd_async_inbox i WHERE i.receipt_id=o.receipt_id
             ${if (lock) "FOR SHARE" else ""}))::text,'UTF8')),'hex')"""
 
-    private suspend fun DbContext.sweepExhausted(): List<Row> {
+    private suspend fun DbContext.sweepExhausted(scan: DispatchScan): List<Row> {
         // Keep the locked projection independent of UPDATE triggers. A false confirmation
         // would release a pooled reservation without evidence from the sender.
         // The canonical Inbox decision must survive quarantine for later evidence reconciliation.
-        val selected = fetchAll("""
-            WITH exhausted AS MATERIALIZED (
-                SELECT receipt_id,${sweepFingerprint(false)} AS fingerprint,
+        val isolated = scan.isolateSweep
+        val cursor = scan.sweepAfter
+        // If the transaction aborts before commit, retry in single-row mode. Never
+        // infer which row a failed batch changed, even for deferred trigger errors.
+        scan.isolateSweep = true
+        val selection = """
+                SELECT receipt_id,receipt_id::text AS id,next_attempt_at::text AS scheduled,
+                    ${sweepFingerprint(false)} AS fingerprint,
                     CASE WHEN send_until<=extract(epoch FROM statement_timestamp()) THEN 'DEADLINE_ELAPSED'
                          ELSE 'ATTEMPTS_EXHAUSTED' END AS failure
                 FROM nd_async_result_outbox o WHERE $inboxWhere
                   AND (state='PENDING' OR (state='LEASED' AND lease_until<=statement_timestamp()))
                   AND (attempts>=8 OR send_until<=extract(epoch FROM statement_timestamp()))
-                ORDER BY next_attempt_at,receipt_id LIMIT 32 FOR UPDATE SKIP LOCKED
+                  ${scanSuffix(cursor)}
+                ORDER BY next_attempt_at,receipt_id LIMIT ${if (isolated) 1 else 32} FOR UPDATE SKIP LOCKED
+        """.trimIndent()
+        if (isolated) {
+            val row = fetchAll(selection, scanParams(cursor)).singleOrNull() ?: return emptyList()
+            scan.sweepAfter = row.string("scheduled") to row.string("id")
+            check(execute("""
+                UPDATE nd_async_result_outbox SET state='NEEDS_ATTENTION',lease_token=NULL,
+                    lease_until=NULL,last_failure=:failure WHERE receipt_id=CAST(:receipt AS uuid)
+            """.trimIndent(), mapOf("failure" to row.string("failure"), "receipt" to row.string("id"))) == 1L)
+            return listOf(row)
+        }
+        val selected = fetchAll("""
+            WITH exhausted AS MATERIALIZED (
+                $selection
             ), changed AS (
                 UPDATE nd_async_result_outbox o SET state='NEEDS_ATTENTION',lease_token=NULL,
                     lease_until=NULL,last_failure=e.failure
@@ -701,12 +720,22 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
     }
 
     // A rolled-back claim must not monopolize the queue. This hint never grants a lease.
-    private class ClaimScan {
+    private class DispatchScan {
         var after: Pair<String, String>? = null
+        var isolateSweep = false
+        var sweepAfter: Pair<String, String>? = null
     }
 
+    private fun scanSuffix(after: Pair<String, String>?) = if (after == null) "" else """
+        AND (next_attempt_at,receipt_id) >
+            (CAST(CAST(:afterTime AS text) AS timestamptz),CAST(:afterId AS uuid))
+    """
+
+    private fun scanParams(after: Pair<String, String>?) = if (after == null) args else args +
+        mapOf("afterTime" to after.first, "afterId" to after.second)
+
     private suspend fun dispatch(transport: NetonHttpResultTransport, onAttention: () -> Unit, bound: Boolean,
-        invalidFailure: String?, scan: ClaimScan): Boolean {
+        invalidFailure: String?, scan: DispatchScan): Boolean {
         var swept = 0
         val binding = if (bound) ",i.result_operation_id::text AS bound_operation,i.result_send_until AS bound_deadline" else ""
         val reservation = if (bound) ",i.result_operation_id,i.result_send_until" else ""
@@ -746,7 +775,7 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
                 )
             """.trimIndent(), args).singleOrNull()?.boolean("acquired")
             if (admitted != true) return@dispatchTransaction null
-            val exhausted = sweepExhausted()
+            val exhausted = sweepExhausted(scan)
             swept = exhausted.size
             if (fetchAll("""
                 SELECT 1 FROM nd_async_result_outbox WHERE $inboxWhere AND state='LEASED'
@@ -756,12 +785,6 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
                 return@dispatchTransaction null
             }
             suspend fun selectDue(after: Pair<String, String>?): Row? {
-                val suffix = if (after == null) "" else """
-                    AND (next_attempt_at,receipt_id) >
-                        (CAST(CAST(:afterTime AS text) AS timestamptz),CAST(:afterId AS uuid))
-                """
-                val params = if (after == null) args else args +
-                    mapOf("afterTime" to after.first, "afterId" to after.second)
                 return fetchAll("""
                 WITH due AS MATERIALIZED (
                     SELECT receipt_id,wire,send_until,next_attempt_at,last_failure,attempts+1 AS attempt,gen_random_uuid() AS token,
@@ -770,7 +793,7 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
                       AND send_until>extract(epoch FROM clock_timestamp())
                       AND ((state='PENDING' AND next_attempt_at<=clock_timestamp())
                         OR (state='LEASED' AND lease_until<=clock_timestamp()))
-                      $suffix
+                      ${scanSuffix(after)}
                     ORDER BY next_attempt_at,receipt_id LIMIT 1 FOR UPDATE SKIP LOCKED
                 )
                 SELECT due.receipt_id::text AS id,due.token::text AS token,due.wire,due.attempt AS attempts,
@@ -779,7 +802,7 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
                     i.receiver_trace_id,i.receiver_parent_span_id,i.message_id,i.invocation_id,
                     i.digest,i.result,i.rejection,due.send_until,$decision AS decision_digest$binding
                 FROM due LEFT JOIN nd_async_inbox i USING (receipt_id)
-                """.trimIndent(), params).singleOrNull()
+                """.trimIndent(), scanParams(after)).singleOrNull()
             }
             val cursor = scan.after
             val candidate = selectDue(cursor) ?: if (cursor != null) selectDue(null) else null
@@ -810,6 +833,10 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
             }
         }
         scan.after = null
+        if (swept == 0 || scan.sweepAfter == null) {
+            scan.isolateSweep = false
+            scan.sweepAfter = null
+        }
         if (swept > 0) reportWorkerFailure(onAttention)
         if (row == null) return false
         val key = mapOf("receipt" to row.string("id"), "token" to row.string("token"))

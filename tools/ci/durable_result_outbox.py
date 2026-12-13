@@ -28,10 +28,15 @@ def worker_fairness(binary):
         run(binary, fairness=mode)
 
 
+def worker_sweep_fairness(binary):
+    for mode in ("suppress", "raise", "deferred"):
+        run(binary, fairness=mode, sweep_fairness=True)
+
+
 def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callback=False, cancel=False, gate_timeout=False,
         settle_wait=False, pending_reserve=False, send_cutoff=False, client_timeout=False, reserved_sink=False,
         compete=False, corrupt=None, proof_mode=False, mixed=False, preflight=False, inbox_stop=None, catch_full=False,
-        late_proof=None, inbox_fault=None, pooled_sweep=False, deferred=False, fairness=False):
+        late_proof=None, inbox_fault=None, pooled_sweep=False, deferred=False, fairness=False, sweep_fairness=False):
     assert not deferred or settle_wait in ("changed-claim", "changed-result")
     constraint = "CONSTRAINT" if deferred else ""
     timing = "DEFERRABLE INITIALLY DEFERRED" if deferred else ""
@@ -299,7 +304,7 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
             trigger = ("CONSTRAINT TRIGGER suppress_result_claim AFTER UPDATE ON nd_async_result_outbox "
                        "DEFERRABLE INITIALLY DEFERRED" if fairness == "deferred" else
                        "TRIGGER suppress_result_claim BEFORE UPDATE OF state ON nd_async_result_outbox")
-            ids = [f"00000000-0000-4000-8000-{n:012d}" for n in range(1, 4)]
+            ids = [f"00000000-0000-4000-8000-{n:012d}" for n in range(1, 5 if sweep_fairness else 4)]
             pushes = []
             for index, rid in enumerate(ids):
                 command, op = identity, operation
@@ -328,8 +333,9 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                     RETURNING receipt_id
                 )
                 INSERT INTO nd_async_result_outbox(receipt_id,namespace,tenant,source_id,target_id,
-                    wire,send_until,next_attempt_at)
-                SELECT rid,'dc03','local','orders','ledger',item::text,:'deadline',statement_timestamp()
+                    wire,send_until,next_attempt_at,attempts)
+                SELECT rid,'dc03','local','orders','ledger',item::text,:'deadline',statement_timestamp(),
+                       CASE WHEN rid < :'first_live'::uuid THEN 8 ELSE 0 END
                 FROM items JOIN terminals ON receipt_id=rid ORDER BY rid DESC;
                 CREATE SEQUENCE first_blocked;
                 CREATE SEQUENCE second_blocked;
@@ -346,14 +352,46 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                         RETURN NEW;
                     END IF;
                     IF TG_ARGV[2]='suppress' THEN RETURN NULL; END IF;
-                    RAISE EXCEPTION 'fixture claim aborted';
+                    RAISE EXCEPTION 'fixture RESULT transition aborted';
                 END $$;
                 CREATE :trigger
-                    FOR EACH ROW WHEN (NEW.state='LEASED')
+                    FOR EACH ROW WHEN (NEW.state=:'phase' AND NEW.receipt_id<=:'through'::uuid)
                     EXECUTE FUNCTION suppress_result_claim(:'first', :'second', :'mode');
             """, pushes=json.dumps(pushes), expiry=expiry, deadline=expiry + 600, first=ids[0], second=ids[1],
-                trigger=trigger, mode=fairness)
-            expect(receiver_sql("SELECT count(*),count(DISTINCT next_attempt_at) FROM nd_async_result_outbox;"), "3|1")
+                trigger=trigger, mode=fairness, phase="NEEDS_ATTENTION" if sweep_fairness else "LEASED",
+                first_live=ids[3] if sweep_fairness else ids[0], through=ids[1] if sweep_fairness else ids[2])
+            expect(receiver_sql("SELECT count(*),count(DISTINCT next_attempt_at) FROM nd_async_result_outbox;"),
+                   f"{len(ids)}|1")
+            if sweep_fairness:
+                states = """SELECT receipt_id,state,attempts,coalesce(last_failure,'-'),
+                                   lease_token IS NULL AND lease_until IS NULL
+                            FROM nd_async_result_outbox ORDER BY receipt_id;"""
+                pending = [f"{rid}|PENDING|8|-|t" for rid in ids[:3]]
+                quarantined = [f"{rid}|NEEDS_ATTENTION|8|ATTEMPTS_EXHAUSTED|t" for rid in ids[:3]]
+                confirmed = f"{ids[3]}|CONFIRMED|1|-|t"
+                expect(receiver_sql(states), "\n".join(pending + [f"{ids[3]}|PENDING|0|-|t"]))
+                worker, _ = boot()
+                # Observe both outcomes together; neither dispatch nor quarantine has to finish first.
+                partial = "\n".join(pending[:2] + [quarantined[2], confirmed])
+                wait_for(lambda: receiver_sql(states), lambda rows: rows == partial,
+                         f"healthy RESULT and third exhausted row progress despite {fairness} sweep faults")
+                wait_for(lambda: receiver_sql("SELECT a.is_called,b.is_called FROM first_blocked a CROSS JOIN second_blocked b;"),
+                         lambda seen: seen == "t|t", "both exhausted RESULT transitions intercepted")
+                expect(receiver_sql("SELECT count(*) FROM claim_log;"), "0")
+                expect(json.loads(next_wire()), pushes[3])
+                expect(len(wires), 1)
+                receiver_sql("DROP TRIGGER suppress_result_claim ON nd_async_result_outbox;")
+                final = "\n".join(quarantined + [confirmed])
+                wait_for(lambda: receiver_sql(states), lambda rows: rows == final,
+                         "same RESULT worker quarantined both remaining exhausted rows")
+                expect(worker.poll(), None)
+                expect(receiver_sql("SELECT count(*) FROM claim_log;"), "0")
+                expect(list(map(json.loads, wires)), [pushes[3]])
+                expect(sender_sql("SELECT receipt_id,state,result FROM nd_remote_result;"),
+                       f"{ids[3]}|SUCCEEDED|credited:7")
+                print(f"DC-05 RESULT sweep fairness PASS ({fairness}): three quarantines and one delivery")
+                return
+
             states = """SELECT receipt_id,state,attempts,lease_token IS NULL,lease_until IS NULL
                         FROM nd_async_result_outbox ORDER BY receipt_id;"""
             worker, _ = boot()
@@ -2028,6 +2066,7 @@ if __name__ == "__main__":
     binary = Path(sys.argv[1]).resolve(strict=True)
     run(binary)
     worker_fairness(binary)
+    worker_sweep_fairness(binary)
     run(binary, migrate=True)
     run(binary, exhaust=True)
     run(binary, exhaust=True, client_timeout=True)
