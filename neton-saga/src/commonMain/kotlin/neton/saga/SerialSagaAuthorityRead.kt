@@ -227,7 +227,9 @@ internal fun serialInputIntact(retention: Boolean): String {
     return """
         CASE WHEN s.state IN ('SUCCEEDED','COMPENSATED') THEN EXISTS (
             SELECT 1 FROM ns_serial_saga_retention r WHERE r.saga_id=s.saga_id AND
-            CASE WHEN r.archived_at IS NULL THEN $original ELSE
+            CASE WHEN NOT isfinite(r.terminal_at) THEN false
+                 WHEN r.archived_at IS NULL THEN $original
+                 WHEN NOT isfinite(r.archived_at) THEN false ELSE
                 s.input_json='null' AND (
                     SELECT count(*)>0 AND bool_and(j.payload_json='null' AND j.lease_until_ms IS NULL
                         AND j.deadline_ms<=floor(extract(epoch FROM r.archived_at)*1000)::bigint

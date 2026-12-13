@@ -67,6 +67,7 @@ class DurableTimers internal constructor(
         """.trimIndent(), args(slot)).single())
         if (owner(slot) != next) throw TimerTransactionPaused()
         rememberOwner(next)
+        rememberEmpty(next)
         return next
     }
 
@@ -90,7 +91,7 @@ class DurableTimers internal constructor(
             if (owner(expected.slot) != expected) return@ownerMutation null
             cancelTimer(expected)
             val next = advanceOwner(expected)
-            if (dueMs != null) insertTimer(next, dueMs)
+            if (dueMs != null) insertTimer(next, dueMs) else rememberEmpty(next)
             next
         }
     }
@@ -350,10 +351,25 @@ class DurableTimers internal constructor(
 
     private fun claimArgs(claim: TimerClaim) = identity(claim.owner) + mapOf("token" to claim.token, "version" to claim.version)
 
+    // Rotation and cancellation issue a new identity without scheduling it. A later JOIN
+    // can advance the owner again, but must never make this generation runnable.
+    private suspend fun DbContext.rememberEmpty(timer: TimerOwner) {
+        checkNotNull(currentCoroutineContext()[TimerTransaction]).evidence.generations[timer] = {
+            if (fetchAll("SELECT 1 FROM nd_timer WHERE $where", identity(timer)).isNotEmpty())
+                throw TimerTransactionPaused()
+        }
+    }
+
     private suspend fun DbContext.cancelTimer(old: TimerOwner) {
+        val evidence = checkNotNull(currentCoroutineContext()[TimerTransaction]).evidence
+        evidence.generations[old]?.invoke()
         val prior = fetchAll("""
-            SELECT due_ms,version FROM nd_timer WHERE $where AND state IN ('SCHEDULED','LEASED') FOR UPDATE
-        """.trimIndent(), identity(old)).singleOrNull() ?: return
+            SELECT state,due_ms,version FROM nd_timer WHERE $where FOR UPDATE
+        """.trimIndent(), identity(old)).singleOrNull() ?: return rememberEmpty(old)
+        val state = prior.string("state")
+        if (state == "FIRED" || state == "CANCELLED")
+            return verifyTimer(old, state, prior.long("version"), prior.long("due_ms"))
+        if (state != "SCHEDULED" && state != "LEASED") throw TimerTransactionPaused()
         if (execute("""
             UPDATE nd_timer SET state='CANCELLED',token=NULL,lease_until=NULL,version=version+1 WHERE $where
         """.trimIndent(), identity(old)) != 1L) throw TimerTransactionPaused()

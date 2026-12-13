@@ -75,6 +75,7 @@ class SerialSagaArchive internal constructor(private val db: DbContext, private 
                         encode(sha256(convert_to(i.payload_json,'UTF8')),'hex')),'{}'::jsonb)
                         FROM ns_serial_saga_intent i WHERE i.saga_id=r.saga_id)
                 FROM ns_serial_saga s WHERE s.saga_id=r.saga_id AND r.saga_id=CAST(:id AS uuid) AND r.archived_at IS NULL
+                  AND isfinite(r.terminal_at)
                   AND r.terminal_at+CAST(:millis AS bigint)*interval '1 millisecond'<=CAST(:stamp AS timestamptz)
                   AND NOT EXISTS (SELECT 1 FROM ns_serial_saga_intent i WHERE i.saga_id=r.saga_id AND (
                       i.deadline_ms>floor(extract(epoch FROM CAST(:stamp AS timestamptz))*1000)::bigint OR

@@ -75,6 +75,9 @@ def timer_integrity(binary, exhaust=None, *, deferred=False):
                 PERFORM nextval('fixture_timer_intercept');
                 IF TG_ARGV[0]='disk' THEN
                     INSERT INTO fixture_timer_log VALUES (NEW.slot);
+                ELSIF TG_ARGV[0]='phantom' THEN
+                    INSERT INTO nd_timer(scope,slot,incarnation,generation,due_ms,state)
+                    VALUES (NEW.scope,NEW.slot,NEW.incarnation,NEW.generation,0,'SCHEDULED');
                 ELSIF TG_TABLE_NAME='nd_timer_owner' AND TG_WHEN='AFTER' THEN
                     UPDATE nd_timer_owner SET generation=generation+1 WHERE scope=NEW.scope AND slot=NEW.slot;
                 ELSIF TG_TABLE_NAME='nd_timer_owner' THEN
@@ -105,7 +108,7 @@ def timer_integrity(binary, exhaust=None, *, deferred=False):
                     (SELECT jsonb_agg(t ORDER BY receipt_id) FROM nd_management_audit t));
             """)
 
-        def checked(op, body="", *, owner=False, insert=False, after=False):
+        def checked(op, body="", *, owner=False, insert=False, after=False, phantom=False):
             table = "nd_timer_owner" if owner else "nd_timer"
             event = "INSERT" if insert else "UPDATE"
             timing = "AFTER" if after or deferred else "BEFORE"
@@ -116,7 +119,7 @@ def timer_integrity(binary, exhaust=None, *, deferred=False):
                 CREATE {kind} fixture_corrupt_timer {timing} {event} ON {table} {delay}
                     FOR EACH ROW WHEN (pg_trigger_depth()=0)
                     EXECUTE FUNCTION fixture_timer_fault(:'fault');
-            """, fault="disk" if exhaust else "drift")
+            """, fault="disk" if exhaust else "phantom" if phantom else "drift")
             before = snapshot()
             if exhaust:
                 exhaust(sql, worker, op, lambda: call(op, body))
@@ -153,6 +156,16 @@ def timer_integrity(binary, exhaust=None, *, deferred=False):
         expect(sql("SELECT count(*) FROM nd_management_audit;"), "1")
         expect(sql("SELECT generation,state FROM nd_timer WHERE slot='cycle' ORDER BY generation;"),
                "1|FIRED\n2|CANCELLED")
+        if not exhaust:
+            fresh = checked("recreate", "empty", owner=True, after=True, phantom=True)
+            active = json.loads(call("schedule", fresh)[1])
+            cancel = dict(id="cancel-empty", owner=active, reason="retire")
+            receipt = checked("command", cancel, owner=True, after=True, phantom=True)
+            expect(receipt["decision"], "APPLIED")
+            expect(json.loads(call("lookup", cancel)[1]), receipt)
+            expect(json.loads(call("command", cancel)[1]), receipt)
+            expect(sql("SELECT count(*) FROM nd_management_audit;"), "2")
+            expect(sql("SELECT generation,state FROM nd_timer WHERE slot='empty';"), "1|CANCELLED")
         kind = "disk full" if exhaust else "deferred drift" if deferred else "write drift"
         print(f"DC-18/DC-32/DC-37 timer {kind} PASS: original owner, lease, effect and audit recover once")
 

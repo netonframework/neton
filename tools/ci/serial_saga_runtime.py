@@ -3329,6 +3329,18 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
         """
         original_digests = coordinator(digest_sql)
         if manual:
+            # All replay deadlines have elapsed. PostgreSQL -infinity plus any
+            # retention interval is still -infinity, not proof of elapsed time.
+            coordinator("UPDATE ns_serial_saga_retention SET terminal_at='-infinity';")
+            invalid_time = json.dumps(dict(archived, commandId="archive-nonfinite"))
+            code, invalid_receipt = call("archive", invalid_time, operator)
+            expect(code, 200)
+            expect(json.loads(invalid_receipt)["decision"], "CONFLICT")
+            expect(call("archive-status", invalid_time, operator), (200, invalid_receipt))
+            expect(coordinator(digest_sql), original_digests)
+            expect(coordinator("SELECT archived_at IS NULL FROM ns_serial_saga_retention;"), "t")
+            expect(coordinator("SELECT revision FROM ns_serial_saga;"), str(revision))
+            coordinator("UPDATE ns_serial_saga_retention SET terminal_at=clock_timestamp()-interval '2 minutes';")
             audit_count = coordinator("SELECT count(*) FROM nd_management_audit;")
             identity_sql = """
                 SELECT to_jsonb(b),to_jsonb(e),to_jsonb(c),to_jsonb(a)
@@ -3467,6 +3479,14 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                original_digests)
         expect(call("archive", archive_wire, operator), (200, archived_receipt))
         if manual:
+            for column, sentinel in (("terminal_at", "-infinity"), ("archived_at", "infinity")):
+                saved = coordinator(f"SELECT {column}::text FROM ns_serial_saga_retention;")
+                coordinator(f"UPDATE ns_serial_saga_retention SET {column}='{sentinel}';")
+                for route in ("archive-status", "archive"):
+                    expect(call(route, archive_wire, operator), (409, b"FENCED"))
+                coordinator(f"UPDATE ns_serial_saga_retention SET {column}=:'saved';", saved=saved)
+                expect(call("archive-status", archive_wire, operator), (200, archived_receipt))
+            print("DC-12/DC-39 PASS: archive retention and receipt replay require finite timestamps")
             expect(coordinator(identity_sql), original_identity)
             refund = evidence["refund"]
             late = json.dumps(dict(refund, result=dict(refund["result"], succeeded=False)))
