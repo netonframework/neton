@@ -128,6 +128,7 @@ class OutboxFanOut(private val db: DbContext, private val scope: OutboxScope, wr
                     ), members AS MATERIALIZED (
                         SELECT invocation, CASE WHEN value->>0='0' THEN invocation ELSE gen_random_uuid() END AS operation,
                             CASE WHEN value->>0='0' THEN CAST(:key AS text)
+                                 WHEN CAST(:size AS bigint)>2 THEN ${sizedMemberKey("invocation", "(value->>1)", "CAST(:size AS bigint)")}
                                  ELSE ${outboxFanOutMemberKey("invocation", "(value->>1)")}
                             END AS member_key,
                             value->>1 AS target, value->>2 AS destination, (value->>3)::integer AS subscription
@@ -165,13 +166,20 @@ class OutboxFanOut(private val db: DbContext, private val scope: OutboxScope, wr
                 "operation" to operationType, "schema" to schemaVersion, "retain" to retentionUntil,
                 "accept" to acceptUntil, "execute" to executeUntil) + if (prior == null)
                 mapOf("payload" to payload, "trace" to trace?.traceId, "parent" to trace?.spanId) else emptyMap()
+            val legacyKey = outboxFanOutMemberKey("o.fanout_invocation_id", "o.target_id")
+            val sizedKey = sizedMemberKey("o.fanout_invocation_id", "o.target_id", ordered.size.toString())
+            val memberKeys = when {
+                ordered.size == 2 -> legacyKey
+                prior == null -> sizedKey
+                else -> "$legacyKey,$sizedKey"
+            }
             suspend fun readMembers(): List<OutboxFanOutMember> {
                 val saved = fetchAll("""
                     SELECT o.target_id,o.operation_id::text AS operation,o.message_id::text AS message,
                       (t.value IS NOT NULL AND s.operation_id IS NOT NULL
                       AND (o.operation_id=o.fanout_invocation_id)=(t.value->>0='0')
-                      AND s.submission_key=CASE WHEN t.value->>0='0' THEN CAST(:key AS text)
-                          ELSE ${outboxFanOutMemberKey("o.fanout_invocation_id", "o.target_id")} END
+                      AND CASE WHEN t.value->>0='0' THEN s.submission_key=CAST(:key AS text)
+                          ELSE s.submission_key IN ($memberKeys) END
                       AND s.request_digest=$FANOUT_DIGEST AND s.retention_until=:retain
                       AND o.destination=t.value->>2 AND o.subscription_version=(t.value->>3)::integer
                       AND o.operation_type=:operation AND o.schema_version=:schema
@@ -206,26 +214,54 @@ internal const val MAX_OUTBOX_FANOUT_TARGETS = 16
 internal fun outboxFanOutMemberKey(invocationSql: String, targetSql: String) =
     "'fanout:v1:' || encode(sha256(convert_to($invocationSql::text || ':' || $targetSql,'UTF8')),'hex')"
 
-// Delivery state, receipts and attempts are per target. Retention can redact one body
-// at a time, but the remaining bodies and the original delivery context must agree.
-internal val OUTBOX_GROUP_BINDING = """
+private fun sizedMemberKey(invocation: String, target: String, size: String) =
+    "'fanout:v2:' || encode(sha256(convert_to($invocation::text || ':' || ($size)::text || ':' || $target,'UTF8')),'hex')"
+
+// Match Kotlin String.compareTo (UTF-16 code units), independent of database locale.
+// PostgreSQL compares supplementary code points after the entire BMP by default.
+private const val TARGET_ORDER = """
+    ARRAY(SELECT CASE WHEN ascii(ch) BETWEEN 57344 AND 65535 THEN ascii(ch)+1114112 ELSE ascii(ch) END
+          FROM regexp_split_to_table(member.target_id,'') AS chars(ch))
+"""
+
+// Reconstruct the compact JsonArray used at submission, not jsonb::text (which adds spaces).
+// A fully redacted group has no body to hash. V2 keys retain the cardinality independently.
+internal fun outboxGroups(predicate: String) = """
+    SELECT m.fanout_invocation_id,
+    (
     count(*) BETWEEN 2 AND $MAX_OUTBOX_FANOUT_TARGETS
-    AND count(*) FILTER (WHERE m.operation_id=m.fanout_invocation_id)=1
+    AND bool_and((m.operation_id=m.fanout_invocation_id)=(m.ordinal=0))
     AND count(DISTINCT m.target_id)=count(*) AND count(k.operation_id)=count(*)
     AND count(DISTINCT (m.namespace,m.tenant,m.caller_scope,k.request_digest,k.retention_until,
         m.operation_type,m.schema_version,m.accept_until,m.execute_until,
         m.delivery_trace_id,m.delivery_parent_span_id))=1
     AND count(DISTINCT m.payload) FILTER (WHERE NOT k.details_compacted)<=1
-    AND bool_and(m.operation_id=m.fanout_invocation_id OR
-        k.submission_key=(${outboxFanOutMemberKey("m.fanout_invocation_id", "m.target_id")}))
+    AND (bool_and(m.ordinal=0 OR k.submission_key=(${outboxFanOutMemberKey("m.fanout_invocation_id", "m.target_id")}))
+      OR (count(*)>2 AND bool_and(m.ordinal=0 OR k.submission_key=(${sizedMemberKey("m.fanout_invocation_id", "m.target_id", "m.width")}))))
+    AND (bool_and(k.details_compacted AND m.delivery_state='HANDED_OFF' AND m.payload='') OR min(k.request_digest) IN (
+        ${groupDigest("neton-outbox-fanout-v1")},
+        ${groupDigest("neton-outbox-fanout-local-v1")}
+    ))) IS TRUE AS intact
+    FROM (
+        SELECT member.*,row_number() OVER (PARTITION BY member.fanout_invocation_id ORDER BY $TARGET_ORDER)-1 AS ordinal,
+            count(*) OVER (PARTITION BY member.fanout_invocation_id) AS width
+        FROM nd_outbox member WHERE $predicate
+    ) m LEFT JOIN nd_submission k USING(namespace,tenant,caller_scope,operation_id)
+    GROUP BY m.fanout_invocation_id
+""".trimIndent()
+
+private fun groupDigest(profile: String) = """
+    'v1:sha256:' || encode(sha256(convert_to(
+        '["$profile",[' || string_agg('[' || m.ordinal::text || ',' || to_json(m.target_id)::text || ',' ||
+          to_json(m.destination)::text || ',' || m.subscription_version::text || ']',',' ORDER BY m.ordinal)
+        || '],' || to_json(min(m.operation_type))::text || ',' || min(m.schema_version)::text || ','
+        || to_json(min(m.payload) FILTER (WHERE NOT k.details_compacted))::text || ','
+        || min(m.accept_until)::text || ',' || min(m.execute_until)::text || ',' || min(k.retention_until)::text || ']',
+        'UTF8')),'hex')
 """.trimIndent()
 
 internal fun outboxGroupIntact(invocation: String) = """
-    (
-        SELECT $OUTBOX_GROUP_BINDING
-        FROM nd_outbox m LEFT JOIN nd_submission k USING(namespace,tenant,caller_scope,operation_id)
-        WHERE m.fanout_invocation_id=$invocation
-    )
+    (SELECT intact FROM (${outboxGroups("member.fanout_invocation_id=$invocation")}) groups_checked)
 """.trimIndent()
 
 // Single-event lookups also support databases predating V029. Only query the

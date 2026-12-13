@@ -177,7 +177,11 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
     val resultTraceWitness = if (exportResultTrace) MutableStateFlow<List<List<String>>>(emptyList()) else null
     val fanOut = if (getEnv("DC03_OUTBOX_FANOUT") == "1") OutboxFanOut(db, OutboxScope("dc03", "local", "orders"), writer)
         else null
-    val targets = (if (fanOut == null) listOf("ledger") else listOf("ledger", "audit"))
+    val targets = (when {
+        fanOut == null -> listOf("ledger")
+        getEnv("DC03_FANOUT_THREE") == "1" -> listOf("ledger", "warehouse", "audit")
+        else -> listOf("ledger", "audit")
+    })
         .map { OutboxFanOutTarget(it, "notifications") }
     val drainFixture = getEnv("DC03_OUTBOX_DRAIN") == "1"
     val witness = if (drainFixture && peerUrl != null) OutboxRelayWitness(db) else null

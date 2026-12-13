@@ -12,6 +12,7 @@ import time
 from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import patch
 
 from durable_dc03 import ROOT, database, expect, request, start, stop
 from durable_outbox_copy import wait_for as wait_until
@@ -77,6 +78,107 @@ def verify_group_integrity(binary):
         expect(request(port, "/outbox/find", wire, token), (200, invocation.encode()))
         expect(status()["type"].rsplit(".", 1)[-1], "Found")
         print("DC-30 group integrity PASS: divergent lineage blocked both claims, independent EVENT delivered")
+
+
+def verify_missing_member(binary):
+    with ExitStack() as stack:
+        token = secrets.token_hex(32)
+        source, sql = stack.enter_context(database("outbox_migration"))
+        remote, ledger = stack.enter_context(database("receiver"))
+        _, receiver = start(stack, binary, "receiver", remote, token)
+        with patch.dict(os.environ, DC03_FANOUT_THREE="1"):
+            _, port = start(stack, binary, "outbox", source, token, outbox_drain=True, outbox_fanout=True)
+        deadline = int(sql("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint+600;"))
+        wire = json.dumps(dict(key="three-targets", payload="7", deadline=deadline))
+        endpoint = "/outbox/submit-fanout"
+        original = request(port, endpoint, wire, token)
+        expect(original[0], 200)
+        receipt = json.loads(original[1])
+        invocation = receipt["invocationId"]
+        members = receipt["members"]
+        expect(sorted(m["targetId"] for m in members), ["audit", "ledger", "warehouse"])
+        warehouse = next(m["operationId"] for m in members if m["targetId"] == "warehouse")
+
+        def status():
+            code, raw = request(port, "/outbox/status-fanout", invocation, token)
+            expect(code, 200)
+            return json.loads(raw)
+
+        def expect_pair():
+            expect(sql("""SELECT target_id FROM nd_outbox JOIN nd_submission USING(operation_id)
+                          WHERE fanout_invocation_id=:'id' AND delivery_state='READY'
+                          AND attempts=0 AND lease_token IS NULL ORDER BY target_id;""",
+                       id=invocation), "audit\nledger")
+
+        def remove_warehouse():
+            # Leave a plausible two-target group with no orphan submission to reveal the loss.
+            sql("""BEGIN;
+                   CREATE TABLE saved_event AS SELECT * FROM nd_outbox WHERE operation_id=:'id';
+                   CREATE TABLE saved_submission AS SELECT * FROM nd_submission WHERE operation_id=:'id';
+                   DELETE FROM nd_outbox WHERE operation_id=:'id';
+                   DELETE FROM nd_submission WHERE operation_id=:'id';
+                   COMMIT;""", id=warehouse)
+            expect_pair()
+
+        def restore_warehouse():
+            sql("""BEGIN;
+                   INSERT INTO nd_submission SELECT * FROM saved_submission;
+                   INSERT INTO nd_outbox SELECT * FROM saved_event;
+                   DROP TABLE saved_event, saved_submission;
+                   COMMIT;""")
+
+        accepted = status()
+        expect(accepted["type"].rsplit(".", 1)[-1], "Found")
+        remove_warehouse()
+        missing = status()
+        expect(missing["type"].rsplit(".", 1)[-1], "Unknown")
+        expect(set(missing), {"type"})
+        expect(request(port, "/outbox/find", wire, token), (200, b"UNKNOWN"))
+        expect(request(port, endpoint, wire, token), (503, b"ADMISSION_REJECTED"))
+        other = json.dumps(dict(key="independent", payload="3", deadline=deadline))
+        expect(request(port, "/outbox/submit", other, token)[0], 200)
+        with patch.dict(os.environ, DC03_FANOUT_THREE="1"):
+            worker, _ = start(stack, binary, "outbox", source, token, receiver, outbox_fanout=True)
+        wait_for(lambda: sql("SELECT delivery_state FROM nd_outbox WHERE fanout_invocation_id IS NULL;"), "HANDED_OFF")
+        stop(worker)
+        expect(ledger("SELECT balance,applies FROM ledger;"), "3|1")
+        expect_pair()
+        restore_warehouse()
+        expect(request(port, endpoint, wire, token), original)
+        expect(request(port, "/outbox/find", wire, token), (200, invocation.encode()))
+        expect(status(), accepted)
+
+        expect(request(port, "/outbox/drain", "1000", token)[0], 200)
+        expect(request(port, "/outbox/freeze", "", token), (200, b"true"))
+        snapshot = request(port, "/outbox/manifest", "", token)
+        expect(snapshot[0], 200)
+        remove_warehouse()
+        expect(request(port, "/outbox/manifest", "", token), (409, b"CONFLICT"))
+        restore_warehouse()
+        expect(request(port, "/outbox/manifest", "", token), snapshot)
+        target, tgt = stack.enter_context(database("outbox_migration"))
+        binding = ("three-target-writer", 2)
+        tgt("UPDATE nd_outbox_writer SET resource_id=:'id',generation=2,writable=false;", id=binding[0])
+        config = cutover_single_plan(stack, binary, source, target, sql, tgt, port, token, binding, page_size=4)
+        _, route = start(stack, binary, "migration", target, token, cutover=config)
+        lookup = json.dumps(dict(key="three-targets"))
+        expect(request(route, "/outbox/authority-find", lookup, token), (200, invocation.encode()))
+        status_path = "/outbox/authority-fanout-status/" + invocation
+        code, group = request(route, status_path, "", token)
+        expect(code, 200)
+        expect([(m["targetId"], m["operationId"], m["messageId"]) for m in json.loads(group)["members"]],
+               [(m["targetId"], m["operationId"], m["messageId"]) for m in members])
+        expect(request(port, "/outbox/find", wire, token), (200, b"UNKNOWN"))
+        with patch.dict(os.environ, DC03_FANOUT_THREE="1"):
+            for _ in range(2):
+                proc, active = start(stack, binary, "outbox", target, token, outbox_fanout=True,
+                                     outbox_binding=binding)
+                expect(request(active, endpoint, wire, token), original)
+                stop(proc)
+        for db in (sql, tgt):
+            expect(db("SELECT count(*),sum(attempts) FROM nd_outbox WHERE fanout_invocation_id=:'id';",
+                      id=invocation), "3|0")
+        print("DC-30 missing member PASS: no partial claims; restored original receipt and frozen manifest")
 
 
 def run(binary):
@@ -447,6 +549,7 @@ if __name__ == "__main__":
     parser.add_argument("--native-tests", type=Path)
     args = parser.parse_args()
     verify_group_integrity(args.binary.resolve(strict=True))
+    verify_missing_member(args.binary.resolve(strict=True))
     run(args.binary.resolve(strict=True))
     verify_prepared_cutover(args.binary.resolve(strict=True))
     if args.native_tests is not None:

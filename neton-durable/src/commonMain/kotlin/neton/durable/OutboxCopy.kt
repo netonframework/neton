@@ -125,9 +125,7 @@ internal object OutboxCopy {
             row.boolean("invalid_history") || row.boolean("invalid_grants") ||
             row.long("leased_count") != 0L) throw MigrationBatchConflict()
         if (db.fetchAll("""
-            SELECT 1 FROM nd_outbox m LEFT JOIN nd_submission k USING(namespace,tenant,caller_scope,operation_id)
-            WHERE m.fanout_invocation_id IS NOT NULL
-            GROUP BY m.fanout_invocation_id HAVING NOT ($OUTBOX_GROUP_BINDING)
+            SELECT 1 FROM (${outboxGroups("member.fanout_invocation_id IS NOT NULL")}) groups_checked WHERE NOT intact
             LIMIT 1
         """.trimIndent()).isNotEmpty()) throw MigrationBatchConflict()
         if (plans > 0 && db.fetchAll("""

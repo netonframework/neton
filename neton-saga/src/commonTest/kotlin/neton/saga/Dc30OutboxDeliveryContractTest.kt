@@ -205,5 +205,20 @@ class Dc30OutboxDeliveryContractTest {
         standby.execute("UPDATE nd_outbox SET delivery_trace_id=NULL,delivery_parent_span_id=NULL WHERE target_id='beta'")
         targetControl.activateOutbox(authority, plan, 2, digest) { retirement }
         assertEquals(original, submit(standby, destination))
+        // Supplementary characters precede U+E000 in Kotlin's UTF-16 comparison.
+        val unicodeTargets = listOf("\ue000", "\ud800\udc00", "a, \"b\"").mapIndexed { i, name ->
+            OutboxFanOutTarget(name, "dest\t$i", i + 1)
+        }
+        suspend fun unicodeGroup() = OutboxFanOut(standby, scope, destination).submit(
+            "unicode", unicodeTargets, "credit", 1, "quote\"\n, \\ \u0001", accept, accept, accept + 600)
+        val receipt = unicodeGroup()
+        assertEquals(receipt, unicodeGroup())
+        standby.execute("""
+            UPDATE nd_submission k SET submission_key='fanout:v1:' ||
+                encode(sha256(convert_to(o.fanout_invocation_id::text || ':' || o.target_id,'UTF8')),'hex')
+            FROM nd_outbox o WHERE k.operation_id=o.operation_id AND o.operation_id<>o.fanout_invocation_id
+              AND o.fanout_invocation_id=CAST(CAST(:id AS text) AS uuid)
+        """.trimIndent(), mapOf("id" to receipt.invocationId))
+        assertEquals(receipt, unicodeGroup())
     }
 }

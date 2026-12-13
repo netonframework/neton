@@ -141,7 +141,7 @@ END;
 $$;
 
 -- Pre-V029 archives have no fanout identity. For newer archives mirror
--- OUTBOX_GROUP_BINDING under the nd_outbox lock held above.
+-- outboxGroups under the nd_outbox lock held above. Sort as Kotlin UTF-16, not the DB locale.
 DO $$
 BEGIN
     IF NOT EXISTS (SELECT FROM pg_attribute WHERE attrelid='public.nd_outbox'::regclass
@@ -150,20 +150,42 @@ BEGIN
     END IF;
     LOCK TABLE public.nd_submission IN ACCESS EXCLUSIVE MODE NOWAIT;
     IF EXISTS (
-        SELECT FROM public.nd_outbox m
-        LEFT JOIN public.nd_submission k USING (namespace,tenant,caller_scope,operation_id)
-        WHERE m.fanout_invocation_id IS NOT NULL
-        GROUP BY m.fanout_invocation_id
-        HAVING count(*) NOT BETWEEN 2 AND 16
-            OR count(*) FILTER (WHERE m.operation_id=m.fanout_invocation_id)<>1
+        WITH members AS (
+            SELECT o.*, count(*) OVER (PARTITION BY o.fanout_invocation_id) AS width,
+                row_number() OVER (PARTITION BY o.fanout_invocation_id ORDER BY
+                    ARRAY(SELECT CASE WHEN ascii(ch) BETWEEN 57344 AND 65535 THEN ascii(ch)+1114112
+                                      ELSE ascii(ch) END FROM regexp_split_to_table(o.target_id,'') AS chars(ch))
+                )-1 AS ordinal
+            FROM public.nd_outbox o WHERE o.fanout_invocation_id IS NOT NULL
+        ), groups_checked AS (
+        SELECT min(k.request_digest) AS digest,
+            bool_and(k.details_compacted AND m.delivery_state='HANDED_OFF' AND m.payload='') AS redacted,
+            ',[' || string_agg('[' || m.ordinal::text || ',' || to_json(m.target_id)::text || ',' ||
+                to_json(m.destination)::text || ',' || m.subscription_version::text || ']',',' ORDER BY m.ordinal)
+              || '],' || to_json(min(m.operation_type))::text || ',' || min(m.schema_version)::text || ','
+              || to_json(min(m.payload) FILTER (WHERE NOT k.details_compacted))::text || ','
+              || min(m.accept_until)::text || ',' || min(m.execute_until)::text || ',' ||
+                 min(k.retention_until)::text || ']' AS suffix,
+            (count(*) NOT BETWEEN 2 AND 16
+            OR bool_or((m.operation_id=m.fanout_invocation_id)<>(m.ordinal=0))
             OR count(DISTINCT m.target_id)<>count(*) OR count(k.operation_id)<>count(*)
             OR count(DISTINCT (m.namespace,m.tenant,m.caller_scope,k.request_digest,k.retention_until,
                 m.operation_type,m.schema_version,m.accept_until,m.execute_until,
                 m.delivery_trace_id,m.delivery_parent_span_id))<>1
             OR count(DISTINCT m.payload) FILTER (WHERE NOT k.details_compacted)>1
-            OR bool_or(m.operation_id<>m.fanout_invocation_id AND k.submission_key IS DISTINCT FROM
-                'fanout:v1:' || encode(sha256(convert_to(m.fanout_invocation_id::text || ':' || m.target_id,
-                                                       'UTF8')), 'hex'))
+            OR NOT (bool_and(m.ordinal=0 OR k.submission_key='fanout:v1:' ||
+                    encode(sha256(convert_to(m.fanout_invocation_id::text || ':' || m.target_id,'UTF8')),'hex'))
+                OR (count(*)>2 AND bool_and(m.ordinal=0 OR k.submission_key='fanout:v2:' ||
+                    encode(sha256(convert_to(m.fanout_invocation_id::text || ':' || m.width::text ||
+                        ':' || m.target_id,'UTF8')),'hex'))))) AS invalid
+        FROM members m
+        LEFT JOIN public.nd_submission k USING (namespace,tenant,caller_scope,operation_id)
+        GROUP BY m.fanout_invocation_id
+        )
+        SELECT FROM groups_checked WHERE invalid IS NOT FALSE OR (redacted OR digest IN (
+            'v1:sha256:' || encode(sha256(convert_to('["neton-outbox-fanout-v1"' || suffix,'UTF8')),'hex'),
+            'v1:sha256:' || encode(sha256(convert_to('["neton-outbox-fanout-local-v1"' || suffix,'UTF8')),'hex')
+        )) IS NOT TRUE
     ) THEN
         RAISE EXCEPTION 'Inconsistent restored Outbox fanout group';
     END IF;

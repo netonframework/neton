@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import os
 import re
 import secrets
 import subprocess
@@ -11,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import patch
 from urllib.parse import urlsplit
 
 from durable_dc03 import ROOT, _hold_fixture_lock, database, expect, hold_outbox_row, request, start, stop
@@ -104,8 +106,8 @@ def verify_fanout_restore(binary, token, work, single_target_script):
                     "-v", f"restored_generation={generation}", "-f", PREPARE, "-f", archive_sql,
                     "-c", changes, "-f", QUARANTINE]
 
-        def reject(fault):
-            result = subprocess.run(restore(2, script, fault), capture_output=True, text=True)
+        def reject(fault, archive_sql=script):
+            result = subprocess.run(restore(2, archive_sql, fault), capture_output=True, text=True)
             assert result.returncode and "Inconsistent restored Outbox fanout group" in result.stderr, (
                 fault, result.stderr)
             expect(target("SELECT generation,writable,(SELECT count(*) FROM nd_submission),"
@@ -136,23 +138,56 @@ def verify_fanout_restore(binary, token, work, single_target_script):
             UPDATE moved SET tenant='other';
             INSERT INTO public.nd_outbox SELECT * FROM moved;
         """)
+        reject("UPDATE public.nd_outbox SET payload='changed-together'")
+        with patch.dict(os.environ, DC03_FANOUT_THREE="1"):
+            sender, port = start(stack, binary, "outbox", uri, token, outbox_fanout=True)
+        triple = json.dumps(dict(key="archive-three", payload="3", deadline=deadline))
+        status, raw = request(port, "/outbox/submit-fanout", triple, token)
+        expect(status, 200)
+        expect(len(json.loads(raw)["members"]), 3)
+        stop(sender)
+        three = work / "three.sql"
+        subprocess.run(["pg_dump", "--format=custom", "--file", archive, uri], check=True)
+        subprocess.run(["pg_restore", "--clean", "--if-exists", "--no-owner", "--no-privileges",
+                        "--file", three, archive], check=True)
+        remove = """
+            WITH removed AS (DELETE FROM public.nd_outbox WHERE target_id='warehouse' RETURNING operation_id)
+            DELETE FROM public.nd_submission WHERE operation_id IN (SELECT operation_id FROM removed);
+        """
+        legacy = """
+            UPDATE public.nd_submission k SET submission_key='fanout:v1:' ||
+                encode(sha256(convert_to(m.fanout_invocation_id::text || ':' || m.target_id,'UTF8')),'hex')
+            FROM public.nd_outbox m WHERE m.operation_id=k.operation_id AND k.submission_key LIKE 'fanout:v2:%';
+        """
+        redact = """
+            UPDATE public.nd_submission SET details_compacted=true;
+            UPDATE public.nd_outbox SET delivery_state='HANDED_OFF',receipt_id=message_id::text,payload='';
+        """
+        reject(remove, three)
+        reject(legacy + remove, three)
+        reject(redact + remove, three)
+        subprocess.run(restore(2, three, redact), check=True)
+        expect(target("SELECT count(*) FROM nd_outbox WHERE payload='' AND delivery_state='HANDED_OFF';"), "5")
+        expect(target("SELECT generation,writable FROM nd_outbox_writer;"), "2|f")
+        print("DC-21/30 roster PASS: missing third member rejected on live, legacy and redacted snapshots")
+
         compact = f"""
             UPDATE public.nd_submission SET details_compacted=true WHERE {key};
             UPDATE public.nd_outbox SET payload='' WHERE {member};
         """
-        subprocess.run(restore(2, script, compact), check=True)
-        expect(target("SELECT generation,writable FROM nd_outbox_writer;"), "2|f")
+        subprocess.run(restore(3, script, compact), check=True)
+        expect(target("SELECT generation,writable FROM nd_outbox_writer;"), "3|f")
         expect(target("SELECT count(*),count(*) FILTER (WHERE details_compacted AND payload=''),"
                       "count(*) FILTER (WHERE NOT details_compacted AND payload='7') "
                       "FROM nd_outbox JOIN nd_submission USING(operation_id);"), "2|1|1")
         print("DC-21/30 fanout restore PASS: inconsistent groups rolled back; partial compaction preserved")
 
         # Restore the pre-ack single-target archive without the V029 schema.
-        subprocess.run(restore(3, single_target_script, """
+        subprocess.run(restore(4, single_target_script, """
             DROP FUNCTION public.nd_require_fanout_dispatcher() CASCADE;
             ALTER TABLE public.nd_outbox DROP COLUMN fanout_invocation_id;
         """), check=True)
-        expect(target("SELECT generation,writable FROM nd_outbox_writer;"), "3|f")
+        expect(target("SELECT generation,writable FROM nd_outbox_writer;"), "4|f")
         expect(target("SELECT delivery_state,payload FROM nd_outbox;"), "READY|7")
         print("DC-21 pre-V029 restore PASS: single-target envelope preserved without fanout columns")
 
