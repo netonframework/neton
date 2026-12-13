@@ -162,6 +162,12 @@ Include `prepare_timer_restore.sql` before the archive and
 `psql --single-transaction -v ON_ERROR_STOP=1 -v restored_database=DATABASE` invocation.
 Use this pair in addition to the preparation and seal steps for any other
 profiles in the archive. Timer preparation rejects a concurrent restore.
+Restore the V006 management command and audit tables together with the timers.
+The seal checks paired decisions, live owner generations and frozen retirement
+snapshots before protecting these tables against further writes. Active targets
+can advance after import, so their current rows are not a replacement for an
+independently verified source retirement. Keep command readers offline too:
+sealed history is not proof that a decision was the latest one.
 A restored timer database is never a new timer authority. The seal preserves
 historical owner, timer and migration rows for inspection but does not
 authorize claims, migration or proof reads. Use a non-owner runtime role and

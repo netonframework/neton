@@ -66,6 +66,7 @@ class TimerMigration(private val db: DbContext, private val resource: String) {
             retirementInTransaction(move)?.let { return@maintenance it }
             if (timerFence(move.scope) != null) return@maintenance null
             require(countRows("nd_timer_owner", move.scope) + countRows("nd_timer", move.scope) <= 4096)
+            if (!validHistory(move.scope)) return@maintenance null
             execute("""
                 UPDATE nd_timer SET state='SCHEDULED',token=NULL,lease_until=NULL,version=version+1
                 WHERE scope=:scope AND state='LEASED'
@@ -133,6 +134,7 @@ class TimerMigration(private val db: DbContext, private val resource: String) {
             }
             check(countRows("nd_timer_owner", move.scope) + countRows("nd_timer", move.scope) <= 4096)
             check(snapshot(move.scope) == proof.snapshot)
+            check(validHistory(move.scope)) { "Invalid timer transfer history" }
             check(fetchAll("SELECT 1 FROM nd_timer WHERE scope=:scope AND (state='LEASED' OR token IS NOT NULL)",
                 mapOf("scope" to move.scope)).isEmpty())
             fetchAll("""
@@ -171,6 +173,18 @@ class TimerMigration(private val db: DbContext, private val resource: String) {
 
     private suspend fun DbContext.activation(move: TimerMove): String? =
         timerFence(move.scope)?.takeIf { it.string("phase") == "ACTIVE" && it.string("plan") == plan(move) }?.string("receipt")
+
+    // Terminal rows from prior incarnations remain queryable. Only current work may be live.
+    private suspend fun DbContext.validHistory(scope: String): Boolean = fetchAll("""
+        SELECT 1 FROM nd_timer_owner WHERE scope=:scope AND length(slot) NOT BETWEEN 1 AND 128
+        UNION ALL
+        SELECT 1 FROM nd_timer t LEFT JOIN nd_timer_owner o USING(scope,slot)
+        WHERE t.scope=:scope AND (o.slot IS NULL OR t.generation<=0 OR t.due_ms<0
+            OR (t.incarnation=o.incarnation AND t.generation>o.generation)
+            OR (t.state IN ('SCHEDULED','LEASED') AND
+                (t.incarnation,t.generation) IS DISTINCT FROM (o.incarnation,o.generation)))
+        LIMIT 1
+    """.trimIndent(), mapOf("scope" to scope)).isEmpty()
 
     private suspend fun DbContext.snapshot(scope: String): String = fetchAll("""
         SELECT jsonb_build_object('owners', COALESCE(

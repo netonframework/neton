@@ -56,6 +56,7 @@ class DurableCommands(private val db: DbContext, private val scope: String) {
         decide: suspend DbContext.(String) -> CommandDecision): CommandReceipt = db.transaction {
         limitDurableWaits(requireReadCommitted = true)
         fence()
+        if (!timerRestoreAvailable()) throw CommandEvidenceUnavailable()
         val inserted = fetchAll("""
             INSERT INTO nd_management_command(scope,actor,command_id,digest) VALUES (:scope,:actor,:id,:digest)
             ON CONFLICT DO NOTHING RETURNING receipt_id::text AS receipt
@@ -83,6 +84,7 @@ class DurableCommands(private val db: DbContext, private val scope: String) {
             try {
                 db.transaction {
                     limitDurableWaits(lockMillis = 1_000)
+                    if (!timerRestoreAvailable()) throw CommandEvidenceUnavailable()
                     find(key, digest)
                 }
             } catch (failure: Exception) {

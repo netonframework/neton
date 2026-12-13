@@ -75,6 +75,17 @@ internal suspend fun verifyTimerMigration(source: DbContext, target: DbContext) 
             check(sourceTimers.claim(60_000)?.owner?.slot == "pending")
             val key = checkNotNull(sourceTimers.schedule(sourceTimers.recreate("receipt-key"), Long.MAX_VALUE))
             expectNoUpgrade(source, from, plan, key)
+            val leases = "SELECT token::text AS token FROM nd_timer WHERE state='LEASED' ORDER BY slot"
+            val original = source.fetchAll(leases).map { it.string("token") }
+            check(original.size == 2)
+            check(source.execute("UPDATE nd_timer_owner SET generation=generation+1 WHERE slot='pending'") == 1L)
+            try {
+                check(from.freeze(plan, to::reservation) == null)
+                check(from.retirementReceipt(plan) == null)
+                check(source.fetchAll(leases).map { it.string("token") } == original)
+            } finally {
+                check(source.execute("UPDATE nd_timer_owner SET generation=generation-1 WHERE slot='pending'") == 1L)
+            }
             assertClosed(routed, key)
         }
         "fire" -> {
@@ -104,6 +115,20 @@ internal suspend fun verifyTimerMigration(source: DbContext, target: DbContext) 
             }.exceptionOrNull()?.isPostgresLockUnavailable() == true)
         }
         "standby" -> {
+            val transfer = checkNotNull(from.retirement(plan))
+            // Recompute a valid wire digest so rejection must come from owner/row consistency.
+            val bad = source.fetchAll("""
+                SELECT jsonb_set(CAST(:rows AS jsonb),ARRAY['owners',(ord-1)::text,'generation'],'2'::jsonb)::text AS snapshot
+                FROM jsonb_array_elements(CAST(:rows AS jsonb)->'owners') WITH ORDINALITY AS o(item,ord)
+                WHERE item->>'slot'='pending'
+            """.trimIndent(), mapOf("rows" to transfer.snapshot)).single().string("snapshot")
+            val digest = source.fetchAll("""
+                SELECT encode(sha256(convert_to(:data,'UTF8')),'hex') AS digest
+            """.trimIndent(), mapOf("data" to "neton-timer-move-v1:${Json.encodeToString(plan)}:$bad")).single().string("digest")
+            val failure = runCatching { to.activate(plan) { transfer.copy(snapshot = bad, digest = digest) } }.exceptionOrNull()
+            check(failure is IllegalStateException && failure.message == "Invalid timer transfer history")
+            check(to.activationReceipt(plan) == null && to.reservation(plan) == plan)
+            check(target.fetchAll("SELECT 1 FROM nd_timer_owner UNION ALL SELECT 1 FROM nd_timer").isEmpty())
             val old = claimFromEnv("pending").owner
             val proof = checkNotNull(from.retirementReceipt(plan))
             assertClosed(routed, old)

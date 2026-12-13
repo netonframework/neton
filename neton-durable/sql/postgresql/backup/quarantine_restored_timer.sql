@@ -8,7 +8,53 @@ BEGIN
     END IF;
 END;
 $$;
-LOCK TABLE public.nd_timer_cutover, public.nd_timer_owner, public.nd_timer IN ACCESS EXCLUSIVE MODE NOWAIT;
+LOCK TABLE public.nd_timer_cutover, public.nd_timer_owner, public.nd_timer,
+    public.nd_management_command, public.nd_management_audit IN ACCESS EXCLUSIVE MODE NOWAIT;
+DO $$
+BEGIN
+    IF EXISTS (
+        SELECT FROM public.nd_timer_owner
+        WHERE length(scope) NOT BETWEEN 1 AND 128 OR length(slot) NOT BETWEEN 1 AND 128
+    ) OR EXISTS (
+        SELECT FROM public.nd_timer t LEFT JOIN public.nd_timer_owner o USING (scope,slot)
+        WHERE o.slot IS NULL OR t.generation<=0 OR t.due_ms<0
+           OR (t.incarnation=o.incarnation AND t.generation>o.generation)
+           OR (t.state IN ('SCHEDULED','LEASED') AND
+               (t.incarnation,t.generation) IS DISTINCT FROM (o.incarnation,o.generation))
+    ) THEN
+        RAISE EXCEPTION 'Invalid restored timer history';
+    END IF;
+    IF EXISTS (
+        SELECT FROM public.nd_management_command c FULL JOIN public.nd_management_audit a USING (receipt_id)
+        WHERE c.outcome IS NULL OR c.outcome IS DISTINCT FROM a.outcome OR c.digest !~ '^[0-9a-f]{64}$'
+    ) THEN
+        RAISE EXCEPTION 'Invalid restored timer decision';
+    END IF;
+    IF EXISTS (
+        SELECT FROM public.nd_timer_cutover c
+        WHERE c.plan::jsonb->>'scope' IS DISTINCT FROM c.scope
+           OR (c.phase='STANDBY' AND EXISTS (SELECT FROM public.nd_timer_owner o WHERE o.scope=c.scope))
+    ) THEN
+        RAISE EXCEPTION 'Invalid restored timer plan';
+    END IF;
+    -- Only a retired source is frozen. An active target can legitimately advance past its import.
+    IF EXISTS (
+        SELECT FROM public.nd_timer_cutover c WHERE c.phase='RETIRED' AND (
+            EXISTS (SELECT FROM public.nd_timer t WHERE t.scope=c.scope AND t.state='LEASED')
+            OR octet_length(c.snapshot)>2000000
+            OR c.digest IS DISTINCT FROM encode(sha256(convert_to(
+                'neton-timer-move-v1:' || c.plan || ':' || c.snapshot,'UTF8')),'hex')
+            OR c.snapshot IS DISTINCT FROM jsonb_build_object(
+                'owners', coalesce((SELECT jsonb_agg(to_jsonb(o) ORDER BY o.slot COLLATE "C")
+                    FROM public.nd_timer_owner o WHERE o.scope=c.scope), '[]'::jsonb),
+                'timers', coalesce((SELECT jsonb_agg(to_jsonb(t) ORDER BY t.slot COLLATE "C",t.incarnation,t.generation)
+                    FROM public.nd_timer t WHERE t.scope=c.scope), '[]'::jsonb))::text
+        )
+    ) THEN
+        RAISE EXCEPTION 'Invalid restored timer retirement';
+    END IF;
+END;
+$$;
 CREATE TABLE IF NOT EXISTS public.nd_timer_restore_quarantine (
     singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton)
 );
@@ -24,7 +70,8 @@ $$;
 DO $$
 DECLARE relation text;
 BEGIN
-    FOREACH relation IN ARRAY ARRAY['nd_timer_restore_quarantine','nd_timer_cutover','nd_timer_owner','nd_timer'] LOOP
+    FOREACH relation IN ARRAY ARRAY['nd_timer_restore_quarantine','nd_timer_cutover','nd_timer_owner','nd_timer',
+                                    'nd_management_command','nd_management_audit'] LOOP
         EXECUTE format('DROP TRIGGER IF EXISTS nd_restored_timer_seal ON public.%I', relation);
         EXECUTE format('CREATE TRIGGER nd_restored_timer_seal BEFORE INSERT OR UPDATE OR DELETE OR TRUNCATE
             ON public.%I FOR EACH STATEMENT EXECUTE FUNCTION public.nd_reject_restored_timer_write()', relation);

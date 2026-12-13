@@ -12,7 +12,7 @@ from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from durable_dc03 import ROOT, _hold_fixture_lock, database, expect, hold_table, request, stop
+from durable_dc03 import ROOT, _hold_fixture_lock, database, expect, hold_table, request, start, stop
 from durable_outbox_copy import wait_for
 
 RESTORE_LOCK = "SELECT pg_backend_pid() FROM pg_advisory_xact_lock(hashtextextended('neton:timer:backup-restore',0));"
@@ -22,33 +22,79 @@ def restore_timer_archive(entry, env, live_uri, side):
     scripts = ROOT / "neton-durable/sql/postgresql/backup"
     with database("control") as (uri, restored), tempfile.TemporaryDirectory() as work:
         dump, archive = Path(work) / "timer.dump", Path(work) / "timer.sql"
+        auth = secrets.token_hex(32)
+        body = json.dumps(dict(id="before-restore", reason="timer archive probe",
+                               owner=dict(slot="absent", generation=1, incarnation=secrets.token_hex(16))))
+        with ExitStack() as stack:
+            _, port = start(stack, entry[0], "control", live_uri, auth)
+            decision = request(port, "/control/command", body, auth)
+            expect(decision[0], 409)
+            expect(json.loads(decision[1])["decision"], "CONFLICT")
+            expect(request(port, "/control/lookup", body, auth), decision)
         subprocess.run(["pg_dump", "--format=custom", "--file", dump, live_uri], check=True)
         subprocess.run(["pg_restore", "--clean", "--if-exists", "--no-owner", "--no-privileges",
                         "--file", archive, dump], check=True)
 
-        def restore(name, *, prepared=True):
+        def restore(name, *, prepared=True, corrupt=None):
             command = ["psql", "-Xqw", "-v", "ON_ERROR_STOP=1", "--single-transaction", "-d", uri,
                        "-v", f"restored_database={name}"]
             if prepared:
                 command += ["-f", scripts / "prepare_timer_restore.sql"]
-            return subprocess.run(command + ["-f", archive, "-f", scripts / "quarantine_restored_timer.sql"],
+            command += ["-f", archive]
+            if corrupt is not None:
+                command += ["-c", corrupt]
+            return subprocess.run(command + ["-f", scripts / "quarantine_restored_timer.sql"],
                                   capture_output=True, text=True, timeout=20)
+
+        def expect_rollback():
+            expect(restored("""
+                SELECT (SELECT count(*) FROM nd_timer_owner), (SELECT count(*) FROM nd_timer),
+                       (SELECT count(*) FROM nd_timer_cutover), (SELECT count(*) FROM nd_management_command),
+                       (SELECT count(*) FROM nd_management_audit), (SELECT count(*) FROM fixture_timer_effect),
+                       to_regclass('public.nd_timer_restore_quarantine') IS NULL;
+            """), "0|0|0|0|0|0|t")
 
         name = restored("SELECT current_database();")
         wrong = restore("wrong-target")
         assert wrong.returncode and "does not match reservation" in wrong.stderr, wrong.stderr
         unprepared = restore(name, prepared=False)
         assert unprepared.returncode and "must be prepared" in unprepared.stderr, unprepared.stderr
-        expect(restored("SELECT count(*) FROM nd_timer;"), "0")
-        expect(restored("SELECT to_regclass('public.nd_timer_restore_quarantine') IS NULL;"), "t")
+        expect_rollback()
         with _hold_fixture_lock(restored, RESTORE_LOCK, "competing timer restore"):
             busy = restore(name)
             assert busy.returncode and "already being restored" in busy.stderr, busy.stderr
+
+        def reject_corruption(statement, message):
+            result = restore(name, corrupt=statement)
+            assert result.returncode and message in result.stderr, result.stderr
+            expect_rollback()
+
+        if side == "target":
+            reject_corruption("""
+                UPDATE public.nd_timer SET generation=generation+1
+                WHERE scope='transfer' AND slot='pending' AND state='SCHEDULED';
+            """, "Invalid restored timer history")
+        else:
+            reject_corruption("""
+                UPDATE public.nd_timer SET due_ms=due_ms+1
+                WHERE scope='transfer' AND slot='pending' AND state='SCHEDULED';
+            """, "Invalid restored timer retirement")
+        # V077 checks completeness at commit; quarantine must reject the decision first.
+        reject_corruption("""
+            INSERT INTO public.nd_management_command(scope,actor,command_id,digest,outcome)
+            VALUES ('transfer','fixture-operator','missing-audit',repeat('a',64),'APPLIED');
+        """, "Invalid restored timer decision")
+
         first = restore(name)
         assert first.returncode == 0, first.stderr
         repeated = restore(name)
         assert repeated.returncode == 0, repeated.stderr
         expect(restored("SELECT phase FROM nd_timer_cutover;"), "ACTIVE" if side == "target" else "RETIRED")
+        with ExitStack() as stack:
+            _, port = start(stack, entry[0], "control", uri, auth)
+            for path in ("lookup", "command"):
+                expect(request(port, "/control/" + path, body, auth), (503, b"UNKNOWN"))
+            expect(restored("SELECT receipt_id FROM nd_management_audit;"), json.loads(decision[1])["receiptId"])
         snapshot_sql = "SELECT slot,state,version FROM nd_timer ORDER BY slot,generation;"
         snapshot = restored(snapshot_sql)
         assert "pending|SCHEDULED|" in snapshot, snapshot
@@ -57,6 +103,7 @@ def restore_timer_archive(entry, env, live_uri, side):
                                           DC03_TIMER_STEP=f"restore-{side}"), check=True, timeout=20)
             expect(restored(snapshot_sql), snapshot)
         for statement in ("UPDATE nd_timer SET state='FIRED';", "DELETE FROM nd_timer_restore_quarantine;",
+                          "DELETE FROM nd_management_audit;", "TRUNCATE nd_management_command CASCADE;",
                           "TRUNCATE nd_timer_restore_quarantine;"):
             denied = subprocess.run(["psql", "-Xqw", "-v", "ON_ERROR_STOP=1", "-d", uri,
                                      "-c", statement], capture_output=True, text=True)
