@@ -84,6 +84,22 @@ def run(binary, *, slots=False):
         expect(call(first, "beta", "begin", key="parent"), paused)
         expect(counts(), "0|0|0|0|0")
         sql("DROP TRIGGER zz_redirect_parent ON nd_outbox; DROP FUNCTION redirect_parent();")
+        sql("""
+            CREATE SEQUENCE drift_witness;
+            CREATE FUNCTION drift_lineage() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                UPDATE nd_outbox SET delivery_trace_id=repeat('c',32),delivery_parent_span_id=repeat('d',16)
+                WHERE operation_id=(to_jsonb(NEW)->>TG_ARGV[0])::uuid;
+                IF FOUND THEN PERFORM nextval('drift_witness'); END IF;
+                RETURN NEW;
+            END $$;
+            CREATE TRIGGER drift_parent AFTER INSERT ON nd_outbox_continuation
+                FOR EACH ROW EXECUTE FUNCTION drift_lineage('parent_operation_id');
+        """)
+        expect(call(first, "beta", "begin", key="parent"), paused)
+        expect(sql("SELECT last_value,is_called FROM drift_witness;"), "1|t")
+        expect(counts(), "0|0|0|0|0")
+        sql("DROP TRIGGER drift_parent ON nd_outbox_continuation;")
         parent = accepted(first, "beta", "begin", key="parent")
         expect(accepted(second, "beta", "begin", key="parent"), parent)
         expect(call(second, "beta", "child-rollback", parent=parent), rolled_back)
@@ -160,6 +176,12 @@ def run(binary, *, slots=False):
         expect(call(second, "beta", "redeem", parent=parent), paused)
         expect(counts(), "3|3|2|2|0")
         sql("DROP TRIGGER zz_change_envelope ON nd_outbox; DROP FUNCTION change_envelope();")
+        sql("""CREATE TRIGGER drift_child AFTER INSERT ON fixture_continuation_effect
+               FOR EACH ROW EXECUTE FUNCTION drift_lineage('id');""")
+        expect(call(second, "beta", "redeem", parent=parent), paused)
+        expect(sql("SELECT last_value FROM drift_witness;"), "2")
+        expect(counts(), "3|3|2|2|0")
+        sql("DROP TRIGGER drift_child ON fixture_continuation_effect; DROP FUNCTION drift_lineage();")
         with unread_post(first, route("beta", "redeem"), wire(parent=parent), auth) as pending:
             try:
                 committed = wait_for(
@@ -177,7 +199,15 @@ def run(binary, *, slots=False):
         expect(accepted(second, "beta", "find", key="parent:next"), child)
         expect(accepted(second, "beta", "begin", key="parent"), parent)
         expect(counts(), "4|4|2|2|1")
-        winning_child = accepted(second, winning_namespace, "redeem", parent=winning_parent)
+        with patch.dict(os.environ, DC03_OUTBOX_CONTINUATION_FIXTURE="1"):
+            _, traced = start(stack, binary, "outbox", uri, auth, trace={"PROPAGATE": "1"})
+        status, body = request(traced, route(winning_namespace, "redeem"), wire(parent=winning_parent), auth,
+                               traceparent="00-" + "a"*32 + "-" + "b"*16 + "-01")
+        expect(status, 200)
+        winning_child = body.decode()
+        expect(sql("""SELECT count(*) FROM nd_outbox WHERE operation_id IN (:'parent',:'child')
+                      AND delivery_trace_id IS NULL AND delivery_parent_span_id IS NULL;""",
+                   parent=winning_parent, child=winning_child), "2")
         expect(accepted(first, winning_namespace, "find", key=winning_key + ":next"), winning_child)
         expect(accepted(first, winning_namespace, "redeem", parent=winning_parent), winning_child)
         expect(call(second, "alpha", "normal", key="new-key"), paused)

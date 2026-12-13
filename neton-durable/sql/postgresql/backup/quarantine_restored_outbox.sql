@@ -210,7 +210,9 @@ BEGIN
                 OR prior.child_operation_id IS NOT NULL
                 OR keyed.operation_id IS DISTINCT FROM s.operation_id
                 OR (s.operation_id IS NOT NULL AND (s.request_digest IS DISTINCT FROM c.child_digest
-                    OR child.operation_id IS NULL OR child.fanout_invocation_id IS NOT NULL)))
+                    OR child.operation_id IS NULL OR child.fanout_invocation_id IS NOT NULL
+                    OR child.delivery_trace_id IS DISTINCT FROM parent.delivery_trace_id
+                    OR child.delivery_parent_span_id IS DISTINCT FROM parent.delivery_parent_span_id)))
               INTO held,spent,inconsistent
               FROM public.nd_outbox_continuation c
               LEFT JOIN public.nd_outbox parent ON parent.operation_id=c.parent_operation_id

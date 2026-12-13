@@ -43,6 +43,13 @@ def restore_snapshot(stack, source_uri, resource, generation, parent):
         ALTER TABLE public.nd_outbox_continuation_profile ENABLE TRIGGER nd_keep_outbox_continuation_profile;
     """, "-f", cleanup], capture_output=True, text=True)
     assert mismatched.returncode and "profile does not match archived writer" in mismatched.stderr, mismatched.stderr
+    drift = subprocess.run(command + ["-c", """
+        UPDATE public.nd_outbox o SET delivery_trace_id=NULL,delivery_parent_span_id=NULL
+        FROM public.nd_outbox_continuation c WHERE o.operation_id=c.child_operation_id;
+    """, "-f", cleanup], capture_output=True, text=True)
+    assert drift.returncode and "identity mismatch" in drift.stderr, drift.stderr
+    expect(restore("SELECT generation,writable FROM nd_outbox_writer;"), f"{generation - 1}|f")
+    expect(restore("SELECT count(*) FROM nd_submission;"), "0")
     for table, change, reason in (
         ("nd_outbox_continuation_profile", "UPDATE nd_outbox_continuation_profile SET physical_limit=4",
          "capacity exceeded"),
@@ -318,6 +325,12 @@ def run(binary, with_restore=False, with_saga_group=False, with_frozen_saga_grou
         expect(ok(source_gate, "/outbox/freeze"), "true")
 
         digest = ok(source_gate, "/outbox/manifest")
+        source("UPDATE nd_outbox SET delivery_parent_span_id=:'span' WHERE operation_id=:'id';",
+               span=PARENT, id=spent_child)
+        expect(call(source_gate, "/outbox/manifest"), (409, b"CONFLICT"))
+        source("UPDATE nd_outbox SET delivery_parent_span_id=:'span' WHERE operation_id=:'id';",
+               span=lineage(source, spent_parent).split("|")[1], id=spent_child)
+        expect(ok(source_gate, "/outbox/manifest"), digest)
         source("UPDATE fixture_continuation_workflow SET body=repeat('x',4097) WHERE namespace='beta';")
         expect(call(source_gate, "/outbox/manifest"), (409, b"CONFLICT"))
         source("UPDATE fixture_continuation_workflow SET body='8' WHERE namespace='beta';")

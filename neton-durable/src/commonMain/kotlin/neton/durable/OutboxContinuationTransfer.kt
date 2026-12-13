@@ -215,7 +215,9 @@ internal object OutboxContinuationTransfer {
                     OR (child.operation_id IS NOT NULL AND ((child.namespace,child.tenant,child.caller_scope,
                         child.submission_key,child.request_digest) IS DISTINCT FROM
                         (c.namespace,c.tenant,c.caller_scope,c.child_key,c.child_digest) OR message.operation_id IS NULL
-                        OR message.fanout_invocation_id IS NOT NULL))
+                        OR message.fanout_invocation_id IS NOT NULL
+                        OR message.delivery_trace_id IS DISTINCT FROM parent_event.delivery_trace_id
+                        OR message.delivery_parent_span_id IS DISTINCT FROM parent_event.delivery_parent_span_id))
                     OR EXISTS (SELECT 1 FROM claims other WHERE other.child_operation_id=c.parent_operation_id)
                 ) AS invalid
                 FROM claims c

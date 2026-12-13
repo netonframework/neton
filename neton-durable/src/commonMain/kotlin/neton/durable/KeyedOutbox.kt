@@ -170,6 +170,8 @@ class DurableClient(
             }
             val id = appendFresh(parent, continuationParent = true)
             reservations.reserve(id, continuation)
+            val trace = currentHttpTrace()
+            reservations.verifyEvent(id, parent, trace?.traceId, trace?.spanId, fresh = true)
             EnlistedMessage(id)
         }
 
@@ -182,14 +184,21 @@ class DurableClient(
         apply: suspend DbContext.(EnlistedMessage) -> Unit = {}): EnlistedMessage =
         bridge.enlistedMutation {
             require(outboxUuid.matches(parentOperationId))
-            val reserved = OutboxContinuationAdmission(db, scope).lookup(parentOperationId, submission)
+            val reservations = OutboxContinuationAdmission(db, scope)
+            val reserved = reservations.lookup(parentOperationId, submission)
                 ?: throw OutboxAdmissionRejected()
             val prior = existing(submission)
-            if (prior != null) {
-                if (prior != reserved.id) throw SubmissionConflict()
-                return@enlistedMutation EnlistedMessage(prior)
+            if (prior != null && prior != reserved.id) throw SubmissionConflict()
+            val message = EnlistedMessage(prior ?: appendFresh(submission, reserved.id, inheritedTrace = reserved.trace))
+            if (prior == null) {
+                apply(message)
+                val persisted = reservations.lookup(parentOperationId, submission)
+                if (persisted?.id != reserved.id || persisted.trace?.traceId != reserved.trace?.traceId ||
+                    persisted.trace?.parentSpanId != reserved.trace?.parentSpanId) throw OutboxAdmissionRejected()
             }
-            EnlistedMessage(appendFresh(submission, reserved.id, inheritedTrace = reserved.trace)).also { apply(it) }
+            reservations.verifyEvent(reserved.id, submission, reserved.trace?.traceId,
+                reserved.trace?.parentSpanId, fresh = prior == null)
+            message
         }
 
     internal suspend fun enqueueComposed(submission: Submission): EnlistedMessage =
@@ -227,7 +236,7 @@ class DurableClient(
         val admission = if (shared) "NOT EXISTS (SELECT 1 FROM nd_submission WHERE $SCOPED_KEY)"
             else "(SELECT count(*) FROM nd_submission) < $MAX_OUTBOX_SUBMISSIONS"
         // A delayed redemption can run in an unrelated request or a worker with no HTTP context.
-        val trace = if (inheritedTrace == null) currentHttpTrace() else null
+        val trace = if (reservedId == null) currentHttpTrace() else null
         val row = db.fetchAll("""
             WITH admitted AS (
                 INSERT INTO nd_submission(namespace, tenant, caller_scope, submission_key, request_digest, retention_until, operation_id)
