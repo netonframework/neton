@@ -498,19 +498,26 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
     }
 
     suspend fun cancel(commandScope: String, command: SagaCancelCommand, actor: String,
-        authorize: suspend () -> Boolean): CommandReceipt =
-        cancellation(commandScope, write = true).cancel(command, actor, authorize) decide@{
+        authorize: suspend () -> Boolean): CommandReceipt {
+        var expected: String? = null
+        val writer = cancellation(commandScope, command, write = true) {
+            if (expected != null && serialDecisionProof(command.sagaId, cancellation = true) != expected)
+                throw SerialSagaWriterFenced()
+        }
+        return writer.cancel(command, actor, authorize) decide@{
             val saga = lock(it.sagaId)
             if (saga == null || saga.revision != it.expectedVersion || saga.state != SerialSagaState.WAITING ||
                 saga.stop != null) return@decide CommandDecision.CONFLICT
             val pending = invocation(saga, checkNotNull(saga.current))
             stopForward(saga, pending, "CANCELLED", now())
+            expected = serialDecisionProof(saga.id, cancellation = true)
             CommandDecision.APPLIED
         }
+    }
 
     suspend fun findCancel(commandScope: String, command: SagaCancelCommand, actor: String,
         authorize: suspend () -> Boolean): CommandReceipt? =
-        cancellation(commandScope).findCancel(command, actor, authorize)
+        cancellation(commandScope, command).findCancel(command, actor, authorize)
 
     /** Recover only from trusted terminal evidence for the original uncertain invocation. The host
      * verifies that evidence before calling; [authorize] checks both operator and evidence access.
@@ -520,9 +527,10 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
         authorize: suspend () -> Boolean): CommandReceipt {
         val (scope, fingerprint) = recoveryBinding(commandScope, command, actor, authorize)
         var expected: String? = null
-        val writer = SerialSagaWriterDb(writeDb, this.scope, writerEpoch, scope, SerialCommandKind.RECOVERY, verifyBeforeCommit = {
+        val writer = SerialSagaWriterDb(writeDb, this.scope, writerEpoch, scope, SerialCommandKind.RECOVERY,
+            commandSagaId = command.ref.sagaId, verifyBeforeCommit = {
             val receipt = checkNotNull(it)
-            verifyRecoveryReceipt(this@SerialSagaRuntime.scope, receipt, fingerprint)
+            verifyRecoveryReceipt(this@SerialSagaRuntime.scope, receipt, fingerprint, effects)
             if (expected != null && serialDecisionProof(command.ref.sagaId, receipt = receipt.receiptId) != expected)
                 throw SerialSagaWriterFenced()
         })
@@ -554,7 +562,7 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
         val reader = SerialSagaWriterDb(db, this.scope, writerEpoch, kind = SerialCommandKind.RECOVERY,
             receiptRead = true, runtime = writeDb,
             verifyBeforeCommit = {
-                if (it != null) verifyRecoveryReceipt(this@SerialSagaRuntime.scope, it, fingerprint)
+                if (it != null) verifyRecoveryReceipt(this@SerialSagaRuntime.scope, it, fingerprint, effects)
             })
         return DurableCommands(reader, scope)
             .lookup(actor, command.commandId, fingerprint, authorize)
@@ -571,13 +579,24 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
         return db.serialSagaCommandScope(scope, "recovery", commandScope) to db.serialSagaDigest(command.digestInput())
     }
 
-    private suspend fun cancellation(commandScope: String, write: Boolean = false): SagaCancellation {
+    private suspend fun cancellation(commandScope: String, command: SagaCancelCommand, write: Boolean = false,
+        verify: suspend DbContext.() -> Unit = {}): SagaCancellation {
         boundary()
         require(serialKey(commandScope))
         val binding = db.serialSagaCommandScope(scope, "cancel", commandScope)
-        return SagaCancellation(if (write) SerialSagaWriterDb(writeDb, scope, writerEpoch, binding, SerialCommandKind.CANCEL)
-            else SerialSagaWriterDb(db, scope, writerEpoch, kind = SerialCommandKind.CANCEL,
-                receiptRead = true, runtime = writeDb), binding)
+        return SagaCancellation(SerialSagaWriterDb(if (write) writeDb else db, scope, writerEpoch,
+            if (write) binding else null, SerialCommandKind.CANCEL, receiptRead = !write, runtime = writeDb,
+            commandSagaId = command.sagaId, verifyBeforeCommit = { receipt ->
+                if (receipt?.decision == CommandDecision.APPLIED) {
+                    verify()
+                    if (fetchAll("""
+                        SELECT 1 FROM ns_serial_saga s JOIN ns_saga_start b USING(saga_id)
+                        WHERE $SCOPE AND s.saga_id=CAST(:id AS uuid) AND s.stop_reason='CANCELLED'
+                          AND s.revision > :version $effects
+                    """.trimIndent(), scopeArgs + mapOf("id" to command.sagaId, "version" to command.expectedVersion))
+                        .size != 1) throw SerialSagaWriterFenced()
+                }
+            }), binding)
     }
 
     private suspend fun DbContext.claim(recoverCapacity: Boolean): Work? {

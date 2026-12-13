@@ -128,7 +128,7 @@ class SerialSagaAuthorityRead(private val target: DbContext, private val plan: S
     private suspend fun DbContext.readAudit(actor: String, predicate: String,
         args: Map<String, String>, expected: SerialCommandKind? = null): AuthorityLookup<SerialSagaManagementAudit> {
         val row = fetchAll("""
-            SELECT c.receipt_id::text AS receipt,c.command_id,c.outcome,c.scope,c.digest,${recoveryColumns(serialRetentionInstalled())},
+            SELECT c.receipt_id::text AS receipt,c.command_id,c.outcome,c.scope,c.digest,${recoveryColumns(serialRetentionInstalled(), effects)},
                    a.outcome AS audit_outcome,
                    m.command_scope IS NOT NULL AS registered,to_jsonb(m)->>'command_kind' AS kind,
                    floor(extract(epoch FROM a.decided_at)*1000)::bigint AS decided

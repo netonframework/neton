@@ -157,7 +157,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
     assert not cancellation_drift or interruption == "CANCELLED"
     assert not late_after_stop or interruption == "CANCELLED"
     assert not dynamic_commands or manual
-    assert not business_start or (migrate and (dependencies or next_hop))
+    assert not business_start or manual or (migrate and (dependencies or next_hop))
     assert not terminal_wait or migrate
     assert not next_hop or migrate
     assert not settlement_lock or (migrate and settlement_lock in ("checkpoint", "intent", "live", "write", "lease", "deferred-lease"))
@@ -1724,6 +1724,42 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
         if business_start:
             expect(coordinator(effects), f"{saga}|7")
             expect(call("start", start_wire.replace("original", "without-effect")), (503, b"CAPACITY"))
+            guard = """
+                SELECT to_jsonb(s),to_jsonb(i),to_jsonb(p),(SELECT count(*) FROM nd_management_audit)
+                FROM ns_serial_saga s JOIN ns_serial_saga_intent i USING(saga_id)
+                JOIN ns_serial_saga_pending_capacity p USING(invocation_id);
+            """
+            before_cancel = coordinator(guard)
+            cancel_probe = json.dumps(dict(sagaId=saga, commandId="cancel-probe", reason="test",
+                                           expectedVersion=int(coordinator("SELECT revision FROM ns_serial_saga;"))))
+            coordinator("""
+                CREATE SEQUENCE cancel_probe_seen;
+                CREATE FUNCTION alter_cancellation() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    UPDATE fixture_start_effect SET amount=amount+1;
+                    IF FOUND THEN PERFORM nextval('cancel_probe_seen'); END IF;
+                    RETURN NEW;
+                END $$;
+                CREATE CONSTRAINT TRIGGER alter_cancellation AFTER INSERT ON nd_management_audit
+                    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION alter_cancellation();
+            """)
+            expect(call("cancel", cancel_probe, operator), (409, b"FENCED"))
+            expect(coordinator("SELECT is_called FROM cancel_probe_seen;"), "t")
+            expect(coordinator(guard), before_cancel)
+            expect(coordinator(effects), f"{saga}|7")
+            expect(call("cancel-status", cancel_probe, operator), (404, b"UNKNOWN"))
+            coordinator("""
+                DROP TRIGGER alter_cancellation ON nd_management_audit;
+                CREATE TRIGGER alter_cancellation AFTER INSERT ON nd_management_command
+                    FOR EACH ROW EXECUTE FUNCTION alter_cancellation();
+            """)
+            expect(call("cancel", cancel_probe, operator), (409, b"FENCED"))
+            expect(coordinator("SELECT last_value FROM cancel_probe_seen;"), "2")
+            expect(coordinator(guard), before_cancel)
+            expect(coordinator(effects), f"{saga}|7")
+            expect(call("cancel-status", cancel_probe, operator), (404, b"UNKNOWN"))
+            coordinator("DROP TRIGGER alter_cancellation ON nd_management_command; DROP FUNCTION alter_cancellation();")
+            print("DC-31 cancel PASS: changed business row rolls back decision, capacity and checkpoint")
         if backup:
             command = json.dumps(dict(sagaId=saga, commandId="archived-conflict", expectedRevision=0))
             archived_receipt = call("archive", command, operator)
@@ -2828,6 +2864,22 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             cancel = json.dumps({"sagaId": saga, "commandId": "cancel-after-capture", "expectedVersion": revision,
                                  "reason": "customer cancelled"})
             expect(call("cancel", cancel), (401, b"UNAUTHORIZED"))
+            coordinator("""
+                CREATE SEQUENCE cancellation_revision_seen;
+                CREATE FUNCTION change_cancel_revision() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    UPDATE ns_serial_saga SET revision=revision+1 WHERE stop_reason='CANCELLED';
+                    IF FOUND THEN PERFORM nextval('cancellation_revision_seen'); END IF;
+                    RETURN NEW;
+                END $$;
+                CREATE CONSTRAINT TRIGGER change_cancel_revision AFTER INSERT ON nd_management_audit
+                    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION change_cancel_revision();
+            """)
+            expect(call("cancel", cancel, operator), (409, b"FENCED"))
+            expect(coordinator("SELECT is_called FROM cancellation_revision_seen;"), "t")
+            expect(coordinator("SELECT revision,stop_reason IS NULL FROM ns_serial_saga;"), f"{revision}|t")
+            expect(call("cancel-status", cancel, operator), (404, b"UNKNOWN"))
+            coordinator("DROP TRIGGER change_cancel_revision ON nd_management_audit; DROP FUNCTION change_cancel_revision();")
             cancellation = call("cancel", cancel, operator)
             expect(cancellation[0], 200)
             expect(json.loads(cancellation[1])["decision"], "APPLIED")
@@ -2850,6 +2902,13 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             expect(call("cancel-status", cancel, operator), cancellation)
             expect(call("cancel", cancel, operator), cancellation)
             expect(coordinator("SELECT stop_reason FROM ns_serial_saga;"), "CANCELLED")
+            coordinator("UPDATE ns_serial_saga SET stop_reason='OTHER';")
+            for route in ("cancel-status", "cancel"):
+                expect(call(route, cancel, operator), (409, b"FENCED"))
+            coordinator("UPDATE ns_serial_saga SET stop_reason='CANCELLED';")
+            expect(call("cancel-status", cancel, operator), cancellation)
+            expect(coordinator("SELECT count(*) FROM nd_management_command WHERE command_id='cancel-after-capture';"), "1")
+            print("DC-31 automatic cancellation PASS: changed revision rolls back; damaged stop fences original receipt")
         else:
             make_due()
             progress()
@@ -2969,6 +3028,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             seen_traffic = traffic.copy()
             for count, mutation in enumerate((
                 "DELETE FROM ns_serial_saga_pending_capacity WHERE lane='COMPENSATION'",
+                *(("UPDATE fixture_start_effect SET amount=amount+1",) if business_start else ()),
                 "UPDATE ns_serial_saga_pending_capacity SET lane='NORMAL' WHERE lane='COMPENSATION'",
                 "UPDATE ns_serial_saga_scope_capacity SET pool=NULL WHERE pool='serial-fixture'",
                 """INSERT INTO ns_serial_saga_worker_capacity(scope,invocation_id,lane,attempt,lease_until_ms)
@@ -2992,6 +3052,8 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                     coordinator("""DROP TRIGGER drift_release_capacity ON nd_management_audit;
                                    DROP FUNCTION drift_release_capacity();""")
                 expect(coordinator(capacity_before), baseline)
+                if business_start:
+                    expect(coordinator(effects), f"{saga}|7")
                 expect(call("recover-status", wire, operator), (404, b"UNKNOWN"))
                 expect(traffic, seen_traffic)
             peer, peer_port = boot()
@@ -3839,6 +3901,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 print("DC-21/DC-18 active restore PASS: an eligible Saga intent keeps its slot without claiming or dispatching")
         elif manual:
             plan = json.dumps(dict(migrationId="move-archived", source=source_endpoint, target=target_endpoint,
+                                   **({"businessTables": tables_in_plan} if business_start else {}),
                                    scope=dict(namespace="serial-fixture", tenant="local", caller="checkout"),
                                    legacyCommandScopes=[] if dynamic_commands else ["checkout"], capacityPool="serial-fixture"))
             audit_sql = """
@@ -4009,6 +4072,18 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             expect(call("result", json.dumps(capture)), (200, b"DUPLICATE"))
             expect(call("tick"), (200, b"IDLE"))
             recovery_key = json.dumps(dict(plan=json.loads(plan), kind="recover", commandId="refund-recovery"))
+            if business_start:
+                expect(target(effects), f"{saga}|7")
+                target("DELETE FROM fixture_start_effect;")
+                for action in ("recover", "recover-status"):
+                    expect(call(action, wire, operator), (503, b"UNKNOWN"))
+                expect(call("management-audit", recovery_key, operator), (503, b"UNKNOWN"))
+                by_receipt = json.dumps(dict(plan=json.loads(plan), receiptId=receipt))
+                expect(call("management-audit", by_receipt, operator), (503, b"UNKNOWN"))
+                expect((target(audit_sql), target(archived_sql)), before)
+                target("INSERT INTO fixture_start_effect SELECT saga_id,7 FROM ns_saga_start;")
+                expect(call("recover-status", wire, operator), (200, body))
+                print("DC-39 recovery PASS: missing migrated effect fences archived recovery and its audit")
             archive_key = json.dumps(dict(plan=json.loads(plan), kind="archive", commandId="archive-first"))
             for identity, command_id, by_key in ((receipt, "refund-recovery", recovery_key),
                                                  (json.loads(archived_receipt)["receiptId"], "archive-first", archive_key)):
@@ -4291,6 +4366,7 @@ if __name__ == "__main__":
             run(binary, recovery_race=order)
         run(binary, manual=True)
         run(binary, manual=True, dynamic_commands=True)
+        run(binary, manual=True, business_start=True, linked_business=True)
         raise SystemExit(0)
     if args.transition_integrity_only:
         run(binary, transition_integrity=True)
@@ -4336,6 +4412,7 @@ if __name__ == "__main__":
     run(binary, version_rollout=True)
     run(binary, manual=True)
     run(binary, manual=True, dynamic_commands=True)
+    run(binary, manual=True, business_start=True, linked_business=True)
     run(binary, migrate=True, terminal_wait=True)
     run(binary, migrate=True, next_hop=True)
     run(binary, migrate=True, next_hop=True, business_start=True)

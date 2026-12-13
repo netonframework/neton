@@ -39,7 +39,8 @@ class SerialSagaArchive internal constructor(private val db: DbContext, private 
         val (domain, fingerprint) = binding(command, actor, authorize)
         val key = mapOf("id" to command.sagaId)
         var expected: String? = null
-        val writer = SerialSagaWriterDb(db, scope, writerEpoch, domain, SerialCommandKind.ARCHIVE, runtime = runtime, verifyBeforeCommit = {
+        val writer = SerialSagaWriterDb(db, scope, writerEpoch, domain, SerialCommandKind.ARCHIVE,
+            runtime = runtime, commandSagaId = command.sagaId, verifyBeforeCommit = {
             if (expected != null && archiveProof(key) != expected) throw SerialSagaWriterFenced()
             if (expected == null && it?.decision == CommandDecision.APPLIED) verifyArchived(scope, command, domain, effects)
         })
@@ -239,7 +240,7 @@ internal fun archiveCommandDigestSql(quotedCommand: String) = """
         (s.revision-1)::text || '}', 'UTF8')),'hex')
 """.trimIndent()
 
-private const val businessDigest = "encode(sha256(convert_to(to_jsonb(e)::text,'UTF8')),'hex')"
+internal const val businessDigest = "encode(sha256(convert_to(to_jsonb(e)::text,'UTF8')),'hex')"
 
 internal suspend fun DbContext.verifyArchiveAudit(scope: SagaStartScope, domain: String, commandId: String, digest: String,
     effects: String) {

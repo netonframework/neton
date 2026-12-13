@@ -249,8 +249,23 @@ internal class SerialSagaWriterDb(
     private val receiptRead: Boolean = false,
     // Read-only receipts and archive commands need the binding, not a capacity reservation.
     private val runtime: SerialSagaCapacityDb? = db as? SerialSagaCapacityDb,
+    private val commandSagaId: String? = null,
     private val verifyBeforeCommit: (suspend DbContext.(CommandReceipt?) -> Unit)? = null,
 ) : DbContext by db {
+    // Include command registration and reservation triggers, not just the decision callback.
+    private suspend fun DbContext.businessWitness(lock: Boolean): String? {
+        val tables = runtime?.businessTables.orEmpty()
+        val id = commandSagaId ?: return null
+        if (receiptRead || tables.isEmpty() || !id.matches(Regex("[0-9a-f]{32}"))) return null
+        val fields = tables.joinToString(",") { table ->
+            """(SELECT $businessDigest FROM public."$table" e WHERE e.saga_id=b.saga_id ${if (lock) "FOR SHARE" else ""})"""
+        }
+        return fetchAll("""
+            SELECT jsonb_build_array($fields)::text AS witness FROM ns_saga_start b
+            WHERE b.saga_id=CAST(:id AS uuid) AND b.namespace=:ns AND b.tenant=:tenant AND b.caller_scope=:caller
+        """.trimIndent(), scope.serialArgs + ("id" to id)).singleOrNull()?.string("witness")
+    }
+
     @OptIn(neton.core.annotations.InternalNetonApi::class)
     override suspend fun <R> transaction(block: suspend DbContext.() -> R): R = db.transaction {
         if (receiptRead) {
@@ -288,6 +303,7 @@ internal class SerialSagaWriterDb(
         }
         val registered = commandScope != null && installed
         val typed = registered && hasCommandKind()
+        val previous = businessWitness(lock = false)
         if (registered) registerSerialCommand(scope, checkNotNull(commandScope), checkNotNull(kind), typed)
         val result = block()
         if (receiptRead && installed && result is CommandReceipt && kind != null) {
@@ -309,6 +325,7 @@ internal class SerialSagaWriterDb(
                 SELECT 1 FROM ns_serial_saga_recovery_evidence WHERE receipt_id=CAST(:receipt AS uuid)
             """.trimIndent(), mapOf("receipt" to result.receiptId)).isNotEmpty()) throw CommandEvidenceUnavailable()
         }
+        if (businessWitness(lock = true) != previous) throw SerialSagaWriterFenced()
         verifyBeforeCommit?.invoke(this, result as CommandReceipt?)
         if (registered) {
             // Audit triggers run in this transaction and can invalidate the migration index.

@@ -8,7 +8,7 @@ import neton.durable.CommandEvidenceUnavailable
 import neton.durable.CommandReceipt
 
 // Read the binding with the decision. An inner join would hide a missing proof.
-internal fun recoveryColumns(countArchive: Boolean): String {
+internal fun recoveryColumns(countArchive: Boolean, effects: String = ""): String {
     // Archive consumes a separate revision; it cannot prove that recovery advanced the CAS.
     val archiveDelta = if (countArchive) """
         CASE WHEN EXISTS (SELECT 1 FROM ns_serial_saga_retention r
@@ -18,7 +18,7 @@ internal fun recoveryColumns(countArchive: Boolean): String {
     e.evidence_id,e.expected_revision,e.invocation_id,replace(b.saga_id::text,'-','') AS recovery_saga,
     b.flow_version,i.step_id,i.direction,i.result_json,i.succeeded,i.result_schema,i.attempt,
     EXISTS (SELECT 1 FROM ns_serial_saga checkpoint WHERE checkpoint.saga_id=e.saga_id
-            AND checkpoint.revision - ($archiveDelta) > e.expected_revision) AS recovery_advanced
+            AND checkpoint.revision - ($archiveDelta) > e.expected_revision $effects) AS recovery_advanced
 """
 }
 internal const val RECOVERY_JOINS = """
@@ -41,7 +41,7 @@ internal suspend fun DbContext.localWithoutRecovery(scope: SagaStartScope): Bool
 // The checkpoint is locked by the caller. Only the new receipt (verified separately)
 // or the first conflict bit may differ across evidence and deferred audit writes.
 internal suspend fun DbContext.serialDecisionProof(id: String, mark: String? = null, receipt: String? = null,
-    archiveDomain: String? = null): String {
+    archiveDomain: String? = null, cancellation: Boolean = false): String {
     val schema = fetchAll("""
         SELECT to_regclass('ns_serial_saga_retention') IS NOT NULL AS retention,
                to_regclass('ns_serial_saga_command_scope') IS NOT NULL AS registry,
@@ -74,7 +74,10 @@ internal suspend fun DbContext.serialDecisionProof(id: String, mark: String? = n
          LEFT JOIN nd_management_command c USING(receipt_id)
          LEFT JOIN nd_management_audit a USING(receipt_id)
          WHERE e.saga_id=s.saga_id AND e.receipt_id IS DISTINCT FROM CAST(CAST(:receipt AS text) AS uuid))
-    """.trimIndent() else {
+    """.trimIndent() else if (cancellation) {
+        // V012 is optional for cancellation. The writer separately fences migrated history.
+        "'no-local-recovery'::text"
+    } else {
         if (!schema.boolean("registry") || receipt != null || archiveDomain == null) throw SerialSagaWriterFenced()
         val owner = fetchAll("""
             SELECT namespace,tenant,caller_scope FROM ns_saga_start WHERE saga_id=CAST(:id AS uuid)
@@ -117,9 +120,10 @@ internal fun Row.recoveryRequest(): String {
         ref, result, string("evidence_id")).digestInput()
 }
 
-internal suspend fun DbContext.verifyRecoveryReceipt(scope: SagaStartScope, receipt: CommandReceipt, digest: String) {
+internal suspend fun DbContext.verifyRecoveryReceipt(scope: SagaStartScope, receipt: CommandReceipt, digest: String,
+    effects: String) {
     val row = fetchAll("""
-        SELECT c.command_id,c.outcome,${recoveryColumns(serialRetentionInstalled())}
+        SELECT c.command_id,c.outcome,${recoveryColumns(serialRetentionInstalled(), effects)}
         FROM nd_management_command c $RECOVERY_JOINS
         WHERE c.receipt_id=CAST(:receipt AS uuid)
     """.trimIndent(), scope.serialArgs + ("receipt" to receipt.receiptId)).singleOrNull()
