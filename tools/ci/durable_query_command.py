@@ -573,6 +573,34 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
             live = dict(command, identity=dict(identity, messageId="unblocked", invocationId="unblocked"))
             body = json.dumps(dict(key="live", commands=[live], retentionUntil=deadline + 600))
             expect(request(sender_port, "/outbox/query-commands", body, send_token)[0], 200)
+            snapshot = "SELECT to_jsonb(t) FROM nd_result_target t ORDER BY message_id FOR UPDATE;"
+            before = src(snapshot)
+            src("""
+                CREATE SEQUENCE query_sweep_claim_witness;
+                CREATE FUNCTION damage_query_sweep() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    UPDATE nd_result_target SET query_dispatch=query_dispatch-'attempts'
+                    WHERE message_id='command-dispatch' AND query_dispatch->>'state'='NEEDS_ATTENTION'
+                      AND query_dispatch->>'lastFailure'='ATTEMPTS_EXHAUSTED';
+                    IF NOT FOUND THEN RAISE EXCEPTION 'missing prior QUERY sweep'; END IF;
+                    PERFORM nextval('query_sweep_claim_witness');
+                    RETURN NULL;
+                END $$;
+                CREATE CONSTRAINT TRIGGER damage_query_sweep AFTER UPDATE ON nd_result_target
+                    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+                    WHEN (NEW.message_id='unblocked' AND NEW.query_dispatch->>'state'='LEASED')
+                    EXECUTE FUNCTION damage_query_sweep();
+            """)
+            damaged, _ = boot_sender()
+            wait_for(lambda: src("SELECT is_called FROM query_sweep_claim_witness;"), lambda seen: seen == "t",
+                     "QUERY claim changed the exhausted target in the same transaction")
+            # Wait for the witnessed transaction to finish before stopping the worker.
+            expect(src(snapshot), before)
+            stop(damaged)
+            expect((wires, lookups), ([], []))
+            expect(dst("SELECT balance,applies FROM ledger;"), "0|0")
+            src("DROP TRIGGER damage_query_sweep ON nd_result_target;")
+            print("DC-05/DC-39 QUERY PASS: claim-trigger drift rolls back both targets before HTTP")
             with _hold_fixture_lock(src, "SELECT pg_backend_pid() FROM nd_result_target "
                                     "WHERE message_id='command-dispatch' FOR UPDATE;",
                                     "exhausted QUERY row"):

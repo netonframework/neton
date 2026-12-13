@@ -641,6 +641,35 @@ def recover_mixed_expiry(binary):
         expect(seen, [attempted])
         sql("DROP TRIGGER damage_quarantine ON nd_outbox;")
 
+        # The final claim in this same transaction must not invalidate its earlier sweep.
+        sql("""
+            CREATE FUNCTION damage_swept_peer() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                UPDATE nd_outbox SET payload=payload||'0' WHERE message_id=(
+                    SELECT message_id FROM nd_outbox WHERE delivery_state='QUARANTINED'
+                    ORDER BY message_id LIMIT 1
+                );
+                IF NOT FOUND THEN RAISE EXCEPTION 'expected a swept peer'; END IF;
+                PERFORM nextval('quarantine_witness');
+                RETURN NULL;
+            END $$;
+        """)
+        for kind, timing in (("", ""), ("CONSTRAINT", "DEFERRABLE INITIALLY DEFERRED")):
+            sql("""
+                ALTER SEQUENCE quarantine_witness RESTART;
+                CREATE :kind TRIGGER damage_swept_peer AFTER UPDATE OF delivery_state ON nd_outbox :timing
+                    FOR EACH ROW WHEN (NEW.delivery_state='LEASED') EXECUTE FUNCTION damage_swept_peer();
+            """, kind=kind, timing=timing)
+            damaged, _ = start(stack, binary, "outbox", sender_uri, auth, relay.server_port)
+            wait_for(lambda: sql("SELECT is_called FROM quarantine_witness;"), lambda value: value == "t",
+                     "EVENT claim changed a swept peer")
+            expect(sql(snapshot), before)
+            stop(damaged)
+            expect(seen, [attempted])
+            expect(recv_sql("SELECT balance,applies FROM ledger;"), "7|1")
+            sql("DROP TRIGGER damage_swept_peer ON nd_outbox;")
+        print("DC-05/DC-11 EVENT PASS: claim drift rolls back the full sweep and attempt before network I/O")
+
         # Keep an older expired row locked across both live sends. One worker makes its first
         # sweep observable while the first healthy receipt is held at the relay.
         locked = unsent[0]

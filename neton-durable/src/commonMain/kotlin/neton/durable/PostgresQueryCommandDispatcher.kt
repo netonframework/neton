@@ -63,17 +63,17 @@ class PostgresQueryCommandDispatcher(private val db: DbContext, private val scop
     private fun Row.claimKey() = mapOf("id" to string("id"), "target" to string("target_id"),
         "token" to string("token"), "dispatch" to string("expected"), "envelope" to string("envelope"))
 
-    private suspend fun claim(onWorkerFailure: () -> Unit, acquire: suspend DbContext.() -> Row?): Row? {
+    private suspend fun claim(onWorkerFailure: () -> Unit, sweep: (suspend DbContext.() -> Row)? = null,
+        acquire: suspend DbContext.() -> Row?): Row? {
         currentCoroutineContext().ensureActive()
         var isolated = false
-        val claimed = bridge.standalone(write = true) {
-            currentCoroutineContext().ensureActive()
-            val row = acquire() ?: return@standalone null
+        suspend fun DbContext.checkedClaim(): Row? {
+            val row = acquire() ?: return null
             check(row.boolean("installed")) { "QUERY claim skipped a locked target" }
             flushDurableWrites()
             val id = row.string("id")
             check(fetchAll("SELECT 1 FROM nd_result_target t WHERE $intact", row.claimKey()).size == 1)
-            if (hasCompleteSenderPlan(id)) return@standalone row
+            if (hasCompleteSenderPlan(id)) return row
             // No wire left the process. Undo the provisional send attempt, never a prior handoff.
             val isolation = fetchAll("""
                 WITH invalid AS MATERIALIZED (
@@ -89,7 +89,15 @@ class PostgresQueryCommandDispatcher(private val db: DbContext, private val scop
             check(isolation.stringOrNull("proof") != null)
             verifyIsolation(isolation)
             isolated = true
-            null
+            return null
+        }
+        val claimed = bridge.standalone(write = true) {
+            currentCoroutineContext().ensureActive()
+            val exhausted = sweep?.invoke(this)
+            val candidate = checkedClaim()
+            // Both claim and PLAN_INTEGRITY triggers can rewrite earlier quarantines.
+            if (exhausted != null) verifyIsolation(exhausted)
+            candidate
         }
         if (isolated) reportWorkerFailure(onWorkerFailure)
         return claimed
@@ -145,8 +153,8 @@ class PostgresQueryCommandDispatcher(private val db: DbContext, private val scop
     }
 
     private suspend fun dispatch(onWorkerFailure: () -> Unit): Boolean {
-        val row = claim(onWorkerFailure) {
-            val isolation = fetchAll("""
+        val row = claim(onWorkerFailure, sweep = {
+            fetchAll("""
                 WITH invalid AS MATERIALIZED (
                     SELECT t.operation_id,t.target_id,$envelope AS envelope,
                         jsonb_build_object('state','NEEDS_ATTENTION',
@@ -163,7 +171,7 @@ class PostgresQueryCommandDispatcher(private val db: DbContext, private val scop
                 )
                 $isolateTargets
             """.trimIndent(), args).single()
-            verifyIsolation(isolation)
+        }) {
             fetchAll("""
                 WITH due AS MATERIALIZED (
                     SELECT t.operation_id,t.target_id,t.message_id,t.request_digest,p.invocation_id,$envelope AS envelope,

@@ -199,24 +199,12 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
         """.trimIndent(), mapOf("attempts" to maxAttempts)).single()
         check(quarantine.boolean("intact")) { "EVENT quarantine skipped a locked delivery" }
         val proof = quarantine.stringOrNull("proof")
-        if (proof != null) {
-            flushDurableWrites()
-            check(fetchAll("""
-                SELECT 1 FROM jsonb_to_recordset(CAST(:proof AS jsonb)) AS e(message_id uuid,outcome text,digest text)
-                LEFT JOIN nd_outbox o USING(message_id)
-                WHERE o.delivery_state IS DISTINCT FROM 'QUARANTINED' OR o.lease_token IS NOT NULL
-                  OR o.lease_until IS NOT NULL OR o.last_outcome IS DISTINCT FROM e.outcome
-                  OR encode(sha256(convert_to((to_jsonb(o)-'delivery_state'-'lease_token'-'lease_until'-'last_outcome')::text,
-                       'UTF8')),'hex') IS DISTINCT FROM e.digest
-                LIMIT 1
-            """.trimIndent(), mapOf("proof" to proof)).isEmpty()) { "EVENT quarantine changed a locked delivery" }
-        }
         if (fetchAll("""
             SELECT count(*) AS n FROM nd_outbox WHERE delivery_state='LEASED'
               AND LEAST(lease_until,to_timestamp(accept_until))>clock_timestamp()
         """.trimIndent())
             .single().long("n") >= limit) {
-            verifyAdmission(admission)
+            verifyAdmission(admission, proof)
             return@dispatchTransaction null
         }
         val row = fetchAll("""
@@ -245,7 +233,7 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
             FROM due LEFT JOIN claimed ON claimed.message_id=due.message_id::text
         """.trimIndent(), limits).singleOrNull()
         if (row == null) {
-            verifyAdmission(admission)
+            verifyAdmission(admission, proof)
             return@dispatchTransaction null
         }
         check(row.boolean("installed")) { "EVENT claim skipped a locked delivery" }
@@ -255,7 +243,7 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
             "granted" to row.string("granted"), "scheduled" to row.string("scheduled"),
             "fingerprint" to row.string("fingerprint"))
         // Include deferred triggers in the wire digest check before commit.
-        verifyAdmission(admission)
+        verifyAdmission(admission, proof)
         val digest = fetchAll("""
             SELECT encode(sha256(convert_to(:input,'UTF8')),'hex') AS digest FROM nd_outbox o
             WHERE $ownedClaim AND o.lease_until=CAST(CAST(:granted AS text) AS timestamptz)
@@ -264,9 +252,21 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
         Claim(event.copy(identity = event.identity.copy(requestDigest = digest)), row.int("attempts"), trace, key)
     }
 
-    private suspend fun DbContext.verifyAdmission(admission: Row) {
+    private suspend fun DbContext.verifyAdmission(admission: Row, proof: String? = null) {
         flushDurableWrites()
         verifyLockedOutboxWriter(admission.string("writer_tuple"))
+        // A later claim in the same transaction can still change swept rows.
+        if (proof != null) {
+            check(fetchAll("""
+                SELECT 1 FROM jsonb_to_recordset(CAST(:proof AS jsonb)) AS e(message_id uuid,outcome text,digest text)
+                LEFT JOIN nd_outbox o USING(message_id)
+                WHERE o.delivery_state IS DISTINCT FROM 'QUARANTINED' OR o.lease_token IS NOT NULL
+                  OR o.lease_until IS NOT NULL OR o.last_outcome IS DISTINCT FROM e.outcome
+                  OR encode(sha256(convert_to((to_jsonb(o)-'delivery_state'-'lease_token'-'lease_until'-'last_outcome')::text,
+                       'UTF8')),'hex') IS DISTINCT FROM e.digest
+                LIMIT 1
+            """.trimIndent(), mapOf("proof" to proof)).isEmpty()) { "EVENT quarantine changed a locked delivery" }
+        }
     }
 
     private suspend fun renew(key: Map<String, String>): Map<String, String>? = dispatchTransaction {
