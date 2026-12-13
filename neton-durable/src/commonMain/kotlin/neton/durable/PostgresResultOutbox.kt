@@ -289,6 +289,18 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
      */
     suspend fun status(receiptId: String): ResultDeliveryStatus? = statusAt(receiptId, null)
 
+    /** Observe only; never deliver or reschedule a RESULT from a waiter. */
+    suspend fun awaitDelivery(receiptId: String, waitMillis: Long,
+        authorize: suspend () -> Boolean): AuthorityLookup<ResultDeliveryStatus> {
+        require(outboxUuid.matches(receiptId))
+        db.requireStandaloneInbox()
+        return pollResultDelivery(waitMillis) {
+            authorizedAuthorityRead(authorize) {
+                status(receiptId)?.let { AuthorityLookup.Found(it) } ?: AuthorityLookup.NotFound
+            }
+        }
+    }
+
     internal suspend fun statusAt(receiptId: String, proof: MigrationActivationReceipt?): ResultDeliveryStatus? {
         require(outboxUuid.matches(receiptId))
         return db.inboxTransaction(scope, InboxProfile.ASYNC, proof) {
@@ -511,7 +523,8 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
     }
 
     private fun recoveryProjection(lock: Boolean, optionalAudit: Boolean) = """
-        SELECT q.receipt_id::text AS id,q.state,q.attempts,q.last_failure,q.wire,q.send_until,
+        SELECT q.receipt_id::text AS id,q.state,q.attempts,q.wire,q.send_until,
+            ${if (optionalAudit) "to_jsonb(q)->>'last_failure'" else "q.last_failure"} AS last_failure,
             ${if (optionalAudit) "to_jsonb(q)->>'recovery_audit'" else "q.recovery_audit::text"} AS recovery_audit,
             CASE WHEN to_jsonb(q)->>'recovery_audit' IS NOT NULL THEN
                 encode(sha256(convert_to(jsonb_build_array('neton-result-audit-v1',q.receipt_id,q.wire,

@@ -106,6 +106,10 @@ def run(binary):
             expect(status, 202)
             expect(json.loads(body), received)
             expect(request(port_b, "/async/accept", envelope(8), token), (409, b"ID_CONFLICT"))
+            expect(request(port_a, "/async/wait", wire)[0], 401)
+            status, body = request(port_a, "/async/wait", wire, token)
+            expect(status, 202)
+            expect(json.loads(body), received)
             untouched()
 
         deadline = time.monotonic() + 7
@@ -120,6 +124,9 @@ def run(binary):
             raise AssertionError("workers did not recover the persisted envelope")
 
         completed = dict(received, state="SUCCEEDED", result="credited:7")
+        wait_status, wait_body = request(port_a, "/async/wait", wire, token)
+        expect(wait_status, 200)
+        expect(json.loads(wait_body), completed)
         expect(json.loads(body), completed)
         expect(sql("SELECT balance,applies FROM ledger;"), "7|1")
         expect(sql("SELECT receipt_id,payload,result FROM nd_async_inbox;"), f"{receipt_id}|credit:v1:7|credited:7")

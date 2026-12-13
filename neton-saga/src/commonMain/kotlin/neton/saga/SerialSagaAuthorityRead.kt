@@ -6,6 +6,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import neton.database.api.DbContext
+import neton.database.api.Row
 import neton.database.sql.PostgresDialect
 import neton.durable.AuthorityLookup
 import neton.durable.CommandDecision
@@ -32,17 +33,35 @@ sealed interface SerialSagaAuthorityStatus {
     data object Forbidden : SerialSagaAuthorityStatus
 }
 
-internal suspend fun awaitSerialSagaTerminal(waitMillis: Long,
+internal fun Row?.serialAuthorityStatus(epoch: Long): SerialSagaAuthorityStatus {
+    if (this == null) return SerialSagaAuthorityStatus.NotFound
+    if (!boolean("complete")) return SerialSagaAuthorityStatus.Unknown
+    return SerialSagaAuthorityStatus.Found(SerialSagaAuthorityView(string("saga_id"), string("flow_name"),
+        int("flow_version"), int("revision"), SerialSagaState.valueOf(string("state")),
+        stringOrNull("current_invocation"), epoch))
+}
+
+internal suspend fun awaitSerialSagaTerminal(waitMillis: Long, timeSource: TimeSource = TimeSource.Monotonic,
     read: suspend () -> SerialSagaAuthorityStatus): SerialSagaAuthorityStatus {
     require(waitMillis in 0..60_000)
-    val clock = TimeSource.Monotonic.markNow()
+    val clock = timeSource.markNow()
     return withTimeoutOrNull(if (waitMillis == 0L) 5_000L else waitMillis) {
         var observation = read()
+        var finalPoll = false
         while (waitMillis > 0 && observation is SerialSagaAuthorityStatus.Found &&
             observation.view.state != SerialSagaState.SUCCEEDED &&
             observation.view.state != SerialSagaState.COMPENSATED) {
+            val remaining = waitMillis - clock.elapsedNow().inWholeMilliseconds
+            if (remaining <= 0) return@withTimeoutOrNull SerialSagaAuthorityStatus.Unknown
+            if (finalPoll) {
+                delay(remaining)
+                return@withTimeoutOrNull SerialSagaAuthorityStatus.Unknown
+            }
+            // Leave up to 25 ms for the final authorized read, even for sub-poll budgets.
+            val untilFinal = remaining - minOf(25L, (remaining + 1) / 2)
+            finalPoll = untilFinal <= 100
+            delay(minOf(100L, untilFinal))
             if (clock.elapsedNow().inWholeMilliseconds >= waitMillis) return@withTimeoutOrNull SerialSagaAuthorityStatus.Unknown
-            delay(100)
             observation = read()
         }
         currentCoroutineContext().ensureActive()
@@ -174,12 +193,7 @@ class SerialSagaAuthorityRead(private val target: DbContext, private val plan: S
     private suspend fun observe(predicate: String, args: Map<String, String>,
         authorize: suspend () -> Boolean): SerialSagaAuthorityStatus =
         atTarget({ SerialSagaAuthorityStatus.Forbidden }, SerialSagaAuthorityStatus.Unknown, authorize) {
-            val row = serialStartView(plan.scope, plan.capacityPool, effects, predicate, args)
-                ?: return@atTarget SerialSagaAuthorityStatus.NotFound
-            if (!row.boolean("complete")) return@atTarget SerialSagaAuthorityStatus.Unknown
-            SerialSagaAuthorityStatus.Found(SerialSagaAuthorityView(row.string("saga_id"), row.string("flow_name"),
-                row.int("flow_version"), row.int("revision"), SerialSagaState.valueOf(row.string("state")),
-                row.stringOrNull("current_invocation"), plan.target.epoch))
+            serialStartView(plan.scope, plan.capacityPool, effects, predicate, args).serialAuthorityStatus(plan.target.epoch)
         }
 
     private suspend fun <T> atTarget(denied: () -> T, unknown: T, authorize: suspend () -> Boolean,

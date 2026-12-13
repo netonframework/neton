@@ -94,6 +94,7 @@ internal suspend fun resultInboxCutover(source: DbContext, target: DbContext, ac
             check(summary.copy(oldestUnconfirmedAgeMillis = null) == expectedSummary)
         }
         check(routed.lookupResultDelivery(original) == AuthorityLookup.Unknown)
+        check(routed.awaitResultDelivery(original, 0) { true } == AuthorityLookup.Unknown)
         check(routed.lookupResultSummary() == AuthorityLookup.Unknown)
         val retirement = from.retire(sourceOwner, plan, to::reservation)
         check(routed.lookupResultDelivery(missing) == AuthorityLookup.Unknown)
@@ -137,6 +138,14 @@ internal suspend fun resultInboxCutover(source: DbContext, target: DbContext, ac
             result.value.attempts == sourceResult.int("attempts") &&
             result.value.lastFailure?.name == sourceResult.stringOrNull("last_failure"))
         check(routed.lookupResultDelivery(missing) == AuthorityLookup.NotFound)
+        check(routed.awaitResultDelivery(original, 0) { true } == result)
+        if (expectedState == ResultDeliveryState.PENDING) {
+            var checks = 0
+            expectInboxFailure<CommandDenied> {
+                routed.awaitResultDelivery(original, 5_000) { ++checks < 4 }
+            }
+            check(checks == 4)
+        } else check(routed.awaitResultDelivery(original, 5_000) { true } == result)
         if (audit != null) {
             check(routed.lookupResultAudit(original) { true } == AuthorityLookup.Found(audit))
             check(routed.lookupResultAudit(missing) { true } == AuthorityLookup.NotFound)
@@ -442,7 +451,21 @@ internal suspend fun inboxMigrationHarness(source: DbContext, target: DbContext)
             check(identities.map { asyncTo.lookup(it, deadline) } == asyncReceipts)
             check(asyncReceipts.map { it?.state } == listOf(AsyncInboxState.SUCCEEDED, AsyncInboxState.SUCCEEDED,
                 AsyncInboxState.FAILED, AsyncInboxState.RECEIVED))
-            check(asyncTo.processNext { resumed, payload -> check(resumed == pending && payload == "resume"); "done" })
+            check(routed.awaitAsync(alias, deadline, 0) { true } == originalAlias)
+            check(routed.awaitAsync(pending, deadline, 0) { true } == AuthorityLookup.Found(asyncReceipts.last()))
+            var polls = 0
+            val waiter = InboxAuthorityRead(target, plan, version) {
+                if (++polls == 2) {
+                    check(asyncTo.processNext { resumed, payload -> check(resumed == pending && payload == "resume"); "done" })
+                }
+                from.retirement(it)
+            }
+            val done = waiter.awaitAsync(pending, deadline, 5_000) { true }
+            check(polls == 2 && done is AuthorityLookup.Found && done.value == checkNotNull(asyncReceipts.last())
+                .copy(state = AsyncInboxState.SUCCEEDED, result = "done"))
+            var access = 0
+            expectInboxFailure<CommandDenied> { waiter.awaitAsync(pending, deadline, 5_000) { ++access < 3 } }
+            check(access == 3 && polls == 3)
             check(!asyncTo.processNext { _, _ -> error("terminal row became claimable") })
             expectInboxFailure<InboxUnavailable> { asyncFrom.lookup(alias, deadline) }
         } else {
@@ -488,6 +511,9 @@ private suspend fun verifyExpiredSuccessClaim(db: DbContext, deadline: Long, aft
         "credited"
     })
     check(executed && inbox.lookup(identity, deadline) == receipt)
+    var checks = 0
+    expectInboxFailure<CommandDenied> { inbox.awaitResult(identity, deadline, 5_000) { ++checks < 3 } }
+    check(checks == 3)
     check(queue.summary() == ResultDeliverySummary(0, 0, 0, 0, awaitingResult = 1))
     check(applies() == before)
     firstAttempt = false
@@ -497,6 +523,13 @@ private suspend fun verifyExpiredSuccessClaim(db: DbContext, deadline: Long, aft
     })
     val recovered = checkNotNull(inbox.lookup(identity, deadline))
     check(recovered.receiptId == receipt.receiptId && recovered.state == AsyncInboxState.SUCCEEDED)
+    check(inbox.awaitResult(identity, deadline, 5_000) { true } == AuthorityLookup.Found(recovered))
+    checks = 0
+    expectInboxFailure<CommandDenied> { queue.awaitDelivery(receipt.receiptId, 5_000) { ++checks < 3 } }
+    check(checks == 3)
+    val waiting = checkNotNull(queue.status(receipt.receiptId))
+    check(waiting.state == ResultDeliveryState.PENDING && waiting.attempts == 0 && waiting.lastFailure == null)
+    check(queue.awaitDelivery(receipt.receiptId, 0) { true } == AuthorityLookup.Found(waiting))
     val summary = queue.summary()
     check(checkNotNull(summary.oldestUnconfirmedAgeMillis) >= 0)
     check(summary.copy(oldestUnconfirmedAgeMillis = null) == ResultDeliverySummary(1, 0, 0, 0))

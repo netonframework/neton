@@ -171,8 +171,9 @@ def verify_terminal_wait(sql, call, operator, saga, plan, control_reads, progres
     install_wait_access(sql)
     lanes = ("local", "authority")
 
-    def observe(lane, millis):
-        query = dict(sagaId=saga, waitMillis=millis)
+    def observe(lane, millis, key=None):
+        query = dict(waitMillis=millis)
+        query["sagaId" if key is None else "startKey"] = saga if key is None else key
         if lane == "authority":
             query["plan"] = json.loads(plan)
         return call("await-terminal", json.dumps(query), operator)
@@ -182,6 +183,8 @@ def verify_terminal_wait(sql, call, operator, saga, plan, control_reads, progres
 
     before = revision()
     for lane in lanes:
+        expect(observe(lane, 0, "original"), (200, f"{saga}|COMPENSATING|{before}".encode()))
+        expect(observe(lane, 0, "missing"), (404, b"UNKNOWN"))
         expect(observe(lane, 60001), (400, b"INVALID"))
         expect(observe(lane, 0), (200, f"{saga}|COMPENSATING|{before}".encode()))
         expect(observe(lane, 350), (503, b"UNKNOWN"))
@@ -209,6 +212,10 @@ def verify_terminal_wait(sql, call, operator, saga, plan, control_reads, progres
             else:
                 expect(control_reads["/serial/move-retirement"] - proofs >= 2, True)
     # Permit the pre-read checks only. The terminal snapshot must not escape on the final check.
+    for grant in (0, 1):
+        sql("UPDATE serial_fixture_wait_access SET checks=0,grant_limit=:'n' WHERE lane='local';", n=str(grant))
+        expect(observe("local", 0, "original"), (403, b"FORBIDDEN"))
+        expect(sql("SELECT checks FROM serial_fixture_wait_access WHERE lane='local';"), str(grant + 1))
     sql("UPDATE serial_fixture_wait_access SET checks=0,grant_limit=CASE lane WHEN 'local' THEN 1 ELSE 2 END;")
     for lane in lanes:
         expect(observe(lane, 3000), (403, b"FORBIDDEN"))
@@ -2926,13 +2933,15 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 install_wait_access(target)
 
                 def authority(at, move, key=None):
-                    query = dict(sagaId=saga, waitMillis=0, plan=move, startKey=key)
+                    query = dict(waitMillis=0, plan=move)
+                    query["sagaId" if key is None else "startKey"] = saga if key is None else key
                     return request(at, "/serial/await-terminal", json.dumps(query), operator)
 
                 pinned = json.loads(plan)
                 found = authority(port, pinned)
                 expect(found, (200, f"{saga}|WAITING|{target('SELECT revision FROM ns_serial_saga;')}".encode()))
                 expect(authority(port, pinned, "original"), found)
+                expect(authority(port, None, "original"), found)
                 expect(authority(port, pinned, "missing"), (404, b"UNKNOWN"))
                 for grant in (2, 3):
                     target("UPDATE serial_fixture_wait_access SET checks=0,grant_limit=:'n' WHERE lane='authority';",
@@ -2944,6 +2953,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 v2_only, other = boot(target_uri, target_endpoint, versions="2")
                 try:
                     expect(request(other, "/serial/start-status", "original", token), first)
+                    expect(authority(other, None, "original"), found)
                     expect(request(other, "/serial/enqueue", start_wire, token), first)
                     for change in (dict(version=2), dict(input="order-8")):
                         changed = json.dumps(dict(json.loads(start_wire), **change))
@@ -2959,6 +2969,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                     SELECT namespace,tenant,caller_scope,flow_name,'orphan',flow_version,input_digest FROM ns_saga_start;
                 """)
                 expect(authority(port, pinned, "orphan"), unknown)
+                expect(authority(port, None, "orphan"), unknown)
                 expect(call("start-status", "orphan"), (409, b"FENCED"))
                 target("DELETE FROM ns_saga_start WHERE start_key='orphan';")
                 expect(call("start", start_wire.replace("original", "without-effect")), (409, b"FENCED"))
@@ -2969,6 +2980,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 expect(request(other, "/serial/start", start_wire, token), (409, b"FENCED"))
                 expect(request(other, "/serial/tick", "", token), (409, b"FENCED"))
                 expect(authority(other, pinned, "original"), unknown)
+                expect(authority(other, None, "original"), unknown)
                 for route, wire, _ in receipt_checks:
                     expect(request(other, f"/serial/{route}", wire, operator), (409, b"FENCED"))
                 kill(incompatible)
@@ -4565,7 +4577,7 @@ def native(binary):
         if result.returncode:
             print(result.stderr, file=sys.stderr, end="")
         result.check_returncode()
-        expect("[  PASSED  ] 17 tests." in result.stdout.splitlines(), True)
+        expect("[  PASSED  ] 20 tests." in result.stdout.splitlines(), True)
 
 
 if __name__ == "__main__":

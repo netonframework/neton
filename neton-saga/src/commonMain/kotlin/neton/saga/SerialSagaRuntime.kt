@@ -166,6 +166,21 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
         }
     }
 
+    /** Recover a lost start receipt by its scoped key without disclosing a checkpoint after revocation. */
+    suspend fun findStart(flow: String, key: String, authorize: suspend () -> Boolean): SerialSagaAuthorityStatus {
+        boundary()
+        require(serialKey(flow) && serialKey(key))
+        return withTimeoutOrNull(5_000) {
+            authorizedObservation(authorize) {
+                db.transaction {
+                    val pool = requireSerialSagaLocalRead(scope, writerEpoch, writeDb)
+                    serialStartView(scope, pool, effects, "b.flow_name=:flow AND b.start_key=:key",
+                        mapOf("flow" to flow, "key" to key)).serialAuthorityStatus(writerEpoch)
+                }
+            }
+        } ?: SerialSagaAuthorityStatus.Unknown
+    }
+
     suspend fun status(sagaId: String): SerialSagaStatus? {
         boundary()
         return db.transaction {
@@ -190,19 +205,27 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
         boundary()
         require(sagaId.matches(Regex("[0-9a-f]{32}")))
         return awaitSerialSagaTerminal(waitMillis) {
-            if (!authorize()) return@awaitSerialSagaTerminal SerialSagaAuthorityStatus.Forbidden
-            val observation = try {
+            authorizedObservation(authorize) {
                 status(sagaId)?.let {
                     SerialSagaAuthorityStatus.Found(SerialSagaAuthorityView(it.sagaId, it.flow, it.flowVersion,
                         it.revision, it.state, it.current?.ref?.invocationId, writerEpoch))
                 } ?: SerialSagaAuthorityStatus.NotFound
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (_: Exception) {
-                SerialSagaAuthorityStatus.Unknown
             }
-            if (authorize()) observation else SerialSagaAuthorityStatus.Forbidden
         }
+    }
+
+    private suspend fun authorizedObservation(authorize: suspend () -> Boolean,
+        read: suspend () -> SerialSagaAuthorityStatus): SerialSagaAuthorityStatus {
+        if (!authorize()) return SerialSagaAuthorityStatus.Forbidden
+        val observation = try {
+            read()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            currentCoroutineContext().ensureActive()
+            SerialSagaAuthorityStatus.Unknown
+        }
+        return if (authorize()) observation else SerialSagaAuthorityStatus.Forbidden
     }
 
     /** A bounded journal of original intent identities, attempts and accepted terminal evidence. */

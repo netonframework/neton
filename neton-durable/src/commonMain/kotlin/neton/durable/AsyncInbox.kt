@@ -245,6 +245,18 @@ class AsyncInbox private constructor(private val db: DbContext, private val scop
 
     suspend fun lookup(id: DeliveryIdentity, acceptUntil: Long): AsyncInboxReceipt? = lookupAt(id, acceptUntil, null)
 
+    /** Wait for a decision without claiming work. A final RECEIVED observation is not success. */
+    suspend fun awaitResult(id: DeliveryIdentity, acceptUntil: Long, waitMillis: Long,
+        authorize: suspend () -> Boolean): AuthorityLookup<AsyncInboxReceipt> {
+        validate(id)
+        db.requireStandaloneInbox()
+        return pollAsyncReceipt(waitMillis) {
+            authorizedAuthorityRead(authorize) {
+                lookup(id, acceptUntil)?.let { AuthorityLookup.Found(it) } ?: AuthorityLookup.NotFound
+            }
+        }
+    }
+
     internal suspend fun lookupAt(id: DeliveryIdentity, acceptUntil: Long, proof: MigrationActivationReceipt?): AsyncInboxReceipt? {
         validate(id)
         return db.inboxTransaction(scope, InboxProfile.ASYNC, proof) {

@@ -337,17 +337,17 @@ private fun OutboxOperationView.handoffFinished() =
     deliveryState == OutboxDeliveryState.HANDED_OFF || deliveryState == OutboxDeliveryState.QUARANTINED
 
 internal suspend fun pollHandoff(waitMillis: Long, read: suspend () -> OutboxOperationStatus): OutboxOperationStatus =
-    pollOutbox(waitMillis, OutboxOperationStatus.Unknown, read) {
+    pollDurable(waitMillis, OutboxOperationStatus.Unknown, read) {
         it is OutboxOperationStatus.Found && !it.view.handoffFinished()
     }
 
 internal suspend fun pollFanOut(waitMillis: Long, read: suspend () -> OutboxFanOutStatus): OutboxFanOutStatus =
-    pollOutbox(waitMillis, OutboxFanOutStatus.Unknown, read) {
+    pollDurable(waitMillis, OutboxFanOutStatus.Unknown, read) {
         it is OutboxFanOutStatus.Found && it.members.any { member -> !member.handoffFinished() }
     }
 
 internal suspend fun pollResults(waitMillis: Long, read: suspend () -> SenderResultPlanStatus): SenderResultPlanStatus =
-    pollOutbox(waitMillis, SenderResultPlanStatus.Unknown, read) {
+    pollDurable(waitMillis, SenderResultPlanStatus.Unknown, read) {
         it is SenderResultPlanStatus.Found && it.targets.any { target -> target.terminal == null }
     }
 
@@ -367,7 +367,7 @@ internal suspend fun pollTargetResult(targetId: String, waitMillis: Long,
 }
 
 /** Every observation includes fresh authorization and writer checks. Never reuse an earlier snapshot on timeout. */
-private suspend fun <T : Any> pollOutbox(budget: Long, unknown: T, read: suspend () -> T, pending: (T) -> Boolean): T {
+internal suspend fun <T : Any> pollDurable(budget: Long, unknown: T, read: suspend () -> T, pending: (T) -> Boolean): T {
     require(budget in 0..60_000)
     currentCoroutineContext().ensureActive()
     if (budget == 0L) return read()

@@ -546,7 +546,7 @@ fun main(args: Array<String>) {
                         ctx.response.text("INVALID")
                     }
                 }
-                if (async != null) for (operation in listOf("accept", "result")) post("/async/$operation") { ctx ->
+                if (async != null) for (operation in listOf("accept", "result", "wait")) post("/async/$operation") { ctx ->
                     if (ctx.request.headers["Authorization"] != auth) {
                         ctx.response.status = HttpStatus.UNAUTHORIZED
                         ctx.response.text("unauthorized")
@@ -555,7 +555,13 @@ fun main(args: Array<String>) {
                         validateCredit(db, msg, env("TARGET"), namespace = asyncNamespace)
                         val receipt = if (operation == "accept")
                             async.accept(msg.identity, msg.expiresAt, msg.canonicalPayload())
-                        else async.lookup(msg.identity, msg.expiresAt)
+                        else if (operation == "wait") when (val observed = async.awaitResult(msg.identity, msg.expiresAt, 500) {
+                            ctx.request.headers["Authorization"] == auth
+                        }) {
+                            is AuthorityLookup.Found -> observed.value
+                            AuthorityLookup.NotFound -> null
+                            AuthorityLookup.Unknown -> throw InboxUnavailable()
+                        } else async.lookup(msg.identity, msg.expiresAt)
                         if (receipt == null) {
                             ctx.response.status = HttpStatus.NOT_FOUND
                             ctx.response.text("UNKNOWN")

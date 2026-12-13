@@ -100,6 +100,15 @@ class InboxAuthorityRead(
         return lookup(authorize) { PostgresResultOutbox(targetDb, plan.move.scope).summaryAt(it) }
     }
 
+    /** Resolve both writers again on every observation, including the last one. */
+    suspend fun awaitAsync(id: DeliveryIdentity, acceptUntil: Long, waitMillis: Long,
+        authorize: suspend () -> Boolean): AuthorityLookup<AsyncInboxReceipt> =
+        pollAsyncReceipt(waitMillis) { lookupAsync(id, acceptUntil, authorize) }
+
+    suspend fun awaitResultDelivery(receiptId: String, waitMillis: Long,
+        authorize: suspend () -> Boolean): AuthorityLookup<ResultDeliveryStatus> =
+        pollResultDelivery(waitMillis) { lookupResultDelivery(receiptId, authorize) }
+
     private fun validateLookup(id: DeliveryIdentity, profile: InboxProfile) {
         val scope = plan.move.scope
         require(profile == plan.move.profile && id.protocolVersion == 1 &&
@@ -127,6 +136,31 @@ class InboxAuthorityRead(
             value?.let { AuthorityLookup.Found(it) } ?: AuthorityLookup.NotFound
         }
     }
+}
+
+internal suspend fun pollAsyncReceipt(waitMillis: Long, read: suspend () -> AuthorityLookup<AsyncInboxReceipt>) =
+    pollInbox(waitMillis, read, { it.receiptId }) { it.state == AsyncInboxState.RECEIVED }
+
+internal suspend fun pollResultDelivery(waitMillis: Long, read: suspend () -> AuthorityLookup<ResultDeliveryStatus>) =
+    pollInbox(waitMillis, read, { it.sendUntil }) {
+        it.state == ResultDeliveryState.PENDING || it.state == ResultDeliveryState.LEASED
+    }
+
+private suspend fun <T : Any, K : Any> pollInbox(waitMillis: Long, read: suspend () -> AuthorityLookup<T>,
+    binding: (T) -> K, pending: (T) -> Boolean): AuthorityLookup<T> {
+    // After observing a receipt, loss or replacement cannot establish absence or a new result.
+    var original: K? = null
+    return pollDurable<AuthorityLookup<T>>(waitMillis, AuthorityLookup.Unknown, {
+        when (val current = read()) {
+            is AuthorityLookup.Found -> {
+                val key = binding(current.value)
+                if (original == null) original = key
+                if (original == key) current else AuthorityLookup.Unknown
+            }
+            AuthorityLookup.NotFound -> if (original == null) current else AuthorityLookup.Unknown
+            AuthorityLookup.Unknown -> current
+        }
+    }) { it is AuthorityLookup.Found && pending(it.value) }
 }
 
 internal suspend fun authorizedAuditRead(authorize: suspend () -> Boolean,

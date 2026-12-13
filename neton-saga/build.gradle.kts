@@ -15,7 +15,10 @@ kotlin {
         api(libs.kotlinx.serialization.json)
         implementation(libs.kotlinx.coroutines.core)
     }
-    sourceSets.commonTest.dependencies { implementation(kotlin("test")) }
+    sourceSets.commonTest.dependencies {
+        implementation(kotlin("test"))
+        implementation(libs.kotlinx.coroutines.test)
+    }
 }
 
 tasks.withType<org.jetbrains.kotlin.gradle.targets.native.tasks.KotlinNativeTest>().configureEach {

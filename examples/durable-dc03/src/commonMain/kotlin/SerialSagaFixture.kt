@@ -92,7 +92,7 @@ private data class SerialEvidence(val ref: SagaInvocationRef, val result: SagaSt
 private data class SerialCancel(val sagaId: String, val commandId: String, val expectedVersion: Int, val reason: String)
 
 @Serializable
-private data class SerialWait(val sagaId: String, val waitMillis: Long, val plan: SerialSagaMigrationPlan? = null,
+private data class SerialWait(val sagaId: String? = null, val waitMillis: Long, val plan: SerialSagaMigrationPlan? = null,
     val startKey: String? = null)
 
 @Serializable
@@ -328,13 +328,14 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
                             }
                         }
                         val result = when {
-                            plan == null -> checkNotNull(saga).awaitTerminal(query.sagaId, query.waitMillis, allowed)
+                            plan == null && query.startKey != null -> checkNotNull(saga).findStart("checkout", query.startKey, allowed)
+                            plan == null -> checkNotNull(saga).awaitTerminal(requireNotNull(query.sagaId), query.waitMillis, allowed)
                             plan.scope != scope || plan.target != endpoint -> SerialSagaAuthorityStatus.Unknown
                             else -> SerialSagaAuthorityRead(db, plan, businessTables) { pinned ->
                                 proof("move-retirement", pinned)?.let { json.decodeFromString<SerialSagaRetirement>(it).authorityProof() }
                             }.let { reader ->
                                 if (query.startKey != null) reader.findStart("checkout", query.startKey, allowed)
-                                else reader.awaitTerminal(query.sagaId, query.waitMillis, allowed)
+                                else reader.awaitTerminal(requireNotNull(query.sagaId), query.waitMillis, allowed)
                             }
                         }
                         when (result) {
