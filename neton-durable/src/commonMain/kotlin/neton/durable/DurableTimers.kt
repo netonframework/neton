@@ -237,9 +237,21 @@ class DurableTimers internal constructor(
     """.trimIndent(), claimArgs(claim)).singleOrNull()?.let { Lease(it.long("due_ms"), it.string("cutoff")) }
         ?: throw TimerClaimExpired()
 
-    internal suspend fun lookup(timer: TimerOwner): TimerStatus? = db.transaction {
+    /** Read only on the local live writer. A closed or restored scope cannot establish absence. */
+    suspend fun lookup(timer: TimerOwner, authorize: suspend () -> Boolean): AuthorityLookup<TimerStatus> {
+        timer.validateLookup()
+        check(!db.inTransaction()) { "Timer lookup must not join a caller transaction" }
+        return authorizedAuthorityRead(authorize) { readGeneration(timer) }
+    }
+
+    suspend fun awaitTerminal(timer: TimerOwner, waitMillis: Long,
+        authorize: suspend () -> Boolean): AuthorityLookup<TimerStatus> =
+        awaitTimerTerminal(waitMillis) { lookup(timer, authorize) }
+
+    internal suspend fun readGeneration(timer: TimerOwner): AuthorityLookup<TimerStatus> = db.transaction {
         limitTimerWaits(lockMillis = 1_000, statementMillis = AUTHORITY_READ_MILLIS.toInt())
-        routedTimerAdmission(checkNotNull(proof))
+        if (proof != null) routedTimerAdmission(proof)
+        else if (!timerAuthority(scope)) return@transaction AuthorityLookup.Unknown
         // A live generation detached from its owner cannot prove either a hit or a miss.
         // Historical terminal rows from a previous incarnation remain valid.
         val row = fetchAll("""
@@ -253,8 +265,8 @@ class DurableTimers internal constructor(
             FROM (SELECT 1) anchor LEFT JOIN nd_timer t ON $where
         """.trimIndent(), identity(timer)).single()
         if (!row.boolean("intact")) throw TimerAuthorityUnavailable()
-        val state = row.stringOrNull("state") ?: return@transaction null
-        TimerStatus(timer, row.long("due_ms"), TimerState.valueOf(state))
+        val state = row.stringOrNull("state") ?: return@transaction AuthorityLookup.NotFound
+        AuthorityLookup.Found(TimerStatus(timer, row.long("due_ms"), TimerState.valueOf(state)))
     }
 
     private suspend fun DbContext.admitted(): Boolean {
@@ -317,6 +329,7 @@ class DurableTimers internal constructor(
         val claim = readClaim(row)
         val stored = fetchAll("""
             SELECT lease_until>clock_timestamp() AS live FROM nd_timer WHERE $where AND state='LEASED'
+              AND EXISTS (SELECT 1 FROM nd_timer_owner WHERE $where)
               AND token=CAST(:token AS uuid) AND version=:version AND due_ms=:due
               AND lease_until=CAST(CAST(:cutoff AS text) AS timestamptz)
         """.trimIndent(), claimArgs(claim) + mapOf("due" to row.long("due_ms"), "cutoff" to row.string("cutoff")))

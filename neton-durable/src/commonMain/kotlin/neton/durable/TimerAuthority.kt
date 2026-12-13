@@ -3,6 +3,15 @@ package neton.durable
 import neton.database.api.DbContext
 import neton.database.sql.PostgresDialect
 
+internal fun TimerOwner.validateLookup() {
+    require(slot.length in 1..128 && '\u0000' !in slot && generation >= 0 && timerUuid.matches(incarnation))
+}
+
+internal suspend fun awaitTimerTerminal(waitMillis: Long, read: suspend () -> AuthorityLookup<TimerStatus>) =
+    pollBoundObservation(waitMillis, read, { it.dueMs }) {
+        it.state == TimerState.SCHEDULED || it.state == TimerState.LEASED
+    }
+
 enum class TimerState { SCHEDULED, LEASED, FIRED, CANCELLED }
 
 /** Exact generation status; never exposes the worker token. */
@@ -30,16 +39,23 @@ class TimerAuthority(
      * acknowledgement, look up the original expected owner's next generation and compare [TimerStatus.dueMs].
      * Neither a hit nor a miss replays the request or proves an arbitrary application effect.
      */
-    suspend fun lookup(timer: TimerOwner): AuthorityLookup<TimerStatus> {
-        require(timer.slot.length in 1..128 && '\u0000' !in timer.slot && timer.generation >= 0 &&
-            timerUuid.matches(timer.incarnation))
+    suspend fun lookup(timer: TimerOwner): AuthorityLookup<TimerStatus> = lookup(timer) { true }
+
+    suspend fun lookup(timer: TimerOwner, authorize: suspend () -> Boolean): AuthorityLookup<TimerStatus> {
+        timer.validateLookup()
         checkBoundary()
-        return authorityRead {
-            if (!localAvailable()) return@authorityRead AuthorityLookup.Unknown
-            val proof = retirement() ?: return@authorityRead AuthorityLookup.Unknown
-            timers(proof).lookup(timer)?.let { AuthorityLookup.Found(it) } ?: AuthorityLookup.NotFound
+        return authorizedAuthorityRead(authorize) {
+            if (!localAvailable()) return@authorizedAuthorityRead AuthorityLookup.Unknown
+            val proof = retirement() ?: return@authorizedAuthorityRead AuthorityLookup.Unknown
+            if (!authorize()) throw CommandDenied()
+            timers(proof).readGeneration(timer)
         }
     }
+
+    /** Pin the exact generation, not the slot's current owner. Renew retirement proof on every poll. */
+    suspend fun awaitTerminal(timer: TimerOwner, waitMillis: Long,
+        authorize: suspend () -> Boolean): AuthorityLookup<TimerStatus> =
+        awaitTimerTerminal(waitMillis) { lookup(timer, authorize) }
 
     suspend fun recreate(slot: String, updateOwner: suspend DbContext.() -> Unit = {}): TimerOwner =
         write { recreate(slot, updateOwner) }

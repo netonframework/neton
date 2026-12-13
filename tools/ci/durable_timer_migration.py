@@ -603,6 +603,9 @@ def run(binary):
                                 f"pg_advisory_xact_lock({timer_lock});", "timer exclusive"):
             step("busy", timeout=5)
         step("write-without-ack")
+        reject_drift(destination, step, "claim-owner-drift", "AFTER UPDATE",
+                     "UPDATE nd_timer_owner SET generation=generation+1 WHERE scope=NEW.scope AND slot=NEW.slot",
+                     "nd_timer", deferred=True)
         step("verify")
         expect(destination("SELECT slot,outcome FROM fixture_timer_effect;"), "pending|FIRED")
         expect(destination("SELECT count(*) FROM nd_timer WHERE state='FIRED' AND slot<>'cycle';"), "3")

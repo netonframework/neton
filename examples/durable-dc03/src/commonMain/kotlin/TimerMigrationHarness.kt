@@ -86,10 +86,19 @@ internal suspend fun verifyTimerMigration(source: DbContext, target: DbContext) 
     suspend fun expectActive(timer: TimerOwner, due: Long, state: TimerState) {
         check(routed.lookup(timer) == AuthorityLookup.Found(TimerStatus(timer, due, state)))
     }
+    suspend fun expectDeniedAfter(grants: Int, read: suspend (suspend () -> Boolean) -> AuthorityLookup<TimerStatus>) {
+        var checks = 0
+        val failure = runCatching { read { ++checks <= grants } }.exceptionOrNull()
+        check(failure is CommandDenied && checks == grants + 1) { "Timer read denial after $checks checks: $failure" }
+    }
     when (checkNotNull(getEnv("DC03_TIMER_STEP"))) {
         "routed-proof-http" -> routedTimerProofHttp(plan, from)
         "routed-write-http" -> routedTimerWriteHttp(target, plan)
         "caught-owner-input" -> verifyCaughtOwnerInput(source, sourceTimers)
+        "reject-claim-owner-drift" -> {
+            val failure = runCatching { routed.claimSlot("pending", 30_000) }.exceptionOrNull()
+            check(failure is TimerTransactionPaused) { "Expected a paused timer claim, got $failure" }
+        }
         "reject-checkpoint-owner", "reject-checkpoint-timer" -> {
             val saga = "a".repeat(32)
             val table = if (getEnv("DC03_TIMER_STEP") == "reject-checkpoint-owner") "nd_timer_owner" else "nd_timer"
@@ -126,15 +135,34 @@ internal suspend fun verifyTimerMigration(source: DbContext, target: DbContext) 
             check(to.reserve(plan))
             check(!to.reserve(wrongMove))
             check(targetTimers.claim(30_000) == null)
-            checkNotNull(sourceTimers.schedule(sourceTimers.recreate("finished"), 0))
+            val scheduled = checkNotNull(sourceTimers.schedule(sourceTimers.recreate("finished"), 0))
+            check(sourceTimers.lookup(scheduled) { true } == AuthorityLookup.Found(TimerStatus(scheduled, 0, TimerState.SCHEDULED)))
+            check(sourceTimers.lookup(scheduled.copy(generation = scheduled.generation + 1)) { true } == AuthorityLookup.NotFound)
             val finished = checkNotNull(sourceTimers.claim(30_000))
+            check(finished.owner == scheduled)
+            val leased = AuthorityLookup.Found(TimerStatus(scheduled, 0, TimerState.LEASED))
+            var checks = 0
+            check(sourceTimers.awaitTerminal(scheduled, 0) { ++checks <= 2 } == leased && checks == 2)
+            for (grants in 0..1) expectDeniedAfter(grants) { sourceTimers.lookup(scheduled, it) }
+            expectDeniedAfter(2) { sourceTimers.awaitTerminal(scheduled, 5_000, it) }
             var future: TimerOwner? = null
-            check(sourceTimers.fireWhen(finished, {
-                future = transaction(sourceTimers) { it.recreate("future") }
+            checks = 0
+            // Commit between snapshots, without sleeping or relying on a notification.
+            val fired = sourceTimers.awaitTerminal(scheduled, 5_000) {
+                check(!source.inTransaction())
+                if (++checks == 3) {
+                    check(sourceTimers.fireWhen(finished, {
+                        future = transaction(sourceTimers) { it.recreate("future") }
+                        true
+                    }) {
+                        transaction(sourceTimers) { it.schedule(checkNotNull(future), Long.MAX_VALUE) }
+                    })
+                }
                 true
-            }) {
-                transaction(sourceTimers) { it.schedule(checkNotNull(future), Long.MAX_VALUE) }
-            })
+            }
+            check(checks == 4 && fired == AuthorityLookup.Found(TimerStatus(scheduled, 0, TimerState.FIRED)))
+            check(sourceTimers.lookup(scheduled) { true } == fired)
+            check(!sourceTimers.fire(finished) { error("Local wait replayed a fired timer") })
             val draining = sourceTimers.recreate("draining") {
                 transaction(sourceTimers) { check(it.matchesOwner(finished.owner)) }
             }
@@ -354,6 +382,11 @@ internal suspend fun verifyTimerMigration(source: DbContext, target: DbContext) 
             check(!to.reserve(wrongMove))
             val stale = claimFromEnv("pending")
             val proof = checkNotNull(from.retirementReceipt(plan))
+            check(sourceTimers.lookup(stale.owner) { true } == AuthorityLookup.Unknown)
+            check(sourceTimers.awaitTerminal(stale.owner, 0) { true } == AuthorityLookup.Unknown)
+            val wrongProof = TimerAuthority(target, plan) { proof.copy(digest = "0".repeat(64)) }
+            check(wrongProof.lookup(stale.owner) { true } == AuthorityLookup.Unknown)
+            check(wrongProof.awaitTerminal(stale.owner, 0) { true } == AuthorityLookup.Unknown)
             assertClosed(TimerAuthority(target, wrongMove) { proof.copy(move = it) }, stale.owner)
             assertClosed(TimerAuthority(target, plan) { proof.copy(move = wrongMove) }, stale.owner)
             assertClosed(TimerAuthority(target, plan) { proof.copy(retirementId = "00000000-0000-0000-0000-000000000000") }, stale.owner)
@@ -376,7 +409,35 @@ internal suspend fun verifyTimerMigration(source: DbContext, target: DbContext) 
             check(routed.lookup(written.copy(generation = 3)) == AuthorityLookup.NotFound)
             check(routed.schedule(written.copy(generation = 1), Long.MAX_VALUE - 2) == null)
             expectActive(written, Long.MAX_VALUE - 1, TimerState.SCHEDULED)
-            check(routed.cancel(written) == written.copy(generation = 3))
+            var proofs = 0
+            val observed = TimerAuthority(target, plan) {
+                check(!target.inTransaction() && it == plan)
+                proofs++
+                from.retirementReceipt(it)
+            }
+            val scheduled = AuthorityLookup.Found(TimerStatus(written, Long.MAX_VALUE - 1, TimerState.SCHEDULED))
+            check(observed.lookup(written) { true } == scheduled)
+            check(observed.lookup(written.copy(generation = 3)) { true } == AuthorityLookup.NotFound)
+            proofs = 0
+            check(observed.awaitTerminal(written, 0) { true } == scheduled && proofs == 1)
+            for (grants in 0..2) {
+                proofs = 0
+                expectDeniedAfter(grants) { observed.lookup(written, it) }
+                check(proofs == if (grants == 0) 0 else 1)
+            }
+            proofs = 0
+            expectDeniedAfter(4) { observed.awaitTerminal(written, 5_000, it) }
+            check(proofs == 2)
+            // The second proof request is outside the read transaction. Cancel the exact
+            // generation there and require the next snapshot to return its terminal history.
+            proofs = 0
+            val changing = TimerAuthority(target, plan) {
+                check(!target.inTransaction() && it == plan)
+                if (++proofs == 2) check(routed.cancel(written) == written.copy(generation = 3))
+                from.retirementReceipt(it)
+            }
+            val terminal = changing.awaitTerminal(written, 5_000) { true }
+            check(proofs == 2 && terminal == AuthorityLookup.Found(TimerStatus(written, Long.MAX_VALUE - 1, TimerState.CANCELLED)))
             expectActive(written, Long.MAX_VALUE - 1, TimerState.CANCELLED)
             check(!sourceTimers.fire(stale) { error("retired source") })
             expectActive(stale.owner, 0, TimerState.SCHEDULED)
@@ -413,6 +474,13 @@ internal suspend fun verifyTimerMigration(source: DbContext, target: DbContext) 
             check(routed.cancel(live.owner) == null)
             expectActive(replacement, Long.MAX_VALUE, TimerState.SCHEDULED)
             expectActive(live.owner, 0, TimerState.FIRED)
+            proofs = 0
+            check(observed.awaitTerminal(live.owner, 5_000) { true } ==
+                AuthorityLookup.Found(TimerStatus(live.owner, 0, TimerState.FIRED)) && proofs == 1)
+            check(observed.lookup(replacement) { true } ==
+                AuthorityLookup.Found(TimerStatus(replacement, Long.MAX_VALUE, TimerState.SCHEDULED)))
+            check(target.fetchAll("SELECT token::text AS token FROM fixture_timer_effect WHERE slot='pending'")
+                .single().string("token") == live.token)
         }
         else -> error("Unknown timer migration step")
     }

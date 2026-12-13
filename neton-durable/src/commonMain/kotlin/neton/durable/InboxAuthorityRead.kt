@@ -139,14 +139,14 @@ class InboxAuthorityRead(
 }
 
 internal suspend fun pollAsyncReceipt(waitMillis: Long, read: suspend () -> AuthorityLookup<AsyncInboxReceipt>) =
-    pollInbox(waitMillis, read, { it.receiptId }) { it.state == AsyncInboxState.RECEIVED }
+    pollBoundObservation(waitMillis, read, { it.receiptId }) { it.state == AsyncInboxState.RECEIVED }
 
 internal suspend fun pollResultDelivery(waitMillis: Long, read: suspend () -> AuthorityLookup<ResultDeliveryStatus>) =
-    pollInbox(waitMillis, read, { it.sendUntil }) {
+    pollBoundObservation(waitMillis, read, { it.sendUntil }) {
         it.state == ResultDeliveryState.PENDING || it.state == ResultDeliveryState.LEASED
     }
 
-private suspend fun <T : Any, K : Any> pollInbox(waitMillis: Long, read: suspend () -> AuthorityLookup<T>,
+internal suspend fun <T : Any, K : Any> pollBoundObservation(waitMillis: Long, read: suspend () -> AuthorityLookup<T>,
     binding: (T) -> K, pending: (T) -> Boolean): AuthorityLookup<T> {
     // After observing a receipt, loss or replacement cannot establish absence or a new result.
     var original: K? = null
