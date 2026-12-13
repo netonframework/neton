@@ -4,5 +4,6 @@ neton.ksp.EntityTableProcessorProvider
 neton.ksp.validation.ValidationProcessorProvider
 neton.ksp.JobProcessorProvider
 neton.ksp.LogicProcessorProvider
+neton.ksp.ServiceProcessorProvider
 neton.ksp.ModuleInitializerProcessorProvider
 neton.ksp.ApplicationRegistryProcessorProvider

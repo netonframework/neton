@@ -38,7 +38,7 @@ package neton.core.annotations
  *
  * 生成物: `neton.module.{moduleId}.generated.{ModuleId}LogicInitializer`，
  * 由手写 ModuleInitializer 显式调用，或经 ModuleFragmentSink 聚合进生成的模块初始化器。
- * 需要 KSP 选项 `neton.moduleId`。
+ * 库模块需要 KSP 选项 `neton.moduleId`。使用生成入口的 Service 应用支持本地 Logic。
  *
  * @param logger 可选的 logger 语义名（如 "game.kind_repo"）。省略时按
  *   `<moduleId>.<snake>` 自动生成；既有 prod 日志名必须显式保留。

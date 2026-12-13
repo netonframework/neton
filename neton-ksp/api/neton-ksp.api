@@ -124,6 +124,23 @@ public final class neton/ksp/NetonConfigProcessorProvider : com/google/devtools/
 	public fun create (Lcom/google/devtools/ksp/processing/SymbolProcessorEnvironment;)Lcom/google/devtools/ksp/processing/SymbolProcessor;
 }
 
+public final class neton/ksp/ServiceProcessor : com/google/devtools/ksp/processing/SymbolProcessor {
+	public static final field Companion Lneton/ksp/ServiceProcessor$Companion;
+	public fun <init> (Lcom/google/devtools/ksp/processing/SymbolProcessorEnvironment;)V
+	public fun finish ()V
+	public fun getApiFeatures ()Lcom/google/devtools/ksp/ApiFeatures;
+	public fun onError ()V
+	public fun process (Lcom/google/devtools/ksp/processing/Resolver;)Ljava/util/List;
+}
+
+public final class neton/ksp/ServiceProcessor$Companion {
+}
+
+public final class neton/ksp/ServiceProcessorProvider : com/google/devtools/ksp/processing/SymbolProcessorProvider {
+	public fun <init> ()V
+	public fun create (Lcom/google/devtools/ksp/processing/SymbolProcessorEnvironment;)Lcom/google/devtools/ksp/processing/SymbolProcessor;
+}
+
 public final class neton/ksp/validation/ValidationModel {
 	public fun <init> (Ljava/lang/String;Ljava/lang/String;Ljava/util/List;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V
 	public synthetic fun <init> (Ljava/lang/String;Ljava/lang/String;Ljava/util/List;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ILkotlin/jvm/internal/DefaultConstructorMarker;)V

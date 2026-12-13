@@ -26,8 +26,7 @@ import java.io.OutputStreamWriter
  * 生成物：`neton.module.{moduleId}.generated.{PascalId}LogicInitializer`；
  * 同时把调用片段写入 ModuleFragmentSink（供 ModuleInitializerProcessor 聚合）。
  *
- * 需要 KSP 选项 `neton.moduleId`；未配置时跳过（与 Controller 兼容模式不同，
- * @Logic 没有全局兼容模式 — 装配必须按模块隔离）。
+ * 库模块要求 neton.moduleId；应用入口通过生成的门面装配本地 Logic。
  */
 class LogicProcessor(
     private val codeGenerator: CodeGenerator,
@@ -35,7 +34,7 @@ class LogicProcessor(
     private val options: Map<String, String> = emptyMap()
 ) : SymbolProcessor {
 
-    private val moduleId: String? = options["neton.moduleId"]?.takeIf { it.isNotBlank() }
+    private var moduleId: String? = options["neton.moduleId"]?.takeIf { it.isNotBlank() }
     private val logicAnnotationName = "neton.core.annotations.Logic"
 
     private var invoked = false
@@ -48,6 +47,11 @@ class LogicProcessor(
         if (classes.isEmpty()) return emptyList()
         invoked = true
 
+        val application = options["neton.application"] == "true" || !options["neton.modules"].isNullOrBlank() ||
+            resolver.getSymbolsWithAnnotation(ServiceProcessor.SERVICE).any() ||
+            resolver.getSymbolsWithAnnotation("neton.core.annotations.Controller").any()
+        val local = moduleId == null && application
+        if (local) moduleId = "application"
         if (moduleId == null) {
             logger.error(
                 "@Logic classes found (${classes.size}) but KSP option 'neton.moduleId' is not set. " +
@@ -59,7 +63,7 @@ class LogicProcessor(
         logger.info("LogicProcessor[$moduleId]: found ${classes.size} @Logic class(es)")
 
         val sorted = topologicalSort(classes) ?: return emptyList()
-        generateInitializer(moduleId, sorted)
+        generateInitializer(checkNotNull(moduleId), sorted, local)
         return emptyList()
     }
 
@@ -102,7 +106,7 @@ class LogicProcessor(
 
     // ---------- 代码生成 ----------
 
-    private fun generateInitializer(moduleId: String, classes: List<KSClassDeclaration>) {
+    private fun generateInitializer(moduleId: String, classes: List<KSClassDeclaration>, local: Boolean) {
         val pkg = "neton.module.$moduleId.generated"
         val className = "${moduleId.toPascal()}LogicInitializer"
 
@@ -133,14 +137,16 @@ class LogicProcessor(
 
         // fragment：聚合进 generated module initializer（per-request ctx.get 使顺序不敏感，
         // 但仍声明在 routes 之前执行更直观）
-        ModuleFragmentSink.addStat(moduleId, "logics", classes.size)
-        ModuleFragmentSink.addImport(moduleId, "import $pkg.$className")
-        ModuleFragmentSink.addFragment(
-            moduleId,
-            "logics",
-            "注册 Logic 组件（${classes.size} 个）",
-            "        $className.initialize(ctx)"
-        )
+        if (!local) {
+            ModuleFragmentSink.addStat(moduleId, "logics", classes.size)
+            ModuleFragmentSink.addImport(moduleId, "import $pkg.$className")
+            ModuleFragmentSink.addFragment(
+                moduleId,
+                "logics",
+                "注册 Logic 组件（${classes.size} 个）",
+                "        $className.initialize(ctx)"
+            )
+        }
 
         val file = codeGenerator.createNewFile(
             dependencies = Dependencies(true, *classes.mapNotNull { it.containingFile }.toTypedArray()),

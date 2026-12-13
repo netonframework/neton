@@ -187,6 +187,17 @@ open annotation class neton.core.annotations/RolesAllowed : kotlin/Annotation { 
         final fun <get-roles>(): kotlin/Array<out kotlin/String> // neton.core.annotations/RolesAllowed.roles.<get-roles>|<get-roles>(){}[0]
 }
 
+open annotation class neton.core.annotations/Service : kotlin/Annotation { // neton.core.annotations/Service|null[0]
+    constructor <init>(kotlin/String = ..., kotlin/Array<kotlin/String> = ..., kotlin/Boolean = ...) // neton.core.annotations/Service.<init>|<init>(kotlin.String;kotlin.Array<kotlin.String>;kotlin.Boolean){}[0]
+
+    final val dependsOn // neton.core.annotations/Service.dependsOn|{}dependsOn[0]
+        final fun <get-dependsOn>(): kotlin/Array<kotlin/String> // neton.core.annotations/Service.dependsOn.<get-dependsOn>|<get-dependsOn>(){}[0]
+    final val name // neton.core.annotations/Service.name|{}name[0]
+        final fun <get-name>(): kotlin/String // neton.core.annotations/Service.name.<get-name>|<get-name>(){}[0]
+    final val required // neton.core.annotations/Service.required|{}required[0]
+        final fun <get-required>(): kotlin/Boolean // neton.core.annotations/Service.required.<get-required>|<get-required>(){}[0]
+}
+
 open annotation class neton.core.config/NetonConfig : kotlin/Annotation { // neton.core.config/NetonConfig|null[0]
     constructor <init>(kotlin/String, kotlin/Int = ...) // neton.core.config/NetonConfig.<init>|<init>(kotlin.String;kotlin.Int){}[0]
 
@@ -425,6 +436,20 @@ final enum class neton.core.module/MigrationDialect : kotlin/Enum<neton.core.mod
     final object Companion { // neton.core.module/MigrationDialect.Companion|null[0]
         final fun fromString(kotlin/String): neton.core.module/MigrationDialect? // neton.core.module/MigrationDialect.Companion.fromString|fromString(kotlin.String){}[0]
     }
+}
+
+final enum class neton.core.service/ServiceExit : kotlin/Enum<neton.core.service/ServiceExit> { // neton.core.service/ServiceExit|null[0]
+    enum entry APPLICATION_SHUTDOWN // neton.core.service/ServiceExit.APPLICATION_SHUTDOWN|null[0]
+    enum entry CANCELLED // neton.core.service/ServiceExit.CANCELLED|null[0]
+    enum entry COMPLETED // neton.core.service/ServiceExit.COMPLETED|null[0]
+    enum entry FAILED // neton.core.service/ServiceExit.FAILED|null[0]
+    enum entry INIT_FAILED // neton.core.service/ServiceExit.INIT_FAILED|null[0]
+
+    final val entries // neton.core.service/ServiceExit.entries|#static{}entries[0]
+        final fun <get-entries>(): kotlin.enums/EnumEntries<neton.core.service/ServiceExit> // neton.core.service/ServiceExit.entries.<get-entries>|<get-entries>#static(){}[0]
+
+    final fun valueOf(kotlin/String): neton.core.service/ServiceExit // neton.core.service/ServiceExit.valueOf|valueOf#static(kotlin.String){}[0]
+    final fun values(): kotlin/Array<neton.core.service/ServiceExit> // neton.core.service/ServiceExit.values|values#static(){}[0]
 }
 
 abstract fun interface neton.core.http/ClientAddressResolver { // neton.core.http/ClientAddressResolver|null[0]
@@ -934,6 +959,16 @@ abstract interface neton.core.module/ModuleInitializer { // neton.core.module/Mo
 
 abstract interface neton.core.security/AuthenticationContext { // neton.core.security/AuthenticationContext|null[0]
     abstract fun currentUser(): kotlin/Any? // neton.core.security/AuthenticationContext.currentUser|currentUser(){}[0]
+}
+
+abstract interface neton.core.service/DrainableService : neton.core.service/NetonService { // neton.core.service/DrainableService|null[0]
+    abstract suspend fun beforeDrain() // neton.core.service/DrainableService.beforeDrain|beforeDrain(){}[0]
+}
+
+abstract interface neton.core.service/NetonService { // neton.core.service/NetonService|null[0]
+    abstract suspend fun run() // neton.core.service/NetonService.run|run(){}[0]
+    open suspend fun init() // neton.core.service/NetonService.init|init(){}[0]
+    open suspend fun stop() // neton.core.service/NetonService.stop|stop(){}[0]
 }
 
 sealed interface neton.core.http.upgrade/UpgradeDecision { // neton.core.http.upgrade/UpgradeDecision|null[0]
@@ -2390,10 +2425,47 @@ final class neton.core.security/SecurityContext : neton.core.security/Authentica
     final fun userRoles(): kotlin.collections/Set<kotlin/String> // neton.core.security/SecurityContext.userRoles|userRoles(){}[0]
 }
 
+final class neton.core.service/ServiceReadiness { // neton.core.service/ServiceReadiness|null[0]
+    final fun ready() // neton.core.service/ServiceReadiness.ready|ready(){}[0]
+}
+
+final class neton.core.service/ServiceRegistry { // neton.core.service/ServiceRegistry|null[0]
+    final fun register(kotlin/String, kotlin.collections/List<kotlin/String> = ..., kotlin/Boolean = ..., kotlin/Boolean = ..., kotlin/Function1<neton.core.service/ServiceReadiness, neton.core.service/NetonService>) // neton.core.service/ServiceRegistry.register|register(kotlin.String;kotlin.collections.List<kotlin.String>;kotlin.Boolean;kotlin.Boolean;kotlin.Function1<neton.core.service.ServiceReadiness,neton.core.service.NetonService>){}[0]
+}
+
+final class neton.core.service/ServiceTerminated : neton.core.event/DomainEvent { // neton.core.service/ServiceTerminated|null[0]
+    constructor <init>(kotlin/String, kotlin/Int, neton.core.service/ServiceExit, kotlin/Long, kotlin/String?, kotlin/Boolean) // neton.core.service/ServiceTerminated.<init>|<init>(kotlin.String;kotlin.Int;neton.core.service.ServiceExit;kotlin.Long;kotlin.String?;kotlin.Boolean){}[0]
+
+    final val cleanupFailed // neton.core.service/ServiceTerminated.cleanupFailed|{}cleanupFailed[0]
+        final fun <get-cleanupFailed>(): kotlin/Boolean // neton.core.service/ServiceTerminated.cleanupFailed.<get-cleanupFailed>|<get-cleanupFailed>(){}[0]
+    final val errorType // neton.core.service/ServiceTerminated.errorType|{}errorType[0]
+        final fun <get-errorType>(): kotlin/String? // neton.core.service/ServiceTerminated.errorType.<get-errorType>|<get-errorType>(){}[0]
+    final val generation // neton.core.service/ServiceTerminated.generation|{}generation[0]
+        final fun <get-generation>(): kotlin/Int // neton.core.service/ServiceTerminated.generation.<get-generation>|<get-generation>(){}[0]
+    final val name // neton.core.service/ServiceTerminated.name|{}name[0]
+        final fun <get-name>(): kotlin/String // neton.core.service/ServiceTerminated.name.<get-name>|<get-name>(){}[0]
+    final val reason // neton.core.service/ServiceTerminated.reason|{}reason[0]
+        final fun <get-reason>(): neton.core.service/ServiceExit // neton.core.service/ServiceTerminated.reason.<get-reason>|<get-reason>(){}[0]
+    final val uptimeMillis // neton.core.service/ServiceTerminated.uptimeMillis|{}uptimeMillis[0]
+        final fun <get-uptimeMillis>(): kotlin/Long // neton.core.service/ServiceTerminated.uptimeMillis.<get-uptimeMillis>|<get-uptimeMillis>(){}[0]
+
+    final fun component1(): kotlin/String // neton.core.service/ServiceTerminated.component1|component1(){}[0]
+    final fun component2(): kotlin/Int // neton.core.service/ServiceTerminated.component2|component2(){}[0]
+    final fun component3(): neton.core.service/ServiceExit // neton.core.service/ServiceTerminated.component3|component3(){}[0]
+    final fun component4(): kotlin/Long // neton.core.service/ServiceTerminated.component4|component4(){}[0]
+    final fun component5(): kotlin/String? // neton.core.service/ServiceTerminated.component5|component5(){}[0]
+    final fun component6(): kotlin/Boolean // neton.core.service/ServiceTerminated.component6|component6(){}[0]
+    final fun copy(kotlin/String = ..., kotlin/Int = ..., neton.core.service/ServiceExit = ..., kotlin/Long = ..., kotlin/String? = ..., kotlin/Boolean = ...): neton.core.service/ServiceTerminated // neton.core.service/ServiceTerminated.copy|copy(kotlin.String;kotlin.Int;neton.core.service.ServiceExit;kotlin.Long;kotlin.String?;kotlin.Boolean){}[0]
+    final fun equals(kotlin/Any?): kotlin/Boolean // neton.core.service/ServiceTerminated.equals|equals(kotlin.Any?){}[0]
+    final fun hashCode(): kotlin/Int // neton.core.service/ServiceTerminated.hashCode|hashCode(){}[0]
+    final fun toString(): kotlin/String // neton.core.service/ServiceTerminated.toString|toString(){}[0]
+}
+
 final class neton.core/KotlinApplication { // neton.core/KotlinApplication|null[0]
     constructor <init>(kotlin/Int, neton.core.component/NetonContext? = ...) // neton.core/KotlinApplication.<init>|<init>(kotlin.Int;neton.core.component.NetonContext?){}[0]
 
     final fun <#A1: kotlin/Any> get(kotlin.reflect/KClass<#A1>): #A1 // neton.core/KotlinApplication.get|get(kotlin.reflect.KClass<0:0>){0§<kotlin.Any>}[0]
+    final fun getHttpPortOrNull(): kotlin/Int? // neton.core/KotlinApplication.getHttpPortOrNull|getHttpPortOrNull(){}[0]
     final fun getPort(): kotlin/Int // neton.core/KotlinApplication.getPort|getPort(){}[0]
     final fun getRegisteredRoutes(): kotlin.collections/List<neton.core.interfaces/RouteDefinition> // neton.core/KotlinApplication.getRegisteredRoutes|getRegisteredRoutes(){}[0]
     final fun getSecurityStatus(): neton.core.interfaces/SecurityConfiguration // neton.core/KotlinApplication.getSecurityStatus|getSecurityStatus(){}[0]

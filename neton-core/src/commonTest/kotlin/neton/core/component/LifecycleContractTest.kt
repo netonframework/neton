@@ -237,6 +237,40 @@ class LifecycleContractTest {
         assertTrue("http.start" !in events)
     }
 
+    @Test
+    fun mixedServiceAndHttpShareContextAndWithdrawInOrder() {
+        val events = mutableListOf<String>()
+        val shared = Any()
+        Neton.run(emptyArray()) {
+            install(RecordingComponent(events)) {}
+            bind(Any::class, shared)
+            modules(object : ModuleInitializer {
+                override val moduleId = "service"
+                override fun initialize(ctx: NetonContext) {
+                    ctx.get<neton.core.service.ServiceRegistry>().register("background") {
+                        object : neton.core.service.NetonService {
+                            override suspend fun run() {
+                                assertTrue(ctx.get<Any>() === shared)
+                                events += "service.start"
+                                kotlinx.coroutines.awaitCancellation()
+                            }
+                            override suspend fun stop() { events += "service.stop" }
+                        }
+                    }
+                }
+            })
+            onReady {
+                assertTrue(get<Any>() === shared)
+                assertEquals(8080, getHttpPortOrNull())
+                events += "ready"
+            }
+        }
+        assertEquals(
+            listOf("service.start", "http.start", "ready", "http.stop", "service.stop", "component.stop"),
+            events.dropWhile { it != "service.start" },
+        )
+    }
+
     private class RecordingComponent(
         private val events: MutableList<String>,
     ) : NetonComponent<Unit> {

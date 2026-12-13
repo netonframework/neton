@@ -1,5 +1,10 @@
 package neton.core
 
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.selects.select
+import neton.core.service.ServiceRegistry
+import neton.core.service.ServiceSupervisor
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -24,7 +29,7 @@ import neton.logging.LoggerFactory
 import kotlin.reflect.KClass
 
 /**
- * Neton Web 框架核心类
+ * Neton 应用入口，支持 HTTP 和常驻服务
  *
  * 使用 Neton.run(args) { http { }; routing { }; onStart { } } 启动应用
  */
@@ -97,7 +102,7 @@ class Neton private constructor() {
         }
 
         /**
-         * 平台启动：startSync 内完成 init → start → httpAdapter.start（阻塞至服务器停止）
+         * 同步等待所选 HTTP 和常驻服务退出。
          */
         private fun launchInCoroutineScope(builder: LaunchBuilder, args: Array<String>) {
             try {
@@ -288,8 +293,8 @@ class Neton private constructor() {
          */
         fun startSync(args: Array<String>) {
             try {
-                if (installs.isEmpty()) {
-                    error("No components installed. Add at least: http { port = 8080 }")
+                if (installs.isEmpty() && moduleInitializers.isEmpty()) {
+                    error("No application entry. Install HTTP or a service module.")
                 }
                 kotlinx.coroutines.runBlocking { startSyncWithInstalls(args) }
             } catch (e: Throwable) {
@@ -304,12 +309,17 @@ class Neton private constructor() {
             var log: Logger? = null
             var httpAdapter: HttpAdapter? = null
             var shutdownMonitor: kotlinx.coroutines.Job? = null
+            val services = ServiceRegistry(ctx)
+            val scope = CoroutineScope(currentCoroutineContext())
+            var supervisor: ServiceSupervisor? = null
+            var failureMonitor: kotlinx.coroutines.Job? = null
             val external = externalConfigFactory?.invoke(args)
             var overlayInstalled = false
 
             ctx.markRegistering()
             try {
                 ctx.bind(NetonContext::class, ctx)
+                ctx.bind(ServiceRegistry::class, services)
                 if (external != null) {
                     ConfigLoader.installStartupOverlay(external.initialize())
                     overlayInstalled = true
@@ -348,25 +358,40 @@ class Neton private constructor() {
                 initializeInfrastructure(ctx, log)
                 for (component in initialized) component.prepare(ctx)
                 executeComponentConfiguration(ctx, log)
-                val securityConfig = buildSecurityConfigurationFromCtx(ctx, log)
-                configureRequestEngineFromCtx(ctx, securityConfig)
-                val adapter = ctx.get<HttpAdapter>()
-                // 能力校验必须在 start() 之前:端口被占用之后才失败,会让一次
-                // 配置错误看起来像端口冲突(spec http-engine-capabilities §2.4)。
-                ctx.getOrNull(HttpCapabilityRequirements::class)?.let { required ->
-                    validateHttpCapabilities(adapter.adapterName(), adapter.capabilities, required)
+                val adapter = ctx.getOrNull<HttpAdapter>()
+                if (adapter != null) {
+                    configureRequestEngineFromCtx(ctx, buildSecurityConfigurationFromCtx(ctx, log))
+                    ctx.getOrNull<HttpCapabilityRequirements>()?.let { required ->
+                        validateHttpCapabilities(adapter.adapterName(), adapter.capabilities, required)
+                    }
+                    httpAdapter = adapter
+                } else {
+                    check(ctx.getOrNull<RequestEngine>() == null && ctx.getOrNull<HttpCapabilityRequirements>() == null) {
+                        "HTTP routing or capabilities require an HTTP adapter"
+                    }
                 }
-                httpAdapter = adapter
-                val application = KotlinApplication(adapter.port(), ctx)
+                val application = KotlinApplication(adapter?.port() ?: NO_HTTP_PORT, ctx)
                 userBlock?.invoke(application)
 
                 // 全部配置（application.conf + 各模块命名空间）都已加载：每个 CLI 覆盖必须落到某份
                 // 配置上，否则启动失败（spec 5.4.2）。漏了命名空间前缀的 `--default.uri=...`
                 // 曾被静默忽略，脚本连着默认开发库跑了两个月。
+                val config = if (services.isEmpty) emptyMap() else {
+                    ConfigLoader.loadModuleConfig("service", "config", env, args).orEmpty()
+                }
+                val plan = services.plan(config)
+                check(adapter != null || plan.isNotEmpty()) { "No HTTP adapter or enabled service" }
+                if (plan.isNotEmpty()) {
+                    supervisor = ServiceSupervisor(scope, plan, ctx.get()) { name, error ->
+                        (log ?: CoreLog.logOrBootstrap()).error(
+                            "service.failed", mapOf("service" to name, "type" to error::class.simpleName.orEmpty())
+                        )
+                    }
+                    ctx.lifecycle.register("neton.services", supervisor)
+                }
                 ConfigLoader.validateOverrides("config", env, args)
 
                 ctx.markValidating()
-                validateRuntimeGraph(ctx)
                 // 监听者与持久化设施都登记完了：转只读，并校验 RETRYABLE 有落库设施
                 ctx.getOrNull(neton.core.event.DomainEventBus::class)?.seal()
                 ctx.freeze()
@@ -377,34 +402,55 @@ class Neton private constructor() {
                 external?.start(kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.currentCoroutineContext()))
 
                 ProcessShutdownSignals.install()
-                shutdownMonitor = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.currentCoroutineContext()).launch {
-                    while (kotlinx.coroutines.currentCoroutineContext().isActive) {
-                        if (ProcessShutdownSignals.isRequested()) {
-                            log?.info("neton.shutdown.signal")
-                            ctx.markStopping()
-                            ctx.lifecycle.beforeDrain { name, error ->
-                                logLifecycleStopFailure(log, "withdraw:$name", error)
-                            }
-                            adapter.stop()
-                            break
-                        }
-                        kotlinx.coroutines.delay(100)
+                suspend fun withdraw() {
+                    supervisor?.withdraw()
+                    ctx.markStopping()
+                    ctx.lifecycle.beforeDrain { name, error ->
+                        logLifecycleStopFailure(log, "withdraw:$name", error)
                     }
+                    adapter?.stop()
+                }
+                shutdownMonitor = scope.launch {
+                    while (isActive && !ProcessShutdownSignals.isRequested()) kotlinx.coroutines.delay(100)
+                    log?.info("neton.shutdown.signal")
+                    withdraw()
                 }
 
-                var ready = false
-                adapter.start(ctx) readyCallback@ { coldStartMs ->
-                    if (!ctx.lifecycle.serving(ctx::markReady)) return@readyCallback
-                    ready = true
-                    printStartupBanner(adapter, coldStartMs, ConfigLoader.resolveEnvironment(ctx.args))
+                if (adapter == null) {
+                    val running = checkNotNull(supervisor)
+                    running.markServing()
+                    ctx.markReady()
                     readyBlock?.invoke(application)
-                }
-                check(ready || ProcessShutdownSignals.isRequested()) {
-                    "HTTP adapter stopped before reporting READY"
+                    select<Unit> {
+                        running.failure.onAwait { throw it }
+                        running.completed.onAwait { running.checkFailure() }
+                        shutdownMonitor.onJoin { }
+                    }
+                } else {
+                    if (supervisor != null) {
+                        failureMonitor = scope.launch {
+                            supervisor.failure.await()
+                            withdraw()
+                        }
+                    }
+                    var ready = false
+                    adapter.start(ctx) readyCallback@ { coldStartMs ->
+                        supervisor?.markServing()
+                        if (!ctx.lifecycle.serving(ctx::markReady)) return@readyCallback
+                        ready = true
+                        printStartupBanner(adapter, coldStartMs, ConfigLoader.resolveEnvironment(ctx.args))
+                        readyBlock?.invoke(application)
+                    }
+                    supervisor?.checkFailure()
+                    check(ready || ProcessShutdownSignals.isRequested()) {
+                        "HTTP adapter stopped before reporting READY"
+                    }
                 }
             } finally {
                 kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                    supervisor?.withdraw()
                     ctx.markStopping()
+                    failureMonitor?.cancelAndJoin()
                     external?.stop()
                     if (overlayInstalled) ConfigLoader.clearStartupOverlay()
                     try {
@@ -442,11 +488,6 @@ class Neton private constructor() {
                     ctx.markStopped()
                 }
             }
-        }
-
-        private fun validateRuntimeGraph(ctx: NetonContext) {
-            ctx.get<RequestEngine>()
-            ctx.get<HttpAdapter>()
         }
 
         private fun logLifecycleStopFailure(log: Logger?, owner: String, error: Throwable) {
@@ -527,9 +568,7 @@ class Neton private constructor() {
                 log?.info("modules.summary", summary)
             }
 
-            // 应用入口自身的 @Controller 由 KSP 生成的 GeneratedInitializer（一个 ModuleInitializer）
-            // 注册，应用通过 modules(GeneratedInitializer) 显式传入——与其它模块走同一条路径。
-            // 这里不再隐式调用任何生成物：隐式调用靠链接期同名覆盖，用发布出去的 klib 时不成立。
+            // Both generated and manual entry points pass their initializers through modules().
             warnIfRoutingHasNoRoutes(ctx, log)
         }
 
@@ -658,14 +697,16 @@ class Neton private constructor() {
     }
 }
 
-/**
- * Kotlin 应用程序上下文
- */
+private const val NO_HTTP_PORT = -1
+
+/** Application hooks may also be invoked with no HTTP adapter installed. */
 class KotlinApplication(
     private val port: Int,
     private val ctx: NetonContext? = null
 ) {
-    fun getPort(): Int = port
+    fun getHttpPortOrNull(): Int? = port.takeUnless { it == NO_HTTP_PORT }
+
+    fun getPort(): Int = checkNotNull(getHttpPortOrNull()) { "HTTP is not installed" }
 
     fun <T : Any> get(type: kotlin.reflect.KClass<T>): T = (ctx ?: error("NetonContext is not initialized. Ensure the application is fully started before accessing components.")).get(type)
 
