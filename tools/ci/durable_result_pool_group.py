@@ -339,8 +339,9 @@ def run(binary, *, mixed=False, successor=False, regroup=False, regroup_continua
             for number in (32, 33, 37, 44, 45, 48, 57, 59) + ((69, 70) if successor else ()):
                 file, = migrations.glob(f"V{number:03d}__*.sql")
                 sql(file.read_text())
-            if not mixed:
+            if not mixed or reclaim_middle:
                 sql((migrations / "V047__async_result_recovery_audit.sql").read_text())
+                sql((migrations / "V076__result_evidence_immutability.sql").read_text())
             sql((migrations / "V075__result_pool_checked_release.sql").read_text())
             sql("CREATE TABLE receipt_gate(id integer PRIMARY KEY); INSERT INTO receipt_gate VALUES (1);")
         install_target_timeout_checks(target, "nd_result_pool_move", "nd_migration_batch", "nd_migration_activation")
@@ -776,16 +777,20 @@ def run(binary, *, mixed=False, successor=False, regroup=False, regroup_continua
             verify_restore(activated=True)
         print("DC-21 RESULT pool restore PASS: standby and active archives preserve evidence without authority")
         lookup = dict(bindings, scope=scopes[a], receipt=receipt_a)
-        if not mixed:
+        if not mixed or reclaim_middle:
+            decision = dict(bindings, scope=scopes[a], command=dict(receiptId=receipt_a,
+                            commandId="unsettled", expectedAttempts=1, reasonCode="LOST_ACK"))
             lock_sql = "LOCK TABLE nd_inbox_cutover IN ACCESS EXCLUSIVE MODE; SELECT pg_backend_pid();"
-            with ThreadPoolExecutor(2) as readers:
+            with ThreadPoolExecutor(3) as readers:
                 with _hold_fixture_lock(target, lock_sql, "RESULT authority") as blocked:
                     pending = [readers.submit(pool, op, lookup) for op in ("lookup", "audit")]
-                    blocked(2)
+                    pending.append(readers.submit(pool, "decision", decision))
+                    blocked(3)
                     for result in pending:
                         expect(result.result(timeout=2), (200, b"UNKNOWN"))
             expect(pool("lookup", lookup), (200, b"PENDING"))
             expect(pool("audit", lookup), (200, b"NOT_FOUND"))
+            expect(pool("decision", decision), (200, b"NOT_FOUND"))
             expect(charges(target), original_charges)
             print("DC-42 RESULT authority PASS: blocked status and audit are unknown, pending charges preserved")
         _, former = boot(source_uri, b)
@@ -830,6 +835,8 @@ def run(binary, *, mixed=False, successor=False, regroup=False, regroup_continua
             allow_ack.set()
         wait_for(lambda: charges(target), lambda value: value == [], "original ACKs release transferred pool charges")
         expect(pool("lookup", lookup), (200, b"CONFIRMED"))
+        if not mixed or reclaim_middle:
+            expect(pool("decision", decision), (200, b"NOT_FOUND"))
         absent = dict(lookup, receipt=str(uuid.uuid4()))
         expect(pool("lookup", absent), (200, b"NOT_FOUND"))
         expect(pool("lookup", dict(absent, group="0" * 64)), (200, b"UNKNOWN"))

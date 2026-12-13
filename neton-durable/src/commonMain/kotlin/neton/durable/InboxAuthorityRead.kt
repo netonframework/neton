@@ -69,6 +69,11 @@ class InboxAuthorityRead(
         }
     }
 
+    /** Read the original command on the proven target. Same key with changed actor or arguments conflicts. */
+    suspend fun lookupResultDecision(command: ResultEvidenceCommand, actor: String,
+        authorize: suspend () -> Boolean): AuthorityLookup<ResultEvidenceAudit> =
+        lookupExactResultDecision(command, actor) { lookupResultAudit(command.receiptId, authorize) }
+
     /** Missing authority is UNKNOWN, not an empty backlog. A proven scoped summary is always FOUND. */
     suspend fun lookupResultSummary(): AuthorityLookup<ResultDeliverySummary> {
         require(plan.move.profile == InboxProfile.ASYNC)

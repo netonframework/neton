@@ -45,6 +45,23 @@ data class ResultEvidenceCommand(val receiptId: String, val commandId: String, v
 data class ResultEvidenceAudit(val auditId: String, val command: ResultEvidenceCommand, val actor: String,
     val operationId: String, val decidedAtEpochMillis: Long)
 
+private fun validEvidenceFields(command: ResultEvidenceCommand, actor: String) =
+    outboxUuid.matches(command.receiptId) && command.expectedAttempts in 0..8 &&
+        listOf(actor, command.commandId).all { it.length in 1..128 && '\u0000' !in it } &&
+        command.reasonCode.matches(Regex("[A-Z][A-Z0-9_]{0,63}"))
+
+internal suspend fun lookupExactResultDecision(command: ResultEvidenceCommand, actor: String,
+    readAuthorized: suspend () -> AuthorityLookup<ResultEvidenceAudit>): AuthorityLookup<ResultEvidenceAudit> {
+    require(validEvidenceFields(command, actor))
+    // Match only after the post-read authorization check, including on conflict.
+    val result = readAuthorized()
+    if (result !is AuthorityLookup.Found) return result
+    val audit = result.value
+    if (audit.command.commandId != command.commandId) return AuthorityLookup.NotFound
+    if (audit.actor != actor || audit.command != command) throw CommandIdentityConflict()
+    return result
+}
+
 /**
  * A single committed snapshot of the bounded scope. Lease counts describe stored states.
  * Backlog age starts at the earliest canonical Inbox acceptance among unconfirmed RESULTs;
@@ -209,6 +226,11 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
         }
     }
 
+    /** Recover a lost reply with the original request and authenticated actor, without contacting the sender. */
+    suspend fun lookupEvidenceDecision(command: ResultEvidenceCommand, actor: String,
+        authorize: suspend () -> Boolean): AuthorityLookup<ResultEvidenceAudit> =
+        lookupExactResultDecision(command, actor) { lookupEvidenceAudit(command.receiptId, authorize) }
+
     internal suspend fun evidenceAuditAt(receiptId: String, proof: MigrationActivationReceipt?): ResultEvidenceAudit? =
         db.transaction {
             if (proof == null) inboxAdmission(scope, InboxProfile.ASYNC)
@@ -226,15 +248,11 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
         val command = audit.command
         if (string("state") != "CONFIRMED" || stringOrNull("last_failure") != null ||
             command.receiptId != string("id") || command.expectedAttempts != int("attempts") ||
-            command.expectedAttempts !in 0..8 || !outboxUuid.matches(audit.auditId) || audit.decidedAtEpochMillis <= 0 ||
+            !outboxUuid.matches(audit.auditId) || audit.decidedAtEpochMillis <= 0 ||
             !validEvidenceFields(command, audit.actor) || readStoredResult(bound = true)?.operationId != audit.operationId)
             throw InboxUnavailable()
         return audit
     }
-
-    private fun validEvidenceFields(command: ResultEvidenceCommand, actor: String) =
-        listOf(actor, command.commandId).all { it.length in 1..128 && '\u0000' !in it } &&
-            command.reasonCode.matches(Regex("[A-Z][A-Z0-9_]{0,63}"))
 
     /** The host must authorize the scope and select its writer. Fenced writers never report zero backlog. */
     suspend fun summary(): ResultDeliverySummary = summaryAt(null)
@@ -274,7 +292,6 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
      */
     suspend fun reconcileEvidence(command: ResultEvidenceCommand, actor: String, authorize: suspend () -> Boolean,
         readTrusted: suspend (SenderResultProofRequest) -> SenderResultPushAck?): ResultEvidenceAudit? {
-        require(outboxUuid.matches(command.receiptId) && command.expectedAttempts in 0..8)
         require(validEvidenceFields(command, actor))
         suspend fun requireAccess() { if (!authorize()) throw CommandDenied() }
         fun Row.replay(): ResultEvidenceAudit? {

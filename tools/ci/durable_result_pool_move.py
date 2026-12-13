@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 from durable_dc03 import ROOT, _hold_fixture_lock, database, expect, request, start
 from durable_outbox_copy import wait_for
+from result_evidence_immutability import verify as verify_audit
 from saga_forward_cutover import kill, unread_post
 
 
@@ -37,6 +38,8 @@ def run(binary, successor=False, audited=False, active_lease=False):
                 sql((migrations / "V069__result_pool_successor.sql").read_text())
             if audited:
                 sql((migrations / "V047__async_result_recovery_audit.sql").read_text())
+                if active_lease:
+                    sql((migrations / "V076__result_evidence_immutability.sql").read_text())
             sql((migrations / "V075__result_pool_checked_release.sql").read_text())
             sql("CREATE TABLE receipt_gate(id integer PRIMARY KEY); INSERT INTO receipt_gate VALUES (1);")
         a, b, empty = "dc03", "dc03-alt", "dc03-empty"
@@ -178,9 +181,29 @@ def run(binary, successor=False, audited=False, active_lease=False):
                 process, receiver = boot(source_uri, empty)
             expect(charges(source), [original])
             command = dict(receiptId=original, commandId="pool-proof", expectedAttempts=1, reasonCode="LOST_ACK")
-            status, decision = request(receiver, "/async/delivery-reconcile", json.dumps(command), auth)
+            if active_lease:
+                with unread_post(receiver, "/async/delivery-reconcile", json.dumps(command), auth):
+                    saved = wait_for(lambda: source("""
+                        SELECT recovery_audit FROM nd_async_result_outbox WHERE receipt_id=:'id';
+                    """, id=original), bool, "commit before dropping reply")
+                    kill(process)
+                release_audit.set()
+                process, receiver = boot(source_uri, empty)
+                status, decision = request(receiver, "/async/delivery-decision", json.dumps(command), auth)
+                expect(status, 200)
+                expect(json.loads(decision), json.loads(saved))
+                verify_audit(source, original)
+            else:
+                status, decision = request(receiver, "/async/delivery-reconcile", json.dumps(command), auth)
             expect(status, 200)
             expect(json.loads(decision)["command"], command)
+            def read_decision(token=auth, **changes):
+                return request(receiver, "/async/delivery-decision", json.dumps(dict(command, **changes)), token)
+
+            expect(read_decision(), (200, decision))
+            expect(read_decision("wrong")[0], 401)
+            expect(read_decision(commandId="other"), (404, b"NOT_FOUND"))
+            expect(read_decision(reasonCode="OTHER"), (409, b"ID_CONFLICT"))
             expect(json.loads(decision)["operationId"], operations[empty])
             expect(charges(source), [])
             expect(source("""
@@ -234,6 +257,8 @@ def run(binary, successor=False, audited=False, active_lease=False):
         if audited:
             history = dict(bindings, scope=scopes[empty], receipt=original)
             expect(ok("audit", history), b"UNKNOWN")
+            decision_key = dict(bindings, scope=scopes[empty], command=command)
+            expect(ok("decision", decision_key), b"UNKNOWN")
         expect(ok("lookup", lookup), b"UNKNOWN")
         expect(call("open", bindings), (409, b"REFUSED"))
         def refused_retirement(db, operation="retire"):
@@ -292,6 +317,12 @@ def run(binary, successor=False, audited=False, active_lease=False):
             expect(ok("audit", history), decision)
             expect(ok("audit", dict(history, group="0" * 64)), b"UNKNOWN")
             expect(ok("audit", dict(history, scope=scopes[a])), b"NOT_FOUND")
+            expect(ok("decision", decision_key), decision)
+            expect(ok("decision", dict(decision_key, group="0" * 64)), b"UNKNOWN")
+            expect(ok("decision", dict(decision_key, scope=scopes[a])), b"NOT_FOUND")
+            expect(ok("decision", dict(decision_key, command=dict(command, commandId="other"))), b"NOT_FOUND")
+            expect(call("decision", dict(decision_key, command=dict(command, expectedAttempts=2))),
+                   (409, b"ID_CONFLICT"))
         expect(charges(target), original_charges)
         expect(target("SELECT outstanding_limit FROM nd_async_result_pool;"), "2")
         expect(target("SELECT count(*) FROM nd_async_result_pool_member;"), "3")
@@ -339,6 +370,7 @@ def run(binary, successor=False, audited=False, active_lease=False):
             expect(request(first_port, "/pool/lookup", json.dumps(lookup), auth), (200, b"UNKNOWN"))
             if audited:
                 expect(request(first_port, "/pool/audit", json.dumps(history), auth), (200, b"UNKNOWN"))
+                expect(request(first_port, "/pool/decision", json.dumps(decision_key), auth), (200, b"UNKNOWN"))
             expect(middle("SELECT receipt_id FROM nd_migration_activation;"), previous["receiptId"])
             _, closed = boot(middle_uri, b)
             expect(accept(closed, b), (503, b"UNKNOWN"))
@@ -356,6 +388,10 @@ def run(binary, successor=False, audited=False, active_lease=False):
             if audited:
                 history = dict(bindings, scope=scopes[empty], receipt=original)
                 expect(ok("audit", history), decision)
+                decision_key = dict(bindings, scope=scopes[empty], command=command)
+                expect(ok("decision", decision_key), decision)
+                if active_lease:
+                    verify_audit(third, original)
             expect(middle("SELECT balance,applies FROM ledger;"), "0|0")
             target_uri, target = third_uri, third
         with _hold_fixture_lock(target, gate, "check transferred reservations before any claims") as waiting:
@@ -392,6 +428,7 @@ def run(binary, successor=False, audited=False, active_lease=False):
             if audited:
                 _, isolated = boot(archived_uri, empty)
                 expect(request(isolated, "/async/delivery-audit", original, auth), (503, b"UNKNOWN"))
+                expect(request(isolated, "/async/delivery-decision", json.dumps(command), auth), (503, b"UNKNOWN"))
                 # A new accepted operation proves the same worker actually scanned and sent from this scope.
                 identity = dict(envelopes[empty]["identity"], messageId="after-move", invocationId="after-move")
                 status, operation = request(senders[empty], "/outbox/results/register", json.dumps(dict(
@@ -402,6 +439,7 @@ def run(binary, successor=False, audited=False, active_lease=False):
                     _, live = boot(target_uri, empty)
                     waiting(2)
                     expect(request(live, "/async/delivery-audit", original, auth), (200, decision))
+                    expect(request(live, "/async/delivery-decision", json.dumps(command), auth), (200, decision))
                     status, body = accept(live, empty, envelope=dict(envelopes[empty], identity=identity))
                     expect(status, 202)
                     fresh = json.loads(body)["receiptId"]

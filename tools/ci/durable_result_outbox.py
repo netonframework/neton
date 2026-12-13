@@ -840,6 +840,8 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
             expect(request(active_port, audit_path, receipt, token)[0], 401)
             expect(request(active_port, audit_path, receipt, status_token), (404, b"NOT_FOUND"))
             command = dict(receiptId=receipt, commandId="lost-ack", expectedAttempts=8, reasonCode="MATCHED_PROOF")
+            decision_path = "/async/delivery-decision"
+            expect(request(active_port, decision_path, json.dumps(command), status_token), (404, b"NOT_FOUND"))
             expect(request(active_port, reconcile, json.dumps(command), token)[0], 401)
             stale = dict(command, expectedAttempts=7)
             expect(request(active_port, reconcile, json.dumps(stale), status_token), (409, b"UNRESOLVED"))
@@ -904,21 +906,28 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                 _, retired = boot()
                 expect(request(retired, reconcile, json.dumps(command), status_token), (503, b"UNKNOWN"))
                 expect(request(retired, audit_path, receipt, status_token), (503, b"UNKNOWN"))
+                expect(request(retired, decision_path, json.dumps(command), status_token), (503, b"UNKNOWN"))
             migrated, active_port = boot(target_db)
             expect(target_sql(trace_select), original_context)
             expect(request(active_port, audit_path, receipt, status_token), one)
             target_sql("CREATE TABLE fixture_audit AS SELECT recovery_audit FROM nd_async_result_outbox;")
+            target_sql("""UPDATE nd_async_result_outbox SET recovery_audit=recovery_audit ||
+                          '{"actor":"other-operator"}'::jsonb;""")
+            expect(request(active_port, decision_path, json.dumps(command), status_token), (409, b"ID_CONFLICT"))
+            target_sql("UPDATE nd_async_result_outbox SET recovery_audit=(SELECT recovery_audit FROM fixture_audit);")
             for change in (
                 """'{"operationId":"00000000-0000-4000-8000-000000000000"}'::jsonb""",
                 """jsonb_build_object('command',(recovery_audit->'command') || '{"expectedAttempts":7}'::jsonb)""",
                 """'{"auditId":"invalid"}'::jsonb""",
             ):
                 target_sql(f"UPDATE nd_async_result_outbox SET recovery_audit=recovery_audit || {change};")
+                expect(request(active_port, decision_path, json.dumps(command), status_token), (503, b"UNKNOWN"))
                 expect(request(active_port, audit_path, receipt, status_token), (503, b"UNKNOWN"))
                 expect(request(active_port, reconcile, json.dumps(command), status_token), (503, b"UNKNOWN"))
                 target_sql("UPDATE nd_async_result_outbox SET recovery_audit=(SELECT recovery_audit FROM fixture_audit);")
             expect(request(active_port, audit_path, receipt, status_token), one)
             print("DC-39 RESULT audit lookup PASS: authorized original receipt, retired writer and inconsistent evidence fenced")
+            expect(request(active_port, decision_path, json.dumps(command), status_token), one)
             expect(request(active_port, reconcile, json.dumps(command), status_token), one)
             expect(json.loads(target_sql("SELECT recovery_audit FROM nd_async_result_outbox;")), audit)
             expect(completed_lookups(migrated), [])

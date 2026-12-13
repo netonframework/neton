@@ -7,6 +7,8 @@ import neton.core.http.HttpHeaders
 import neton.core.http.HttpStatus
 import neton.database.api.DbContext
 import neton.durable.AuthorityLookup
+import neton.durable.CommandIdentityConflict
+import neton.durable.ResultEvidenceCommand
 import neton.durable.InboxAuthorityRead
 import neton.durable.InboxScope
 import neton.durable.InboxUnavailable
@@ -35,6 +37,7 @@ import neton.routing.routing
 @Serializable
 private data class PoolFixtureRequest(val plan: ResultPoolMigrationPlan, val version: Long = 0,
     val scope: InboxScope? = null, val receipt: String? = null,
+    val command: ResultEvidenceCommand? = null,
     val group: String? = null, val members: List<MigrationGroupMember> = emptyList())
 
 @Serializable
@@ -87,7 +90,7 @@ internal fun resultPoolFixture(args: Array<String>, port: Int, auth: String, sou
             get("/ready") { it.response.text("control") }
             val groupOps = if (peers.isNotEmpty()) listOf("group-digest", "open-grouped") else emptyList()
             for (op in listOf("reserve", "freeze", "copy", "retire", "retirement", "retire-plan-only", "open", "activation",
-                "lookup", "audit") + groupOps) {
+                "lookup", "audit", "decision") + groupOps) {
                 post("/pool/$op") { ctx ->
                     if (ctx.request.headers["Authorization"] != auth) {
                         ctx.response.status = HttpStatus.UNAUTHORIZED
@@ -154,14 +157,15 @@ internal fun resultPoolFixture(args: Array<String>, port: Int, auth: String, sou
                                         val lookup = InboxAuthorityRead(target, plan.inbox(scope), input.version, input.group) {
                                             from.retirement(plan)
                                         }
-                                        val receipt = checkNotNull(input.receipt)
-                                        if (op == "audit") when (val row = lookup.lookupResultAudit(receipt) {
-                                            ctx.request.headers["Authorization"] == auth
-                                        }) {
+                                        val authorize = { ctx.request.headers["Authorization"] == auth }
+                                        if (op != "lookup") when (val row = if (op == "decision")
+                                            lookup.lookupResultDecision(checkNotNull(input.command),
+                                                "fixture-result-operator", authorize)
+                                        else lookup.lookupResultAudit(checkNotNull(input.receipt), authorize)) {
                                             is AuthorityLookup.Found -> Json.encodeToString(row.value)
                                             AuthorityLookup.NotFound -> "NOT_FOUND"
                                             AuthorityLookup.Unknown -> "UNKNOWN"
-                                        } else when (val row = lookup.lookupResultDelivery(receipt)) {
+                                        } else when (val row = lookup.lookupResultDelivery(checkNotNull(input.receipt))) {
                                             is AuthorityLookup.Found -> row.value.state.name
                                             AuthorityLookup.NotFound -> "NOT_FOUND"
                                             AuthorityLookup.Unknown -> "UNKNOWN"
@@ -171,6 +175,9 @@ internal fun resultPoolFixture(args: Array<String>, port: Int, auth: String, sou
                             }
                         }
                         ctx.response.text(result)
+                    } catch (_: CommandIdentityConflict) {
+                        ctx.response.status = HttpStatus.CONFLICT
+                        ctx.response.text("ID_CONFLICT")
                     } catch (_: MigrationBatchConflict) {
                         ctx.response.status = HttpStatus.CONFLICT
                         ctx.response.text("REFUSED")

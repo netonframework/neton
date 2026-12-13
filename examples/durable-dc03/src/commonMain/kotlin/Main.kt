@@ -657,13 +657,18 @@ fun main(args: Array<String>) {
                         }
                     }
                 if (resultQueue != null && resultStatusAuth != null && resultProofUrl != null)
-                    post("/async/delivery-audit") { ctx ->
+                    for (op in listOf("delivery-audit", "delivery-decision")) post("/async/$op") { ctx ->
                         try {
                             val authorized = {
                                 ctx.request.headers["Authorization"] == resultStatusAuth && resultRecoveryAllowed.value
                             }
                             if (!authorized()) throw CommandDenied()
-                            when (val result = resultQueue.lookupEvidenceAudit(ctx.request.text(), authorized)) {
+                            val input = ctx.request.text()
+                            val result = if (op == "delivery-decision")
+                                resultQueue.lookupEvidenceDecision(Json.decodeFromString<ResultEvidenceCommand>(input),
+                                    "fixture-result-operator", authorized)
+                            else resultQueue.lookupEvidenceAudit(input, authorized)
+                            when (result) {
                                 is AuthorityLookup.Found -> ctx.response.text(Json.encodeToString(result.value), "application/json")
                                 AuthorityLookup.NotFound -> {
                                     ctx.response.status = HttpStatus.NOT_FOUND
@@ -674,6 +679,9 @@ fun main(args: Array<String>) {
                                     ctx.response.text("UNKNOWN")
                                 }
                             }
+                        } catch (_: CommandIdentityConflict) {
+                            ctx.response.status = HttpStatus.CONFLICT
+                            ctx.response.text("ID_CONFLICT")
                         } catch (_: CommandDenied) {
                             ctx.response.status = HttpStatus.UNAUTHORIZED
                             ctx.response.text("unauthorized")

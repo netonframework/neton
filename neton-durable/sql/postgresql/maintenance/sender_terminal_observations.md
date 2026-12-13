@@ -96,6 +96,18 @@ recorded management decision on the proven writer, not that delivery failed.
 Missing authority, unavailable audit schema or inconsistent decision evidence
 returns `Unknown`; do not infer a retry decision from it.
 
+After losing a settlement response, pass the original command and the
+authenticated operator to `PostgresResultOutbox.lookupEvidenceDecision` or
+`InboxAuthorityRead.lookupResultDecision`. The key is scoped to the original
+receipt and command ID. Another ID is not a match; reusing the key with a
+different operator, attempt count or reason raises `CommandIdentityConflict`
+only after authorization. No sender proof or new delivery is requested.
+
+Apply V076 after V047 on every writer before migrating. It freezes confirmed
+rows, including ordinary confirmations without an audit, and rejects table
+truncation. It permits inserting complete snapshots; it does not validate
+historical imports or grant a restored database authority.
+
 With V047, `reconcileEvidence` accepts an intact exhausted delivery or an
 already attempted RESULT in backoff or under lease. Use the exact observed
 attempt count and the original sender's independent proof. A new claim while
