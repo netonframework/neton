@@ -404,10 +404,13 @@ def verify_missing_member(binary):
         print("DC-30 missing member PASS: no partial claims; restored original receipt and frozen manifest")
 
 
-def run(binary):
+def run(binary, *, late_evidence=False, manual_first=None):
     with ExitStack() as stack:
         token = secrets.token_hex(32)
-        source, sender_sql = stack.enter_context(database("outbox"))
+        source, sender_sql = stack.enter_context(database("outbox" if manual_first is None else "outbox_migration"))
+        if manual_first is not None:
+            from durable_outbox_evidence import protect_commands
+            protect_commands(sender_sql)
         peers = {}
         for target in ("ledger", "audit"):
             uri, sql = stack.enter_context(database("receiver"))
@@ -475,8 +478,9 @@ def run(binary):
         stack.callback(release.set)
 
         def launch_sender():
-            return start(stack, binary, "outbox", source, token, relay.server_port,
-                         outbox_drain=True, outbox_concurrency=2, outbox_fanout=True, trace={"PROPAGATE": "1"})
+            with patch.dict(os.environ, DC03_OUTBOX_MAX_ATTEMPTS="1" if manual_first is not None else "8"):
+                return start(stack, binary, "outbox", source, token, relay.server_port,
+                             outbox_drain=True, outbox_concurrency=2, outbox_fanout=True, trace={"PROPAGATE": "1"})
 
         def observation():
             got = observations.get(timeout=12)
@@ -557,6 +561,109 @@ def run(binary):
         sender.wait(timeout=5)
         release.set()
         expect(deliveries(), unacked)
+
+        if late_evidence or manual_first is not None:
+            if manual_first is not None:
+                # Expire only the dead worker's lease; the real worker exhausts its one-attempt policy.
+                sender_sql("UPDATE nd_outbox SET lease_until=clock_timestamp()-interval '1 second' "
+                           "WHERE target_id='audit' AND delivery_state='LEASED';")
+                sweeper, _ = launch_sender()
+                wait_for(deliveries, unacked.replace("LEASED", "QUARANTINED"))
+                stop(sweeper)
+            # Query the actual peer without starting a replacement dispatcher.
+            reader, sender_port = start(stack, binary, "outbox", source, token, outbox_fanout=True,
+                                        outbox_lookup_port=peers["audit"][0])
+            probe = json.dumps(dict(operationId=members["audit"]["operationId"]))
+            command = json.dumps(dict(operationId=members["audit"]["operationId"],
+                                      commandId="retry-audit", expectedAttempts=1))
+
+            def recover(expected):
+                decision = request(sender_port, "/outbox/recover", command, token)
+                expect(decision[0], 200)
+                expect(json.loads(decision[1])["decision"], expected)
+                return decision
+
+            if manual_first:
+                decision = recover("APPLIED")
+                wait_for(deliveries, unacked.replace("LEASED", "READY"))
+            snapshot = "SELECT to_jsonb(o) FROM nd_outbox o ORDER BY target_id;"
+            before = sender_sql(snapshot)
+            sender_sql("""
+                CREATE SEQUENCE peer_receipt_changed;
+                CREATE FUNCTION replace_peer_receipt() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    UPDATE nd_outbox SET receipt_id=gen_random_uuid()::text WHERE target_id='ledger';
+                    IF NOT FOUND THEN RAISE EXCEPTION 'missing ledger'; END IF;
+                    PERFORM nextval('peer_receipt_changed');
+                    RETURN NULL;
+                END $$;
+                CREATE CONSTRAINT TRIGGER replace_peer_receipt AFTER UPDATE ON nd_outbox
+                    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.target_id='audit')
+                    EXECUTE FUNCTION replace_peer_receipt();
+            """)
+            expect(request(sender_port, "/outbox/reconcile", probe, token), (200, b"UNKNOWN"))
+            expect(sender_sql("SELECT is_called FROM peer_receipt_changed;"), "t")
+            expect(sender_sql(snapshot), before)
+            sender_sql("DROP TRIGGER replace_peer_receipt ON nd_outbox;")
+            expect(request(sender_port, "/outbox/reconcile", probe, token), (200, b"APPLIED"))
+            expect(request(sender_port, "/outbox/reconcile", probe, token), (200, b"ALREADY_APPLIED"))
+            if manual_first is False:
+                decision = recover("CONFLICT")
+            stop(reader)
+            _, sender_port = launch_sender()
+            expect(request(sender_port, "/outbox/await-poll", "", token), (200, b"POLLED"))
+            expect_group({target: ("HANDED_OFF", receipt) for target, receipt in receipt_ids.items()})
+            expect(request(sender_port, endpoint, submission, token), (200, enrollment))
+            if manual_first is not None:
+                for path in ("/outbox/recover-status", "/outbox/recover"):
+                    expect(request(sender_port, path, command, token), decision)
+                expect(sender_sql("SELECT operation_id,receipt_id FROM nd_outbox_recovery_history;"),
+                       f"{members['audit']['operationId']}|{json.loads(decision[1])['receiptId']}")
+                expect(sender_sql("SELECT count(*) FROM nd_management_audit;"), "1")
+                expect_group({target: ("HANDED_OFF", receipt) for target, receipt in receipt_ids.items()})
+                expect(request(sender_port, "/outbox/drain", "1000", token)[0], 200)
+                expect(request(sender_port, "/outbox/freeze", "", token), (200, b"true"))
+                target_uri, target_sql = stack.enter_context(database("outbox_migration"))
+                protect_commands(target_sql)
+                binding = ("fanout-recovery", 2)
+                target_sql("UPDATE nd_outbox_writer SET resource_id=:'id',generation=2,writable=false;", id=binding[0])
+                audit = "SELECT to_jsonb(h) FROM nd_outbox_recovery_history h;"
+                history = sender_sql(audit)
+                frozen = sender_sql(snapshot)
+
+                def standby(port):
+                    expect(request(port, "/outbox/authority-recovery-key", "retry-audit", token), (503, b"UNKNOWN"))
+                    expect(request(port, "/outbox/authority-replay", command, token), (503, b"UNKNOWN"))
+
+                config = cutover_single_plan(stack, binary, source, target_uri, sender_sql, target_sql,
+                                             sender_port, token, binding, page_size=3, check_standby=standby)
+                expect(request(sender_port, "/outbox/recover", command, token), (503, b"UNKNOWN"))
+                expect(request(sender_port, endpoint, submission, token), (503, b"UNKNOWN"))
+                active, target_port = start(stack, binary, "outbox", target_uri, token, relay.server_port,
+                                            outbox_binding=binding, outbox_drain=True, outbox_fanout=True)
+                expect(request(target_port, "/outbox/await-poll", "", token), (200, b"POLLED"))
+                expect(request(target_port, endpoint, submission, token), (200, enrollment))
+                stop(active)
+                for _ in range(2):
+                    worker, route = start(stack, binary, "migration", target_uri, token, cutover=config)
+                    expect(request(route, "/outbox/authority-recovery-key", "retry-audit", token), decision)
+                    expect(request(route, "/outbox/authority-replay", command, token), decision)
+                    lookup = json.dumps({"key": json.loads(submission)["key"]})
+                    expect(request(route, "/outbox/authority-find", lookup, token),
+                           (200, initial["invocationId"].encode()))
+                    code, body = request(route, "/outbox/authority-fanout-status/" + initial["invocationId"], "", token)
+                    expect(code, 200)
+                    expect({m["targetId"]: m["receiptId"] for m in json.loads(body)["members"]}, receipt_ids)
+                    stop(worker)
+                expect(target_sql(audit), history)
+                expect(sender_sql(snapshot), frozen)
+                expect(sender_sql(audit), history)
+                print(f"DC-39 fan-out cutover PASS: original key, both receipts and audit (manual_first={manual_first})")
+            expect(attempts, {"ledger": 1, "audit": 1})
+            for _, sql in peers.values():
+                expect(sql("SELECT balance,applies FROM ledger;"), "7|1")
+            print("DC-30/DC-39 late evidence PASS: peer receipt protected, restart retains both original receipts")
+            return
 
         _, sender_port = launch_sender()
         expect(request(sender_port, "/outbox/await-poll", "", token), (200, b"POLLED"))
@@ -929,6 +1036,9 @@ if __name__ == "__main__":
     verify_member_recovery(args.binary.resolve(strict=True))
     verify_missing_member(args.binary.resolve(strict=True))
     run(args.binary.resolve(strict=True))
+    run(args.binary.resolve(strict=True), late_evidence=True)
+    for manual_first in (True, False):
+        run(args.binary.resolve(strict=True), manual_first=manual_first)
     verify_prepared_cutover(args.binary.resolve(strict=True))
     if args.native_tests is not None:
         run_native(args.native_tests.resolve(strict=True))

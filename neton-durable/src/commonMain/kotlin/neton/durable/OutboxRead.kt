@@ -292,7 +292,8 @@ internal class OutboxReader(private val db: DbContext, private val bridge: Durab
         return saved
     }
 
-    // Compute the exact allowed post-image from the locked delivery, before any trigger fires.
+    // Membership proves the immutable routing plan, not the other members' receipts.
+    // A concurrent peer settlement may conservatively require a fresh proof lookup.
     private suspend fun DbContext.delivery(operationId: String, proof: DeliveryReceipt? = null,
         matches: Boolean = false, fingerprint: String = ""): Row? {
         val image = if (proof == null) "to_jsonb(o)" else """
@@ -308,7 +309,12 @@ internal class OutboxReader(private val db: DbContext, private val bridge: Durab
           coalesce(o.fanout_invocation_id,o.operation_id)::text AS wire_invocation_id,
           o.destination,o.subscription_version,o.operation_type,o.schema_version,
           o.payload,o.accept_until,o.execute_until,o.receipt_id,
-          o.evidence_conflict,encode(sha256(convert_to(jsonb_build_array(s,$image)::text,'UTF8')),'hex') AS image,
+          o.evidence_conflict,encode(sha256(convert_to(jsonb_build_array(s,$image,
+              CASE WHEN o.fanout_invocation_id IS NOT NULL THEN (
+                  SELECT jsonb_agg(sha256(convert_to(jsonb_build_array(k,m)::text,'UTF8')) ORDER BY m.operation_id)
+                  FROM nd_outbox m JOIN nd_submission k USING(operation_id)
+                  WHERE m.fanout_invocation_id=o.fanout_invocation_id AND m.operation_id<>o.operation_id
+              ) END)::text,'UTF8')),'hex') AS image,
           (o.delivery_state='HANDED_OFF' AND o.evidence_applied AND o.lease_token IS NULL AND o.lease_until IS NULL) AS confirmed
         FROM nd_outbox o JOIN nd_submission s USING(namespace,tenant,caller_scope,operation_id)
         WHERE o.namespace=:namespace AND o.tenant=:tenant AND o.caller_scope=:caller

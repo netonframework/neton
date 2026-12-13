@@ -309,6 +309,7 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
             }
             relay = CoroutineScope(Dispatchers.Default).launch {
                 OutboxDispatcher(witness ?: db, writer, transport, concurrency = (getEnv("DC03_OUTBOX_CONCURRENCY") ?: "1").toInt(),
+                    maxAttempts = (getEnv("DC03_OUTBOX_MAX_ATTEMPTS") ?: "8").toInt(),
                     pollMillis = 25, sendMillis = if (drainFixture) 60_000 else 2_000,
                     leaseMillis = if (drainFixture) 120_000 else 10_000,
                     initialBackoffMillis = 750, maxBackoffMillis = 3_000,
