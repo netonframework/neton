@@ -763,7 +763,7 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
                          lambda called: called == "t", "first handoff reached the receipt trigger")
                 expect(src(snapshot), original)
                 expect(lookups, [])
-            elif settle_wait == "after-update":
+            elif settle_wait in ("after-update", "deferred"):
                 src("""
                     CREATE SEQUENCE query_ack_witness;
                     CREATE FUNCTION stall_query_ack() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -776,9 +776,10 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
                         END IF;
                         RETURN NULL;
                     END $$;
-                    CREATE TRIGGER stall_query_ack AFTER UPDATE ON nd_result_target
+                    CREATE :kind TRIGGER stall_query_ack AFTER UPDATE ON nd_result_target :timing
                         FOR EACH ROW EXECUTE FUNCTION stall_query_ack();
-                """)
+                """, kind="CONSTRAINT" if settle_wait == "deferred" else "",
+                    timing="DEFERRABLE INITIALLY DEFERRED" if settle_wait == "deferred" else "")
                 release.set()
                 wait_for(lambda: src("SELECT is_called FROM query_ack_witness;"),
                          lambda called: called == "t", "handoff entered before lease expiry")
@@ -845,7 +846,7 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
                 expect(len(wires), 2)
                 print(f"DC-05/DC-30 QUERY {settle_wait} PASS: handoff and poll roll back; restart only queries the original")
                 return
-            phase = "after update" if settle_wait == "after-update" else "waiting for the row"
+            phase = settle_wait if isinstance(settle_wait, str) else "waiting for the row"
             print(f"DC-05/DC-30 QUERY settlement PASS: expired {phase}; fresh original replay confirms once")
             return
         sender.kill()
@@ -1029,6 +1030,7 @@ if __name__ == "__main__":
     verify_dispatch(executable, migrate=True, routed=True)
     verify_dispatch(executable, settle_wait=True)
     verify_dispatch(executable, settle_wait="after-update")
+    verify_dispatch(executable, settle_wait="deferred")
     verify_dispatch(executable, settle_wait="changed-receipt")
     verify_dispatch(executable, settle_wait="changed-trace")
     verify_dispatch(executable, settle_wait="in-flight")

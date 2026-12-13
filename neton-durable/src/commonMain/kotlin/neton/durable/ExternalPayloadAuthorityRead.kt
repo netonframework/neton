@@ -71,7 +71,8 @@ class ExternalPayloadAuthorityRead(
             if (owner != null && !bound.ownerLive) return@authorityRead AuthorityLookup.Unknown
             val reader = if (bound.drainInstalled) fencedCatalog else catalog
             val bytes = reader.readLeased(bound.key, owner ?: "neton-migration:${bound.receipt}", readerToken,
-                AUTHORITY_READ_MILLIS, AUTHORITY_READ_MILLIS) { key, digest, lease ->
+                AUTHORITY_READ_MILLIS, AUTHORITY_READ_MILLIS,
+                migrationReceipt = bound.receipt.takeIf { owner == null }) { key, digest, lease ->
                 if (digest != bound.digest || binding(activation, batchId, slot) != bound) throw MigrationBatchConflict()
                 checkAccess()
                 lease.checkLive()

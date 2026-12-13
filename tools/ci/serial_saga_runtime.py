@@ -1861,7 +1861,43 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                     expect(target(pending), "")
                     reduced = dict(json.loads(plan), timerDependencies=[])
                     expect(request(target_port, activate, json.dumps(reduced), operator), (409, b"FENCED"))
+                    kill(target_proc)
+                    target_proc, target_port = boot(target_uri, target_endpoint)
+                    reads = len(dependency_reads)
+                    expect(request(target_port, activate, plan, operator), (409, b"FENCED"))
+                    expect(dependency_reads[reads:-1], [(m["plan"]["sourceResource"], 200) for m, _, _ in members])
+                    expect(dependency_reads[-1][0], timer_dependency[0]["source"])
+                    assert dependency_reads[-1][1] in (404, 409), dependency_reads
+                    expect(request(target_port, "/serial/management-audit", audit_key, operator), (503, b"UNKNOWN"))
                     timer_dependency[2]()
+                    if business_start:
+                        # A deferred write after the last dependency receipt must abort the
+                        # entire import. The sequence witnesses execution even on rollback.
+                        target("""CREATE SEQUENCE late_write_seen;
+                            CREATE FUNCTION late_effect() RETURNS trigger LANGUAGE plpgsql AS $$
+                            BEGIN
+                                UPDATE fixture_start_effect SET amount=amount+1;
+                                IF FOUND THEN PERFORM nextval('late_write_seen'); END IF;
+                                RETURN NEW;
+                            END $$;
+                            CREATE CONSTRAINT TRIGGER late_effect AFTER UPDATE ON ns_serial_saga_cutover
+                            DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+                            WHEN (NEW.timer_dependency_evidence IS NOT NULL) EXECUTE FUNCTION late_effect();""")
+                        expect(request(target_port, activate, plan, operator)[0], 500)
+                        expect(target("SELECT is_called FROM late_write_seen;"), "t")
+                        kill(target_proc)
+                        target("DROP TRIGGER late_effect ON ns_serial_saga_cutover; DROP FUNCTION late_effect();")
+                        target_proc, target_port = boot(target_uri, target_endpoint)
+                        expect(target("""SELECT phase,receipt_id IS NULL,dependency_evidence IS NULL,
+                            timer_dependency_evidence IS NULL,(SELECT count(*) FROM ns_saga_start),
+                            (SELECT count(*) FROM nd_management_audit) FROM ns_serial_saga_cutover;"""),
+                               "STANDBY|t|t|t|0|0")
+                        expect(target(effects), "")
+                        expect(target(pending), "")
+                        expect(request(target_port, "/serial/tick", "", token), (200, b"IDLE"))
+                        expect(request(target_port, "/serial/management-audit", audit_key, operator), (503, b"UNKNOWN"))
+                        expect(call("management-audit", audit_key, operator), (503, b"UNKNOWN"))
+                        print("DC-40/41/47 mixed activation: deferred business change rolls back all evidence before restart")
             if business_start:
                 expect(call("enqueue", start_wire), (409, b"FENCED"))
                 target("""CREATE FUNCTION skip_effect() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -2327,6 +2363,14 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 audit = json.dumps(dict(json.loads(audit_wire), plan=successor))
                 expect(request(third_port, "/serial/management-audit", audit, operator),
                        (200, f"{pre_terminal['receiptId']}|pre-terminal|CONFLICT".encode()))
+                for route, command, reply in receipt_checks:
+                    command_id = json.loads(command)["commandId"]
+                    key = dict(kind=route.removesuffix("-status"), commandId=command_id)
+                    for peer in (port, third_port):
+                        expect(request(peer, "/serial/management-audit", json.dumps(dict(key, plan=prior)), operator),
+                               (503, b"UNKNOWN"))
+                    expect(request(third_port, "/serial/management-audit", json.dumps(dict(key, plan=successor)), operator),
+                           (200, f"{json.loads(reply[1])['receiptId']}|{command_id}|CONFLICT".encode()))
                 expect(request(third_port, "/serial/tick", "", token), (200, b"PROGRESSED"))
                 expect(request(third_port, "/serial/tick", "", token), (200, b"IDLE"))
                 expect(request(third_port, "/serial/status", saga, token), (200, b"COMPENSATED|1|"))

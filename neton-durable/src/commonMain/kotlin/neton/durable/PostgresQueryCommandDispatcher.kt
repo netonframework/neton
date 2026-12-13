@@ -69,6 +69,7 @@ class PostgresQueryCommandDispatcher(private val db: DbContext, private val scop
         val claimed = bridge.standalone(write = true) {
             currentCoroutineContext().ensureActive()
             val row = acquire() ?: return@standalone null
+            execute("SET CONSTRAINTS ALL IMMEDIATE")
             val id = row.string("id")
             check(fetchAll("SELECT 1 FROM nd_result_target t WHERE $intact", row.claimKey()).size == 1)
             if (hasCompleteSenderPlan(id)) return@standalone row
@@ -118,6 +119,7 @@ class PostgresQueryCommandDispatcher(private val db: DbContext, private val scop
             """.trimIndent(), key + ("patch" to patch)).singleOrNull()?.string("expected")
                 ?: return@settleEvidence null
             val renewed = key + ("dispatch" to expected)
+            execute("SET CONSTRAINTS ALL IMMEDIATE")
             check(fetchAll("""
                 SELECT 1 FROM nd_result_target t WHERE $intact AND $now<CAST(:previousMillis AS bigint)
             """.trimIndent(), renewed + ("previousMillis" to previous)).size == 1)
@@ -282,7 +284,9 @@ class PostgresQueryCommandDispatcher(private val db: DbContext, private val scop
                 WHERE w.singleton AND s.operation_id=t.operation_id AND $owned AND $phase AND $QUERY_SETTLEMENT
                   AND $now<CAST(:cutoff AS bigint) AND $now<$window * 1000
                   AND (w.drain_deadline IS NULL OR w.drain_deadline>clock_timestamp())
-            """.trimIndent(), args) == 1L) check(fetchAll("""
+            """.trimIndent(), args) != 1L) return@settleEvidence
+            execute("SET CONSTRAINTS ALL IMMEDIATE")
+            check(fetchAll("""
                 SELECT 1 FROM nd_result_target t WHERE t.operation_id=CAST(:id AS uuid)
                   AND t.target_id=:target AND t.query_dispatch=CAST(:expected AS jsonb)
                   AND $QUERY_ENVELOPE=:envelope

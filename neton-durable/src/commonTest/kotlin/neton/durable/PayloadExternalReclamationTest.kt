@@ -17,6 +17,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFails
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 private const val TENANT = "payload-external-proof"
@@ -105,9 +106,10 @@ class PayloadExternalReclamationTest {
                 assertFalse(catalog.detachExternal("other", owned))
             }
             assertFalse(catalog.prepareRead(owned.key, "other", owned.token, 5_000, 10_000))
+            verifyOwnerAndLease(db, catalog, owned, live.token, minio, digest)
             assertTrue(db.transaction(catalog) { catalog.detachExternal("owner", owned) })
             db.expire(owned.key)
-            assertTrue(catalog.collect(owned.key) { assertEquals("deleted", minio.call("delete", it)) })
+            verifyDeleteRestart(db, catalog, owned, minio)
             assertFalse(catalog.closeExternalUpload(late.copy(token = live.token)))
             assertTrue(catalog.closeExternalUpload(late))
             assertTrue(catalog.closeExternalUpload(late))
@@ -127,6 +129,10 @@ class PayloadExternalReclamationTest {
             assertTrue(runCatching {
                 db.transaction<Unit>(catalog) {
                     assertFailsWith<IllegalStateException> { transaction(otherCatalog) { true } }
+                    val pin = "neton-migration:${live.token}"
+                    assertFalse(catalog.attach(live.key, pin))
+                    assertTrue(catalog.pinMigrationBatch(live.key, live.token))
+                    assertFalse(catalog.detach(live.key, pin))
                     assertTrue(transaction(catalog) { catalog.attach(live.key, "first") })
                     throw rollback
                 }
@@ -193,6 +199,63 @@ class PayloadExternalReclamationTest {
                 mapOf("key" to unknown.key)).single().boolean("cleanup_final"))
         }
         println("NETON_PAYLOAD_EXTERNAL_MINIO_EXECUTED")
+    }
+
+    private suspend fun verifyOwnerAndLease(db: DbContext, catalog: PayloadCatalog, upload: PayloadUpload,
+        reader: String, minio: Fixture, digest: String) {
+        val key = upload.key
+        assertTrue(catalog.prepareRead(key, "owner", reader, 30_000, 60_000))
+        // Simulate a restored reference and reservation inconsistent with the direct binding.
+        suspend fun bind(owner: String) {
+            assertEquals(1L, db.execute("UPDATE nd_payload SET direct_owner=:owner WHERE object_key=CAST(:key AS uuid)",
+                mapOf("key" to key, "owner" to owner)))
+        }
+        bind("other")
+        assertFalse(catalog.prepareRead(key, "owner", upload.token, 30_000, 60_000))
+        assertNull(catalog.read<Unit>(key, "owner", upload.token, 30_000) { _, _ -> error("Foreign GET") })
+        assertNull(catalog.readPrepared<Unit>(key, "owner", reader, 30_000) { _, _, _ -> error("Stale GET") })
+        bind("owner")
+        assertEquals(digest, catalog.readPrepared(key, "owner", reader, 30_000) { objectKey, expected, lease ->
+            db.transaction(catalog) {
+                assertTrue(catalog.attachExternal("owner", upload))
+                assertFailsWith<IllegalStateException> { lease.renew() }
+                var entered = false
+                assertFailsWith<IllegalStateException> {
+                    catalog.read(key, "owner", upload.token, 30_000) { _, _ -> entered = true }
+                }
+                assertFalse(entered)
+            }
+            lease.renew()
+            assertEquals(digest, expected)
+            minio.call("digest", objectKey)
+        })
+    }
+
+    private class LostDeleteAck : Exception()
+
+    private suspend fun verifyDeleteRestart(db: DbContext, catalog: PayloadCatalog, upload: PayloadUpload, minio: Fixture) {
+        val key = upload.key
+        assertFailsWith<LostDeleteAck> {
+            catalog.collect(key) {
+                assertFalse(db.transaction(catalog) { catalog.attachExternal("owner", upload) })
+                assertEquals("deleted", minio.call("delete", it))
+                throw LostDeleteAck()
+            }
+        }
+        val restarted = PayloadCatalog(db, TENANT, minio.verifier)
+        assertEquals("missing", minio.call("exists", key))
+        val args = mapOf("tenant" to TENANT, "key" to key, "pin" to "neton-migration:${upload.token}")
+        assertEquals(1L, db.execute("""
+            INSERT INTO nd_payload_ref(tenant,object_key,owner)
+            SELECT tenant,object_key,:pin FROM nd_payload
+            WHERE tenant=:tenant AND object_key=CAST(:key AS uuid) AND state='RETIRING'
+        """.trimIndent(), args))
+        assertFalse(restarted.collect(key) { error("Retry ignored a restored pin") })
+        assertEquals(1L, db.execute("""
+            DELETE FROM nd_payload_ref WHERE tenant=:tenant AND object_key=CAST(:key AS uuid) AND owner=:pin
+        """.trimIndent(), args))
+        assertTrue(restarted.collect(key) { assertEquals("deleted", minio.call("delete", it)) })
+        assertTrue(restarted.collect(key) { error("Repeated finalized DELETE") })
     }
 
     private suspend fun DbContext.expire(key: String) {

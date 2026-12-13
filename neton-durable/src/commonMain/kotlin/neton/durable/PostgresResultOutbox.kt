@@ -409,6 +409,7 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
             """.trimIndent(), args + mapOf("id" to command.receiptId, "state" to row.string("state"),
                 "attempts" to command.expectedAttempts, "audit" to Json.encodeToString(audit)))
             if (changed != 1L) throw InboxUnavailable()
+            execute("SET CONSTRAINTS ALL IMMEDIATE")
             // Audit and pool release must describe the same decision even after trigger execution.
             val saved = recoveryRow(command.receiptId, lock = false) ?: throw InboxUnavailable()
             if (saved.checkedAudit() != audit || !saved.sameDelivery()) throw InboxUnavailable()
@@ -542,6 +543,7 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
             FROM exhausted e LEFT JOIN changed c USING (receipt_id)
         """.trimIndent(), args)
         if (selected.isEmpty()) return 0
+        execute("SET CONSTRAINTS ALL IMMEDIATE")
         check(selected.all { it.boolean("updated") })
         val ids = selected.joinToString(",") { it.string("id") }
         val stored = fetchAll("""
@@ -627,7 +629,8 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
                     i.receiver_trace_id,i.receiver_parent_span_id,i.message_id,i.invocation_id,
                     i.digest,i.result,i.rejection,due.send_until,$decision AS decision_digest$binding
             """.trimIndent(), args).singleOrNull()?.also { claim ->
-                // Check the locked selection against the stored row after all statement triggers.
+                // Flush deferred writes before comparing the stored decision with the locked selection.
+                execute("SET CONSTRAINTS ALL IMMEDIATE")
                 check(fetchAll("SELECT 1 FROM nd_async_result_outbox WHERE $intact", claim.claimArgs()).size == 1)
                 check(resultChargesMatch(scope, claim.string("id"), released = false))
             }
@@ -642,6 +645,7 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
 
         // Roll back late settlement including any capacity released by the update.
         suspend fun DbContext.verifySettlement(state: String, failure: String?, cutoff: String, scheduled: String) {
+            execute("SET CONSTRAINTS ALL IMMEDIATE")
             check(resultChargesMatch(scope, row.string("id"), released = state == "CONFIRMED"))
             val live = fetchAll("""
                 SELECT clock_timestamp()<CAST(:cutoff AS timestamptz) AS live

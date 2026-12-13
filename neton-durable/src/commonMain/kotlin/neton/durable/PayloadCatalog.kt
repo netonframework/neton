@@ -16,6 +16,11 @@ import kotlin.time.TimeSource
 
 data class PayloadUpload(val key: String, val token: String)
 
+private const val MIGRATION_PIN = "neton-migration:"
+
+internal fun String.isPayloadOwner(): Boolean =
+    isNotBlank() && '\u0000' !in this && !startsWith(MIGRATION_PIN)
+
 /** Trusted storage-side verifier, not an upload client's assertion. True means that all write
  * capabilities for this exact tenant/key/token are permanently fenced (including delayed issuance)
  * and every admitted write has finished or been drained. Expiry, HEAD, and DELETE are not proof.
@@ -171,7 +176,7 @@ class PayloadCatalog private constructor(
     /** V042. [owner] comes from the host's authenticated identity, never from the upload request. */
     suspend fun beginExternal(owner: String, uploadMillis: Long, retainMillis: Long): PayloadUpload {
         checkNotNull(externalClosureVerifier) { "External uploads require a deployment closure verifier" }
-        require(owner.isNotBlank() && owner.length <= 512)
+        require(owner.isPayloadOwner() && owner.length <= 512)
         return externalAdmission { beginWithPhase(uploadMillis, retainMillis, "EXTERNAL_RESERVED", owner) }
     }
 
@@ -461,13 +466,14 @@ class PayloadCatalog private constructor(
     /** Lock the authorized owner before touching the payload, inside `db.transaction(catalog)`. */
     suspend fun attach(objectKey: String, owner: String): Boolean {
         references.requireEnlisted()
+        if (!owner.isPayloadOwner()) return false
         return attachUnbound(objectKey, owner)
     }
 
     // MigrationBatches already owns the transfer gate and the staged payload row.
     internal suspend fun pinMigrationBatch(objectKey: String, receipt: String): Boolean {
         check(db.inTransaction())
-        return attachUnbound(objectKey, "neton-migration:$receipt")
+        return attachUnbound(objectKey, "$MIGRATION_PIN$receipt")
     }
 
     private suspend fun attachUnbound(objectKey: String, owner: String): Boolean {
@@ -978,6 +984,7 @@ class PayloadCatalog private constructor(
      */
     suspend fun detach(objectKey: String, owner: String): Boolean {
         references.requireEnlisted()
+        if (!owner.isPayloadOwner()) return false
         val row = lock(objectKey, ownershipChange = true) ?: return false
         if (row.stringOrNull("multipart_owner") != null || row.stringOrNull("direct_owner") != null) return false
         row.stringOrNull("migration_bound_owner")?.let {
@@ -1020,7 +1027,7 @@ class PayloadCatalog private constructor(
 
     internal suspend fun <T : Any> readLeased(objectKey: String, owner: String, readerToken: String, leaseMillis: Long,
         hardMillis: Long, migrationSource: MigrationPayloadSource? = null,
-        providerVersion: String? = null,
+        providerVersion: String? = null, migrationReceipt: String? = null,
         getVerified: suspend (key: String, digest: String, lease: PayloadReadLease) -> T): T? {
         outsideTransaction()
         require(leaseMillis in 1..30_000 && hardMillis in leaseMillis..120_000)
@@ -1029,8 +1036,8 @@ class PayloadCatalog private constructor(
         val digest = storageTransaction {
             execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
             if (ioDrain?.admit(this) == false) return@storageTransaction null
-            val row = lock(objectKey, migrationSource != null) ?: return@storageTransaction null
-            if (row.string("state") != "LIVE") return@storageTransaction null
+            val row = lock(objectKey, migrationSource != null, ownershipChange = true) ?: return@storageTransaction null
+            if (!row.canReadAs(owner, migrationReceipt)) return@storageTransaction null
             if (row.stringOrNull("provider_version") != providerVersion) return@storageTransaction null
             if (migrationSource != null && !row.matchesMigrationSource(migrationSource)) return@storageTransaction null
             if (!hasReference(objectKey, owner)) return@storageTransaction null
@@ -1048,8 +1055,8 @@ class PayloadCatalog private constructor(
         return storageTransaction {
             execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
             if (ioDrain?.admit(this) == false) return@storageTransaction false
-            val row = lock(objectKey) ?: return@storageTransaction false
-            if (row.string("state") != "LIVE" || row.stringOrNull("provider_version") != null ||
+            val row = lock(objectKey, ownershipChange = true) ?: return@storageTransaction false
+            if (!row.canReadAs(owner) || row.stringOrNull("provider_version") != null ||
                 !hasReference(objectKey, owner)) return@storageTransaction false
             row.requireHealthy()
             reserveReader(key(objectKey) + ("token" to readerToken), leaseMillis, hardMillis, owner)
@@ -1089,8 +1096,8 @@ class PayloadCatalog private constructor(
                 execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
                 if (!ioDrain.admit(this)) return@storageTransaction null
             }
-            val row = lock(objectKey) ?: return@storageTransaction null
-            if (row.string("state") != "LIVE" || row.stringOrNull("provider_version") != null ||
+            val row = lock(objectKey, ownershipChange = true) ?: return@storageTransaction null
+            if (!row.canReadAs(owner) || row.stringOrNull("provider_version") != null ||
                 !hasReference(objectKey, owner)) return@storageTransaction null
             row.requireHealthy()
             if (!lockReader(params)) return@storageTransaction null
@@ -1103,6 +1110,18 @@ class PayloadCatalog private constructor(
             Triple(row.string("digest"), claimed.long("version"), claimed.long("remaining"))
         } ?: return null
         return readWithLease(objectKey, params, proven.first, leaseMillis, started, proven.third, proven.second, getVerified)
+    }
+
+    // A stale reference cannot override the locked object's owner or an unpublished handoff.
+    private fun Row.canReadAs(owner: String, migrationReceipt: String? = null): Boolean {
+        if (string("state") != "LIVE" || boolean("migration_owner_pending")) return false
+        if (migrationReceipt == null) {
+            if (!owner.isPayloadOwner()) return false
+        } else if (owner != "$MIGRATION_PIN$migrationReceipt") return false
+        return listOf("direct_owner", "multipart_owner", "migration_bound_owner").all {
+            val bound = stringOrNull(it)
+            bound == null || bound == owner
+        }
     }
 
     private suspend fun DbContext.hasReference(objectKey: String, owner: String): Boolean =
@@ -1187,6 +1206,7 @@ class PayloadCatalog private constructor(
             callbackStarted = true
             getVerified(objectKey, digest, PayloadReadLease(::requireLive) {
                 requireLive()
+                outsideTransaction()
                 started = TimeSource.Monotonic.markNow()
                 budget = 0 // Unknown or rejected renewal cannot authorize delivery, even if the callback catches the failure.
                 budget = storageTransaction {
@@ -1290,8 +1310,9 @@ class PayloadCatalog private constructor(
             val state = row.string("state")
             if (ioDrain != null && state == "RETIRING") return@storageTransaction null
             val params = key(objectKey)
-            if ((ioDrain != null || state !in setOf("RETIRING", "DELETED")) && execute("""
-                UPDATE nd_payload SET state='RETIRING' WHERE $predicate
+            // A retry must recheck restored references and leases, not just trust the old mark.
+            if (execute("""
+                UPDATE nd_payload SET state=CASE WHEN state='DELETED' THEN state ELSE 'RETIRING' END WHERE $predicate
                   AND retain_until<=clock_timestamp() AND upload_until<=clock_timestamp()
                   AND NOT EXISTS (SELECT 1 FROM nd_payload_ref WHERE $predicate)
                   AND NOT EXISTS (SELECT 1 FROM nd_payload_reader WHERE $predicate AND

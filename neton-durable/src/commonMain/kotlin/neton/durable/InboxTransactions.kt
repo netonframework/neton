@@ -10,6 +10,40 @@ import neton.database.api.transactionIdentity
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
 
+/** Prepare admission before business locks. Only an identical nested enlistment may JOIN. */
+suspend fun <R> DbContext.transaction(inbox: AsyncInbox, block: suspend DbContext.(EnlistedAsyncInbox) -> R): R =
+    inbox.transaction(this, block)
+
+/** A staged write is not a receipt. Use AsyncInbox.lookup after the outer commit. */
+class EnlistedAsyncInbox internal constructor(internal val inbox: AsyncInbox) {
+    suspend fun enqueue(id: DeliveryIdentity, acceptUntil: Long, canonicalPayload: String) {
+        inbox.enqueue(this, id, acceptUntil, canonicalPayload)
+    }
+}
+
+@OptIn(DbTransactionBridgeApi::class)
+internal suspend fun <R> DbContext.prepareAsyncInbox(inbox: AsyncInbox, scope: InboxScope,
+    block: suspend DbContext.(EnlistedAsyncInbox) -> R): R {
+    if (transactionIdentity() != null) {
+        val enlisted = asyncInboxOwner(scope).enlisted
+        check(enlisted != null && enlisted.inbox === inbox) { "Async Inbox was not prepared" }
+        return joinedMutation { block(enlisted) }
+    }
+    return inboxTransaction(scope, InboxProfile.ASYNC) {
+        val enlisted = EnlistedAsyncInbox(inbox)
+        asyncInboxOwner(scope).enlisted = enlisted
+        block(enlisted)
+    }
+}
+
+internal suspend fun DbContext.requireAsyncEnlistment(scope: InboxScope, enlisted: EnlistedAsyncInbox) {
+    check(asyncInboxOwner(scope).enlisted === enlisted) { "Expired Async Inbox enlistment" }
+}
+
+internal suspend fun DbContext.atAsyncInboxExit(scope: InboxScope, verify: suspend () -> Unit) {
+    asyncInboxOwner(scope).checks.add(verify)
+}
+
 @OptIn(DbTransactionBridgeApi::class)
 internal suspend fun DbContext.requireStandaloneInbox(message: String = "Inbox operation requires its own transaction boundary") {
     currentCoroutineContext().ensureActive()
@@ -50,9 +84,11 @@ internal suspend fun DbContext.joinCommittedInbox(scope: InboxScope, block: susp
     context.ensureActive()
     val identity = checkNotNull(transactionIdentity()) { "applyInTransaction requires a caller transaction" }
     context[InboxTransaction]?.let {
-        check(it.db === this && it.identity === identity && it.owner != null && it.owner === context[Job]) {
+        check(it.db === this && it.identity === identity && it.owner != null && it.owner === context[Job] &&
+            it.scope == scope && it.profile == InboxProfile.COMMITTED) {
             "Inbox transaction requires its owning coroutine and exact database session"
         }
+        return block()
     }
     // Do not replace the caller's Job: other prepared participants can be bound to it.
     inboxAdmission(scope, InboxProfile.COMMITTED)
@@ -84,13 +120,12 @@ internal suspend fun DbContext.verifyResultAtInboxExit(scope: InboxScope, receip
 }
 
 /** Run after the terminal UPDATE (including triggers), but before the final lease fence. */
-internal suspend fun DbContext.verifyInboxResult(scope: InboxScope, bound: Boolean) {
+internal suspend fun DbContext.takeInboxResultCheck(scope: InboxScope): (suspend () -> Unit)? {
     val boundary = asyncInboxOwner(scope)
     check(boundary.terminal == null)
     val verify = boundary.verifyResult
-    if (bound && verify == null) throw ResultOutboxUnavailable()
-    verify?.invoke()
     boundary.verifyResult = null
+    return verify
 }
 
 @OptIn(DbTransactionBridgeApi::class)
@@ -117,7 +152,7 @@ private suspend fun <R> DbContext.inInboxTransaction(identity: Any, scope: Inbox
     correlation: CoroutineContext? = null,
     block: suspend DbContext.() -> R): R {
     val boundary = InboxTransaction(this, identity, scope, profile)
-    return withContext(if (correlation == null) boundary else boundary + correlation) {
+    val completed = withContext(if (correlation == null) boundary else boundary + correlation) {
         boundary.owner = checkNotNull(currentCoroutineContext()[Job])
         try {
             val result = block()
@@ -127,13 +162,22 @@ private suspend fun <R> DbContext.inInboxTransaction(identity: Any, scope: Inbox
         } finally {
             boundary.verifyResult = null
             boundary.owner = null
+            boundary.enlisted = null
         }
     }
+    // withContext has joined structured children. No user work may follow these checks.
+    currentCoroutineContext().ensureActive()
+    if (boundary.checks.isNotEmpty()) execute("SET CONSTRAINTS ALL IMMEDIATE")
+    for (verify in boundary.checks) verify()
+    currentCoroutineContext().ensureActive()
+    return completed
 }
 
 private class InboxTransaction(val db: DbContext, val identity: Any, val scope: InboxScope, val profile: InboxProfile) :
     AbstractCoroutineContextElement(Key) {
     var owner: Job? = null
+    var enlisted: EnlistedAsyncInbox? = null
+    val checks = mutableListOf<suspend () -> Unit>()
     var terminal: AsyncInboxReceipt? = null
     var verifyResult: (suspend () -> Unit)? = null
     companion object Key : CoroutineContext.Key<InboxTransaction>

@@ -44,7 +44,7 @@ class ExternalMultipartPayloads internal constructor(
     private val references = catalog.multipartReferenceBridge()
 
     suspend fun begin(owner: String, uploadMillis: Long, retainMillis: Long): PayloadUpload {
-        require(owner.isNotBlank() && owner.length <= 512)
+        require(owner.isPayloadOwner() && owner.length <= 512)
         val (upload, nonce) = catalog.reserveMultipart(owner, namespace, uploadMillis, retainMillis,
             versionedStorage != null, lifecycleQuiescence != null, partQuiescence != null)
         val id = if (versionedStorage == null) storage.createMultipart(upload.key)

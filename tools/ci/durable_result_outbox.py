@@ -23,7 +23,10 @@ from saga_recovery_capacity import process_log
 def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callback=False, cancel=False, gate_timeout=False,
         settle_wait=False, pending_reserve=False, send_cutoff=False, client_timeout=False, reserved_sink=False,
         compete=False, corrupt=None, proof_mode=False, mixed=False, preflight=False, inbox_stop=None, catch_full=False,
-        late_proof=None, inbox_fault=None, pooled_sweep=False):
+        late_proof=None, inbox_fault=None, pooled_sweep=False, deferred=False):
+    assert not deferred or settle_wait in ("changed-claim", "changed-result")
+    constraint = "CONSTRAINT" if deferred else ""
+    timing = "DEFERRABLE INITIALLY DEFERRED" if deferred else ""
     assert not pooled_sweep or (reserved_sink and not expired and not exhaust and not migrate)
     assert inbox_fault is None or (reserved_sink and inbox_fault in (
         "claim", "success", "reject", "wire", "schedule", "confirmed", "deadline"))
@@ -448,9 +451,9 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                     PERFORM nextval('fixture_claim_witness');
                     RETURN NEW;
                 END $$;
-                CREATE TRIGGER change_claim_result AFTER UPDATE ON nd_async_result_outbox
+                CREATE :kind TRIGGER change_claim_result AFTER UPDATE ON nd_async_result_outbox :timing
                     FOR EACH ROW WHEN (NEW.state='LEASED') EXECUTE FUNCTION change_claim_result();
-            """)
+            """, kind=constraint, timing=timing)
         if send_cutoff:
             # Set the actual sink deadline instead of rewriting its durable intent in a trigger.
             cutoff = int(receiver_sql("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint+5;"))
@@ -1309,10 +1312,11 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                     PERFORM nextval('fixture_settlement_witness');
                     RETURN NEW;
                 END $$;
-                CREATE TRIGGER change_result_wire BEFORE UPDATE ON nd_async_result_outbox
+                CREATE :kind TRIGGER change_result_wire :phase UPDATE ON nd_async_result_outbox :timing
                     FOR EACH ROW WHEN (OLD.attempts=1 AND NEW.state=:'expected')
                     EXECUTE FUNCTION change_result_wire(:'fault');
-            """, fault=settle_wait, expected="PENDING" if settle_wait == "changed-schedule" else "CONFIRMED")
+            """, fault=settle_wait, expected="PENDING" if settle_wait == "changed-schedule" else "CONFIRMED",
+                kind=constraint, timing=timing, phase="AFTER" if deferred else "BEFORE")
         if settle_wait == "after-update":
             receiver_sql("""
                 CREATE SEQUENCE fixture_settlement_witness;
@@ -1696,6 +1700,8 @@ if __name__ == "__main__":
     run(binary, settle_wait="changed-wire")
     for fault in ("changed-claim", "changed-result", "changed-schedule", "concurrent-result"):
         run(binary, reserved_sink=True, settle_wait=fault)
+    for fault in ("changed-claim", "changed-result"):
+        run(binary, reserved_sink=True, settle_wait=fault, deferred=True)
     for fault in ("claim", "success", "reject", "wire", "schedule", "confirmed", "deadline"):
         run(binary, reserved_sink=True, inbox_fault=fault)
     run(binary, settle_wait="extended")

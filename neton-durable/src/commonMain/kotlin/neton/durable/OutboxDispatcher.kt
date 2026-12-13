@@ -217,7 +217,8 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
         val key = mapOf("message" to event.identity.messageId, "token" to row.string("lease_token"),
             "granted" to row.string("granted"), "scheduled" to row.string("scheduled"),
             "fingerprint" to row.string("fingerprint"))
-        // Reuse the wire digest query to verify the stored row after AFTER triggers, before commit.
+        // Include deferred triggers in the wire digest check before commit.
+        execute("SET CONSTRAINTS ALL IMMEDIATE")
         val digest = fetchAll("""
             SELECT encode(sha256(convert_to(:input,'UTF8')),'hex') AS digest FROM nd_outbox o
             WHERE $ownedClaim AND o.lease_until=CAST(CAST(:granted AS text) AS timestamptz)
@@ -246,6 +247,7 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
               AND o.lease_until>clock_timestamp() AND o.lease_until<CAST(CAST(:proposed AS text) AS timestamptz)
         """.trimIndent(), key + ("proposed" to proposed)) != 1L) return@dispatchTransaction null
         val renewed = key + ("granted" to proposed)
+        execute("SET CONSTRAINTS ALL IMMEDIATE")
         // A trigger may have blocked past the old grant, or rewritten the new one.
         check(fetchAll("""
             SELECT 1 FROM nd_outbox o WHERE $ownedClaim AND o.lease_until=CAST(CAST(:granted AS text) AS timestamptz)
@@ -313,6 +315,7 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
                 "receipt" to receiptId, "attempts" to maxAttempts, "delay" to jitter))
                 .singleOrNull()?.string("scheduled") ?: return@dispatchTransaction
             // The update clears the lease. Recheck its original deadline after any trigger waits.
+            execute("SET CONSTRAINTS ALL IMMEDIATE")
             check(fetchAll("""
                 SELECT 1 FROM nd_outbox o WHERE message_id=CAST(:message AS uuid)
                   AND lease_token IS NULL AND lease_until IS NULL

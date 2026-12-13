@@ -476,12 +476,28 @@ def native(binary):
         sql("""
             INSERT INTO nd_async_result_pool VALUES ('single',1);
             INSERT INTO nd_async_result_pool_member VALUES ('reserved-boundary','local','sender','receiver','single');
+            CREATE FUNCTION fixture_deferred_inbox_change() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                IF NEW.result = 'defer-terminal' THEN
+                    UPDATE nd_async_inbox SET result='changed' WHERE receipt_id=NEW.receipt_id;
+                ELSIF NEW.result = 'defer-result' THEN
+                    UPDATE nd_async_result_outbox SET next_attempt_at=next_attempt_at+interval '1 hour'
+                    WHERE receipt_id=NEW.receipt_id;
+                ELSIF NEW.payload = 'defer-accept' OR (NEW.payload = 'payload' AND NEW.owner_token IS NOT NULL) THEN
+                    UPDATE nd_async_inbox SET payload='changed' WHERE receipt_id=NEW.receipt_id;
+                END IF;
+                RETURN NULL;
+            END $$;
+            CREATE CONSTRAINT TRIGGER fixture_inbox_at_commit AFTER INSERT OR UPDATE ON nd_async_inbox
+                DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.namespace='prepared-boundary')
+                EXECUTE FUNCTION fixture_deferred_inbox_change();
         """)
         result = subprocess.run([str(binary), "--ktest_filter=*InboxTransactionPostgresTest*", "--ktest_logger=GTEST"],
                                 env=dict(os.environ, NETON_INBOX_TEST_URI=uri), text=True, capture_output=True, timeout=60)
         print(result.stdout, end="")
         result.check_returncode()
         for marker in ("NETON_INBOX_POSTGRES_COMMITTED_EXECUTED", "NETON_INBOX_POSTGRES_ASYNC_EXECUTED",
+                       "NETON_INBOX_POSTGRES_PREPARED_RECOVERY_EXECUTED",
                        "NETON_INBOX_POSTGRES_RESERVATION_EXECUTED", "NETON_INBOX_POSTGRES_EXIT_LEASE_EXECUTED",
                        "[  PASSED  ] 4 tests."):
             expect(marker in result.stdout.splitlines(), True)

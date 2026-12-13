@@ -302,7 +302,13 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
                 WHERE $SERIAL_SCOPE AND phase='ACTIVE'
             """.trimIndent(), plan.scope.serialArgs + ("evidence" to Json.encodeToString(timerEvidence))) == 1L)
             val expected = SerialSagaActivation(plan, row.string("id"), proof.receiptId, proof.digest, evidence, timerEvidence)
+            // Flush deferred writes before the last comparison. Only the two clock-local
+            // changes above may differ from the authenticated source image.
+            execute("SET CONSTRAINTS ALL IMMEDIATE")
             check(readSerialActivation(plan) == expected) { "Serial Saga activation evidence changed during import" }
+            check(snapshot(plan, parts) == activatedSnapshot(proof.snapshot)) {
+                "Serial Saga data changed after transfer verification"
+            }
             expected
         }
     }
@@ -524,6 +530,16 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
         """.trimIndent(), plan.scope.serialArgs).single()
         return requireNotNull(row.stringOrNull("snapshot")) { "Serial Saga migration exceeds byte bound" }
     }
+
+    private suspend fun DbContext.activatedSnapshot(source: String): String = fetchAll("""
+        SELECT jsonb_set(body, '{intents}', COALESCE((
+            SELECT jsonb_agg(item || jsonb_build_object('lease_until_ms', NULL) ||
+                CASE WHEN item->>'drain_result_json' IS NOT NULL THEN jsonb_build_object('due_ms', 0)
+                     ELSE '{}'::jsonb END ORDER BY ord)
+            FROM jsonb_array_elements(body->'intents') WITH ORDINALITY AS intents(item, ord)
+        ), '[]'::jsonb))::text AS expected
+        FROM (SELECT CAST(CAST(:source AS text) AS jsonb) AS body) proof
+    """.trimIndent(), mapOf("source" to source)).single().string("expected")
 
     private suspend fun DbContext.transferDigest(plan: SerialSagaMigrationPlan, receipt: String, snapshot: String) =
         serialSagaDigest("neton-serial-saga-move-v1:${canonical(plan)}:$receipt:$snapshot")

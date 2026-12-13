@@ -14,7 +14,7 @@ from durable_dc03 import _hold_fixture_lock, database, expect, install_target_ti
 from durable_outbox_copy import wait_for
 
 
-def run(binary):
+def run(binary, *, deferred=False):
     with ExitStack() as stack:
         sender_uri, send_sql = stack.enter_context(database("outbox"))
         receiver_uri, recv_sql = stack.enter_context(database("receiver"))
@@ -220,8 +220,9 @@ def run(binary):
                 END IF;
                 RETURN NULL;
             END $$;
-            CREATE TRIGGER late_ack AFTER UPDATE ON nd_outbox FOR EACH ROW EXECUTE FUNCTION stall_late_ack();
-        """)
+            CREATE :kind TRIGGER late_ack AFTER UPDATE ON nd_outbox :timing
+                FOR EACH ROW EXECUTE FUNCTION stall_late_ack();
+        """, kind="CONSTRAINT" if deferred else "", timing="DEFERRABLE INITIALLY DEFERRED" if deferred else "")
         status, key = request(port, "/outbox/join",
             json.dumps({"key": "late-ack", "payload": "19", "deadline": expiry}), token)
         expect(status, 200)
@@ -232,7 +233,8 @@ def run(binary):
         expect(final, f"2|{json.loads(late[0][1])['receiptId']}")
         expect(late, [late[0], late[0]])
         expect(recv_sql("SELECT balance,applies FROM ledger;"), "54|4")
-        print("DC-05 EVENT PASS: in-statement lease expiry rolls back; original receipt confirmed on replay")
+        phase = "deferred" if deferred else "in-statement"
+        print(f"DC-05 EVENT PASS: {phase} lease expiry rolls back; original receipt confirmed on replay")
 
 
 def recover_saturated_outage(binary, *, skew=False):
@@ -569,6 +571,7 @@ if __name__ == "__main__":
         raise SystemExit(0)
     if not args.mixed_expiry_only:
         run(binary)
+        run(binary, deferred=True)
         recover_saturated_outage(binary)
         recover_saturated_outage(binary, skew=True)
     recover_mixed_expiry(binary)

@@ -242,6 +242,150 @@ class InboxTransactionPostgresTest {
         assertEquals(pending.copy(state = AsyncInboxState.FAILED, rejection = "DECLINED"), read.lookup(rejected, deadline))
         assertEquals(before + 1, observer.applies())
         println("NETON_INBOX_POSTGRES_ASYNC_EXECUTED")
+        preparedAcceptanceAndRecovery(db, observer, deadline)
+    }
+
+    private suspend fun preparedAcceptanceAndRecovery(db: DbContext, observer: DbContext, deadline: Long) {
+        val id = identity("prepared").copy(namespace = "prepared-boundary")
+        val alias = id.copy(messageId = "prepared-alias")
+        val scope = InboxScope(id.namespace, id.tenant, id.source, id.target)
+        val inbox = AsyncInbox(db, scope)
+        val replacement = AsyncInbox(observer, scope)
+        val before = observer.applies()
+        val balance = observer.balance()
+        assertFailsWith<InboxUnavailable> { inbox.accept(id, deadline, "defer-accept") }
+        assertNull(replacement.lookup(id, deadline))
+        assertFailsWith<InboxUnavailable> {
+            db.transaction(inbox) { staged ->
+                staged.enqueue(id, deadline, "defer-accept")
+                assertEquals("defer-accept", fetchAll("SELECT payload FROM nd_async_inbox WHERE $inboxWhere",
+                    scope.params()).single().string("payload"))
+                execute("UPDATE ledger SET balance=balance+1 WHERE id=1")
+            }
+        }
+        assertNull(replacement.lookup(id, deadline))
+        assertEquals(balance, observer.balance())
+        db.transaction {
+            assertFailsWith<IllegalStateException> { db.transaction(inbox) { fail("late enlistment") } }
+        }
+        assertFailsWith<IllegalStateException> { observer.transaction(inbox) { fail("foreign db") } }
+        var escaped: EnlistedAsyncInbox? = null
+        assertFailsWith<Rollback> {
+            db.transaction(inbox) { staged ->
+                escaped = staged
+                val owner = currentCoroutineContext()[Job]
+                execute("UPDATE ledger SET balance=balance+1 WHERE id=1")
+                transaction(inbox) { nested ->
+                    assertSame(staged, nested)
+                    assertSame(owner, currentCoroutineContext()[Job])
+                    nested.enqueue(id, deadline, "payload")
+                }
+                assertFailsWith<IllegalStateException> { inbox.accept(id, deadline, "payload") }
+                assertFailsWith<IllegalStateException> { inbox.lookup(id, deadline) }
+                assertFailsWith<IllegalStateException> { transaction(AsyncInbox(db, scope)) { fail("changed writer") } }
+                assertFailsWith<IllegalStateException> {
+                    CommittedDelivery(db).applyInTransaction(id, deadline) { fail("profile upgrade") }
+                }
+                coroutineScope {
+                    async { assertFailsWith<IllegalStateException> { staged.enqueue(alias, deadline, "payload") } }.await()
+                }
+                throw Rollback()
+            }
+        }
+        assertNull(replacement.lookup(id, deadline))
+        assertEquals(balance, observer.balance())
+        assertFailsWith<IllegalStateException> { checkNotNull(escaped).enqueue(id, deadline, "payload") }
+        assertFailsWith<DeliveryConflict> {
+            db.transaction(inbox) { staged ->
+                staged.enqueue(id, deadline, "payload")
+                assertFailsWith<DeliveryConflict> { staged.enqueue(id, deadline, "changed") }
+            }
+        }
+        assertNull(replacement.lookup(id, deadline))
+        assertFailsWith<InboxUnavailable> {
+            db.transaction(inbox) { staged ->
+                staged.enqueue(id, deadline, "payload")
+                staged.enqueue(alias, deadline, "payload")
+                execute("UPDATE ledger SET balance=balance+1 WHERE id=1")
+                assertEquals(1L, execute("DELETE FROM nd_async_inbox WHERE $inboxWhere AND message_id=:msg",
+                    scope.params() + ("msg" to alias.messageId)))
+            }
+        }
+        assertNull(replacement.lookup(id, deadline))
+        assertEquals(balance, observer.balance())
+        coroutineScope {
+            val ready = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            val writer = async {
+                db.transaction(inbox) { staged ->
+                    assertFailsWith<IllegalStateException> { checkNotNull(escaped).enqueue(id, deadline, "payload") }
+                    execute("UPDATE ledger SET balance=balance+1 WHERE id=1")
+                    staged.enqueue(id, deadline, "payload")
+                    staged.enqueue(alias, deadline, "payload")
+                    ready.complete(Unit)
+                    release.await()
+                }
+            }
+            try {
+                withTimeout(5_000) { ready.await() }
+                assertNull(replacement.lookup(id, deadline))
+                assertNull(replacement.lookup(alias, deadline))
+                assertEquals(balance, observer.balance())
+            } finally {
+                release.complete(Unit)
+            }
+            writer.await()
+        }
+        val pending = checkNotNull(replacement.lookup(id, deadline))
+        assertEquals(AsyncInboxState.RECEIVED, pending.state)
+        assertEquals(balance + 1, observer.balance())
+        val lostClaim = assertFailsWith<IllegalStateException> {
+            inbox.processNextDeciding(30_000) { _, _ -> fail("corrupt claim reached effect") }
+        }
+        assertEquals("Inbox claim changed", lostClaim.message)
+        assertEquals("payload", observer.fetchAll("""
+            SELECT payload FROM nd_async_inbox WHERE $inboxWhere AND canonical_message_id IS NULL
+                AND owner_token IS NULL AND owner_until IS NULL
+        """.trimIndent(), scope.params()).single().string("payload"))
+        val lostTerminal = assertFailsWith<IllegalStateException> {
+            inbox.processNext { _, _ ->
+                execute("UPDATE ledger SET applies=applies+1 WHERE id=1")
+                "defer-terminal"
+            }
+        }
+        assertEquals("Inbox terminal decision changed", lostTerminal.message)
+        assertEquals(pending, replacement.lookup(id, deadline))
+        assertEquals(before, observer.applies())
+        val queue = PostgresResultOutbox(db, scope)
+        val operation = "28faa874-a935-4e37-90a5-6858c4b44a86"
+        val publishing = AsyncInbox(db, scope) { owner, receipt ->
+            queue.enqueue(owner, SenderResultPush(operation, receipt), deadline)
+        }
+        assertFailsWith<ResultOutboxUnavailable> {
+            publishing.processNext { _, _ ->
+                execute("UPDATE ledger SET applies=applies+1 WHERE id=1")
+                "defer-result"
+            }
+        }
+        assertNull(queue.status(pending.receiptId))
+        assertEquals(pending, replacement.lookup(id, deadline))
+        assertEquals(before, observer.applies())
+        val recoveredQueue = PostgresResultOutbox(observer, scope)
+        val recovered = AsyncInbox(observer, scope) { owner, receipt ->
+            recoveredQueue.enqueue(owner, SenderResultPush(operation, receipt), deadline)
+        }
+        assertTrue(recovered.processNext { original, payload ->
+            assertEquals(id, original)
+            assertEquals("payload", payload)
+            execute("UPDATE ledger SET applies=applies+1 WHERE id=1")
+            "ok"
+        })
+        assertFalse(inbox.processNext { _, _ -> fail("duplicate effect") })
+        assertEquals(pending.copy(state = AsyncInboxState.SUCCEEDED, result = "ok"), inbox.lookup(id, deadline))
+        assertEquals("ok", inbox.lookup(alias, deadline)?.result)
+        assertEquals(ResultDeliveryState.PENDING, queue.status(pending.receiptId)?.state)
+        assertEquals(before + 1, observer.applies())
+        println("NETON_INBOX_POSTGRES_PREPARED_RECOVERY_EXECUTED")
     }
 
     @Test
