@@ -76,6 +76,13 @@ internal suspend fun DbContext.requireInboxTerminal(scope: InboxScope, receipt: 
     check(asyncInboxOwner(scope).terminal == receipt) { "RESULT requires the current Inbox terminal receipt" }
 }
 
+internal suspend fun DbContext.verifyResultAtInboxExit(scope: InboxScope, receipt: AsyncInboxReceipt,
+    verify: suspend () -> Unit) {
+    val boundary = asyncInboxOwner(scope)
+    check(boundary.terminal == receipt && boundary.verifyResult == null)
+    boundary.verifyResult = verify
+}
+
 @OptIn(DbTransactionBridgeApi::class)
 private suspend fun DbContext.asyncInboxOwner(scope: InboxScope): InboxTransaction {
     val context = currentCoroutineContext()
@@ -103,8 +110,13 @@ private suspend fun <R> DbContext.inInboxTransaction(identity: Any, scope: Inbox
     return withContext(if (correlation == null) boundary else boundary + correlation) {
         boundary.owner = checkNotNull(currentCoroutineContext()[Job])
         try {
-            block()
+            val result = block()
+            // The terminal Inbox UPDATE and its triggers run after the sink returns.
+            boundary.verifyResult?.invoke()
+            currentCoroutineContext().ensureActive()
+            result
         } finally {
+            boundary.verifyResult = null
             boundary.owner = null
         }
     }
@@ -114,5 +126,6 @@ private class InboxTransaction(val db: DbContext, val identity: Any, val scope: 
     AbstractCoroutineContextElement(Key) {
     var owner: Job? = null
     var terminal: AsyncInboxReceipt? = null
+    var verifyResult: (suspend () -> Unit)? = null
     companion object Key : CoroutineContext.Key<InboxTransaction>
 }

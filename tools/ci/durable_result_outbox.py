@@ -25,7 +25,8 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
         compete=False, corrupt=None, proof_mode=False, mixed=False, preflight=False, inbox_stop=None, catch_full=False,
         late_proof=None, inbox_fault=None, pooled_sweep=False):
     assert not pooled_sweep or (reserved_sink and not expired and not exhaust and not migrate)
-    assert inbox_fault is None or (reserved_sink and inbox_fault in ("claim", "success", "reject"))
+    assert inbox_fault is None or (reserved_sink and inbox_fault in (
+        "claim", "success", "reject", "wire", "schedule", "confirmed", "deadline"))
     assert late_proof is None or (late_proof in ("pending", "leased") and proof_mode and reserved_sink)
     assert not catch_full or (capacity in (256, 4096) and not callback and not reserved_sink)
     assert inbox_stop is None or (inbox_stop in ("success", "reject") and cancel and reserved_sink and not callback)
@@ -218,13 +219,15 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
         stack.callback(second_ack.set)
         stack.callback(forward_push.set)
 
+        cutoff = None
+
         def boot(uri=receiver_db, changed_binding=False, legacy_sink=False, operation_pin=None, pause_claim=False,
                  pause_effect=False):
             with patch.dict("os.environ", {
                 "DC03_ASYNC_RESULT_URL": f"http://127.0.0.1:{relay.server_port}/result",
                 "DC03_ASYNC_RESULT_TOKEN": push_token,
                 "DC03_ASYNC_RESULT_OPERATION": str(uuid.uuid4()) if changed_binding else (operation_pin or operation),
-                "DC03_ASYNC_RESULT_DEADLINE": str(expiry - 1 if changed_binding else expiry + 600),
+                "DC03_ASYNC_RESULT_DEADLINE": str(cutoff if send_cutoff else (expiry - 1 if changed_binding else expiry + 600)),
                 "DC03_ASYNC_RESULT_STATUS_TOKEN": status_token,
                 "DC03_RECEIVER_RESULT_TRACE": "1" if trace and not legacy_sink else "0",
                 "DC03_RESULT_ATTEMPT_DIAGNOSTICS": "1" if trace or exhaust else "0",
@@ -312,16 +315,6 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                 END $$;
                 CREATE TRIGGER witness_capacity_attempt BEFORE UPDATE ON ledger
                     FOR EACH ROW EXECUTE FUNCTION witness_capacity_attempt();
-            """)
-        if send_cutoff:
-            receiver_sql("""
-                CREATE FUNCTION fixture_result_send_cutoff() RETURNS trigger LANGUAGE plpgsql AS $$
-                BEGIN
-                    NEW.send_until := floor(extract(epoch FROM clock_timestamp()))::bigint + 5;
-                    RETURN NEW;
-                END $$;
-                CREATE TRIGGER fixture_result_send_cutoff BEFORE INSERT ON nd_async_result_outbox
-                    FOR EACH ROW EXECUTE FUNCTION fixture_result_send_cutoff();
             """)
         accept_path = "/command/accept" if callback else "/async/accept"
         wire = (dict(identity=identity, operationType="credit", schemaVersion=1, acceptUntil=expiry, payload="7",
@@ -428,6 +421,15 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                         NEW.rejection := 'WRONG_POLICY';
                     ELSIF TG_ARGV[0]='success' AND NEW.result IS NOT NULL THEN
                         NEW.result := 'incorrect';
+                    ELSIF TG_ARGV[0] IN ('wire','schedule','confirmed','deadline') AND NEW.result IS NOT NULL THEN
+                        UPDATE nd_async_result_outbox SET
+                            send_until=CASE WHEN TG_ARGV[0]='deadline' THEN send_until-1 ELSE send_until END,
+                            wire=CASE WHEN TG_ARGV[0]='wire' THEN '{}' ELSE wire END,
+                            next_attempt_at=CASE WHEN TG_ARGV[0]='schedule' THEN clock_timestamp()+interval '1 day'
+                                                 ELSE next_attempt_at END,
+                            state=CASE WHEN TG_ARGV[0]='confirmed' THEN 'CONFIRMED' ELSE state END
+                        WHERE receipt_id=NEW.receipt_id;
+                        IF NOT FOUND THEN RAISE EXCEPTION 'missing result'; END IF;
                     ELSE
                         RETURN NEW;
                     END IF;
@@ -449,6 +451,9 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                 CREATE TRIGGER change_claim_result AFTER UPDATE ON nd_async_result_outbox
                     FOR EACH ROW WHEN (NEW.state='LEASED') EXECUTE FUNCTION change_claim_result();
             """)
+        if send_cutoff:
+            # Set the actual sink deadline instead of rewriting its durable intent in a trigger.
+            cutoff = int(receiver_sql("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint+5;"))
         receiver, port = boot(pause_effect=bool(inbox_stop))
         if late_proof == "leased":
             # A blocked idle scan must not make V057 reject the first canonical receipt.
@@ -1265,6 +1270,7 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
             expect_summary(port, leased=1)
         expect(sender_sql("SELECT receipt_id,state FROM nd_remote_result;"), f"{receipt}|SUCCEEDED")
         if send_cutoff:
+            expect(receiver_sql("SELECT send_until FROM nd_async_result_outbox;"), str(cutoff))
             with _hold_fixture_lock(receiver_sql, "SELECT pg_backend_pid() FROM nd_async_result_outbox FOR UPDATE;",
                                     "RESULT cutoff settlement row") as blocked:
                 wake.set()
@@ -1681,7 +1687,7 @@ if __name__ == "__main__":
     run(binary, settle_wait="changed-wire")
     for fault in ("changed-claim", "changed-result", "changed-schedule", "concurrent-result"):
         run(binary, reserved_sink=True, settle_wait=fault)
-    for fault in ("claim", "success", "reject"):
+    for fault in ("claim", "success", "reject", "wire", "schedule", "confirmed", "deadline"):
         run(binary, reserved_sink=True, inbox_fault=fault)
     run(binary, settle_wait="extended")
     run(binary, send_cutoff=True)

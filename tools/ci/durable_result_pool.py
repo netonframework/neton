@@ -216,12 +216,17 @@ def run(binary, cancel_effect=False, fault=None):
         no_acceptance(loser)
         expect(charges(), winner_receipt)
         if not fault and not cancel_effect:
-            for timing in ("BEFORE", "AFTER"):
+            for timing, damage in (("BEFORE", "attempts"), ("AFTER", "trace"),
+                                   ("BEFORE", "schedule"), ("BEFORE", "failure")):
                 receiver(f"""
                     CREATE SEQUENCE result_claim_witness;
                     CREATE FUNCTION damage_claim() RETURNS trigger LANGUAGE plpgsql AS $$
                     BEGIN
-                        IF TG_WHEN='BEFORE' THEN
+                        IF TG_ARGV[0]='schedule' THEN
+                            NEW.next_attempt_at := OLD.next_attempt_at + interval '1 day';
+                        ELSIF TG_ARGV[0]='failure' THEN
+                            NEW.last_failure := 'ATTEMPTS_EXHAUSTED';
+                        ELSIF TG_WHEN='BEFORE' THEN
                             NEW.attempts := 7;
                         ELSE
                             UPDATE nd_async_inbox SET receiver_trace_id=repeat('c',32),
@@ -232,7 +237,7 @@ def run(binary, cancel_effect=False, fault=None):
                     END $$;
                     CREATE TRIGGER zz_damage_claim {timing} UPDATE OF state ON nd_async_result_outbox
                         FOR EACH ROW WHEN (OLD.state='LEASED' AND NEW.state='LEASED' AND OLD.attempts=1)
-                        EXECUTE FUNCTION damage_claim();
+                        EXECUTE FUNCTION damage_claim('{damage}');
                     UPDATE nd_async_result_outbox SET lease_until=clock_timestamp()-interval '1 second'
                         WHERE receipt_id=:'id';
                 """, id=winner_receipt)
@@ -241,7 +246,7 @@ def run(binary, cancel_effect=False, fault=None):
                 original = receiver(snapshot)
                 damaged, _ = boot(winner)
                 wait_for(lambda: receiver("SELECT is_called FROM result_claim_witness;"), lambda seen: seen == "t",
-                         f"{timing} RESULT claim fault reached")
+                         f"{timing} RESULT claim {damage} fault reached")
                 expect(receiver(snapshot), original)
                 kill(damaged)
                 expect(wire_count, 1)

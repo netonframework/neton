@@ -205,13 +205,23 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
             receipt.state != AsyncInboxState.RECEIVED && receipt.matchesAsyncInboxResult(id) &&
             sendUntil in 1..253_402_300_799L)
         db.awaitEnqueueGate()
-        val inserted = resultPoolAdmission { db.execute("""
-            INSERT INTO nd_async_result_outbox(receipt_id,namespace,tenant,source_id,target_id,wire,send_until)
-            SELECT CAST(:receipt AS uuid),:ns,:tenant,:src,:dst,:wire,:deadline
+        val binding = args + mapOf("receipt" to receipt.receiptId, "wire" to Json.encodeToString(push), "deadline" to sendUntil)
+        val scheduled = resultPoolAdmission { db.fetchAll("""
+            INSERT INTO nd_async_result_outbox(receipt_id,namespace,tenant,source_id,target_id,wire,send_until,next_attempt_at)
+            SELECT CAST(:receipt AS uuid),:ns,:tenant,:src,:dst,:wire,:deadline,statement_timestamp()
             WHERE (SELECT count(*) FROM nd_async_result_outbox WHERE $inboxWhere) < $resultQueueLimit
               AND (SELECT count(*) FROM nd_async_result_outbox WHERE $inboxWhere AND state<>'CONFIRMED') < $resultOutstandingLimit
-        """.trimIndent(), args + mapOf("receipt" to receipt.receiptId, "wire" to Json.encodeToString(push), "deadline" to sendUntil)) }
-        if (inserted != 1L) throw ResultOutboxUnavailable()
+            RETURNING statement_timestamp()::text AS scheduled
+        """.trimIndent(), binding).singleOrNull()?.string("scheduled") } ?: throw ResultOutboxUnavailable()
+        db.verifyResultAtInboxExit(scope, receipt) {
+            val saved = db.fetchAll("""
+                SELECT 1 FROM nd_async_result_outbox o WHERE $inboxWhere AND receipt_id=CAST(:receipt AS uuid)
+                  AND wire=:wire AND send_until=:deadline AND state='PENDING' AND attempts=0
+                  AND next_attempt_at=CAST(:scheduled AS timestamptz)
+                  AND lease_token IS NULL AND lease_until IS NULL AND (to_jsonb(o)->>'last_failure') IS NULL
+            """.trimIndent(), binding + ("scheduled" to scheduled))
+            if (saved.size != 1) throw ResultOutboxUnavailable()
+        }
     }
 
     /**
@@ -538,11 +548,14 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
         val intact = """
             $owned AND $inboxWhere AND state='LEASED' AND attempts=:attempts AND send_until=:deadline
             AND lease_until<=CAST(:cutoff AS timestamptz)
+            AND next_attempt_at=CAST(:scheduled AS timestamptz)
+            AND last_failure IS NOT DISTINCT FROM CAST(:priorFailure AS text)
             AND encode(sha256(convert_to(wire,'UTF8')),'hex')=:digest
             AND EXISTS ($sameDecision)
         """.trimIndent()
         fun Row.claimArgs() = args + mapOf("receipt" to string("id"), "token" to string("token"),
             "attempts" to int("attempts"), "deadline" to long("send_until"), "cutoff" to string("cutoff"),
+            "scheduled" to string("scheduled"), "priorFailure" to stringOrNull("prior_failure"),
             "digest" to string("wire_digest"), "decision" to string("decision_digest"))
         val row = dispatchTransaction {
             inboxAdmission(scope, InboxProfile.ASYNC)
@@ -566,7 +579,7 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
             """.trimIndent(), args).isNotEmpty()) return@dispatchTransaction null
             fetchAll("""
                 WITH due AS (
-                    SELECT receipt_id,wire,send_until,next_attempt_at,attempts+1 AS attempt,gen_random_uuid() AS token,
+                    SELECT receipt_id,wire,send_until,next_attempt_at,last_failure,attempts+1 AS attempt,gen_random_uuid() AS token,
                         LEAST(clock_timestamp()+interval '10 seconds',to_timestamp(send_until)) AS cutoff
                     FROM nd_async_result_outbox WHERE $inboxWhere AND attempts<8
                       AND send_until>extract(epoch FROM clock_timestamp())
@@ -577,7 +590,7 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
                     lease_until=due.cutoff,attempts=due.attempt
                 FROM due JOIN nd_async_inbox i USING (receipt_id) WHERE o.receipt_id=due.receipt_id
                 RETURNING due.receipt_id::text AS id,due.token::text AS token,due.wire,due.attempt AS attempts,
-                    due.cutoff::text AS cutoff,due.next_attempt_at::text AS scheduled,
+                    due.cutoff::text AS cutoff,due.next_attempt_at::text AS scheduled,due.last_failure AS prior_failure,
                     encode(sha256(convert_to(due.wire,'UTF8')),'hex') AS wire_digest,
                     i.receiver_trace_id,i.receiver_parent_span_id,i.message_id,i.invocation_id,
                     i.digest,i.result,i.rejection,due.send_until,$decision AS decision_digest$binding
