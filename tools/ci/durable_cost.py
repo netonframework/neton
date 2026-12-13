@@ -14,13 +14,14 @@ import tempfile
 import threading
 import time
 import uuid
+from unittest.mock import patch
 
-from durable_dc03 import database, expect, request, start
+from durable_dc03 import _hold_fixture_lock, database, expect, request, start
 from durable_disk_full import scratch_postgres
 from durable_payload_read_cost import run as payload_reads
 
 
-def sample_sessions(db_oid, done, ready):
+def sample_sessions(db_oid, done, ready, saw_wait=None):
     # Keep observation on a separate database so it cannot inflate the fixture's SQL totals.
     samples = []
     with subprocess.Popen(["psql", "-XqAtw", "-v", "ON_ERROR_STOP=1", "-d", "postgres"],
@@ -30,11 +31,17 @@ def sample_sessions(db_oid, done, ready):
             while not done.is_set():
                 observer.stdin.write(
                     "SELECT count(*), count(*) FILTER (WHERE xact_start IS NOT NULL), "
-                    "count(*) FILTER (WHERE wait_event_type='Lock') FROM pg_stat_activity "
+                    "count(*) FILTER (WHERE wait_event_type='Lock'), "
+                    "coalesce(max(floor(extract(epoch FROM clock_timestamp()-waiting.since)*1000000)),0) "
+                    "FROM pg_stat_activity a LEFT JOIN "
+                    "(SELECT pid,min(waitstart) AS since FROM pg_locks WHERE NOT granted GROUP BY pid) waiting "
+                    "ON a.pid=waiting.pid "
                     f"WHERE datid={db_oid} AND backend_type='client backend';\n")
                 observer.stdin.flush()
-                sessions, active, waiting = map(int, observer.stdout.readline().split("|"))
-                samples.append((sessions, active, waiting))
+                sessions, active, waiting, age_us = map(int, observer.stdout.readline().split("|"))
+                samples.append((sessions, active, waiting, age_us))
+                if saw_wait is not None and waiting and age_us > 0:
+                    saw_wait.set()
                 ready.set()
                 done.wait(.005)
         finally:
@@ -42,7 +49,30 @@ def sample_sessions(db_oid, done, ready):
     expect(observer.returncode, 0)
     return dict(samples=len(samples), peakSessions=max(s[0] for s in samples),
                 peakTransactions=max(s[1] for s in samples), peakLockWaiters=max(s[2] for s in samples),
-                lockWaitSamples=sum(s[2] for s in samples))
+                lockWaitSamples=sum(s[2] for s in samples),
+                maxObservedLockWaitUs=max(s[3] for s in samples))
+
+
+def contention_probe(sql, port, auth, operation):
+    # Keep the injected wait out of the timed profiles and their SQL/WAL deltas.
+    done, ready, saw_wait = threading.Event(), threading.Event(), threading.Event()
+    oid = int(sql("SELECT oid FROM pg_database WHERE datname=current_database();"))
+    with ThreadPoolExecutor(2) as pool:
+        monitor = pool.submit(sample_sessions, oid, done, ready, saw_wait)
+        try:
+            expect(ready.wait(5), True)
+            with _hold_fixture_lock(sql, "SELECT pg_backend_pid() FROM nd_outbox_writer FOR UPDATE;",
+                                    "status writer gate") as blocked:
+                pending = pool.submit(request, port, "/outbox/status", json.dumps(dict(operationId=operation)), auth)
+                blocked(1)
+                expect(saw_wait.wait(1), True)
+            code, raw = pending.result(timeout=5)
+            expect(code, 200)
+            expect(json.loads(raw)["view"]["operationId"], operation)
+        finally:
+            done.set()
+            observed = monitor.result(timeout=5)
+    print(json.dumps(dict(profile="status-lock-witness", **observed)), flush=True)
 
 
 def statements(sql):
@@ -95,12 +125,19 @@ def measure(sql, port, auth, profile, count, concurrency, deadline, operation=No
         try:
             if not ready.wait(5):
                 raise AssertionError("PostgreSQL session sampler failed to start")
+            expect(request(port, "/fixture/pool", "begin", auth), (200, b"sampling"))
             start_ns = time.monotonic_ns()
             responses = list(pool.map(invoke, range(count)))
             wall = time.monotonic_ns() - start_ns
         finally:
             done.set()
             observed = monitor.result(timeout=10)
+    code, raw = request(port, "/fixture/pool", "end", auth)
+    expect(code, 200)
+    samples, peak_size, peak_busy = map(int, raw.split(b"|"))
+    if samples < 1 or not 0 < peak_busy <= peak_size:
+        raise AssertionError(f"invalid pool occupancy samples: {samples}, {peak_size}, {peak_busy}")
+    observed.update(poolSamples=samples, peakPoolSize=peak_size, peakPoolBusy=peak_busy)
     durations = [elapsed for elapsed, _ in responses]
     calls = wal = gates = readers = business = 0
     gate_ms = 0.0
@@ -171,7 +208,8 @@ def profile_run(binary, profile, count=128, concurrency=16):
             sql("CREATE TABLE outbox_fixture_business (submission_key text PRIMARY KEY);")
             expect(sql("SELECT to_regclass('public.nd_outbox_writer') IS NULL;"), "t")
         auth = secrets.token_hex(32)
-        server, port = start(stack, binary, "outbox", uri, auth)
+        with patch.dict(os.environ, DC03_POOL_SAMPLE="1"):
+            server, port = start(stack, binary, "outbox", uri, auth)
         deadline = int(sql("SELECT extract(epoch FROM clock_timestamp())::bigint + 600;"))
         operation = None
         if installed:
@@ -200,6 +238,8 @@ def profile_run(binary, profile, count=128, concurrency=16):
             expected = str(1 + count * result["eventsPerTransaction"])
             for table in ("nd_submission", "nd_outbox"):
                 expect(sql(f"SELECT count(*) FROM {table};"), expected)
+        if profile == "status":
+            contention_probe(sql, port, auth, operation)
         if profile == "batch-join":
             body = json.dumps(dict(key="retry", deadline=deadline, payload="7"))
             sql("UPDATE nd_outbox_writer SET writable=false;")

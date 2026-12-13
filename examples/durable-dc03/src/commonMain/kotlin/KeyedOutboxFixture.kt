@@ -4,6 +4,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.Job
@@ -18,6 +19,7 @@ import neton.core.config.getEnv
 import neton.core.http.HttpStatus
 import neton.core.http.HttpHeaders
 import neton.database.api.DbContext
+import neton.database.adapter.sqlx.SqlxDatabase
 import neton.durable.DurableClient
 import neton.durable.DurableCommand
 import neton.durable.DurableQueryCommand
@@ -150,6 +152,7 @@ private suspend fun rejectOutboxMisuse(message: String, attempt: suspend () -> U
     error("Outbox misuse was not rejected: $message")
 }
 
+@OptIn(neton.core.annotations.InternalNetonApi::class)
 internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db: DbContext) {
     val writer = OutboxWriter(getEnv("DC03_OUTBOX_RESOURCE") ?: "outbox-fixture",
         getEnv("DC03_OUTBOX_GENERATION")?.toLong() ?: 1L)
@@ -214,6 +217,7 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
     var relay: Job? = null
     var sweeper: Job? = null
     var commandWorker: Job? = null
+    val poolSampler = MutableStateFlow<Job?>(null)
 
     try { Neton.run(args) {
         http { this.port = port }
@@ -285,6 +289,36 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
         }
         routing {
             get("/ready") { it.response.text("outbox") }
+            if (getEnv("DC03_POOL_SAMPLE") == "1") {
+                val totals = MutableStateFlow(Triple(0, 0, 0))
+                post("/fixture/pool") { ctx ->
+                    if (ctx.request.headers["Authorization"] != auth) {
+                        ctx.response.status = HttpStatus.UNAUTHORIZED
+                        ctx.response.text("unauthorized")
+                    } else when (ctx.request.text()) {
+                        "begin" -> {
+                            val job = CoroutineScope(Dispatchers.Default).launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
+                                while (true) {
+                                    SqlxDatabase.poolOccupancy()?.let { sample ->
+                                        val (n, size, busy) = totals.value
+                                        totals.value = Triple(n + 1, maxOf(size, sample.size), maxOf(busy, sample.busy))
+                                    }
+                                    delay(1)
+                                }
+                            }
+                            check(poolSampler.compareAndSet(null, job))
+                            job.start()
+                            ctx.response.text("sampling")
+                        }
+                        "end" -> {
+                            checkNotNull(poolSampler.value).cancelAndJoin()
+                            val (n, size, busy) = totals.value
+                            ctx.response.text("$n|$size|$busy")
+                        }
+                        else -> error("Unexpected pool sample command")
+                    }
+                }
+            }
             val commandStopAuth = getEnv("DC03_COMMAND_STOP_TOKEN")?.let { "Bearer $it" }
             if (commandStopAuth != null && commandPeers.isNotEmpty()) post("/fixture/command-worker/stop") { ctx ->
                 if (ctx.request.headers["Authorization"] != commandStopAuth) {
@@ -727,5 +761,11 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
                 }
             }
         }
-    } } finally { runBlocking { commandWorker?.cancelAndJoin(); sweeper?.cancelAndJoin(); relay?.cancelAndJoin(); httpClient?.close() } }
+    } } finally { runBlocking {
+        poolSampler.value?.cancelAndJoin()
+        commandWorker?.cancelAndJoin()
+        sweeper?.cancelAndJoin()
+        relay?.cancelAndJoin()
+        httpClient?.close()
+    } }
 }

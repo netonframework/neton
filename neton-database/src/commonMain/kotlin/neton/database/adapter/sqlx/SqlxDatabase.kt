@@ -1,5 +1,6 @@
 package neton.database.adapter.sqlx
 
+import io.github.smyrgeorge.sqlx4k.ConnectionPool
 import io.github.smyrgeorge.sqlx4k.QueryExecutor
 import neton.database.api.DbContext
 import neton.database.api.DbSessionProvider
@@ -47,6 +48,18 @@ object SqlxDatabase {
     }
 
     fun currentDriver(): DatabaseDriver = driver
+
+    /** Best-effort sample of the application pool, never an admission decision. */
+    fun poolOccupancy(): PoolOccupancy? {
+        val pool = db as? ConnectionPool ?: return null
+        val size = pool.poolSize()
+        val idle = pool.poolIdleSize()
+        // Driver counters are separate reads. Discard samples taken across a resize.
+        if (size != pool.poolSize() || idle !in 0..size) return null
+        return PoolOccupancy(size, size - idle)
+    }
+
+    data class PoolOccupancy(val size: Int, val busy: Int)
 
     /** Explicit maintenance scope for a second resource. Does not replace the application context. */
     suspend fun <R> withIsolatedContext(config: DatabaseConfig, block: suspend (DbContext) -> R): R {
