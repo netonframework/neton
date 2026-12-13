@@ -92,10 +92,34 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
                 VALUES (CAST(:id AS uuid),:input,'WAITING',:inv,:trace,:span)
             """.trimIndent(), saga.args + mapOf("input" to payload, "inv" to first.ref.invocationId,
                 "trace" to trace?.traceId, "span" to trace?.spanId)) == 1L)
-            insert(first, definition.ordered.first().forward.policy, 0)
+            val policy = definition.ordered.first().forward.policy
+            insert(first, policy, 0)
+            val expected = saga.copy(current = first.ref.invocationId, traceId = trace?.traceId, startSpanId = trace?.spanId)
+            val initial = Invocation(first, 0, 0, policy.maxAttempts, first.deadlineEpochMillis - policy.timeoutMillis,
+                policy.retryMillis, policy.leaseMillis, null, false, null, null)
+            verifyNewSagaBeforeCommit {
+                val stored = fetchAll("""
+                    $CHECKPOINT WHERE $SCOPE AND s.saga_id=CAST(:id AS uuid)
+                        AND b.start_key=:key AND b.input_digest=:digest FOR UPDATE OF s
+                """.trimIndent(), scopeArgs + saga.args + mapOf("key" to key, "digest" to digest)).singleOrNull()
+                check(stored?.checkpoint() == expected && stored.string("input_json") == payload) {
+                    "Serial Saga start binding or checkpoint changed before commit"
+                }
+                val row = fetchAll("""
+                    SELECT $INTENT_COLUMNS,to_jsonb(i)->>'drain_result_json' AS drain_result
+                    FROM ns_serial_saga_intent i WHERE saga_id=CAST(:id AS uuid)
+                """.trimIndent(), saga.args).single()
+                check(!row.boolean("conflicting_result_seen") && row.invocation(expected, includeDrain = true) == initial) {
+                    "Serial Saga initial intent changed before commit"
+                }
+                if (capacityEnabled) check(checkNotNull(serialCapacityGate).pendingLane(first.ref.invocationId) ==
+                    RecoveryQueueLane.NORMAL) { "Serial Saga initial reservation changed before commit" }
+            }
         }
-        val saved = lock(receipt.sagaId) ?: throw SagaStartConflict()
-        saved.current?.let { invocation(saved, it) }
+        if (!created) {
+            val saved = lock(receipt.sagaId) ?: throw SagaStartConflict()
+            saved.current?.let { invocation(saved, it) }
+        }
         return EnlistedSaga(receipt.sagaId, receipt.flowVersion, created)
     }
 

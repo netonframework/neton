@@ -268,7 +268,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                     if capacity_pressure and operation == "capture":
                         capture_lanes.append(coordinator("SELECT lane FROM ns_serial_saga_worker_capacity ORDER BY lane;"))
                     with lock:
-                        if migrate or interruption or nested_trace:
+                        if migrate or interruption or nested_trace or enlisted_start:
                             delivery_traces.append((self.path, operation, dict(self.headers)))
                         key = (self.path, operation)
                         traffic[key] += 1
@@ -366,7 +366,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                    if nested_trace and versions else {}),
                 **({"SERIAL_CAPACITY_POOL": capacity_pool} if capacity_pool else {}),
                 **({"SERIAL_AUTO": "1"} if auto else {}),
-                **({"SERIAL_PROPAGATE": "1", "SERIAL_ATTEMPTS": "1"} if migrate or interruption else {}),
+                **({"SERIAL_PROPAGATE": "1", "SERIAL_ATTEMPTS": "1"} if migrate or interruption or enlisted_start else {}),
                 **({"SERIAL_LEASE_MS": "2000" if interruption == "TIMEOUT" else "30000",
                     "SERIAL_STOP_CONTROL": "1"} if interruption else {}),
                 **({"SERIAL_HTTP_TIMEOUT_MS": "2000"} if interruption == "CLIENT_TIMEOUT" else {}),
@@ -986,6 +986,26 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 """)
 
             expect(call("enqueue-invalid", start_wire), (200, b"REJECTED"))
+            parent = f"00-{trace_id}-{'b' * 16}-01"
+            for damage in (
+                "UPDATE ns_serial_saga SET trace_id=repeat('d',32)",
+                "UPDATE ns_serial_saga SET start_span_id=NULL,trace_id=NULL",
+                "UPDATE ns_saga_start SET start_key='different'",
+                "UPDATE ns_serial_saga_intent SET operation='different'",
+                "UPDATE ns_serial_saga_intent SET attempt=1",
+                "DELETE FROM ns_serial_saga_pending_capacity",
+                "UPDATE ns_serial_saga_pending_capacity SET lane='RESULT'",
+            ):
+                coordinator(f"""
+                    CREATE FUNCTION alter_enlisted() RETURNS trigger LANGUAGE plpgsql AS $$
+                    BEGIN {damage}; RETURN NEW; END $$;
+                    CREATE TRIGGER alter_enlisted AFTER INSERT ON fixture_start_effect
+                    FOR EACH ROW EXECUTE FUNCTION alter_enlisted();
+                """)
+                expect(call("enqueue", start_wire, traceparent=parent)[0], 500)
+                expect(counts(), "0|0|0|0|0")
+                expect(traffic, Counter())
+                coordinator("DROP TRIGGER alter_enlisted ON fixture_start_effect; DROP FUNCTION alter_enlisted();")
             for action in ("enqueue-rollback", "enqueue-caught"):
                 expect(call(action, start_wire), (409, b"CONFLICT"))
                 expect(counts(), "0|0|0|0|0")
@@ -993,23 +1013,33 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 with _hold_fixture_lock(coordinator, """
                     LOCK TABLE fixture_start_effect IN SHARE MODE; SELECT pg_backend_pid();
                 """.strip(), "local Saga start effect") as blocked:
-                    pending = pool.submit(call, "enqueue", start_wire)
+                    pending = pool.submit(call, "enqueue", start_wire, traceparent=parent)
                     blocked(1)
                     expect(counts(), "0|0|0|0|0")
                     expect(pending.done(), False)
                 original = pending.result(timeout=10)
             expect(original[0], 200)
+            lineage = "SELECT trace_id,start_span_id FROM ns_serial_saga;"
+            saved_lineage = coordinator(lineage)
+            expect(saved_lineage.split("|")[0], trace_id)
             expect(coordinator("SELECT replace(saga_id::text,'-','') FROM fixture_start_effect;"), original[1].decode())
             expect(counts(), "1|1|1|1|1")
             expect(call("enqueue", start_wire.replace("original", "other")), (503, b"CAPACITY"))
             stop(proc)
             proc, port = boot()
             for action in ("enqueue", "start"):
-                expect(call(action, start_wire), original)
+                expect(call(action, start_wire, traceparent=f"00-{'c' * 32}-{'d' * 16}-01"), original)
+                expect(coordinator(lineage), saved_lineage)
             expect(call("start-status", "original"), original)
             expect(counts(), "1|1|1|1|1")
             progress()
             expect(stock("SELECT count(*) FROM serial_fixture_effect WHERE operation='reserve';"), "1")
+            expect(len(delivery_traces), 1)
+            headers = {k.lower(): v for k, v in delivery_traces[0][2].items()}
+            _, observed, span, _ = headers["traceparent"].split("-")
+            expect(observed, trace_id)
+            assert span not in (saved_lineage.split("|")[1], "b" * 16)
+            print("DC-18/N12-05 enlisted commit PASS: late mutation rolls back; restart dispatch uses original trace")
             print("DC-18/DC-54 Saga enqueue PASS: isolated JOIN, caught conflict, capacity and restart retain one start")
             return
         trace_headers = {"traceparent": f"00-{trace_id}-{'b' * 16}-01"} if migrate else {}

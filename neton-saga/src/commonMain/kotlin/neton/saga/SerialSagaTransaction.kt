@@ -23,6 +23,11 @@ private class StartScope(val runtime: SerialSagaRuntime) : AbstractCoroutineCont
     var owner: Job? = null
     var identity: Any? = null
     var writer: DbContext? = null
+    val checks = mutableListOf<suspend DbContext.() -> Unit>()
+}
+
+internal suspend fun verifyNewSagaBeforeCommit(verify: suspend DbContext.() -> Unit) {
+    checkNotNull(currentCoroutineContext()[StartScope]).checks.add(verify)
 }
 
 internal suspend fun <T> prepareSagaStart(runtime: SerialSagaRuntime, db: DbContext, writer: DbContext,
@@ -38,8 +43,14 @@ internal suspend fun <T> prepareSagaStart(runtime: SerialSagaRuntime, db: DbCont
             proof.owner = checkNotNull(currentCoroutineContext()[Job])
             proof.writer = this
             try {
-                block(db).also { currentCoroutineContext().ensureActive() }
+                val result = block(db)
+                currentCoroutineContext().ensureActive()
+                // Nested JOINs share this list. Check after the last application write.
+                for (verify in proof.checks) verify(this)
+                currentCoroutineContext().ensureActive()
+                result
             } finally {
+                proof.checks.clear()
                 proof.owner = null
                 proof.writer = null
                 proof.identity = null
