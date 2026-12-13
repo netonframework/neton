@@ -196,7 +196,10 @@ class InboxMigration(private val db: DbContext, private val resource: String, pr
         requireAuthority(authority, plan)
         InboxSnapshot.validate(db, plan.move, batch, page)
         requireFence(plan, db.inboxFence(plan.move.scope), standby = true)
-        return batches.commit(authority, batch) {
+        return batches.commitPage(authority, batch, verifyPage = {
+            requireFence(plan, inboxFence(plan.move.scope), standby = true)
+            InboxSnapshot.verifyPage(this, plan.move, page)
+        }) {
             inboxLock(plan.move.scope)
             requireFence(plan, inboxFence(plan.move.scope), standby = true)
             InboxSnapshot.applyPage(this, plan.move, page)

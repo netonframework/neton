@@ -59,6 +59,18 @@ def atomic_verification(binary):
 
         dst("""
             CREATE SEQUENCE drift_seen;
+            CREATE FUNCTION drift_page() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                IF TG_ARGV[0]='age' THEN
+                    UPDATE nd_async_inbox SET received_at=received_at+interval '1 microsecond';
+                ELSIF TG_ARGV[0]='owner' THEN
+                    UPDATE nd_async_inbox SET result=NULL,owner_token=gen_random_uuid(),owner_until=clock_timestamp();
+                ELSE
+                    UPDATE nd_async_result_outbox SET attempts=attempts+1;
+                END IF;
+                IF FOUND THEN PERFORM nextval('drift_seen'); END IF;
+                RETURN NULL;
+            END $$;
             CREATE FUNCTION drift_key() RETURNS trigger LANGUAGE plpgsql AS $$
             BEGIN
                 UPDATE nd_async_inbox SET message_id='substituted' WHERE message_id='original';
@@ -66,6 +78,19 @@ def atomic_verification(binary):
                 RETURN NULL;
             END $$;
         """)
+        for fault in ("age", "attempts", "owner"):
+            dst("""
+                ALTER SEQUENCE drift_seen RESTART;
+                CREATE CONSTRAINT TRIGGER drift_page AFTER UPDATE OF cursor_pos ON nd_migration_control
+                    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION drift_page(:'fault');
+            """, fault=fault)
+            cutover("prepare", reject=True)
+            expect(dst("SELECT last_value,is_called FROM drift_seen;"), "1|t")
+            expect(dst("""SELECT cursor_pos,manifest_version,(SELECT count(*) FROM nd_migration_batch),
+                          (SELECT count(*) FROM nd_async_inbox),(SELECT count(*) FROM nd_async_result_outbox)
+                          FROM nd_migration_control;"""), "0|0|0|0|0")
+            dst("DROP TRIGGER drift_page ON nd_migration_control;")
+        print("DC-50 Inbox PASS: delayed receipt, age and ownership drift leave no committed batch")
         for stage, event, condition in (
                 ("prepare", "verified_version", "NEW.verified_version IS NOT NULL"),
                 ("activate", "phase", "NEW.phase='ACTIVATED'")):

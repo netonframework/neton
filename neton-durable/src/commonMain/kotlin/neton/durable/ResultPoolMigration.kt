@@ -233,7 +233,10 @@ class ResultPoolMigration private constructor(
             nextCursor = page.page.cursor + page.page.rowCount), page.page)
         // A committed batch replay skips the callback; validate the immutable group before calling it.
         db.requireBound(plan, standby = true, activationGroup = activationGroup)
-        return batches.commit(authority, batch) {
+        return batches.commitPage(authority, batch, verifyPage = {
+            requireBound(plan, standby = true, activationGroup = activationGroup)
+            InboxSnapshot.verifyPage(this, move, page.page)
+        }) {
             inboxLock(page.scope)
             requireBound(plan, standby = true, activationGroup = activationGroup)
             work("COPY")

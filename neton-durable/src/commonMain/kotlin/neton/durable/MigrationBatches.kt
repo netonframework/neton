@@ -76,7 +76,11 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
         if (!plan.outboxManaged || batch.requestDigest != page.digest) throw MigrationBatchConflict()
         OutboxCopy.validatePage(db, page)
         db.cutover(plan)
-        return commit(authority, batch) {
+        return commitPage(authority, batch, verifyPage = {
+            OutboxCopy.requireClosedWriter(this, plan)
+            if (OutboxCopy.export(this, page.after, (batch.nextCursor - batch.cursor).toInt()) != page)
+                throw MigrationBatchConflict()
+        }) {
             cutover(plan)
             OutboxCopy.requireClosedWriter(this, plan)
             OutboxCopy.applyPage(this, plan, batch, page)
@@ -116,6 +120,11 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
     suspend fun commit(authority: MigrationAuthority, batch: MigrationBatch, apply: suspend DbContext.() -> Unit): MigrationBatchReceipt =
         commit(authority, batch, emptyList(), emptyList()) { apply() }
 
+    // Run only for a new page, after deferred checkpoint writes and before returning its receipt.
+    internal suspend fun commitPage(authority: MigrationAuthority, batch: MigrationBatch,
+        verifyPage: suspend DbContext.() -> Unit, apply: suspend DbContext.() -> Unit): MigrationBatchReceipt =
+        commit(authority, batch, emptyList(), emptyList(), null, null, { apply() }, verifyPage = verifyPage)
+
     /**
      * [MigrationBatch.requestDigest] includes logical slots/content and source records, not attempt keys.
      * For a new batch, [attempt] must contain only fresh, managed catalog objects staged after verifying
@@ -140,7 +149,8 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
     private suspend fun commit(authority: MigrationAuthority, batch: MigrationBatch, attempt: List<MigrationPayloadBinding>,
         records: List<MigrationSourceRecord>, retainUntilEpochMillis: Long?, targetOwner: PendingMigrationOwner?,
         apply: suspend DbContext.(List<MigrationRecordMapping>) -> Unit, frozen: FrozenVersionCopyBinding? = null,
-        admitFrozen: (suspend DbContext.() -> Unit)? = null): MigrationBatchReceipt {
+        admitFrozen: (suspend DbContext.() -> Unit)? = null,
+        verifyPage: (suspend DbContext.() -> Unit)? = null): MigrationBatchReceipt {
         require(batch.id.length in 1..128 && hash(batch.requestDigest))
         require(batch.cursor >= 0 && batch.nextCursor > batch.cursor && batch.expectedVersion in 0..<Long.MAX_VALUE)
         return controlled(authority, terminalPhase = if (frozen != null) "ACTIVATED" else null) { control ->
@@ -191,6 +201,7 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
             """.trimIndent(), scope(authority) + mapOf("cursor" to batch.nextCursor, "version" to version,
                 "before" to batch.cursor, "previous" to batch.expectedVersion)) != 1L) throw MigrationBatchConflict()
             execute("SET CONSTRAINTS ALL IMMEDIATE")
+            verifyPage?.invoke(this)
             checkCheckpoint(authority, batch, receipt, bindings, mappings, control)
             MigrationBatchReceipt(batch.id, receipt, batch.nextCursor, version, bindings)
         }

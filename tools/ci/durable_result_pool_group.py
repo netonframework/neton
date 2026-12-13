@@ -598,6 +598,24 @@ def run(binary, *, mixed=False, successor=False, regroup=False, regroup_continua
             expect(pool("copy", dict(bindings, group=wrong_group)), refused)
             expect(target("SELECT count(*) FROM nd_inbox_cutover;"), "0")
             target("""
+                CREATE SEQUENCE pool_page_seen;
+                CREATE FUNCTION damage_pool_page() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    NEW.received_at := NEW.received_at + interval '1 microsecond';
+                    PERFORM nextval('pool_page_seen');
+                    RETURN NEW;
+                END $$;
+                CREATE TRIGGER damage_pool_page BEFORE INSERT ON nd_async_inbox
+                    FOR EACH ROW EXECUTE FUNCTION damage_pool_page();
+            """)
+            expect(pool("copy", bindings), refused)
+            expect(target("SELECT is_called FROM pool_page_seen;"), "t")
+            expect(target("""SELECT cursor_pos,manifest_version,(SELECT count(*) FROM nd_migration_batch),
+                            (SELECT count(*) FROM nd_async_inbox),(SELECT count(*) FROM nd_result_pool_move_work)
+                            FROM nd_migration_control;"""), "0|0|0|0|0")
+            target("DROP TRIGGER damage_pool_page ON nd_async_inbox;")
+            print("DC-50 grouped RESULT PASS: changed first acceptance cannot advance the pool cursor")
+            target("""
                 CREATE SEQUENCE verification_fault;
                 CREATE FUNCTION damage_verification() RETURNS trigger LANGUAGE plpgsql AS $$
                 BEGIN

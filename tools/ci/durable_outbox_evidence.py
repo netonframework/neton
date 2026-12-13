@@ -816,6 +816,10 @@ def expired_delivery_window(binary):
             return request(port, "/outbox/compact", "1", auth)
 
         expect(compact(restarted), (200, b"0"))
+        related = json.dumps(dict(operationId=ids["7"], commandId="compact-history", expectedAttempts=1))
+        status, receipt = request(restarted, "/outbox/recover", related, auth)
+        expect(status, 200)
+        expect(json.loads(receipt)["decision"], "CONFLICT")
         sql("""UPDATE nd_submission SET retention_until=floor(extract(epoch FROM clock_timestamp()))::bigint
                  WHERE operation_id=:'id';
                CREATE TABLE command_commit_gate(id int PRIMARY KEY);
@@ -830,6 +834,32 @@ def expired_delivery_window(binary):
                           FROM nd_submission s JOIN nd_outbox o USING(operation_id) WHERE s.operation_id=:'id';""", id=ids["7"])
 
         intact = detail()
+        history_sql = """SELECT to_jsonb(h) FROM nd_outbox_recovery_history h ORDER BY receipt_id;"""
+        history = sql(history_sql)
+        # Pre-V077/V078: prove the deferred write ran, even though the transaction rolls back.
+        sql("CREATE SEQUENCE fixture_history_writes;")
+        for index, (table, change, key) in enumerate((
+            ("nd_management_audit", "decided_at=decided_at+interval '1 second'", "compact-history"),
+            ("nd_outbox_recovery_audit", "reason_code='CHANGED'", "compact-history"),
+            ("nd_management_command", "actor='changed'", "expired-no-retry"),
+        ), 1):
+            sql(f"""
+                CREATE FUNCTION change_history() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    UPDATE {table} SET {change} WHERE receipt_id=(
+                        SELECT receipt_id FROM nd_management_command WHERE command_id='{key}');
+                    IF FOUND THEN PERFORM nextval('fixture_history_writes'); END IF;
+                    RETURN NEW;
+                END $$;
+                CREATE CONSTRAINT TRIGGER change_history AFTER UPDATE OF payload ON nd_outbox
+                    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION change_history();
+            """)
+            expect(compact(restarted), (503, b"UNKNOWN"))
+            expect(sql("SELECT last_value,is_called FROM fixture_history_writes;"), f"{index}|t")
+            expect(detail(), intact)
+            expect(sql(history_sql), history)
+            sql("DROP TRIGGER change_history ON nd_outbox; DROP FUNCTION change_history();")
+        sql("DROP SEQUENCE fixture_history_writes;")
         sql("""
             CREATE FUNCTION skip_redaction() RETURNS trigger LANGUAGE plpgsql AS $$
             BEGIN RETURN NULL; END $$;
@@ -876,6 +906,8 @@ def expired_delivery_window(binary):
         expect(sweeper.poll(), None)
         expect(compact(restarted), (200, b"0"))
         expect(detail(), redacted)
+        expect(sql(history_sql), history)
+        expect(request(restarted, "/outbox/recover", related, auth), (200, receipt))
         expect(sql("SELECT payload FROM nd_outbox WHERE delivery_state='QUARANTINED' ORDER BY payload;"), "11\n13")
 
         # Simulate a stale time-based expiry observation: the persisted marker still prevents disclosure/replay.

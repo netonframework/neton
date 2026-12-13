@@ -116,6 +116,18 @@ internal object InboxSnapshot {
             throw MigrationBatchConflict()
     }
 
+    suspend fun verifyPage(db: DbContext, move: InboxMove, page: InboxCopyPage) {
+        val shape = shape(db, move)
+        if (count(db, move, shape.table) != page.cursor + page.rowCount ||
+            export(db, move, page.cursor, page.rowCount) != page) throw MigrationBatchConflict()
+        // The transfer format deliberately strips ownership, so equality alone cannot prove a closed standby.
+        if (move.profile == InboxProfile.ASYNC && db.fetchAll("""
+            SELECT 1 WHERE EXISTS (SELECT FROM nd_async_inbox WHERE $inboxWhere
+                AND (owner_token IS NOT NULL OR owner_until IS NOT NULL))
+            ${if (shape.returns) "OR EXISTS (SELECT FROM nd_async_result_outbox WHERE $inboxWhere AND (lease_token IS NOT NULL OR lease_until IS NOT NULL OR state='LEASED'))" else ""}
+        """.trimIndent(), move.scope.params()).isNotEmpty()) throw MigrationBatchConflict()
+    }
+
     suspend fun applyPage(db: DbContext, move: InboxMove, page: InboxCopyPage) {
         val shape = shape(db, move)
         if (count(db, move, shape.table) != page.cursor) throw MigrationBatchConflict()

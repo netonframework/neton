@@ -268,6 +268,27 @@ def run(binary, *, slots=False):
                (409, b"CONFLICT"))
         expect(request(importer, copy_path, batch_body(1, second), auth), (409, b"CONFLICT"))
         expect(target_sql("SELECT count(*) FROM nd_outbox;"), "0")
+        target_sql("""
+            CREATE SEQUENCE page_witness;
+            CREATE FUNCTION change_checkpoint_page() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                UPDATE nd_outbox SET attempts=attempts+1;
+                IF FOUND THEN PERFORM nextval('page_witness'); END IF;
+                RETURN NULL;
+            END $$;
+            CREATE CONSTRAINT TRIGGER change_checkpoint_page AFTER UPDATE OF cursor_pos ON nd_migration_control
+                DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION change_checkpoint_page();
+        """)
+        controls = "SELECT to_jsonb(c) FROM nd_migration_control c ORDER BY resource_id,migration_id;"
+        before_copy = target_sql(controls)
+        expect(request(importer, copy_path, first_batch, auth), (409, b"CONFLICT"))
+        expect(target_sql(controls), before_copy)
+        expect(target_sql("SELECT last_value,is_called FROM page_witness;"), "1|t")
+        expect(target_sql("""SELECT cursor_pos,manifest_version,(SELECT count(*) FROM nd_migration_batch),
+                            (SELECT count(*) FROM nd_outbox),(SELECT count(*) FROM nd_submission)
+                            FROM nd_migration_control WHERE resource_id=:'resource' AND migration_id=:'migration';""",
+                          resource=target_binding[0], migration=plan["migration"]), "0|0|0|0|0")
+        target_sql("DROP TRIGGER change_checkpoint_page ON nd_migration_control;")
         status, first_receipt = request(importer, copy_path, first_batch, auth)
         expect(status, 200)
         expect(target_sql("SELECT count(*) FROM nd_outbox;"), "1")

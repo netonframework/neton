@@ -113,6 +113,17 @@ class OutboxRetention(private val db: DbContext, writer: OutboxWriter) {
                     $continuations
                 """.trimIndent(), args).associate { it.string("id") to it.string("witness") }
             }
+            // Recovery history is bounded independently of submissions. A conflict can
+            // even name an absent operation. Keep partial tuples visible on legacy schemas.
+            suspend fun recoveryWitness(): String = fetchAll("""
+                SELECT encode(sha256(convert_to(coalesce(string_agg(
+                    encode(sha256(convert_to(jsonb_build_array(c,m,a)::text,'UTF8')),'hex'),
+                    '' ORDER BY receipt_id),''),'UTF8')),'hex') AS witness
+                FROM nd_management_command c FULL JOIN nd_outbox_recovery_audit a USING(receipt_id)
+                LEFT JOIN nd_management_audit m USING(receipt_id)
+                WHERE c.scope='$outboxRecoveryCommandScope' OR a.receipt_id IS NOT NULL
+            """.trimIndent()).single().string("witness")
+            val recovery = recoveryWitness()
             val peers = peerWitnesses()
             val changed = execute("""
                 WITH guarded AS (
@@ -133,7 +144,8 @@ class OutboxRetention(private val db: DbContext, writer: OutboxWriter) {
                 WHERE o.operation_id=ANY(string_to_array(CAST(:ids AS text), ',')::uuid[])
                   AND s.details_compacted AND o.payload='' AND ${intact("o")}
             """.trimIndent(), args).associate { it.string("id") to it.string("witness") }
-            if (installed != selected || peerWitnesses() != peers) throw OutboxCompactionRejected()
+            if (installed != selected || peerWitnesses() != peers || recoveryWitness() != recovery)
+                throw OutboxCompactionRejected()
             changed
         }
     }
