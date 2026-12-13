@@ -11,8 +11,7 @@ PYTHONDONTWRITEBYTECODE=1 python3 tools/ci/ksp_incremental_gate.py \
   --target macosArm64 --output /new/absolute/evidence-directory
 ```
 
-Targets: `macosArm64`, `linuxX64`, `linuxArm64`, `mingwX64`. The database does not
-publish an Intel Mac variant. Kotlin/Native cannot run its compiler on Linux ARM64:
+Targets: `macosArm64`, `linuxX64`, `linuxArm64`, `mingwX64`. Kotlin/Native cannot run its compiler on Linux ARM64:
 that target builds on Linux x64 with `--defer-native-execution`, then a native ARM64
 job uses `--run-artifact` to verify SHA, all five binary hashes, and execution.
 Cross-compilation alone leaves `passed: false`; both jobs are mandatory.

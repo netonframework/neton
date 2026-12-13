@@ -55,6 +55,8 @@ Neton 是一个面向生产环境、工程化 Web 框架，它与传统 JVM 框�
 
 ## 🖥️ 支持平台
 
+1.2.0 开发分支使用 Kotlin 2.5.0 和 JDK 17。macOS 仅支持 Apple Silicon。使用新 KLIB 的 Native 应用也需升级到 Kotlin 2.5.0 后重新构建。
+
 | 平台 | 目标名称 | 状态 |
 |------|---------|------|
 | macOS ARM64 | `macosArm64` | 支持 |

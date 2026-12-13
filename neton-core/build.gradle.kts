@@ -13,7 +13,6 @@ data class NativeTarget(val name: String, val clangTarget: String)
 
 val nativeTargets = listOf(
     NativeTarget("MacosArm64", "arm64-apple-macosx"),
-    NativeTarget("MacosX64", "x86_64-apple-macosx"),
     NativeTarget("LinuxX64", "x86_64-linux-gnu"),
     NativeTarget("LinuxArm64", "aarch64-linux-gnu"),
     NativeTarget("MingwX64", "x86_64-w64-mingw32"),
@@ -138,7 +137,7 @@ fun resolveCommand(command: String): String? {
 // macOS 默认使用 Kotlin/Native 的 LLVM + Linux sysroot；显式 GCC 配置仍可覆盖。
 // 缺少工具链时明确失败，不能静默产出宿主架构的对象文件。
 fun canBuildTarget(targetName: String): Boolean = when (targetName) {
-    "MacosArm64", "MacosX64" -> isMacOs
+    "MacosArm64" -> isMacOs
     "LinuxX64", "LinuxArm64" -> isLinux || isMacOs
     // Windows 原生构建，或非 Windows 主机上有 K/N 下载的 msys2 sysroot 可供 clang 交叉编译
     "MingwX64" -> isWindows || kotlinNativeMingwSysroot() != null
@@ -187,7 +186,6 @@ kotlin {
     }
 
     macosArm64 { configurePosixEnv() }
-    macosX64 { configurePosixEnv() }
     linuxX64 { configurePosixEnv() }
     linuxArm64 { configurePosixEnv() }
     mingwX64 { configurePosixEnv() }
@@ -202,7 +200,6 @@ kotlin {
             dependsOn(nativeMain)
         }
         val macosArm64Main = getByName("macosArm64Main") { dependsOn(posixMain) }
-        val macosX64Main = getByName("macosX64Main") { dependsOn(posixMain) }
         val linuxX64Main = getByName("linuxX64Main") { dependsOn(posixMain) }
         val linuxArm64Main = getByName("linuxArm64Main") { dependsOn(posixMain) }
         val mingwX64Main = getByName("mingwX64Main") { dependsOn(nativeMain) }

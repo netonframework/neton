@@ -6,7 +6,7 @@ repositories { mavenCentral() }
 
 kotlin {
     compilerOptions { optIn.add("neton.websocket.spi.ExperimentalWebSocketEngineApi") }
-    macosArm64(); macosX64(); linuxX64(); linuxArm64(); mingwX64()
+    macosArm64(); linuxX64(); linuxArm64(); mingwX64()
     sourceSets {
         commonMain.dependencies {
             api(project(":neton-core"))
@@ -29,12 +29,10 @@ kotlin {
             }
         }
         macosArm64Main.get().dependsOn(nativeMain)
-        macosX64Main.get().dependsOn(nativeMain)
         linuxX64Main.get().dependsOn(nativeMain)
         linuxArm64Main.get().dependsOn(nativeMain)
         mingwX64Main.get().dependsOn(nativeMain)
         macosArm64Test.get().dependsOn(nativeTest)
-        macosX64Test.get().dependsOn(nativeTest)
         linuxX64Test.get().dependsOn(nativeTest)
         linuxArm64Test.get().dependsOn(nativeTest)
         mingwX64Test.get().dependsOn(nativeTest)

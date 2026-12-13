@@ -1,8 +1,8 @@
 [versions]
-kotlin = "2.4.21"
+kotlin = "2.5.0"
 kotlinx-io = "0.9.3"
 ksp = "2.3.14"
-kctfork = "0.14.0"  # Kotlin Compile Testing；内嵌编译器/KSP 在 neton-ksp 测试依赖中对齐
+kctfork = "0.16.0"  # Kotlin Compile Testing；内嵌编译器/KSP 在 neton-ksp 测试依赖中对齐
 kotlinx-coroutines = "1.11.0"
 kotlinx-serialization = "1.13.0"
 kotlinx-datetime = "0.8.0"

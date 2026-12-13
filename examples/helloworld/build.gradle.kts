@@ -7,7 +7,7 @@ repositories {
 }
 
 kotlin {
-    listOf(macosArm64(), macosX64(), linuxX64(), linuxArm64(), mingwX64()).forEach { target ->
+    listOf(macosArm64(), linuxX64(), linuxArm64(), mingwX64()).forEach { target ->
         target.binaries {
             executable {
                 entryPoint = "main"
@@ -37,7 +37,6 @@ kotlin {
 tasks.matching { it.name.startsWith("linkDebugExecutable") }.configureEach {
     val targetName = when {
         name.contains("MacosArm64") -> "MacosArm64"
-        name.contains("MacosX64") -> "MacosX64"
         name.contains("LinuxX64") -> "LinuxX64"
         name.contains("LinuxArm64") -> "LinuxArm64"
         name.contains("MingwX64") -> "MingwX64"

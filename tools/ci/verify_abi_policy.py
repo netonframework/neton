@@ -10,7 +10,7 @@ MODULES = {
     "neton-redis", "neton-routing", "neton-security", "neton-storage", "neton-validation",
     "neton-websocket",
 }
-NATIVE_TARGETS = {"linuxArm64", "linuxX64", "macosArm64", "macosX64", "mingwX64"}
+NATIVE_TARGETS = {"linuxArm64", "linuxX64", "macosArm64", "mingwX64"}
 
 
 def verify_dump(module, text):
@@ -19,8 +19,7 @@ def verify_dump(module, text):
             raise ValueError("Empty KSP JVM API baseline")
         return
     targets = re.search(r"^// Targets: \[([^\]]+)\]$", text, re.MULTILINE)
-    expected = NATIVE_TARGETS - ({"macosX64"} if module == "neton-database" else set())
-    if not targets or set(targets[1].split(", ")) != expected:
+    if not targets or set(targets[1].split(", ")) != NATIVE_TARGETS:
         raise ValueError(f"Incomplete ABI targets for {module}")
     if f"// Library unique name: <com.netonstream:{module}>" not in text:
         raise ValueError(f"Wrong ABI artifact identity: {module}")

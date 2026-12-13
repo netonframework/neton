@@ -23,7 +23,6 @@ val netonstreamTls = "com.netonstream:tls:0.3.1"
 
 kotlin {
     macosArm64()
-    macosX64()
     linuxX64()
     linuxArm64()
     mingwX64()
@@ -46,7 +45,6 @@ kotlin {
                 implementation(project(":examples:ksp-incremental:billing"))
             }
         }
-        macosX64Test.get().dependsOn(posixTest)
         linuxX64Test.get().dependsOn(posixTest)
         linuxArm64Test.get().dependsOn(posixTest)
         mingwX64Test.get().dependsOn(nativeTest)
@@ -62,9 +60,6 @@ kotlin {
             dependencies {  }
         }
         val macosArm64Main = getByName("macosArm64Main") {
-            dependsOn(macosMain)
-        }
-        val macosX64Main = getByName("macosX64Main") {
             dependsOn(macosMain)
         }
         val linuxX64Main = getByName("linuxX64Main") {

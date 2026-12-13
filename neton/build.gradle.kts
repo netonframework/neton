@@ -13,11 +13,9 @@ repositories {
 // 也不会出现子模块版本错位。
 //
 // 不把 database / redis / cache / storage / jobs / ai 收进来：它们带原生依赖
-// （sqlx4k、Redis 客户端），Kotlin/Native 静态链接会把用不到的库也编进二进制；
-// 且 neton-database 没有 macosX64 目标，收进来会让 Intel Mac 连 hello world 都编不了。
+// （sqlx4k、Redis 客户端），Kotlin/Native 静态链接会把用不到的库也编进二进制。
 kotlin {
     macosArm64()
-    macosX64()
     linuxX64()
     linuxArm64()
     mingwX64()

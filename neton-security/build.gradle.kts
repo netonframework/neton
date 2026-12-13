@@ -9,7 +9,6 @@ repositories {
 
 kotlin {
     macosArm64()
-    macosX64()
     linuxX64()
     linuxArm64()
     mingwX64()
@@ -17,7 +16,6 @@ kotlin {
     sourceSets {
         val nativeMain = create("nativeMain") { dependsOn(commonMain.get()) }
         val macosArm64Main = getByName("macosArm64Main") { dependsOn(nativeMain) }
-        val macosX64Main = getByName("macosX64Main") { dependsOn(nativeMain) }
         val linuxX64Main = getByName("linuxX64Main") { dependsOn(nativeMain) }
         val linuxArm64Main = getByName("linuxArm64Main") { dependsOn(nativeMain) }
         val mingwX64Main = getByName("mingwX64Main") { dependsOn(nativeMain) }

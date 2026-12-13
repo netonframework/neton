@@ -41,9 +41,8 @@ class AbiPolicyTest(unittest.TestCase):
                 if module == "neton-ksp":
                     (folder / (module + ".api")).write_text("public class Processor")
                 else:
-                    targets = NATIVE_TARGETS - ({"macosX64"} if module == "neton-database" else set())
                     (folder / (module + ".klib.api")).write_text(
-                        "// Targets: [" + ", ".join(sorted(targets)) + "]\n"
+                        "// Targets: [" + ", ".join(sorted(NATIVE_TARGETS)) + "]\n"
                         + f"// Library unique name: <com.netonstream:{module}>\n")
             verify(root)
             for adapter in ("neton-http-hyper4k", "neton-http-ktor"):

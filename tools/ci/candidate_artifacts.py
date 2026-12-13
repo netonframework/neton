@@ -22,7 +22,7 @@ def require(condition, message):
 def coordinates():
     result = {name: name for name in MODULES | {"neton-bom"}}
     for name in MODULES - {"neton-ksp"}:
-        for target in NATIVE_TARGETS - ({"macosX64"} if name == "neton-database" else set()):
+        for target in NATIVE_TARGETS:
             result[f"{name}-{target.lower()}"] = name
     return result
 

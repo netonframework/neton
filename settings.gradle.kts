@@ -33,6 +33,12 @@ include(":neton")            // 使用方入口：core + logging + http + routin
 // 示例项目
 include(":examples:helloworld")
 include(":examples:service-basic")
+// Actor is unpublished. Only opt in when its source checkout is supplied.
+providers.gradleProperty("actor.sourcesDir").orNull?.let { path ->
+    require(file("$path/settings.gradle.kts").isFile) { "actor.sourcesDir must point to the Actor A2 checkout" }
+    includeBuild(path)
+    include(":examples:service-actor")
+}
 include(":examples:command")
 include(":examples:service-tcp")
 include(":examples:service-http-tcp")

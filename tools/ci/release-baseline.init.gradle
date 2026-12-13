@@ -38,7 +38,7 @@ gradle.projectsEvaluated {
                 baseline.components.findAll { it.name != 'neton' }.each { component ->
                     component.artifacts.each { artifact -> expected[artifact.name] = artifact.version }
                 }
-                if (!(target in ['macosArm64', 'macosX64', 'linuxX64', 'linuxArm64', 'mingwX64'])) {
+                if (!(target in ['macosArm64', 'linuxX64', 'linuxArm64', 'mingwX64'])) {
                     throw new GradleException("Unsupported baseline target: $target")
                 }
                 def configuration = consumer.configurations.getByName("${target}TestCompileKlibraries")

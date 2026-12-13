@@ -15,8 +15,7 @@ and closes its own command-scoped database handle in `finally`.
 
 Use a fresh checkout of a committed revision with JDK 17, Python 3 and PostgreSQL 16
 command-line tools (plus Xcode on macOS). CI requires macOS ARM64, Linux x64 and Windows x64
-separately; one platform's result never proves another. Intel Mac is not a supported
-database-driver target. Do not point the gate at an existing database.
+separately; one platform's result never proves another. Do not point the gate at an existing database.
 
 ```sh
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tools/ci -p 'test_reference_gate.py'

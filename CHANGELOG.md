@@ -23,9 +23,15 @@ dispatcher. Existing route definitions keep their constructor and ABI.
   depended on raw paths or query parameters must account for this change.
 - Propagate cancellation during optional authentication on anonymous routes.
 
-All Framework modules, KSP and the BOM use the same version. Kotlin, KSP and
-published dependency versions are unchanged from 1.1.2. Publication and
-artifact-consumer verification are pending.
+### Toolchain and platform changes
+
+- Build with Kotlin 2.5.0. Native consumers must use a compiler that can read
+  Kotlin 2.5 KLIBs. The macOS target is now Apple Silicon only.
+- The optional [Service + Actor example](examples/service-actor/README.md) uses
+  a composite build with the independent Actor A2 project.
+
+All Framework modules, the Neton KSP processor and the BOM use the same
+version. Publication and artifact-consumer verification are pending.
 
 ## 1.1.2 - 2026-11-09
 

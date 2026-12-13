@@ -9,8 +9,6 @@ repositories {
 }
 
 kotlin {
-    // 没有 macosX64：本示例用 neton-database，而它的 sqlx4k driver 只发布了
-    // linuxX64 / linuxArm64 / macosArm64 / mingwX64，Intel Mac 上无产物可解析。
     listOf(macosArm64(), linuxX64(), linuxArm64(), mingwX64()).forEach { target ->
         target.binaries {
             executable {
@@ -62,7 +60,7 @@ afterEvaluate {
 }
 
 // 所有目标的编译都依赖 macosArm64 KSP 生成
-tasks.matching { it.name.matches(Regex("compileKotlin(MacosArm64|MacosX64|LinuxX64|LinuxArm64|MingwX64)")) }.configureEach {
+tasks.matching { it.name.matches(Regex("compileKotlin(MacosArm64|LinuxX64|LinuxArm64|MingwX64)")) }.configureEach {
     dependsOn("kspKotlinMacosArm64")
 }
 
@@ -70,7 +68,6 @@ tasks.matching { it.name.matches(Regex("compileKotlin(MacosArm64|MacosX64|LinuxX
 tasks.matching { it.name.startsWith("linkDebugExecutable") }.configureEach {
     val targetName = when {
         name.contains("MacosArm64") -> "MacosArm64"
-        name.contains("MacosX64") -> "MacosX64"
         name.contains("LinuxX64") -> "LinuxX64"
         name.contains("LinuxArm64") -> "LinuxArm64"
         name.contains("MingwX64") -> "MingwX64"

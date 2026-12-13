@@ -6,7 +6,7 @@ plugins {
 repositories { mavenCentral() }
 
 kotlin {
-    listOf(macosArm64(), macosX64(), linuxX64(), linuxArm64(), mingwX64()).forEach { target ->
+    listOf(macosArm64(), linuxX64(), linuxArm64(), mingwX64()).forEach { target ->
         val platform = target.name.replaceFirstChar { it.uppercaseChar() }
         // Compile the entry and its generated facade in the same target compilation.
         target.compilations.getByName("main").defaultSourceSet.kotlin.srcDir("src/nativeApp/kotlin")

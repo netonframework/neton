@@ -20,7 +20,7 @@ WEBSOCKET_REQUIRED = {
         "sharedShutdownReclaimsEveryBlockedSession",
     )
 }
-NATIVE_RUNNERS = {"linuxX64", "linuxArm64", "macosArm64", "macosX64", "mingwX64"}
+NATIVE_RUNNERS = {"linuxX64", "linuxArm64", "macosArm64", "mingwX64"}
 
 
 def verify(directory, required=REQUIRED, markers=MARKERS):
