@@ -9,7 +9,7 @@ import secrets
 import socket
 import time
 
-from durable_dc03 import ROOT, _hold_fixture_lock, database, expect, hold_table, request, start
+from durable_dc03 import ROOT, _hold_fixture_lock, database, expect, hold_table, install_target_timeout_checks, request, start
 from management_decision_integrity import verify as verify_decisions
 
 
@@ -108,6 +108,96 @@ def timer_integrity(binary, exhaust=None, *, deferred=False):
                "1|FIRED\n2|CANCELLED")
         kind = "disk full" if exhaust else "deferred drift" if deferred else "write drift"
         print(f"DC-18/DC-32/DC-37 timer {kind} PASS: original owner, lease, effect and audit recover once")
+
+
+def timer_waits(binary):
+    with ExitStack() as stack:
+        uri, sql = stack.enter_context(database("control"))
+        install_target_timeout_checks(sql, "nd_timer", "fixture_timer_effect")
+        auth = secrets.token_hex(32)
+        _, port = start(stack, binary, "control", uri, auth)
+
+        def call(op, body=""):
+            return request(port, "/control/" + op, json.dumps(body) if isinstance(body, dict) else body, auth)
+
+        def value(op, body=""):
+            status, wire = call(op, body)
+            expect(status, 200)
+            return json.loads(wire)
+
+        def state():
+            return sql("SELECT state,version,token FROM nd_timer;")
+
+        owner = value("schedule", value("recreate", "waiting"))
+        sql("""
+            CREATE TABLE fixture_timer_lifecycle(slot text PRIMARY KEY, state text, fires integer);
+            INSERT INTO fixture_timer_lifecycle VALUES ('waiting','TERMINAL',0);
+            CREATE SEQUENCE checkpoint_calls;
+            CREATE FUNCTION delay_checkpoint() RETURNS trigger LANGUAGE plpgsql AS $$
+            DECLARE cutoff timestamptz;
+            BEGIN
+                PERFORM nextval('checkpoint_calls');
+                SELECT lease_until INTO STRICT cutoff FROM nd_timer WHERE slot=NEW.slot;
+                PERFORM pg_sleep_until(cutoff+interval '1 millisecond');
+                UPDATE nd_timer SET lease_until=clock_timestamp()+interval '1 minute' WHERE slot=NEW.slot;
+                RETURN NEW;
+            END $$;
+            CREATE TRIGGER delay_checkpoint BEFORE UPDATE ON fixture_timer_lifecycle
+                FOR EACH ROW EXECUTE FUNCTION delay_checkpoint();
+        """)
+        # Hold through the HTTP reply: a timeout is not an empty queue or a lost claim.
+        with _hold_fixture_lock(sql, "LOCK TABLE nd_timer IN SHARE MODE; SELECT pg_backend_pid();", "claim write"):
+            expect(call("claim"), (503, b"TIMER_PAUSED"))
+            expect(state(), "SCHEDULED|0|")
+        sql("""
+            CREATE SEQUENCE skipped_updates;
+            CREATE TABLE skipped_writes(slot text);
+            CREATE FUNCTION skip_timer_update() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                PERFORM nextval('skipped_updates');
+                INSERT INTO skipped_writes VALUES (NEW.slot);
+                RETURN NULL;
+            END $$;
+        """)
+
+        def skipped(op, n, body="", expected=(409, b"FENCED")):
+            before = state()
+            sql("""CREATE TRIGGER skip_timer BEFORE UPDATE ON nd_timer
+                   FOR EACH ROW EXECUTE FUNCTION skip_timer_update();""")
+            expect(call(op, body), expected)
+            expect(sql("SELECT last_value,is_called FROM skipped_updates;"), f"{n}|t")
+            expect(sql("SELECT count(*) FROM skipped_writes;"), "0")
+            expect(state(), before)
+            sql("DROP TRIGGER skip_timer ON nd_timer;")
+
+        skipped("claim", 1, expected=(503, b"TIMER_PAUSED"))
+        claim = value("claim")
+        skipped("renew", 2, claim)
+        skipped("abandon", 3, claim)
+        leased = f"LEASED|{claim['version']}|{claim['token']}"
+        with hold_table(sql, "timer_fire_gate"):
+            expect(call("fire", claim), (503, b"TIMER_PAUSED"))
+            expect(state(), leased)
+            expect(sql("SELECT count(*) FROM fixture_timer_effect;"), "0")
+
+        # A checkpoint that outlives the original lease cannot revive it in its transaction.
+        sql("UPDATE nd_timer SET lease_until=clock_timestamp()+interval '1 second';")
+        expect(call("guarded-fire", claim), (409, b"FENCED"))
+        expect(sql("SELECT last_value,is_called FROM checkpoint_calls;"), "1|t")
+        expect(state(), leased)
+        expect(sql("SELECT lease_until<=clock_timestamp() FROM nd_timer;"), "t")
+        replacement = value("claim")
+        expect(replacement["version"], claim["version"] + 1)
+        assert replacement["token"] != claim["token"]
+        expect(call("guarded-fire", claim), (409, b"FENCED"))
+        command = dict(id="cancel-waiting", owner=owner, reason="stop reclaimed timer")
+        expect(value("command", command)["decision"], "APPLIED")
+        expect(call("guarded-fire", replacement), (409, b"FENCED"))
+        expect(sql("SELECT last_value FROM checkpoint_calls;"), "1")
+        expect(sql("SELECT fires FROM fixture_timer_lifecycle;"), "0")
+        expect(sql("SELECT count(*) FROM fixture_timer_effect;"), "0")
+        expect(state(), f"CANCELLED|{replacement['version'] + 1}|")
+        print("DC-05/DC-42/DC-49 timer PASS: bounded claim/fire waits, original cutoff, reclaim and cancellation")
 
 
 def run(binary):
@@ -789,6 +879,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
     if not args.prepared_timer_only:
+        timer_waits(binary)
         timer_integrity(binary)
         timer_integrity(binary, deferred=True)
         run(binary)

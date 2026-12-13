@@ -3,6 +3,7 @@ package neton.saga
 import kotlinx.serialization.Serializable
 import neton.database.api.DbContext
 import neton.database.sql.PostgresDialect
+import neton.durable.CommandEvidenceUnavailable
 
 sealed interface CompensationClaim {
     class Acquired internal constructor(val id: String, val generation: Int) : CompensationClaim
@@ -45,7 +46,7 @@ class CompensationStore(private val db: DbContext) {
     suspend fun claim(id: String, leaseMillis: Int, onAttention: suspend DbContext.() -> Unit): CompensationClaim {
         require(leaseMillis > 0)
         check(!db.inTransaction())
-        return db.transaction {
+        return try { db.transaction {
             val capacity = admission()
             val row = lock(id)
             if (row.retired) return@transaction CompensationClaim.Unavailable.RETIRED
@@ -57,18 +58,22 @@ class CompensationStore(private val db: DbContext) {
             }
             if (row.generation == row.max) {
                 attention(id, row.generation, "LEASE_EXPIRED", onAttention)
+                verifyWrite(id, row.copy(state = "NEEDS_ATTENTION", cutoff = null), "LEASE_EXPIRED")
                 return@transaction CompensationClaim.Unavailable.NEEDS_ATTENTION
             }
             if (fetchAll("SELECT 1 FROM ns_compensation WHERE id=:id AND next_attempt_at > clock_timestamp()",
                     mapOf("id" to id)).isNotEmpty()) return@transaction CompensationClaim.Unavailable.BACKOFF
             if (fetchAll("SELECT count(*) AS n FROM ns_compensation WHERE state='LEASED' AND lease_until > clock_timestamp()")
                     .single().long("n") >= capacity) return@transaction CompensationClaim.Unavailable.AT_CAPACITY
-            check(execute("""
+            val cutoff = fetchAll("""
                 UPDATE ns_compensation SET state='LEASED', generation=generation+1,
                     lease_until=clock_timestamp()+CAST(:ms AS bigint)*interval '1 millisecond' WHERE id=:id
-            """.trimIndent(), mapOf("id" to id, "ms" to leaseMillis)) == 1L)
+                RETURNING extract(epoch FROM lease_until)::text AS cutoff
+            """.trimIndent(), mapOf("id" to id, "ms" to leaseMillis)).single().string("cutoff")
+            verifyWrite(id, row.copy(state = "LEASED", generation = row.generation + 1, cutoff = cutoff))
+            if (!unexpired(id)) throw FinishFenced()
             CompensationClaim.Acquired(id, row.generation + 1)
-        }
+        } } catch (_: FinishFenced) { CompensationClaim.Unavailable.BUSY }
     }
 
     suspend fun renew(claim: CompensationClaim.Acquired, leaseMillis: Int): Boolean {
@@ -79,12 +84,15 @@ class CompensationStore(private val db: DbContext) {
             admission()
             val row = lock(claim.id)
             if (row.retired || draining(claim.id) || row.state != "LEASED" || row.generation != claim.generation) return@transaction false
-            val renewed = execute("""
+            val cutoff = fetchAll("""
                 UPDATE ns_compensation SET lease_until=GREATEST(lease_until,clock_timestamp()+CAST(:ms AS bigint)*interval '1 millisecond')
                 WHERE id=:id AND lease_until > clock_timestamp()
-            """.trimIndent(), mapOf("id" to claim.id, "ms" to leaseMillis)) == 1L
-            if (renewed) verifySettlement(claim.id, row, renewing = true)
-            renewed
+                RETURNING extract(epoch FROM lease_until)::text AS cutoff
+            """.trimIndent(), mapOf("id" to claim.id, "ms" to leaseMillis)).singleOrNull()?.string("cutoff")
+                ?: return@transaction false
+            verifyWrite(claim.id, row.copy(cutoff = cutoff))
+            verifySettlement(claim.id, row, renewing = true)
+            true
         } } catch (_: FinishFenced) { false }
     }
 
@@ -122,11 +130,14 @@ class CompensationStore(private val db: DbContext) {
                 VALUES (:id,:request,:gen,:version,:actor,:evidence,:outcome)
             """.trimIndent(), key + mapOf("gen" to generation, "version" to version, "actor" to actor, "evidence" to evidence,
                 "outcome" to decision.name)) == 1L)
+            val expected = if (resume) row.copy(state = "READY", max = row.max + 1) else row
+            verifyWrite(id, expected)
             if (recordedRecovery(key, generation, version, actor, evidence, exact = true) != decision)
-                error("Compensation recovery decision was not persisted")
+                throw CommandEvidenceUnavailable()
             if (!authorize(actor, id, evidence)) throw RecoveryRevoked()
             decision
         } } catch (_: RecoveryRevoked) { return CompensationRecovery.FORBIDDEN }
+        catch (_: FinishFenced) { throw CommandEvidenceUnavailable() }
         return if (authorize(actor, id, evidence)) result else CompensationRecovery.FORBIDDEN
     }
 
@@ -191,9 +202,26 @@ class CompensationStore(private val db: DbContext) {
                     CompensationFinish.RETRY_READY
                 }
             }
+            val state = when (outcome) {
+                CompensationFinish.RETRY_READY -> "READY"
+                else -> outcome.name
+            }
+            verifyWrite(id, row.copy(state = state, cutoff = null),
+                if (outcome == CompensationFinish.NEEDS_ATTENTION) "DELIVERY_UNCONFIRMED" else null)
             verifySettlement(id, row, renewing = false)
             outcome
         } } catch (_: FinishFenced) { CompensationFinish.FENCED }
+    }
+
+    // Deferred effects must run before proving the command and its audit still agree.
+    private suspend fun DbContext.verifyWrite(id: String, expected: Row, attention: String? = null) {
+        execute("SET CONSTRAINTS ALL IMMEDIATE")
+        if (lockOrNull(id) != expected) throw FinishFenced()
+        if (attention != null && fetchAll("""
+            SELECT 1 FROM ns_compensation_audit WHERE id=:id AND generation=:gen
+              AND event='NEEDS_ATTENTION' AND reason=:reason
+        """.trimIndent(), mapOf("id" to id, "gen" to expected.generation, "reason" to attention)).size != 1)
+            throw FinishFenced()
     }
 
     // The last UPDATE replaces the lease. Check the locked original after all callbacks and audit writes.

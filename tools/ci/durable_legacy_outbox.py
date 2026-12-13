@@ -186,6 +186,22 @@ def run(binary):
         early.kill()
         early.wait(timeout=5)
 
+        def publisher(proof, generation=2):
+            with patch.dict(os.environ, DC03_LEGACY_PLAN=PLAN, DC03_LEGACY_MANIFEST=digest,
+                            DC03_LEGACY_RECEIPT=proof):
+                return start(stack, binary, "outbox", source, token, outbox_binding=("outbox-fixture", generation))
+
+        def publish(port, event_id, payload="7", route="legacy"):
+            return request(port, "/outbox/" + route, json.dumps(dict(key=event_id, payload=payload,
+                           deadline=accept, retentionDeadline=retention)), token)
+
+        # Keep the process with the uncommitted receipt alive across the real takeover.
+        retention = int(sql("SELECT retention_until FROM nd_legacy_outbox.source_event WHERE message_id=:'mid';", mid=MID))
+        _, interrupted = publisher(interrupted_receipt)
+        expect(publish(interrupted, "invoice/49", route="legacy-find"), (200, b"UNKNOWN"))
+        expect(publish(interrupted, "invoice/53"), (503, b"UNKNOWN"))
+        expect(sql("SELECT (SELECT count(*) FROM nd_submission),count(*) FROM nd_outbox;"), "0|0")
+
         sql("""
             CREATE FUNCTION damage_import() RETURNS trigger LANGUAGE plpgsql AS $$
             BEGIN
@@ -233,43 +249,69 @@ def run(binary):
         expect(json.loads(observed)["identity"], identity)
         expect(json.loads(observed)["receiptId"], delivery_receipt)
         expect(receiver_sql("SELECT balance,applies FROM ledger;"), "7|1")
-        deadline, retention = map(int, sql("""
+        deadline, imported_retention = map(int, sql("""
             SELECT o.accept_until,s.retention_until FROM nd_outbox o JOIN nd_submission s USING (operation_id);
         """).split("|"))
+        expect((deadline, imported_retention), (accept, retention))
         expect(request(candidate, "/outbox/submit", json.dumps({"key": "old-credit-49", "payload": "7",
                        "deadline": deadline, "retentionDeadline": retention}), token), (200, IID.encode()))
         expect(sql("SELECT count(*) FROM nd_outbox;"), "1")
         expect(sql("SELECT count(*) FROM nd_legacy_outbox.source_event;"), "4")
 
-        def publisher(proof=receipt, generation=2):
-            with patch.dict(os.environ, DC03_LEGACY_PLAN=PLAN, DC03_LEGACY_MANIFEST=digest,
-                            DC03_LEGACY_RECEIPT=proof):
-                return start(stack, binary, "outbox", source, token, outbox_binding=("outbox-fixture", generation))
-
-        def publish(port, event_id, payload="7", route="legacy"):
-            return request(port, "/outbox/" + route, json.dumps(dict(key=event_id, payload=payload,
-                           deadline=deadline, retentionDeadline=retention)), token)
-
-        for _, port in (publisher(interrupted_receipt), publisher(generation=1)):
+        for port in (interrupted, publisher(interrupted_receipt)[1], publisher(receipt, generation=1)[1]):
             expect(publish(port, "invoice/49", route="legacy-find"), (200, b"UNKNOWN"))
             expect(publish(port, "invoice/53"), (503, b"UNKNOWN"))
-        proc, live = publisher()
+        proc, live = publisher(receipt)
         expect(publish(live, "invoice/49"), (200, IID.encode()))
         expect(publish(live, "invoice/49", route="legacy-find"), (200, IID.encode()))
         expect(publish(live, "invoice/49", "8"), (409, b"CONFLICT"))
+
+        # A late incompatible writer preserves both UUIDs and even recomputes a matching digest.
+        def submission_digest(payload):
+            fields = ["neton-outbox-v1", "EVENT", "NONE", "notifications", "ledger", 1, "order-created", 1,
+                      payload, accept, execute, retention]
+            return "v1:sha256:" + hashlib.sha256(json.dumps(fields, separators=(",", ":")).encode()).hexdigest()
+
+        def rewrite_import(payload, request_digest, target="ledger"):
+            expect(sql("""
+                BEGIN;
+                UPDATE nd_submission SET request_digest=:'digest' WHERE operation_id=:'iid' RETURNING submission_key;
+                UPDATE nd_outbox SET payload=:'payload',target_id=:'target' WHERE operation_id=:'iid' RETURNING message_id;
+                COMMIT;
+            """, iid=IID, digest=request_digest, payload=payload, target=target), f"old-credit-49\n{MID}")
+
+        original = submission_digest("7")
+        expect(sql("SELECT request_digest FROM nd_submission;"), original)
+        changed = submission_digest("8")
+        for payload, saved_digest, target, retry in (("7", original, "other-ledger", "7"),
+                                                      ("7", changed, "ledger", "8"),
+                                                      ("8", changed, "ledger", "8")):
+            rewrite_import(payload, saved_digest, target)
+            try:
+                expect(publish(live, "invoice/49", route="legacy-find"), (200, b"UNKNOWN"))
+                expect(publish(live, "invoice/49", retry), (503, b"UNKNOWN"))
+                expect(sql("SELECT operation_id,attempts,delivery_state,receipt_id FROM nd_outbox;"),
+                       f"{IID}|1|HANDED_OFF|{delivery_receipt}")
+                expect(receiver_sql("SELECT balance,applies FROM ledger;"), "7|1")
+            finally:
+                rewrite_import("7", original)
+            expect(publish(live, "invoice/49", route="legacy-find"), (200, IID.encode()))
+            expect(publish(live, "invoice/49"), (200, IID.encode()))
+        print("DC-27 bridge PASS: interrupted publisher fenced across activation; substituted import refused")
         for old in ("invoice/50", "invoice/51", "invoice/52"):
             expect(publish(live, old, route="legacy-find"), (200, b"UNKNOWN"))
             expect(publish(live, old), (503, b"UNKNOWN"))
         expect(publish(live, "invoice/53", route="legacy-rollback"), (409, b"ROLLED_BACK"))
         expect(sql("SELECT count(*) FROM outbox_fixture_business;"), "0")
         expect(publish(live, "invoice/53", route="legacy-find"), (200, b"NOT_FOUND"))
-        _, peer = publisher()
+        _, peer = publisher(receipt)
         with ThreadPoolExecutor(2) as pool:
             first, second = pool.map(lambda p: publish(p, "invoice/53"), (live, peer))
         expect(first[0], 200)
         expect(second, first)
         stop(proc)
-        _, restarted = publisher()
+        _, restarted = publisher(receipt)
+        expect(publish(restarted, "invoice/49", route="legacy-find"), (200, IID.encode()))
         expect(publish(restarted, "invoice/53", route="legacy-find"), first)
         expect(publish(restarted, "invoice/53", "9"), (409, b"CONFLICT"))
         expect(publish(restarted, "invoice/53"), first)

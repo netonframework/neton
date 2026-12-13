@@ -4,6 +4,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import neton.core.annotations.InternalNetonApi
+import neton.database.adapter.sqlx.isPostgresLockUnavailable
 import neton.database.api.DbContext
 import neton.database.api.DbTransactionBridgeApi
 import neton.database.api.transactionIdentity
@@ -12,6 +14,22 @@ import kotlin.coroutines.CoroutineContext
 
 class TimerTransactionPaused : IllegalStateException("Timer scope cannot be prepared for writing")
 class TimerOwnerChanged : IllegalStateException("Timer owner no longer matches")
+
+// Only worker operations translate contention. Owner transactions retain the driver's SQLSTATE.
+@OptIn(InternalNetonApi::class)
+internal suspend fun <R> DbContext.timerWrite(worker: Boolean = false, block: suspend DbContext.() -> R): R = try {
+    currentCoroutineContext().ensureActive()
+    durableStorageBoundary {
+        transaction {
+            currentCoroutineContext().ensureActive()
+            block().also { currentCoroutineContext().ensureActive() }
+        }
+    }
+} catch (failure: Exception) {
+    currentCoroutineContext().ensureActive()
+    if (worker && failure.isPostgresLockUnavailable()) throw TimerTransactionPaused()
+    throw failure
+}
 
 /** Owner writes on the exact timer resource enlisted in the current transaction. */
 class EnlistedTimers internal constructor(private val transaction: TimerTransaction) {
@@ -107,13 +125,11 @@ internal class TimerTransaction(
             }
             check(joined == null) { "Unexpected timer transaction scope" }
             val timers = resolve()
-            return durableStorageBoundary {
-                db.transaction {
-                    check(this === db)
-                    execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-                    timers.prepareOwnerWrites()
-                    admitted(db, timers, binding, block = block)
-                }
+            return db.timerWrite {
+                check(this === db)
+                execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+                timers.prepareOwnerWrites()
+                admitted(db, timers, binding, block = block)
             }
         }
 
@@ -137,10 +153,12 @@ internal class TimerTransaction(
                 try {
                     val value = block(db, scope.capability)
                     scope.failure?.let { throw it }
+                    scope.requireOwner()
                     // Command owners flush after inserting the audit, not before it.
                     if (commandEvidence == null) {
                         db.execute("SET CONSTRAINTS ALL IMMEDIATE")
                         scope.evidence.verify()
+                        scope.requireOwner()
                     }
                     value
                 } finally {

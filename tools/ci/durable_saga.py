@@ -501,6 +501,24 @@ def run(binary, scenario):
         if scenario == "recovery":
             coordinator_sql("CREATE TABLE fixture_recovery_access(allowed boolean NOT NULL); "
                             "INSERT INTO fixture_recovery_access VALUES (true);")
+            coordinator_sql("""
+                CREATE SEQUENCE deferred_witness;
+                CREATE FUNCTION expire_claim() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    PERFORM nextval('deferred_witness');
+                    UPDATE ns_compensation SET lease_until=clock_timestamp() WHERE id=NEW.id;
+                    RETURN NULL;
+                END $$;
+                CREATE CONSTRAINT TRIGGER expire_claim AFTER UPDATE ON ns_compensation
+                    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+                    WHEN (OLD.state='READY' AND NEW.state='LEASED') EXECUTE FUNCTION expire_claim();
+            """)
+            dispatch("coordinator", "release:command", "BUSY")
+            expect(coordinator_sql("SELECT last_value,is_called FROM deferred_witness;"), "1|t")
+            expect(coordinator_sql(lease), "READY|0")
+            expect(deliveries.get(f"{saga}:release:command", 0), 0)
+            expect(stock(), "t|0")
+            coordinator_sql("DROP TRIGGER expire_claim ON ns_compensation;")
             dispatch("coordinator", "release:command", "NEEDS_ATTENTION")
             expect(stock(), "f|1")
             expect(state(), "NEEDS_ATTENTION|3")
@@ -511,6 +529,27 @@ def run(binary, scenario):
             expect(request(port, lookup, base, token), (403, b"FORBIDDEN"))
             expect(request(port, lookup, base, operator), (404, b"UNKNOWN"))
             expect(request(port, restore, base, token), (403, b"FORBIDDEN"))
+
+            for count, change in enumerate((
+                "UPDATE ns_compensation SET max_attempts=max_attempts+1 WHERE id=NEW.id",
+                "UPDATE ns_compensation_recovery SET evidence='changed' WHERE id=NEW.id AND request_id=NEW.request_id",
+            ), start=2):
+                coordinator_sql(f"""
+                    CREATE OR REPLACE FUNCTION damage_decision() RETURNS trigger LANGUAGE plpgsql AS $$
+                    BEGIN
+                        PERFORM nextval('deferred_witness');
+                        {change};
+                        RETURN NULL;
+                    END $$;
+                    CREATE CONSTRAINT TRIGGER damage_decision AFTER INSERT ON ns_compensation_recovery
+                        DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION damage_decision();
+                """)
+                expect(request(port, restore, base, operator), (503, b"RECOVERY_UNKNOWN"))
+                expect(coordinator_sql("SELECT last_value FROM deferred_witness;"), str(count))
+                expect(state(), "NEEDS_ATTENTION|3")
+                expect(coordinator_sql("SELECT state,generation,max_attempts FROM ns_compensation;"), "NEEDS_ATTENTION|1|1")
+                expect(request(port, lookup, base, operator), (404, b"UNKNOWN"))
+                coordinator_sql("DROP TRIGGER damage_decision ON ns_compensation_recovery;")
 
             def wait_at(path, barrier, revoke):
                 with ThreadPoolExecutor(1) as pool:

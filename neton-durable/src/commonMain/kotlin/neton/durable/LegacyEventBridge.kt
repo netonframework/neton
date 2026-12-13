@@ -31,14 +31,15 @@ class LegacyEventBridge(
 
     suspend fun enqueue(eventId: String, record: PendingEventRecord, acceptUntil: Long,
         executeUntil: Long, retentionUntil: Long): EnlistedMessage = gate.enlistedMutation {
-        val route = resolve(eventId)
+        val route = resolve(eventId).route
         if (record.listenerId != scope.caller || record.eventType != route.type) throw SubmissionConflict()
         val submission = Submission(route.key, route.destination, route.target, route.subscription,
             route.type, route.schema, record.payload, acceptUntil, executeUntil, retentionUntil)
         val result = client.enqueue(submission)
         if (route.imported != null && result.operationId != route.imported) throw OutboxWriterUnavailable()
         gate.verifyAtOwnerExit {
-            if (resolve(eventId) != route) throw OutboxWriterUnavailable()
+            val saved = resolve(eventId)
+            if (saved.route != route || saved.id != result.operationId) throw OutboxWriterUnavailable()
         }
         result
     }
@@ -47,18 +48,11 @@ class LegacyEventBridge(
         check(!db.inTransaction())
         return try {
             gate.readAudit {
-                val route = resolve(eventId)
-                val row = fetchAll("""
-                    SELECT s.operation_id::text AS id, o.operation_id IS NOT NULL AS published,
-                        (s.details_compacted OR s.retention_until<=extract(epoch FROM clock_timestamp())) AS expired
-                    FROM nd_submission s LEFT JOIN nd_outbox o USING(namespace,tenant,caller_scope,operation_id)
-                    WHERE namespace=:ns AND tenant=:tenant AND caller_scope=:listener AND s.submission_key=:key
-                """.trimIndent(), scopeArgs(route.key)).singleOrNull()
+                val saved = resolve(eventId)
                 when {
-                    row == null && route.imported == null -> SubmissionLookup.NotFound(writer)
-                    row == null || !row.boolean("published") -> SubmissionLookup.Unknown
-                    row.boolean("expired") -> SubmissionLookup.Expired
-                    else -> SubmissionLookup.Found(SubmissionReceipt(row.string("id")))
+                    saved.id == null -> SubmissionLookup.NotFound(writer)
+                    saved.expired -> SubmissionLookup.Expired
+                    else -> SubmissionLookup.Found(SubmissionReceipt(saved.id))
                 }
             }
         } catch (cancelled: CancellationException) {
@@ -69,35 +63,60 @@ class LegacyEventBridge(
         }
     }
 
-    private fun scopeArgs(key: String) = mapOf("ns" to scope.namespace, "tenant" to scope.tenant,
-        "listener" to scope.caller, "key" to key)
-
     private data class Route(val key: String, val imported: String?, val destination: String,
         val target: String, val subscription: Int, val type: String, val schema: Int)
 
-    private suspend fun resolve(eventId: String): Route {
+    private data class Resolved(val route: Route, val id: String?, val expired: Boolean)
+
+    private suspend fun resolve(eventId: String): Resolved {
         require(eventId.isNotBlank() && '\u0000' !in eventId &&
             eventId.encodeToByteArray(throwOnInvalidSequence = true).size <= 256)
+        // Observe the receipt and the envelope in one snapshot. Delivery may advance independently,
+        // but an imported event must still match the immutable entry, not just its two UUIDs.
         val row = db.fetchAll("""
             SELECT p.destination,p.target,p.subscription_version,p.event_type,p.schema_version,
-                e.snapshot->>'invocation_id' AS imported,
-                coalesce(e.snapshot->>'submission_key','event-v1:' || encode(sha256(convert_to(
-                    jsonb_build_array(p.namespace,p.tenant,p.listener,CAST(:event AS text))::text,'UTF8')),'hex')) AS key
+                e.snapshot->>'invocation_id' AS imported,k.key,s.operation_id::text AS id,
+                s.request_digest,s.retention_until,s.details_compacted,o.accept_until,o.execute_until,
+                coalesce(e.snapshot->>'payload',o.payload) AS payload,
+                (s.details_compacted OR s.retention_until<=extract(epoch FROM clock_timestamp())) IS TRUE AS expired
             FROM nd_legacy_outbox.plan p
             LEFT JOIN nd_legacy_outbox.entry e ON e.plan_id=p.id AND e.listener=p.listener AND e.old_id=:event
+            CROSS JOIN LATERAL (SELECT coalesce(e.snapshot->>'submission_key','event-v1:' || encode(sha256(convert_to(
+                jsonb_build_array(p.namespace,p.tenant,p.listener,CAST(:event AS text))::text,'UTF8')),'hex')) AS key) k
+            LEFT JOIN nd_submission s ON s.namespace=p.namespace AND s.tenant=p.tenant
+                AND s.caller_scope=p.listener AND s.submission_key=k.key
+            LEFT JOIN nd_outbox o ON (o.namespace,o.tenant,o.caller_scope,o.operation_id)=
+                (s.namespace,s.tenant,s.caller_scope,s.operation_id)
             WHERE p.id=CAST(CAST(:plan AS text) AS uuid) AND p.phase='ACTIVATED'
               AND p.activation_receipt=CAST(CAST(:receipt AS text) AS uuid)
               AND p.manifest=:manifest AND p.manifest=nd_legacy_outbox.manifest(p.id)
               AND p.namespace=:ns AND p.tenant=:tenant AND p.listener=:listener
               AND p.resource=:resource AND p.epoch=:epoch-1 AND e.quarantine IS NULL
-              AND (e.old_id IS NULL OR EXISTS (
-                  SELECT FROM nd_submission s JOIN nd_outbox o USING(namespace,tenant,caller_scope,operation_id)
-                  WHERE s.namespace=p.namespace AND s.tenant=p.tenant AND s.caller_scope=p.listener
-                    AND s.submission_key=e.snapshot->>'submission_key'
-                    AND s.operation_id::text=e.snapshot->>'invocation_id' AND o.message_id::text=e.snapshot->>'message_id'))
+              AND ((e.old_id IS NULL AND s.operation_id IS NULL) OR (
+                  o.kind='EVENT' AND o.reply_mode='NONE' AND o.destination=p.destination AND o.target_id=p.target
+                  AND o.subscription_version=p.subscription_version AND o.operation_type=p.event_type
+                  AND o.schema_version=p.schema_version AND to_jsonb(o)->>'fanout_invocation_id' IS NULL
+                  AND (NOT s.details_compacted OR (o.payload='' AND o.delivery_state='HANDED_OFF'
+                      AND s.retention_until<=extract(epoch FROM clock_timestamp())))
+                  AND (e.old_id IS NULL OR (
+                      s.operation_id::text=e.snapshot->>'invocation_id' AND o.message_id::text=e.snapshot->>'message_id'
+                      AND s.retention_until::text=e.snapshot->>'retention_until'
+                      AND o.accept_until::text=e.snapshot->>'accept_until'
+                      AND o.execute_until::text=e.snapshot->>'execute_until'
+                      AND (s.details_compacted OR o.payload=e.snapshot->>'payload')))))
         """.trimIndent(), binding + ("event" to eventId)).singleOrNull() ?: throw OutboxWriterUnavailable()
-        return Route(row.string("key"), row.stringOrNull("imported"), row.string("destination"),
+        val route = Route(row.string("key"), row.stringOrNull("imported"), row.string("destination"),
             row.string("target"), row.int("subscription_version"), row.string("event_type"), row.int("schema_version"))
+        val id = row.stringOrNull("id")
+        if (id != null && (route.imported != null || !row.boolean("details_compacted"))) {
+            val original = Submission(route.key, route.destination, route.target, route.subscription, route.type,
+                route.schema, row.string("payload"), row.long("accept_until"), row.long("execute_until"),
+                row.long("retention_until"))
+            if (db.fetchAll("SELECT 1 WHERE :digest=$OUTBOX_SUBMISSION_DIGEST",
+                    mapOf("digest" to row.string("request_digest"), "input" to original.digestInput())).isEmpty())
+                throw OutboxWriterUnavailable()
+        }
+        return Resolved(route, id, row.boolean("expired"))
     }
 }
 

@@ -840,7 +840,7 @@ fun main(args: Array<String>) {
                             ctx.response.status = HttpStatus.BAD_REQUEST
                             ctx.response.text("INVALID")
                         } catch (failure: Exception) {
-                            if (failure is CancellationException || !failure.isPostgresLockUnavailable()) throw failure
+                            if (failure !is CommandEvidenceUnavailable && !failure.isPostgresLockUnavailable()) throw failure
                             ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
                             ctx.response.text("RECOVERY_UNKNOWN")
                         }
