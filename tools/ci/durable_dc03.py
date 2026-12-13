@@ -159,6 +159,17 @@ def hold_payload_reader(sql, key, token):
                               f"AND token='{uuid.UUID(token)}' FOR UPDATE;", "payload reader row")
 
 
+def advance_retention_clock(sql, hours):
+    """Only new sessions see the future clock. Leave signed envelope fields intact."""
+    sql(f"""
+        CREATE SCHEMA retention_time;
+        CREATE FUNCTION retention_time.clock_timestamp() RETURNS timestamptz LANGUAGE sql VOLATILE AS $$
+            SELECT pg_catalog.clock_timestamp()+interval '{int(hours)} hours'
+        $$;
+        ALTER DATABASE :"DBNAME" SET search_path TO retention_time,pg_catalog,public;
+    """)
+
+
 def hold_outbox_row(sql, operation):
     return _hold_fixture_lock(sql, f"SELECT pg_backend_pid() FROM nd_outbox "
                               f"WHERE operation_id='{uuid.UUID(operation)}' FOR UPDATE;", "Outbox row")

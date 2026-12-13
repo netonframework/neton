@@ -46,9 +46,17 @@ class OutboxRetention(private val db: DbContext, writer: OutboxWriter) {
             val reserved = schema.boolean("reserved")
             val charged = schema.boolean("charged")
             if (reserved && !hasGroups) throw OutboxCompactionRejected()
+            fun single(event: String, key: String) = """
+                (($key.details_compacted AND $event.payload='') OR ${singleEventMatches(event, key)})
+            """.trimIndent()
             fun intact(alias: String): String {
                 val invocation = "$alias.fanout_invocation_id"
-                val group = if (hasGroups) "($invocation IS NULL OR ${outboxGroupIntact(invocation)})" else "TRUE"
+                // A lost fan-out link cannot authorize erasing the last copy of the envelope.
+                val group = if (!hasGroups) single(alias, "s") else """
+                    (CASE WHEN $invocation IS NULL THEN ${single(alias, "s")} AND NOT EXISTS (
+                        SELECT FROM nd_outbox sibling WHERE sibling.fanout_invocation_id=$alias.operation_id
+                    ) ELSE ${outboxGroupIntact(invocation)} END)
+                """.trimIndent()
                 val identity = if (charged)
                     "$group AND EXISTS (SELECT FROM nd_submission_slot WHERE operation_id=$alias.operation_id)" else group
                 if (!reserved) return identity
@@ -56,6 +64,7 @@ class OutboxRetention(private val db: DbContext, writer: OutboxWriter) {
                 return """
                     $identity AND NOT EXISTS (
                         SELECT FROM nd_outbox_continuation c
+                        LEFT JOIN nd_submission p ON p.operation_id=c.parent_operation_id
                         LEFT JOIN nd_submission k ON k.operation_id=c.child_operation_id
                         LEFT JOIN nd_outbox child ON child.operation_id=c.child_operation_id
                         LEFT JOIN nd_outbox parent ON parent.operation_id=c.parent_operation_id
@@ -63,6 +72,9 @@ class OutboxRetention(private val db: DbContext, writer: OutboxWriter) {
                           AND ((k.namespace,k.tenant,k.caller_scope,k.submission_key,k.request_digest)=
                                (c.namespace,c.tenant,c.caller_scope,c.child_key,c.child_digest)
                             AND parent.delivery_state='HANDED_OFF' AND child.delivery_state='HANDED_OFF'
+                            AND parent.receipt_id IS NOT NULL AND child.receipt_id IS NOT NULL
+                            AND (p.namespace,p.tenant,p.caller_scope)=(c.namespace,c.tenant,c.caller_scope)
+                            AND ${single("parent", "p")} AND ${single("child", "k")}
                             AND parent.evidence_conflict IS NULL AND child.evidence_conflict IS NULL
                             AND parent.delivery_trace_id IS NOT DISTINCT FROM child.delivery_trace_id
                             AND parent.delivery_parent_span_id IS NOT DISTINCT FROM child.delivery_parent_span_id

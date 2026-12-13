@@ -9,7 +9,7 @@ from pathlib import Path
 from threading import Barrier
 from unittest.mock import patch
 
-from durable_dc03 import ROOT, database, expect, request, start
+from durable_dc03 import ROOT, advance_retention_clock, database, expect, request, start
 
 
 def run(binary, slots=False):
@@ -32,7 +32,6 @@ def run(binary, slots=False):
         with patch.dict(os.environ, DC03_OUTBOX_CONTINUATION_FIXTURE="1"):
             _, first = start(stack, binary, "outbox", uri, auth)
             _, second = start(stack, binary, "outbox", uri, auth)
-        _, maintenance = start(stack, binary, "outbox", uri, auth)
 
         def call(port, namespace, op, **fields):
             body = json.dumps(dict(deadline=deadline, **fields))
@@ -86,16 +85,23 @@ def run(binary, slots=False):
                 return ""
             return sql("SELECT slot,operation_id FROM nd_submission_slot WHERE operation_id IS NOT NULL ORDER BY slot;")
 
-        # The parent alone is confirmed. Advance only its retention clock, not the child deadline.
+        # Only the maintenance process observes expiry, never the two business writers.
+        advance_retention_clock(sql, 1)
+        def set_cutoff(epoch):
+            sql(f"""
+                CREATE OR REPLACE FUNCTION retention_time.clock_timestamp() RETURNS timestamptz
+                LANGUAGE sql VOLATILE AS $$ SELECT pg_catalog.to_timestamp({int(epoch)}) $$;
+            """)
+
+        set_cutoff(deadline + 600)
+        _, maintenance = start(stack, binary, "outbox", uri, auth)
+        sql('ALTER DATABASE :"DBNAME" RESET search_path;')
         sql("""
             UPDATE nd_outbox SET delivery_state='HANDED_OFF',attempts=1,receipt_id='parent-proof'
                 WHERE operation_id=:'parent';
-            UPDATE nd_submission SET retention_until=1 WHERE operation_id=:'parent';
         """, parent=parent)
         expect(compact(), (200, b"0"))
         expect(sql("SELECT payload FROM nd_outbox WHERE operation_id=:'id';", id=parent), "7")
-        sql("UPDATE nd_submission SET retention_until=:'retain' WHERE operation_id=:'id';",
-            retain=deadline + 600, id=parent)
 
         barrier = Barrier(2, timeout=5)
 
@@ -132,7 +138,6 @@ def run(binary, slots=False):
         sql("UPDATE nd_outbox SET payload='7' WHERE operation_id=:'id';", id=child)
         expect(accepted(first, "beta", "redeem", parent=parent), child)
         expect(counts(), "4|4|1|1|1")
-        sql("UPDATE nd_submission SET retention_until=1 WHERE operation_id=:'id';", id=parent)
         expect(compact(), (200, b"0"))  # Spent, but still READY.
         sql("""
             UPDATE nd_outbox SET delivery_state='HANDED_OFF',attempts=1,receipt_id='child-proof'
@@ -183,6 +188,13 @@ def run(binary, slots=False):
 
         intact = f"{parent}|f|7|parent-proof\n{child}|f|7|child-proof"
         expect(pair(), intact)
+        for operation in (parent, child):
+            sql("UPDATE nd_outbox SET payload='broken' WHERE operation_id=:'id';", id=operation)
+            expect(compact(), (200, b"0"))
+            expect(sql("SELECT is_called FROM retention_fault;"), "f")
+            sql("UPDATE nd_outbox SET payload='7' WHERE operation_id=:'id';", id=operation)
+            expect(pair(), intact)
+        print("DC-28 continuation PASS: neither envelope is erased with a damaged peer")
         for attempt in range(1, 4 if slots else 3):
             response = compact()
             expect(sql("SELECT last_value,is_called FROM retention_fault;"), f"{attempt}|t")
@@ -196,7 +208,9 @@ def run(binary, slots=False):
         expect(compact(), (200, b"1"))
         expect(pair(), f"{parent}|t||parent-proof\n{child}|f|7|child-proof")
         expect(accepted(second, "beta", "redeem", parent=parent), child)
-        sql("UPDATE nd_submission SET retention_until=2 WHERE operation_id=:'id';", id=child)
+        expect(compact(), (200, b"0"))
+        expect(pair(), f"{parent}|t||parent-proof\n{child}|f|7|child-proof")
+        set_cutoff(deadline + 601)
         expect(compact(), (200, b"1"))
         expect(compact(), (200, b"0"))
         expect(pair(), f"{parent}|t||parent-proof\n{child}|t||child-proof")

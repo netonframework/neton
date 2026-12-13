@@ -15,7 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
-from durable_dc03 import ROOT, _hold_fixture_lock, database, expect, request, start, stop
+from durable_dc03 import ROOT, _hold_fixture_lock, advance_retention_clock, database, expect, request, start, stop
 from durable_outbox_copy import read_across_activation_change, wait_for as wait_until
 from durable_outbox_trace import OTHER, PARENT, TRACE, WIRE, post
 from durable_query_command import cutover_single_plan
@@ -598,13 +598,7 @@ def run(binary):
         expect_group({target: ("HANDED_OFF", receipt) for target, receipt in receipt_ids.items()})
 
         # Advance only the dedicated retention process, preserving the original digest and deadlines.
-        sender_sql("""
-            CREATE SCHEMA retention_time;
-            CREATE FUNCTION retention_time.clock_timestamp() RETURNS timestamptz LANGUAGE sql VOLATILE AS $$
-                SELECT pg_catalog.clock_timestamp()+interval '1 hour'
-            $$;
-            ALTER DATABASE :"DBNAME" SET search_path TO retention_time,pg_catalog,public;
-        """)
+        advance_retention_clock(sender_sql, 1)
         _, sweeper = start(stack, binary, "outbox", source, token, outbox_fanout=True)
 
         def compact():
@@ -615,6 +609,16 @@ def run(binary):
                                  JOIN nd_submission s USING(operation_id) ORDER BY target_id;""")
 
         before = snapshot()
+        for target in ("ledger", "audit", ""):
+            sender_sql("UPDATE nd_outbox SET fanout_invocation_id=NULL WHERE target_id=:'which' OR :'which'='';",
+                       which=target)
+            damaged = snapshot()
+            expect(compact(), (200, b"0"))
+            expect(snapshot(), damaged)
+            sender_sql("UPDATE nd_outbox SET fanout_invocation_id=:'id' WHERE fanout_invocation_id IS NULL;",
+                       id=initial["invocationId"])
+            expect(snapshot(), before)
+        print("DC-28 retention PASS: detached targets and anchors keep all evidence")
         sender_sql("""
             CREATE SEQUENCE retention_fault;
             CREATE FUNCTION corrupt_retention() RETURNS trigger LANGUAGE plpgsql AS $$

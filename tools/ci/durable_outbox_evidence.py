@@ -13,7 +13,7 @@ from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from durable_dc03 import ROOT, database, expect, hold_outbox_row, hold_table, request, start, stop
+from durable_dc03 import ROOT, advance_retention_clock, database, expect, hold_outbox_row, hold_table, request, start, stop
 from durable_outbox_drain import hold_receipt
 from durable_outbox_copy import read_across_activation_change, reject_activation_drift, wait_for
 from outbox_recovery_integrity import verify as verify_recovery
@@ -862,14 +862,18 @@ def expired_delivery_window(binary):
         status, receipt = request(restarted, "/outbox/recover", related, auth)
         expect(status, 200)
         expect(json.loads(receipt)["decision"], "CONFLICT")
-        sql("""UPDATE nd_submission SET retention_until=floor(extract(epoch FROM clock_timestamp()))::bigint
-                 WHERE operation_id=:'id';
-               CREATE TABLE command_commit_gate(id int PRIMARY KEY);
+        advance_retention_clock(sql, 2)
+        _, maintenance = boot(False)
+        sql("UPDATE nd_outbox SET payload='damaged' WHERE operation_id=:'id';", id=ids["7"])
+        expect(compact(maintenance), (200, b"0"))
+        expect(sql("SELECT payload FROM nd_outbox WHERE operation_id=:'id';", id=ids["7"]), "damaged")
+        sql("UPDATE nd_outbox SET payload='7' WHERE operation_id=:'id';", id=ids["7"])
+        sql("""CREATE TABLE command_commit_gate(id int PRIMARY KEY);
                INSERT INTO command_commit_gate VALUES (1);
                CREATE FUNCTION witness_compaction() RETURNS trigger LANGUAGE plpgsql AS $$
                BEGIN PERFORM 1 FROM command_commit_gate WHERE id=1 FOR UPDATE; RETURN NEW; END; $$;
                CREATE TRIGGER witness_compaction AFTER UPDATE OF payload ON nd_outbox
-                 FOR EACH ROW EXECUTE FUNCTION witness_compaction();""", id=ids["7"])
+                 FOR EACH ROW EXECUTE FUNCTION witness_compaction();""")
 
         def detail():
             return sql("""SELECT o.payload,s.details_compacted,o.receipt_id,s.request_digest
@@ -896,7 +900,7 @@ def expired_delivery_window(binary):
                 CREATE CONSTRAINT TRIGGER change_history AFTER UPDATE OF payload ON nd_outbox
                     DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION change_history();
             """)
-            expect(compact(restarted), (503, b"UNKNOWN"))
+            expect(compact(maintenance), (503, b"UNKNOWN"))
             expect(sql("SELECT last_value,is_called FROM fixture_history_writes;"), f"{index}|t")
             expect(detail(), intact)
             expect(sql(history_sql), history)
@@ -908,7 +912,7 @@ def expired_delivery_window(binary):
             CREATE TRIGGER skip_redaction BEFORE UPDATE OF payload ON nd_outbox
                 FOR EACH ROW EXECUTE FUNCTION skip_redaction();
         """)
-        expect(compact(restarted), (503, b"UNKNOWN"))
+        expect(compact(maintenance), (503, b"UNKNOWN"))
         expect(detail(), intact)
         sql("DROP TRIGGER skip_redaction ON nd_outbox; DROP FUNCTION skip_redaction();")
         old, compactor = boot(False)
@@ -917,7 +921,7 @@ def expired_delivery_window(binary):
                 pending = workers.submit(compact, compactor)
                 blocked(1)
                 expect(detail(), intact)
-                expect(compact(restarted), (200, b"0"))
+                expect(compact(maintenance), (200, b"0"))
                 expect(detail(), intact)
                 old.kill()
                 old.wait(timeout=5)
@@ -946,14 +950,14 @@ def expired_delivery_window(binary):
             time.sleep(.02)
         expect(sql("SELECT last_value FROM fixture_compaction_attempts;"), "2")
         expect(sweeper.poll(), None)
-        expect(compact(restarted), (200, b"0"))
+        expect(compact(maintenance), (200, b"0"))
         expect(detail(), redacted)
         expect(sql(history_sql), history)
         expect(request(restarted, "/outbox/recover", related, auth), (200, receipt))
         expect(sql("SELECT payload FROM nd_outbox WHERE delivery_state='QUARANTINED' ORDER BY payload;"), "11\n13")
 
         # Simulate a stale time-based expiry observation: the persisted marker still prevents disclosure/replay.
-        sql("UPDATE nd_submission SET retention_until=:'retain' WHERE operation_id=:'id';", retain=expires+3600, id=ids["7"])
+        sql('ALTER DATABASE :"DBNAME" RESET search_path;')
         expect(request(restarted, "/outbox/submit", bodies["7"], auth), (409, b"EXPIRED"))
         expect(query(restarted, "7"), (200, b"UNKNOWN"))
         status, view = request(restarted, "/outbox/status", json.dumps({"operationId": ids["7"]}), auth)

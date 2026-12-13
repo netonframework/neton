@@ -33,7 +33,8 @@ private data class ContinuationInput(val key: String = "", val payload: String =
 private class ContinuationFixtureRollback : IllegalStateException()
 
 private fun event(key: String, payload: String, deadline: Long, type: String) =
-    Submission(key, "ledger", "ledger", 1, type, 1, payload, deadline, deadline, deadline + 600)
+    Submission(key, "ledger", "ledger", 1, type, 1, payload, deadline, deadline,
+        deadline + if (type == "workflow-recovery") 601 else 600)
 
 private suspend fun DbContext.workflowChild(namespace: String, parent: String, changed: Boolean = false): Submission {
     val workflow = fetchAll("""
