@@ -383,7 +383,7 @@ class Neton private constructor() {
                 val plan = services.plan(config)
                 check(adapter != null || plan.isNotEmpty()) { "No HTTP adapter or enabled service" }
                 if (plan.isNotEmpty()) {
-                    supervisor = ServiceSupervisor(scope, plan, ctx.get()) { name, error ->
+                    supervisor = ServiceSupervisor(scope, plan, ctx.get(), registry = services) { name, error ->
                         (log ?: CoreLog.logOrBootstrap()).error(
                             "service.failed", mapOf("service" to name, "type" to error::class.simpleName.orEmpty())
                         )

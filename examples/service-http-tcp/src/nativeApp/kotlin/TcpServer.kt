@@ -3,6 +3,7 @@
 package sample
 
 import kotlin.concurrent.atomics.AtomicLong
+import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.*
 import kotlinx.coroutines.selects.select
 import neton.core.annotations.Service
@@ -40,18 +41,25 @@ private class TcpServer(
         maxInFlight = ConfigLoader.getInt(config, "maxInFlight"),
         queueCapacity = ConfigLoader.getInt(config, "queueCapacity"),
         interceptors = listOf(Authenticate),
+        policy = MessagePolicy(
+            queueTimeout = 1.seconds,
+            executionTimeout = 5.seconds,
+            mapFailure = { failure ->
+                when (failure) {
+                    is EmptyStatus -> "EMPTY"
+                    is ServiceUnavailableException -> "UNAVAILABLE"
+                    is MessageOverloadedException -> "BUSY"
+                    is MessageTimeoutException -> "TIMEOUT"
+                    else -> throw failure
+                }
+            },
+        ),
     )
 
     private suspend fun onConnection(stream: IoStream) {
         val session = DemoSession(context, sequence.addAndFetch(1).toString())
         Framed(Io(stream), DemoCodec, DemoCodec).serveLoop { message ->
-            try {
-                pipeline.dispatch(session, message)
-            } catch (_: ServiceUnavailableException) {
-                "UNAVAILABLE"
-            } catch (_: MessageOverloadedException) {
-                "BUSY"
-            }
+            pipeline.dispatch(session, message)
         }
     }
 

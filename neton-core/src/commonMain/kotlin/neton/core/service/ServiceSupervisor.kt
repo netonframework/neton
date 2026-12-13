@@ -1,8 +1,10 @@
 package neton.core.service
 
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.first
 import neton.core.component.NetonLifecycle
 import neton.core.event.DomainEventBus
+import kotlin.time.TimeMark
 import kotlin.time.TimeSource
 
 /** All bookkeeping runs on the application event loop. Only readiness may cross threads. */
@@ -11,10 +13,12 @@ internal class ServiceSupervisor(
     private val plan: List<Pair<Definition, ServiceOptions>>,
     private val events: DomainEventBus,
     private val clock: TimeSource = TimeSource.Monotonic,
+    private val registry: ServiceRegistry? = null,
     private val onError: (String, Throwable) -> Unit,
 ) : NetonLifecycle {
     private class Slot(val definition: Definition, val options: ServiceOptions) {
         val started = CompletableDeferred<Unit>()
+        var generation = 0
         var ready = false
         var healthy = false
         var current: ServiceReadiness? = null
@@ -29,6 +33,10 @@ internal class ServiceSupervisor(
     private var serving = false
     val completed = CompletableDeferred<Unit>()
     val failure = CompletableDeferred<Throwable>()
+
+    private fun record(slot: Slot, state: ServiceState) {
+        registry?.record(slot.definition.name, ServiceStatus(state, slot.generation, slot.current?.admission?.value == true))
+    }
 
     private fun report(name: String, error: Throwable) {
         // A broken diagnostic sink must never replace the service failure or trigger a restart.
@@ -50,12 +58,18 @@ internal class ServiceSupervisor(
         for (slot in slots) {
             slot.healthy = slot.ready && slot.definition.dependsOn.all { byName[it]?.healthy == true }
             slot.current?.admission?.value = serving && !stopping && slot.healthy
+            when {
+                stopping && slot.current != null -> record(slot, ServiceState.STOPPING)
+                slot.ready && !slot.healthy -> record(slot, ServiceState.DEGRADED)
+                slot.ready -> record(slot, ServiceState.RUNNING)
+            }
         }
     }
 
     private fun retire(slot: Slot) {
         slot.ready = false
         refreshAdmission()
+        record(slot, ServiceState.STOPPING)
     }
 
     fun checkFailure() {
@@ -73,6 +87,7 @@ internal class ServiceSupervisor(
                 }
                 if (unavailable != null) {
                     val error = IllegalStateException("Service ${definition.name} requires running service $unavailable")
+                    registry?.record(definition.name, ServiceStatus(ServiceState.DEGRADED, 0, false))
                     if (definition.required) throw error
                     report(definition.name, error)
                     if (--remaining == 0) completed.complete(Unit)
@@ -84,7 +99,9 @@ internal class ServiceSupervisor(
                 slot.job = scope.launch {
                     try {
                         supervise(slot)
+                        record(slot, ServiceState.STOPPED)
                     } catch (error: Throwable) {
+                        record(slot, if (stopping) ServiceState.STOPPED else ServiceState.FAILED)
                         if (!stopping) {
                             report(definition.name, error)
                             if (definition.required) {
@@ -130,6 +147,7 @@ internal class ServiceSupervisor(
                 return
             }
             result.error?.let { report(slot.definition.name, it) }
+            record(slot, ServiceState.RESTARTING)
             attempts++
             delay(pause)
             pause = minOf(options.maxDelayMs, pause * 2)
@@ -144,10 +162,12 @@ internal class ServiceSupervisor(
         val definition = slot.definition
         val readiness = ServiceReadiness()
         slot.current = readiness
+        slot.generation = generation
+        record(slot, ServiceState.STARTING)
         val since = clock.markNow()
         var entered = false
         var exited = false
-        var readyAt: kotlin.time.TimeMark? = null
+        var readyAt: TimeMark? = null
         val readyMillis: Long
         var error: Throwable? = null
         var reason = ServiceExit.COMPLETED
@@ -197,14 +217,14 @@ internal class ServiceSupervisor(
                 else -> ServiceExit.FAILED
             }
         } finally {
-            retire(slot)
+            if (!exited) retire(slot)
             slot.current = null
             readyMillis = readyAt?.elapsedNow()?.inWholeMilliseconds ?: 0L
             val instance = slot.instance
             slot.instance = null
             withContext(NonCancellable) {
                 try {
-                    if (instance != null) withTimeout(30_000) { instance.stop() }
+                    if (instance != null) withTimeout(cleanupShare(30_000)) { instance.stop() }
                 } catch (cause: Throwable) {
                     cleanupFailed = true
                     if (error == null) error = cause
@@ -215,7 +235,7 @@ internal class ServiceSupervisor(
                     error?.let { it::class.simpleName }, cleanupFailed,
                 )
                 try {
-                    withTimeout(5_000) { events.publish(event) }
+                    withTimeout(cleanupShare(5_000)) { events.publish(event) }
                 } catch (cause: Throwable) {
                     report("observer:${definition.name}", cause)
                 }
@@ -230,28 +250,53 @@ internal class ServiceSupervisor(
     }
 
     private val stopped = CompletableDeferred<Unit>()
-    private var stoppingJobs = false
+    private var shutdownStart: TimeMark? = null
 
-    override suspend fun stop() {
-        if (stoppingJobs) return stopped.await()
-        stoppingJobs = true
+    // Reserve a share of the remaining group deadline for every unfinished owner.
+    private fun cleanupShare(cap: Long): Long {
+        val start = shutdownStart ?: return cap
+        val remaining = 30_000L - start.elapsedNow().inWholeMilliseconds
+        val owners = slots.count { !it.job.isCompleted }.coerceAtLeast(1)
+        return (remaining / owners).coerceIn(1L, cap)
+    }
+
+    private suspend fun drain(start: TimeMark) {
+        fun remaining() = 5_000L - start.elapsedNow().inWholeMilliseconds
+        val draining = slots.asReversed().mapNotNull { slot ->
+            (slot.instance as? DrainableService)?.let { slot to it }
+        }
+        for ((index, pair) in draining.withIndex()) {
+            val (slot, service) = pair
+            if (slot.instance !== service) continue
+            try {
+                val share = remaining() / (draining.size - index)
+                withTimeout(share.coerceAtLeast(1)) { service.beforeDrain() }
+            } catch (error: Throwable) {
+                report("drain:${slot.definition.name}", error)
+            }
+        }
+        for (slot in slots.asReversed()) {
+            val active = slot.current?.active ?: continue
+            if (active.value != 0 && withTimeoutOrNull(remaining()) { active.first { it == 0 } } == null) {
+                report("drain:${slot.definition.name}", IllegalStateException("Active message deadline exceeded"))
+            }
+        }
+    }
+
+    override suspend fun stop() = withContext(NonCancellable) {
+        if (shutdownStart != null) return@withContext stopped.await()
+        val start = clock.markNow()
+        shutdownStart = start
         withdraw()
         try {
-            for (slot in slots.asReversed()) {
-                val service = slot.instance as? DrainableService
-                if (service != null) {
-                    try {
-                        withTimeout(5_000) { service.beforeDrain() }
-                    } catch (error: Throwable) {
-                        report("drain:${slot.definition.name}", error)
-                    }
-                }
-                slot.job.cancelAndJoin()
-            }
+            drain(start)
+            for (slot in slots.asReversed()) slot.job.cancelAndJoin()
         } finally {
-            // Even if the registry's stop deadline elapses, do not orphan earlier services.
+            // Even the registry's outer timeout must not close shared resources under a live service.
             slots.forEach { it.job.cancel() }
+            slots.forEach { it.job.join() }
             stopped.complete(Unit)
         }
+        Unit
     }
 }

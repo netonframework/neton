@@ -2,7 +2,12 @@ package neton.core.messaging
 
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.time.TimeSource
+import neton.core.service.ServiceUnavailableException
 import kotlinx.coroutines.withContext
 import neton.core.service.ServiceContext
 
@@ -43,11 +48,21 @@ class MessageOverloadedException : IllegalStateException("Message pipeline at ca
 class MessagePipeline<C, M, R>(
     dispatcher: MessageDispatcher<C, M, R>,
     private val worker: CoroutineDispatcher,
-    maxInFlight: Int,
-    queueCapacity: Int = 0,
+    private val maxInFlight: Int,
+    private val queueCapacity: Int = 0,
     interceptors: List<MessageInterceptor<C, M, R>> = emptyList(),
     private val execution: MessageExecution = MessageExecution.WORKER,
+    private val policy: MessagePolicy<R>,
 ) : MessageDispatcher<C, M, R> {
+    constructor(
+        dispatcher: MessageDispatcher<C, M, R>,
+        worker: CoroutineDispatcher,
+        maxInFlight: Int,
+        queueCapacity: Int = 0,
+        interceptors: List<MessageInterceptor<C, M, R>> = emptyList(),
+        execution: MessageExecution = MessageExecution.WORKER,
+    ) : this(dispatcher, worker, maxInFlight, queueCapacity, interceptors, execution, MessagePolicy())
+
     init {
         require(maxInFlight > 0 && queueCapacity in 0..(Int.MAX_VALUE - maxInFlight))
     }
@@ -60,7 +75,44 @@ class MessagePipeline<C, M, R>(
         { context, message -> interceptor.intercept(context, message, next) }
     }
 
+    val inFlight: Int get() = maxInFlight - running.availablePermits
+
+    /** Concurrent sampling can straddle a hand-off between permits. */
+    val queued: Int get() = (maxInFlight + queueCapacity - admitted.availablePermits - inFlight)
+        .coerceIn(0, queueCapacity)
+
     override suspend fun dispatch(context: C, message: M): R {
+        val start = policy.observe?.let { TimeSource.Monotonic.markNow() }
+        var outcome = MessageOutcome.FAILED
+        try {
+            currentCoroutineContext().ensureActive()
+            val response = dispatchAdmitted(context, message)
+            outcome = MessageOutcome.SUCCESS
+            return response
+        } catch (cancel: CancellationException) {
+            outcome = MessageOutcome.CANCELLED
+            throw cancel
+        } catch (failure: Exception) {
+            outcome = when (failure) {
+                is MessageOverloadedException -> MessageOutcome.OVERLOADED
+                is ServiceUnavailableException -> MessageOutcome.UNAVAILABLE
+                is MessageTimeoutException -> when (failure.phase) {
+                    MessagePhase.QUEUE -> MessageOutcome.QUEUE_TIMEOUT
+                    MessagePhase.EXECUTION -> MessageOutcome.EXECUTION_TIMEOUT
+                }
+                else -> MessageOutcome.FAILED
+            }
+            currentCoroutineContext().ensureActive()
+            val map = policy.mapFailure ?: throw failure
+            return map(failure)
+        } finally {
+            if (start != null) {
+                runCatching { policy.observe?.invoke(MessageCompletion(outcome, start.elapsedNow())) }
+            }
+        }
+    }
+
+    private suspend fun dispatchAdmitted(context: C, message: M): R {
         val service = when (context) {
             is ServiceContext -> context
             is SessionContext<*> -> context.service
@@ -68,22 +120,48 @@ class MessagePipeline<C, M, R>(
         }
         service?.requireAccepting()
         if (!admitted.tryAcquire()) throw MessageOverloadedException()
+        var acquired = false
         try {
-            return running.withPermit {
-                // A dependency can disappear while queued. Do not start new work after withdrawal.
-                when (execution) {
-                    MessageExecution.DIRECT -> {
-                        service?.requireAccepting()
-                        chain(context, message)
-                    }
-                    MessageExecution.WORKER -> withContext(worker) {
-                        service?.requireAccepting()
-                        chain(context, message)
-                    }
-                }
+            val wait = policy.queueTimeout
+            if (running.tryAcquire()) {
+                acquired = true
+            } else if (wait == null) {
+                running.acquire()
+                acquired = true
+            } else {
+                // Record ownership inside the timeout scope: expiry can race its return.
+                withTimeoutOrNull(wait) {
+                    running.acquire()
+                    acquired = true
+                    true
+                } ?: throw MessageTimeoutException(MessagePhase.QUEUE)
             }
+            val limit = policy.executionTimeout
+            if (limit == null) return execute(service, context, message)
+            // Box a successful null. withTimeoutOrNull only absorbs its own timeout.
+            val result = withTimeoutOrNull(limit) {
+                Result.success(execute(service, context, message))
+            } ?: throw MessageTimeoutException(MessagePhase.EXECUTION)
+            return result.getOrThrow()
         } finally {
+            if (acquired) running.release()
             admitted.release()
+        }
+    }
+
+    private suspend fun execute(service: ServiceContext?, context: C, message: M): R =
+        when (execution) {
+            MessageExecution.DIRECT -> invokeChain(service, context, message)
+            MessageExecution.WORKER -> withContext(worker) { invokeChain(service, context, message) }
+        }
+
+    private suspend fun invokeChain(service: ServiceContext?, context: C, message: M): R {
+        currentCoroutineContext().ensureActive()
+        service?.enterMessage()
+        try {
+            return chain(context, message)
+        } finally {
+            service?.leaveMessage()
         }
     }
 }

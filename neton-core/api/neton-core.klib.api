@@ -439,6 +439,33 @@ final enum class neton.core.messaging/MessageExecution : kotlin/Enum<neton.core.
     final fun values(): kotlin/Array<neton.core.messaging/MessageExecution> // neton.core.messaging/MessageExecution.values|values#static(){}[0]
 }
 
+final enum class neton.core.messaging/MessageOutcome : kotlin/Enum<neton.core.messaging/MessageOutcome> { // neton.core.messaging/MessageOutcome|null[0]
+    enum entry CANCELLED // neton.core.messaging/MessageOutcome.CANCELLED|null[0]
+    enum entry EXECUTION_TIMEOUT // neton.core.messaging/MessageOutcome.EXECUTION_TIMEOUT|null[0]
+    enum entry FAILED // neton.core.messaging/MessageOutcome.FAILED|null[0]
+    enum entry OVERLOADED // neton.core.messaging/MessageOutcome.OVERLOADED|null[0]
+    enum entry QUEUE_TIMEOUT // neton.core.messaging/MessageOutcome.QUEUE_TIMEOUT|null[0]
+    enum entry SUCCESS // neton.core.messaging/MessageOutcome.SUCCESS|null[0]
+    enum entry UNAVAILABLE // neton.core.messaging/MessageOutcome.UNAVAILABLE|null[0]
+
+    final val entries // neton.core.messaging/MessageOutcome.entries|#static{}entries[0]
+        final fun <get-entries>(): kotlin.enums/EnumEntries<neton.core.messaging/MessageOutcome> // neton.core.messaging/MessageOutcome.entries.<get-entries>|<get-entries>#static(){}[0]
+
+    final fun valueOf(kotlin/String): neton.core.messaging/MessageOutcome // neton.core.messaging/MessageOutcome.valueOf|valueOf#static(kotlin.String){}[0]
+    final fun values(): kotlin/Array<neton.core.messaging/MessageOutcome> // neton.core.messaging/MessageOutcome.values|values#static(){}[0]
+}
+
+final enum class neton.core.messaging/MessagePhase : kotlin/Enum<neton.core.messaging/MessagePhase> { // neton.core.messaging/MessagePhase|null[0]
+    enum entry EXECUTION // neton.core.messaging/MessagePhase.EXECUTION|null[0]
+    enum entry QUEUE // neton.core.messaging/MessagePhase.QUEUE|null[0]
+
+    final val entries // neton.core.messaging/MessagePhase.entries|#static{}entries[0]
+        final fun <get-entries>(): kotlin.enums/EnumEntries<neton.core.messaging/MessagePhase> // neton.core.messaging/MessagePhase.entries.<get-entries>|<get-entries>#static(){}[0]
+
+    final fun valueOf(kotlin/String): neton.core.messaging/MessagePhase // neton.core.messaging/MessagePhase.valueOf|valueOf#static(kotlin.String){}[0]
+    final fun values(): kotlin/Array<neton.core.messaging/MessagePhase> // neton.core.messaging/MessagePhase.values|values#static(){}[0]
+}
+
 final enum class neton.core.module/MigrationDialect : kotlin/Enum<neton.core.module/MigrationDialect> { // neton.core.module/MigrationDialect|null[0]
     enum entry MYSQL // neton.core.module/MigrationDialect.MYSQL|null[0]
     enum entry POSTGRESQL // neton.core.module/MigrationDialect.POSTGRESQL|null[0]
@@ -469,6 +496,22 @@ final enum class neton.core.service/ServiceExit : kotlin/Enum<neton.core.service
 
     final fun valueOf(kotlin/String): neton.core.service/ServiceExit // neton.core.service/ServiceExit.valueOf|valueOf#static(kotlin.String){}[0]
     final fun values(): kotlin/Array<neton.core.service/ServiceExit> // neton.core.service/ServiceExit.values|values#static(){}[0]
+}
+
+final enum class neton.core.service/ServiceState : kotlin/Enum<neton.core.service/ServiceState> { // neton.core.service/ServiceState|null[0]
+    enum entry DEGRADED // neton.core.service/ServiceState.DEGRADED|null[0]
+    enum entry FAILED // neton.core.service/ServiceState.FAILED|null[0]
+    enum entry RESTARTING // neton.core.service/ServiceState.RESTARTING|null[0]
+    enum entry RUNNING // neton.core.service/ServiceState.RUNNING|null[0]
+    enum entry STARTING // neton.core.service/ServiceState.STARTING|null[0]
+    enum entry STOPPED // neton.core.service/ServiceState.STOPPED|null[0]
+    enum entry STOPPING // neton.core.service/ServiceState.STOPPING|null[0]
+
+    final val entries // neton.core.service/ServiceState.entries|#static{}entries[0]
+        final fun <get-entries>(): kotlin.enums/EnumEntries<neton.core.service/ServiceState> // neton.core.service/ServiceState.entries.<get-entries>|<get-entries>#static(){}[0]
+
+    final fun valueOf(kotlin/String): neton.core.service/ServiceState // neton.core.service/ServiceState.valueOf|valueOf#static(kotlin.String){}[0]
+    final fun values(): kotlin/Array<neton.core.service/ServiceState> // neton.core.service/ServiceState.values|values#static(){}[0]
 }
 
 abstract fun interface <#A: in kotlin/Any?, #B: in kotlin/Any?, #C: out kotlin/Any?> neton.core.messaging/MessageDispatcher { // neton.core.messaging/MessageDispatcher|null[0]
@@ -1036,8 +1079,27 @@ sealed interface neton.core.http.upgrade/UpgradeDecision { // neton.core.http.up
 
 final class <#A: kotlin/Any?, #B: kotlin/Any?, #C: kotlin/Any?> neton.core.messaging/MessagePipeline : neton.core.messaging/MessageDispatcher<#A, #B, #C> { // neton.core.messaging/MessagePipeline|null[0]
     constructor <init>(neton.core.messaging/MessageDispatcher<#A, #B, #C>, kotlinx.coroutines/CoroutineDispatcher, kotlin/Int, kotlin/Int = ..., kotlin.collections/List<neton.core.messaging/MessageInterceptor<#A, #B, #C>> = ..., neton.core.messaging/MessageExecution = ...) // neton.core.messaging/MessagePipeline.<init>|<init>(neton.core.messaging.MessageDispatcher<1:0,1:1,1:2>;kotlinx.coroutines.CoroutineDispatcher;kotlin.Int;kotlin.Int;kotlin.collections.List<neton.core.messaging.MessageInterceptor<1:0,1:1,1:2>>;neton.core.messaging.MessageExecution){}[0]
+    constructor <init>(neton.core.messaging/MessageDispatcher<#A, #B, #C>, kotlinx.coroutines/CoroutineDispatcher, kotlin/Int, kotlin/Int = ..., kotlin.collections/List<neton.core.messaging/MessageInterceptor<#A, #B, #C>> = ..., neton.core.messaging/MessageExecution = ..., neton.core.messaging/MessagePolicy<#C>) // neton.core.messaging/MessagePipeline.<init>|<init>(neton.core.messaging.MessageDispatcher<1:0,1:1,1:2>;kotlinx.coroutines.CoroutineDispatcher;kotlin.Int;kotlin.Int;kotlin.collections.List<neton.core.messaging.MessageInterceptor<1:0,1:1,1:2>>;neton.core.messaging.MessageExecution;neton.core.messaging.MessagePolicy<1:2>){}[0]
+
+    final val inFlight // neton.core.messaging/MessagePipeline.inFlight|{}inFlight[0]
+        final fun <get-inFlight>(): kotlin/Int // neton.core.messaging/MessagePipeline.inFlight.<get-inFlight>|<get-inFlight>(){}[0]
+    final val queued // neton.core.messaging/MessagePipeline.queued|{}queued[0]
+        final fun <get-queued>(): kotlin/Int // neton.core.messaging/MessagePipeline.queued.<get-queued>|<get-queued>(){}[0]
 
     final suspend fun dispatch(#A, #B): #C // neton.core.messaging/MessagePipeline.dispatch|dispatch(1:0;1:1){}[0]
+}
+
+final class <#A: kotlin/Any?> neton.core.messaging/MessagePolicy { // neton.core.messaging/MessagePolicy|null[0]
+    constructor <init>(kotlin.time/Duration? = ..., kotlin.time/Duration? = ..., kotlin/Function1<kotlin/Exception, #A>? = ..., kotlin/Function1<neton.core.messaging/MessageCompletion, kotlin/Unit>? = ...) // neton.core.messaging/MessagePolicy.<init>|<init>(kotlin.time.Duration?;kotlin.time.Duration?;kotlin.Function1<kotlin.Exception,1:0>?;kotlin.Function1<neton.core.messaging.MessageCompletion,kotlin.Unit>?){}[0]
+
+    final val executionTimeout // neton.core.messaging/MessagePolicy.executionTimeout|{}executionTimeout[0]
+        final fun <get-executionTimeout>(): kotlin.time/Duration? // neton.core.messaging/MessagePolicy.executionTimeout.<get-executionTimeout>|<get-executionTimeout>(){}[0]
+    final val mapFailure // neton.core.messaging/MessagePolicy.mapFailure|{}mapFailure[0]
+        final fun <get-mapFailure>(): kotlin/Function1<kotlin/Exception, #A>? // neton.core.messaging/MessagePolicy.mapFailure.<get-mapFailure>|<get-mapFailure>(){}[0]
+    final val observe // neton.core.messaging/MessagePolicy.observe|{}observe[0]
+        final fun <get-observe>(): kotlin/Function1<neton.core.messaging/MessageCompletion, kotlin/Unit>? // neton.core.messaging/MessagePolicy.observe.<get-observe>|<get-observe>(){}[0]
+    final val queueTimeout // neton.core.messaging/MessagePolicy.queueTimeout|{}queueTimeout[0]
+        final fun <get-queueTimeout>(): kotlin.time/Duration? // neton.core.messaging/MessagePolicy.queueTimeout.<get-queueTimeout>|<get-queueTimeout>(){}[0]
 }
 
 final class neton.core.component/CorsConfig { // neton.core.component/CorsConfig|null[0]
@@ -2304,8 +2366,31 @@ final class neton.core.interfaces/SecurityGroupConfig { // neton.core.interfaces
     final fun toString(): kotlin/String // neton.core.interfaces/SecurityGroupConfig.toString|toString(){}[0]
 }
 
+final class neton.core.messaging/MessageCompletion { // neton.core.messaging/MessageCompletion|null[0]
+    constructor <init>(neton.core.messaging/MessageOutcome, kotlin.time/Duration) // neton.core.messaging/MessageCompletion.<init>|<init>(neton.core.messaging.MessageOutcome;kotlin.time.Duration){}[0]
+
+    final val elapsed // neton.core.messaging/MessageCompletion.elapsed|{}elapsed[0]
+        final fun <get-elapsed>(): kotlin.time/Duration // neton.core.messaging/MessageCompletion.elapsed.<get-elapsed>|<get-elapsed>(){}[0]
+    final val outcome // neton.core.messaging/MessageCompletion.outcome|{}outcome[0]
+        final fun <get-outcome>(): neton.core.messaging/MessageOutcome // neton.core.messaging/MessageCompletion.outcome.<get-outcome>|<get-outcome>(){}[0]
+
+    final fun component1(): neton.core.messaging/MessageOutcome // neton.core.messaging/MessageCompletion.component1|component1(){}[0]
+    final fun component2(): kotlin.time/Duration // neton.core.messaging/MessageCompletion.component2|component2(){}[0]
+    final fun copy(neton.core.messaging/MessageOutcome = ..., kotlin.time/Duration = ...): neton.core.messaging/MessageCompletion // neton.core.messaging/MessageCompletion.copy|copy(neton.core.messaging.MessageOutcome;kotlin.time.Duration){}[0]
+    final fun equals(kotlin/Any?): kotlin/Boolean // neton.core.messaging/MessageCompletion.equals|equals(kotlin.Any?){}[0]
+    final fun hashCode(): kotlin/Int // neton.core.messaging/MessageCompletion.hashCode|hashCode(){}[0]
+    final fun toString(): kotlin/String // neton.core.messaging/MessageCompletion.toString|toString(){}[0]
+}
+
 final class neton.core.messaging/MessageOverloadedException : kotlin/IllegalStateException { // neton.core.messaging/MessageOverloadedException|null[0]
     constructor <init>() // neton.core.messaging/MessageOverloadedException.<init>|<init>(){}[0]
+}
+
+final class neton.core.messaging/MessageTimeoutException : kotlin/IllegalStateException { // neton.core.messaging/MessageTimeoutException|null[0]
+    constructor <init>(neton.core.messaging/MessagePhase) // neton.core.messaging/MessageTimeoutException.<init>|<init>(neton.core.messaging.MessagePhase){}[0]
+
+    final val phase // neton.core.messaging/MessageTimeoutException.phase|{}phase[0]
+        final fun <get-phase>(): neton.core.messaging/MessagePhase // neton.core.messaging/MessageTimeoutException.phase.<get-phase>|<get-phase>(){}[0]
 }
 
 final class neton.core.mock/MockAdminGuard : neton.core.interfaces/Guard { // neton.core.mock/MockAdminGuard|null[0]
@@ -2481,9 +2566,12 @@ final class neton.core.security/SecurityContext : neton.core.security/Authentica
 
 final class neton.core.service/NetonExecution { // neton.core.service/NetonExecution|null[0]
     constructor <init>(kotlinx.coroutines/CoroutineDispatcher = ..., kotlinx.coroutines/CoroutineDispatcher = ...) // neton.core.service/NetonExecution.<init>|<init>(kotlinx.coroutines.CoroutineDispatcher;kotlinx.coroutines.CoroutineDispatcher){}[0]
+    constructor <init>(kotlinx.coroutines/CoroutineDispatcher = ..., kotlinx.coroutines/CoroutineDispatcher = ..., kotlinx.coroutines/CoroutineDispatcher) // neton.core.service/NetonExecution.<init>|<init>(kotlinx.coroutines.CoroutineDispatcher;kotlinx.coroutines.CoroutineDispatcher;kotlinx.coroutines.CoroutineDispatcher){}[0]
 
     final val blocking // neton.core.service/NetonExecution.blocking|{}blocking[0]
         final fun <get-blocking>(): kotlinx.coroutines/CoroutineDispatcher // neton.core.service/NetonExecution.blocking.<get-blocking>|<get-blocking>(){}[0]
+    final val cpu // neton.core.service/NetonExecution.cpu|{}cpu[0]
+        final fun <get-cpu>(): kotlinx.coroutines/CoroutineDispatcher // neton.core.service/NetonExecution.cpu.<get-cpu>|<get-cpu>(){}[0]
     final val worker // neton.core.service/NetonExecution.worker|{}worker[0]
         final fun <get-worker>(): kotlinx.coroutines/CoroutineDispatcher // neton.core.service/NetonExecution.worker.<get-worker>|<get-worker>(){}[0]
 }
@@ -2514,8 +2602,32 @@ final class neton.core.service/ServiceReadiness { // neton.core.service/ServiceR
 }
 
 final class neton.core.service/ServiceRegistry { // neton.core.service/ServiceRegistry|null[0]
+    final val status // neton.core.service/ServiceRegistry.status|{}status[0]
+        final fun <get-status>(): kotlinx.coroutines.flow/StateFlow<kotlin.collections/Map<kotlin/String, neton.core.service/ServiceStatus>> // neton.core.service/ServiceRegistry.status.<get-status>|<get-status>(){}[0]
+
     final fun register(kotlin/String, kotlin.collections/List<kotlin/String> = ..., kotlin/Boolean = ..., kotlin/Boolean = ..., kotlin/Function1<neton.core.service/ServiceReadiness, neton.core.service/NetonService>) // neton.core.service/ServiceRegistry.register|register(kotlin.String;kotlin.collections.List<kotlin.String>;kotlin.Boolean;kotlin.Boolean;kotlin.Function1<neton.core.service.ServiceReadiness,neton.core.service.NetonService>){}[0]
     final fun registerWithContext(kotlin/String, kotlin.collections/List<kotlin/String> = ..., kotlin/Boolean = ..., kotlin/Boolean = ..., kotlin/Function2<neton.core.service/ServiceReadiness, neton.core.service/ServiceContext, neton.core.service/NetonService>) // neton.core.service/ServiceRegistry.registerWithContext|registerWithContext(kotlin.String;kotlin.collections.List<kotlin.String>;kotlin.Boolean;kotlin.Boolean;kotlin.Function2<neton.core.service.ServiceReadiness,neton.core.service.ServiceContext,neton.core.service.NetonService>){}[0]
+}
+
+final class neton.core.service/ServiceStatus { // neton.core.service/ServiceStatus|null[0]
+    constructor <init>(neton.core.service/ServiceState, kotlin/Int, kotlin/Boolean) // neton.core.service/ServiceStatus.<init>|<init>(neton.core.service.ServiceState;kotlin.Int;kotlin.Boolean){}[0]
+
+    final val accepting // neton.core.service/ServiceStatus.accepting|{}accepting[0]
+        final fun <get-accepting>(): kotlin/Boolean // neton.core.service/ServiceStatus.accepting.<get-accepting>|<get-accepting>(){}[0]
+    final val generation // neton.core.service/ServiceStatus.generation|{}generation[0]
+        final fun <get-generation>(): kotlin/Int // neton.core.service/ServiceStatus.generation.<get-generation>|<get-generation>(){}[0]
+    final val restarts // neton.core.service/ServiceStatus.restarts|{}restarts[0]
+        final fun <get-restarts>(): kotlin/Int // neton.core.service/ServiceStatus.restarts.<get-restarts>|<get-restarts>(){}[0]
+    final val state // neton.core.service/ServiceStatus.state|{}state[0]
+        final fun <get-state>(): neton.core.service/ServiceState // neton.core.service/ServiceStatus.state.<get-state>|<get-state>(){}[0]
+
+    final fun component1(): neton.core.service/ServiceState // neton.core.service/ServiceStatus.component1|component1(){}[0]
+    final fun component2(): kotlin/Int // neton.core.service/ServiceStatus.component2|component2(){}[0]
+    final fun component3(): kotlin/Boolean // neton.core.service/ServiceStatus.component3|component3(){}[0]
+    final fun copy(neton.core.service/ServiceState = ..., kotlin/Int = ..., kotlin/Boolean = ...): neton.core.service/ServiceStatus // neton.core.service/ServiceStatus.copy|copy(neton.core.service.ServiceState;kotlin.Int;kotlin.Boolean){}[0]
+    final fun equals(kotlin/Any?): kotlin/Boolean // neton.core.service/ServiceStatus.equals|equals(kotlin.Any?){}[0]
+    final fun hashCode(): kotlin/Int // neton.core.service/ServiceStatus.hashCode|hashCode(){}[0]
+    final fun toString(): kotlin/String // neton.core.service/ServiceStatus.toString|toString(){}[0]
 }
 
 final class neton.core.service/ServiceTerminated : neton.core.event/DomainEvent { // neton.core.service/ServiceTerminated|null[0]

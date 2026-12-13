@@ -39,18 +39,24 @@ object Authenticate : MessageInterceptor<DemoSession, String, String> {
 class DemoDispatcher(private val handler: StatusHandler) : MessageDispatcher<DemoSession, String, String> {
     override suspend fun dispatch(context: DemoSession, message: String): String =
         when {
-            message == "GET" || message.startsWith("SET ") -> handler.handle(context, message)
+            message == "GET" -> handler.read(context)
+            message.startsWith("SET ") -> handler.update(context, message.removePrefix("SET "))
             else -> "UNKNOWN"
         }
 }
 
+class EmptyStatus : IllegalArgumentException("A status is required")
+
 @Handler
-class StatusHandler(private val logic: StatusLogic) : MessageHandler<DemoSession, String, String> {
-    override suspend fun handle(context: DemoSession, message: String): String {
-        checkNotNull(context.user)
-        if (message == "GET") return logic.read()
-        val value = message.removePrefix("SET ")
-        if (value.isEmpty()) return "EMPTY"
+class StatusHandler(private val logic: StatusLogic) {
+    suspend fun read(session: DemoSession): String {
+        checkNotNull(session.user)
+        return logic.read()
+    }
+
+    suspend fun update(session: DemoSession, value: String): String {
+        checkNotNull(session.user)
+        if (value.isEmpty()) throw EmptyStatus()
         logic.update(value)
         return "OK"
     }

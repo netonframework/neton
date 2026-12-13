@@ -63,6 +63,8 @@ def exercise(process, tcp, web, redis, seconds):
         time.sleep(.01)
         client.sendall(hello[1:] + frame("SET neton") + frame("GET"))
         assert [receive(client) for _ in range(3)] == ["OK", "OK", "neton"]
+        client.sendall(frame("SET ") + frame("GET"))
+        assert [receive(client), receive(client)] == ["EMPTY", "neton"]
         assert status() == "neton"
         if redis:
             with socket.create_connection(redis, 3) as peer:

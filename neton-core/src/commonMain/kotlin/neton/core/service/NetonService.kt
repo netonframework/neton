@@ -3,6 +3,8 @@ package neton.core.service
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import neton.core.component.NetonContext
 import neton.core.event.DomainEvent
 
@@ -20,6 +22,7 @@ interface DrainableService : NetonService {
 
 /** Inject this into a service that can only report readiness from inside run, e.g. after bind. */
 class ServiceReadiness internal constructor() {
+    internal val active = MutableStateFlow(0)
     internal val admission = MutableStateFlow(false)
     internal val signal = CompletableDeferred<Unit>()
     fun ready() { signal.complete(Unit) }
@@ -45,8 +48,21 @@ internal data class Definition(
     val factory: (ServiceReadiness, Int, CoroutineScope) -> NetonService,
 )
 
+enum class ServiceState { STARTING, RUNNING, DEGRADED, RESTARTING, STOPPING, STOPPED, FAILED }
+
+data class ServiceStatus(val state: ServiceState, val generation: Int, val accepting: Boolean) {
+    val restarts: Int get() = (generation - 1).coerceAtLeast(0)
+}
+
 /** Per-application registry populated by generated module initializers before freeze. */
 class ServiceRegistry internal constructor(private val context: NetonContext) {
+    private val snapshots = MutableStateFlow<Map<String, ServiceStatus>>(emptyMap())
+    val status: StateFlow<Map<String, ServiceStatus>> = snapshots.asStateFlow()
+
+    internal fun record(name: String, status: ServiceStatus) {
+        if (snapshots.value[name] != status) snapshots.value = snapshots.value + (name to status)
+    }
+
     private val definitions = linkedMapOf<String, Definition>()
 
     fun register(
@@ -67,7 +83,7 @@ class ServiceRegistry internal constructor(private val context: NetonContext) {
         factory: (ServiceReadiness, ServiceContext) -> NetonService,
     ) {
         add(name, dependsOn, required, explicitReady) { ready, generation, scope ->
-            factory(ready, ServiceContext(context, name, generation, scope, ready.admission))
+            factory(ready, ServiceContext(context, name, generation, scope, ready))
         }
     }
 

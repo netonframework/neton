@@ -31,6 +31,14 @@ HTTP 响应的 `data` 应为 `online`。两个入口共享由 KSP 装配的 Stat
 - [Messages.kt](src/nativeApp/kotlin/Messages.kt) 中的共享 Handler 和 Dispatcher 使用构造注入。身份归每条连接独有的 DemoSession 管理。禁止将会话保存在共享组件字段中。
 - 整个服务共享一个 MessagePipeline。默认 16 个在途、16 个排队，超出时返回 BUSY。等待期间暂停该连接后续分发。调整上限只影响该管道。应用可在启动时绑定 NetonExecution 并传入 Dispatchers.Default.limitedParallelism(n) 限制执行并行度。阻塞操作须显式切换到 execution.blocking。
 
+## 消息策略和观察
+
+StatusHandler 使用普通的 `read` 和 `update` 方法，由 DemoDispatcher 显式调用。发送空值 `SET ` 会抛出 EmptyStatus，策略将其映射为 EMPTY，原连接可以继续 GET。示例限制排队 1 秒、执行 5 秒，超时返回 TIMEOUT。未指定策略时不设期限，错误交给调用方。超时不保证数据库写入已撤销。
+
+可在 MessagePolicy 中通过 `observe` 收集 `outcome` 和 `elapsed`。同步回调应快速返回。读取管道的 `inFlight` 和 `queued` 获取当前近似值。服务状态通过 `ServiceRegistry.status` 的 StateFlow 读取，包含代次、重启次数和准入状态。
+
+应用可绑定 `NetonExecution(cpu = Dispatchers.Default.limitedParallelism(2))`，再对 CPU 密集代码显式使用 `withContext(context.execution.cpu)`。默认 cpu 复用 worker，阻塞调用仍使用 blocking。自建线程池的提供方负责在服务结束后回收。
+
 ## 回环验证
 
 ```sh

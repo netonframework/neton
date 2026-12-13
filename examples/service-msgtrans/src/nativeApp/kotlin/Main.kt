@@ -18,10 +18,16 @@ class EchoLogic {
     fun echo(bytes: ByteArray): ByteArray = bytes
 }
 
-@Dispatcher
-class EchoDispatcher(private val logic: EchoLogic) : MessageDispatcher<ServiceContext, ByteArray, ByteArray> {
-    override suspend fun dispatch(context: ServiceContext, message: ByteArray): ByteArray =
+@Handler
+class EchoHandler(private val logic: EchoLogic) : MessageHandler<ServiceContext, ByteArray, ByteArray> {
+    override suspend fun handle(context: ServiceContext, message: ByteArray): ByteArray =
         logic.echo(message)
+}
+
+@Dispatcher
+class EchoDispatcher(private val handler: EchoHandler) : MessageDispatcher<ServiceContext, ByteArray, ByteArray> {
+    override suspend fun dispatch(context: ServiceContext, message: ByteArray): ByteArray =
+        handler.handle(context, message)
 }
 
 @Service("rpc")
