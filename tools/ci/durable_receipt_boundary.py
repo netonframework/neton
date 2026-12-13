@@ -100,6 +100,32 @@ def run(binary):
             expect(sql("SELECT count(*) FROM receipt_outbox;"), "0")
 
         wire = credit("nested")
+        sql("""
+            CREATE SEQUENCE child_effect;
+            CREATE SEQUENCE child_outbox;
+            CREATE SEQUENCE child_flush;
+            CREATE FUNCTION child_witness() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN PERFORM nextval(TG_ARGV[0]::regclass); RETURN NULL; END $$;
+            CREATE TRIGGER child_effect AFTER UPDATE ON ledger
+                FOR EACH ROW EXECUTE FUNCTION child_witness('child_effect');
+            CREATE TRIGGER child_outbox AFTER INSERT ON receipt_outbox
+                FOR EACH ROW EXECUTE FUNCTION child_witness('child_outbox');
+            CREATE CONSTRAINT TRIGGER child_flush AFTER INSERT ON nd_dc03_inbox
+                DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION child_witness('child_flush');
+        """)
+        for phase, seen in (("guard", "1|f|f|f"), ("effect", "1|t|f|f"), ("owner", "2|t|t|f")):
+            expect(call("/unfinished-" + phase, wire), (409, b"UNFINISHED_CHILD"))
+            expect(sql("""SELECT e.last_value,e.is_called,o.is_called,f.is_called
+                          FROM child_effect e,child_outbox o,child_flush f;"""), seen)
+            expect(call("/lookup", wire), (404, b"UNKNOWN"))
+            untouched()
+        sql("""
+            DROP TRIGGER child_effect ON ledger;
+            DROP TRIGGER child_outbox ON receipt_outbox;
+            DROP TRIGGER child_flush ON nd_dc03_inbox;
+            DROP FUNCTION child_witness();
+        """)
+        print("DC-54 Inbox PASS: unfinished guard, effect and owner abort before deferred flush")
         expect(call("/caught-effect", wire), (409, b"ROLLED_BACK"))
         expect(call("/lookup", wire), (404, b"UNKNOWN"))
         untouched()

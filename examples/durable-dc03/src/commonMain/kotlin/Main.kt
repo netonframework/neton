@@ -312,6 +312,11 @@ fun main(args: Array<String>) {
                 lookupUrl = resultProofUrl,
                 propagateDeliveryTrace = traceResult)), attemptLogger)
     }
+    val childProbe = getEnv("DC03_SAGA_INBOX_CHILD")
+    suspend fun DbContext.probeChild(phase: String) {
+        if (childProbe == phase && fetchAll("SELECT nextval('child_seen') FROM fixture_child").isNotEmpty())
+            leavePendingBridgeChild()
+    }
     val async = if (role == "receiver" && getEnv("DC03_ASYNC_INBOX") == "1") {
         val sink = if (resultQueue != null) {
             val operation = env("ASYNC_RESULT_OPERATION")
@@ -331,6 +336,7 @@ fun main(args: Array<String>) {
             check(transaction.execute("""
                 INSERT INTO fixture_result_intent(receipt_id,receipt) VALUES (CAST(:id AS uuid),CAST(:receipt AS jsonb))
             """.trimIndent(), mapOf("id" to receipt.receiptId, "receipt" to Json.encodeToString(receipt))) == 1L)
+            transaction.probeChild("sink")
         } else null
         AsyncInbox(db, InboxScope(asyncNamespace, "local", "orders", env("TARGET")), sink)
             .let { if (traceResult) it.withEffectTracing() else it }
@@ -399,6 +405,7 @@ fun main(args: Array<String>) {
                         val amount = payload.removePrefix(CREDIT_PREFIX).toInt()
                         check(amount in 1..1000)
                         applyCredit(amount)
+                        probeChild("effect")
                         if (effectWritten != null) {
                             effectWritten.complete(Unit)
                             try {
@@ -971,7 +978,8 @@ fun main(args: Array<String>) {
                     }
                 }
                 if (role == "receiver" && async == null) for (operation in listOf("receive", "lookup", "nested",
-                    "nested-ack", "nested-expiry", "caught-effect", "caught-receipt", "no-transaction", "unprepared", "foreign-transaction", "different-session")) post("/$operation") { ctx ->
+                    "nested-ack", "nested-expiry", "caught-effect", "caught-receipt", "unfinished-effect", "unfinished-owner", "unfinished-guard",
+                    "no-transaction", "unprepared", "foreign-transaction", "different-session")) post("/$operation") { ctx ->
                     if (ctx.request.headers["Authorization"] != auth) {
                         ctx.response.status = HttpStatus.UNAUTHORIZED
                         ctx.response.text("unauthorized")
@@ -982,6 +990,33 @@ fun main(args: Array<String>) {
                         val scope = with(msg.identity) { InboxScope(namespace, tenant, source, target) }
                         val receipt = when (operation) {
                             "lookup" -> delivery.lookup(msg.identity, msg.expiresAt)
+                            "unfinished-guard" -> try {
+                                delivery.receiveGuarded(msg.identity, msg.expiresAt, { leavePendingBridgeChild() }) {
+                                    applyCredit(msg, receiptTenant)
+                                }
+                            } catch (failure: IllegalStateException) {
+                                if (failure.message != "Durable transaction has unfinished child jobs") throw failure
+                                ctx.response.status = HttpStatus.CONFLICT
+                                return@post ctx.response.text("UNFINISHED_CHILD")
+                            }
+                            "unfinished-effect", "unfinished-owner" -> {
+                                try {
+                                    db.transaction(delivery, scope) {
+                                        delivery.applyInTransaction(msg.identity, msg.expiresAt) {
+                                            applyCredit(msg, receiptTenant)
+                                            if (operation == "unfinished-effect") leavePendingBridgeChild()
+                                        }
+                                        execute("INSERT INTO receipt_outbox(message_id) VALUES (:id)",
+                                            mapOf("id" to msg.identity.messageId))
+                                        if (operation == "unfinished-owner") leavePendingBridgeChild()
+                                    }
+                                } catch (failure: IllegalStateException) {
+                                    if (failure.message != "Durable transaction has unfinished child jobs") throw failure
+                                    ctx.response.status = HttpStatus.CONFLICT
+                                    return@post ctx.response.text("UNFINISHED_CHILD")
+                                }
+                                error("Unexpected commit")
+                            }
                             "caught-effect", "caught-receipt" -> {
                                 db.transaction(delivery, scope) {
                                     try {

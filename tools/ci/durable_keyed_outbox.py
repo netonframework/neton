@@ -119,6 +119,60 @@ def verify_persisted_event(binary):
         print("DC-18/DC-54 EVENT PASS: AFTER drift rolls back business, key and slot; original keys replay once")
 
 
+def unfinished_child(binary):
+    with ExitStack() as stack:
+        uri, sql = stack.enter_context(database("outbox"))
+        auth = secrets.token_hex(32)
+        _, port = start(stack, binary, "outbox", uri, auth)
+        sql((ROOT / "neton-durable/sql/postgresql/V079__outbox_submission_slots.sql").read_text())
+        # Sequence calls survive rollback, including any premature deferred flush.
+        sql("""
+            CREATE SEQUENCE business_seen;
+            CREATE SEQUENCE envelope_seen;
+            CREATE SEQUENCE deferred_seen;
+            CREATE FUNCTION witness_child() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN PERFORM nextval(TG_ARGV[0]::regclass); RETURN NULL; END $$;
+            CREATE TRIGGER witness_business AFTER INSERT ON outbox_fixture_business
+                FOR EACH ROW EXECUTE FUNCTION witness_child('business_seen');
+            CREATE TRIGGER witness_envelope AFTER INSERT ON nd_outbox
+                FOR EACH ROW EXECUTE FUNCTION witness_child('envelope_seen');
+            CREATE CONSTRAINT TRIGGER witness_deferred AFTER INSERT ON outbox_fixture_business
+                DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION witness_child('deferred_seen');
+        """)
+        wire = json.dumps(dict(key="unfinished-child", deadline=int(time.time()) + 600))
+
+        def call(op):
+            return request(port, "/outbox/" + op, wire, auth)
+
+        def counts():
+            return sql("""
+                SELECT (SELECT count(*) FROM outbox_fixture_business), (SELECT count(*) FROM nd_submission),
+                       (SELECT count(*) FROM nd_outbox), (SELECT count(operation_id) FROM nd_submission_slot);
+            """)
+
+        witnesses = """
+            SELECT b.last_value,b.is_called,e.last_value,e.is_called,d.last_value,d.is_called
+            FROM business_seen b,envelope_seen e,deferred_seen d;
+        """
+        expect(call("unfinished-child"), (409, b"UNFINISHED_CHILD"))
+        expect(sql(witnesses), "1|t|1|t|1|f")
+        expect(counts(), "0|0|0|0")
+        expect(call("find"), (200, b"NOT_FOUND"))
+
+        receipt = call("join")
+        expect(receipt[0], 200)
+        expect(call("find"), receipt)
+        expect(call("submit"), receipt)
+        expect(counts(), "1|1|1|1")
+        expect(sql(witnesses), "2|t|2|t|1|t")
+        expect(sql("""
+            SELECT s.operation_id FROM nd_submission s JOIN nd_outbox USING (operation_id)
+            JOIN nd_submission_slot USING (operation_id) JOIN outbox_fixture_business b
+            ON b.submission_key=s.submission_key WHERE s.submission_key='unfinished-child';
+        """).encode(), receipt[1])
+        print("DC-54 Outbox PASS: unfinished child aborts before deferred flush; original key commits once")
+
+
 def mixed_deadlines(binary):
     with ExitStack() as stack:
         uri, sql = stack.enter_context(database("outbox"))
@@ -412,5 +466,6 @@ if __name__ == "__main__":
     parser.add_argument("binary", type=Path)
     binary = str(parser.parse_args().binary.resolve())
     verify_persisted_event(binary)
+    unfinished_child(binary)
     mixed_deadlines(binary)
     run(binary)

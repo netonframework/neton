@@ -761,7 +761,7 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
                 "legacy-store", "legacy-store-other", "legacy-store-caught", "legacy-store-rollback",
                 "legacy-bus", "legacy-bus-caught", "legacy-bus-reverse", "legacy-bus-duplicate")
             for (op in legacyRoutes + listOf("plain", "batch", "batch-join", "submit", "submit-other", "find", "find-other", "find-tenant", "find-next",
-                "join", "late-id", "rollback", "caught-join", "caught-admission", "misuse")) post("/outbox/$op") { ctx ->
+                "join", "late-id", "rollback", "unfinished-child", "caught-join", "caught-admission", "misuse")) post("/outbox/$op") { ctx ->
                 if (ctx.request.headers["Authorization"] != auth) {
                     ctx.response.status = HttpStatus.UNAUTHORIZED
                     ctx.response.text("unauthorized")
@@ -911,7 +911,7 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
                             }
                             "UNEXPECTED_COMMIT"
                         }
-                        "join", "late-id", "rollback" -> db.transaction(outbox) {
+                        "join", "late-id", "rollback", "unfinished-child" -> db.transaction(outbox) {
                             execute("INSERT INTO outbox_fixture_business(submission_key) VALUES (:key)",
                                 mapOf("key" to input.key))
                             val enlisted = transaction(outbox) { transaction { outbox.enqueue(input.submission()) } }
@@ -919,6 +919,7 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
                                 UPDATE nd_outbox SET message_id=gen_random_uuid() WHERE operation_id=CAST(:id AS uuid)
                             """.trimIndent(), mapOf("id" to enlisted.operationId)) == 1L)
                             if (op == "rollback") throw FixtureOutboxRollback()
+                            if (op == "unfinished-child") leavePendingBridgeChild()
                             enlisted.operationId
                         }
                         else -> {
@@ -969,6 +970,10 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
                 } catch (_: OutboxWriterUnavailable) {
                     ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
                     ctx.response.text("UNKNOWN")
+                } catch (failure: IllegalStateException) {
+                    if (op != "unfinished-child" || failure.message != "Durable transaction has unfinished child jobs") throw failure
+                    ctx.response.status = HttpStatus.CONFLICT
+                    ctx.response.text("UNFINISHED_CHILD")
                 } catch (_: IllegalArgumentException) {
                     ctx.response.status = HttpStatus.BAD_REQUEST
                     ctx.response.text("INVALID")

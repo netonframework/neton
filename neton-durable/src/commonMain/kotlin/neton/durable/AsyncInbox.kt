@@ -64,7 +64,7 @@ class AsyncInbox private constructor(private val db: DbContext, private val scop
         val correlation = durableCorrelation(trace, trace?.let { Uuid.random().toHexString().take(16) },
             trace?.let { row.string("receiver_parent_span_id") })
         return localInboxEffect(scope, correlation, budgetMillis) {
-            effect(id, payload)
+            effect(id, payload).also { requireInboxOwnerExit() }
         } ?: throw DecisionClaimExpired()
     }
     private val reservedSink = terminalSink as? PostgresResultOutbox.ReservedTerminalSink

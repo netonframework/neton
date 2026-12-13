@@ -8,6 +8,7 @@ import neton.database.api.DbContext
 import neton.database.api.DbTransactionBridgeApi
 import neton.database.api.Row
 import neton.database.api.markTransactionRollbackOnly
+import neton.database.api.requireDurableOwnerExit
 import neton.database.api.requireTransactionCommittable
 import neton.database.api.transactionIdentity
 import kotlin.coroutines.AbstractCoroutineContextElement
@@ -273,7 +274,7 @@ internal class DurableTransactionBridge(private val db: DbContext, private val w
                 val value = withContext(proof) {
                     proof.owner = checkNotNull(currentCoroutineContext()[Job])
                     try {
-                        block(db)
+                        block(db).also { if (write) db.requireDurableOwnerExit() }
                     } finally {
                         proof.owner = null
                     }

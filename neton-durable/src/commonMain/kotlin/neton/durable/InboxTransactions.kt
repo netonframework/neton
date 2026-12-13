@@ -7,6 +7,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import neton.database.api.DbContext
 import neton.database.api.DbTransactionBridgeApi
+import neton.database.api.requireDurableOwnerExit
 import neton.database.api.transactionIdentity
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
@@ -212,7 +213,7 @@ internal suspend fun DbContext.publishInboxTerminal(scope: InboxScope, receipt: 
     boundary.terminal = receipt
     try {
         sink.enqueue(this, receipt)
-        currentCoroutineContext().ensureActive()
+        requireInboxOwnerExit()
     } finally {
         boundary.terminal = null
     }
@@ -252,6 +253,9 @@ private suspend fun DbContext.inboxOwner(scope: InboxScope, profile: InboxProfil
     return boundary
 }
 
+@OptIn(DbTransactionBridgeApi::class)
+internal suspend fun DbContext.requireInboxOwnerExit() = requireDurableOwnerExit()
+
 /** Rebind the checked effect to the trace/timeout Job, never the terminal sink. */
 internal suspend fun DbContext.localInboxEffect(scope: InboxScope, correlation: CoroutineContext?,
     budgetMillis: Long?, block: suspend DbContext.() -> String): String? {
@@ -280,7 +284,7 @@ private suspend fun <R> DbContext.inInboxTransaction(identity: Any, scope: Inbox
         try {
             val result = block()
             check(boundary.verifyResult == null) { "Inbox RESULT verification was skipped" }
-            currentCoroutineContext().ensureActive()
+            requireInboxOwnerExit()
             result
         } finally {
             boundary.verifyResult = null

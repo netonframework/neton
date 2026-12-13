@@ -523,6 +523,59 @@ def witness_sink(sql):
     """)
 
 
+def unfinished_child(binary, phase):
+    with ExitStack() as stack:
+        uri, sql = stack.enter_context(database("receiver"))
+        token = secrets.token_hex(32)
+        sql("""
+            CREATE TABLE receipt_gate(id integer PRIMARY KEY);
+            INSERT INTO receipt_gate VALUES (1);
+            CREATE TABLE fixture_result_intent(receipt_id uuid PRIMARY KEY,receipt jsonb NOT NULL);
+            CREATE TABLE fixture_child(active boolean);
+            INSERT INTO fixture_child VALUES (true);
+            CREATE SEQUENCE child_seen;
+            CREATE SEQUENCE child_flush;
+            CREATE FUNCTION witness_child_flush() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN PERFORM nextval('child_flush'); RETURN NULL; END $$;
+            CREATE CONSTRAINT TRIGGER child_flush AFTER UPDATE ON ledger DEFERRABLE INITIALLY DEFERRED
+                FOR EACH ROW EXECUTE FUNCTION witness_child_flush();
+        """)
+        witness_sink(sql)
+        worker, port = start(stack, binary, "receiver", uri, token, async_inbox=True,
+                             async_terminal_intent=True, control={"INBOX_CHILD": phase})
+        identity = dict(protocolVersion=1, namespace="dc03", tenant="local", source="orders", target="ledger",
+                        messageId="child", invocationId="child", requestDigest=hashlib.sha256(b"credit:v1:7").hexdigest())
+        expiry = int(sql("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint+120;"))
+        wire = json.dumps(dict(identity=identity, amount=7, expiresAt=expiry))
+        status, receipt = request(port, "/async/accept", wire, token)
+        expect(status, 202)
+        # Two entries prove the first attempt exited and the same worker retried the original row.
+        end = time.monotonic() + 10
+        while sql("SELECT last_value>=2 FROM child_seen;") != "t":
+            assert time.monotonic() < end, f"unfinished {phase} trapped the worker"
+            time.sleep(.025)
+        expect(sql("SELECT is_called FROM sink_attempt;"), "t" if phase == "sink" else "f")
+        expect(sql("SELECT is_called FROM child_flush;"), "f")
+        expect(sql("SELECT balance,applies,(SELECT count(*) FROM fixture_result_intent) FROM ledger;"), "0|0|0")
+        expect(request(port, "/async/result", wire, token), (202, receipt))
+        sql("DELETE FROM fixture_child;")
+        end = time.monotonic() + 10
+        while True:
+            status, result = request(port, "/async/result", wire, token)
+            if status == 200:
+                break
+            expect((status, result), (202, receipt))
+            assert time.monotonic() < end, f"unfinished {phase} did not recover"
+            time.sleep(.025)
+        expect(worker.poll(), None)
+        expect(json.loads(result)["receiptId"], json.loads(receipt)["receiptId"])
+        expect(request(port, "/async/accept", wire, token), (200, result))
+        expect(sql("SELECT balance,applies,(SELECT count(*) FROM fixture_result_intent) FROM ledger;"), "7|1|1")
+        expect(sql("SELECT last_value,is_called FROM child_flush;"), "1|t")
+        expect(json.loads(sql("SELECT receipt FROM fixture_result_intent;")), json.loads(result))
+        print(f"DC-14/DC-54 unfinished {phase} PASS: RECEIVED retained; same worker commits original RESULT once")
+
+
 def interrupted_effect(binary, mode):
     with ExitStack() as stack:
         uri, sql = stack.enter_context(database("receiver"))
@@ -1121,6 +1174,8 @@ if __name__ == "__main__":
     binary = args.binary.resolve(strict=True)
     worker_recovers_in_place(binary)
     worker_fairness(binary)
+    for phase in ("effect", "sink"):
+        unfinished_child(binary, phase)
     grant_rollback(binary)
     for mode in ("row-lock", "shutdown", "drain"):
         interrupted_effect(binary, mode)
