@@ -126,6 +126,14 @@ internal object OutboxCopy {
             row.long("leased_count") != 0L) throw MigrationBatchConflict()
         if (db.fetchAll("""
             SELECT 1 FROM (${outboxGroups("member.fanout_invocation_id IS NOT NULL")}) groups_checked WHERE NOT intact
+            UNION ALL
+            SELECT 1 FROM nd_outbox o JOIN nd_submission s USING(namespace,tenant,caller_scope,operation_id)
+            WHERE o.fanout_invocation_id IS NULL AND NOT s.details_compacted
+              -- A shortened retention window changes the digest. Preserve dead letters as history
+              -- only when neither replay nor reconciliation is possible. Neither deadline is renewed.
+              AND NOT (o.delivery_state='QUARANTINED' AND o.lease_token IS NULL AND o.lease_until IS NULL
+                  AND greatest(o.accept_until,o.execute_until,s.retention_until)<=extract(epoch FROM statement_timestamp()))
+              AND ${singleEventMatches("o", "s")} IS NOT TRUE
             LIMIT 1
         """.trimIndent()).isNotEmpty()) throw MigrationBatchConflict()
         if (plans > 0 && db.fetchAll("""

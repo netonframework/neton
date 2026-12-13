@@ -1153,7 +1153,25 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                         (SELECT count(*) FROM fixture_start_effect);
                 """)
 
+            # Opening the bridge alone can create the first scope binding.
+            coordinator("""
+                CREATE SEQUENCE empty_bridge_seen;
+                CREATE FUNCTION detach_empty_bridge() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    UPDATE ns_serial_saga_scope_capacity SET pool=NULL WHERE pool='serial-fixture';
+                    IF FOUND THEN PERFORM nextval('empty_bridge_seen'); END IF;
+                    RETURN NULL;
+                END $$;
+                CREATE CONSTRAINT TRIGGER detach_empty_bridge AFTER INSERT ON ns_serial_saga_scope_capacity
+                    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION detach_empty_bridge();
+            """)
+            expect(call("enqueue-invalid", start_wire), (409, b"FENCED"))
+            expect(coordinator("SELECT last_value,is_called FROM empty_bridge_seen;"), "1|t")
+            expect(coordinator("SELECT count(*) FROM ns_serial_saga_scope_capacity;"), "0")
+            expect(counts(), "0|0|0|0|0")
+            coordinator("DROP TRIGGER detach_empty_bridge ON ns_serial_saga_scope_capacity; DROP FUNCTION detach_empty_bridge();")
             expect(call("enqueue-invalid", start_wire), (200, b"REJECTED"))
+            expect(coordinator("SELECT pool FROM ns_serial_saga_scope_capacity;"), "serial-fixture")
             parent = f"00-{trace_id}-{'b' * 16}-01"
             for damage in (
                 "UPDATE ns_serial_saga SET trace_id=repeat('d',32)",
@@ -1213,6 +1231,35 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             for action in ("enqueue-rollback", "enqueue-caught"):
                 expect(call(action, start_wire), (409, b"CONFLICT"))
                 expect(counts(), "0|0|0|0|0")
+            # Sequence increments survive rollback. Both business inserts must run,
+            # but a caught JOIN conflict must never flush their deferred trigger.
+            coordinator("""
+                CREATE SEQUENCE caught_effect_seen;
+                CREATE SEQUENCE doomed_flush_seen;
+                CREATE FUNCTION observe_caught_join() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    IF TG_WHEN='AFTER' THEN
+                        PERFORM nextval('doomed_flush_seen');
+                        RAISE EXCEPTION 'deferred work masked the JOIN conflict';
+                    END IF;
+                    PERFORM nextval('caught_effect_seen');
+                    RETURN NEW;
+                END $$;
+                CREATE TRIGGER caught_effect BEFORE INSERT ON fixture_start_effect
+                    FOR EACH ROW EXECUTE FUNCTION observe_caught_join();
+                CREATE CONSTRAINT TRIGGER doomed_flush AFTER INSERT ON fixture_start_effect
+                    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION observe_caught_join();
+            """)
+            expect(call("enqueue-caught", start_wire), (409, b"CONFLICT"))
+            expect(coordinator("SELECT last_value,is_called FROM caught_effect_seen;"), "2|t")
+            expect(coordinator("SELECT is_called FROM doomed_flush_seen;"), "f")
+            expect(counts(), "0|0|0|0|0")
+            expect(traffic, Counter())
+            coordinator("""
+                DROP TRIGGER caught_effect ON fixture_start_effect;
+                DROP TRIGGER doomed_flush ON fixture_start_effect;
+                DROP FUNCTION observe_caught_join();
+            """)
             # Cancel the database statement during the deferred flush, after all JOIN writes.
             coordinator("""
                 CREATE TABLE start_exit_gate(id integer PRIMARY KEY);
@@ -1318,6 +1365,17 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             legacy("CREATE TABLE fixture_start_effect(saga_id uuid PRIMARY KEY REFERENCES ns_saga_start(saga_id));")
             writer, at = boot(legacy_uri, versions="2", capacity_pool="disabled", registered=True)
             v2 = json.dumps(dict(key="original-v2", version=2, input="order-v2"))
+            with ThreadPoolExecutor(1) as pool:
+                with _hold_fixture_lock(legacy, """
+                    LOCK TABLE ns_serial_saga_scope_capacity IN ACCESS EXCLUSIVE MODE;
+                    SELECT pg_backend_pid();
+                """, "unpooled start admission") as blocked:
+                    pending = pool.submit(request, at, "/serial/enqueue", v2, token)
+                    blocked(1)
+                    expect(pending.result(timeout=6), (503, b"CAPACITY_BUSY"))
+            expect(legacy("""SELECT (SELECT count(*) FROM ns_serial_saga_scope_capacity),
+                                    (SELECT count(*) FROM ns_saga_start),
+                                    (SELECT count(*) FROM fixture_start_effect);"""), "0|0|0")
             binding = """SELECT replace(b.saga_id::text,'-','') FROM ns_saga_start b
                          JOIN fixture_start_effect USING(saga_id) JOIN ns_serial_saga_intent USING(saga_id)
                          WHERE b.start_key='original-v2' AND b.flow_version=2 AND operation='capture-v2';"""

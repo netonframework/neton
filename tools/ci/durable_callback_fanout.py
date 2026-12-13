@@ -381,8 +381,10 @@ def run(binary):
                     receiptId="00000000-0000-4000-8000-000000000123", state="SUCCEEDED", result="7"))
         late_wire = json.dumps(late)
         expect(request(unproven, observe, late_wire, auth), (503, b"UNKNOWN"))
-        expect(request(port, observe, json.dumps(dict(late, operationId=joined_op.decode())), auth),
-               (409, b"CONFLICT"))
+        wrong = json.dumps(dict(late, operationId=joined_op.decode()))
+        expect(read_across_activation_change(target_sql, lambda: request(port, observe, wrong, auth)),
+               (503, b"UNKNOWN"))
+        expect(request(port, observe, wrong, auth), (409, b"CONFLICT"))
         count = "SELECT count(*) FROM nd_remote_result WHERE operation_id=:'id';"
         reject_activation_drift(target_sql, "nd_remote_result", lambda: request(port, observe, late_wire, auth))
         expect(target_sql(count, id=callback_op.decode()), "0")

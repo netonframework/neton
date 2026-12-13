@@ -438,7 +438,8 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
         activation: MigrationActivationReceipt?): SenderResultReconciliation {
         val identity = receipt.identity
         require(boundedKey(identity.target))
-        val expected = when (val plan = status(operationId) { scope, id -> access.allowed(scope, id, identity) }) {
+        val verify: (suspend () -> MigrationActivationReceipt?)? = if (activation == null) null else ({ activation })
+        val expected = when (val plan = statusAt(operationId, { bound, id -> access.allowed(bound, id, identity) }, verify)) {
             is SenderResultPlanStatus.Found -> plan.targets.firstOrNull { it.target.identity.target == identity.target }
                 ?.target ?: return SenderResultReconciliation.CONFLICT
             SenderResultPlanStatus.Expired -> return SenderResultReconciliation.EXPIRED

@@ -921,6 +921,15 @@ def expired_delivery_window(binary):
         expect(target_sql("""SELECT o.payload,s.details_compacted,o.receipt_id,s.request_digest
                              FROM nd_submission s JOIN nd_outbox o USING(operation_id) WHERE s.operation_id=:'id';""", id=ids["7"]), redacted)
         expect(target_sql("SELECT count(*) FROM nd_submission WHERE details_compacted;"), "1")
+        historical = """SELECT o.operation_id,o.delivery_state,o.attempts,s.request_digest,
+                                o.accept_until,o.execute_until,s.retention_until
+                         FROM nd_outbox o JOIN nd_submission s USING(operation_id)
+                         WHERE delivery_state='QUARANTINED' AND lease_token IS NULL AND lease_until IS NULL
+                           AND greatest(accept_until,execute_until,retention_until)<=extract(epoch FROM statement_timestamp())
+                         ORDER BY o.operation_id;"""
+        original_history = sql(historical)
+        expect(len(original_history.splitlines()), 2)
+        expect(target_sql(historical), original_history)
         print("DC-12/DC-28/DC-35 Outbox retention PASS: failed background write retried once, crash-safe redaction, permanent expiry and migrated marker")
 
 

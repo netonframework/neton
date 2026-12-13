@@ -402,7 +402,8 @@ class SerialSagaMigration(private val db: DbContext, private val endpoint: Seria
     }
 
     private suspend fun boundary(expected: SerialSagaMigrationEndpoint) {
-        check(!db.inTransaction() && endpoint == expected) { "Wrong Serial Saga migration boundary or endpoint" }
+        db.requireStandaloneSaga()
+        check(endpoint == expected) { "Wrong Serial Saga migration endpoint" }
     }
 
     private suspend fun <T> readBoundary(expected: SerialSagaMigrationEndpoint, read: suspend DbContext.() -> T): T {

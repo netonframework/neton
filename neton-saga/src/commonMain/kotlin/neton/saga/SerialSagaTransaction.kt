@@ -23,6 +23,7 @@ private class StartScope(val runtime: SerialSagaRuntime) : AbstractCoroutineCont
     var owner: Job? = null
     var identity: Any? = null
     var writer: DbContext? = null
+    var rollbackCause: Throwable? = null
     val checks = mutableListOf<suspend DbContext.() -> Unit>()
 }
 
@@ -51,7 +52,6 @@ internal suspend fun <T> prepareSagaStart(runtime: SerialSagaRuntime, db: DbCont
     // Install before the capacity gate: changing Job afterwards would invalidate its ownership.
     return withContext(proof) {
         writer.transaction {
-            limitSerialSagaWaits(lockMillis = 3_000, statementMillis = 8_000)
             proof.identity = checkNotNull(db.transactionIdentity())
             proof.owner = checkNotNull(currentCoroutineContext()[Job])
             proof.writer = this
@@ -61,20 +61,21 @@ internal suspend fun <T> prepareSagaStart(runtime: SerialSagaRuntime, db: DbCont
                 currentCoroutineContext().ensureActive()
                 // Revoke JOIN rights before running any exit checks.
                 proof.owner = null
-                // Flush deferred application writes before checking every nested JOIN.
-                if (proof.checks.isNotEmpty()) {
-                    execute("SET CONSTRAINTS ALL IMMEDIATE")
+                // The DB runner checks rollback-only after this block. Never flush a failed JOIN.
+                proof.rollbackCause?.let { throw it }
+                // Admission itself can bind the scope even when no start was enqueued.
+                execute("SET CONSTRAINTS ALL IMMEDIATE")
+                currentCoroutineContext().ensureActive()
+                verifyWriter()
+                for (verify in proof.checks) {
                     currentCoroutineContext().ensureActive()
-                    verifyWriter()
-                    for (verify in proof.checks) {
-                        currentCoroutineContext().ensureActive()
-                        verify(this)
-                    }
+                    verify(this)
                 }
                 currentCoroutineContext().ensureActive()
                 result
             } finally {
                 proof.checks.clear()
+                proof.rollbackCause = null
                 proof.owner = null
                 proof.writer = null
                 proof.identity = null
@@ -90,9 +91,14 @@ internal suspend fun <T> enlistedSagaStart(runtime: SerialSagaRuntime, db: DbCon
     val proof = context[StartScope]
     check(proof != null && proof.runtime === runtime && proof.owner != null && proof.owner === context[Job] &&
         proof.identity === db.transactionIdentity()) { "Saga enqueue requires its owning prepared transaction" }
+    proof.rollbackCause?.let { throw it }
     return try {
-        block(checkNotNull(proof.writer)).also { context.ensureActive() }
+        block(checkNotNull(proof.writer)).also {
+            context.ensureActive()
+            proof.rollbackCause?.let { throw it }
+        }
     } catch (failure: Throwable) {
+        if (proof.rollbackCause == null) proof.rollbackCause = failure
         db.markTransactionRollbackOnly(failure)
         throw failure
     }

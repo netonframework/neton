@@ -78,6 +78,29 @@ def verify_group_integrity(binary):
         expect(request(port, "/outbox/find", wire, token), (200, invocation.encode()))
         expect(status()["type"].rsplit(".", 1)[-1], "Found")
         print("DC-30 group integrity PASS: divergent lineage blocked both claims, independent EVENT delivered")
+        for target in ("ledger", "audit", ""):
+            sql("UPDATE nd_outbox SET fanout_invocation_id=NULL WHERE fanout_invocation_id=:'id' "
+                "AND (:'which'='' OR target_id=:'which');", id=invocation, which=target)
+            for member in json.loads(original[1])["members"]:
+                probe = json.dumps(dict(operationId=member["operationId"]))
+                code, raw = request(port, "/outbox/status", probe, token)
+                expect(code, 200)
+                expect(json.loads(raw)["type"].rsplit(".", 1)[-1], "Unknown")
+                expect(request(port, "/outbox/reconcile", probe, token), (200, b"UNKNOWN"))
+            expect(request(port, "/outbox/find", wire, token), (200, b"UNKNOWN"))
+            if target:
+                sql("UPDATE nd_outbox SET fanout_invocation_id=:'id' WHERE payload='7';", id=invocation)
+        # Both detached rows precede this healthy EVENT in the dispatch queue.
+        healthy = json.dumps(dict(key="after-detach", payload="4", deadline=deadline))
+        expect(request(port, "/outbox/submit", healthy, token)[0], 200)
+        worker, _ = start(stack, binary, "outbox", source, token, receiver, outbox_fanout=True)
+        wait_for(lambda: sql("SELECT delivery_state FROM nd_outbox WHERE payload='4';"), "HANDED_OFF")
+        stop(worker)
+        expect(sql("SELECT count(*) FROM nd_outbox WHERE payload='7' AND attempts=0 AND delivery_state='READY';"), "2")
+        expect(ledger("SELECT balance,applies FROM ledger;"), "7|2")
+        sql("UPDATE nd_outbox SET fanout_invocation_id=:'id' WHERE payload='7';", id=invocation)
+        expect(request(port, endpoint, wire, token), original)
+        print("DC-30 detached members PASS: no single-target dispatch, original invocation recovered")
 
 
 def verify_member_recovery(binary):
@@ -554,6 +577,10 @@ def verify_prepared_cutover(binary):
         expect(request(origin, "/outbox/freeze", "", token), (200, b"true"))
         snapshot = request(origin, "/outbox/manifest", "", token)
         expect(snapshot[0], 200)
+        src("UPDATE nd_outbox SET fanout_invocation_id=NULL;")
+        expect(request(origin, "/outbox/manifest", "", token), (409, b"CONFLICT"))
+        src("UPDATE nd_outbox SET fanout_invocation_id=:'id';", id=first["invocationId"])
+        expect(request(origin, "/outbox/manifest", "", token), snapshot)
         for change, repair in (
             ("delivery_trace_id=repeat('a',32),delivery_parent_span_id=repeat('b',16)",
              "delivery_trace_id=NULL,delivery_parent_span_id=NULL"),
@@ -618,6 +645,9 @@ def verify_prepared_cutover(binary):
                       ) SELECT operation_id FROM detached;""", id=anchor), anchor)
         expect(request(port, "/outbox/authority-find", lookup, token), (503, b"UNKNOWN"))
         expect(read_group(port)["type"].rsplit(".", 1)[-1], "Unknown")
+        for member in first["members"]:
+            path = "/outbox/authority-status/" + member["operationId"]
+            expect(request(port, path, "", token)[0], 503)
         tgt("UPDATE nd_outbox SET fanout_invocation_id=operation_id WHERE operation_id=:'id';", id=anchor)
         expect(request(port, "/outbox/authority-find", lookup, token), (200, anchor.encode()))
         expect(read_group(port), migrated)

@@ -69,7 +69,8 @@ internal class OutboxReader(private val db: DbContext, private val bridge: Durab
                 val row = fetchAll("""
                     SELECT (s.details_compacted OR s.retention_until<=extract(epoch FROM clock_timestamp())) AS expired,
                       o.message_id::text AS message_id,o.target_id,o.delivery_state,o.receipt_id,o.attempts,
-                      to_jsonb(o)->>'fanout_invocation_id' AS group_id
+                      to_jsonb(o)->>'fanout_invocation_id' AS group_id,
+                      (to_jsonb(o)->>'fanout_invocation_id' IS NOT NULL OR ${singleEventMatches("o", "s")}) AS bound
                     FROM nd_submission s LEFT JOIN nd_outbox o USING(namespace,tenant,caller_scope,operation_id)
                     WHERE s.namespace=:namespace AND s.tenant=:tenant AND s.caller_scope=:caller
                       AND s.operation_id=CAST(CAST(:id AS text) AS uuid)
@@ -78,7 +79,7 @@ internal class OutboxReader(private val db: DbContext, private val bridge: Durab
                     ?: return@read OutboxOperationStatus.NotFound(writer)
                 if (row.boolean("expired")) return@read OutboxOperationStatus.Expired
                 val messageId = row.stringOrNull("message_id") ?: return@read OutboxOperationStatus.Unknown
-                if (!intactMembership(operationId, row.stringOrNull("group_id")))
+                if (!row.boolean("bound") || !intactMembership(operationId, row.stringOrNull("group_id")))
                     return@read OutboxOperationStatus.Unknown
                 OutboxOperationStatus.Found(OutboxOperationView(operationId, messageId, row.string("target_id"),
                     OutboxDeliveryState.valueOf(row.string("delivery_state")), row.stringOrNull("receipt_id"),
@@ -142,7 +143,9 @@ internal class OutboxReader(private val db: DbContext, private val bridge: Durab
                 val bound = if (!profile.boolean("groups_enabled")) "TRUE" else """
                     CASE WHEN o.fanout_invocation_id IS NULL THEN NOT EXISTS (
                         SELECT FROM nd_outbox sibling WHERE sibling.fanout_invocation_id=s.operation_id
-                    ) ELSE ${outboxGroupIntact("o.fanout_invocation_id")} IS TRUE END
+                    ) AND (o.operation_id IS NULL OR s.details_compacted OR
+                        s.retention_until<=extract(epoch FROM statement_timestamp()) OR ${singleEventMatches("o", "s")})
+                    ELSE ${outboxGroupIntact("o.fanout_invocation_id")} IS TRUE END
                 """
                 val row = fetchAll("""
                     SELECT s.operation_id::text AS id, o.operation_id IS NOT NULL AS published,
@@ -295,7 +298,7 @@ internal class OutboxReader(private val db: DbContext, private val bridge: Durab
         FROM nd_outbox o JOIN nd_submission s USING(namespace,tenant,caller_scope,operation_id)
         WHERE o.namespace=:namespace AND o.tenant=:tenant AND o.caller_scope=:caller
           AND o.operation_id=CAST(CAST(:id AS text) AS uuid) AND NOT s.details_compacted
-          AND (o.fanout_invocation_id IS NULL OR ${outboxGroupIntact("o.fanout_invocation_id")})
+          AND ${outboxDeliveryIntact("o")}
           AND s.retention_until>extract(epoch FROM clock_timestamp())
     """.trimIndent(), outboxOperationKey(scope, operationId)).singleOrNull()
 

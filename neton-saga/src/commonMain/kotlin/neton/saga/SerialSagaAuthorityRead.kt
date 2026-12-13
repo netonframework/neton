@@ -182,7 +182,7 @@ class SerialSagaAuthorityRead(private val target: DbContext, private val plan: S
 
     private suspend fun <T> atTarget(denied: () -> T, unknown: T, authorize: suspend () -> Boolean,
         read: suspend DbContext.() -> T): T {
-        check(!target.inTransaction()) { "Authoritative Saga reads require their own transaction" }
+        target.requireStandaloneSaga()
         return withTimeoutOrNull(5_000) {
             if (!authorize()) return@withTimeoutOrNull denied()
             if (registered != plan.businessTables) return@withTimeoutOrNull unknown

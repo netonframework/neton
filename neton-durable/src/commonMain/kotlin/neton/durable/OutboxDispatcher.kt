@@ -142,7 +142,7 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
     """.trimIndent()
     private val claimFingerprint = fingerprint("o.attempts")
     private val nextFingerprint = fingerprint("o.attempts+1")
-    private val groupIntact = "(o.fanout_invocation_id IS NULL OR ${outboxGroupIntact("o.fanout_invocation_id")})"
+    private val groupIntact = outboxDeliveryIntact("o")
     // A drain may shorten a lease but cannot give an old worker more time to acknowledge.
     private val ownedClaim = """
         o.message_id=CAST(:message AS uuid) AND o.lease_token=CAST(:token AS uuid)

@@ -93,10 +93,11 @@ class OutboxRecovery(private val db: DbContext, private val scope: OutboxScope, 
     }
 
     private suspend fun DbContext.verifyReplay(command: OutboxRecoveryCommand, plan: ReplayPlan) {
+        val single = if (plan.eligible && plan.invocation == null) singleEventMatches("o", "s") else "TRUE"
         if (!intactMembership(command.operationId, plan.invocation) || fetchAll("""
             SELECT 1 FROM nd_outbox o JOIN nd_submission s USING(operation_id)
             WHERE $operation AND encode(sha256(convert_to(jsonb_build_array(s,o)::text,'UTF8')),'hex')=:expected
-              AND (NOT :eligible OR LEAST(o.accept_until,s.retention_until)>extract(epoch FROM clock_timestamp()))
+              AND $single AND (NOT :eligible OR LEAST(o.accept_until,s.retention_until)>extract(epoch FROM clock_timestamp()))
         """.trimIndent(), outboxOperationKey(scope, command.operationId) +
             mapOf("expected" to plan.expected, "eligible" to plan.eligible)).size != 1) throw CommandEvidenceUnavailable()
     }

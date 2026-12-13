@@ -1,9 +1,12 @@
 package neton.saga
 
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonPrimitive
+import neton.database.adapter.sqlx.isPostgresLockUnavailable
 import neton.database.api.DbContext
 import neton.durable.CommandEvidenceUnavailable
 import neton.durable.CommandReceipt
@@ -235,6 +238,7 @@ internal class SerialSagaWriterDb(
     private val runtime: SerialSagaCapacityDb? = db as? SerialSagaCapacityDb,
     private val verifyBeforeCommit: (suspend DbContext.(CommandReceipt?) -> Unit)? = null,
 ) : DbContext by db {
+    @OptIn(neton.core.annotations.InternalNetonApi::class)
     override suspend fun <R> transaction(block: suspend DbContext.() -> R): R = db.transaction {
         if (receiptRead) {
             check(commandScope == null)
@@ -243,15 +247,24 @@ internal class SerialSagaWriterDb(
         } else if (commandScope != null) {
             // DurableCommands enters its transaction body only after this writer fence.
             limitSerialSagaWaits(5000, 8000)
+        } else {
+            // An unpooled start has no capacity gate to bound the first authority lock.
+            limitSerialSagaWaits(lockMillis = 3_000, statementMillis = 8_000)
         }
         val installed = try {
-            serialSagaScopeLock(scope, exclusive = false, tryShared = receiptRead)
+            val present = serialSagaScopeLock(scope, exclusive = false, tryShared = receiptRead)
+            if (!serialSagaWriterAuthorizedUnderLock(scope, epoch, present, runtime = runtime,
+                    bind = commandScope == null && !receiptRead))
+                throw SerialSagaWriterFenced()
+            present
         } catch (_: SerialSagaMaintenanceBusy) {
             throw SerialSagaWriterFenced()
+        } catch (failure: Exception) {
+            currentCoroutineContext().ensureActive()
+            if (!receiptRead && commandScope == null && failure.isPostgresLockUnavailable())
+                throw RecoveryQueueGateBusy(failure)
+            throw failure
         }
-        if (!serialSagaWriterAuthorizedUnderLock(scope, epoch, installed, runtime = runtime,
-                bind = commandScope == null && !receiptRead))
-            throw SerialSagaWriterFenced()
         // Legacy standalone archives have no registered business tables. Never let one
         // bypass an application-bound cutover, even for an already recorded decision.
         if (runtime == null && installed) serialSagaCutover(scope)?.let { plan ->

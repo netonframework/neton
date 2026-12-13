@@ -125,6 +125,8 @@ class DurableClient(
                 val row = fetchAll("""
                     SELECT s.operation_id::text AS id, o.operation_id IS NOT NULL AS published,
                         to_jsonb(o)->>'fanout_invocation_id' AS group_id,
+                        (o.operation_id IS NULL OR to_jsonb(o)->>'fanout_invocation_id' IS NOT NULL
+                            OR ${singleEventMatches("o", "s")}) AS bound,
                         (s.details_compacted OR s.retention_until <= extract(epoch FROM clock_timestamp())) AS expired
                     FROM nd_submission s LEFT JOIN nd_outbox o USING(namespace,tenant,caller_scope,operation_id)
                     WHERE $SCOPED_KEY
@@ -132,7 +134,8 @@ class DurableClient(
                 when {
                     row == null -> SubmissionLookup.NotFound(writer)
                     row.boolean("expired") -> SubmissionLookup.Expired
-                    !intactMembership(row.string("id"), row.stringOrNull("group_id")) -> SubmissionLookup.Unknown
+                    !row.boolean("bound") || !intactMembership(row.string("id"), row.stringOrNull("group_id")) ->
+                        SubmissionLookup.Unknown
                     !row.boolean("published") && !hasResultPlan(row.string("id")) -> SubmissionLookup.Unknown
                     else -> SubmissionLookup.Found(SubmissionReceipt(row.string("id")))
                 }

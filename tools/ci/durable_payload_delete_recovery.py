@@ -60,13 +60,16 @@ def run(binary, multipart):
         """)
         tenant = "payload-external-proof"
         committed, release, exited, fake_404 = Event(), Event(), Event(), Event()
-        deletes, probes = [], []
+        creates, deletes, probes = [], [], []
+        change_owner = Event()
         original = None
 
         def pinned(path):
             return original is not None and parse_qs(urlsplit(path).query).get("versionId") == [original]
 
         def observe(method, path):
+            if method == "POST" and "uploads" in parse_qs(urlsplit(path).query, keep_blank_values=True):
+                creates.append(path)
             if method == "DELETE":
                 deletes.append(path)
             if method == "GET" and pinned(path):
@@ -76,6 +79,10 @@ def run(binary, multipart):
             return 404 if fake_404.is_set() and method == "GET" and pinned(path) else None
 
         def hold_reply(method, path, reply):
+            if change_owner.is_set() and method == "GET" and pinned(path):
+                expect(reply.status, 404)
+                sql(f"UPDATE nd_payload SET {prefix}_owner='other-owner' WHERE object_key=:'key';", key=key)
+                change_owner.clear()
             if method != "DELETE" or not pinned(path):
                 return False
             expect(reply.status, 204)
@@ -126,7 +133,25 @@ def run(binary, multipart):
         content = store.body.read_bytes()
         digest = hashlib.sha256(content).hexdigest()
         prefix = "multipart" if multipart else "direct"
+        sql(f"""
+            CREATE SEQUENCE owner_fault_seen;
+            CREATE FUNCTION replace_upload_owner() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                UPDATE nd_payload SET {prefix}_owner='other-owner'
+                    WHERE tenant=NEW.tenant AND object_key=NEW.object_key AND {prefix}_owner='owner';
+                IF FOUND THEN PERFORM nextval('owner_fault_seen'); END IF;
+                RETURN NULL;
+            END $$;
+            CREATE CONSTRAINT TRIGGER replace_upload_owner AFTER INSERT ON nd_payload
+                DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION replace_upload_owner();
+        """)
+        expect(call(f"{prefix}-begin"), (503, b"PAYLOAD_UPLOAD_PAUSED"))
+        expect(sql("SELECT is_called FROM owner_fault_seen;"), "t")
+        expect(sql("SELECT count(*) FROM nd_payload;"), "0")
+        expect(len(creates), 0)
+        sql("DROP TRIGGER replace_upload_owner ON nd_payload;")
         upload = ok(f"{prefix}-begin")
+        expect(len(creates), 1 if multipart else 0)
         key, token = upload.split("|")
         if multipart:
             etag = ok("multipart-part", f"{upload}|{content.decode()}")
@@ -171,6 +196,31 @@ def run(binary, multipart):
         expect(call(collect, alias), refused)
         expect(sql("SELECT count(*) FROM nd_payload_version_delete;"), "0")
         expect((len(deletes), len(probes)), (0, 0))
+        before = sql("SELECT to_jsonb(p) FROM nd_payload p;")
+        sql("""
+            CREATE CONSTRAINT TRIGGER replace_upload_owner AFTER INSERT ON nd_payload_version_delete
+                DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION replace_upload_owner();
+            CREATE FUNCTION replace_delete_store() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                NEW.storage_id := NEW.storage_id || '-other';
+                PERFORM nextval('owner_fault_seen');
+                RETURN NEW;
+            END $$;
+        """)
+        for seen, trigger in ((2, "replace_upload_owner"), (3, "zz_replace_delete_store")):
+            if seen == 3:
+                sql("""
+                    CREATE TRIGGER zz_replace_delete_store BEFORE INSERT ON nd_payload_version_delete
+                        FOR EACH ROW EXECUTE FUNCTION replace_delete_store();
+                """)
+            expect(call(collect, key), refused)
+            expect(sql("SELECT last_value FROM owner_fault_seen;"), str(seen))
+            expect(sql("SELECT to_jsonb(p) FROM nd_payload p;"), before)
+            expect(sql("SELECT count(*) FROM nd_payload_version_delete;"), "0")
+            expect((len(deletes), len(probes)), (0, 0))
+            store.aws("head-object", "--key", key, "--version-id", original, check=True)
+            sql(f"DROP TRIGGER {trigger} ON nd_payload_version_delete;")
+        print(f"DC-33/DC-38 {prefix} PASS: owner and delete-store drift roll back before provider I/O")
         with unread_post(port, f"/payload/{collect}", key, auth):
             assert committed.wait(8), "MinIO never committed the exact DELETE"
             attempt, storage_id, version = sql("""
@@ -210,6 +260,17 @@ def run(binary, multipart):
         expect(len(probes), 1)
         expect(sql("SELECT state,cleanup_final FROM nd_payload WHERE object_key=:'key';", key=key), "RETIRING|f")
         fake_404.clear()
+        # The provider answered for the original owner. Change the binding before forwarding the real 404.
+        change_owner.set()
+        expect(call(recover, key), refused)
+        expect(change_owner.is_set(), False)
+        expect(len(probes), 2)
+        expect(sql(f"""
+            SELECT {prefix}_owner,state,cleanup_final,attempt_id,settled_at IS NULL
+            FROM nd_payload JOIN nd_payload_version_delete USING (tenant,object_key);
+        """), f"other-owner|RETIRING|f|{attempt}|t")
+        expect(sql("SELECT count(*) FROM nd_payload_external_probe;"), "0")
+        sql(f"UPDATE nd_payload SET {prefix}_owner='owner' WHERE object_key=:'key';", key=key)
         # The provider is already absent. Restore a reference only after both settlement
         # writes and probe consumption; row counts alone cannot detect this late change.
         sql("""
@@ -226,7 +287,7 @@ def run(binary, multipart):
         """)
         expect(call(recover, key), refused)
         expect(sql("SELECT is_called FROM fixture_late_reference_seen;"), "t")
-        expect(len(probes), 2)
+        expect(len(probes), 3)
         kill(proc)
         expect(sql("""
             SELECT state,cleanup_final,attempt_id,settled_at IS NULL,
@@ -242,7 +303,7 @@ def run(binary, multipart):
         expect(call(collect, key), refused)
         expect(call(recover, key), refused)
         expect(len(deletes), 1)
-        expect(len(probes), 2)
+        expect(len(probes), 3)
         if multipart:
             attest(stranded)
             expect(ok("multipart-release-probes"), "1")
@@ -255,7 +316,7 @@ def run(binary, multipart):
         expect(sql("SELECT count(*) FROM nd_payload_external_probe;"), "0")
         block_release(sql, "VERSION_DELETE_PROOF")
         expect(call(recover, key)[0], 500)
-        expect(len(probes), 3)
+        expect(len(probes), 4)
         kill(proc)
         expect(sql("SELECT state,cleanup_final FROM nd_payload;"), "RETIRING|f")
         expect(sql("SELECT settled_at IS NULL FROM nd_payload_version_delete;"), "t")
@@ -264,7 +325,7 @@ def run(binary, multipart):
             proc, port = boot()
             block_release(sql, "VERSION_DELETE_PROOF")
             expect(call(recover, key)[0], 500)
-            expect(len(probes), 4)
+            expect(len(probes), 5)
             kill(proc)
             probe = abandoned_probe("VERSION_DELETE_PROOF")
             sql("DELETE FROM fixture_delete_quiescence;")
@@ -284,7 +345,7 @@ def run(binary, multipart):
             expect(call(recover, key), refused)
             expect(call("io-drain/start", "test-cut|10000"), refused)
             expect(sql("SELECT token FROM nd_payload_external_probe;"), probe)
-            expect(len(probes), 3)
+            expect(len(probes), 4)
             kill(proc)
             # Independent proof for the abandoned GET is not proof for the original DELETE.
             sql("DELETE FROM fixture_delete_quiescence;")
@@ -296,7 +357,7 @@ def run(binary, multipart):
             expect(sql("SELECT count(*) FROM nd_payload_external_probe;"), "0")
             expect(sql("SELECT state,cleanup_final FROM nd_payload;"), "RETIRING|f")
             expect(sql("SELECT settled_at IS NULL FROM nd_payload_version_delete;"), "t")
-            expect(len(probes), 4)
+            expect(len(probes), 5)
             sql("INSERT INTO fixture_delete_quiescence VALUES (:'tenant',:'key',:'attempt',:'store',:'version');",
                 tenant=tenant, key=key, attempt=attempt, store=storage_id, version=original)
         if multipart:
@@ -306,7 +367,7 @@ def run(binary, multipart):
             expect(sql("SELECT evidence_id FROM nd_multipart_probe_drain WHERE token=:'probe';", probe=probe), "executor-drained")
             expect(sql("SELECT state,cleanup_final FROM nd_payload;"), "RETIRING|f")
             expect(sql("SELECT settled_at IS NULL FROM nd_payload_version_delete;"), "t")
-            expect(len(probes), 3)
+            expect(len(probes), 4)
             sql("INSERT INTO fixture_delete_quiescence VALUES (:'tenant',:'key',:'attempt',:'store',:'version');",
                 tenant=tenant, key=key, attempt=attempt, store=storage_id, version=original)
         wait_for(lambda: sql("SELECT settled_at IS NOT NULL FROM nd_payload_version_delete WHERE attempt_id=:'id';", id=attempt),
@@ -322,7 +383,7 @@ def run(binary, multipart):
         expect(call(collect, alias), refused)
         expect(call(f"{prefix}-attach", upload), refused)
         expect(len(deletes), 1)
-        expect(len(probes), 4 if multipart else 5)
+        expect(len(probes), 5 if multipart else 6)
         for path in deletes + probes:
             expect(urlsplit(path).path.rsplit("/", 1)[-1], key)
             expect(pinned(path), True)

@@ -205,8 +205,21 @@ class PayloadCatalog private constructor(
                     clock_timestamp()+CAST(:retain AS bigint)*interval '1 millisecond','EXTERNAL_RESERVED',:owner)
                 RETURNING object_key::text AS key,upload_token::text AS token
             """.trimIndent(), mapOf("tenant" to tenant, "upload" to uploadMillis, "retain" to retainMillis,
-                "owner" to owner)).single().let { PayloadUpload(it.string("key"), it.string("token")) }
+                "owner" to owner)).single().let {
+                val upload = PayloadUpload(it.string("key"), it.string("token"))
+                verifyReservation(directParams(owner, upload), "${directScope(owner)} AND upload_phase='EXTERNAL_RESERVED'")
+                upload
+            }
         } ?: throw PayloadUploadUnavailable()
+    }
+
+    private suspend fun DbContext.verifyReservation(params: Map<String, String>, binding: String) {
+        // RETURNING precedes deferred writes. Never issue a handle or start S3 CREATE on a changed grant.
+        execute("SET CONSTRAINTS ALL IMMEDIATE")
+        if (fetchAll("""
+            SELECT 1 FROM nd_payload WHERE $binding AND $migrationRestoreOpen AND state='UPLOADING'
+              AND NOT cleanup_final AND integrity_problem IS NULL AND upload_until>clock_timestamp()
+        """.trimIndent(), params).size != 1) throw PayloadUploadUnavailable()
     }
 
     private suspend fun DbContext.reserveCleanupCapacity(): Boolean {
@@ -589,7 +602,17 @@ class PayloadCatalog private constructor(
                     ${if (versioned) "multipart_nonce::text" else "NULL::text"} AS nonce
             """.trimIndent(), mapOf("tenant" to tenant, "upload" to uploadMillis, "retain" to retainMillis,
                 "owner" to owner, "store" to store)).single().let {
-                    MultipartReservation(PayloadUpload(it.string("key"), it.string("token")), it.stringOrNull("nonce"))
+                    val upload = PayloadUpload(it.string("key"), it.string("token"))
+                    val nonce = it.stringOrNull("nonce")
+                    val params = directParams(owner, upload) + ("store" to store)
+                    verifyReservation(if (versioned) params + ("nonce" to checkNotNull(nonce)) else params, """
+                        ${versionedMultipartScope(versioned)} AND multipart_step='CREATING'
+                        AND upload_phase='EXTERNAL_CLAIMED' AND $directOwner IS NULL
+                        ${if (versioned) "AND multipart_nonce=CAST(:nonce AS uuid)" else ""}
+                        AND coalesce((to_jsonb(nd_payload)->>'multipart_lifecycle_recovery')::boolean,false)=$recoverableLifecycle
+                        AND coalesce((to_jsonb(nd_payload)->>'multipart_part_recovery')::boolean,false)=$recoverablePart
+                    """.trimIndent())
+                    MultipartReservation(upload, nonce)
                 }
         } ?: throw PayloadUploadUnavailable()
     }
@@ -1373,13 +1396,22 @@ class PayloadCatalog private constructor(
         throw error
     }
 
-    private data class CollectionClaim(val phase: String, val version: String?, val attempt: PayloadVersionDeleteAttempt? = null)
+    private data class CollectionClaim(val phase: String, val version: String?, val binding: String,
+        val attempt: PayloadVersionDeleteAttempt? = null)
 
     private fun usesVersionedCollection(store: String?, versioned: Boolean): String = when {
         store != null -> multipartMode(versioned)
         versioned -> "(to_jsonb(nd_payload)->>'provider_version') IS NOT NULL"
         else -> "(to_jsonb(nd_payload)->>'provider_version') IS NULL"
     }
+
+    // Pin identity across provider I/O without binding the sweep's mutable retry schedule.
+    private val collectionBinding = """encode(sha256(convert_to(jsonb_build_array(
+        nd_payload.upload_token,nd_payload.upload_phase,nd_payload.digest,$directOwner,
+        to_jsonb(nd_payload)->>'multipart_owner',to_jsonb(nd_payload)->>'multipart_store',
+        to_jsonb(nd_payload)->>'multipart_id',to_jsonb(nd_payload)->>'multipart_nonce',
+        to_jsonb(nd_payload)->>'multipart_step',to_jsonb(nd_payload)->>'multipart_completed_version',
+        to_jsonb(nd_payload)->>'provider_version')::text,'UTF8')),'hex')"""
 
     private suspend fun claimCollection(objectKey: String, store: String?, versioned: Boolean,
         recoveryStore: String?): CollectionClaim? =
@@ -1388,7 +1420,7 @@ class PayloadCatalog private constructor(
             if (ioDrain != null) {
                 if (!ioDrain.admit(this)) return@storageTransaction null
             }
-            val row = lock(objectKey) ?: return@storageTransaction null
+            val row = lock(objectKey, collecting = true) ?: return@storageTransaction null
             if (row.stringOrNull("multipart_store") != store) return@storageTransaction null
             val version = if (store == null) row.stringOrNull("provider_version") else row.stringOrNull("multipart_completed_version")
             if ((if (store == null) version != null else row.stringOrNull("multipart_nonce") != null) != versioned)
@@ -1399,7 +1431,7 @@ class PayloadCatalog private constructor(
             if (row.long("finalized") == 1L) {
                 if (recoveryStore != null && version != null &&
                     !exactDeleteSettled(objectKey, recoveryStore, store, version)) return@storageTransaction null
-                return@storageTransaction CollectionClaim("FINAL", version)
+                return@storageTransaction CollectionClaim("FINAL", version, row.string("binding"))
             }
             if (row.string("upload_phase") == "EXTERNAL_CLAIMED") return@storageTransaction null
             val state = row.string("state")
@@ -1426,10 +1458,13 @@ class PayloadCatalog private constructor(
             execute("SET CONSTRAINTS ALL IMMEDIATE")
             if (fetchAll("""
                 SELECT 1 FROM nd_payload WHERE $collectible AND state=:marked AND upload_phase=:phase
-                  AND NOT cleanup_final AND integrity_problem IS NULL
+                  AND NOT cleanup_final AND integrity_problem IS NULL AND $migrationRestoreOpen AND $collectionBinding=:binding
             """.trimIndent(), params + mapOf("marked" to if (state == "DELETED") "DELETED" else "RETIRING",
-                "phase" to row.string("upload_phase"))).isEmpty()) throw PayloadReferencePaused()
-            CollectionClaim(row.string("upload_phase"), version, attempt)
+                "phase" to row.string("upload_phase"), "binding" to row.string("binding"))).isEmpty()) throw PayloadReferencePaused()
+            if (attempt != null && fetchAll("""
+                SELECT 1 FROM nd_payload_version_delete WHERE $deleteAttemptMatch AND settled_at IS NULL
+            """.trimIndent(), attempt.params()).size != 1) throw PayloadReferencePaused()
+            CollectionClaim(row.string("upload_phase"), version, row.string("binding"), attempt)
         }
 
     internal suspend fun collectScoped(objectKey: String, store: String?, delete: suspend (String) -> Unit): Boolean =
@@ -1457,7 +1492,7 @@ class PayloadCatalog private constructor(
             val collection = checkNotNull(recovery)
             collection.storage.deleteOnce(it)
             if (!collection.confirmAbsence(it)) return false
-            return settleExactDelete(it, store)
+            return settleExactDelete(it, store, proof.binding)
         }
         delete(objectKey, proof.version)
         // Keep the tombstone: DELETE does not prove a previously issued PUT cannot complete later.
@@ -1547,13 +1582,13 @@ class PayloadCatalog private constructor(
             attempt?.let { mapOf("attempt" to it) }.orEmpty()).isNotEmpty()
     }
 
-    private suspend fun settleExactDelete(attempt: PayloadVersionDeleteAttempt, store: String?,
+    private suspend fun settleExactDelete(attempt: PayloadVersionDeleteAttempt, store: String?, binding: String,
         probe: ExternalProbe? = null): Boolean = storageTransaction {
         execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
         limitDurableWaits(statementMillis = 5_000)
         if (!checkNotNull(ioDrain).admit(this)) return@storageTransaction false
-        val row = lock(attempt.objectKey) ?: return@storageTransaction false
-        if (row.stringOrNull("multipart_store") != store || row.integrityProblem() != null ||
+        val row = lock(attempt.objectKey, collecting = true) ?: return@storageTransaction false
+        if (row.string("binding") != binding || row.stringOrNull("multipart_store") != store || row.integrityProblem() != null ||
             row.string("upload_phase") != "EXTERNAL_CLOSED" ||
             (row.stringOrNull("multipart_completed_version") ?: row.stringOrNull("provider_version")) != attempt.versionId)
             return@storageTransaction false
@@ -1576,7 +1611,9 @@ class PayloadCatalog private constructor(
         // Flush deferred changes before accepting the receipt. On failure the original RETIRING
         // obligation and any already committed proof probe survive together.
         execute("SET CONSTRAINTS ALL IMMEDIATE")
-        if (!exactDeleteSettled(attempt.objectKey, attempt.storageId, store, attempt.versionId, attempt.attemptId) ||
+        if (fetchAll("SELECT 1 FROM nd_payload WHERE $predicate AND $collectionBinding=:binding",
+                key(attempt.objectKey) + ("binding" to binding)).isEmpty() ||
+            !exactDeleteSettled(attempt.objectKey, attempt.storageId, store, attempt.versionId, attempt.attemptId) ||
             (probe != null && fetchAll("SELECT 1 FROM nd_payload_external_probe WHERE $predicate",
                 key(attempt.objectKey)).isNotEmpty())) throw PayloadReferencePaused()
         true
@@ -1588,7 +1625,7 @@ class PayloadCatalog private constructor(
         val scope = if (store == null) unboundUpload else "multipart_store=:storage"
         val args = key(objectKey) + ("storage" to collection.storageId)
         val attempt = db.fetchAll("""
-            SELECT d.attempt_id::text AS attempt,d.version_id,d.settled_at IS NOT NULL AS settled
+            SELECT d.attempt_id::text AS attempt,d.version_id,d.settled_at IS NOT NULL AS settled,$collectionBinding AS binding
             FROM nd_payload JOIN nd_payload_version_delete d USING (tenant,object_key)
             WHERE $predicate AND d.storage_id=:storage AND $scope AND $migrationRestoreOpen
         """.trimIndent(), args).singleOrNull() ?: return false
@@ -1600,7 +1637,7 @@ class PayloadCatalog private constructor(
             val drained = collection.quiescence.verify(identity)
             currentCoroutineContext().ensureActive()
             if (!drained || !collection.confirmAbsence(identity)) return@externalProbe false
-            settleExactDelete(identity, store, it)
+            settleExactDelete(identity, store, attempt.string("binding"), it)
         } == true
     }
 
@@ -1631,7 +1668,8 @@ class PayloadCatalog private constructor(
 
     private fun key(objectKey: String) = mapOf("tenant" to tenant, "key" to objectKey)
 
-    private suspend fun lock(objectKey: String, migrationRead: Boolean = false, ownershipChange: Boolean = false): Row? = db.fetchAll(
+    private suspend fun lock(objectKey: String, migrationRead: Boolean = false, ownershipChange: Boolean = false,
+        collecting: Boolean = false): Row? = db.fetchAll(
         """SELECT state,digest,upload_phase,integrity_problem,cleanup_final::int::bigint AS finalized,
             to_jsonb(nd_payload)->>'provider_version' AS provider_version,
             to_jsonb(nd_payload)->>'multipart_nonce' AS multipart_nonce,
@@ -1640,6 +1678,7 @@ class PayloadCatalog private constructor(
             to_jsonb(nd_payload)->>'multipart_owner' AS multipart_owner,
             $directOwner AS direct_owner,
             to_jsonb(nd_payload)->>'multipart_store' AS multipart_store
+            ${if (collecting) ",$collectionBinding AS binding" else ""}
             ${if (migrationRead) """,CASE WHEN isfinite(retain_until) THEN ceil(extract(epoch FROM retain_until)*1000)::bigint
                     END AS retain_ms""" else ""}
             ${if (ownershipChange) """,to_jsonb(nd_payload)->>'migration_bound_owner' AS migration_bound_owner,

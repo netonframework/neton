@@ -276,6 +276,26 @@ internal fun outboxGroupIntact(invocation: String) = """
     (SELECT intact FROM (${outboxGroups("member.fanout_invocation_id=$invocation")}) groups_checked)
 """.trimIndent()
 
+// A null group id is not proof of single delivery: even every member could have
+// lost its link. Reconstruct Submission.digestInput without jsonb whitespace.
+internal fun singleEventMatches(event: String, submission: String) = """
+    ($event.kind='EVENT' AND $event.reply_mode='NONE' AND NOT $submission.details_compacted
+    AND $submission.request_digest='v1:sha256:' || encode(sha256(convert_to(
+        '["neton-outbox-v1","EVENT","NONE",' || to_json($event.destination)::text || ',' ||
+        to_json($event.target_id)::text || ',' || $event.subscription_version::text || ',' ||
+        to_json($event.operation_type)::text || ',' || $event.schema_version::text || ',' ||
+        to_json($event.payload)::text || ',' || $event.accept_until::text || ',' ||
+        $event.execute_until::text || ',' || $submission.retention_until::text || ']','UTF8')),'hex'))
+""".trimIndent()
+
+internal fun outboxDeliveryIntact(event: String) = """
+    (CASE WHEN $event.fanout_invocation_id IS NULL THEN EXISTS (
+        SELECT FROM nd_submission original WHERE original.operation_id=$event.operation_id
+          AND original.namespace=$event.namespace AND original.tenant=$event.tenant
+          AND original.caller_scope=$event.caller_scope AND ${singleEventMatches(event, "original")}
+    ) ELSE ${outboxGroupIntact("$event.fanout_invocation_id")} END)
+""".trimIndent()
+
 // Single-event lookups also support databases predating V029. Only query the
 // fan-out index when the optional column actually contains a group identity.
 internal suspend fun DbContext.intactMembership(operation: String, invocation: String?): Boolean {

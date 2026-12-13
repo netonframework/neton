@@ -140,7 +140,7 @@ class SerialSagaArchive internal constructor(private val db: DbContext, private 
     }
 
     private suspend fun binding(command: SerialSagaArchiveCommand, actor: String, authorize: suspend () -> Boolean): Pair<String, String> {
-        check(!db.inTransaction()) { "Archive requires its own transaction" }
+        db.requireStandaloneSaga()
         require(serialKey(actor) && serialKey(command.commandId) && command.expectedRevision >= 0 &&
             command.sagaId.matches(Regex("[0-9a-f]{32}")))
         if (!authorize()) throw CommandDenied()
