@@ -26,6 +26,8 @@ class DurableTimers internal constructor(
     private class TimerClaimExpired : Exception()
     private class TimerOwnerRejected : Exception()
     internal val database get() = db
+    // TimerAuthority creates a fresh routed instance for each operation, never for each nested JOIN.
+    private var activationId: String? = null
 
     /** Apply the local application change before locking the timer owner, in the same transaction. No external I/O. */
     suspend fun recreate(slot: String, updateOwner: suspend DbContext.() -> Unit = {}): TimerOwner {
@@ -241,22 +243,40 @@ class DurableTimers internal constructor(
     internal suspend fun lookup(timer: TimerOwner): TimerStatus? = db.transaction {
         limitTimerWaits(lockMillis = 1_000, statementMillis = AUTHORITY_READ_MILLIS.toInt())
         routedTimerAdmission(checkNotNull(proof))
-        fetchAll("SELECT due_ms,state FROM nd_timer WHERE $where", identity(timer)).singleOrNull()?.let {
-            TimerStatus(timer, it.long("due_ms"), TimerState.valueOf(it.string("state")))
-        }
+        // A live generation detached from its owner cannot prove either a hit or a miss.
+        // Historical terminal rows from a previous incarnation remain valid.
+        val row = fetchAll("""
+            SELECT t.due_ms,t.state,NOT EXISTS (
+                SELECT FROM nd_timer h LEFT JOIN nd_timer_owner o USING(scope,slot)
+                WHERE h.scope=:scope AND h.slot=:slot AND (o.slot IS NULL OR h.generation<=0 OR h.due_ms<0
+                    OR (h.incarnation=o.incarnation AND h.generation>o.generation)
+                    OR (h.state IN ('SCHEDULED','LEASED') AND
+                        (h.incarnation,h.generation) IS DISTINCT FROM (o.incarnation,o.generation)))
+            ) AS intact
+            FROM (SELECT 1) anchor LEFT JOIN nd_timer t ON $where
+        """.trimIndent(), identity(timer)).single()
+        if (!row.boolean("intact")) throw TimerAuthorityUnavailable()
+        val state = row.stringOrNull("state") ?: return@transaction null
+        TimerStatus(timer, row.long("due_ms"), TimerState.valueOf(state))
     }
 
     private suspend fun DbContext.admitted(): Boolean {
         limitTimerWaits()
         if (proof == null) return timerAuthority(scope)
-        routedTimerAdmission(proof)
+        activationId = routedTimerAdmission(proof)
         return true
     }
 
     internal suspend fun prepareOwnerWrites() {
         db.limitTimerWaits()
-        if (proof != null) db.routedTimerAdmission(proof)
+        if (proof != null) activationId = db.routedTimerAdmission(proof)
         else if (!db.tryTimerOwnerWrite(scope)) throw TimerTransactionPaused()
+    }
+
+    internal suspend fun verifyWriteFence() {
+        if (proof != null) {
+            if (db.routedTimerAdmission(proof) != activationId) throw TimerAuthorityUnavailable()
+        } else if (!db.tryTimerOwnerWrite(scope)) throw TimerTransactionPaused()
     }
 
     internal suspend fun lockExpectedOwner(expected: TimerOwner): Boolean {
@@ -289,6 +309,7 @@ class DurableTimers internal constructor(
 
     private suspend fun DbContext.verifiedClaim(row: Row): TimerClaim {
         execute("SET CONSTRAINTS ALL IMMEDIATE")
+        verifyWriteFence()
         val claim = readClaim(row)
         val stored = fetchAll("""
             SELECT lease_until>clock_timestamp() AS live FROM nd_timer WHERE $where AND state='LEASED'

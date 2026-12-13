@@ -47,6 +47,24 @@ internal suspend fun verifyTimerMigration(source: DbContext, target: DbContext) 
     val sourceTimers = DurableTimers(source, plan.scope)
     val targetTimers = DurableTimers(target, plan.scope)
     val routed = TimerAuthority(target, plan, from::retirementReceipt)
+    suspend fun assertRetiredReplayClosed() {
+        val commands = DurableCommands(source, plan.scope)
+        for ((id, original) in listOf("applied" to "a", "conflict" to "b")) {
+            for (digest in listOf(original, "c")) {
+                val failure = runCatching {
+                    commands.execute("timer-operator", id, digest.repeat(64), { true }) {
+                        error("Retired writer entered decide")
+                    }
+                }.exceptionOrNull()
+                check(failure is CommandEvidenceUnavailable) { "Retired command replay leaked a decision: $id ($failure)" }
+                check(runCatching {
+                    commands.execute("timer-operator", id, digest.repeat(64), sourceTimers, { true }) {
+                        error("Retired timer writer entered decide")
+                    }
+                }.exceptionOrNull() is CommandEvidenceUnavailable)
+            }
+        }
+    }
     fun claimFromEnv(slot: String): TimerClaim {
         val fields = checkNotNull(getEnv("DC03_TIMER_OLD")).split('|')
         return TimerClaim(TimerOwner(slot, fields[0], fields[1].toLong()), fields[2], fields[3].toLong())
@@ -167,6 +185,7 @@ internal suspend fun verifyTimerMigration(source: DbContext, target: DbContext) 
         }
         "standby" -> {
             if (plan.includeCommands) {
+                assertRetiredReplayClosed()
                 for (database in listOf(source, target)) {
                     val commands = DurableCommands(database, plan.scope)
                     for (id in listOf("applied", "new")) {
@@ -281,6 +300,7 @@ internal suspend fun verifyTimerMigration(source: DbContext, target: DbContext) 
             }
         }
         "command-after-restart" -> {
+            assertRetiredReplayClosed()
             val retired = DurableCommands(source, plan.scope)
             for (id in listOf("applied", "new")) {
                 check(runCatching { retired.lookupAudit("timer-operator", id) { true } }

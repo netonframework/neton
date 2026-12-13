@@ -2876,6 +2876,19 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             check_archive_rollback()
             coordinator("UPDATE ns_serial_saga_recovery_evidence SET evidence_id='proof-01';")
             expect(coordinator(identity_sql), original_identity)
+            # Damage predates the archive snapshot: comparing before/after hashes alone cannot detect it.
+            coordinator("""
+                CREATE TABLE missing_domain AS SELECT * FROM ns_serial_saga_command_scope
+                    WHERE command_scope=(SELECT scope FROM nd_management_command WHERE command_id='refund-recovery');
+                DELETE FROM ns_serial_saga_command_scope WHERE command_scope IN (SELECT command_scope FROM missing_domain);
+            """)
+            expect(call("archive", archive_wire, operator), (409, b"FENCED"))
+            check_archive_rollback()
+            for action in ("recover-status", "recover"):
+                expect(call(action, wire, operator), (503, b"UNKNOWN"))
+            expect(coordinator("SELECT count(*) FROM ns_serial_saga_command_scope JOIN missing_domain USING(command_scope);"), "0")
+            coordinator("INSERT INTO ns_serial_saga_command_scope SELECT * FROM missing_domain; DROP TABLE missing_domain;")
+            expect(call("recover-status", wire, operator), (200, body))
             for mutation in (
                 "UPDATE ns_saga_start SET start_key='rebound'",
                 "UPDATE ns_saga_start SET input_digest=repeat('0',64)",
@@ -3336,6 +3349,19 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             expect((target(audit_sql), target(archived_sql)), before)
             expect(traffic, seen)
             # Damage only the isolated destination after verifying the intact restore.
+            target("""
+                CREATE TABLE intact_roster AS SELECT saga_id,intent_payload_digests FROM ns_serial_saga_retention;
+                UPDATE ns_serial_saga_retention SET intent_payload_digests=intent_payload_digests-
+                    (SELECT invocation_id FROM ns_serial_saga_intent WHERE operation='refund');
+            """)
+            for action in ("archive-status", "archive"):
+                expect(call(action, archive_wire, operator), (409, b"FENCED"))
+            expect(target(audit_sql), before[0])
+            target("""UPDATE ns_serial_saga_retention r SET intent_payload_digests=i.intent_payload_digests
+                      FROM intact_roster i WHERE i.saga_id=r.saga_id; DROP TABLE intact_roster;""")
+            for action in ("archive-status", "archive"):
+                expect(call(action, archive_wire, operator), (200, archived_receipt))
+            expect((target(audit_sql), target(archived_sql)), before)
             cancel_key = json.dumps(dict(plan=json.loads(plan), kind="cancel", commandId="cancel-archived"))
             for route, payload, reply, key in (("cancel", cancel_wire, cancel_reply, cancel_key),
                                                ("archive", archive_wire, (200, archived_receipt), archive_key)):
@@ -3371,7 +3397,16 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             """, receipt=receipt)
             for query in (recovery_key, recovery_lookup):
                 expect(call("management-audit", query, operator), (503, b"UNKNOWN"))
+            for action in ("recover-status", "recover"):
+                expect(call(action, wire, operator), (503, b"UNKNOWN"))
+            for action in ("archive-status", "archive"):
+                expect(call(action, archive_wire, operator), (409, b"FENCED"))
+            expect(target("SELECT count(*) FROM ns_serial_saga_command_scope JOIN saved_registry USING(command_scope);"), "0")
+            expect((target(audit_sql), target(archived_sql)), before)
             target("INSERT INTO ns_serial_saga_command_scope SELECT * FROM saved_registry; DROP TABLE saved_registry;")
+            expect(call("archive-status", archive_wire, operator), (200, archived_receipt))
+            expect(call("recover-status", wire, operator), (200, body))
+            print("DC-28/DC-39 PASS: archived roster and recovery registration required across restart and migration")
             for query in (recovery_key, recovery_lookup):
                 expect(call("management-audit", query, operator), (200, f"{receipt}|refund-recovery|APPLIED".encode()))
             for damage in ("UPDATE ns_serial_saga_recovery_evidence SET evidence_id='substituted';",

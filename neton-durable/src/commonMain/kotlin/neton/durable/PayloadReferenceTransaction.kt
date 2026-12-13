@@ -38,16 +38,20 @@ internal class PayloadReferenceTransaction(private val db: DbContext, private va
                 val proof = Proof(this@PayloadReferenceTransaction, id)
                 withContext(proof) {
                     proof.owner = checkNotNull(currentCoroutineContext()[Job])
-                    try {
-                        val result = block(db)
-                        if (proof.checks.isNotEmpty()) {
-                            db.execute("SET CONSTRAINTS ALL IMMEDIATE")
-                            proof.checks.values.forEach { it() }
-                        }
-                        result
+                    val result = try {
+                        block(db)
                     } finally {
                         proof.owner = null
                     }
+                    currentCoroutineContext().ensureActive()
+                    if (proof.checks.isNotEmpty()) {
+                        db.execute("SET CONSTRAINTS ALL IMMEDIATE")
+                        proof.checks.values.forEach { it() }
+                        // Shared admission excludes other drainers, not deferred effects in this transaction.
+                        if (!admit(db)) throw PayloadReferencePaused()
+                    }
+                    currentCoroutineContext().ensureActive()
+                    result
                 }
             }
         }

@@ -499,7 +499,8 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
     suspend fun findEvidenceRecovery(commandScope: String, command: SerialSagaRecoveryCommand, actor: String,
         authorize: suspend () -> Boolean): CommandReceipt? {
         val (scope, fingerprint) = recoveryBinding(commandScope, command, actor, authorize)
-        val reader = SerialSagaWriterDb(db, this.scope, writerEpoch, receiptRead = true, runtime = writeDb,
+        val reader = SerialSagaWriterDb(db, this.scope, writerEpoch, kind = SerialCommandKind.RECOVERY,
+            receiptRead = true, runtime = writeDb,
             verifyBeforeCommit = {
                 if (it != null) verifyRecoveryReceipt(this@SerialSagaRuntime.scope, it, fingerprint)
             })

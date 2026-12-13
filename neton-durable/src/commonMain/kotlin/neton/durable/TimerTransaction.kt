@@ -62,10 +62,12 @@ suspend fun <R> DbContext.transaction(authority: TimerAuthority, block: suspend 
 
 // A slot may advance repeatedly in a JOIN. Keep the last owner but every generation's final state.
 internal class TimerExitEvidence {
+    var verifyFence: suspend () -> Unit = {}
     val owners = mutableMapOf<String, suspend () -> Unit>()
     val generations = mutableMapOf<TimerOwner, suspend () -> Unit>()
 
     suspend fun verify() {
+        verifyFence()
         owners.values.forEach { it() }
         generations.values.forEach { it() }
     }
@@ -148,6 +150,7 @@ internal class TimerTransaction(
             check(db === timers.database && currentCoroutineContext()[Key] == null)
             val active = checkNotNull(db.transactionIdentity())
             val scope = TimerTransaction(db, binding, active, timers, settlingSlot, commandEvidence ?: TimerExitEvidence())
+            scope.evidence.verifyFence = timers::verifyWriteFence
             return withContext(scope) {
                 scope.owner = checkNotNull(currentCoroutineContext()[Job])
                 try {

@@ -109,6 +109,7 @@ class TimerMigration(private val db: DbContext, private val resource: String) {
             fetchAll("""
                 SELECT receipt_id::text AS receipt,digest FROM nd_timer_cutover
                 WHERE scope=:scope AND plan=:plan AND phase='RETIRED'
+                  AND digest=encode(sha256(convert_to('neton-timer-move-v1:'||plan||':'||snapshot,'UTF8')),'hex')
             """.trimIndent(), move.args()).singleOrNull()?.let {
                 TimerRetirementReceipt(move, it.string("receipt"), it.string("digest"))
             }
@@ -346,7 +347,7 @@ private suspend fun DbContext.timerWriterPhaseOpen(scope: String): Boolean {
 }
 
 /** Validate both sides of the handoff under the same fence as the timer operation. */
-internal suspend fun DbContext.routedTimerAdmission(proof: TimerRetirementReceipt) {
+internal suspend fun DbContext.routedTimerAdmission(proof: TimerRetirementReceipt): String {
     check(inTransaction())
     val scope = mapOf("scope" to proof.move.scope)
     check(fetchAll("SELECT current_setting('transaction_isolation') AS level").single().string("level") ==
@@ -354,12 +355,12 @@ internal suspend fun DbContext.routedTimerAdmission(proof: TimerRetirementReceip
     if (!timerRestoreAvailable()) throw TimerAuthorityUnavailable()
     if (!fetchAll("SELECT pg_try_advisory_xact_lock_shared($TIMER_LOCK_KEY) AS held",
             scope).single().boolean("held")) throw TimerAuthorityUnavailable()
-    if (fetchAll("""
-        SELECT 1 FROM nd_timer_cutover
+    return fetchAll("""
+        SELECT receipt_id::text AS activation FROM nd_timer_cutover
         WHERE scope=:scope AND plan=:plan AND phase='ACTIVE'
           AND source_receipt_id=CAST(:receipt AS uuid) AND digest=:digest
-    """.trimIndent(), proof.move.args() + mapOf("receipt" to proof.retirementId, "digest" to proof.digest)).isEmpty())
-        throw TimerAuthorityUnavailable()
+    """.trimIndent(), proof.move.args() + mapOf("receipt" to proof.retirementId, "digest" to proof.digest))
+        .singleOrNull()?.string("activation") ?: throw TimerAuthorityUnavailable()
 }
 
 internal suspend fun DbContext.timerRestoreAvailable(): Boolean {

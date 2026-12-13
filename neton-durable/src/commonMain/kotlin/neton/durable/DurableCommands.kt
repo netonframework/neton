@@ -77,11 +77,7 @@ class DurableCommands(private val db: DbContext, private val scope: String) {
         // Keep the authority fence and domain verification even on this read-only path.
         execute("SAVEPOINT nd_command_reservation")
         limitDurableWaits(lockMillis = 1_000)
-        val saved = find(key, digest)
-        if (saved != null) {
-            verifyEvidence(saved.receipt)
-            return@transaction saved.receipt
-        }
+        replay(key, digest, verifyEvidence)?.let { return@transaction it }
         // Restore the write wait budget. A concurrent first submission can still win after the miss.
         execute("ROLLBACK TO SAVEPOINT nd_command_reservation")
         val inserted = managementSql {
@@ -94,9 +90,7 @@ class DurableCommands(private val db: DbContext, private val scope: String) {
         if (inserted == null) {
             // ON CONFLICT suppresses the row, not writes made by BEFORE INSERT triggers.
             execute("ROLLBACK TO SAVEPOINT nd_command_reservation")
-            val original = find(key, digest)?.receipt ?: throw CommandEvidenceUnavailable()
-            verifyEvidence(original)
-            return@transaction original
+            return@transaction replay(key, digest, verifyEvidence) ?: throw CommandEvidenceUnavailable()
         }
         if (!inserted.boolean("matches")) throw CommandEvidenceUnavailable()
         val receipt = inserted.string("receipt")
@@ -132,6 +126,22 @@ class DurableCommands(private val db: DbContext, private val scope: String) {
         if (!authorize()) throw CommandDenied()
         currentCoroutineContext().ensureActive()
         expected
+    }
+
+    // An immutable decision can still belong to a retired history. Check after the
+    // last wait without taking a write gate: draining alone does not revoke reads.
+    private suspend fun DbContext.replay(key: Map<String, String>, digest: String,
+        verifyEvidence: suspend DbContext.(CommandReceipt) -> Unit): CommandReceipt? {
+        val receipt = try {
+            find(key, digest)?.receipt ?: return null
+        } catch (conflict: CommandIdentityConflict) {
+            managementSql { requireLocalCommandHistory(scope) }
+            throw conflict
+        }
+        verifyEvidence(receipt)
+        managementSql { requireLocalCommandHistory(scope) }
+        currentCoroutineContext().ensureActive()
+        return receipt
     }
 
     suspend fun lookup(actor: String, commandId: String, digest: String, authorize: suspend () -> Boolean): CommandReceipt? =

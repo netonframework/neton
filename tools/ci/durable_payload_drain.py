@@ -87,6 +87,28 @@ def run(binary, config, exists, timeout, reader_first):
         expect(call("stage", f"{key}|{token}"), (200, b"STAGED"))
         expect(call("reference-bridge-check", f"{key}|precut"), (200, b"VERIFIED"))
         expect(sql("SELECT count(*) FROM nd_payload_ref;"), "0")
+        if not timeout and reader_first:
+            sql("""
+                CREATE SEQUENCE fixture_drain_witness;
+                CREATE FUNCTION fixture_drain_on_ref() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    INSERT INTO nd_payload_io_drain(tenant,drain_id,timeout_ms,deadline)
+                    VALUES (NEW.tenant,'deferred-cut',30000,clock_timestamp()+interval '30 seconds');
+                    PERFORM nextval('fixture_drain_witness');
+                    RETURN NULL;
+                END $$;
+                CREATE CONSTRAINT TRIGGER fixture_drain_on_ref AFTER INSERT ON nd_payload_ref
+                    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION fixture_drain_on_ref();
+            """)
+            for attempt, endpoint in enumerate((plain, port), 1):
+                expect(request(endpoint, "/payload/attach", f"{key}|owner", auth), (409, b"REFUSED"))
+                expect(sql("SELECT last_value,is_called FROM fixture_drain_witness;"), f"{attempt}|t")
+                expect(sql("""
+                    SELECT state,(SELECT count(*) FROM nd_payload_ref),(SELECT count(*) FROM nd_payload_io_drain)
+                    FROM nd_payload WHERE object_key=:'key';
+                """, key=key), "STAGED|0|0")
+            sql("DROP TRIGGER fixture_drain_on_ref ON nd_payload_ref; DROP FUNCTION fixture_drain_on_ref(); "
+                "DROP SEQUENCE fixture_drain_witness;")
         expect(call("attach", f"{key}|owner"), (200, b"ATTACHED"))
         pending, pending_token = begin()
         unused, unused_token = begin()

@@ -197,6 +197,13 @@ def routed_timer_bridge(stack, entry, env, origin, destination):
             wire = self.rfile.read(int(self.headers["Content-Length"]))
             expect(json.loads(wire), move)
             status, body = request(proof_port, self.path, wire, token)
+            if mode == "damaged-snapshot":
+                expect((status, body), (404, b"NOT_FOUND"))
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
             expect(status, 200)
             actual = json.loads(body)
             expect(actual["move"], move)
@@ -269,6 +276,62 @@ def routed_timer_bridge(stack, entry, env, origin, destination):
         nonlocal process, port, mode
         original = f"{generation}|{source_due}|SCHEDULED"
         expect(timers(destination), original)
+
+        def lookup(owner):
+            return request(port, "/timer-routed/lookup", json.dumps(owner), token)
+
+        def change_snapshot(expression):
+            origin(f"""
+                BEGIN;
+                ALTER TABLE nd_timer_cutover DISABLE TRIGGER nd_timer_cutover_transition;
+                UPDATE nd_timer_cutover SET snapshot={expression} WHERE scope='transfer' AND phase='RETIRED';
+                ALTER TABLE nd_timer_cutover ENABLE TRIGGER nd_timer_cutover_transition;
+                COMMIT;
+            """)
+
+        # Preserve the stored digest, plan and both receipt IDs; only the retired transfer changes.
+        change_snapshot("snapshot || ' '")
+        mode = "damaged-snapshot"
+        try:
+            expect(request(proof_port, "/timer-routed/retirement", json.dumps(move), token), (404, b"NOT_FOUND"))
+            expect(lookup(earlier), (503, b"UNKNOWN"))
+            expect(lookup(next_owner), (503, b"UNKNOWN"))
+            expect(request(port, write_path, body("damaged-source"), token), (503, b"UNKNOWN"))
+        finally:
+            change_snapshot("left(snapshot,-1)")
+            mode = "valid"
+        expect(lookup(next_owner), (404, b"NOT_FOUND"))
+        expect(json.loads(lookup(earlier)[1]), dict(timer=earlier, dueMs=int(source_due), state="SCHEDULED"))
+        expect(business_rows(destination), "")
+
+        # A delayed business trigger replaces only the activation ID after the nested JOIN.
+        # The outer bridge must reject without polling the source under target locks.
+        activation = destination("SELECT receipt_id FROM nd_timer_cutover WHERE scope='transfer';")
+        destination("""
+            CREATE SEQUENCE fixture_replaced_activation;
+            CREATE FUNCTION fixture_replace_activation() RETURNS trigger LANGUAGE plpgsql AS $$
+            DECLARE saved nd_timer_cutover%ROWTYPE;
+            BEGIN
+                SELECT * INTO STRICT saved FROM nd_timer_cutover WHERE scope='transfer' AND phase='ACTIVE';
+                TRUNCATE nd_timer_cutover;
+                saved.receipt_id := gen_random_uuid();
+                INSERT INTO nd_timer_cutover SELECT saved.*;
+                PERFORM nextval('fixture_replaced_activation');
+                RETURN NULL;
+            END $$;
+            CREATE CONSTRAINT TRIGGER fixture_replace_activation AFTER INSERT ON fixture_routed_timer_write
+                DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION fixture_replace_activation();
+        """)
+        before = len(observations)
+        expect(request(port, write_path, body("ambiguous"), token), (503, b"UNKNOWN"))
+        expect(len(observations) - before, 1)
+        expect(destination("SELECT last_value,is_called FROM fixture_replaced_activation;"), "1|t")
+        expect(destination("SELECT receipt_id FROM nd_timer_cutover WHERE scope='transfer';"), activation)
+        expect(business_rows(destination), "")
+        expect(timers(destination), original)
+        expect(lookup(next_owner), (404, b"NOT_FOUND"))
+        destination("DROP TRIGGER fixture_replace_activation ON fixture_routed_timer_write; "
+                    "DROP FUNCTION fixture_replace_activation();")
         for mode in ("missing", "wrong"):
             before = len(observations)
             expect(request(port, write_path, body(mode), token), (503, b"UNKNOWN"))
@@ -308,6 +371,17 @@ def routed_timer_bridge(stack, entry, env, origin, destination):
         expect(status, 200)
         expect(json.loads(raw), dict(timer=next_owner, dueMs=due, state="SCHEDULED"))
         expect(len(observations) - before, 1)
+        missing = dict(next_owner, generation=next_owner["generation"] + 1)
+        destination("UPDATE nd_timer_owner SET generation=generation+1 WHERE scope='transfer' AND slot='future';")
+        try:
+            for key in (earlier, next_owner, missing):
+                expect(lookup(key), (503, b"UNKNOWN"))
+        finally:
+            destination("UPDATE nd_timer_owner SET generation=generation-1 WHERE scope='transfer' AND slot='future';")
+        expect(lookup(next_owner), (200, raw))
+        expect(lookup(missing), (404, b"NOT_FOUND"))
+        expect(json.loads(lookup(earlier)[1]), dict(timer=earlier, dueMs=int(source_due), state="CANCELLED"))
+        print("DC-42/DC-54 PASS: damaged proof and deferred activation replacement fenced; original keys recovered")
         before = len(observations)
         expect(request(port, write_path, body("stale"), token), (409, b"STALE_OWNER"))
         expect(len(observations) - before, 1)

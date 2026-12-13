@@ -194,6 +194,12 @@ internal suspend fun DbContext.hasCommandKind(): Boolean = fetchAll("""
 internal suspend fun DbContext.registerSerialCommand(scope: SagaStartScope, hash: String, kind: SerialCommandKind,
     typed: Boolean) {
     val args = scope.serialArgs + ("hash" to hash)
+    // Only a new domain may be registered by a submission. Replaying an existing
+    // command cannot supply the missing ownership evidence for its entire history.
+    if (fetchAll("""
+        SELECT 1 WHERE EXISTS (SELECT FROM nd_management_command WHERE scope=:hash)
+          AND NOT EXISTS (SELECT FROM ns_serial_saga_command_scope WHERE $SERIAL_SCOPE AND command_scope=:hash)
+    """.trimIndent(), args).isNotEmpty()) throw CommandEvidenceUnavailable()
     if (!typed) {
         execute("""
             INSERT INTO ns_serial_saga_command_scope(namespace,tenant,caller_scope,command_scope)
@@ -258,6 +264,14 @@ internal class SerialSagaWriterDb(
         val typed = registered && hasCommandKind()
         if (registered) registerSerialCommand(scope, checkNotNull(commandScope), checkNotNull(kind), typed)
         val result = block()
+        if (receiptRead && installed && result is CommandReceipt && kind != null) {
+            if (fetchAll("""
+                SELECT 1 FROM nd_management_command c JOIN ns_serial_saga_command_scope m ON m.command_scope=c.scope
+                WHERE c.receipt_id=CAST(:receipt AS uuid) AND m.namespace=:ns AND m.tenant=:tenant AND m.caller_scope=:caller
+                  AND (to_jsonb(m)->>'command_kind' IS NULL OR to_jsonb(m)->>'command_kind'=:kind)
+            """.trimIndent(), scope.serialArgs + mapOf("receipt" to result.receiptId, "kind" to kind.name)).isEmpty())
+                throw CommandEvidenceUnavailable()
+        }
         // A receipt can own recovery evidence only in the recovery domain. Check
         // after deferred audits, including exact-key replays and read-only lookups.
         if (result is CommandReceipt && (kind == SerialCommandKind.CANCEL || kind == SerialCommandKind.ARCHIVE)) {
