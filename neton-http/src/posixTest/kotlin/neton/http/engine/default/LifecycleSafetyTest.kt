@@ -16,6 +16,42 @@ import kotlin.test.*
 
 class LifecycleSafetyTest {
     @Test
+    fun shortConnectionsSurviveConcurrentWatchCancellation() = runBlocking {
+        val server = startServer(listOf(get("/close") {
+            delay(1) // Suspend the handler so HTTP/1 parks its disconnect watch.
+            it.response.text("ok")
+            null
+        }))
+        try {
+            runReactor {
+                withTimeout(15000) {
+                    val head = "GET /close HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".encodeToByteArray()
+                    repeat(16) {
+                        launch {
+                            repeat(16) {
+                                val client = connect("127.0.0.1", server.port)
+                                try {
+                                    val bytes = neton.io.bytes.Buffer(512)
+                                    bytes.writeBytes(head)
+                                    client.write(bytes)
+                                    while (client.read(bytes) >= 0) check(bytes.readableBytes <= 4096)
+                                    val response = bytes.readAll().decodeToString()
+                                    assertTrue(response.startsWith("HTTP/1.1 200 "))
+                                    assertEquals("ok", response.substringAfter("\r\n\r\n"))
+                                } finally {
+                                    client.close()
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } finally {
+            server.stop()
+        }
+    }
+
+    @Test
     fun cancelledStartupStopsTheWorkerAndReleasesPort() = runBlocking {
         ignoreSigpipe()
         val port = freePort()

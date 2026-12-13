@@ -28,6 +28,7 @@ import neton.core.http.adapter.HttpServerConfig
 import neton.http.adapter.BufferedHttpDispatcher
 import neton.http.adapter.BufferedHttpRequest
 import neton.http.adapter.BufferedHttpResponse
+import neton.io.bytes.Buffer
 import neton.io.core.IoStream
 import neton.io.net.AcceptMode
 import neton.io.net.GcTuning
@@ -247,9 +248,12 @@ public class DefaultHttpAdapter(
     // ---------------------------------------------------------------------------------------------
 
     /** One accepted connection, on its reactor: TLS if configured, then HTTP/1 or HTTP/2 until it ends. */
-    private suspend fun serveConnection(stream: IoStream, tls: TlsContext?, shutdown: CompletableDeferred<Unit>) {
+    @OptIn(kotlin.experimental.ExperimentalNativeApi::class)
+    private suspend fun serveConnection(accepted: IoStream, tls: TlsContext?, shutdown: CompletableDeferred<Unit>) {
         // The socket's peer, taken before TLS wraps it; an IPv4 client of a dual-stack listener as IPv4.
-        val peer = stream.peerAddress?.toCanonical()?.ipString() ?: ""
+        val peer = accepted.peerAddress?.toCanonical()?.ipString() ?: ""
+        val stream = if (kotlin.native.Platform.osFamily == kotlin.native.OsFamily.LINUX)
+            CancelledReadCloseStream(accepted) else accepted
         val io: IoStream
         val alpn: String?
         if (tls != null) {
@@ -626,6 +630,31 @@ internal suspend fun readBody(body: StreamBody, limit: Long, reserveCapacity: (I
 }
 
 private val EMPTY = ByteArray(0)
+
+// Reactor-confined. HTTP/1 cancels its disconnect watch immediately before close.
+// In neton-io 0.4.1 the io_uring read slot remains busy until the cancellation CQE.
+// Don't return that descriptor number to accept() while the old read still owns it.
+internal class CancelledReadCloseStream(private val stream: IoStream) : IoStream by stream {
+    private var reader: Job? = null
+    private var closing = false
+
+    override suspend fun read(dst: Buffer): Int {
+        check(reader == null) { "Concurrent stream read" }
+        reader = currentCoroutineContext()[Job]
+        try {
+            return stream.read(dst)
+        } finally {
+            reader = null
+            if (closing) stream.close()
+        }
+    }
+
+    override fun close() {
+        if (closing) return
+        // A live reader may need close itself to wake it (e.g. graceful shutdown).
+        if (reader?.isCancelled == true) closing = true else stream.close()
+    }
+}
 
 /**
  * A client that does not finish sending its body within `requestBodyTimeoutMillis`: 408 (RFC 9110

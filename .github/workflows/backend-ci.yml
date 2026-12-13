@@ -484,6 +484,7 @@ jobs:
       - name: Durable HTTP crash and receipt contracts
         shell: bash
         env:
+          NETON_CENTRAL_MAX_ATTEMPTS: '6'
           PGUSER: neton_gate
           PGPASSWORD: disposable_gate_only
           PGPORT: "16439"
@@ -732,7 +733,8 @@ jobs:
         run: |
           tests=(--tests 'neton.http.diagnostics.*' --tests '*ServiceCallsTest' --tests '*ConsulServiceCatalogTest')
           if [[ "$RUNNER_OS" == Linux ]]; then
-            tests+=(--tests '*liveAddressWithdrawalPreservesOnlyTheAlreadyAdmittedRequest')
+            tests+=(--tests '*liveAddressWithdrawalPreservesOnlyTheAlreadyAdmittedRequest'
+              --tests '*CancelledReadCloseTest*' --tests '*shortConnectionsSurviveConcurrentWatchCancellation')
           fi
           ${{ matrix.gradle }} --no-daemon --warning-mode=fail -I tools/ci/require-published-dependencies.init.gradle \
             -Pnetonstream.local=false :neton-http:${{ matrix.target }}Test "${tests[@]}" \
