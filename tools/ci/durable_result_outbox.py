@@ -965,6 +965,22 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                 UPDATE nd_async_result_outbox SET wire=:'wire',lease_until=clock_timestamp()-interval '1 second'
                 WHERE receipt_id=:'id';
             """, wire=modified, id=receipt)
+            if corrupt == "late":
+                receiver_sql("""
+                    CREATE SEQUENCE quarantine_witness;
+                    CREATE FUNCTION delay_quarantine() RETURNS trigger LANGUAGE plpgsql AS $$
+                    BEGIN
+                        IF NEW.attempts=2 AND NEW.state='LEASED' THEN
+                            NEW.lease_until := clock_timestamp()+interval '500 milliseconds';
+                        ELSIF OLD.attempts=2 AND NEW.state='NEEDS_ATTENTION' AND OLD.lease_until>clock_timestamp() THEN
+                            PERFORM nextval('quarantine_witness');
+                            PERFORM pg_sleep_until(OLD.lease_until+interval '1 millisecond');
+                        END IF;
+                        RETURN NEW;
+                    END $$;
+                    CREATE TRIGGER delay_quarantine BEFORE UPDATE ON nd_async_result_outbox
+                        FOR EACH ROW EXECUTE FUNCTION delay_quarantine();
+                """)
             other_id = dict(identity, messageId="after-invalid", invocationId="after-invalid")
             status, second_operation = request(sender, "/outbox/results/register", json.dumps(dict(
                 key="after-invalid", retentionUntil=expiry + 600,
@@ -977,7 +993,12 @@ def run(binary, migrate=False, exhaust=False, capacity=0, expired=False, callbac
                     SELECT state,attempts,lease_token IS NULL,coalesce(last_failure,'') FROM nd_async_result_outbox
                     WHERE receipt_id=:'id';
                 """, id=receipt)
-            isolated = f"NEEDS_ATTENTION|2|t|{failure}"
+            isolated = f"NEEDS_ATTENTION|{3 if corrupt == 'late' else 2}|t|{failure}"
+            if corrupt == "late":
+                wait_for(lambda: quarantine_state(receiver_sql), lambda state: state.startswith("NEEDS_ATTENTION|"),
+                         "expired quarantine reclaimed")
+                expect(receiver_sql("SELECT is_called FROM quarantine_witness;"), "t")
+                expect(quarantine_state(receiver_sql), isolated)
             if migrate:
                 assert failure
                 wait_for(lambda: quarantine_state(receiver_sql), lambda state: state == isolated,
@@ -1345,6 +1366,7 @@ if __name__ == "__main__":
     run(binary, migrate=True, callback=True)
     run(binary, migrate=True, reserved_sink=True)
     run(binary, reserved_sink=True, corrupt="malformed")
+    run(binary, reserved_sink=True, corrupt="late")
     run(binary, reserved_sink=True, corrupt="binding")
     run(binary, reserved_sink=True, corrupt="legacy")
     run(binary, migrate=True, reserved_sink=True, corrupt="malformed")

@@ -437,6 +437,15 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
             }
         }
 
+    private class SettlementExpired : RuntimeException()
+
+    private suspend fun <R> settle(block: suspend DbContext.() -> R): R? = try {
+        dispatchTransaction(block)
+    } catch (_: SettlementExpired) {
+        // Losing a lease is not an alarm. The successor owns the terminal decision.
+        null
+    }
+
     private suspend fun dispatch(transport: NetonHttpResultTransport, onAttention: () -> Unit, bound: Boolean,
         invalidFailure: String?): Boolean {
         var swept = 0L
@@ -491,19 +500,36 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
         if (row == null) return false
         val key = mapOf("receipt" to row.string("id"), "token" to row.string("token"))
         val owned = "receipt_id=CAST(:receipt AS uuid) AND lease_token=CAST(:token AS uuid)"
+        suspend fun DbContext.lockCutoff(): String? = fetchAll("""
+            SELECT LEAST(lease_until,to_timestamp(send_until))::text AS cutoff
+            FROM nd_async_result_outbox WHERE $owned FOR UPDATE
+        """.trimIndent(), key).singleOrNull()?.string("cutoff")
+
+        // Roll back late settlement including any capacity released by the update.
+        suspend fun DbContext.verifySettlement(state: String, cutoff: String) {
+            val live = fetchAll("""
+                SELECT clock_timestamp()<CAST(:cutoff AS timestamptz) AS live
+                FROM nd_async_result_outbox WHERE receipt_id=CAST(:receipt AS uuid)
+                  AND state=:state AND lease_token IS NULL AND lease_until IS NULL
+            """.trimIndent(), mapOf("receipt" to key.getValue("receipt"), "state" to state,
+                "cutoff" to cutoff)).single().boolean("live")
+            if (!live) throw SettlementExpired()
+        }
+
         val push = row.readStoredResult(bound)
         if (push == null) {
-            val quarantined = dispatchTransaction {
+            val quarantined = settle {
                 inboxAdmission(scope, InboxProfile.ASYNC)
-                if (fetchAll("SELECT 1 FROM nd_async_result_outbox WHERE $owned FOR UPDATE", key).isEmpty())
-                    return@dispatchTransaction false
-                execute("""
+                val cutoff = lockCutoff() ?: return@settle false
+                val updated = execute("""
                     UPDATE nd_async_result_outbox SET state='NEEDS_ATTENTION',lease_token=NULL,lease_until=NULL,
                         last_failure=CAST(:failure AS text)
                     WHERE $owned AND LEAST(lease_until,to_timestamp(send_until))>clock_timestamp()
                 """.trimIndent(), key + ("failure" to invalidFailure)) == 1L
+                if (updated) verifySettlement("NEEDS_ATTENTION", cutoff)
+                updated
             }
-            if (quarantined) reportWorkerFailure(onAttention)
+            if (quarantined == true) reportWorkerFailure(onAttention)
             return true
         }
         val clock = TimeSource.Monotonic.markNow()
@@ -521,14 +547,11 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
             withDeliveryParent(trace, row.stringOrNull("receiver_parent_span_id")) { transport.deliver(push) }
         } == true
         val ceiling = (250L shl (row.int("attempts") - 1)).coerceAtMost(5_000)
-        val state = dispatchTransaction {
+        val state = settle {
             inboxAdmission(scope, InboxProfile.ASYNC)
             // A lock-only blocker need not make PostgreSQL re-evaluate an UPDATE predicate.
             // Acquire the row first so the lease check below uses time after the wait.
-            val cutoff = fetchAll("""
-                SELECT LEAST(lease_until,to_timestamp(send_until))::text AS cutoff
-                FROM nd_async_result_outbox WHERE $owned FOR UPDATE
-            """.trimIndent(), key).singleOrNull()?.string("cutoff") ?: return@dispatchTransaction null
+            val cutoff = lockCutoff() ?: return@settle null
             val settled = fetchAll("""
                 UPDATE nd_async_result_outbox SET lease_token=NULL,lease_until=NULL,
                     state=CASE WHEN :confirmed THEN 'CONFIRMED'
@@ -541,15 +564,9 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
                 WHERE $owned AND LEAST(lease_until,to_timestamp(send_until))>clock_timestamp()
                 RETURNING state
             """.trimIndent(), key + mapOf("confirmed" to confirmed, "retry" to Random.nextLong(ceiling / 2, ceiling + 1)))
-                .singleOrNull()?.string("state") ?: return@dispatchTransaction null
-            // A late ACK must roll back the confirmation and any capacity released by the update.
+                .singleOrNull()?.string("state") ?: return@settle null
             check((settled == "CONFIRMED") == confirmed)
-            check(fetchAll("""
-                SELECT 1 FROM nd_async_result_outbox WHERE receipt_id=CAST(:receipt AS uuid)
-                  AND state=:state AND lease_token IS NULL AND lease_until IS NULL
-                  AND clock_timestamp()<CAST(:cutoff AS timestamptz)
-            """.trimIndent(), mapOf("receipt" to key.getValue("receipt"), "state" to settled,
-                "cutoff" to cutoff)).size == 1)
+            verifySettlement(settled, cutoff)
             settled
         }
         if (state == "NEEDS_ATTENTION") reportWorkerFailure(onAttention)

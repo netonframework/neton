@@ -141,6 +141,27 @@ def measure(sql, port, auth, profile, count, concurrency, deadline, operation=No
                 requestsPerSecond=count * 1e9 / wall, **observed)
 
 
+def linux_transport_counts(proc):
+    descriptors = list((proc / "fd").iterdir())
+    counts = dict(openDescriptors=len(descriptors), threads=len(list((proc / "task").iterdir())),
+                  ioUring=0, epoll=0, sockets=0)
+    for fd in descriptors:
+        try:
+            target = os.readlink(fd)
+        except FileNotFoundError:
+            continue  # A connection closed since the directory snapshot.
+        if target in ("anon_inode:[io_uring]", "anon_inode:io_uring"):
+            counts["ioUring"] += 1
+        elif target == "anon_inode:[eventpoll]":
+            counts["epoll"] += 1
+        elif target.startswith("socket:"):
+            counts["sockets"] += 1
+    # Never include arbitrary exception messages, descriptor paths or request headers.
+    counts["connectionFaults"] = (proc / "cwd" / "process.log").read_bytes().count(
+        b"neton-io: connection closed after error:")
+    return counts
+
+
 def profile_run(binary, profile, count=128, concurrency=16):
     # Do not charge a later variant for scanning an earlier variant's retained history.
     with ExitStack() as stack:
@@ -169,8 +190,7 @@ def profile_run(binary, profile, count=128, concurrency=16):
                 metrics["sqlCalls"] = sum(row[1] for row in statements(sql).values())
                 proc = Path(f"/proc/{server.pid}")
                 if proc.exists():
-                    metrics["openDescriptors"] = len(list((proc / "fd").iterdir()))
-                    metrics["threads"] = len(list((proc / "task").iterdir()))
+                    metrics.update(linux_transport_counts(proc))
             except Exception as probe_error:
                 metrics["probeFailure"] = type(probe_error).__name__
             print(json.dumps(metrics), file=sys.stderr, flush=True)

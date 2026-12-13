@@ -119,7 +119,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
         terminal_wait=False, next_hop=False, prepare_successor=None):
     assert not terminal_wait or migrate
     assert not next_hop or migrate
-    assert not settlement_lock or (migrate and settlement_lock in ("checkpoint", "intent", "live"))
+    assert not settlement_lock or (migrate and settlement_lock in ("checkpoint", "intent", "live", "write", "lease"))
     assert not dependencies or migrate
     assert not timer_dependency or dependencies
     assert not dependency_group or len(dependencies) >= 2
@@ -1110,18 +1110,48 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 tick = pool.submit(progress)
                 expect(normal_committed.wait(5), True)
                 expect(call("move-freeze", plan, operator), (409, b"FENCED"))
-                relation = "ns_serial_saga" if settlement_lock == "checkpoint" else "ns_serial_saga_intent"
-                with _hold_fixture_lock(coordinator, f"SELECT pg_backend_pid() FROM {relation} FOR UPDATE;",
-                                        "in-flight settlement across drain cutoff") as waiting:
+                if settlement_lock in ("write", "lease"):
+                    coordinator("""
+                        CREATE SEQUENCE settlement_witness;
+                        CREATE FUNCTION stall_transition() RETURNS trigger LANGUAGE plpgsql AS $$
+                        DECLARE cutoff timestamptz;
+                        BEGIN
+                            SELECT least(drain_deadline,to_timestamp(OLD.lease_until_ms/1000.0))
+                              INTO STRICT cutoff FROM ns_serial_saga_cutover;
+                            IF cutoff>clock_timestamp() THEN
+                                PERFORM nextval('settlement_witness');
+                                PERFORM pg_sleep_until(cutoff+interval '1 millisecond');
+                            END IF;
+                            RETURN NULL;
+                        END $$;
+                        CREATE TRIGGER stall_transition AFTER UPDATE OF result_json ON ns_serial_saga_intent
+                            FOR EACH ROW EXECUTE FUNCTION stall_transition();
+                    """)
+                    if settlement_lock == "lease":
+                        coordinator("""
+                            UPDATE ns_serial_saga_intent SET lease_until_ms=
+                                floor(extract(epoch FROM clock_timestamp())*1000)::bigint+500;
+                        """)
+                    else:
+                        coordinator("""
+                            UPDATE ns_serial_saga_cutover SET drain_deadline=clock_timestamp()+interval '500 milliseconds';
+                        """)
                     release_normal_reply.set()
-                    waiting(1)
-                    if settlement_lock != "live":
-                        expect(coordinator("""
-                            UPDATE ns_serial_saga_cutover SET drain_deadline=clock_timestamp()+interval '250 milliseconds'
-                            WHERE phase='DRAINING' AND drain_deadline>clock_timestamp() RETURNING phase;
-                        """), "DRAINING")
-                        coordinator("SELECT pg_sleep_until(drain_deadline+interval '1 millisecond') FROM ns_serial_saga_cutover;")
-                tick.result(timeout=5)
+                    tick.result(timeout=5)
+                    expect(coordinator("SELECT is_called FROM settlement_witness;"), "t")
+                else:
+                    relation = "ns_serial_saga" if settlement_lock == "checkpoint" else "ns_serial_saga_intent"
+                    with _hold_fixture_lock(coordinator, f"SELECT pg_backend_pid() FROM {relation} FOR UPDATE;",
+                                            "in-flight settlement across drain cutoff") as waiting:
+                        release_normal_reply.set()
+                        waiting(1)
+                        if settlement_lock != "live":
+                            expect(coordinator("""
+                                UPDATE ns_serial_saga_cutover SET drain_deadline=clock_timestamp()+interval '250 milliseconds'
+                                WHERE phase='DRAINING' AND drain_deadline>clock_timestamp() RETURNING phase;
+                            """), "DRAINING")
+                            coordinator("SELECT pg_sleep_until(drain_deadline+interval '1 millisecond') FROM ns_serial_saga_cutover;")
+                    tick.result(timeout=5)
             original = json.dumps(evidence["reserve"])
             discarded = [line for line in process_log(proc.pid).splitlines() if line.startswith("SERIAL_SAGA_REPLY_DISCARDED")]
             if settlement_lock == "live":
@@ -1135,8 +1165,12 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 expect(coordinator("""
                     SELECT attempt,result_json IS NULL,lease_until_ms>extract(epoch FROM clock_timestamp())*1000,
                         (SELECT count(*) FROM ns_serial_saga_worker_capacity) FROM ns_serial_saga_intent;
-                """), "1|t|t|0")
-                expect(discarded, ["SERIAL_SAGA_REPLY_DISCARDED reason=FENCED_WRITER"])
+                """), "1|t|f|0" if settlement_lock == "lease" else "1|t|t|0")
+                expect(coordinator("SELECT count(*) FROM ns_serial_saga_pending_capacity;"), "0")
+                reason = "STALE_CLAIM" if settlement_lock == "lease" else "FENCED_WRITER"
+                expect(discarded, [f"SERIAL_SAGA_REPLY_DISCARDED reason={reason}"])
+                if settlement_lock == "lease":
+                    coordinator("UPDATE ns_serial_saga_cutover SET drain_deadline=clock_timestamp()-interval '1 second';")
                 expect(call("result", original), (200, b"RECORDED"))
                 coordinator("UPDATE ns_serial_saga_intent SET lease_until_ms=1;")
             frozen = call("move-freeze", plan, operator)
@@ -2167,7 +2201,7 @@ if __name__ == "__main__":
     run(binary, manual=True)
     run(binary, migrate=True, terminal_wait=True)
     run(binary, migrate=True, next_hop=True)
-    for relation in ("checkpoint", "intent", "live"):
+    for relation in ("checkpoint", "intent", "live", "write", "lease"):
         run(binary, migrate=True, settlement_lock=relation)
     run(binary, takeover=True)
     run(binary, automatic=True)

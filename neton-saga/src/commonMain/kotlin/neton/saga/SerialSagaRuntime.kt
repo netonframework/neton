@@ -248,12 +248,20 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
                     else -> exchange()
                 }
             }
-            val discarded = writeDb.transaction {
-                if (serialSagaWriterAuthorized(scope, writerEpoch, runtime = writeDb, settling = true)) finish(work, result)
-                else {
-                    work.permit?.let { checkNotNull(serialCapacityGate).releaseWorker(it) }
-                    SagaDiscardedReplyReason.FENCED_WRITER.takeIf { result != null }
+            val discarded = try {
+                writeDb.transaction {
+                    if (serialSagaWriterAuthorized(scope, writerEpoch, runtime = writeDb, settling = true)) finish(work, result)
+                    else {
+                        work.permit?.let { checkNotNull(serialCapacityGate).releaseWorker(it) }
+                        SagaDiscardedReplyReason.FENCED_WRITER.takeIf { result != null }
+                    }
                 }
+            } catch (late: LateSettlement) {
+                // Rollback restored the permit too. Only release this attempt's token.
+                work.permit?.let { permit ->
+                    writeDb.transaction { checkNotNull(serialCapacityGate).releaseWorker(permit) }
+                }
+                late.reason.takeIf { result != null }
             }
             if (discarded != null) {
                 reportWorkerObservation { onDiscardedReply(discarded) }
@@ -467,6 +475,8 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
         return Work.Call(pending.copy(attempt = pending.attempt + 1, leaseUntil = lease), permit)
     }
 
+    private class LateSettlement(val reason: SagaDiscardedReplyReason) : RuntimeException()
+
     private suspend fun DbContext.finish(call: Work.Call, result: SagaStepResult?): SagaDiscardedReplyReason? {
         call.permit?.let { checkNotNull(serialCapacityGate).releaseWorker(it) }
         val ref = call.invocation.intent.ref
@@ -481,14 +491,17 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
         if (saga.current != ref.invocationId || current.attempt != call.invocation.attempt ||
             (current.leaseUntil ?: 0) <= time || saga.state == SerialSagaState.NEEDS_ATTENTION)
             return stale
-        if (result != null) {
-            val applied = applyResult(saga, current, result, time)
-            if (applied == SagaResultDisposition.APPLIED || applied == SagaResultDisposition.DEFINITION_UNAVAILABLE) return null
+        val applied = result?.let { applyResult(saga, current, it, time) }
+        if (applied != SagaResultDisposition.APPLIED && applied != SagaResultDisposition.DEFINITION_UNAVAILABLE) {
+            check(execute("""
+                UPDATE ns_serial_saga_intent SET lease_until_ms=NULL,due_ms=:due
+                WHERE invocation_id=:inv AND attempt=:attempt
+            """.trimIndent(), current.args + ("due" to minOf(time + current.retryMillis, current.intent.deadlineEpochMillis))) == 1L)
         }
-        check(execute("""
-            UPDATE ns_serial_saga_intent SET lease_until_ms=NULL,due_ms=:due
-            WHERE invocation_id=:inv AND attempt=:attempt
-        """.trimIndent(), current.args + ("due" to minOf(time + current.retryMillis, current.intent.deadlineEpochMillis))) == 1L)
+        // A transition can block on successor capacity or checkpoint writes after both row locks.
+        if (!serialSagaWriterAuthorized(scope, writerEpoch, runtime = writeDb, settling = true))
+            throw LateSettlement(SagaDiscardedReplyReason.FENCED_WRITER)
+        if (now() >= checkNotNull(current.leaseUntil)) throw LateSettlement(SagaDiscardedReplyReason.STALE_CLAIM)
         return null
     }
 
