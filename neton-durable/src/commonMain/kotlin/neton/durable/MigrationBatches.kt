@@ -4,6 +4,8 @@ import kotlinx.serialization.EncodeDefault
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonPrimitive
 import neton.database.api.DbContext
 import neton.database.api.Row
 import neton.database.sql.PostgresDialect
@@ -178,13 +180,53 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
             val bindings = attempt.sortedBy { it.objectKey }
                 .map { bindPayload(query, receipt, it, retainUntilEpochMillis, targetOwner, frozen) }.sortedBy { it.slot }
             val mappings = records.map { mapSource(query, it) }
-            apply(mappings)
-            check(execute("""
+            apply(mappings.toList())
+            if (execute("""
                 UPDATE nd_migration_control SET cursor_pos=:cursor,manifest_version=:version,verified_version=NULL,verified_digest=NULL
-                WHERE resource_id=:resource AND migration_id=:migration
-            """.trimIndent(), scope(authority) + mapOf("cursor" to batch.nextCursor, "version" to version)) == 1L)
+                WHERE resource_id=:resource AND migration_id=:migration AND phase='FROZEN'
+                  AND cursor_pos=:before AND manifest_version=:previous
+            """.trimIndent(), scope(authority) + mapOf("cursor" to batch.nextCursor, "version" to version,
+                "before" to batch.cursor, "previous" to batch.expectedVersion)) != 1L) throw MigrationBatchConflict()
+            checkCheckpoint(authority, batch, receipt, bindings, mappings)
             MigrationBatchReceipt(batch.id, receipt, batch.nextCursor, version, bindings)
         }
+    }
+
+    // Affected-row counts and RETURNING precede AFTER triggers. Check the installed
+    // checkpoint under the original gate, without expiring a batch admitted while live.
+    private suspend fun DbContext.checkCheckpoint(authority: MigrationAuthority, batch: MigrationBatch, receipt: String,
+        bindings: List<MigrationPayloadBinding>, mappings: List<MigrationRecordMapping>) {
+        val expected = JsonArray(mappings.map { mapping ->
+            val record = mapping.source
+            val id = record.identity
+            JsonArray(listOf(id.resource, id.table, id.key, id.consumer, record.digest,
+                record.externalIdempotencyKey, mapping.targetId).map { JsonPrimitive(it) } + JsonPrimitive(mapping.created))
+        })
+        val rows = fetchAll("""
+            SELECT b.receipt_id::text AS receipt,p.slot,p.tenant,p.object_key::text AS object_key,p.digest,p.size_bytes
+            FROM nd_migration_control c JOIN nd_migration_batch b USING(resource_id,migration_id)
+            LEFT JOIN nd_migration_batch_payload p USING(resource_id,migration_id,batch_id)
+            WHERE c.resource_id=:resource AND c.migration_id=:migration AND b.batch_id=:batch
+              AND c.plan_digest=:plan AND c.controller_token=:token AND c.phase='FROZEN'
+              AND c.verified_version IS NULL AND c.verified_digest IS NULL
+              AND c.cursor_pos=:after AND c.manifest_version=:version
+              AND b.request_digest=:digest AND b.cursor_before=:before AND b.cursor_after=c.cursor_pos
+              AND b.manifest_version=c.manifest_version AND b.receipt_id=CAST(:receipt AS uuid)
+              AND NOT EXISTS (
+                  SELECT FROM jsonb_array_elements(CAST(:records AS jsonb)) e
+                  LEFT JOIN nd_migration_mapping m ON m.resource_id=:resource AND m.migration_id=:migration
+                    AND m.source_resource=e->>0 AND m.source_table=e->>1 AND m.source_key=e->>2 AND m.source_consumer=e->>3
+                  WHERE m.target_id IS NULL OR m.record_digest<>e->>4 OR m.external_idempotency_key<>e->>5
+                    OR m.target_id::text<>e->>6 OR (m.batch_id=:batch)<>(e->>7)::boolean
+              )
+            LIMIT 101
+        """.trimIndent(), scope(authority) + mapOf("batch" to batch.id, "plan" to authority.planDigest,
+            "token" to authority.controllerToken, "after" to batch.nextCursor, "version" to batch.expectedVersion + 1,
+            "digest" to batch.requestDigest, "before" to batch.cursor, "receipt" to receipt, "records" to expected.toString()))
+        if (rows.isEmpty() || rows.mapNotNull { row ->
+                row.stringOrNull("slot")?.let { MigrationPayloadBinding(it, row.string("tenant"), row.string("object_key"),
+                    row.string("digest"), row.long("size_bytes")) }
+            }.sortedBy { it.slot } != bindings) throw MigrationBatchConflict()
     }
 
     private suspend fun DbContext.bindPayload(query: Map<String, String>, receipt: String,
@@ -606,7 +648,10 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
                 RETURNING receipt_id::text AS receipt
             """.trimIndent(), scope(authority) + ("outbox" to manifest)).single().string("receipt")
             setCutoverPhase(authority, "RETIRED")
-            MigrationRetirementReceipt(plan, receipt, manifest)
+            val expected = MigrationRetirementReceipt(plan, receipt, manifest)
+            val saved = checkedCutover(plan, control, plan.sourceSnapshotDigest)
+            if (retirementReceipt(plan, saved) != expected) throw MigrationBatchConflict()
+            expected
         }
     }
 
@@ -856,8 +901,21 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
             setCutoverPhase(authority, "ACTIVATED")
             // Only the first opening owns a frozen snapshot. Replays may observe legitimate new work.
             checkInstalled?.invoke(this)
-            MigrationActivationReceipt(plan, proof.receiptId, receipt, version, digest, frozenGroup)
+            val expected = MigrationActivationReceipt(plan, proof.receiptId, receipt, version, digest, frozenGroup)
+            val saved = checkedCutover(plan, control, digest)
+            checkFrozen(saved)
+            if (saved.stringOrNull("activation_group") != expectedGroup ||
+                activationReceipt(plan, version, digest, saved) != expected) throw MigrationBatchConflict()
+            expected
         }
+    }
+
+    private suspend fun DbContext.checkedCutover(plan: MigrationCutoverPlan, before: Row, digest: String): Row {
+        val saved = cutover(plan, includeGroupedEvidence = true)
+        if (saved.string("controller_token") != before.string("controller_token") ||
+            saved.long("cursor_pos") != before.long("cursor_pos") ||
+            !verified(saved, before.long("manifest_version"), digest)) throw MigrationBatchConflict()
+        return saved
     }
 
     private suspend fun DbContext.cutover(plan: MigrationCutoverPlan, includeGroupedEvidence: Boolean = false): Row {
@@ -868,7 +926,9 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
             to_jsonb(a)->>'frozen_version_profile_digest' AS activation_frozen_profile
         """.trimIndent() else ""
         val row = fetchAll("""
-            SELECT c.plan_digest,c.phase,p.source_resource,p.source_epoch,p.target_resource,p.target_epoch,
+            SELECT c.plan_digest,c.phase,c.controller_token,c.cursor_pos,c.manifest_version,c.verified_digest,
+                c.verified_version=c.manifest_version AND c.verified_version IS NOT NULL AS verified,
+                p.source_resource,p.source_epoch,p.target_resource,p.target_epoch,
                 p.target_incarnation::text AS target_incarnation,p.source_snapshot_digest,p.outbox_managed,p.activation_group,
                 to_jsonb(p)->>'closed_external_profile_digest' AS closed_external_profile_digest,
                 to_jsonb(p)->>'closed_external_group_roster_digest' AS closed_external_group_roster_digest,
@@ -989,7 +1049,8 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
                     .single().boolean("held")) throw MigrationBatchConflict()
             val row = fetchAll("""
                 SELECT c.plan_digest,c.controller_token,c.phase,c.cursor_pos,c.manifest_version,c.verified_digest,
-                    c.verified_version IS NOT NULL AS verified,p.resource_id IS NOT NULL AS cutover,
+                    c.verified_version=c.manifest_version AND c.verified_version IS NOT NULL AS verified,
+                    p.resource_id IS NOT NULL AS cutover,
                     (to_jsonb(p)->>'frozen_version_profile_digest' IS NOT NULL) AS frozen_version_target,
                     COALESCE(p.source_resource=c.resource_id,false) AS cutover_source
                 FROM nd_migration_control c LEFT JOIN nd_migration_cutover p USING (resource_id,migration_id)

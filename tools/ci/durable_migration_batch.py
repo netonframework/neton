@@ -84,6 +84,36 @@ def run(binary):
         expect(snapshot(), "1|1|1|FROZEN|1|1")
         winning_key = copy("two")
         second = f"controller|second|1|1|2|two|{winning_key}|legacy-b|message-b:42".encode()
+        sql("""
+            CREATE SEQUENCE checkpoint_fault;
+            CREATE FUNCTION damage_checkpoint() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                CASE TG_ARGV[0]
+                    WHEN 'cursor' THEN NEW.cursor_pos := NEW.cursor_pos+1;
+                    WHEN 'token' THEN NEW.controller_token := 'other';
+                    WHEN 'receipt' THEN UPDATE nd_migration_batch SET receipt_id=gen_random_uuid() WHERE batch_id='second';
+                    WHEN 'mapping' THEN UPDATE nd_migration_mapping SET external_idempotency_key='changed' WHERE batch_id='second';
+                    WHEN 'binding' THEN UPDATE nd_migration_batch_payload SET size_bytes=size_bytes+1 WHERE batch_id='second';
+                END CASE;
+                PERFORM nextval('checkpoint_fault');
+                RETURN NEW;
+            END $$;
+        """)
+        for index, fault in enumerate(("cursor", "token", "receipt", "mapping", "binding"), 1):
+            sql("""
+                CREATE TRIGGER damage_checkpoint BEFORE UPDATE OF cursor_pos ON nd_migration_control
+                    FOR EACH ROW EXECUTE FUNCTION damage_checkpoint(:'fault');
+            """, fault=fault)
+            expect(call("batch", second, other_port), (409, b"CONFLICT"))
+            expect(sql("SELECT last_value,is_called FROM checkpoint_fault;"), f"{index}|t")
+            expect(snapshot(), "1|1|1|FROZEN|1|1")
+            expect(sql("SELECT controller_token,verified_digest FROM nd_migration_control;"), f"controller|{digest_one}")
+            expect(sql("SELECT count(*) FROM nd_migration_mapping;"), "1")
+            expect(sql("SELECT count(*) FROM nd_migration_batch_payload;"), "0")
+            expect(sql("SELECT state FROM nd_payload WHERE object_key=:'key';", key=winning_key), "STAGED")
+            sql("DROP TRIGGER damage_checkpoint ON nd_migration_control;")
+        sql("DROP FUNCTION damage_checkpoint(); DROP SEQUENCE checkpoint_fault;")
+        print("DC-50 checkpoint PASS: cursor, token, receipt, mapping and payload drift each roll back the batch")
         with socket.create_connection(("127.0.0.1", other_port), timeout=10) as conn:
             head = (f"POST /migration/batch HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {auth}\r\n"
                     f"Content-Length: {len(second)}\r\nConnection: close\r\n\r\n").encode()
@@ -270,6 +300,24 @@ def cross_db_cutover(binary):
         expect(request(dest_a, "/migration/activate", f"controller|1|{digest}", auth), (409, b"CONFLICT"))
         expect(call(dest_a, "activate"), (409, b"CONFLICT"))  # Verified target alone cannot open.
 
+        source_sql("""
+            CREATE SEQUENCE bad_retirement;
+            CREATE FUNCTION substitute_manifest() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                NEW.outbox_manifest := repeat('a',64);
+                PERFORM nextval('bad_retirement');
+                RETURN NEW;
+            END $$;
+            CREATE TRIGGER substitute_manifest BEFORE INSERT ON nd_migration_retirement
+                FOR EACH ROW EXECUTE FUNCTION substitute_manifest();
+        """)
+        expect(call(origin_a, "retire"), (409, b"CONFLICT"))
+        expect(source_sql("""
+            SELECT is_called,phase,(SELECT count(*) FROM nd_migration_retirement)
+            FROM bad_retirement CROSS JOIN nd_migration_control WHERE resource_id='origin';
+        """), "t|FROZEN|0")
+        source_sql("DROP TRIGGER substitute_manifest ON nd_migration_retirement;")
+
         with ThreadPoolExecutor(max_workers=1) as pool:
             with hold_table(source_sql, "migration_commit_gate") as blocked:
                 pending = pool.submit(call, origin_a, "retire")
@@ -288,6 +336,26 @@ def cross_db_cutover(binary):
         expect(call(dest_a, "activate", body(manifest="f" * 64)), (409, b"CONFLICT"))
         expect(call(dest_a, "activate", body(dict(plan, targetIncarnation=other["targetIncarnation"]))),
                (409, b"CONFLICT"))
+
+        sql_a("""
+            CREATE SEQUENCE bad_activation;
+            CREATE FUNCTION substitute_proof() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                NEW.retirement_id := gen_random_uuid();
+                PERFORM nextval('bad_activation');
+                RETURN NEW;
+            END $$;
+            CREATE TRIGGER substitute_proof BEFORE INSERT ON nd_migration_activation
+                FOR EACH ROW EXECUTE FUNCTION substitute_proof();
+        """)
+        expect(call(dest_a, "activate"), (409, b"CONFLICT"))
+        expect(sql_a("""
+            SELECT is_called,phase,(SELECT count(*) FROM nd_migration_activation),
+                (SELECT count(*) FROM fixture_import WHERE value='opened')
+            FROM bad_activation CROSS JOIN nd_migration_control WHERE resource_id='dest-a';
+        """), "t|FROZEN|0|0")
+        sql_a("DROP TRIGGER substitute_proof ON nd_migration_activation;")
+        print("DC-47/DC-48 PASS: substituted retirement manifest and activation proof cannot commit")
 
         # Rebuild the same logical target in a separate database, with a registered new
         # incarnation and epoch. Both targets reach the same authoritative source.
