@@ -10,6 +10,7 @@ import neton.database.api.DbContext
 import neton.database.api.DbTransactionBridgeApi
 import neton.database.api.markTransactionRollbackOnly
 import neton.database.api.transactionIdentity
+import neton.database.api.verifyTransactionBeforeCommit
 import neton.database.sql.PostgresDialect
 
 data class SerialSagaCapacityLimits(val physical: Int, val compensationReserve: Int, val resultReserve: Int) {
@@ -221,7 +222,7 @@ class SerialSagaCapacity(
             """.trimIndent(), key)
             val readProfile = """
                 SELECT pending_limit,pending_compensation,pending_result,worker_limit,worker_compensation,worker_result
-                FROM ns_serial_saga_capacity_profile WHERE scope=:scope
+                FROM ns_serial_saga_capacity_profile WHERE scope=:scope FOR SHARE
             """.trimIndent()
             suspend fun matches() = tx.fetchAll(readProfile, key).singleOrNull()?.let { pinned ->
                 pinned.int("pending_limit") == pending.physical &&
@@ -231,19 +232,24 @@ class SerialSagaCapacity(
                     pinned.int("worker_compensation") == workers.compensationReserve &&
                     pinned.int("worker_result") == workers.resultReserve
             }
-            matches()?.let {
-                if (!it) throw SerialSagaCapacityProfileMismatch()
-                return
-            }
-            val inserted = tx.execute("""
+            val existing = matches()
+            if (existing == false) throw SerialSagaCapacityProfileMismatch()
+            if (existing == null) {
+                val inserted = tx.execute("""
                     INSERT INTO ns_serial_saga_capacity_profile
                         (scope,pending_limit,pending_compensation,pending_result,worker_limit,worker_compensation,worker_result)
                     VALUES (:scope,:pl,:pc,:pr,:wl,:wc,:wr)
                 """.trimIndent(), key + limits)
-            if (inserted != 1L || matches() != true) {
-                val failure = SerialSagaCapacityProfileMismatch()
-                tx.markTransactionRollbackOnly(failure)
-                throw failure
+                if (inserted != 1L || matches() != true) {
+                    val failure = SerialSagaCapacityProfileMismatch()
+                    tx.markTransactionRollbackOnly(failure)
+                    throw failure
+                }
+            }
+            // The gate excludes other producers, not deferred writes by this owner.
+            tx.verifyTransactionBeforeCommit {
+                tx.flushSagaWrites()
+                if (matches() != true) throw SerialSagaCapacityProfileMismatch()
             }
         } catch (failure: Exception) {
             if (failure.isPostgresLockUnavailable()) throw RecoveryQueueGateBusy(failure)

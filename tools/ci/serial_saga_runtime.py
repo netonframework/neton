@@ -1668,13 +1668,56 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             return
         if enlisted_start:
             coordinator("CREATE TABLE fixture_start_effect(saga_id uuid PRIMARY KEY);")
-            def counts():
-                return coordinator("""
+            def counts(sql=coordinator):
+                return sql("""
                     SELECT (SELECT count(*) FROM ns_saga_start),(SELECT count(*) FROM ns_serial_saga),
                         (SELECT count(*) FROM ns_serial_saga_intent),
                         (SELECT count(*) FROM ns_serial_saga_pending_capacity),
                         (SELECT count(*) FROM fixture_start_effect);
                 """)
+
+            # Each attempt must roll back even the first pool binding, then admit the same key.
+            for route in ("enqueue-wrong-runtime", "enqueue-wrong-runtime-join"):
+                probe_uri, probe = stack.enter_context(database("coordinator"))
+                install(probe)
+                probe("""
+                    CREATE TABLE fixture_start_effect(saga_id uuid PRIMARY KEY);
+                    CREATE SEQUENCE enlisted_start_seen;
+                    CREATE FUNCTION witness_enlisted_start() RETURNS trigger LANGUAGE plpgsql AS $$
+                    BEGIN
+                        IF EXISTS (
+                            SELECT FROM ns_saga_start b JOIN ns_serial_saga s USING(saga_id)
+                            JOIN ns_serial_saga_intent i ON i.saga_id=s.saga_id AND i.invocation_id=s.current_invocation
+                            JOIN ns_serial_saga_pending_capacity p ON p.invocation_id=i.invocation_id
+                            WHERE b.saga_id=NEW.saga_id AND b.start_key='original'
+                              AND p.scope='serial-fixture' AND p.lane='NORMAL'
+                        ) THEN PERFORM nextval('enlisted_start_seen'); END IF;
+                        RETURN NEW;
+                    END $$;
+                    CREATE TRIGGER witness_enlisted_start AFTER INSERT ON fixture_start_effect
+                        FOR EACH ROW EXECUTE FUNCTION witness_enlisted_start();
+                """)
+                worker, at = boot(probe_uri)
+                capacity_state = """SELECT (SELECT count(*) FROM ns_serial_saga_scope_capacity),
+                                           (SELECT count(*) FROM ns_serial_saga_worker_capacity),
+                                           (SELECT jsonb_agg(p) FROM ns_serial_saga_capacity_profile p);"""
+                before = probe(capacity_state)
+                reply = request(at, "/serial/" + route, start_wire, token)
+                expect(probe("SELECT last_value,is_called FROM enlisted_start_seen;"), "1|t")
+                expect(counts(probe), "0|0|0|0|0")
+                expect(probe(capacity_state), before)
+                expect(reply, (409, b"WRONG_RUNTIME_ROLLBACK"))
+                expect(request(at, "/serial/start-status", "original", token), (404, b"UNKNOWN"))
+                retry = request(at, "/serial/enqueue", start_wire, token)
+                expect(retry[0], 200)
+                expect(request(at, "/serial/start-status", "original", token), retry)
+                expect(request(at, "/serial/enqueue", start_wire, token), retry)
+                expect(probe("SELECT replace(saga_id::text,'-','') FROM fixture_start_effect;"), retry[1].decode())
+                expect(probe("SELECT last_value FROM enlisted_start_seen;"), "2")
+                expect(counts(probe), "1|1|1|1|1")
+                expect(traffic, Counter())
+                stop(worker)
+            print("DC-54 Saga PASS: caught foreign runtime enqueue and JOIN roll back business and capacity; one retry")
 
             # Opening the bridge alone can create the first scope binding.
             coordinator("""
@@ -1695,6 +1738,27 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             coordinator("DROP TRIGGER detach_empty_bridge ON ns_serial_saga_scope_capacity; DROP FUNCTION detach_empty_bridge();")
             expect(call("enqueue-invalid", start_wire), (200, b"REJECTED"))
             expect(coordinator("SELECT pool FROM ns_serial_saga_scope_capacity;"), "serial-fixture")
+            profile = "SELECT to_jsonb(p) FROM ns_serial_saga_capacity_profile p WHERE scope='serial-fixture';"
+            pinned = coordinator(profile)
+            assert pinned
+            coordinator("CREATE SEQUENCE profile_write_seen;")
+            for attempt, field in enumerate(("pending_limit", "worker_limit"), 1):
+                coordinator(f"""
+                    CREATE FUNCTION alter_capacity() RETURNS trigger LANGUAGE plpgsql AS $$
+                    BEGIN
+                        UPDATE ns_serial_saga_capacity_profile SET {field}={field}+1 WHERE scope='serial-fixture';
+                        IF FOUND THEN PERFORM nextval('profile_write_seen'); END IF;
+                        RETURN NULL;
+                    END $$;
+                    CREATE CONSTRAINT TRIGGER alter_capacity AFTER INSERT ON fixture_start_effect
+                        DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION alter_capacity();
+                """)
+                expect(call("enqueue", start_wire), (503, b"CAPACITY_PROFILE_MISMATCH"))
+                expect(coordinator("SELECT last_value,is_called FROM profile_write_seen;"), f"{attempt}|t")
+                expect(coordinator(profile), pinned)
+                expect(counts(), "0|0|0|0|0")
+                expect(traffic, Counter())
+                coordinator("DROP TRIGGER alter_capacity ON fixture_start_effect; DROP FUNCTION alter_capacity();")
             parent = f"00-{trace_id}-{'b' * 16}-01"
             for damage in (
                 "UPDATE ns_serial_saga SET trace_id=repeat('d',32)",

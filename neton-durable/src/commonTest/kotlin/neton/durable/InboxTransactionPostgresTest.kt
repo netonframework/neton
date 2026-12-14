@@ -140,6 +140,27 @@ class InboxTransactionPostgresTest {
         assertEquals(before, observer.applies())
         val stale = checkNotNull(escaped)
         assertFailsWith<IllegalStateException> { stale.apply(id, deadline, credit) }
+        suspend fun rejectedJoin(reject: suspend DbContext.(EnlistedCommittedDelivery) -> Unit) {
+            var caught: IllegalStateException? = null
+            val failure = assertFailsWith<IllegalStateException> {
+                db.transaction(delivery, scope) { staged ->
+                    staged.apply(id, deadline, credit)
+                    assertEquals(before + 1, applies())
+                    caught = assertFailsWith<IllegalStateException> { reject(staged) }
+                    // Return normally. The existing deferred probe must never flush.
+                    assertEquals(1L, execute("INSERT INTO inbox_exit_probe VALUES ('sync-join')"))
+                }
+            }
+            assertSame(checkNotNull(caught), failure)
+            assertNull(read.lookup(id, deadline))
+            assertNull(read.lookup(alias, deadline))
+            assertEquals(before, observer.applies())
+        }
+        rejectedJoin { transaction(CommittedDelivery(db), scope) { fail("foreign committed writer") } }
+        rejectedJoin { transaction(delivery, scope.copy(target = "other")) { fail("foreign committed scope") } }
+        rejectedJoin { CommittedDelivery(db).applyInTransaction(alias, deadline) { fail("foreign direct writer") } }
+        rejectedJoin { it.apply(alias.copy(target = "other"), deadline) { fail("foreign capability scope") } }
+        rejectedJoin { stale.apply(alias, deadline) { fail("expired committed capability") } }
         assertFailsWith<Rollback> {
             db.transaction(delivery, scope) {
                 assertFailsWith<Rollback> {
@@ -404,6 +425,27 @@ class InboxTransactionPostgresTest {
         assertNull(replacement.lookup(id, deadline))
         assertEquals(balance, observer.balance())
         assertFailsWith<IllegalStateException> { checkNotNull(escaped).enqueue(id, deadline, "payload") }
+        val stale = checkNotNull(escaped)
+        suspend fun rejectedJoin(reject: suspend DbContext.() -> Unit) {
+            var caught: IllegalStateException? = null
+            val failure = assertFailsWith<IllegalStateException> {
+                db.transaction(inbox) { staged ->
+                    assertEquals(1L, execute("UPDATE ledger SET balance=balance+1 WHERE id=1"))
+                    staged.enqueue(id, deadline, "payload")
+                    assertEquals("payload", fetchAll("SELECT payload FROM nd_async_inbox WHERE $inboxWhere",
+                        scope.params()).single().string("payload"))
+                    caught = assertFailsWith<IllegalStateException> { reject() }
+                    assertEquals(1L, execute("INSERT INTO inbox_exit_probe VALUES ('async-join')"))
+                }
+            }
+            assertSame(checkNotNull(caught), failure)
+            assertNull(replacement.lookup(id, deadline))
+            assertNull(replacement.lookup(alias, deadline))
+            assertEquals(balance, observer.balance())
+        }
+        rejectedJoin { transaction(AsyncInbox(db, scope)) { fail("foreign async writer") } }
+        rejectedJoin { transaction(AsyncInbox(db, scope.copy(target = "other"))) { fail("foreign async scope") } }
+        rejectedJoin { stale.enqueue(alias, deadline, "payload") }
         assertFailsWith<DeliveryConflict> {
             db.transaction(inbox) { staged ->
                 staged.enqueue(id, deadline, "payload")

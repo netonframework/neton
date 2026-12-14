@@ -7,6 +7,7 @@ import neton.database.adapter.sqlx.isPostgresLockUnavailable
 import neton.database.api.DbContext
 import neton.database.api.DbTransactionBridgeApi
 import neton.database.api.markTransactionRollbackOnly
+import neton.database.api.verifyTransactionBeforeCommit
 import neton.database.sql.PostgresDialect
 
 enum class RecoveryQueueLane { NORMAL, COMPENSATION, RESULT }
@@ -21,6 +22,9 @@ data class RecoveryQueueDenial(val lane: RecoveryQueueLane, val reason: Recovery
 
 /** PostgreSQL has aborted the transaction. Roll it back before retrying admission. */
 class RecoveryQueueGateBusy(cause: Throwable) : IllegalStateException("Recovery queue gate is busy", cause)
+
+/** An admitted queue changed limits inside the transaction. No reservation committed. */
+class RecoveryQueueProfileMismatch : IllegalStateException("Recovery queue profile changed before commit")
 
 /**
  * Pending durable rows, not bytes or available disk space. Each recovery lane can
@@ -135,17 +139,24 @@ class PostgresRecoveryQueueGate(private val scope: String, private val physical:
         val key = mapOf("scope" to scope)
         fetchAll("SELECT pg_advisory_xact_lock(hashtextextended('neton-saga:recovery-queue:'||:scope,0))::text AS locked", key)
         suspend fun matches() = fetchAll("""
-            SELECT physical_limit,compensation_reserve,result_reserve FROM ns_recovery_queue_profile WHERE scope=:scope
+            SELECT physical_limit,compensation_reserve,result_reserve FROM ns_recovery_queue_profile WHERE scope=:scope FOR SHARE
         """.trimIndent(), key).singleOrNull()?.let { pinned ->
             pinned.int("physical_limit") == physical && pinned.int("compensation_reserve") == compensationReserve &&
                 pinned.int("result_reserve") == resultReserve
         }
-        matches()?.let { return it }
+        suspend fun pin(): Boolean {
+            verifyTransactionBeforeCommit {
+                flushSagaWrites()
+                if (matches() != true) throw RecoveryQueueProfileMismatch()
+            }
+            return true
+        }
+        matches()?.let { return it && pin() }
         val inserted = execute("""
             INSERT INTO ns_recovery_queue_profile(scope,physical_limit,compensation_reserve,result_reserve)
             VALUES (:scope,:physical,:compensation,:result)
         """.trimIndent(), key + mapOf("physical" to physical, "compensation" to compensationReserve, "result" to resultReserve))
-        if (inserted == 1L && matches() == true) return true
+        if (inserted == 1L && matches() == true) return pin()
         // A caller can handle a denial locally. Never commit a failed first binding or its trigger effects.
         markTransactionRollbackOnly(IllegalStateException("Recovery queue profile was not persisted as requested"))
         return false

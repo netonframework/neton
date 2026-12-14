@@ -96,6 +96,17 @@ def run(binary):
         expect(call("start-status", "dc18-payment")[0], 404)
         expect(pending(), "0")
         coordinator("DROP TRIGGER rewrite_profile ON ns_recovery_queue_profile;")
+        coordinator("""
+            CREATE CONSTRAINT TRIGGER deferred_profile AFTER INSERT ON ns_recovery_queue_profile
+                DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION fixture_rewrite_profile();
+        """)
+        expect(call("start", f"dc18-payment|1|{expiry}", instance=other_port),
+               (503, b"RECOVERY_QUEUE_PAUSED:PROFILE_MISMATCH"))
+        expect(coordinator("SELECT last_value FROM fixture_capacity_rewrites;"), "2")
+        expect(coordinator("SELECT count(*) FROM ns_recovery_queue_profile;"), "0")
+        expect(call("start-status", "dc18-payment")[0], 404)
+        expect(pending(), "0")
+        coordinator("DROP TRIGGER deferred_profile ON ns_recovery_queue_profile;")
         # Retry the original key and prepare three in-flight workflows using actual participant decisions.
         charging = begin("dc18-payment")
         expect(call("start", f"dc18-blocked|1|{expiry}")[0], 503)
@@ -120,6 +131,26 @@ def run(binary):
         # Hold the first queue insert after admission. PostgreSQL must see both
         # requests blocked before release, including any waiter on the capacity gate.
         keys = ("dc18-normal-a", "dc18-normal-b")
+        # A later producer must not change an already pinned pool through deferred
+        # queue writes. Keep the replacement valid under the SQL constraints.
+        coordinator("""
+            CREATE FUNCTION redirect_reserve() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                UPDATE ns_recovery_queue_profile SET physical_limit=4,compensation_reserve=2;
+                IF FOUND THEN PERFORM nextval('fixture_capacity_rewrites'); END IF;
+                RETURN NULL;
+            END $$;
+            CREATE CONSTRAINT TRIGGER redirect_reserve AFTER INSERT ON saga_queue
+                DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION redirect_reserve();
+        """)
+        expect(call("start", f"{keys[0]}|1|{expiry}", instance=other_port),
+               (503, b"RECOVERY_QUEUE_PAUSED:PROFILE_MISMATCH"))
+        expect(coordinator("SELECT last_value FROM fixture_capacity_rewrites;"), "3")
+        expect(coordinator("SELECT physical_limit,compensation_reserve,result_reserve FROM ns_recovery_queue_profile;"),
+               "3|1|1")
+        expect(call("start-status", keys[0])[0], 404)
+        expect(pending(), "0")
+        coordinator("DROP TRIGGER redirect_reserve ON saga_queue;")
         with ThreadPoolExecutor(max_workers=2) as executor:
             with hold_table(coordinator, "saga_queue") as blocked:
                 requests = [executor.submit(call, "start", f"{key}|1|{expiry}", instance=target)

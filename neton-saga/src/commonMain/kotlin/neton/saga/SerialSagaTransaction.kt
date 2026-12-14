@@ -107,8 +107,13 @@ internal suspend fun <T> enlistedSagaStart(runtime: SerialSagaRuntime, db: DbCon
     val context = currentCoroutineContext()
     context.ensureActive()
     val proof = context[StartScope]
-    check(proof != null && proof.runtime === runtime && proof.owner != null && proof.owner === context[Job] &&
+    check(proof != null && proof.owner != null && proof.owner === context[Job] &&
         proof.identity === db.transactionIdentity()) { "Saga enqueue requires its owning prepared transaction" }
+    if (proof.runtime !== runtime) {
+        val failure = IllegalStateException("Saga enqueue requires its owning prepared transaction")
+        if (proof.checks.isNotEmpty()) db.markTransactionRollbackOnly(failure)
+        throw failure
+    }
     db.requireTransactionCommittable()
     return try {
         block(checkNotNull(proof.writer)).also {

@@ -175,7 +175,7 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
         "1" -> listOf("fixture_start_effect")
         else -> emptyList()
     }
-    val saga = client?.let {
+    fun newRuntime(): SerialSagaRuntime {
         val versions = getEnv("DC03_TRACE_SERIAL_VERSIONS") ?: "1"
         val v1 = SerialSagaDefinition("checkout", 1, schema, steps)
         val v2 = SerialSagaDefinition("checkout", 2, schema,
@@ -186,8 +186,10 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
             "1,2" -> listOf(v1, v2)
             else -> error("Unsupported fixture version set")
         }
-        SerialSagaRuntime(db, scope, definitions, epoch, capacity, businessTables)
+        return SerialSagaRuntime(db, scope, definitions, epoch, capacity, businessTables)
     }
+    val saga = client?.let { newRuntime() }
+    val otherRuntime by lazy { newRuntime() }
     val archive = saga?.archiveStore(60_000)
     val migration = endpoint?.let { SerialSagaMigration(db, it, capacity, businessTables) }
     val controlOrigin = getEnv("DC03_TRACE_MIGRATION_PEER")
@@ -239,6 +241,7 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
         routing {
             get("/ready") { it.response.text(role) }
             val routes = if (saga != null) listOf("enqueue", "enqueue-rollback", "enqueue-caught", "enqueue-invalid", "enqueue-child",
+                "enqueue-wrong-runtime", "enqueue-wrong-runtime-join",
                 "start", "start-status", "status", "tick", "result", "cancel", "cancel-status", "recover", "recover-status", "archive", "archive-status")
             else listOf("dispatch", "query")
             val cutoverRoutes = if (migration != null) listOf("move-prepare", "move-next", "move-reserve", "move-reservation", "move-freeze",
@@ -287,8 +290,10 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
                     if (reply == null) ctx.response.status = HttpStatus.CONFLICT
                     return@post ctx.response.text(reply ?: "FENCED", "application/json")
                 }
+                var caughtRuntimeFailure: IllegalStateException? = null
                 val reply = try { when (operation) {
-                    "enqueue", "enqueue-rollback", "enqueue-caught", "enqueue-invalid", "enqueue-child" -> {
+                    "enqueue", "enqueue-rollback", "enqueue-caught", "enqueue-invalid", "enqueue-child",
+                    "enqueue-wrong-runtime", "enqueue-wrong-runtime-join" -> {
                         val runtime = checkNotNull(saga)
                         val start = json.decodeFromString<SerialStart>(raw)
                         suspend fun enqueue() = runtime.enqueueStart("checkout", start.key, start.version, start.input)
@@ -316,6 +321,21 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
                                 execute("INSERT INTO fixture_start_effect VALUES (CAST(:id AS uuid))", args)
                             }
                             when (operation) {
+                                "enqueue-wrong-runtime", "enqueue-wrong-runtime-join" -> {
+                                    check(pending.created)
+                                    try {
+                                        if (operation == "enqueue-wrong-runtime") {
+                                            otherRuntime.enqueueStart("checkout", start.key, start.version, start.input)
+                                        } else {
+                                            db.transaction<Unit>(otherRuntime) {
+                                                throw AssertionError("Another runtime entered the prepared JOIN")
+                                            }
+                                        }
+                                    } catch (failure: IllegalStateException) {
+                                        // Let the owner return normally; only rollback-only may reject its commit.
+                                        caughtRuntimeFailure = failure
+                                    }
+                                }
                                 "enqueue-child" -> leavePendingBridgeChild()
                                 "enqueue-rollback" -> throw SagaStartConflict()
                                 "enqueue-caught" -> try {
@@ -494,6 +514,9 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
                 } catch (_: SerialSagaPendingCapacityPaused) {
                     ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
                     return@post ctx.response.text("CAPACITY")
+                } catch (_: neton.saga.SerialSagaCapacityProfileMismatch) {
+                    ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                    return@post ctx.response.text("CAPACITY_PROFILE_MISMATCH")
                 } catch (_: SerialSagaWriterFenced) {
                     ctx.response.status = HttpStatus.CONFLICT
                     return@post ctx.response.text("FENCED")
@@ -510,6 +533,10 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
                     ctx.response.status = HttpStatus.CONFLICT
                     return@post ctx.response.text("CONFLICT")
                 } catch (failure: IllegalStateException) {
+                    if (failure === caughtRuntimeFailure) {
+                        ctx.response.status = HttpStatus.CONFLICT
+                        return@post ctx.response.text("WRONG_RUNTIME_ROLLBACK")
+                    }
                     if (operation != "enqueue-child" || failure.message != "Durable transaction has unfinished child jobs")
                         throw failure
                     ctx.response.status = HttpStatus.CONFLICT

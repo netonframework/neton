@@ -799,6 +799,9 @@ fun main(args: Array<String>) {
                             ctx.response.text(receipt?.let { Json.encodeToString(StartWireReceipt(it.sagaId, it.flowVersion)) } ?: "NOT_FOUND")
                         } catch (error: CheckoutRecoveryQueueUnavailable) {
                             ctx.recoveryQueuePaused(error)
+                        } catch (_: neton.saga.RecoveryQueueProfileMismatch) {
+                            ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                            ctx.response.text("RECOVERY_QUEUE_PAUSED:PROFILE_MISMATCH")
                         } catch (_: CheckoutStartUnavailable) {
                             ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
                             ctx.response.text("START_AUTHORITY_UNKNOWN")
@@ -833,6 +836,9 @@ fun main(args: Array<String>) {
                             }
                         } catch (error: CheckoutRecoveryQueueUnavailable) {
                             ctx.recoveryQueuePaused(error)
+                        } catch (_: neton.saga.RecoveryQueueProfileMismatch) {
+                            ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                            ctx.response.text("RECOVERY_QUEUE_PAUSED:PROFILE_MISMATCH")
                         } catch (_: TimerTransactionPaused) {
                             ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
                             ctx.response.text("TIMER_PAUSED")
@@ -866,6 +872,9 @@ fun main(args: Array<String>) {
                                 ctx.response.text(result ?: "CONFLICT")
                             } catch (error: CheckoutRecoveryQueueUnavailable) {
                                 ctx.recoveryQueuePaused(error)
+                            } catch (_: neton.saga.RecoveryQueueProfileMismatch) {
+                                ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                                ctx.response.text("RECOVERY_QUEUE_PAUSED:PROFILE_MISMATCH")
                             } catch (failure: Exception) {
                                 if (!failure.isPostgresLockUnavailable()) throw failure
                                 ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
@@ -915,6 +924,9 @@ fun main(args: Array<String>) {
                             ctx.response.text("READY")
                         } catch (error: CheckoutRecoveryQueueUnavailable) {
                             ctx.recoveryQueuePaused(error)
+                        } catch (_: neton.saga.RecoveryQueueProfileMismatch) {
+                            ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                            ctx.response.text("RECOVERY_QUEUE_PAUSED:PROFILE_MISMATCH")
                         } catch (_: CheckoutHandlerUnavailable) {
                             ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
                             ctx.response.text("HANDLER_UNAVAILABLE")
@@ -931,6 +943,9 @@ fun main(args: Array<String>) {
                             ctx.response.text(Json.encodeToString(saga.receive(ctx.request.text())), "application/json")
                         } catch (error: CheckoutRecoveryQueueUnavailable) {
                             ctx.recoveryQueuePaused(error)
+                        } catch (_: neton.saga.RecoveryQueueProfileMismatch) {
+                            ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                            ctx.response.text("RECOVERY_QUEUE_PAUSED:PROFILE_MISMATCH")
                         } catch (_: CheckoutHandlerUnavailable) {
                             ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
                             ctx.response.text("HANDLER_UNAVAILABLE")
@@ -974,6 +989,9 @@ fun main(args: Array<String>) {
                             ctx.response.text(saga.dispatch(ctx.request.text()))
                         } catch (error: CheckoutRecoveryQueueUnavailable) {
                             ctx.recoveryQueuePaused(error)
+                        } catch (_: neton.saga.RecoveryQueueProfileMismatch) {
+                            ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                            ctx.response.text("RECOVERY_QUEUE_PAUSED:PROFILE_MISMATCH")
                         }
                     }
                 }

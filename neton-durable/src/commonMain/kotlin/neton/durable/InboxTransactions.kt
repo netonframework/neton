@@ -7,6 +7,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import neton.database.api.DbContext
 import neton.database.api.DbTransactionBridgeApi
+import neton.database.api.markTransactionRollbackOnly
 import neton.database.api.transactionIdentity
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
@@ -17,8 +18,9 @@ suspend fun <R> DbContext.transaction(delivery: CommittedDelivery, scope: InboxS
     block: suspend DbContext.(EnlistedCommittedDelivery) -> R): R {
     check(this === delivery.db) { "Committed delivery requires its bound DbContext" }
     if (transactionIdentity() != null) {
-        val enlisted = inboxOwner(scope, InboxProfile.COMMITTED).committed
-        check(enlisted != null && enlisted.delivery === delivery) { "Committed delivery was not prepared" }
+        val owner = inboxOwner(scope, InboxProfile.COMMITTED)
+        val enlisted = owner.committed
+        if (enlisted == null || enlisted.delivery !== delivery) owner.reject("Committed delivery was not prepared")
         return joinedMutation { block(enlisted) }
     }
     return inboxTransaction(scope, InboxProfile.COMMITTED) {
@@ -32,9 +34,8 @@ suspend fun <R> DbContext.transaction(delivery: CommittedDelivery, scope: InboxS
 class EnlistedCommittedDelivery internal constructor(internal val delivery: CommittedDelivery) {
     suspend fun apply(id: DeliveryIdentity, expiresAt: Long, effect: suspend DbContext.() -> Unit) {
         val scope = InboxScope(id.namespace, id.tenant, id.source, id.target)
-        check(delivery.db.inboxOwner(scope, InboxProfile.COMMITTED).committed === this) {
-            "Expired committed delivery enlistment"
-        }
+        val owner = delivery.db.inboxOwner(scope, InboxProfile.COMMITTED)
+        if (owner.committed !== this) owner.reject("Expired committed delivery enlistment")
         delivery.applyInTransaction(id, expiresAt, effect)
     }
 }
@@ -58,8 +59,9 @@ class EnlistedAsyncInbox internal constructor(internal val inbox: AsyncInbox) {
 internal suspend fun <R> DbContext.prepareAsyncInbox(inbox: AsyncInbox, scope: InboxScope,
     block: suspend DbContext.(EnlistedAsyncInbox) -> R): R {
     if (transactionIdentity() != null) {
-        val enlisted = asyncInboxOwner(scope).enlisted
-        check(enlisted != null && enlisted.inbox === inbox) { "Async Inbox was not prepared" }
+        val owner = asyncInboxOwner(scope)
+        val enlisted = owner.enlisted
+        if (enlisted == null || enlisted.inbox !== inbox) owner.reject("Async Inbox was not prepared")
         return joinedMutation { block(enlisted) }
     }
     return inboxTransaction(scope, InboxProfile.ASYNC) {
@@ -70,7 +72,8 @@ internal suspend fun <R> DbContext.prepareAsyncInbox(inbox: AsyncInbox, scope: I
 }
 
 internal suspend fun DbContext.requireAsyncEnlistment(scope: InboxScope, enlisted: EnlistedAsyncInbox) {
-    check(asyncInboxOwner(scope).enlisted === enlisted) { "Expired Async Inbox enlistment" }
+    val owner = asyncInboxOwner(scope)
+    if (owner.enlisted !== enlisted) owner.reject("Expired Async Inbox enlistment")
 }
 
 internal suspend fun DbContext.atAsyncInboxExit(scope: InboxScope, freshDeadline: Long? = null,
@@ -185,8 +188,8 @@ internal suspend fun <R> DbContext.inboxTransaction(
 /** Never acquire a migration gate after the caller has taken business locks. */
 internal suspend fun DbContext.joinCommittedInbox(scope: InboxScope, delivery: CommittedDelivery,
     block: suspend DbContext.() -> Unit) {
-    val prepared = inboxOwner(scope, InboxProfile.COMMITTED).committed
-    check(prepared?.delivery === delivery) { "Different committed delivery writer" }
+    val owner = inboxOwner(scope, InboxProfile.COMMITTED)
+    if (owner.committed?.delivery !== delivery) owner.reject("Different committed delivery writer")
     val expired = joinedMutation {
         // A caller may handle expiry and commit other work. Undo the entire attempted
         // insert, including trigger writes, not just the receipt row.
@@ -245,10 +248,12 @@ private suspend fun DbContext.inboxOwner(scope: InboxScope, profile: InboxProfil
     val context = currentCoroutineContext()
     context.ensureActive()
     val boundary = context[InboxTransaction]
-    check(boundary != null && boundary.db === this && boundary.scope == scope && boundary.profile == profile &&
+    check(boundary != null && boundary.db === this &&
         boundary.owner != null && boundary.owner === context[Job] && boundary.identity === transactionIdentity()) {
         "Inbox requires its exact owner transaction, scope and coroutine"
     }
+    if (boundary.scope != scope || boundary.profile != profile)
+        boundary.reject("Inbox requires its exact owner transaction, scope and coroutine")
     return boundary
 }
 
@@ -321,5 +326,15 @@ private class InboxTransaction(val db: DbContext, val identity: Any, val scope: 
     var acceptUntil: Long? = null
     var terminal: AsyncInboxReceipt? = null
     var verifyResult: (suspend () -> Unit)? = null
+
+    // Only an authenticated owner can abort its staged batch. Before the first
+    // observation a rejected probe has no durable effects to roll back.
+    @OptIn(DbTransactionBridgeApi::class)
+    suspend fun reject(message: String): Nothing {
+        val failure = IllegalStateException(message)
+        if (checks.isNotEmpty()) db.markTransactionRollbackOnly(failure)
+        throw failure
+    }
+
     companion object Key : CoroutineContext.Key<InboxTransaction>
 }
