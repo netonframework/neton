@@ -1,0 +1,28 @@
+// Klib ABI Dump
+// Targets: [linuxArm64, linuxX64, macosArm64, mingwX64]
+// Rendering settings:
+// - Signature version: 2
+// - Show manifest properties: true
+// - Show declarations: true
+
+// Library unique name: <com.netonstream:neton-net>
+abstract interface <#A: out kotlin/Any, #B: in kotlin/Any> neton.net/Codec : neton.io.codec/Decoder<#A>, neton.io.codec/Encoder<#B> // neton.net/Codec|null[0]
+
+final class <#A: kotlin/Any, #B: kotlin/Any> neton.net/MessageConnection { // neton.net/MessageConnection|null[0]
+    constructor <init>(neton.io.core/IoStream, neton.net/Codec<#A, #B>, kotlin/Int = ...) // neton.net/MessageConnection.<init>|<init>(neton.io.core.IoStream;neton.net.Codec<1:0,1:1>;kotlin.Int){}[0]
+
+    final suspend fun awaitInput(): kotlin/Boolean // neton.net/MessageConnection.awaitInput|awaitInput(){}[0]
+    final suspend fun receive(): #A? // neton.net/MessageConnection.receive|receive(){}[0]
+    final suspend fun send(#B) // neton.net/MessageConnection.send|send(1:1){}[0]
+}
+
+final class <#A: kotlin/Any?, #B: kotlin/Any, #C: kotlin/Any, #D: kotlin/Any?> neton.net/MessageEndpoint : neton.core.messaging/MessageDispatcher<#A, #B, #D> { // neton.net/MessageEndpoint|null[0]
+    constructor <init>(kotlin/Function0<neton.net/Codec<#B, #C>>, neton.core.messaging/MessageDispatcher<#A, #B, #D>, kotlin/Int = ...) // neton.net/MessageEndpoint.<init>|<init>(kotlin.Function0<neton.net.Codec<1:1,1:2>>;neton.core.messaging.MessageDispatcher<1:0,1:1,1:3>;kotlin.Int){}[0]
+    constructor <init>(neton.net/Codec<#B, #C>, neton.core.messaging/MessageDispatcher<#A, #B, #D>, kotlin/Int = ...) // neton.net/MessageEndpoint.<init>|<init>(neton.net.Codec<1:1,1:2>;neton.core.messaging.MessageDispatcher<1:0,1:1,1:3>;kotlin.Int){}[0]
+
+    final fun open(neton.io.core/IoStream): neton.net/MessageConnection<#B, #C> // neton.net/MessageEndpoint.open|open(neton.io.core.IoStream){}[0]
+    final suspend fun dispatch(#A, #B): #D // neton.net/MessageEndpoint.dispatch|dispatch(1:0;1:1){}[0]
+}
+
+final fun <#A: kotlin/Any, #B: kotlin/Any> neton.net/Codec(neton.io.codec/Decoder<#A>, neton.io.codec/Encoder<#B>): neton.net/Codec<#A, #B> // neton.net/Codec|Codec(neton.io.codec.Decoder<0:0>;neton.io.codec.Encoder<0:1>){0§<kotlin.Any>;1§<kotlin.Any>}[0]
+final suspend fun <#A: kotlin/Any?, #B: kotlin/Any, #C: kotlin/Any> (neton.net/MessageEndpoint<#A, #B, #C, #C>).neton.net/serve(neton.io.core/IoStream, #A) // neton.net/serve|serve@neton.net.MessageEndpoint<0:0,0:1,0:2,0:2>(neton.io.core.IoStream;0:0){0§<kotlin.Any?>;1§<kotlin.Any>;2§<kotlin.Any>}[0]

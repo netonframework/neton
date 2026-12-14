@@ -787,7 +787,7 @@ jobs:
           fi
 
       - name: Run foundation tests
-        run: ./gradlew --no-daemon --warning-mode=fail -Pnetonstream.local=true -Pnetonstream.local.openssl=true -PnativeTargets=all :neton-core:macosArm64Test :neton-http:macosArm64Test :neton-database:macosArm64Test :neton-logging:macosArm64Test :neton-security:macosArm64Test :neton-cache:macosArm64Test :neton-jobs:macosArm64Test :neton-routing:macosArm64Test :neton-websocket:macosArm64Test :neton-ksp:test
+        run: ./gradlew --no-daemon --warning-mode=fail -Pnetonstream.local=true -Pnetonstream.local.openssl=true -PnativeTargets=all :neton-core:macosArm64Test :neton-http:macosArm64Test :neton-database:macosArm64Test :neton-logging:macosArm64Test :neton-security:macosArm64Test :neton-cache:macosArm64Test :neton-net:macosArm64Test :neton-jobs:macosArm64Test :neton-routing:macosArm64Test :neton-websocket:macosArm64Test :neton-ksp:test
 
       - name: Run storage integration tests
         run: ./gradlew --no-daemon --warning-mode=fail -Pnetonstream.local=true -Pnetonstream.local.openssl=true -PnativeTargets=all :neton-storage:macosArm64Test
@@ -832,7 +832,7 @@ jobs:
             ${{ matrix.gradle }} --no-daemon --console=plain --warning-mode=fail \
             -I tools/ci/require-published-dependencies.init.gradle -Pnetonstream.local=false \
             :neton-core:${{ matrix.target }}Test :neton-cache:${{ matrix.target }}Test \
-            :neton-jobs:${{ matrix.target }}Test :neton-security:${{ matrix.target }}Test
+            :neton-net:${{ matrix.target }}Test :neton-jobs:${{ matrix.target }}Test :neton-security:${{ matrix.target }}Test
 
       - name: Verify HTTP diagnostics and service admission
         shell: bash
@@ -858,7 +858,7 @@ jobs:
             '-I', 'tools/ci/require-published-dependencies.init.gradle',
             '-Pnetonstream.local=false',
             ':neton-core:mingwX64Test', ':neton-cache:mingwX64Test',
-            ':neton-jobs:mingwX64Test', ':neton-security:mingwX64Test'
+            ':neton-net:mingwX64Test', ':neton-jobs:mingwX64Test', ':neton-security:mingwX64Test'
           )
           & .\gradlew.bat @gradleArgs 2>&1 |
             Tee-Object -FilePath $log

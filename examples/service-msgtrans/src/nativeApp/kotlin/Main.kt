@@ -24,7 +24,6 @@ class EchoHandler(private val logic: EchoLogic) : MessageHandler<ServiceContext,
         logic.echo(message)
 }
 
-@Dispatcher
 class EchoDispatcher(private val handler: EchoHandler) : MessageDispatcher<ServiceContext, ByteArray, ByteArray> {
     override suspend fun dispatch(context: ServiceContext, message: ByteArray): ByteArray =
         handler.handle(context, message)
@@ -34,10 +33,10 @@ class EchoDispatcher(private val handler: EchoHandler) : MessageDispatcher<Servi
 class RpcService(
     private val context: ServiceContext,
     private val readiness: ServiceReadiness,
-    dispatcher: EchoDispatcher,
+    handler: EchoHandler,
 ) : DrainableService {
     private val stopping = CompletableDeferred<Unit>()
-    private val pipeline = MessagePipeline(dispatcher, context.worker, maxInFlight = 16, queueCapacity = 16)
+    private val pipeline = MessagePipeline(EchoDispatcher(handler), context.worker, maxInFlight = 16, queueCapacity = 16)
 
     override suspend fun beforeDrain() { stopping.complete(Unit) }
 

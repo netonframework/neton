@@ -6,7 +6,7 @@ import sys
 
 MODULES = {
     "neton", "neton-cache", "neton-core", "neton-database", "neton-http",
-    "neton-jobs", "neton-ksp", "neton-logging",
+    "neton-jobs", "neton-ksp", "neton-logging", "neton-net",
     "neton-redis", "neton-routing", "neton-security", "neton-storage", "neton-validation",
     "neton-websocket",
 }

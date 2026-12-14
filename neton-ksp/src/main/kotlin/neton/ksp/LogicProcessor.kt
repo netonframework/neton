@@ -5,7 +5,7 @@ import com.google.devtools.ksp.processing.*
 import com.google.devtools.ksp.symbol.*
 import java.io.OutputStreamWriter
 
-internal val sharedAnnotations = listOf("Logic", "Handler", "Dispatcher").map { "neton.core.annotations.$it" }
+internal val sharedAnnotations = listOf("Logic", "Handler").map { "neton.core.annotations.$it" }
 
 internal val scopedTypes = setOf(
     "neton.core.service.ServiceContext", "neton.core.service.ServiceReadiness",
@@ -15,7 +15,7 @@ internal val scopedTypes = setOf(
 /**
  * Logic 自动装配处理器（LOGIC-P0）。
  *
- * 扫描 `@Logic`、`@Handler`、`@Dispatcher` 标注的共享类，按 primary constructor 生成
+ * 扫描 `@Logic`、`@Handler` 标注的共享类，按 primary constructor 生成
  * 构造 + 注册代码，聚合为 `{ModuleId}LogicInitializer`，消灭 ModuleInitializer
  * 里手写的机械 `val x = X(...); ctx.bind(X::class, x)` 样板。
  *
@@ -55,12 +55,6 @@ class LogicProcessor(
         }.distinctBy { it.qualifiedName?.asString() }
         for (type in classes) {
             val parents = type.getAllSuperTypes().mapNotNull { it.declaration.qualifiedName?.asString() }.toSet()
-            if (type.annotations.any {
-                    it.annotationType.resolve().declaration.qualifiedName?.asString() == "neton.core.annotations.Dispatcher"
-                } && "neton.core.messaging.MessageDispatcher" !in parents) {
-                logger.error("@Dispatcher must implement MessageDispatcher", type)
-                return emptyList()
-            }
             if (type.qualifiedName == null || parents.any { it in scopedTypes }) {
                 logger.error("Invalid application-scoped component: ${type.simpleName.asString()}", type)
                 return emptyList()

@@ -46,7 +46,7 @@ The signing public key must be on a keyserver (`keyserver.ubuntu.com` or `keys.o
 
 ### Candidate API/ABI and generated-code gates
 
-Before any publication, `checkKotlinAbi` compares the compiled APIs of all 14
+Before any publication, `checkKotlinAbi` compares the compiled APIs of all 15
 published Kotlin modules with their committed `api/` dumps. `neton-bom` is
 validated as publication metadata, not an executable ABI; the experimental
 Geario adapter is excluded from publication. ABI target inference is disabled.

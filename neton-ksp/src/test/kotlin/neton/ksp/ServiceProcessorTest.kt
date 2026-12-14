@@ -20,7 +20,6 @@ class ServiceProcessorTest {
                 annotation class Option(val name: String, val help: String = "")
                 annotation class Controller
                 annotation class Handler
-                annotation class Dispatcher
                 annotation class Logic
                 annotation class Service(val name: String = "", val dependsOn: Array<String> = [], val required: Boolean = true)
             """.trimIndent()),
@@ -208,14 +207,15 @@ class ServiceProcessorTest {
         val compilation = compilation("""
             @Logic class Store
             @Handler class HandlerImpl(val store: Store)
-            @Dispatcher class Dispatch(val handler: HandlerImpl) : MessageDispatcher<Unit, String, Unit>
-            @Service class Demo(val ctx: neton.core.service.ServiceContext, val router: Dispatch) : NetonService
+            class Dispatch(val handler: HandlerImpl) : MessageDispatcher<Unit, String, Unit>
+            @Service class Demo(val ctx: neton.core.service.ServiceContext, val handler: HandlerImpl) : NetonService { val router = Dispatch(handler) }
         """)
         val result = compilation.compile()
         assertEquals(KotlinCompilation.ExitCode.OK, result.exitCode, result.messages)
         val files = compilation.kspSourcesDir.walk().filter { it.extension == "kt" }.toList()
         val graph = files.single { it.name == "ApplicationLogicInitializer.kt" }.readText()
-        val indices = listOf("Store", "HandlerImpl", "Dispatch").map { graph.indexOf("ctx.bind(fixture.$it::class") }
+        assertTrue("ctx.bind(fixture.Dispatch::class" !in graph)
+        val indices = listOf("Store", "HandlerImpl").map { graph.indexOf("ctx.bind(fixture.$it::class") }
         assertTrue(indices.all { it >= 0 } && indices == indices.sorted())
         assertContains(files.single { it.name == "Neton.kt" }.readText(), "registerWithContext")
     }
@@ -237,16 +237,10 @@ class ServiceProcessorTest {
         assertContains(result.messages, "Cannot inject scoped")
     }
 
-    @Test fun dispatcherRequiresContract() {
-        val result = compilation("@Dispatcher class Invalid", "fixture").compile()
-        assertEquals(KotlinCompilation.ExitCode.COMPILATION_ERROR, result.exitCode)
-        assertContains(result.messages, "must implement MessageDispatcher")
-    }
-
     @Test fun rejectsMessageCycle() {
         val result = compilation("""
             @Handler class A(val b: B)
-            @Dispatcher class B(val a: A) : MessageDispatcher<Unit, String, Unit>
+            @Logic class B(val a: A)
         """, "fixture").compile()
         assertEquals(KotlinCompilation.ExitCode.COMPILATION_ERROR, result.exitCode)
         assertContains(result.messages, "circular dependency")

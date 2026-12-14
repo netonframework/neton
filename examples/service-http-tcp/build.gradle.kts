@@ -35,7 +35,7 @@ kotlin {
         implementation(project(":neton-logging"))
         implementation(project(":neton-validation"))
         implementation(libs.kotlinx.serialization.json)
-        implementation("com.netonstream:io:0.4.1")
+        implementation(project(":neton-net"))
         implementation(libs.kotlinx.coroutines.core)
     }
 }

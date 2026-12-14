@@ -383,6 +383,7 @@ Hello Neton!
 | neton-redis | Redis + distributed lock | Stable |
 | neton-cache | L1/L2 Cache | Stable |
 | neton-storage | File storage (Local + S3) | Stable |
+| neton-net | Typed message endpoints with a bidirectional codec and service-owned dispatch | 1.2.0 source preview |
 | neton-jobs | Job scheduling (Cron + FixedRate) | Stable |
 | neton-ksp | Compile-time code generation | Stable |
 

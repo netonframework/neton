@@ -11,6 +11,7 @@ rootProject.name = "neton"
 
 // 🚀 Neton Framework - 现代化平铺模块结构
 include(":neton-logging")    // 地基模块：Logger API（neton.logging）+ 实现（neton.logging.internal，单模块内分层）
+include(":neton-net")        // Optional typed message endpoints
 include(":neton-core")       // 主框架模块
 include(":neton-http")       // HTTP 集成与内置 DefaultHttpAdapter
 include(":neton-websocket")  // 可选 WebSocket 模块（beta 发布），默认 provider 为内置 netonstream websocket

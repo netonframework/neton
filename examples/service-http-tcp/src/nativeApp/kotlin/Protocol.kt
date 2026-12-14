@@ -1,11 +1,10 @@
 package sample
 
 import neton.io.bytes.Buffer
-import neton.io.codec.Decoder
-import neton.io.codec.Encoder
+import neton.net.Codec
 
 /** Big-endian u16 length followed by 1..4096 UTF-8 bytes. */
-object DemoCodec : Decoder<String>, Encoder<String> {
+object DemoCodec : Codec<String, String> {
     override fun decode(buf: Buffer): String? {
         if (buf.readableBytes < 2) return null
         val size = buf.getUnsignedShort(0)

@@ -4,8 +4,3 @@ package neton.core.annotations
 @Target(AnnotationTarget.CLASS)
 @Retention(AnnotationRetention.BINARY)
 annotation class Handler
-
-/** Application-scoped dispatcher. Routing is defined by the application. */
-@Target(AnnotationTarget.CLASS)
-@Retention(AnnotationRetention.BINARY)
-annotation class Dispatcher

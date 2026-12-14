@@ -43,7 +43,6 @@ object Authenticate : MessageInterceptor<DemoSession, String, String> {
     }
 }
 
-@Dispatcher
 class DemoDispatcher(private val handler: StatusHandler) : MessageDispatcher<DemoSession, String, String> {
     override suspend fun dispatch(context: DemoSession, message: String): String =
         when {

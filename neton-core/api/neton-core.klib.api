@@ -65,10 +65,6 @@ open annotation class neton.core.annotations/Delete : kotlin/Annotation { // net
         final fun <get-value>(): kotlin/String // neton.core.annotations/Delete.value.<get-value>|<get-value>(){}[0]
 }
 
-open annotation class neton.core.annotations/Dispatcher : kotlin/Annotation { // neton.core.annotations/Dispatcher|null[0]
-    constructor <init>() // neton.core.annotations/Dispatcher.<init>|<init>(){}[0]
-}
-
 open annotation class neton.core.annotations/FormParam : kotlin/Annotation { // neton.core.annotations/FormParam|null[0]
     constructor <init>(kotlin/String) // neton.core.annotations/FormParam.<init>|<init>(kotlin.String){}[0]
 
@@ -1172,7 +1168,7 @@ final class neton.core.command/CommandBinding { // neton.core.command/CommandBin
 }
 
 final class neton.core.command/CommandLine { // neton.core.command/CommandLine|null[0]
-    constructor <init>(kotlin.collections/List<neton.core.command/CommandSpec>, kotlin.collections/List<neton.core.command/CommandBinding> = ...) // neton.core.command/CommandLine.<init>|<init>(kotlin.collections.List<neton.core.command.CommandSpec>;kotlin.collections.List<neton.core.command.CommandBinding>){}[0]
+    constructor <init>(kotlin.collections/List<neton.core.command/CommandSpec>, kotlin.collections/List<neton.core.command/CommandBinding> = ..., kotlin/Function1<kotlin/String, kotlin/Unit> = ...) // neton.core.command/CommandLine.<init>|<init>(kotlin.collections.List<neton.core.command.CommandSpec>;kotlin.collections.List<neton.core.command.CommandBinding>;kotlin.Function1<kotlin.String,kotlin.Unit>){}[0]
 
     final fun dispatch(kotlin/Array<kotlin/String>, kotlin/Boolean, kotlin/Function1<neton.core/Neton.LaunchBuilder, kotlin/Unit>): kotlin/Int? // neton.core.command/CommandLine.dispatch|dispatch(kotlin.Array<kotlin.String>;kotlin.Boolean;kotlin.Function1<neton.core.Neton.LaunchBuilder,kotlin.Unit>){}[0]
     final suspend fun execute(kotlin/Array<kotlin/String>, kotlin/Function1<neton.core/Neton.LaunchBuilder, kotlin/Unit> = ...): kotlin/Int // neton.core.command/CommandLine.execute|execute(kotlin.Array<kotlin.String>;kotlin.Function1<neton.core.Neton.LaunchBuilder,kotlin.Unit>){}[0]

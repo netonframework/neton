@@ -306,6 +306,7 @@ Hello Neton!
 | neton-redis | Redis + lock | ✅ 稳定 |
 | neton-cache | L1/L2 Cache | ✅ 稳定 |
 | neton-storage | 文件存储（本地 + S3） | ✅ 稳定 |
+| neton-net | 双向 Codec、连接读写和 Service 自定义分发 | 1.2.0 源码预览 |
 | neton-jobs | 定时任务调度（Cron + FixedRate） | ✅ 稳定 |
 | neton-ksp | 编译期生成支持 | ✅ 稳定 |
 

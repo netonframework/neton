@@ -58,7 +58,6 @@ class ClaimHandler(private val logic: PlayerLogic) : MessageHandler<ServiceConte
         logic.claim(message)
 }
 
-@Dispatcher
 class ClaimDispatcher(private val handler: ClaimHandler) : MessageDispatcher<ServiceContext, PlayerKey, Outcome<Claim>> {
     override suspend fun dispatch(context: ServiceContext, message: PlayerKey): Outcome<Claim> =
         handler.handle(context, message)
@@ -68,10 +67,10 @@ class ClaimDispatcher(private val handler: ClaimHandler) : MessageDispatcher<Ser
 class DemoService(
     private val context: ServiceContext,
     private val demo: DemoRun,
-    dispatcher: ClaimDispatcher,
+    handler: ClaimHandler,
 ) : NetonService {
     private val pipeline = MessagePipeline(
-        dispatcher, context.worker, maxInFlight = 8, queueCapacity = 8,
+        ClaimDispatcher(handler), context.worker, maxInFlight = 8, queueCapacity = 8,
         policy = MessagePolicy(totalTimeout = 2.seconds), budget = MessageBudget(1024) { 64L },
     )
 

@@ -10,21 +10,26 @@ import neton.core.annotations.Service
 import neton.core.config.ConfigLoader
 import neton.core.messaging.*
 import neton.core.service.*
-import neton.io.core.Framed
-import neton.io.core.Io
+import neton.net.MessageEndpoint
+import neton.net.serve
 import neton.io.core.IoStream
 import neton.io.net.listenGroup
 import neton.io.net.runReactor
 
 @Service("demo")
 class DemoService(
-    context: ServiceContext,
-    dispatcher: DemoDispatcher,
-    readiness: ServiceReadiness,
+    private val context: ServiceContext,
+    private val handler: StatusHandler,
+    private val readiness: ServiceReadiness,
 ) : DrainableService {
-    private val server = TcpServer(context, dispatcher, readiness)
+    private lateinit var server: TcpServer
+
+    override suspend fun init() {
+        server = TcpServer(context, DemoDispatcher(handler), readiness)
+    }
+
     override suspend fun run() = server.run()
-    override suspend fun beforeDrain() = server.shutdown()
+    override suspend fun beforeDrain() { if (::server.isInitialized) server.shutdown() }
 }
 
 private class TcpServer(
@@ -56,11 +61,11 @@ private class TcpServer(
         ),
     )
 
+    private val endpoint = MessageEndpoint(DemoCodec, pipeline, maxFrameBytes = 4098)
+
     private suspend fun onConnection(stream: IoStream) {
         val session = DemoSession(context, sequence.addAndFetch(1).toString())
-        Framed(Io(stream), DemoCodec, DemoCodec).serveLoop { message ->
-            pipeline.dispatch(session, message)
-        }
+        endpoint.serve(stream, session)
     }
 
     private val stopping = CompletableDeferred<Unit>()
