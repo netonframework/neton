@@ -6,8 +6,10 @@ import neton.core.config.getEnv
 import neton.core.http.HttpHeaders
 import neton.core.http.HttpStatus
 import neton.database.api.DbContext
+import neton.durable.AsyncInbox
 import neton.durable.AuthorityLookup
 import neton.durable.CommandIdentityConflict
+import neton.durable.DeliveryIdentity
 import neton.durable.ResultEvidenceCommand
 import neton.durable.InboxAuthorityRead
 import neton.durable.InboxScope
@@ -26,6 +28,7 @@ import neton.durable.OutboxHttpPeer
 import neton.durable.ResultPoolMigration
 import neton.durable.ResultPoolMigrationPlan
 import neton.durable.ResultPoolMove
+import neton.durable.transaction
 import neton.http.client.HttpClient
 import neton.http.client.HttpClientBody
 import neton.http.client.HttpClientMethod
@@ -40,6 +43,7 @@ import neton.routing.routing
 private data class PoolFixtureRequest(val plan: ResultPoolMigrationPlan, val version: Long = 0,
     val scope: InboxScope? = null, val receipt: String? = null,
     val command: ResultEvidenceCommand? = null, val commandId: String? = null,
+    val identity: DeliveryIdentity? = null, val deadline: Long? = null, val payload: String? = null,
     val group: String? = null, val members: List<MigrationGroupMember> = emptyList())
 
 @Serializable
@@ -97,7 +101,7 @@ internal fun resultPoolFixture(args: Array<String>, port: Int, auth: String, sou
             val groupOps = if (peers.isNotEmpty()) listOf("group-digest", "open-grouped") else emptyList()
             val proofOps = if (proofPeer != null) listOf("reconcile") else emptyList()
             for (op in listOf("reserve", "freeze", "copy", "retire", "retirement", "retire-plan-only", "open", "activation",
-                "lookup", "audit", "decision", "decision-key") + groupOps + proofOps) {
+                "lookup", "audit", "decision", "decision-key", "enqueue") + groupOps + proofOps) {
                 post("/pool/$op") { ctx ->
                     if (ctx.request.headers["Authorization"] != auth) {
                         ctx.response.status = HttpStatus.UNAUTHORIZED
@@ -165,6 +169,18 @@ internal fun resultPoolFixture(args: Array<String>, port: Int, auth: String, sou
                                             from.retirement(plan)
                                         }
                                         val authorize = { ctx.request.headers["Authorization"] == auth }
+                                        if (op == "enqueue") {
+                                            val identity = checkNotNull(input.identity)
+                                            val deadline = checkNotNull(input.deadline)
+                                            val payload = checkNotNull(input.payload)
+                                            val inbox = AsyncInbox(target, scope)
+                                            target.transaction(lookup, inbox) { staged ->
+                                                staged.enqueue(identity, deadline, payload)
+                                            }
+                                            val found = lookup.lookupAsync(identity, deadline)
+                                            if (found !is AuthorityLookup.Found) throw InboxUnavailable()
+                                            return@post ctx.response.text(found.value.receiptId)
+                                        }
                                         if (op == "reconcile") {
                                             val transport = NetonHttpResultTransport(checkNotNull(client),
                                                 mapOf(scope to checkNotNull(proofPeer)))

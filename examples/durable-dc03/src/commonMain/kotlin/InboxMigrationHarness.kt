@@ -29,6 +29,7 @@ import neton.durable.PostgresResultOutbox
 import neton.durable.ResultDeliveryState
 import neton.durable.ResultDeliverySummary
 import neton.durable.SenderResultPush
+import neton.durable.transaction
 
 /** Control the real HTTP fixture's existing Inbox and queue; never rewrite its business data. */
 internal suspend fun resultInboxCutover(source: DbContext, target: DbContext, activate: Boolean, migrationId: String? = null) {
@@ -390,7 +391,18 @@ internal suspend fun inboxMigrationHarness(source: DbContext, target: DbContext)
         }
         for (key in listOf(alias, missing, changed)) revoked(key)
         check(reads == 3)
+        suspend fun rejectBeforeEntry(route: InboxAuthorityRead) {
+            if (profile == InboxProfile.ASYNC) {
+                target.transaction(route, asyncTo) { throw AssertionError("Unverified async JOIN entered") }
+            } else {
+                target.transaction(route, syncTo) { throw AssertionError("Unverified committed JOIN entered") }
+            }
+        }
+        expectInboxFailure<InboxUnavailable> {
+            rejectBeforeEntry(InboxAuthorityRead(target, plan, version + 1, from::retirement))
+        }
         suspend fun incomplete() {
+            expectInboxFailure<InboxUnavailable> { rejectBeforeEntry(routed) }
             for (key in listOf(canonical, alias, missing, changed))
                 check(lookup(routed, key) { true } == AuthorityLookup.Unknown)
             revoked(alias)
@@ -409,6 +421,78 @@ internal suspend fun inboxMigrationHarness(source: DbContext, target: DbContext)
         incomplete()
         firstCursor(0)
         check(replay() == activation && aliasStatus() == originalAlias)
+        val beforeJoin = reads
+        if (profile == InboxProfile.ASYNC) {
+            target.transaction(counted, asyncTo) { staged ->
+                target.transaction(counted, asyncTo) { joined -> check(joined === staged) }
+                staged.enqueue(alias, deadline, "original")
+            }
+        } else {
+            target.transaction(counted, syncTo) { staged ->
+                target.transaction(counted, syncTo) { joined -> check(joined === staged) }
+                staged.apply(alias, deadline) { error("routed alias repeated the effect") }
+            }
+        }
+        check(reads == beforeJoin + 1 && aliasStatus() == originalAlias)
+
+        target.execute("CREATE TABLE fixture_routed_inbox_effect(message_id text PRIMARY KEY)")
+        val fresh = id("routed-fresh", "routed-fresh")
+        val keyArgs = mapOf("ns" to scope.namespace, "msg" to fresh.messageId)
+        val stagedRow = "SELECT 1 FROM $table WHERE namespace=:ns AND message_id=:msg"
+        suspend fun DbContext.markEffect() {
+            check(execute("INSERT INTO fixture_routed_inbox_effect VALUES (:msg)", mapOf("msg" to fresh.messageId)) == 1L)
+        }
+        suspend fun stageFresh(after: suspend () -> Unit) {
+            if (profile == InboxProfile.ASYNC) {
+                target.transaction(routed, asyncTo) { staged ->
+                    staged.enqueue(fresh, deadline, "original")
+                    markEffect()
+                    after()
+                }
+            } else {
+                target.transaction(routed, syncTo) { staged ->
+                    staged.apply(fresh, deadline) { markEffect() }
+                    after()
+                }
+            }
+        }
+        suspend fun checkStaged(present: Boolean) {
+            val expected = if (present) 1 else 0
+            check(target.fetchAll(stagedRow, keyArgs).size == expected)
+            check(target.fetchAll("SELECT 1 FROM fixture_routed_inbox_effect").size == expected)
+        }
+        // The same plan is not the same prepared route. Catch the rejection and return normally.
+        val beforeForeign = reads
+        var caught: IllegalStateException? = null
+        val failure = runCatching {
+            stageFresh {
+                checkStaged(true)
+                try {
+                    rejectBeforeEntry(counted)
+                } catch (problem: IllegalStateException) {
+                    caught = problem
+                }
+            }
+        }.exceptionOrNull()
+        check(failure === checkNotNull(caught) && caught !is InboxUnavailable && reads == beforeForeign)
+        checkStaged(false)
+
+        var changedCursor = false
+        expectInboxFailure<InboxUnavailable> {
+            stageFresh {
+                checkStaged(true)
+                changeControl("cursor_pos=cursor_pos+1")
+                changedCursor = true
+            }
+        }
+        check(changedCursor)
+        checkStaged(false)
+        check(target.fetchAll("SELECT cursor_pos FROM nd_migration_control WHERE resource_id=:resource", resource)
+            .single().long("cursor_pos") == cursor)
+        target.execute("DROP TABLE fixture_routed_inbox_effect")
+        check(lookup(routed, fresh) { true } == AuthorityLookup.NotFound)
+        check(replay() == activation && aliasStatus() == originalAlias)
+        println("DC-54 $profile routed JOIN PASS: single proof, alias replay and atomic route/cursor rejection")
         check(lookup(routed, missing) { true } == AuthorityLookup.NotFound)
         expectInboxFailure<neton.durable.DeliveryConflict> { lookup(routed, changed) { true } }
         println("DC-29/DC-35/DC-42 $profile PASS: standalone replay, page chain, transaction boundaries and revocation")

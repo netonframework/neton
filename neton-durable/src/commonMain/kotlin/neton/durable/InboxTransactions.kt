@@ -14,17 +14,28 @@ import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
 
 /** Prepare the synchronous scope before business locks. A JOIN cannot add a new participant. */
-@OptIn(DbTransactionBridgeApi::class)
 suspend fun <R> DbContext.transaction(delivery: CommittedDelivery, scope: InboxScope,
+    block: suspend DbContext.(EnlistedCommittedDelivery) -> R): R =
+    prepareCommittedInbox(delivery, scope, null, block)
+
+/** Resolve the pinned writer before local locks. Read the receipt through [route] after commit. */
+suspend fun <R> DbContext.transaction(route: InboxAuthorityRead, delivery: CommittedDelivery,
+    block: suspend DbContext.(EnlistedCommittedDelivery) -> R): R =
+    prepareCommittedInbox(delivery, route.writeScope(this, InboxProfile.COMMITTED), route, block)
+
+@OptIn(DbTransactionBridgeApi::class)
+private suspend fun <R> DbContext.prepareCommittedInbox(delivery: CommittedDelivery, scope: InboxScope,
+    route: InboxAuthorityRead?,
     block: suspend DbContext.(EnlistedCommittedDelivery) -> R): R {
     check(this === delivery.db) { "Committed delivery requires its bound DbContext" }
     if (transactionIdentity() != null) {
         val owner = inboxOwner(scope, InboxProfile.COMMITTED)
         val enlisted = owner.committed
-        if (enlisted == null || enlisted.delivery !== delivery) owner.reject("Committed delivery was not prepared")
+        if (enlisted == null || enlisted.delivery !== delivery || owner.route !== route)
+            owner.reject("Committed delivery was not prepared")
         return joinedMutation { block(enlisted) }
     }
-    return inboxTransaction(scope, InboxProfile.COMMITTED) {
+    return inboxTransaction(scope, InboxProfile.COMMITTED, route = route) {
         val enlisted = EnlistedCommittedDelivery(delivery)
         inboxOwner(scope, InboxProfile.COMMITTED).committed = enlisted
         block(enlisted)
@@ -47,7 +58,12 @@ internal suspend fun DbContext.atCommittedInboxExit(scope: InboxScope, verify: s
 
 /** Prepare admission before business locks. Only an identical nested enlistment may JOIN. */
 suspend fun <R> DbContext.transaction(inbox: AsyncInbox, block: suspend DbContext.(EnlistedAsyncInbox) -> R): R =
-    inbox.transaction(this, block)
+    inbox.transaction(this, null, block)
+
+/** Preserve the configured terminal sink and capacity reservations on the proven target. */
+suspend fun <R> DbContext.transaction(route: InboxAuthorityRead, inbox: AsyncInbox,
+    block: suspend DbContext.(EnlistedAsyncInbox) -> R): R =
+    inbox.transaction(this, route, block)
 
 /** A staged write is not a receipt. Use AsyncInbox.lookup after the outer commit. */
 class EnlistedAsyncInbox internal constructor(internal val inbox: AsyncInbox) {
@@ -57,15 +73,17 @@ class EnlistedAsyncInbox internal constructor(internal val inbox: AsyncInbox) {
 }
 
 @OptIn(DbTransactionBridgeApi::class)
-internal suspend fun <R> DbContext.prepareAsyncInbox(inbox: AsyncInbox, scope: InboxScope,
+internal suspend fun <R> DbContext.prepareAsyncInbox(inbox: AsyncInbox, scope: InboxScope, route: InboxAuthorityRead?,
     block: suspend DbContext.(EnlistedAsyncInbox) -> R): R {
     if (transactionIdentity() != null) {
         val owner = asyncInboxOwner(scope)
         val enlisted = owner.enlisted
-        if (enlisted == null || enlisted.inbox !== inbox) owner.reject("Async Inbox was not prepared")
+        if (enlisted == null || enlisted.inbox !== inbox || owner.route !== route)
+            owner.reject("Async Inbox was not prepared")
         return joinedMutation { block(enlisted) }
     }
-    return inboxTransaction(scope, InboxProfile.ASYNC) {
+    check(route == null || route.writeScope(this, InboxProfile.ASYNC) == scope) { "Async Inbox route scope mismatch" }
+    return inboxTransaction(scope, InboxProfile.ASYNC, route = route) {
         val enlisted = EnlistedAsyncInbox(inbox)
         asyncInboxOwner(scope).enlisted = enlisted
         block(enlisted)
@@ -165,17 +183,20 @@ internal suspend fun DbContext.requireStandaloneInbox(message: String = "Inbox o
 internal suspend fun <R> DbContext.inboxTransaction(
     scope: InboxScope, profile: InboxProfile, proof: MigrationActivationReceipt? = null,
     boundaryError: String = "Inbox operation requires its own transaction boundary",
+    route: InboxAuthorityRead? = null,
     block: suspend DbContext.() -> R,
 ): R {
     requireStandaloneInbox(boundaryError)
+    check(route == null || proof == null)
+    val activation = route?.resolveWrite() ?: proof
     val bound = this
     return durableStorageBoundary {
         transaction {
             currentCoroutineContext().ensureActive()
             check(this === bound) { "Inbox requires its exact bound DbContext" }
             val identity = checkNotNull(transactionIdentity()) { "Inbox requires an active database transaction" }
-            inInboxTransaction(identity, scope, profile) {
-                if (proof == null) inboxAdmission(scope, profile) else inboxAuthorityAdmission(scope, profile, proof)
+            inInboxTransaction(identity, scope, profile, route = route, activation = activation) {
+                if (activation == null) inboxAdmission(scope, profile) else inboxAuthorityAdmission(scope, profile, activation)
                 currentCoroutineContext().ensureActive()
                 val result = block()
                 // A handler or sink may consume cancellation and return normally.
@@ -277,7 +298,7 @@ internal suspend fun DbContext.localInboxEffect(scope: InboxScope, correlation: 
     val parent = asyncInboxOwner(scope)
     check(parent.terminal == null)
     if (budgetMillis == null) return if (correlation == null) block()
-        else inInboxTransaction(parent.identity, scope, InboxProfile.ASYNC, correlation, block)
+        else inInboxTransaction(parent.identity, scope, InboxProfile.ASYNC, correlation, block = block)
     return withTimeoutOrNull(budgetMillis) {
         inInboxTransaction(parent.identity, scope, InboxProfile.ASYNC, correlation) {
             try {
@@ -292,8 +313,9 @@ internal suspend fun DbContext.localInboxEffect(scope: InboxScope, correlation: 
 
 private suspend fun <R> DbContext.inInboxTransaction(identity: Any, scope: InboxScope, profile: InboxProfile,
     correlation: CoroutineContext? = null,
+    route: InboxAuthorityRead? = null, activation: MigrationActivationReceipt? = null,
     block: suspend DbContext.() -> R): R {
-    val boundary = InboxTransaction(this, identity, scope, profile)
+    val boundary = InboxTransaction(this, identity, scope, profile, route)
     val completed = withContext(if (correlation == null) boundary else boundary + correlation) {
         boundary.owner = checkNotNull(currentCoroutineContext()[Job])
         try {
@@ -313,13 +335,15 @@ private suspend fun <R> DbContext.inInboxTransaction(identity: Any, scope: Inbox
     // A caught JOIN can leave valid staged rows in a rollback-only transaction.
     // Check the owning session before firing deferred triggers or reading exit evidence.
     requireDurableCommit()
-    if (boundary.checks.isNotEmpty()) flushDurableWrites { throw InboxUnavailable() }
+    if (route != null || boundary.checks.isNotEmpty()) flushDurableWrites { throw InboxUnavailable() }
     boundary.poolQuota?.let { (pool, limit) -> verifyPoolQuota(pool, limit) }
     for (verify in boundary.checks) {
         currentCoroutineContext().ensureActive()
         verify()
     }
     if (boundary.reservations.isNotEmpty()) verifyInboxReservations(scope, boundary.reservations)
+    // Deferred business SQL can invalidate a cutover even while we hold the shared gate.
+    if (route != null) inboxAuthorityAdmission(scope, profile, checkNotNull(activation))
     // A later JOIN's reservation checks may outlive an earlier fresh enqueue. Replays do not expire.
     boundary.acceptUntil?.let {
         currentCoroutineContext().ensureActive()
@@ -329,7 +353,8 @@ private suspend fun <R> DbContext.inInboxTransaction(identity: Any, scope: Inbox
     return completed
 }
 
-private class InboxTransaction(val db: DbContext, val identity: Any, val scope: InboxScope, val profile: InboxProfile) :
+private class InboxTransaction(val db: DbContext, val identity: Any, val scope: InboxScope, val profile: InboxProfile,
+    val route: InboxAuthorityRead?) :
     AbstractCoroutineContextElement(Key) {
     var owner: Job? = null
     var enlisted: EnlistedAsyncInbox? = null

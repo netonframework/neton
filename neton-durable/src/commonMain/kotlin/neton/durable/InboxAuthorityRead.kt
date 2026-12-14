@@ -14,7 +14,7 @@ sealed interface AuthorityLookup<out T> {
 }
 
 /**
- * Original receipt lookup for one pinned PostgreSQL Inbox scope and profile. Bind the plan and the
+ * Receipt lookup and transaction routing for one pinned PostgreSQL Inbox scope and profile. Bind the plan and the
  * primary connections from trusted configuration, never a request. The caller must authenticate the
  * lookup and authorize this scope. Neither profile replays delivery, even if the receipt is missing.
  */
@@ -44,6 +44,14 @@ class InboxAuthorityRead(
             retirement?.takeIf { it.outboxManifest == null }
         },
         MigrationBatches(targetDb, plan.move.targetResource).authorityReader(expectedGroup))
+
+    internal fun writeScope(context: DbContext, profile: InboxProfile): InboxScope {
+        check(context === targetDb && plan.move.profile == profile) { "Inbox route requires its pinned target and profile" }
+        return plan.move.scope
+    }
+
+    internal suspend fun resolveWrite(): MigrationActivationReceipt =
+        resolver.resolve() ?: throw InboxUnavailable()
 
     suspend fun lookupCommitted(id: DeliveryIdentity, expiresAt: Long): AuthorityLookup<DeliveryReceipt> =
         lookupCommitted(id, expiresAt) { true }

@@ -180,6 +180,33 @@ def migrated_keys(binary):
         plan = json.loads(call("freeze", move))
         args = dict(plan=plan, version=int(call("copy", dict(plan=plan))))
         lookup = dict(args, scope=scope, receipt=ids[0])
+        staged = [dict(args, scope=scope, identity=json.loads(replies[key][1])["identity"],
+                       deadline=expiry, payload="credit:v1:7") for key in keys]
+        # A new alias would fit even with the pool full. A failed post-commit lookup
+        # must not conceal an enqueue that actually committed under invalid authority.
+        probe = dict(staged[0], identity=dict(staged[0]["identity"], messageId="routed-probe"))
+        dst("""
+            CREATE TABLE fixture_enqueue_effect(message_id text);
+            CREATE FUNCTION witness_enqueue() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                INSERT INTO fixture_enqueue_effect VALUES (NEW.message_id);
+                RETURN NEW;
+            END $$;
+            CREATE TRIGGER witness_enqueue BEFORE INSERT ON nd_async_inbox
+                FOR EACH ROW EXECUTE FUNCTION witness_enqueue();
+        """)
+
+        def unchanged():
+            expect(dst("SELECT count(*) FROM nd_async_inbox;"), "2")
+            expect(dst("SELECT count(*) FROM fixture_enqueue_effect;"), "0")
+            expect(dst("SELECT balance,applies FROM ledger;"), "0|0")
+
+        def refused_enqueue(**changes):
+            before = dst("SELECT receipt_id FROM nd_async_result_pool_charge ORDER BY receipt_id;")
+            for data in (*staged, probe):
+                expect(call("enqueue", dict(data, **changes), 503), b"BUSY")
+            unchanged()
+            expect(dst("SELECT receipt_id FROM nd_async_result_pool_charge ORDER BY receipt_id;"), before)
 
         def unavailable(port):
             for key in (*keys, "missing"):
@@ -193,9 +220,14 @@ def migrated_keys(binary):
                 expect(read(new, key, amount=8), (409, b"ID_CONFLICT"))
             expect(read(new, "missing"), (404, b"UNKNOWN"))
             expect(call("lookup", lookup), b"NOT_FOUND")
+            for data, receipt in zip(staged, ids):
+                expect(call("enqueue", data), receipt.encode())
+            unchanged()
+            expect(dst("SELECT receipt_id FROM nd_async_result_pool_charge;"), ids[0])
 
         unavailable(old)
         unavailable(new)
+        refused_enqueue()
         # Snapshot JSON omits ownership. Even an expired token must not survive on standby.
         def owner(assignments):
             dst(f"""
@@ -209,14 +241,17 @@ def migrated_keys(binary):
         expect(src("SELECT count(*) FROM nd_migration_retirement;"), "0")
         owner("owner_token=NULL,owner_until=NULL")
         call("retire", args)
+        refused_enqueue()
         call("open", args)
         unavailable(old)
+        refused_enqueue(group="0" * 64)
         available()
 
         def incomplete_pool():
             unavailable(new)
             expect(read(new, keys[1], action="accept"), (503, b"UNKNOWN"))
             expect(call("lookup", lookup), b"UNKNOWN")
+            refused_enqueue()
 
         # Keep activation and the Inbox fence intact. A different tenant's roster
         # must not authorize this key, even when the number of members is unchanged.
@@ -278,6 +313,7 @@ def migrated_keys(binary):
         dst("UPDATE nd_migration_control SET verified_version=NULL,verified_digest=NULL;")
         unavailable(new)
         expect(call("lookup", lookup), b"UNKNOWN")
+        refused_enqueue()
         dst("""UPDATE nd_migration_control c SET verified_version=c.manifest_version,verified_digest=p.source_snapshot_digest
                FROM nd_migration_cutover p WHERE c.resource_id=p.resource_id;""")
         available()
@@ -289,6 +325,7 @@ def migrated_keys(binary):
         """)
         unavailable(new)
         expect(call("lookup", lookup), b"UNKNOWN")
+        refused_enqueue()
         dst("INSERT INTO nd_migration_activation SELECT * FROM saved_activation;")
         available()
         for sql in (src, dst):

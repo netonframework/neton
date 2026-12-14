@@ -88,9 +88,10 @@ class AsyncInbox private constructor(private val db: DbContext, private val scop
     private class HandlerRejection(val rejection: AsyncInboxRejected, val cutoff: String) : Exception()
     private class DecisionClaimExpired : Exception()
 
-    internal suspend fun <R> transaction(context: DbContext, block: suspend DbContext.(EnlistedAsyncInbox) -> R): R {
+    internal suspend fun <R> transaction(context: DbContext, route: InboxAuthorityRead?,
+        block: suspend DbContext.(EnlistedAsyncInbox) -> R): R {
         check(context === db) { "Async Inbox requires its bound DbContext" }
-        return db.prepareAsyncInbox(this, scope, block)
+        return db.prepareAsyncInbox(this, scope, route, block)
     }
 
     internal suspend fun enqueue(enlisted: EnlistedAsyncInbox, id: DeliveryIdentity, acceptUntil: Long, payload: String) {
