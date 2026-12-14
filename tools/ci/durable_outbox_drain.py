@@ -9,7 +9,7 @@ from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from durable_dc03 import database, expect, request, start
+from durable_dc03 import database, expect, hold_outbox_row, request, start
 
 
 def hold_receipt(stack, receiver, recv_sql, token, envelopes=None, observe=None, *, drop_reply=False):
@@ -63,7 +63,7 @@ def hold_receipt(stack, receiver, recv_sql, token, envelopes=None, observe=None,
     return proxy.server_port, committed, release
 
 
-def run_case(binary, *, past_cutoff, freeze_before_receipt=False):
+def run_case(binary, *, past_cutoff, freeze_before_receipt=False, cross_at=None):
     with ExitStack() as stack:
         send_uri, send_sql = stack.enter_context(database("outbox"))
         recv_uri, recv_sql = stack.enter_context(database("receiver"))
@@ -140,12 +140,36 @@ def run_case(binary, *, past_cutoff, freeze_before_receipt=False):
         expect(send_sql("SELECT submission_key FROM nd_submission ORDER BY submission_key;"), "in-flight\nstill-ready")
         expect(send_sql("SELECT count(*) FROM nd_outbox;"), "2")
 
+        def snapshot():
+            return send_sql("SELECT to_jsonb(o) FROM nd_outbox o ORDER BY operation_id;")
+
+        if cross_at:
+            before_settle = snapshot()
+        if cross_at == "commit":
+            # Sequence increments survive rollback and prove the deferred write ran before cutoff.
+            send_sql("""
+                CREATE SEQUENCE crossed;
+                CREATE FUNCTION delay_handoff() RETURNS trigger LANGUAGE plpgsql AS $$
+                DECLARE cutoff timestamptz;
+                BEGIN
+                    SELECT drain_deadline INTO cutoff FROM nd_outbox_writer;
+                    IF clock_timestamp() < cutoff THEN
+                        PERFORM pg_sleep_until(cutoff + interval '1 millisecond');
+                        PERFORM nextval('crossed');
+                    END IF;
+                    RETURN NULL;
+                END $$;
+                CREATE CONSTRAINT TRIGGER delay_handoff AFTER UPDATE ON nd_outbox
+                    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.delivery_state='HANDED_OFF')
+                    EXECUTE FUNCTION delay_handoff();
+            """)
         if past_cutoff:
             # Advance only the gate clock boundary: the abandoned token was still live at freeze.
             cutoff = send_sql("""
-                UPDATE nd_outbox_writer SET drain_deadline=clock_timestamp()-interval '1 millisecond'
+                UPDATE nd_outbox_writer SET drain_deadline=clock_timestamp()
+                    + :'ms'::integer * interval '1 millisecond'
                 RETURNING drain_deadline::text;
-            """)
+            """, ms=1000 if cross_at else -1)
             expect(send_sql("SELECT lease_until > clock_timestamp() FROM nd_outbox WHERE operation_id=:'id';",
                             id=op_id), "t")
             settled = leased[:4] + ["RETRY_WAIT", "-", "UNCONFIRMED", "-", "-"]
@@ -156,10 +180,24 @@ def run_case(binary, *, past_cutoff, freeze_before_receipt=False):
         else:
             settled = leased[:4] + ["HANDED_OFF", receipt["receiptId"], "-", "-", "-"]
 
-        # The endpoint only answers after the sender decoded the real proof, returned from
-        # settlement, and completed another claim transaction on the same worker.
-        release.set()
-        expect(post("await-relay"), (200, receipt["receiptId"].encode()))
+        if cross_at == "lock":
+            with hold_outbox_row(send_sql, op_id) as blocked:
+                release.set()
+                blocked(1)
+                expect(send_sql("SELECT drain_deadline > clock_timestamp() FROM nd_outbox_writer;"), "t")
+                send_sql("SELECT pg_sleep_until(drain_deadline + interval '1 millisecond') FROM nd_outbox_writer;")
+        else:
+            release.set()
+        expected = b"WORKER_FAILED" if cross_at else receipt["receiptId"].encode()
+        expect(post("await-relay"), (200, expected))
+        if cross_at == "commit":
+            expect(send_sql("SELECT is_called FROM crossed;"), "t")
+        if cross_at:
+            expect(send_sql("""
+                SELECT drain_deadline <= clock_timestamp() AND lease_until > clock_timestamp()
+                FROM nd_outbox_writer CROSS JOIN nd_outbox WHERE operation_id=:'id';
+            """, id=op_id), "t")
+            expect(snapshot(), before_settle)
         expect(row(op_id), leased if past_cutoff and not freeze_before_receipt else settled)
         expect(row(ready_id), ready)
         if not past_cutoff:
@@ -245,6 +283,9 @@ def run(binary):
     run_case(binary, past_cutoff=True)
     run_case(binary, past_cutoff=True, freeze_before_receipt=True)
     print("Outbox migration PASS: cutoff fences old workers even before freeze; freeze preserves unresolved delivery")
+    for stage in ("lock", "commit"):
+        run_case(binary, past_cutoff=True, cross_at=stage)
+        print(f"Outbox migration PASS: live lease fenced across drain cutoff during {stage}")
     run_takeover(binary)
 
 
