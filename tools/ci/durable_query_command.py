@@ -336,7 +336,7 @@ def cutover_single_plan(stack, binary, source, target, src, target_sql, origin, 
 
 def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=False, interrupt=None, restore=False,
                     accept_cutoff=False, retention_cutoff=False, integrity=False, claim_fault=False, routed=False,
-                    fairness=False):
+                    fairness=False, sweep_fairness=False):
     with ExitStack() as stack:
         sender_db, src = stack.enter_context(database("outbox_migration" if migrate else "outbox"))
         receiver_db, dst = stack.enter_context(database("receiver"))
@@ -401,7 +401,8 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
                     if len(wires) == 1:
                         accepted.set()
                         expect(release.wait(8), True)
-                        if not any((claim_fault, settle_wait, locked_expired, accept_cutoff, retention_cutoff, integrity, fairness)):
+                        if not any((claim_fault, settle_wait, locked_expired, accept_cutoff, retention_cutoff,
+                                    integrity, fairness, sweep_fairness)):
                             self.close_connection = True
                             return
                     elif settle_wait or interrupt:
@@ -456,7 +457,7 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
                 return start(stack, binary, "outbox", uri, send_token, outbox_drain=migrate, outbox_binding=binding,
                              trace={"COMMAND_LOG": "1"})
 
-        sender, sender_port = boot_sender(dispatch=not locked_expired and not claim_fault)
+        sender, sender_port = boot_sender(dispatch=not (locked_expired or claim_fault or sweep_fairness))
         deadline = int(src("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint+:'seconds';",
                            seconds=6 if accept_cutoff or retention_cutoff else 600))
         digest = hashlib.sha256(b'["neton-command-query-v1", "credit", 1, "7"]').hexdigest()
@@ -474,6 +475,66 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
         def attempt_logs(worker):
             return re.findall(r"^COMMAND_HTTP_END (attempt|lookup) (\w+) (\d+) ([0-9a-f]{32}) ([0-9a-f]{16})$",
                               process_log(worker.pid), re.MULTILINE)
+
+        if sweep_fairness:
+            # Stage every intent before the only dispatcher starts. UUID order, not
+            # submission order, breaks the deadline tie between exhausted rows.
+            for key in ("exhausted-a", "exhausted-b"):
+                expired = dict(command, identity=dict(identity, messageId=key, invocationId=key))
+                body = json.dumps(dict(key=key, commands=[expired], retentionUntil=retention))
+                expect(request(sender_port, "/outbox/query-commands", body, send_token)[0], 200)
+            broken, other = src("""
+                UPDATE nd_result_target SET query_dispatch='{"state":"RETRY","attempts":8}'
+                WHERE message_id LIKE 'exhausted-%';
+                SELECT message_id FROM nd_result_target WHERE message_id LIKE 'exhausted-%'
+                ORDER BY accept_until,operation_id,target_id;
+            """).splitlines()
+            src("""
+                CREATE SEQUENCE broken_sweep_seen;
+                CREATE TABLE leaked_sweep(message_id text);
+                CREATE FUNCTION break_quarantine() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    INSERT INTO leaked_sweep VALUES (NEW.message_id);
+                    PERFORM nextval('broken_sweep_seen');
+                    RAISE EXCEPTION 'persistent QUERY quarantine failure';
+                END $$;
+                CREATE TRIGGER break_quarantine BEFORE UPDATE OF query_dispatch ON nd_result_target
+                    FOR EACH ROW WHEN (NEW.message_id=:'broken' AND NEW.query_dispatch->>'state'='NEEDS_ATTENTION')
+                    EXECUTE FUNCTION break_quarantine();
+            """, broken=broken)
+            stop(receiver)
+            _, receiver_port = boot_receiver(worker=True)
+            release.set()
+            allow_terminal.set()
+            worker, _ = boot_sender()
+            # The failed batch and failed singleton must both reach the trigger.
+            wait_for(lambda: src("SELECT last_value FROM broken_sweep_seen;"), lambda n: int(n) >= 2,
+                     "QUERY exhausted batch and isolated quarantine both failed")
+            settled = "SELECT receipt_id,state,result FROM nd_remote_result WHERE operation_id=:'id';"
+            wait_for(lambda: src(settled, id=operation.decode()), lambda value: value.endswith("|SUCCEEDED|credited:7"),
+                     "healthy QUERY settles despite persistent quarantine failure")
+            quarantined = """
+                SELECT count(*) FROM nd_result_target WHERE message_id LIKE 'exhausted-%'
+                  AND query_dispatch='{"state":"NEEDS_ATTENTION","attempts":8,"lastFailure":"ATTEMPTS_EXHAUSTED"}';
+            """
+            wait_for(lambda: src(quarantined), lambda count: count == "1", "later exhausted QUERY quarantined")
+            expect(src("SELECT message_id FROM nd_result_target WHERE query_dispatch->>'state'='NEEDS_ATTENTION';"), other)
+            expect(src("""SELECT query_dispatch='{"state":"RETRY","attempts":8}' FROM nd_result_target
+                          WHERE message_id=:'broken';""", broken=broken), "t")
+            expect(src("SELECT count(*) FROM leaked_sweep;"), "0")
+            expect([json.loads(raw) for raw in wires], [command])
+            expect(dst("SELECT balance,applies FROM ledger;"), "7|1")
+
+            src("DROP TRIGGER break_quarantine ON nd_result_target;")
+            wait_for(lambda: src(quarantined), lambda count: count == "2", "same QUERY worker revisits repaired row")
+            expect(worker.poll(), None)
+            expect(src(settled, id=operation.decode()), f"{receipts[0]}|SUCCEEDED|credited:7")
+            expect(src("SELECT count(*) FROM nd_remote_result;"), "1")
+            expect(src("SELECT count(*) FROM leaked_sweep;"), "0")
+            expect([json.loads(raw) for raw in wires], [command])
+            expect(dst("SELECT balance,applies FROM ledger;"), "7|1")
+            print("QUERY sweep PASS: failed quarantine cannot starve healthy work; same worker revisits repaired row")
+            return
 
         if claim_fault:
             src("""
@@ -1222,6 +1283,7 @@ if __name__ == "__main__":
     verify_dispatch(executable, claim_fault=True)
     verify_dispatch(executable, claim_fault="skip")
     verify_dispatch(executable, fairness=True)
+    verify_dispatch(executable, sweep_fairness=True)
     verify_dispatch(executable, settle_wait="skip")
     verify_dispatch(executable, migrate=True)
     verify_dispatch(executable, migrate=True, routed=True)

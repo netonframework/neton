@@ -714,11 +714,113 @@ def recover_mixed_expiry(binary):
         print("DC-11 mixed backlog PASS: 64-row sweep, both live sends past locked expiry, original receipt recovered without resend")
 
 
+def recover_poison_expiry(binary, *, deferred):
+    with ExitStack() as stack:
+        sender_uri, sql = stack.enter_context(database("outbox"))
+        receiver_uri, recv_sql = stack.enter_context(database("receiver"))
+        auth = secrets.token_hex(32)
+        _, receiver = start(stack, binary, "receiver", receiver_uri, auth)
+        _, submitter = start(stack, binary, "outbox", sender_uri, auth)
+        sql("UPDATE nd_outbox_writer SET dispatch_limit=1;")
+        short = int(sql("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint+5;"))
+
+        def submit(key, payload, deadline):
+            status, operation = request(submitter, "/outbox/submit", json.dumps(dict(
+                key=key, payload=payload, deadline=deadline, retentionDeadline=short + 3600)), auth)
+            expect(status, 200)
+            return operation.decode()
+
+        expired = {submit("poison-first", "3", short), submit("poison-peer", "5", short)}
+        live = submit("poison-live", "11", short + 600)
+        # Fault the actual sweep head, including the UUID tie-breaker.
+        bad, peer = sql("""
+            SELECT operation_id FROM nd_outbox WHERE accept_until=:'deadline'
+            ORDER BY next_attempt_at,message_id;
+        """, deadline=short).splitlines()
+        expect({bad, peer}, expired)
+        sql("""
+            CREATE SEQUENCE poison_attempt;
+            CREATE FUNCTION reject_quarantine() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                PERFORM nextval('poison_attempt');
+                RAISE EXCEPTION 'persistent EVENT quarantine fault';
+            END $$;
+            CREATE :kind TRIGGER reject_quarantine AFTER UPDATE OF delivery_state ON nd_outbox :timing
+                FOR EACH ROW WHEN (NEW.operation_id=:'bad'::uuid AND NEW.delivery_state='QUARANTINED')
+                EXECUTE FUNCTION reject_quarantine();
+            SELECT pg_sleep_until(to_timestamp(:'deadline'::bigint)+interval '1 millisecond');
+        """, bad=bad, deadline=short, kind="CONSTRAINT" if deferred else "",
+            timing="DEFERRABLE INITIALLY DEFERRED" if deferred else "")
+
+        seen = []
+
+        class Relay(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_POST(self):
+                wire = self.rfile.read(int(self.headers["Content-Length"]))
+                seen.append(json.loads(wire)["identity"]["invocationId"])
+                expect(self.path, "/outbox/receive")
+                expect(self.headers["Authorization"], "Bearer " + auth)
+                status, receipt = request(receiver, self.path, wire, auth)
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(receipt)))
+                self.end_headers()
+                self.wfile.write(receipt)
+
+        relay = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), Relay))
+        thread = threading.Thread(target=relay.serve_forever, daemon=True)
+        thread.start()
+        stack.callback(thread.join, 5)
+        stack.callback(relay.shutdown)
+        worker, _ = start(stack, binary, "outbox", sender_uri, auth, relay.server_port)
+
+        def quarantined(operation):
+            return sql("""
+                SELECT count(*) FROM nd_outbox WHERE operation_id=:'id' AND delivery_state='QUARANTINED'
+                  AND attempts=0 AND last_outcome='EXPIRED_UNSENT' AND receipt_id IS NULL
+                  AND lease_token IS NULL AND lease_until IS NULL;
+            """, id=operation)
+
+        def check_delivery():
+            expect(seen, [live])
+            expect(recv_sql("SELECT balance,applies FROM ledger;"), "11|1")
+            receipt, = recv_sql("SELECT receipt_id::text FROM nd_dc03_inbox;").splitlines()
+            expect(sql("""
+                SELECT receipt_id::text FROM nd_outbox WHERE operation_id=:'id'
+                  AND delivery_state='HANDED_OFF' AND attempts=1 AND receipt_id IS NOT NULL;
+            """, id=live), receipt)
+            return receipt
+
+        # nextval survives the abort. Require repeated failures, not a one-shot retry.
+        wait_for(lambda: int(sql("SELECT last_value FROM poison_attempt;")), lambda n: n >= 2,
+                 "persistent quarantine fault reached twice")
+        wait_for(lambda: quarantined(peer), lambda n: n == "1", "expired peer isolated from poison")
+        wait_for(lambda: sql("SELECT delivery_state FROM nd_outbox WHERE operation_id=:'id';", id=live),
+                 lambda state: state == "HANDED_OFF", "live EVENT delivered despite poison")
+        expect(sql("""
+            SELECT delivery_state,attempts,receipt_id IS NULL,lease_token IS NULL,lease_until IS NULL
+            FROM nd_outbox WHERE operation_id=:'id';
+        """, id=bad), "READY|0|t|t|t")
+        original_receipt = check_delivery()
+
+        # Repair only the fault; the same worker must recover the original row unaided.
+        sql("DROP TRIGGER reject_quarantine ON nd_outbox;")
+        wait_for(lambda: quarantined(bad), lambda n: n == "1", "repaired EVENT quarantine")
+        expect(worker.poll(), None)
+        expect(quarantined(peer), "1")
+        expect(check_delivery(), original_receipt)
+        print(f"EVENT quarantine isolation PASS (deferred={deferred}): peer drained, live delivered once, poison recovered")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     focused = parser.add_mutually_exclusive_group()
     focused.add_argument("--mixed-expiry-only", action="store_true")
+    focused.add_argument("--poison-expiry-only", action="store_true")
     focused.add_argument("--clock-outage-only", action="store_true")
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
@@ -726,6 +828,10 @@ if __name__ == "__main__":
         recover_saturated_outage(binary, skew=True)
         raise SystemExit(0)
     if not args.mixed_expiry_only:
+        for deferred in (False, True):
+            recover_poison_expiry(binary, deferred=deferred)
+        if args.poison_expiry_only:
+            raise SystemExit(0)
         cancel_during_renewal(binary)
         recover_suppressed_write(binary)
         run(binary)

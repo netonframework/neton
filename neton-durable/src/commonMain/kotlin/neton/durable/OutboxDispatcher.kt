@@ -111,9 +111,10 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
             repeat(concurrency) {
                 launch {
                     var recoveryDelay = pollMillis.coerceAtMost(5_000)
+                    val scan = SweepScan()
                     while (currentCoroutineContext().isActive) {
                         try {
-                            if (!dispatchOne()) delay(pollMillis)
+                            if (!dispatchOne(scan)) delay(pollMillis)
                             recoveryDelay = pollMillis.coerceAtMost(5_000)
                         } catch (cancelled: CancellationException) {
                             throw cancelled
@@ -171,23 +172,56 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
         """.trimIndent(), binding).singleOrNull()
     }
 
-    private suspend fun claim(): Claim? = dispatchTransaction {
-        // The shared writer binding serializes only short claim transactions, so the cap is cross-process.
-        val admission = authoritative(claim = true) ?: return@dispatchTransaction null
-        val limit = admission.int("dispatch_limit")
-        currentCoroutineContext().ensureActive()
-        val limits = mapOf("attempts" to maxAttempts, "lease" to leaseMillis)
+    // Worker-local scheduling hints only. A failed UPDATE says nothing about which
+    // member of the batch was bad, so revisit it one locked row at a time.
+    private class SweepScan {
+        var isolated = false
+        var after: Pair<String, String>? = null
+    }
+
+    private val expiredSelection = """
+        message_id,CASE WHEN attempts=0 THEN 'EXPIRED_UNSENT' ELSE 'UNCONFIRMED' END AS outcome,
+            encode(sha256(convert_to((to_jsonb(o)-'delivery_state'-'lease_token'-'lease_until'-'last_outcome')::text,
+                'UTF8')),'hex') AS digest
+        FROM nd_outbox o WHERE
+        ((delivery_state IN ('READY','RETRY_WAIT')) OR (delivery_state='LEASED'
+          AND LEAST(lease_until,to_timestamp(accept_until))<=clock_timestamp()))
+        AND (attempts >= CASE WHEN replay_limit>0 THEN replay_limit ELSE :attempts END
+            OR accept_until <= extract(epoch FROM clock_timestamp()))
+    """.trimIndent()
+
+    private suspend fun DbContext.sweepExpired(scan: SweepScan): String? {
+        val params = mapOf("attempts" to maxAttempts)
+        if (scan.isolated) {
+            val cursor = scan.after
+            val suffix = if (cursor == null) "" else """
+                AND (next_attempt_at,message_id) > (CAST(CAST(:scheduled AS text) AS timestamptz),CAST(:id AS uuid))
+            """
+            val args = if (cursor == null) params else params + mapOf("scheduled" to cursor.first, "id" to cursor.second)
+            val row = fetchAll("""
+                WITH expired AS MATERIALIZED (
+                    SELECT next_attempt_at::text AS scheduled,$expiredSelection $suffix
+                    ORDER BY next_attempt_at,message_id LIMIT 1 FOR UPDATE SKIP LOCKED
+                )
+                SELECT e.message_id::text AS id,e.scheduled,e.outcome,
+                    jsonb_build_array(to_jsonb(e))::text AS proof FROM expired e
+            """.trimIndent(), args).singleOrNull()
+            if (row == null) {
+                scan.after = null
+                scan.isolated = false
+                return null
+            }
+            // Advance before triggering immediate or deferred effects, even if they abort.
+            scan.after = row.string("scheduled") to row.string("id")
+            check(execute("""
+                UPDATE nd_outbox SET delivery_state='QUARANTINED', lease_token=NULL, lease_until=NULL,
+                    last_outcome=:outcome WHERE message_id=CAST(:id AS uuid)
+            """.trimIndent(), mapOf("outcome" to row.string("outcome"), "id" to row.string("id"))) == 1L)
+            return row.string("proof")
+        }
         val quarantine = fetchAll("""
             WITH expired AS MATERIALIZED (
-                SELECT message_id,CASE WHEN attempts=0 THEN 'EXPIRED_UNSENT' ELSE 'UNCONFIRMED' END AS outcome,
-                    encode(sha256(convert_to((to_jsonb(o)-'delivery_state'-'lease_token'-'lease_until'-'last_outcome')::text,
-                        'UTF8')),'hex') AS digest
-                FROM nd_outbox o WHERE
-                ((delivery_state IN ('READY','RETRY_WAIT')) OR (delivery_state='LEASED'
-                  AND LEAST(lease_until,to_timestamp(accept_until))<=clock_timestamp()))
-                AND (attempts >= CASE WHEN replay_limit>0 THEN replay_limit ELSE :attempts END
-                    OR accept_until <= extract(epoch FROM clock_timestamp()))
-                ORDER BY next_attempt_at,message_id LIMIT 64 FOR UPDATE SKIP LOCKED
+                SELECT $expiredSelection ORDER BY next_attempt_at,message_id LIMIT 64 FOR UPDATE SKIP LOCKED
             ), fenced AS (
                 UPDATE nd_outbox o SET delivery_state='QUARANTINED', lease_token=NULL, lease_until=NULL,
                 last_outcome=expired.outcome
@@ -196,9 +230,18 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
             SELECT jsonb_agg(to_jsonb(e))::text AS proof,
                 NOT EXISTS (SELECT message_id FROM expired EXCEPT SELECT message_id FROM fenced) AS intact
             FROM expired e
-        """.trimIndent(), mapOf("attempts" to maxAttempts)).single()
+        """.trimIndent(), params).single()
         check(quarantine.boolean("intact")) { "EVENT quarantine skipped a locked delivery" }
-        val proof = quarantine.stringOrNull("proof")
+        return quarantine.stringOrNull("proof")
+    }
+
+    private suspend fun claim(scan: SweepScan): Claim? = dispatchTransaction {
+        // The shared writer binding serializes only short claim transactions, so the cap is cross-process.
+        val admission = authoritative(claim = true) ?: return@dispatchTransaction null
+        val limit = admission.int("dispatch_limit")
+        currentCoroutineContext().ensureActive()
+        val limits = mapOf("attempts" to maxAttempts, "lease" to leaseMillis)
+        val proof = sweepExpired(scan)
         if (fetchAll("""
             SELECT count(*) AS n FROM nd_outbox WHERE delivery_state='LEASED'
               AND LEAST(lease_until,to_timestamp(accept_until))>clock_timestamp()
@@ -299,10 +342,15 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
         renewed
     }
 
-    private suspend fun dispatchOne(): Boolean {
+    private suspend fun dispatchOne(scan: SweepScan): Boolean {
         check(!db.inTransaction()) { "Outbox dispatch must not join a caller transaction" }
         currentCoroutineContext().ensureActive()
-        val claim = claim() ?: return false
+        val claim = try {
+            claim(scan)
+        } catch (failure: Exception) {
+            scan.isolated = true
+            throw failure
+        } ?: return false
         val beforeAuthorization = TimeSource.Monotonic.markNow()
         val budget = dispatchTransaction {
             fetchAll("""

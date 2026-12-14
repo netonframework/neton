@@ -45,10 +45,11 @@ class PostgresQueryCommandDispatcher(private val db: DbContext, private val scop
         // reconciliation of already handed-off commands (or reset its backoff).
         val sends = DispatchLane(onWorkerFailure)
         val polls = DispatchLane(onWorkerFailure)
+        val sweep = SweepScan()
         var storageBackoff = 50L
         while (true) {
             try {
-                val sent = sends.attempt { dispatch(onWorkerFailure) }
+                val sent = sends.attempt { dispatch(onWorkerFailure, sweep) }
                 val polled = lookupTargets != null && polls.attempt { pollResult(onWorkerFailure) }
                 if (!sent && !polled) delay(100)
                 storageBackoff = 50
@@ -98,7 +99,14 @@ class PostgresQueryCommandDispatcher(private val db: DbContext, private val scop
     private fun Row.claimKey() = mapOf("id" to string("id"), "target" to string("target_id"),
         "token" to string("token"), "dispatch" to string("expected"), "envelope" to string("envelope"))
 
-    private suspend fun claim(onWorkerFailure: () -> Unit, sweep: (suspend DbContext.() -> Row)? = null,
+    private data class SweepCursor(val until: Long, val id: String, val target: String)
+
+    private class SweepScan {
+        var isolate = false
+        var after: SweepCursor? = null
+    }
+
+    private suspend fun claim(onWorkerFailure: () -> Unit, sweep: SweepScan? = null,
         acquire: suspend DbContext.() -> Row?): Row? {
         currentCoroutineContext().ensureActive()
         var isolated = false
@@ -126,13 +134,19 @@ class PostgresQueryCommandDispatcher(private val db: DbContext, private val scop
             isolated = true
             return null
         }
+        var swept = false
         val claimed = bridge.standalone(write = true) {
             currentCoroutineContext().ensureActive()
-            val exhausted = sweep?.invoke(this)
+            val exhausted = sweep?.let { sweepExhausted(it) }
+            swept = exhausted?.stringOrNull("proof") != null
             val candidate = checkedClaim()
             // Both claim and PLAN_INTEGRITY triggers can rewrite earlier quarantines.
             if (exhausted != null) verifyIsolation(exhausted)
             candidate
+        }
+        if (sweep != null && (!swept || sweep.after == null)) {
+            sweep.isolate = false
+            sweep.after = null
         }
         if (isolated) reportWorkerFailure(onWorkerFailure)
         return claimed
@@ -187,26 +201,53 @@ class PostgresQueryCommandDispatcher(private val db: DbContext, private val scop
         """.trimIndent(), mapOf("proof" to proof)).isEmpty()) { "QUERY isolation changed a locked target" }
     }
 
-    private suspend fun dispatch(onWorkerFailure: () -> Unit): Boolean {
-        val row = claim(onWorkerFailure, sweep = {
-            fetchAll("""
-                WITH invalid AS MATERIALIZED (
-                    SELECT t.operation_id,t.target_id,$envelope AS envelope,
-                        jsonb_build_object('state','NEEDS_ATTENTION',
-                            'attempts',coalesce((t.query_dispatch->>'attempts')::integer,0),
-                            'lastFailure',CASE WHEN t.accept_until*1000<=$now THEN 'DEADLINE_ELAPSED'
-                                ELSE 'ATTEMPTS_EXHAUSTED' END) AS expected
-                    FROM nd_result_target t JOIN nd_result_plan p USING (operation_id)
-                    WHERE $scopeSql AND t.query_wire IS NOT NULL
-                      AND coalesce(t.query_dispatch->>'state','RETRY') IN ('RETRY','LEASED')
-                      AND coalesce((t.query_dispatch->>'leaseUntil')::bigint,0)<=$now
-                      AND (t.accept_until*1000<=$now OR coalesce((t.query_dispatch->>'attempts')::integer,0)>=8)
-                    ORDER BY t.accept_until,t.operation_id,t.target_id
-                    LIMIT 32 FOR UPDATE OF t SKIP LOCKED
-                )
-                $isolateTargets
-            """.trimIndent(), args).single()
-        }) {
+    private suspend fun DbContext.sweepExhausted(scan: SweepScan): Row? {
+        val single = scan.isolate
+        val after = scan.after
+        // Stay in single-row mode if any part of this transaction fails, including commit.
+        scan.isolate = true
+        val suffix = if (after == null) "" else """
+            AND (t.accept_until,t.operation_id,t.target_id) > (CAST(:until AS bigint),CAST(:id AS uuid),:target)
+        """
+        val selection = """
+            SELECT t.operation_id,t.target_id,t.accept_until,$envelope AS envelope,
+                jsonb_build_object('state','NEEDS_ATTENTION',
+                    'attempts',coalesce((t.query_dispatch->>'attempts')::integer,0),
+                    'lastFailure',CASE WHEN t.accept_until*1000<=$now THEN 'DEADLINE_ELAPSED'
+                        ELSE 'ATTEMPTS_EXHAUSTED' END) AS expected
+            FROM nd_result_target t JOIN nd_result_plan p USING (operation_id)
+            WHERE $scopeSql AND t.query_wire IS NOT NULL
+              AND coalesce(t.query_dispatch->>'state','RETRY') IN ('RETRY','LEASED')
+              AND coalesce((t.query_dispatch->>'leaseUntil')::bigint,0)<=$now
+              AND (t.accept_until*1000<=$now OR coalesce((t.query_dispatch->>'attempts')::integer,0)>=8)
+              $suffix
+            ORDER BY t.accept_until,t.operation_id,t.target_id
+            LIMIT ${if (single) 1 else 32} FOR UPDATE OF t SKIP LOCKED
+        """.trimIndent()
+        if (!single) return fetchAll("""
+            WITH invalid AS MATERIALIZED ($selection)
+            $isolateTargets
+        """.trimIndent(), args).single()
+
+        val params = if (after == null) args else args + mapOf("until" to after.until,
+            "id" to after.id, "target" to after.target)
+        val locked = fetchAll("""
+            SELECT i.accept_until,i.operation_id::text AS id,i.target_id,to_jsonb(i)::text AS item
+            FROM ($selection) i
+        """.trimIndent(), params).singleOrNull() ?: return null
+        // Advance before UPDATE: even a trigger exception must not pin this worker to the same row.
+        scan.after = SweepCursor(locked.long("accept_until"), locked.string("id"), locked.string("target_id"))
+        return fetchAll("""
+            WITH invalid AS MATERIALIZED (
+                SELECT * FROM jsonb_to_record(CAST(:item AS jsonb))
+                    AS i(operation_id uuid,target_id text,envelope text,expected jsonb)
+            )
+            $isolateTargets
+        """.trimIndent(), mapOf("item" to locked.string("item"))).single()
+    }
+
+    private suspend fun dispatch(onWorkerFailure: () -> Unit, sweep: SweepScan): Boolean {
+        val row = claim(onWorkerFailure, sweep) {
             fetchAll("""
                 WITH due AS MATERIALIZED (
                     SELECT t.operation_id,t.target_id,t.message_id,t.request_digest,p.invocation_id,$envelope AS envelope,
