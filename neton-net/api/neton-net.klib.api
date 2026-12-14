@@ -6,10 +6,38 @@
 // - Show declarations: true
 
 // Library unique name: <com.netonstream:neton-net>
+final enum class neton.net/NetworkOutcome : kotlin/Enum<neton.net/NetworkOutcome> { // neton.net/NetworkOutcome|null[0]
+    enum entry CANCELLED // neton.net/NetworkOutcome.CANCELLED|null[0]
+    enum entry FAILED // neton.net/NetworkOutcome.FAILED|null[0]
+    enum entry REJECTED // neton.net/NetworkOutcome.REJECTED|null[0]
+    enum entry SUCCESS // neton.net/NetworkOutcome.SUCCESS|null[0]
+
+    final val entries // neton.net/NetworkOutcome.entries|#static{}entries[0]
+        final fun <get-entries>(): kotlin.enums/EnumEntries<neton.net/NetworkOutcome> // neton.net/NetworkOutcome.entries.<get-entries>|<get-entries>#static(){}[0]
+
+    final fun valueOf(kotlin/String): neton.net/NetworkOutcome // neton.net/NetworkOutcome.valueOf|valueOf#static(kotlin.String){}[0]
+    final fun values(): kotlin/Array<neton.net/NetworkOutcome> // neton.net/NetworkOutcome.values|values#static(){}[0]
+}
+
+final enum class neton.net/NetworkStage : kotlin/Enum<neton.net/NetworkStage> { // neton.net/NetworkStage|null[0]
+    enum entry READ // neton.net/NetworkStage.READ|null[0]
+    enum entry WRITE // neton.net/NetworkStage.WRITE|null[0]
+    enum entry WRITE_QUEUE // neton.net/NetworkStage.WRITE_QUEUE|null[0]
+
+    final val entries // neton.net/NetworkStage.entries|#static{}entries[0]
+        final fun <get-entries>(): kotlin.enums/EnumEntries<neton.net/NetworkStage> // neton.net/NetworkStage.entries.<get-entries>|<get-entries>#static(){}[0]
+
+    final fun valueOf(kotlin/String): neton.net/NetworkStage // neton.net/NetworkStage.valueOf|valueOf#static(kotlin.String){}[0]
+    final fun values(): kotlin/Array<neton.net/NetworkStage> // neton.net/NetworkStage.values|values#static(){}[0]
+}
+
 abstract interface <#A: out kotlin/Any, #B: in kotlin/Any> neton.net/Codec : neton.io.codec/Decoder<#A>, neton.io.codec/Encoder<#B> // neton.net/Codec|null[0]
 
 final class <#A: kotlin/Any, #B: kotlin/Any> neton.net/MessageConnection { // neton.net/MessageConnection|null[0]
-    constructor <init>(neton.io.core/IoStream, neton.net/Codec<#A, #B>, kotlin/Int = ...) // neton.net/MessageConnection.<init>|<init>(neton.io.core.IoStream;neton.net.Codec<1:0,1:1>;kotlin.Int){}[0]
+    constructor <init>(neton.io.core/IoStream, neton.net/Codec<#A, #B>, kotlin/Int = ..., neton.net/NetworkPolicy = ...) // neton.net/MessageConnection.<init>|<init>(neton.io.core.IoStream;neton.net.Codec<1:0,1:1>;kotlin.Int;neton.net.NetworkPolicy){}[0]
+
+    final val availableWrites // neton.net/MessageConnection.availableWrites|{}availableWrites[0]
+        final fun <get-availableWrites>(): kotlin/Int // neton.net/MessageConnection.availableWrites.<get-availableWrites>|<get-availableWrites>(){}[0]
 
     final suspend fun awaitInput(): kotlin/Boolean // neton.net/MessageConnection.awaitInput|awaitInput(){}[0]
     final suspend fun receive(): #A? // neton.net/MessageConnection.receive|receive(){}[0]
@@ -17,12 +45,31 @@ final class <#A: kotlin/Any, #B: kotlin/Any> neton.net/MessageConnection { // ne
 }
 
 final class <#A: kotlin/Any?, #B: kotlin/Any, #C: kotlin/Any, #D: kotlin/Any?> neton.net/MessageEndpoint : neton.core.messaging/MessageDispatcher<#A, #B, #D> { // neton.net/MessageEndpoint|null[0]
-    constructor <init>(kotlin/Function0<neton.net/Codec<#B, #C>>, neton.core.messaging/MessageDispatcher<#A, #B, #D>, kotlin/Int = ...) // neton.net/MessageEndpoint.<init>|<init>(kotlin.Function0<neton.net.Codec<1:1,1:2>>;neton.core.messaging.MessageDispatcher<1:0,1:1,1:3>;kotlin.Int){}[0]
-    constructor <init>(neton.net/Codec<#B, #C>, neton.core.messaging/MessageDispatcher<#A, #B, #D>, kotlin/Int = ...) // neton.net/MessageEndpoint.<init>|<init>(neton.net.Codec<1:1,1:2>;neton.core.messaging.MessageDispatcher<1:0,1:1,1:3>;kotlin.Int){}[0]
+    constructor <init>(kotlin/Function0<neton.net/Codec<#B, #C>>, neton.core.messaging/MessageDispatcher<#A, #B, #D>, kotlin/Int = ..., neton.net/NetworkPolicy = ...) // neton.net/MessageEndpoint.<init>|<init>(kotlin.Function0<neton.net.Codec<1:1,1:2>>;neton.core.messaging.MessageDispatcher<1:0,1:1,1:3>;kotlin.Int;neton.net.NetworkPolicy){}[0]
+    constructor <init>(neton.net/Codec<#B, #C>, neton.core.messaging/MessageDispatcher<#A, #B, #D>, kotlin/Int = ..., neton.net/NetworkPolicy = ...) // neton.net/MessageEndpoint.<init>|<init>(neton.net.Codec<1:1,1:2>;neton.core.messaging.MessageDispatcher<1:0,1:1,1:3>;kotlin.Int;neton.net.NetworkPolicy){}[0]
 
     final fun open(neton.io.core/IoStream): neton.net/MessageConnection<#B, #C> // neton.net/MessageEndpoint.open|open(neton.io.core.IoStream){}[0]
     final suspend fun dispatch(#A, #B): #D // neton.net/MessageEndpoint.dispatch|dispatch(1:0;1:1){}[0]
 }
 
+final class neton.net/NetworkPolicy { // neton.net/NetworkPolicy|null[0]
+    constructor <init>(kotlin/Int = ..., kotlin/Long = ..., kotlin/Function3<neton.net/NetworkStage, neton.net/NetworkOutcome, kotlin.time/Duration, kotlin/Unit>? = ...) // neton.net/NetworkPolicy.<init>|<init>(kotlin.Int;kotlin.Long;kotlin.Function3<neton.net.NetworkStage,neton.net.NetworkOutcome,kotlin.time.Duration,kotlin.Unit>?){}[0]
+
+    final val maxPendingBytes // neton.net/NetworkPolicy.maxPendingBytes|{}maxPendingBytes[0]
+        final fun <get-maxPendingBytes>(): kotlin/Long // neton.net/NetworkPolicy.maxPendingBytes.<get-maxPendingBytes>|<get-maxPendingBytes>(){}[0]
+    final val maxPendingWrites // neton.net/NetworkPolicy.maxPendingWrites|{}maxPendingWrites[0]
+        final fun <get-maxPendingWrites>(): kotlin/Int // neton.net/NetworkPolicy.maxPendingWrites.<get-maxPendingWrites>|<get-maxPendingWrites>(){}[0]
+    final val observe // neton.net/NetworkPolicy.observe|{}observe[0]
+        final fun <get-observe>(): kotlin/Function3<neton.net/NetworkStage, neton.net/NetworkOutcome, kotlin.time/Duration, kotlin/Unit>? // neton.net/NetworkPolicy.observe.<get-observe>|<get-observe>(){}[0]
+}
+
+final class neton.net/WriteRejectedException : kotlin/IllegalStateException { // neton.net/WriteRejectedException|null[0]
+    constructor <init>() // neton.net/WriteRejectedException.<init>|<init>(){}[0]
+}
+
+final fun <#A: kotlin/Any, #B: kotlin/Any, #C: neton.io.codec/Decoder<#A> & neton.io.codec/Encoder<#B>> neton.net/Codec(#C): neton.net/Codec<#A, #B> // neton.net/Codec|Codec(0:2){0§<kotlin.Any>;1§<kotlin.Any>;2§<neton.io.codec.Decoder<0:0>&neton.io.codec.Encoder<0:1>>}[0]
+final fun <#A: kotlin/Any, #B: kotlin/Any> (neton.net/Codec<#A, #B>).neton.net/reply(kotlin/Int = ..., neton.net/NetworkPolicy = ..., kotlin.coroutines/SuspendFunction1<#A, #B>): neton.net/MessageEndpoint<kotlin/Unit, #A, #B, #B> // neton.net/reply|reply@neton.net.Codec<0:0,0:1>(kotlin.Int;neton.net.NetworkPolicy;kotlin.coroutines.SuspendFunction1<0:0,0:1>){0§<kotlin.Any>;1§<kotlin.Any>}[0]
 final fun <#A: kotlin/Any, #B: kotlin/Any> neton.net/Codec(neton.io.codec/Decoder<#A>, neton.io.codec/Encoder<#B>): neton.net/Codec<#A, #B> // neton.net/Codec|Codec(neton.io.codec.Decoder<0:0>;neton.io.codec.Encoder<0:1>){0§<kotlin.Any>;1§<kotlin.Any>}[0]
+final fun <#A: kotlin/Any?, #B: kotlin/Any, #C: kotlin/Any, #D: kotlin/Any?> (neton.net/Codec<#B, #C>).neton.net/endpoint(kotlin/Int = ..., neton.net/NetworkPolicy = ..., neton.core.messaging/MessageDispatcher<#A, #B, #D>): neton.net/MessageEndpoint<#A, #B, #C, #D> // neton.net/endpoint|endpoint@neton.net.Codec<0:1,0:2>(kotlin.Int;neton.net.NetworkPolicy;neton.core.messaging.MessageDispatcher<0:0,0:1,0:3>){0§<kotlin.Any?>;1§<kotlin.Any>;2§<kotlin.Any>;3§<kotlin.Any?>}[0]
+final suspend fun <#A: kotlin/Any, #B: kotlin/Any> (neton.net/MessageEndpoint<kotlin/Unit, #A, #B, #B>).neton.net/serve(neton.io.core/IoStream) // neton.net/serve|serve@neton.net.MessageEndpoint<kotlin.Unit,0:0,0:1,0:1>(neton.io.core.IoStream){0§<kotlin.Any>;1§<kotlin.Any>}[0]
 final suspend fun <#A: kotlin/Any?, #B: kotlin/Any, #C: kotlin/Any> (neton.net/MessageEndpoint<#A, #B, #C, #C>).neton.net/serve(neton.io.core/IoStream, #A) // neton.net/serve|serve@neton.net.MessageEndpoint<0:0,0:1,0:2,0:2>(neton.io.core.IoStream;0:0){0§<kotlin.Any?>;1§<kotlin.Any>;2§<kotlin.Any>}[0]

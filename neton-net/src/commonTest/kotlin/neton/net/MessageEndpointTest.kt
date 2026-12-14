@@ -39,6 +39,19 @@ class MessageEndpointTest {
     private val lines = Codec(LineCodec, LineCodec)
     private val echo = MessageDispatcher<Unit, String, String> { _, line -> line }
 
+    @Test fun simpleAndTypedDispatchShareOneProtocol() = runTest {
+        val codec = Codec(LineCodec)
+        val echoStream = MemoryStream("ok\n")
+        codec.reply { it }.serve(echoStream)
+        assertEquals("ok\n", echoStream.output.readAll().decodeToString())
+        val named = codec.endpoint { name: String, line -> "$name:$line" }
+        val stream = MemoryStream("1\n2\n")
+        named.serve(stream, "A")
+        assertEquals("A:1\nA:2\n", stream.output.readAll().decodeToString())
+        val decision = codec.endpoint { _: Unit, line -> line.length }
+        assertEquals(4, decision.dispatch(Unit, "exit"))
+    }
+
     @Test fun factorySharesBothDirectionsButNotConnections() = runTest {
         val endpoint = MessageEndpoint(::CountingCodec, echo, 4)
         repeat(2) {
