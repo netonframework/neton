@@ -247,11 +247,13 @@ class LifecycleContractTest {
             modules(object : ModuleInitializer {
                 override val moduleId = "service"
                 override fun initialize(ctx: NetonContext) {
-                    ctx.get<neton.core.service.ServiceRegistry>().register("background") {
+                    ctx.get<neton.core.service.ServiceRegistry>().register("background", explicitReady = true) { readiness ->
                         object : neton.core.service.NetonService {
                             override suspend fun run() {
                                 assertTrue(ctx.get<Any>() === shared)
                                 events += "service.start"
+                                // Automatic readiness can precede run() on a separate worker.
+                                readiness.ready()
                                 kotlinx.coroutines.awaitCancellation()
                             }
                             override suspend fun stop() { events += "service.stop" }
