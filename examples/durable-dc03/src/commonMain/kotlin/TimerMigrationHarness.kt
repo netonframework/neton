@@ -13,6 +13,7 @@ import neton.durable.AuthorityLookup
 import neton.durable.CommandDecision
 import neton.durable.CommandDenied
 import neton.durable.CommandEvidenceUnavailable
+import neton.durable.CommandIdentityConflict
 import neton.durable.DurableCommands
 import neton.durable.DurableTimers
 import neton.durable.TimerAuthority
@@ -49,6 +50,10 @@ internal suspend fun verifyTimerMigration(source: DbContext, target: DbContext) 
     val routed = TimerAuthority(target, plan, from::retirementReceipt)
     suspend fun assertRetiredReplayClosed() {
         val commands = DurableCommands(source, plan.scope)
+        for (id in listOf("applied", "conflict", "missing")) {
+            check(runCatching { commands.lookupReceipt("timer-operator", id) { true } }
+                .exceptionOrNull() is CommandEvidenceUnavailable)
+        }
         for ((id, original) in listOf("applied" to "a", "conflict" to "b")) {
             for (digest in listOf(original, "c")) {
                 val failure = runCatching {
@@ -591,6 +596,12 @@ private suspend fun routedTimerWriteHttp(target: DbContext, plan: TimerMove) {
                             ctx.response.status = HttpStatus.NOT_FOUND
                             ctx.response.text("NOT_FOUND")
                         } else ctx.response.text(Json.encodeToString(receipt))
+                    } catch (_: CommandIdentityConflict) {
+                        ctx.response.status = HttpStatus.CONFLICT
+                        ctx.response.text("ID_CONFLICT")
+                    } catch (_: CommandEvidenceUnavailable) {
+                        ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                        ctx.response.text("UNKNOWN")
                     } catch (_: TimerAuthorityUnavailable) {
                         ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
                         ctx.response.text("UNKNOWN")

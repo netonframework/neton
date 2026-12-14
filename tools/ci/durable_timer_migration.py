@@ -246,7 +246,7 @@ def routed_timer_bridge(stack, entry, env, origin, destination):
     def timers(sql):
         return sql("SELECT generation,due_ms,state FROM nd_timer WHERE slot='future' ORDER BY generation;")
 
-    def check_commands(*, available, standby=False):
+    def check_commands(*, available, standby=False, target_rows=transferred):
         for command, receipt, utc in commands:
             key = dict(actor=command["actor"], commandId=command["commandId"])
             for query in (dict(key, replay=False), dict(command, replay=False), dict(command, replay=True),
@@ -262,7 +262,7 @@ def routed_timer_bridge(stack, entry, env, origin, destination):
                 else:
                     expect((status, raw), (503, b"UNKNOWN"))
         expect(command_evidence(origin), source_rows)
-        expect(command_evidence(destination), "" if standby else transferred)
+        expect(command_evidence(destination), "" if standby else target_rows)
 
     expect(request(port, write_path, body("standby"), token), (503, b"UNKNOWN"))
     check_commands(available=False, standby=True)
@@ -276,6 +276,26 @@ def routed_timer_bridge(stack, entry, env, origin, destination):
             check_commands(available=False)
         mode = "valid"
         check_commands(available=True)
+        for command, _, _ in commands:
+            for replay in (False, True):
+                changed = dict(command, digest="c" * 64, replay=replay)
+                before = len(observations)
+                expect(request(port, "/timer-routed/command", json.dumps(changed), token), (409, b"ID_CONFLICT"))
+                expect(len(observations) - before, 1)
+        check_commands(available=True)
+
+        # Keep the retirement proof and target decisions intact. Missing target audits
+        # must not turn either fixed outcome into a miss or a fresh decision.
+        destination("CREATE TABLE saved_timer_audits AS SELECT * FROM nd_management_audit;")
+        try:
+            removed = destination("DELETE FROM nd_management_audit RETURNING receipt_id;")
+            expect(sorted(removed.splitlines()), sorted(receipt["receiptId"] for _, receipt, _ in commands))
+            unaudited = "\n".join(row.rsplit("|", 2)[0] + "||" for row in transferred.splitlines())
+            check_commands(available=False, target_rows=unaudited)
+        finally:
+            destination("INSERT INTO nd_management_audit SELECT * FROM saved_timer_audits; DROP TABLE saved_timer_audits;")
+        check_commands(available=True)
+        print("DC-31 routed timer PASS: digest conflict, missing audit UNKNOWN, original receipts and audit times restored")
         # A valid stored digest is insufficient if a late write changed the drained audit.
         seal = origin("SELECT to_jsonb(f) FROM nd_timer_cutover f WHERE scope='transfer';")
         def shift_audit(sign):

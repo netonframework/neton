@@ -295,8 +295,10 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
             }
         })
         if (sweepMillis > 0) onStart {
+            val sweepLimit = (getEnv("DC03_OUTBOX_RETENTION_LIMIT") ?: "1").toInt()
+            require(sweepLimit in 1..64)
             sweeper = CoroutineScope(Dispatchers.Default).launch {
-                retention.run(sweepMillis, limit = 1) {
+                retention.run(sweepMillis, limit = sweepLimit) {
                     println("OUTBOX_RETENTION_SWEEP_FAILED")
                     check(getEnv("DC03_OUTBOX_RETENTION_OBSERVER_FAILURE") != "1") { "fixture retention observer failed" }
                 }

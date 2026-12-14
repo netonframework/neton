@@ -773,8 +773,12 @@ def run(binary):
         with _hold_fixture_lock(sql, exclusive, "timer command replay"):
             expect(call("command", gate_command, other), committed)
             expect(call("lookup", gate_command, other), committed)
+            expect(call("receipt", gate_command["id"], other), committed)
+            expect(call("receipt", conflict["id"], other), (409, conflict_body))
+            expect(call("receipt", missing["id"], other), (404, b"UNKNOWN"))
             sql("UPDATE fixture_operator SET allowed=false;")
             expect(call("command", gate_command, other), (403, b"FORBIDDEN"))
+            expect(call("receipt", gate_command["id"], other), (403, b"FORBIDDEN"))
             sql("UPDATE fixture_operator SET allowed=true;")
             expect(witness(), "2|t")
             expect(timer_state(gate_owner), cancelled_state)

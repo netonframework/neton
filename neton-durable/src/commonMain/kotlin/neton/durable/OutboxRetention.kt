@@ -13,18 +13,29 @@ class OutboxRetention(private val db: DbContext, writer: OutboxWriter) {
 
     private val bridge = DurableTransactionBridge(db, writer)
 
+    private data class Position(val until: Long, val operation: String)
+
     /** Run explicitly from a service-owned scope. Cancel and join before closing its database. */
     suspend fun run(intervalMillis: Long, limit: Int = 32, onFailure: () -> Unit) {
         require(intervalMillis in 100..3_600_000 && limit in 1..64)
         check(!db.inTransaction()) { "Outbox retention cannot run in a caller transaction" }
+        var batch = limit
+        var after: Position? = null
         while (currentCoroutineContext().isActive) {
+            var single: Position? = null
             try {
-                compactAcknowledged(limit)
+                val changed = compact(batch, after) { single = it }
+                if (changed == 0) after = null
+                batch = if (changed == 0) limit else minOf(limit, batch * 2)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: OutboxWriterUnavailable) {
                 // Standby, drain and retirement are not worker failures.
             } catch (_: Exception) {
+                // Retry a failed batch in smaller transactions. Only advance past a
+                // single locked candidate; revisit skipped keys on the next pass.
+                if (single != null) after = single
+                batch = maxOf(1, batch / 2)
                 reportWorkerFailure(onFailure)
             }
             delay(intervalMillis)
@@ -34,6 +45,10 @@ class OutboxRetention(private val db: DbContext, writer: OutboxWriter) {
     /** Redact expired, confirmed payloads without deleting their stable identities, receipts or audit. */
     suspend fun compactAcknowledged(limit: Int): Int {
         require(limit in 1..64)
+        return compact(limit, null) {}
+    }
+
+    private suspend fun compact(limit: Int, after: Position?, selectedOne: (Position) -> Unit): Int {
         return bridge.retain {
             // V026 introduced retention before V029 added the fan-out column.
             val schema = fetchAll("""
@@ -87,15 +102,22 @@ class OutboxRetention(private val db: DbContext, writer: OutboxWriter) {
             // Only these two fields may change. Keep compact fingerprints, not retained bodies, in memory.
             val fingerprint = """encode(sha256(convert_to(jsonb_build_array(
                 to_jsonb(s)-'details_compacted',to_jsonb(o)-'payload'$charge)::text,'UTF8')),'hex')"""
-            val selected = fetchAll("""
-                SELECT o.operation_id::text AS id,$fingerprint AS witness
+            val resume = if (after == null) "" else
+                "AND (s.retention_until,s.operation_id) > (:until,CAST(:operation AS uuid))"
+            val selection = if (after == null) mapOf("limit" to limit) else
+                mapOf("limit" to limit, "until" to after.until, "operation" to after.operation)
+            val rows = fetchAll("""
+                SELECT o.operation_id::text AS id,s.retention_until,$fingerprint AS witness
                 FROM nd_submission s JOIN nd_outbox o USING (namespace,tenant,caller_scope,operation_id)
                 WHERE NOT s.details_compacted AND s.retention_until<=extract(epoch FROM clock_timestamp())
                   AND o.delivery_state='HANDED_OFF' AND o.receipt_id IS NOT NULL AND o.evidence_conflict IS NULL
                   AND ${intact("o")}
+                  $resume
                 ORDER BY s.retention_until,s.operation_id LIMIT :limit FOR UPDATE OF o,s SKIP LOCKED
-            """.trimIndent(), mapOf("limit" to limit)).associate { it.string("id") to it.string("witness") }
-            if (selected.isEmpty()) return@retain 0
+            """.trimIndent(), selection)
+            if (rows.isEmpty()) return@retain 0
+            rows.singleOrNull()?.let { selectedOne(Position(it.long("retention_until"), it.string("id"))) }
+            val selected = rows.associate { it.string("id") to it.string("witness") }
             val args = mapOf("ids" to selected.keys.joinToString(","))
             // A batch may redact just one member. Do not lock busy siblings, but
             // reject a changed sibling (including a previously compacted receipt).
@@ -135,6 +157,21 @@ class OutboxRetention(private val db: DbContext, writer: OutboxWriter) {
                 LEFT JOIN nd_management_audit m USING(receipt_id)
                 WHERE c.scope='$outboxRecoveryCommandScope' OR a.receipt_id IS NOT NULL
             """.trimIndent()).single().string("witness")
+            // Check only the original roster: concurrent submissions can join and
+            // independent workers can redact details, but neither may re-key a receipt.
+            suspend fun identities(roster: String? = null): Pair<String, String> {
+                val filter = if (roster == null) "" else
+                    "WHERE s.operation_id=ANY(string_to_array(CAST(:roster AS text), ',')::uuid[])"
+                val result = fetchAll("""
+                    SELECT string_agg(s.operation_id::text, ',' ORDER BY s.operation_id) AS roster,
+                        encode(sha256(string_agg(sha256(convert_to(
+                            jsonb_build_array(to_jsonb(s)-'details_compacted'$charge)::text,'UTF8')),
+                            ''::bytea ORDER BY s.operation_id)), 'hex') AS witness
+                    FROM nd_submission s $filter
+                """.trimIndent(), if (roster == null) emptyMap() else mapOf("roster" to roster)).single()
+                return (result.stringOrNull("roster") ?: throw OutboxCompactionRejected()) to result.string("witness")
+            }
+            val original = identities()
             val recovery = recoveryWitness()
             val peers = peerWitnesses()
             val changed = execute("""
@@ -156,7 +193,8 @@ class OutboxRetention(private val db: DbContext, writer: OutboxWriter) {
                 WHERE o.operation_id=ANY(string_to_array(CAST(:ids AS text), ',')::uuid[])
                   AND s.details_compacted AND o.payload='' AND ${intact("o")}
             """.trimIndent(), args).associate { it.string("id") to it.string("witness") }
-            if (installed != selected || peerWitnesses() != peers || recoveryWitness() != recovery)
+            if (installed != selected || peerWitnesses() != peers || recoveryWitness() != recovery ||
+                identities(original.first) != original)
                 throw OutboxCompactionRejected()
             changed
         }

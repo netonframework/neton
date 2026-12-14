@@ -177,9 +177,7 @@ class DurableCommands(private val db: DbContext, private val scope: String) {
     /** Only the command decision, not proof of remote completion. Authorize the actor's
      * entire command scope. Migrated callers must use the pinned authority instead. */
     suspend fun lookupReceipt(actor: String, commandId: String, authorize: suspend () -> Boolean): CommandReceipt? =
-        lookupReceiptGuarded(actor, commandId, authorize) {
-            if (!tryTimerCommandWrite(scope)) throw CommandEvidenceUnavailable()
-        }
+        lookupAudit(actor, commandId, authorize)?.receipt
 
     internal suspend fun lookupReceiptGuarded(actor: String, commandId: String, authorize: suspend () -> Boolean,
         fence: suspend DbContext.() -> Unit): CommandReceipt? =

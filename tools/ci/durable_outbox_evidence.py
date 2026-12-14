@@ -12,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import patch
 
 from durable_dc03 import ROOT, advance_retention_clock, database, expect, hold_outbox_row, hold_table, request, start, stop
 from durable_outbox_drain import hold_receipt
@@ -906,6 +907,23 @@ def expired_delivery_window(binary):
             expect(sql(history_sql), history)
             sql("DROP TRIGGER change_history ON nd_outbox; DROP FUNCTION change_history();")
         sql("DROP SEQUENCE fixture_history_writes;")
+        # A deferred side effect must not transfer a different submission's replay key.
+        sql("""
+            CREATE SEQUENCE fixture_identity_writes;
+            CREATE FUNCTION change_identity() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                UPDATE nd_submission SET submission_key='changed' WHERE submission_key='expiry-13';
+                IF FOUND THEN PERFORM nextval('fixture_identity_writes'); END IF;
+                RETURN NEW;
+            END $$;
+            CREATE CONSTRAINT TRIGGER change_identity AFTER UPDATE OF payload ON nd_outbox
+                DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION change_identity();
+        """)
+        expect(compact(maintenance), (503, b"UNKNOWN"))
+        expect(sql("SELECT last_value,is_called FROM fixture_identity_writes;"), "1|t")
+        expect(detail(), intact)
+        expect(sql("SELECT operation_id FROM nd_submission WHERE submission_key='expiry-13';"), ids["13"])
+        sql("DROP TRIGGER change_identity ON nd_outbox; DROP FUNCTION change_identity(); DROP SEQUENCE fixture_identity_writes;")
         sql("""
             CREATE FUNCTION skip_redaction() RETURNS trigger LANGUAGE plpgsql AS $$
             BEGIN RETURN NULL; END $$;
@@ -958,6 +976,19 @@ def expired_delivery_window(binary):
 
         # Simulate a stale time-based expiry observation: the persisted marker still prevents disclosure/replay.
         sql('ALTER DATABASE :"DBNAME" RESET search_path;')
+        # Temporarily undo the earlier expiry injection to check replay, then
+        # migrate both original expired records with their exact timestamps.
+        expiry = sql("SELECT retention_until FROM nd_submission WHERE operation_id=:'id';", id=retry_operation)
+        def retention(value):
+            sql("UPDATE nd_submission SET retention_until=:'retain' WHERE operation_id=:'id';",
+                retain=value, id=retry_operation)
+        retention(expires+3600)
+        try:
+            _, recovered = boot(False)
+            expect(request(recovered, "/outbox/submit", bodies["13"], auth), (200, ids["13"].encode()))
+            expect(ledger("SELECT balance,applies FROM ledger;"), "18|2")
+        finally:
+            retention(expiry)
         expect(request(restarted, "/outbox/submit", bodies["7"], auth), (409, b"EXPIRED"))
         expect(query(restarted, "7"), (200, b"UNKNOWN"))
         status, view = request(restarted, "/outbox/status", json.dumps({"operationId": ids["7"]}), auth)
@@ -1009,6 +1040,93 @@ def expired_delivery_window(binary):
         expect(len(original_history.splitlines()), 2)
         expect(target_sql(historical), original_history)
         print("DC-12/DC-28/DC-35 Outbox retention PASS: failed background write retried once, crash-safe redaction, permanent expiry and migrated marker")
+
+
+def retention_fairness(binary):
+    with ExitStack() as stack:
+        uri, sql = stack.enter_context(database("outbox"))
+        receiver_uri, ledger = stack.enter_context(database("receiver"))
+        auth = secrets.token_hex(32)
+        _, receiver = start(stack, binary, "receiver", receiver_uri, auth)
+        sender, port = start(stack, binary, "outbox", uri, auth, receiver)
+        expires = int(sql("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint+600;"))
+        for index in range(7):
+            body = json.dumps(dict(key=f"retention-{index}", payload="7", deadline=expires, retentionDeadline=expires+600))
+            expect(request(port, "/outbox/submit", body, auth)[0], 200)
+        wait_for(lambda: sql("SELECT count(*) FROM nd_outbox WHERE delivery_state='HANDED_OFF' AND receipt_id IS NOT NULL;"),
+                 lambda count: count == "7", "all retention fixtures have real handoff receipts")
+        stop(sender)
+        expect(ledger("SELECT balance,applies FROM ledger;"), "49|7")
+        # Tie the deadlines and rank the actual UUIDs, not the submission order.
+        # Sequence calls survive failed batches; the redaction log must not.
+        sql("""
+            CREATE TABLE retention_original AS
+                SELECT row_number() OVER (ORDER BY s.retention_until,s.operation_id) AS pos,
+                       s.operation_id,to_jsonb(s) AS submission,to_jsonb(o) AS envelope
+                FROM nd_submission s JOIN nd_outbox o USING(operation_id);
+            CREATE TABLE retention_log(operation_id uuid);
+            CREATE SEQUENCE retention_first;
+            CREATE SEQUENCE retention_second;
+            CREATE SEQUENCE retention_skip;
+            CREATE FUNCTION block_retention() RETURNS trigger LANGUAGE plpgsql AS $$
+            DECLARE n bigint;
+            BEGIN
+                SELECT pos INTO STRICT n FROM retention_original WHERE operation_id=OLD.operation_id;
+                IF n<=3 THEN
+                    INSERT INTO retention_log VALUES (OLD.operation_id);
+                    IF n=3 THEN
+                        PERFORM nextval('retention_skip');
+                        RETURN NULL;
+                    END IF;
+                    PERFORM nextval(CASE WHEN n=1 THEN 'retention_first' ELSE 'retention_second' END::regclass);
+                    RAISE EXCEPTION 'persistent retention fault %',n;
+                END IF;
+                RETURN NEW;
+            END $$;
+            CREATE TRIGGER block_retention BEFORE UPDATE OF payload ON nd_outbox
+                FOR EACH ROW EXECUTE FUNCTION block_retention();
+            CREATE FUNCTION log_retention() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                INSERT INTO retention_log VALUES (OLD.operation_id);
+                RETURN NULL;
+            END $$;
+            CREATE TRIGGER log_retention AFTER UPDATE OF payload ON nd_outbox
+                FOR EACH ROW EXECUTE FUNCTION log_retention();
+        """)
+        expect(sql("SELECT count(*),count(DISTINCT retention_until) FROM nd_submission;"), "7|1")
+        advance_retention_clock(sql, 2)
+        with patch.dict("os.environ", {"DC03_OUTBOX_RETENTION_LIMIT": "7"}):
+            worker, _ = start(stack, binary, "outbox", uri, auth, outbox_retention_millis=100)
+
+        def progress():
+            return sql("""
+                SELECT a.is_called,b.is_called,c.is_called,
+                       (SELECT count(*) FROM nd_submission WHERE details_compacted)
+                FROM retention_first a,retention_second b,retention_skip c;
+            """)
+
+        def verify(blocked):
+            # Compare complete records, including the original keys, digests and receipts.
+            expect(sql("""
+                SELECT count(*) FROM retention_original r JOIN nd_submission s USING(operation_id)
+                    JOIN nd_outbox o USING(operation_id)
+                WHERE to_jsonb(s)=CASE WHEN r.pos<=:blocked THEN r.submission
+                          ELSE r.submission || '{"details_compacted":true}'::jsonb END
+                  AND to_jsonb(o)=CASE WHEN r.pos<=:blocked THEN r.envelope
+                          ELSE r.envelope || '{"payload":""}'::jsonb END
+                  AND (SELECT count(*) FROM retention_log l WHERE l.operation_id=r.operation_id)
+                      =CASE WHEN r.pos<=:blocked THEN 0 ELSE 1 END;
+            """, blocked=blocked), "7")
+            expect(sql("SELECT count(*) FROM retention_log;"), str(7 - blocked))
+            expect(ledger("SELECT balance,applies FROM ledger;"), "49|7")
+            expect(worker.poll(), None)
+
+        wait_for(progress, lambda value: value == "t|t|t|4", "healthy retention rows past three persistent faults")
+        verify(3)
+        sql("DROP TRIGGER block_retention ON nd_outbox;")
+        wait_for(progress, lambda value: value == "t|t|t|7", "same retention worker revisits repaired rows")
+        verify(0)
+        print("Outbox retention PASS: two errors and one skipped update isolated; all seven compacted once")
 
 
 def independent_recovery_capacity(binary):
@@ -1094,6 +1212,7 @@ def run(binary):
     run_case(binary, manual_first=True, late=True, activation_drift=True)
     run_case(binary, manual_first=False)
     expired_delivery_window(binary)
+    retention_fairness(binary)
     independent_recovery_capacity(binary)
     print("Outbox audit PASS: both recovery/evidence orders, one effect, and original recovery receipts after cutover")
 
