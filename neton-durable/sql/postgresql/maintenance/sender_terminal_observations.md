@@ -241,6 +241,22 @@ controller on both sides before moving a dispatched plan. The shared drain
 stops new claims and fences old settlements; expired leases migrate without
 their tokens. Do not use older freeze/copy controllers with active V035 writers.
 
+If the original send lost its response, an independently authenticated receiver
+can provide its original `RECEIVED` receipt to `SenderTargetResults.observeCommandHandoff`.
+Bind access to the operation and the exact peer, not to possession of the receipt.
+Pass a nonblocking local revocation check for the wait on the target row.
+The command must already have a dispatch attempt and an intact, unexpired plan.
+The acceptance deadline stops new sends but does not invalidate an existing
+handoff. A successful observation supersedes a live send token. It cannot cancel
+an HTTP request already sent; the receiver must still deduplicate the original key.
+
+`APPLIED` and `ALREADY_APPLIED` confirm handoff only. Never issue a terminal
+RESULT acknowledgement for them. A conflicting receipt cannot replace the
+original; the dispatcher retains the first conflict digest in `handoffConflict`.
+Use the normal result lookup or callback to establish completion. After a move,
+use `OutboxAuthorityRead.observeCommandHandoff` with the pinned activation.
+On `UNKNOWN`, retry the same evidence against the authority, not the command.
+
 Apply V030 before using this profile or the updated copy controller. Both
 ends must use the updated controller when a writer contains result plans.
 A plan, all its fixed targets and the saved immutable terminals form one

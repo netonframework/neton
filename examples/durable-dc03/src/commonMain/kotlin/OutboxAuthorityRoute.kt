@@ -18,6 +18,7 @@ import neton.database.api.DbContext
 import neton.durable.EnlistedSenderCommands
 import neton.durable.CommandDenied
 import neton.durable.CommandEvidenceUnavailable
+import neton.durable.CommandHandoffObservation
 import neton.durable.CommandIdentityConflict
 import neton.durable.SenderResultPush
 import neton.durable.SenderResultPushAck
@@ -127,6 +128,28 @@ internal fun RequestEngine.outboxAuthorityStatusRoute(db: DbContext, read: Outbo
             else -> HttpStatus.CONFLICT
         }
         ctx.response.text(outcome)
+    }
+    post("/outbox/authority-command-handoff") { ctx ->
+        ctx.response.header("Cache-Control", "no-store")
+        val token = getEnv("DC03_MIGRATION_QUERY_TOKEN")
+        if (token.isNullOrBlank() || ctx.request.headers["Authorization"] != "Bearer $token") {
+            ctx.response.status = HttpStatus.UNAUTHORIZED
+            return@post ctx.response.text("unauthorized")
+        }
+        val push = Json.decodeFromString<SenderResultPush>(ctx.request.text())
+        val sender = OutboxScope("dc03-command", "local", "orders")
+        val outcome = read.observeCommandHandoff(sender, push, { true }) { bound, _, identity ->
+            identity.namespace == bound.namespace && identity.tenant == bound.tenant &&
+                identity.source == bound.caller && identity.target == "ledger"
+        }
+        ctx.response.status = when (outcome) {
+            CommandHandoffObservation.APPLIED, CommandHandoffObservation.ALREADY_APPLIED -> HttpStatus.OK
+            CommandHandoffObservation.UNKNOWN -> HttpStatus.SERVICE_UNAVAILABLE
+            CommandHandoffObservation.FORBIDDEN -> HttpStatus.FORBIDDEN
+            CommandHandoffObservation.EXPIRED -> HttpStatus.GONE
+            CommandHandoffObservation.CONFLICT -> HttpStatus.CONFLICT
+        }
+        ctx.response.text(outcome.name)
     }
     post("/outbox/authority-observe") { ctx ->
         ctx.response.header("Cache-Control", "no-store")

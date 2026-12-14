@@ -8,6 +8,7 @@ import sys
 import tempfile
 import threading
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -275,7 +276,7 @@ def verify_intent(binary):
 
 
 def cutover_single_plan(stack, binary, source, target, src, target_sql, origin, token, target_binding,
-                        check_standby=None, upgrade_plan_schema=None, page_size=1):
+                        check_standby=None, upgrade_plan_schema=None, page_size=1, query_token=None):
     status, digest = request(origin, "/outbox/manifest", "", token)
     expect(status, 200)
     plan = dict(migration="query-result-worker", sourceResource="outbox-fixture", sourceEpoch=1,
@@ -325,6 +326,8 @@ def cutover_single_plan(stack, binary, source, target, src, target_sql, origin, 
     expect(control(importer, "verify", 1), (200, b"VERIFIED"))
     authority = dict(RESOURCE=plan["targetResource"], PEER=f"http://127.0.0.1:{retire}",
                      AUTHORITY_PLAN=json.dumps(plan), AUTHORITY_VERSION="1")
+    if query_token:
+        authority["QUERY_TOKEN"] = query_token
     if check_standby is not None:
         _, standby = start(stack, binary, "migration", target, token, cutover=authority)
         check_standby(standby)
@@ -444,6 +447,7 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
 
         def boot_sender(uri=sender_db, binding=None, dispatch=True):
             with patch.dict("os.environ", {"DC03_QUERY_COMMAND_ENQUEUE": "1",
+                                           "DC03_SENDER_EVIDENCE_POLICY": "1",
                                            "DC03_QUERY_DISPATCH_LOOKUP": f"http://127.0.0.1:{relay.server_port}/command/query",
                                            "DC03_QUERY_COMMAND_TOKEN": receive_token,
                                            "DC03_RESULT_NAMESPACE": "dc03-command",
@@ -764,6 +768,26 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
             raise AssertionError(f"No durable receipt; dispatch={src('SELECT query_dispatch FROM nd_result_target;')!r}")
         expect(src("SELECT query_dispatch->>'state',query_dispatch->>'attempts' FROM nd_result_target;"), "LEASED|1")
         expect(dst("SELECT balance,applies FROM ledger;"), "0|0")
+        if accept_cutoff == "leased":
+            status, raw = request(receiver_port, "/command/query", json.dumps(command), receive_token)
+            expect(status, 202)
+            received = json.loads(raw)
+            expect(received["receiptId"], receipts[0])
+            body = json.dumps(dict(operationId=operation.decode(), receipt=received))
+            expect(request(sender_port, "/outbox/results/handoff", body, evidence_token), (200, b"APPLIED"))
+            query = """SELECT query_dispatch->>'state',query_dispatch->>'receiptId',query_dispatch->>'attempts'
+                       FROM nd_result_target;"""
+            expect(src(query), f"HANDED_OFF|{receipts[0]}|1")
+            release.set()
+            wait_for(lambda: attempt_logs(sender), lambda logs: any(log[0] == "attempt" for log in logs),
+                     "original send attempt finished")
+            wait_for(lambda: len(lookups), bool, "late handoff starts polling")
+            expect(src(query), f"HANDED_OFF|{receipts[0]}|1")
+            expect(src("SELECT count(*) FROM nd_remote_result;"), "0")
+            expect([json.loads(wire) for wire in wires], [command])
+            expect(dst("SELECT balance,applies FROM ledger;"), "0|0")
+            print("DC-05/DC-39 QUERY handoff PASS: independent receipt supersedes live token without terminal ACK")
+            return
         if fairness:
             release.set()
             wait_for(lambda: src("SELECT query_dispatch->>'state' FROM nd_result_target;"),
@@ -928,6 +952,136 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
             expect(src("SELECT count(*) FROM nd_remote_result;"), "0")
             expect(len(wires), 1)
             expect(lookups, [])
+            if accept_cutoff == "handoff":
+                stop(sender)
+                quiet, quiet_port = boot_sender(dispatch=False)
+                status, raw = request(receiver_port, "/command/query", json.dumps(command), receive_token)
+                expect(status, 202)
+                received = json.loads(raw)
+                expect(received["state"], "RECEIVED")
+                expect(received["identity"], identity)
+                expect(received["receiptId"], receipts[0])
+
+                def handoff(receipt):
+                    body = json.dumps(dict(operationId=operation.decode(), receipt=receipt))
+                    return request(quiet_port, "/outbox/results/handoff", body, evidence_token)
+
+                snapshot = "SELECT to_jsonb(t) FROM nd_result_target t;"
+                before = src(snapshot)
+                expect(handoff(dict(received, identity=dict(identity, messageId="other-command"))), (409, b"CONFLICT"))
+                expect(src(snapshot), before)
+                if migrate:
+                    path = "/outbox/authority-command-handoff"
+                    body = json.dumps(dict(operationId=operation.decode(), receipt=received))
+                    def closed(port):
+                        expect(request(port, path, body, evidence_token), (503, b"UNKNOWN"))
+                        expect(target_sql(snapshot), before)
+
+                    expect(request(quiet_port, "/outbox/drain", "10000", send_token)[0], 200)
+                    expect(request(quiet_port, "/outbox/freeze", "", send_token), (200, b"true"))
+                    expect(handoff(received), (503, b"UNKNOWN"))
+                    authority = cutover_single_plan(stack, binary, sender_db, target_uri, src, target_sql,
+                                                    quiet_port, send_token, target_binding, check_standby=closed,
+                                                    query_token=evidence_token)
+                    expect(handoff(received), (503, b"UNKNOWN"))
+                    _, blind = start(stack, binary, "migration", target_uri, send_token,
+                                     cutover=dict(authority, PEER="http://127.0.0.1:1"))
+                    closed(blind)
+                    active, port = start(stack, binary, "migration", target_uri, send_token, cutover=authority)
+                    expect(request(port, path, body, send_token)[0], 401)
+                    expect(target_sql(snapshot), before)
+                    expect(request(port, path, body, evidence_token), (200, b"APPLIED"))
+                    stop(active)
+                    _, port = start(stack, binary, "migration", target_uri, send_token, cutover=authority)
+                    expect(request(port, path, body, evidence_token), (200, b"ALREADY_APPLIED"))
+                    expect(target_sql("SELECT count(*) FROM nd_remote_result;"), "0")
+                    expect(src(snapshot), before)
+                    stop(receiver)
+                    _, receiver_port = boot_receiver(worker=True)
+                    allow_terminal.set()
+                    release_terminal.set()
+                    boot_sender(target_uri, target_binding)
+                    wait_for(lambda: target_sql("SELECT receipt_id,state,result FROM nd_remote_result;"),
+                             lambda value: value == f"{receipts[0]}|SUCCEEDED|credited:7", "migrated handoff polled")
+                    expect(dst("SELECT balance,applies FROM ledger;"), "7|1")
+                    expect(src(snapshot), before)
+                    expect(src("SELECT count(*) FROM nd_remote_result;"), "0")
+                    expect([json.loads(wire) for wire in wires], [command])
+                    print("DC-39/DC-40 QUERY handoff PASS: activated writer alone accepts and polls the original receipt")
+                    return
+                src("UPDATE nd_outbox_writer SET generation=generation+1;")
+                try:
+                    expect(handoff(received), (503, b"UNKNOWN"))
+                finally:
+                    src("UPDATE nd_outbox_writer SET generation=generation-1;")
+                expect(src(snapshot), before)
+                # A deferred mutation after the handoff UPDATE cannot replace the
+                # original trace. The sequence witnesses the rolled-back attempt.
+                src("""
+                    CREATE SEQUENCE late_handoff_attempt;
+                    CREATE FUNCTION drift_handoff() RETURNS trigger LANGUAGE plpgsql AS $$
+                    BEGIN
+                        UPDATE nd_result_target SET command_trace_id=repeat('f',32)
+                        WHERE operation_id=NEW.operation_id AND target_id=NEW.target_id;
+                        IF FOUND THEN PERFORM nextval('late_handoff_attempt'); END IF;
+                        RETURN NULL;
+                    END $$;
+                    CREATE CONSTRAINT TRIGGER drift_handoff AFTER UPDATE OF query_dispatch ON nd_result_target
+                        DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION drift_handoff();
+                """)
+                expect(handoff(received), (503, b"UNKNOWN"))
+                expect(src("SELECT last_value,is_called FROM late_handoff_attempt;"), "1|t")
+                expect(src(snapshot), before)
+                expect(src("SELECT count(*) FROM nd_remote_result;"), "0")
+                src("DROP TRIGGER drift_handoff ON nd_result_target; DROP FUNCTION drift_handoff();")
+                src("""
+                    CREATE TABLE handoff_writes(operation_id uuid);
+                    CREATE FUNCTION record_handoff() RETURNS trigger LANGUAGE plpgsql AS $$
+                    BEGIN
+                        INSERT INTO handoff_writes VALUES (NEW.operation_id);
+                        RETURN NULL;
+                    END $$;
+                    CREATE TRIGGER record_handoff AFTER UPDATE OF query_dispatch ON nd_result_target
+                        FOR EACH ROW EXECUTE FUNCTION record_handoff();
+                """)
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    policy = "/fixture/sender-evidence-policy"
+                    with _hold_fixture_lock(src, "SELECT pg_backend_pid() FROM nd_result_target FOR UPDATE;",
+                                            "revoked late QUERY handoff") as blocked:
+                        revoked = pool.submit(handoff, received)
+                        blocked(1)
+                        expect(request(quiet_port, policy, "deny", send_token), (200, b"updated"))
+                    expect(revoked.result(), (403, b"FORBIDDEN"))
+                    expect(src(snapshot), before)
+                    expect(request(quiet_port, policy, "allow", send_token), (200, b"updated"))
+                    with _hold_fixture_lock(src, "SELECT pg_backend_pid() FROM nd_result_target FOR UPDATE;",
+                                            "concurrent late QUERY handoff") as blocked:
+                        pending = [pool.submit(handoff, received) for _ in range(2)]
+                        blocked(2)
+                        expect(src(snapshot), before)
+                    expect(sorted(f.result() for f in pending), [(200, b"ALREADY_APPLIED"), (200, b"APPLIED")])
+                pinned = src(snapshot)
+                expect(src("""
+                    SELECT query_dispatch->>'state',query_dispatch->>'attempts',query_dispatch->>'receiptId',
+                           query_dispatch->>'token' IS NULL,query_dispatch->>'leaseUntil' IS NULL,command_trace_id
+                    FROM nd_result_target;
+                """), f"HANDED_OFF|1|{receipts[0]}|t|t|{trace_id}")
+                wrong_id = "00000000-0000-4000-8000-000000000000"
+                expect(src("SELECT operation_id FROM handoff_writes;"), operation.decode())
+                expect(handoff(dict(received, receiptId=wrong_id)), (409, b"CONFLICT"))
+                expect(handoff(dict(received, receiptId=wrong_id)), (409, b"CONFLICT"))
+                expect(handoff(received), (200, b"ALREADY_APPLIED"))
+                expected = json.loads(pinned)
+                expected["query_dispatch"]["handoffConflict"] = hashlib.sha256(wrong_id.encode()).hexdigest()
+                expect(json.loads(src(snapshot)), expected)
+                expect(src("SELECT count(*) FROM handoff_writes;"), "2")
+                expect(src("SELECT count(*) FROM nd_remote_result;"), "0")
+                expect(dst("SELECT balance,applies FROM ledger;"), "0|0")
+                expect(request(receiver_port, "/command/query", json.dumps(command), receive_token), (202, raw))
+                expect([json.loads(wire) for wire in wires], [command])
+                expect(lookups, [])
+                stop(quiet)
+                src("DROP TRIGGER record_handoff ON nd_result_target;")
             stop(receiver)
             _, receiver_port = boot_receiver(worker=True)
             wait_for(lambda: dst("SELECT balance,applies FROM ledger;"), lambda value: value == "7|1",
@@ -937,6 +1091,21 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
             expect(json.loads(result)["receiptId"], receipts[0])
             expect(len(wires), 1)
             expect(lookups, [])
+            if accept_cutoff == "handoff":
+                expect(src("SELECT count(*) FROM nd_remote_result;"), "0")
+                allow_terminal.set()
+                restarted, _ = boot_sender()
+                wait_for(lambda: src("SELECT operation_id,receipt_id,state,result FROM nd_remote_result;"),
+                         lambda row: row == f"{operation.decode()}|{receipts[0]}|SUCCEEDED|credited:7",
+                         "restarted QUERY dispatcher polls the original late handoff")
+                expect(json.loads(lookups[-1]), command)
+                expect([json.loads(wire) for wire in wires], [command])
+                expect(src("SELECT query_dispatch->>'attempts',query_dispatch->>'receiptId' FROM nd_result_target;"),
+                       f"1|{receipts[0]}")
+                expect(dst("SELECT balance,applies FROM ledger;"), "7|1")
+                expect([log for log in attempt_logs(restarted) if log[0] == "attempt"], [])
+                print("DC-30 QUERY late handoff PASS: concurrent RECEIVED evidence applied once; restart polls without resend")
+                return
             print("DC-05/DC-30 COMMAND acceptance cutoff PASS: no late handoff confirmation or replay; original receiver receipt remains")
             return
         if interrupt:
@@ -1375,6 +1544,9 @@ if __name__ == "__main__":
     verify_dispatch(executable, settle_wait="changed-writer")
     verify_dispatch(executable, settle_wait="in-flight")
     verify_dispatch(executable, accept_cutoff=True)
+    verify_dispatch(executable, accept_cutoff="leased")
+    verify_dispatch(executable, accept_cutoff="handoff")
+    verify_dispatch(executable, accept_cutoff="handoff", migrate=True)
     verify_dispatch(executable, migrate=True, retention_cutoff=True)
     verify_dispatch(executable, locked_expired=True)
     verify_dispatch(executable, integrity=True)

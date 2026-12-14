@@ -136,6 +136,17 @@ class OutboxAuthorityRead(
         access: SenderResultPushAccess): SenderResultPushAck? =
         SenderTargetResults(targetDb, scope, writer).proveAt(proof, access) { boundedResolver.resolve() }
 
+    /** A migrated command may acknowledge handoff only on its pinned active writer. */
+    suspend fun observeCommandHandoff(scope: OutboxScope, push: SenderResultPush,
+        stillAllowed: () -> Boolean, access: SenderResultPushAccess): CommandHandoffObservation {
+        check(!targetDb.inTransaction())
+        require(push.operationId.matches(outboxUuid))
+        if (!access.allowed(scope, push.operationId, push.receipt.identity)) return CommandHandoffObservation.FORBIDDEN
+        val activation = boundedResolver.resolve() ?: return CommandHandoffObservation.UNKNOWN
+        return SenderTargetResults(targetDb, scope, writer)
+            .handoffAt(push.operationId, push.receipt, stillAllowed, access, activation)
+    }
+
     /** Accept late evidence only at the proven sender. UNKNOWN is never an acknowledgement. */
     suspend fun observePushedResult(scope: OutboxScope, push: SenderResultPush,
         localConflictAccess: () -> Boolean, access: SenderResultPushAccess): SenderResultReconciliation {

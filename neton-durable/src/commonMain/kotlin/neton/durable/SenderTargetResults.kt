@@ -44,6 +44,9 @@ sealed interface SenderResultPlanStatus {
 
 enum class SenderResultReconciliation { APPLIED, ALREADY_APPLIED, CONFLICT, NON_TERMINAL, UNKNOWN, EXPIRED, FORBIDDEN }
 
+/** A handoff confirms receipt by the Inbox, never a terminal business result. */
+enum class CommandHandoffObservation { APPLIED, ALREADY_APPLIED, CONFLICT, UNKNOWN, EXPIRED, FORBIDDEN }
+
 /** Bind the authenticated peer to the original scope, operation and receiver identity before accepting a push. */
 fun interface SenderResultPushAccess {
     suspend fun allowed(scope: OutboxScope, operationId: String, identity: DeliveryIdentity): Boolean
@@ -465,6 +468,97 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
             else -> return SenderResultReconciliation.UNKNOWN
         }
         return settle(operationId, expected, receipt, activation = activation, authorizeConflict = localConflictAccess)
+    }
+
+    /** Accept independently authenticated RECEIVED evidence, not a worker lease or a terminal ACK.
+     * [stillAllowed] is a nonblocking local revocation check repeated under the target lock. */
+    suspend fun observeCommandHandoff(operationId: String, receipt: AsyncInboxReceipt,
+        stillAllowed: () -> Boolean, access: SenderResultPushAccess): CommandHandoffObservation =
+        handoffAt(operationId, receipt, stillAllowed, access, null)
+
+    internal suspend fun handoffAt(operationId: String, receipt: AsyncInboxReceipt,
+        stillAllowed: () -> Boolean, access: SenderResultPushAccess,
+        activation: MigrationActivationReceipt?): CommandHandoffObservation {
+        boundary(operationId)
+        val identity = receipt.identity
+        require(boundedKey(identity.target))
+        if (!access.allowed(scope, operationId, identity)) return CommandHandoffObservation.FORBIDDEN
+        if (receipt.state != AsyncInboxState.RECEIVED || !receipt.matchesAsyncInboxResult(identity))
+            return CommandHandoffObservation.CONFLICT
+        val key = args + mapOf("id" to operationId, "target" to identity.target)
+        return uncertain(CommandHandoffObservation.UNKNOWN, reportStoragePause = true) {
+            bridge.settleEvidence(activation) {
+                // Serialize against claims and terminal evidence. Read the complete plan again after waiting.
+                val locked = fetchAll("""
+                    SELECT t.query_dispatch->>'state' AS state,
+                        t.query_dispatch->>'receiptId' AS known,t.query_dispatch->>'lastFailure' AS failure,
+                        t.query_dispatch->>'handoffConflict' AS conflict,
+                        (t.query_dispatch->>'attempts')::int AS attempts,
+                        (to_jsonb(t)-'query_dispatch')::text AS envelope
+                    FROM nd_result_target t JOIN nd_result_plan p USING(operation_id)
+                    WHERE t.operation_id=$OP AND t.target_id=:target AND p.namespace=:ns
+                      AND p.tenant=:tenant AND p.caller_scope=:caller AND t.query_wire IS NOT NULL
+                    FOR UPDATE OF t
+                """.trimIndent(), key).singleOrNull() ?: return@settleEvidence CommandHandoffObservation.UNKNOWN
+                if (!stillAllowed()) return@settleEvidence CommandHandoffObservation.FORBIDDEN
+                val plan = readPlan(operationId)
+                if (plan == SenderResultPlanStatus.Expired) return@settleEvidence CommandHandoffObservation.EXPIRED
+                val saved = (plan as? SenderResultPlanStatus.Found)?.targets?.singleOrNull {
+                    it.target.identity.target == identity.target
+                } ?: return@settleEvidence CommandHandoffObservation.UNKNOWN
+                if (!stillAllowed()) return@settleEvidence CommandHandoffObservation.FORBIDDEN
+                if (saved.target.identity != identity) return@settleEvidence CommandHandoffObservation.CONFLICT
+                val known = locked.stringOrNull("known")
+                val state = locked.stringOrNull("state")
+                val failure = locked.stringOrNull("failure")
+                val attempts = locked.intOrNull("attempts")
+                if (attempts == null || attempts !in 1..8 ||
+                    (state == "HANDED_OFF") != (known != null) ||
+                    (known != null && (!outboxUuid.matches(known) ||
+                        (saved.terminal != null && saved.terminal.receiptId != known))) ||
+                    state !in setOf("HANDED_OFF", "LEASED", "RETRY", "NEEDS_ATTENTION") ||
+                    (state == "NEEDS_ATTENTION" && failure !in setOf("DEADLINE_ELAPSED", "ATTEMPTS_EXHAUSTED")))
+                    return@settleEvidence CommandHandoffObservation.UNKNOWN
+                val original = known ?: saved.terminal?.receiptId
+                if (original == receipt.receiptId) return@settleEvidence CommandHandoffObservation.ALREADY_APPLIED
+                if (original != null && locked.stringOrNull("conflict") != null)
+                    return@settleEvidence CommandHandoffObservation.CONFLICT
+                // Preserve any live poll and its original receipt on conflict. A first handoff
+                // instead replaces the send token, so its former owner can no longer settle it.
+                val next = if (original == null) """
+                    jsonb_build_object('state','HANDED_OFF','attempts',CAST(:attempts AS int),'receiptId',CAST(:receipt AS text))
+                """ else """
+                    t.query_dispatch || jsonb_build_object('handoffConflict',
+                        encode(sha256(convert_to(CAST(:receipt AS text),'UTF8')),'hex'))
+                """
+                val id = mapOf("id" to operationId, "target" to identity.target)
+                val params = id + ("receipt" to receipt.receiptId) +
+                    (if (original == null) mapOf("attempts" to attempts) else emptyMap())
+                val expected = fetchAll("""
+                    SELECT ($next)::text AS decision FROM nd_result_target t
+                    WHERE t.operation_id=$OP AND t.target_id=:target
+                """.trimIndent(), params).single().string("decision")
+                val proof = id + ("expected" to expected)
+                check(execute("""
+                    UPDATE nd_result_target SET query_dispatch=CAST(:expected AS jsonb)
+                    WHERE operation_id=$OP AND target_id=:target
+                """.trimIndent(), proof) == 1L)
+                flushDurableWrites()
+                check((readPlan(operationId) as? SenderResultPlanStatus.Found)?.targets?.singleOrNull {
+                    it.target.identity.target == identity.target
+                } == saved)
+                check(fetchAll("""
+                    SELECT 1 FROM nd_result_target t JOIN nd_submission s USING(operation_id)
+                    CROSS JOIN nd_outbox_writer w WHERE w.singleton AND w.writable
+                      AND (w.drain_deadline IS NULL OR w.drain_deadline>clock_timestamp())
+                      AND s.retention_until>extract(epoch FROM clock_timestamp()) AND NOT s.details_compacted
+                      AND t.operation_id=$OP AND t.target_id=:target AND t.query_dispatch=CAST(:expected AS jsonb)
+                      AND (to_jsonb(t)-'query_dispatch')::text=:envelope
+                """.trimIndent(), proof + ("envelope" to locked.string("envelope"))).size == 1)
+                check(stillAllowed())
+                if (original == null) CommandHandoffObservation.APPLIED else CommandHandoffObservation.CONFLICT
+            }
+        }
     }
 
     internal suspend fun settlePolled(operationId: String, expected: InboxResultTarget,

@@ -5,6 +5,7 @@ import neton.core.http.HttpHeaders
 import neton.core.http.HttpStatus
 import neton.core.interfaces.RequestEngine
 import neton.durable.AsyncInboxReceipt
+import neton.durable.CommandHandoffObservation
 import neton.durable.DeliveryIdentity
 import neton.durable.DurableStoragePaused
 import neton.durable.InboxResultTarget
@@ -12,6 +13,7 @@ import neton.durable.InboxScope
 import neton.durable.InboxTargetResult
 import neton.durable.NetonHttpResultTransport
 import neton.durable.OutboxHttpPeer
+import neton.durable.OutboxScope
 import neton.durable.OutboxWriterUnavailable
 import neton.durable.SenderResultPlanStatus
 import neton.durable.SenderResultPush
@@ -70,7 +72,8 @@ internal fun RequestEngine.senderResultFixture(store: SenderTargetResults, clien
             ctx.response.text("INVALID")
         }
     }
-    if (pushAuth.isNotEmpty()) post("/outbox/results/observe") { ctx ->
+    val pushRoutes = if (pushAuth.isEmpty()) emptyList() else listOf("observe", "handoff")
+    for (op in pushRoutes) post("/outbox/results/$op") { ctx ->
         val authorization = ctx.request.headers["Authorization"]
         if (authorization !in pushAuth.values) {
             ctx.response.status = HttpStatus.UNAUTHORIZED
@@ -78,9 +81,24 @@ internal fun RequestEngine.senderResultFixture(store: SenderTargetResults, clien
         }
         try {
             val cmd = Json.decodeFromString<SenderResultPush>(ctx.request.text())
-            val result = store.observePushedResult(cmd.operationId, cmd.receipt, { resultEvidenceAllowed.value }) { scope, _, identity ->
+            fun allowed(scope: OutboxScope, identity: DeliveryIdentity) =
                 resultEvidenceAllowed.value && identity.namespace == scope.namespace && identity.tenant == scope.tenant &&
                     identity.source == scope.caller && pushAuth[identity.target] == authorization
+            if (op == "handoff") {
+                val result = store.observeCommandHandoff(cmd.operationId, cmd.receipt, { resultEvidenceAllowed.value }) {
+                    scope, _, identity -> allowed(scope, identity)
+                }
+                ctx.response.status = when (result) {
+                    CommandHandoffObservation.APPLIED, CommandHandoffObservation.ALREADY_APPLIED -> HttpStatus.OK
+                    CommandHandoffObservation.CONFLICT -> HttpStatus.CONFLICT
+                    CommandHandoffObservation.UNKNOWN -> HttpStatus.SERVICE_UNAVAILABLE
+                    CommandHandoffObservation.FORBIDDEN -> HttpStatus.FORBIDDEN
+                    CommandHandoffObservation.EXPIRED -> HttpStatus.GONE
+                }
+                return@post ctx.response.text(result.name)
+            }
+            val result = store.observePushedResult(cmd.operationId, cmd.receipt, { resultEvidenceAllowed.value }) {
+                scope, _, identity -> allowed(scope, identity)
             }
             ctx.response.status = when (result) {
                 SenderResultReconciliation.APPLIED, SenderResultReconciliation.ALREADY_APPLIED -> HttpStatus.OK
