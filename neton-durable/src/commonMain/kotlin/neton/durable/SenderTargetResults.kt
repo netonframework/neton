@@ -779,7 +779,11 @@ private fun senderPlanInput(profile: String, invocation: String, retention: Long
 internal const val PLAN_FIELDS = """
     p.operation_id::text AS plan_id,p.namespace,p.tenant,p.caller_scope,p.invocation_id,
     s.retention_until,s.request_digest AS plan_digest,t.target_id,t.message_id,t.request_digest,t.accept_until,
-    to_jsonb(t)->>'query_wire' AS stored_wire
+    to_jsonb(t)->>'query_wire' AS stored_wire,
+    to_jsonb(p)->>'callback_local_effect' IS NOT NULL AS local_callback,
+    ((to_jsonb(t)->>'terminal_conflict_digest' IS NULL OR r.receipt_id IS NOT NULL)
+      AND (r.receipt_id IS NULL OR to_jsonb(t)->'query_dispatch'->>'receiptId' IS NULL
+        OR to_jsonb(t)->'query_dispatch'->>'receiptId'=r.receipt_id::text)) AS evidence_intact
 """
 private const val PLAN_FROM = """
     FROM nd_submission s JOIN (
@@ -800,7 +804,9 @@ private const val CONFLICT_BINDING = """
 
 internal suspend fun DbContext.hasCompleteSenderPlan(id: String): Boolean =
     validSenderPlan(fetchAll("""
-        SELECT $PLAN_FIELDS $PLAN_FROM WHERE p.operation_id=CAST(CAST(:id AS text) AS uuid) LIMIT 17
+        SELECT $PLAN_FIELDS $PLAN_FROM
+        LEFT JOIN nd_remote_result r USING (operation_id,target_id)
+        WHERE p.operation_id=CAST(CAST(:id AS text) AS uuid) LIMIT 17
     """.trimIndent(), mapOf("id" to id)))
 
 // Hash only values from the original snapshot. CALLBACK wires are attached after registration.
@@ -815,6 +821,7 @@ internal suspend fun DbContext.validSenderPlan(rows: List<Row>): Boolean {
         val identity = DeliveryIdentity(1, plan.string("namespace"), plan.string("tenant"), plan.string("caller_scope"),
             row.string("target_id"), row.string("message_id"), invocation, row.string("request_digest"))
         val deadline = row.long("accept_until")
+        if (deadline > retention || !row.boolean("evidence_intact")) return false
         val wire = row.stringOrNull("stored_wire")
         val command = if (wire == null) null else try {
             Json.decodeFromString<DurableCommand>(wire)
@@ -822,6 +829,7 @@ internal suspend fun DbContext.validSenderPlan(rows: List<Row>): Boolean {
             return false
         }
         val current = command?.replyMode ?: "UNATTACHED"
+        if (row.boolean("local_callback") && current != "CALLBACK") return false
         if (mode != null && mode != current) return false
         mode = current
         if (command != null) {

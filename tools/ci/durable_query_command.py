@@ -1549,7 +1549,44 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
             original, _ = boot_sender()
             wait_for(lambda: src("SELECT count(*) FROM nd_remote_result WHERE state='SUCCEEDED';"),
                      lambda count: count == "2", "the original authority durably confirms both commands after backup")
+            # Keep the dispatcher live while a valid terminal UUID disagrees with the pinned handoff.
+            op_id = operation.decode()
+            pinned = src(snapshot_sql)
+            counts = (len(wires), len(lookups))
+            expect(src("""
+                SELECT t.query_dispatch->>'state',t.query_dispatch->>'receiptId',r.receipt_id,r.state
+                FROM nd_result_target t JOIN nd_remote_result r USING(operation_id,target_id)
+                WHERE t.operation_id=:'op' AND t.target_id='ledger';
+            """, op=op_id), f"HANDED_OFF|{receipts[0]}|{receipts[0]}|SUCCEEDED")
+
+            def check_terminal(consistent):
+                for target in ("", "ledger"):
+                    query = json.dumps(dict(operationId=op_id, target=target, waitMillis=0))
+                    code, body = request(quiet_port, "/outbox/results/status", query, send_token)
+                    expect(code, 200)
+                    view = json.loads(body)
+                    expect(view["type"].rsplit(".", 1)[-1], "Found" if consistent else "Unknown")
+                    if consistent:
+                        expect([item["terminal"] for item in view["targets"]], [json.loads(final)])
+                expect(request(quiet_port, "/outbox/find-command", json.dumps(dict(key="dispatch")), send_token),
+                       (200, operation if consistent else b"UNKNOWN"))
+
+            replace_receipt = """
+                UPDATE nd_remote_result SET receipt_id=:'replacement'
+                WHERE operation_id=:'op' AND target_id='ledger' AND receipt_id=:'previous'
+                RETURNING receipt_id;
+            """
+            substitute = wrong_receipt["receiptId"]
+            expect(src(replace_receipt, op=op_id, previous=receipts[0], replacement=substitute), substitute)
+            try:
+                check_terminal(False)
+            finally:
+                expect(src(replace_receipt, op=op_id, previous=substitute, replacement=receipts[0]), receipts[0])
+            check_terminal(True)
+            expect(original.poll(), None)
             stop(original)
+            expect(src(snapshot_sql), pinned)
+            expect((len(wires), len(lookups)), counts)
             expect([json.loads(wire)["identity"]["messageId"] for wire in wires],
                    ["command-dispatch", "command-dispatch", "restored-unsent"])
             expect(dst("SELECT balance,applies FROM ledger;"), "14|2")

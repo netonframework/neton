@@ -384,6 +384,11 @@ internal object OutboxCopy {
                     nullif(member->'terminal','null'::jsonb))).*
                 $intake $targetIntake WHERE jsonb_typeof(member->'terminal')='object'
             """.trimIndent(), args)
+            // Validate persisted rows before the batch receipt and cursor can commit.
+            for (id in ids) {
+                if (id.startsWith("s:") && !hasCompleteSenderPlan(id.removePrefix("s:")))
+                    throw MigrationBatchConflict()
+            }
         }
         if (history > 0) {
             if (fetchAll("""

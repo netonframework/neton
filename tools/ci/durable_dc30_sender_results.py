@@ -385,6 +385,22 @@ def run(binary):
         expect(ledger_sql("SELECT balance,applies FROM ledger;"), "7|1")
         expect(audit_sql("SELECT balance,applies FROM ledger;"), "0|0")
 
+        # A conflict is evidence of an existing terminal, not an empty target.
+        intact = src(saved_rows, id=operation)
+        expect(call(origin, "/outbox/find", dict(key="original")), (200, raw))
+        expect(src("""
+            CREATE TABLE saved_terminal AS SELECT * FROM nd_remote_result
+                WHERE operation_id=:'id' AND target_id='audit';
+            DELETE FROM nd_remote_result WHERE operation_id=:'id' AND target_id='audit' RETURNING target_id;
+        """, id=operation), "audit")
+        expect(diagnostic(src, "audit"), original_diagnostic)
+        view(origin, "Unknown")
+        expect(call(origin, "/outbox/find", dict(key="original")), (200, b"UNKNOWN"))
+        src("INSERT INTO nd_remote_result SELECT * FROM saved_terminal; DROP TABLE saved_terminal;")
+        expect(src(saved_rows, id=operation), intact)
+        expect(view(origin), before)
+        expect(call(origin, "/outbox/find", dict(key="original")), (200, raw))
+
         isolated_uri, isolated = stack.enter_context(database("outbox"))
         isolated(intent_schema)
         isolated(conflict_schema)
@@ -489,6 +505,27 @@ def run(binary):
             return call(port, "/migration/cutover/copy-outbox", dict(plan=plan, token=controller, id=f"page-{index}",
                         expectedVersion=index, cursor=index, nextCursor=index + 1, page=page))
 
+        def reject_plan_page(port, index, page, records):
+            # Recompute the transport digest so rejection must come from the plan itself.
+            rows = json.dumps(records)
+            payload = f"neton-outbox-page-v2:{page.get('after') or ''}:{page['last']}:{rows}"
+            damaged = dict(page, rows=rows, digest=hashlib.sha256(payload.encode()).hexdigest())
+            state = """
+                SELECT cursor_pos,manifest_version,
+                    (SELECT count(*) FROM nd_migration_batch),
+                    (SELECT count(*) FROM nd_migration_batch_payload),
+                    (SELECT count(*) FROM nd_submission),(SELECT count(*) FROM nd_outbox),
+                    (SELECT count(*) FROM nd_result_plan),(SELECT count(*) FROM nd_result_target),
+                    (SELECT count(*) FROM nd_remote_result)
+                FROM nd_migration_control;
+            """
+            checkpoint = dst(state)
+            expect(copy(port, index, damaged), (409, b"CONFLICT"))
+            expect(dst(state), checkpoint)
+            expect(dst("SELECT count(*) FROM nd_submission WHERE operation_id=:'id';",
+                       id=records[0]["submission"]["operation_id"]), "0")
+            expect(dst("SELECT count(*) FROM nd_migration_batch WHERE batch_id=:'id';", id=f"page-{index}"), "0")
+
         _, reserve = migration(target, bindings[1])
         _, source_control = migration(source, bindings[0], reserve)
         importer, dest_control = migration(target, bindings[1], source_control)
@@ -517,6 +554,20 @@ def run(binary):
                 expect(dst("SELECT count(*) FROM nd_submission WHERE submission_key='migrating-query';"), "0")
                 expect(dst("SELECT count(*) FROM nd_migration_batch WHERE batch_id=:'id';", id=f"page-{index}"), "0")
                 dst(intent_schema)
+            # Both plan types now have their required destination columns. A
+            # changed second member must not leave the first member or its result.
+            records = json.loads(page["rows"])
+            members = records[0]["targets"]
+            expect([m["target"]["target_id"] for m in members], ["audit", "ledger"])
+            members[1]["target"]["message_id"] = "substituted"
+            reject_plan_page(dest_control, index, page, records)
+            if page["last"] == "s:" + operation:
+                records = json.loads(page["rows"])
+                audit_member = records[0]["targets"][0]
+                expect(audit_member["target"]["terminal_conflict_digest"], fingerprint)
+                expect(audit_member["terminal"]["state"], "FAILED")
+                audit_member["terminal"] = None
+                reject_plan_page(dest_control, index, page, records)
             expect(copy(dest_control, index, page)[0], 200)
         expect(control(dest_control, "verify", 3), (200, b"VERIFIED"))
         status, activation = control(dest_control, "activate-outbox", 3)

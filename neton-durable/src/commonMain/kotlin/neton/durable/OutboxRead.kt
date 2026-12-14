@@ -140,6 +140,7 @@ internal class OutboxReader(private val db: DbContext, private val bridge: Durab
                 val joins = if (plans) """
                     LEFT JOIN nd_result_plan p USING (operation_id,namespace,tenant,caller_scope)
                     LEFT JOIN nd_result_target t ON t.operation_id=p.operation_id
+                    LEFT JOIN nd_remote_result r ON r.operation_id=t.operation_id AND r.target_id=t.target_id
                 """ else ""
                 val rows = fetchAll("""
                     SELECT s.operation_id::text AS id, o.operation_id IS NOT NULL AS published,
