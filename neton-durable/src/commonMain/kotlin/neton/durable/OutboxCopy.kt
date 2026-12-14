@@ -259,6 +259,23 @@ internal object OutboxCopy {
         OutboxContinuationTransfer.stage(db, tail, target)
     }
 
+    // The page export alone cannot detect a deferred insert outside its cursor range.
+    suspend fun verifyInstalledPage(db: DbContext, batch: MigrationBatch, page: OutboxCopyPage) {
+        val checkpoint = legacyCheckpoint(db)
+        val (lastTail, tailCount) = if (OutboxContinuationTransfer.installed(db))
+            OutboxContinuationTransfer.checkpoint(db) else "" to 0L
+        val submissions = checkpoint.long("copied") + checkpoint.long("plans")
+        if (submissions != checkpoint.long("submitted") ||
+            submissions + checkpoint.long("history_count") + tailCount != batch.nextCursor ||
+            lastTail.ifEmpty { checkpoint.string("last") } != page.last) throw MigrationBatchConflict()
+        if (checkpoint.long("plans") == 0L) return
+        for (item in Json.parseToJsonElement(page.rows) as JsonArray) {
+            val plan = (item as JsonObject)["result_plan"] as? JsonObject ?: continue
+            val id = (plan["operation_id"] as? JsonPrimitive)?.content ?: throw MigrationBatchConflict()
+            if (!db.hasCompleteSenderPlan(id)) throw MigrationBatchConflict()
+        }
+    }
+
     private suspend fun legacyCheckpoint(db: DbContext) = db.fetchAll("""
         SELECT coalesce((SELECT 's:' || operation_id::text FROM nd_result_plan ORDER BY operation_id DESC LIMIT 1),
             (SELECT 'r:' || receipt_id::text $recoveryCommands ORDER BY receipt_id DESC LIMIT 1),
@@ -384,11 +401,6 @@ internal object OutboxCopy {
                     nullif(member->'terminal','null'::jsonb))).*
                 $intake $targetIntake WHERE jsonb_typeof(member->'terminal')='object'
             """.trimIndent(), args)
-            // Validate persisted rows before the batch receipt and cursor can commit.
-            for (id in ids) {
-                if (id.startsWith("s:") && !hasCompleteSenderPlan(id.removePrefix("s:")))
-                    throw MigrationBatchConflict()
-            }
         }
         if (history > 0) {
             if (fetchAll("""

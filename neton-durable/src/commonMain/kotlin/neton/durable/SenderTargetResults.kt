@@ -682,6 +682,9 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
                     """.trimIndent(), id + mapOf("settled" to settled, "previous" to previous)) == 1L)
                 }
                 flushDurableWrites()
+                // A deferred write can invalidate another member without touching this receipt.
+                check((readPlan(operationId) as? SenderResultPlanStatus.Found)?.targets
+                    ?.singleOrNull { it.target == expected }?.terminal == receipt)
                 // AFTER triggers and insert-time waits run after the original WHERE fence.
                 // Throw inside the transaction so uncertain() cannot commit a substituted or late fact.
                 check(fetchAll("""

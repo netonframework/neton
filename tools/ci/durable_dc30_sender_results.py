@@ -52,7 +52,7 @@ def verify_terminal_push(sql, port, token, push_token, registration, receipt):
         CREATE FUNCTION change_push_target() RETURNS trigger LANGUAGE plpgsql AS $$
         BEGIN
             UPDATE nd_result_target SET message_id='substituted'
-            WHERE operation_id=NEW.operation_id AND target_id=NEW.target_id;
+            WHERE operation_id=NEW.operation_id AND target_id=coalesce(TG_ARGV[0],NEW.target_id);
             IF FOUND THEN PERFORM nextval('target_drift_seen'); END IF;
             RETURN NULL;
         END $$;
@@ -61,6 +61,17 @@ def verify_terminal_push(sql, port, token, push_token, registration, receipt):
     """)
     expect(push(), (503, b"UNKNOWN"))
     expect(sql("SELECT last_value,is_called FROM target_drift_seen;"), "1|t")
+    expect(sql(terminals), "")
+    expect(sql(targets), original)
+    # The ledger receipt still matches its own target; only its sibling changes.
+    sql("""
+        DROP TRIGGER change_push_target ON nd_remote_result;
+        CREATE CONSTRAINT TRIGGER change_push_target AFTER INSERT ON nd_remote_result
+            DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.target_id='ledger')
+            EXECUTE FUNCTION change_push_target('audit');
+    """)
+    expect(push(), (503, b"UNKNOWN"))
+    expect(sql("SELECT last_value,is_called FROM target_drift_seen;"), "2|t")
     expect(sql(terminals), "")
     expect(sql(targets), original)
     sql("DROP TRIGGER change_push_target ON nd_remote_result; DROP FUNCTION change_push_target();")
@@ -557,6 +568,9 @@ def run(binary):
             rows = json.dumps(records)
             payload = f"neton-outbox-page-v2:{page.get('after') or ''}:{page['last']}:{rows}"
             damaged = dict(page, rows=rows, digest=hashlib.sha256(payload.encode()).hexdigest())
+            expect_page_rollback(port, index, damaged, records, len(records))
+
+        def expect_page_rollback(port, index, page, records, size):
             state = """
                 SELECT cursor_pos,manifest_version,
                     (SELECT count(*) FROM nd_migration_batch),
@@ -567,7 +581,7 @@ def run(binary):
                 FROM nd_migration_control;
             """
             checkpoint = dst(state)
-            expect(copy(port, index, damaged, len(records)), (409, b"CONFLICT"))
+            expect(copy(port, index, page, size), (409, b"CONFLICT"))
             expect(dst(state), checkpoint)
             for record in records:
                 expect(dst("SELECT count(*) FROM nd_submission WHERE operation_id=:'id';",
@@ -620,6 +634,29 @@ def run(binary):
                 expect(audit_member["terminal"]["state"], "FAILED")
                 audit_member["terminal"] = None
                 reject_plan_page(dest_control, index, page, records)
+
+                # Import the unmodified page. Only the deferred INSERT introduces the duplicate ledger key.
+                dst("""
+                    CREATE SEQUENCE plan_collision_seen;
+                    CREATE FUNCTION inject_plan_collision() RETURNS trigger LANGUAGE plpgsql AS $$
+                    DECLARE rival jsonb := TG_ARGV[0]::jsonb;
+                    BEGIN
+                        INSERT INTO nd_submission SELECT * FROM jsonb_populate_record(
+                            NULL::nd_submission,rival->'submission');
+                        INSERT INTO nd_result_plan SELECT * FROM jsonb_populate_record(
+                            NULL::nd_result_plan,rival->'result_plan');
+                        INSERT INTO nd_result_target SELECT * FROM jsonb_populate_record(
+                            NULL::nd_result_target,rival->'targets'->0->'target');
+                        PERFORM nextval('plan_collision_seen');
+                        RETURN NULL;
+                    END $$;
+                    CREATE CONSTRAINT TRIGGER inject_plan_collision AFTER INSERT ON nd_result_plan
+                        DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.operation_id=:'id'::uuid)
+                        EXECUTE FUNCTION inject_plan_collision(:'rival');
+                """, id=operation, rival=json.dumps(other_record))
+                expect_page_rollback(dest_control, index, page, [original_record, other_record], 1)
+                expect(dst("SELECT last_value,is_called FROM plan_collision_seen;"), "1|t")
+                dst("DROP TRIGGER inject_plan_collision ON nd_result_plan; DROP FUNCTION inject_plan_collision();")
             expect(copy(dest_control, index, page)[0], 200)
         expect(control(dest_control, "verify", 3), (200, b"VERIFIED"))
         status, activation = control(dest_control, "activate-outbox", 3)

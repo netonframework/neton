@@ -78,6 +78,7 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
         db.cutover(plan)
         return commitPage(authority, batch, verifyPage = {
             OutboxCopy.requireClosedWriter(this, plan)
+            OutboxCopy.verifyInstalledPage(this, batch, page)
             if (OutboxCopy.export(this, page.after, (batch.nextCursor - batch.cursor).toInt()) != page)
                 throw MigrationBatchConflict()
         }) {
