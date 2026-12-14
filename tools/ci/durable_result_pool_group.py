@@ -809,7 +809,7 @@ def run(binary, *, mixed=False, successor=False, regroup=False, regroup_continua
                 expect(pool("copy", dict(bindings, group=previous["activationGroup"])), (409, b"REFUSED"))
             # Keep both scanners alive, but control the exact shared-lock interval.
             with _hold_fixture_lock(middle, gate, "middle receiver scans") as waiting:
-                _, closed = boot(middle_uri, b)
+                receiver, closed = boot(middle_uri, b)
                 waiting(2)
                 expect(accept(closed, b), (503, b"UNKNOWN"))
                 expect(checked(pool("copy", bindings), "copy original pool"), b"2")
@@ -825,6 +825,10 @@ def run(binary, *, mixed=False, successor=False, regroup=False, regroup_continua
                     expect(charges(middle), original_charges)
                 retired = checked(pool("retire", bindings), "retire middle")
                 expect(pool("retirement", bindings), (200, retired))
+                # Hold both scanners past the target's 750ms lock timeout even on fast runners.
+                middle("SELECT pg_sleep(1);")
+                expect(receiver.poll(), None)
+                waiting(2)
             expect(accept(closed, b), (503, b"UNKNOWN"))
             if regroup:
                 expect(pool("open-grouped", bindings), (409, b"REFUSED"))

@@ -68,6 +68,16 @@ private suspend fun validateCredit(db: DbContext, msg: Credit, target: String, t
     require(id.requestDigest == digest)
 }
 
+// The fixture parks both scanners across copy and retirement. Keep the target's
+// shorter SQL limits intact for every operation after this barrier.
+private suspend fun DbContext.awaitReceiptGate(gate: Int) {
+    transaction {
+        execute("SET LOCAL lock_timeout = '12s'")
+        execute("SET LOCAL statement_timeout = '15s'")
+        fetchAll("SELECT id FROM receipt_gate WHERE id=:gate FOR UPDATE", mapOf("gate" to gate))
+    }
+}
+
 private suspend fun DbContext.applyCredit(msg: Credit, tenant: String?) {
     if (tenant == null) return applyCredit(msg.amount)
     check(execute("UPDATE tenant_ledger SET balance=balance+:amount, applies=applies+1 WHERE tenant=:tenant",
@@ -401,7 +411,7 @@ fun main(args: Array<String>) {
                 worker = CoroutineScope(Dispatchers.Default).launch {
                     // Fixture barrier; never used by the Inbox implementation.
                     val gate = getEnv("DC03_ASYNC_RECEIPT_GATE")?.toInt() ?: 1
-                    db.fetchAll("SELECT id FROM receipt_gate WHERE id=:gate FOR UPDATE", mapOf("gate" to gate))
+                    db.awaitReceiptGate(gate)
                     val handler: suspend DbContext.(DeliveryIdentity, String) -> String = { _, payload ->
                         observeEffect()
                         check(payload.startsWith(CREDIT_PREFIX))
@@ -433,7 +443,7 @@ fun main(args: Array<String>) {
                     returnWorker = CoroutineScope(context).launch {
                         // Keep the first RESULT scan out of deterministic admission tests.
                         getEnv("DC03_RESULT_SCAN_GATE")?.toInt()?.let { gate ->
-                            db.fetchAll("SELECT id FROM receipt_gate WHERE id=:gate FOR UPDATE", mapOf("gate" to gate))
+                            db.awaitReceiptGate(gate)
                         }
                         val pauseRetry = getEnv("DC03_RESULT_RETRY_GATE") == "1"
                         val dispatcher = if (pauseRetry || getEnv("DC03_RESULT_PREFLIGHT_GATE") == "1") {
