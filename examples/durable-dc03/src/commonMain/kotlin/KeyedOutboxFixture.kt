@@ -761,7 +761,8 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
                 "legacy-store", "legacy-store-other", "legacy-store-caught", "legacy-store-rollback",
                 "legacy-bus", "legacy-bus-caught", "legacy-bus-reverse", "legacy-bus-duplicate")
             for (op in legacyRoutes + listOf("plain", "batch", "batch-join", "submit", "submit-other", "find", "find-other", "find-tenant", "find-next",
-                "join", "late-id", "rollback", "unfinished-child", "caught-join", "caught-admission", "misuse")) post("/outbox/$op") { ctx ->
+                "join", "late-id", "rollback", "unfinished-child", "caught-join", "caught-admission",
+                "ddl-admission", "misuse")) post("/outbox/$op") { ctx ->
                 if (ctx.request.headers["Authorization"] != auth) {
                     ctx.response.status = HttpStatus.UNAUTHORIZED
                     ctx.response.text("unauthorized")
@@ -889,6 +890,21 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
                                 SubmissionLookup.Expired -> "EXPIRED"
                                 SubmissionLookup.Unknown -> "UNKNOWN"
                             }
+                        }
+                        "ddl-admission" -> db.transaction(outbox) {
+                            // Python installs the statement trigger after writer admission, before the INSERT.
+                            check(fetchAll("SELECT 1 FROM pg_advisory_xact_lock(54077, 1)").size == 1)
+                            val caught = try {
+                                outbox.enqueue(input.submission())
+                                error("Expired EVENT was accepted")
+                            } catch (_: OutboxAdmissionRejected) {
+                                "rejected"
+                            } catch (_: OutboxWriterUnavailable) {
+                                "unavailable"
+                            }
+                            execute("INSERT INTO outbox_fixture_business(submission_key) VALUES (:key)",
+                                mapOf("key" to caught))
+                            "UNEXPECTED_COMMIT"
                         }
                         "caught-admission" -> db.transaction(outbox) {
                             try {

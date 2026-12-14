@@ -220,6 +220,15 @@ internal class DurableTransactionBridge(private val db: DbContext, private val w
 
     suspend fun hasSharedAdmission(): Boolean = currentCoroutineContext()[Enlistment]?.shared == true
 
+    suspend fun needsEventSavepoint(): Boolean = currentCoroutineContext()[Enlistment]?.emptyInsertSafe != true
+
+    // READ COMMITTED: after INSERT we hold both relation locks and can see any DDL
+    // that committed between writer preparation and the attempted publication.
+    suspend fun verifyEmptyEventInsert() {
+        if (!db.fetchAll("SELECT $EMPTY_INSERT_SAFE AS safe").single().boolean("safe"))
+            throw OutboxWriterUnavailable()
+    }
+
     // Nested JOINs must wait for the outer business block, including any subsequent SQL.
     suspend fun verifyAtOwnerExit(acceptUntil: Long? = null, multipleTargets: Boolean = false, check: suspend () -> Unit) {
         requireEnlisted()
@@ -253,6 +262,7 @@ internal class DurableTransactionBridge(private val db: DbContext, private val w
             val binding = lockWriter(write, rejectDrain)
             val proof = checkNotNull(currentCoroutineContext()[Enlistment])
             proof.shared = write && eventOnly && binding.boolean("shared_gate")
+            proof.emptyInsertSafe = write && eventOnly && binding.boolean("empty_insert_safe")
             if (write && binding.boolean("continuations")) {
                 proof.checks.add {
                     if (proof.earliest != null) db.verifyContinuationBudget()
@@ -361,6 +371,7 @@ internal class DurableTransactionBridge(private val db: DbContext, private val w
         AbstractCoroutineContextElement(Enlistment) {
         var owner: Job? = null
         var shared = false
+        var emptyInsertSafe = false
         var route: Route? = null
         var earliest: Long? = null
         var lastDeadline: Long? = null
@@ -369,6 +380,43 @@ internal class DurableTransactionBridge(private val db: DbContext, private val w
         companion object Key : CoroutineContext.Key<Enlistment>
     }
 }
+
+// AFTER ROW (including V079 slot charging) cannot run on an empty INSERT.
+// BEFORE ROW can run before ON CONFLICT; statement triggers run even without candidates.
+private const val EMPTY_INSERT_SAFE = """
+    (SELECT count(*)=2 FROM pg_catalog.pg_class c
+     WHERE c.oid IN ('nd_submission'::regclass, 'nd_outbox'::regclass)
+       AND c.relkind='r' AND NOT c.relispartition AND NOT c.relrowsecurity AND NOT c.relhasrules
+       AND NOT EXISTS (
+           SELECT FROM pg_catalog.pg_trigger t WHERE t.tgrelid=c.oid
+             AND (t.tgtype & 4)<>0 AND ((t.tgtype & 1)=0 OR (t.tgtype & 2)<>0)
+       ))
+    -- Domain checks can run even for omitted columns and belong to the type, not the table.
+    AND NOT EXISTS (
+        SELECT FROM pg_catalog.pg_attribute a WHERE a.attrelid='nd_submission'::regclass
+          AND a.attnum>0 AND NOT a.attisdropped
+          AND a.atttypid NOT IN ('pg_catalog.text'::regtype, 'pg_catalog.uuid'::regtype,
+                                 'pg_catalog.int8'::regtype, 'pg_catalog.bool'::regtype)
+    )
+    -- A speculative key can evaluate custom expressions before losing ON CONFLICT.
+    -- Pinned built-ins have no pg_depend entry. References to the key's own
+    -- columns are expected; other expression dependencies require isolation.
+    AND NOT EXISTS (
+        SELECT FROM (
+            SELECT 'pg_catalog.pg_constraint'::regclass AS kind, oid AS object_id
+            FROM pg_catalog.pg_constraint WHERE conrelid='nd_submission'::regclass AND contype='c'
+            UNION ALL
+            SELECT 'pg_catalog.pg_attrdef'::regclass, oid
+            FROM pg_catalog.pg_attrdef WHERE adrelid='nd_submission'::regclass
+            UNION ALL
+            SELECT 'pg_catalog.pg_class'::regclass, indexrelid
+            FROM pg_catalog.pg_index WHERE indrelid='nd_submission'::regclass
+        ) expr JOIN pg_catalog.pg_depend d ON d.classid=expr.kind AND d.objid=expr.object_id
+        WHERE d.deptype='n' AND NOT (
+            d.refclassid='pg_catalog.pg_class'::regclass AND d.refobjid='nd_submission'::regclass
+        )
+    )
+"""
 
 // Only one branch can lock a row. Unprovisioned and continuation writers still
 // serialize their count-based budgets; legacy writers conflict with both modes.
@@ -403,6 +451,8 @@ private const val EVENT_GATE = """
             ctid::text AS writer_tuple,tableoid::text AS writer_relation
         FROM nd_outbox_writer WHERE singleton AND NOT (SELECT enabled FROM profile) FOR UPDATE
     )
-    SELECT *,false AS continuations FROM parallel_writer
-    UNION ALL SELECT *,to_regclass('nd_outbox_continuation_profile') IS NOT NULL AS continuations FROM serial_writer
+    SELECT w.*, $EMPTY_INSERT_SAFE AS empty_insert_safe FROM (
+        SELECT *,false AS continuations FROM parallel_writer
+        UNION ALL SELECT *,to_regclass('nd_outbox_continuation_profile') IS NOT NULL AS continuations FROM serial_writer
+    ) w
 """

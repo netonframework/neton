@@ -9,7 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
 
-from durable_dc03 import ROOT, database, expect, hold_table, request, start
+from durable_dc03 import ROOT, _hold_fixture_lock, database, expect, hold_table, request, start
 
 
 def statement_admission(binary):
@@ -55,6 +55,110 @@ def statement_admission(binary):
                        key=f"conflict-{key}"), "1")
             expect(sql("SELECT count(*) FROM statement_effect;"), "0")
         print("DC-54 EVENT PASS: caught refusal and replay leave no statement effects with either writer gate")
+
+
+def ddl_admission(binary):
+    with ExitStack() as stack:
+        uri, sql = stack.enter_context(database("outbox"))
+        token = secrets.token_hex(32)
+        _, port = start(stack, binary, "outbox", uri, token)
+        sql("""
+            CREATE SEQUENCE ddl_statement_seen;
+            CREATE SEQUENCE ddl_marker_seen;
+            CREATE TABLE ddl_effect(name text);
+            CREATE FUNCTION witness_ddl_statement() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                INSERT INTO ddl_effect VALUES (TG_TABLE_NAME);
+                PERFORM nextval('ddl_statement_seen');
+                RETURN NULL;
+            END $$;
+            CREATE FUNCTION witness_ddl_marker() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                PERFORM nextval('ddl_marker_seen');
+                RETURN NEW;
+            END $$;
+            CREATE TRIGGER witness_marker AFTER INSERT ON outbox_fixture_business
+                FOR EACH ROW WHEN (NEW.submission_key='unavailable') EXECUTE FUNCTION witness_ddl_marker();
+        """)
+        for slots in (False, True):
+            if slots:
+                sql((ROOT / "neton-durable/sql/postgresql/V079__outbox_submission_slots.sql").read_text())
+            now = int(sql("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint;"))
+            key = f"ddl-{slots}"
+            expired = json.dumps(dict(key=key, payload="7", deadline=now-1, retentionDeadline=now+600))
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                with _hold_fixture_lock(sql, "SELECT pg_backend_pid() FROM pg_advisory_xact_lock(54077, 1);",
+                                        "EVENT post-admission DDL") as blocked:
+                    pending = pool.submit(request, port, "/outbox/ddl-admission", expired, token)
+                    blocked(1)
+                    # A separate session must commit the DDL before the enqueue can proceed.
+                    sql("""
+                        SET lock_timeout='2s';
+                        CREATE TRIGGER late_statement AFTER INSERT ON nd_outbox
+                            FOR EACH STATEMENT EXECUTE FUNCTION witness_ddl_statement();
+                    """)
+                expect(pending.result(timeout=10), (503, b"UNKNOWN"))
+            # Sequences survive rollback. The caller caught writer loss and ran its marker INSERT.
+            expect(sql("SELECT s.is_called,m.is_called FROM ddl_statement_seen s CROSS JOIN ddl_marker_seen m;"),
+                   "t|t")
+            expect(sql("""
+                SELECT (SELECT count(*) FROM ddl_effect), (SELECT count(*) FROM outbox_fixture_business),
+                       (SELECT count(*) FROM nd_submission), (SELECT count(*) FROM nd_outbox);
+            """), "0|0|0|0")
+            sql("""
+                DROP TRIGGER late_statement ON nd_outbox;
+                ALTER SEQUENCE ddl_statement_seen RESTART;
+                ALTER SEQUENCE ddl_marker_seen RESTART;
+            """)
+        print("DC-54 EVENT PASS: late statement trigger and caught writer-loss marker rolled back")
+
+
+def check_admission_race(binary, *, domain=False):
+    with ExitStack() as stack:
+        uri, sql = stack.enter_context(database("outbox"))
+        token = secrets.token_hex(32)
+        sql((ROOT / "neton-durable/sql/postgresql/V079__outbox_submission_slots.sql").read_text())
+        sql("""
+            CREATE TABLE check_marker(operation_id uuid NOT NULL);
+            CREATE SEQUENCE check_attempt;
+            CREATE FUNCTION witness_candidate(candidate uuid) RETURNS boolean LANGUAGE plpgsql VOLATILE AS $$
+            BEGIN
+                INSERT INTO check_marker VALUES (candidate);
+                PERFORM nextval('check_attempt');
+                PERFORM pg_advisory_xact_lock_shared(54077, 2);
+                RETURN true;
+            END $$;
+        """)
+        if domain:
+            sql("""
+                CREATE DOMAIN candidate_check AS uuid CHECK (witness_candidate(gen_random_uuid()));
+                ALTER TABLE nd_submission ADD COLUMN custom candidate_check;
+            """)
+        else:
+            sql("ALTER TABLE nd_submission ADD CONSTRAINT witness_candidate CHECK (witness_candidate(operation_id));")
+        ports = [start(stack, binary, "outbox", uri, token)[1] for _ in range(2)]
+        deadline = int(sql("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint+600;"))
+        body = json.dumps(dict(key="check-race", payload="7", deadline=deadline))
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            # Both CHECKs must run before either candidate can win the unique key.
+            with _hold_fixture_lock(sql, "SELECT pg_backend_pid() FROM pg_advisory_xact_lock(54077, 2);",
+                                    "V079 submission CHECK") as blocked:
+                pending = [pool.submit(request, port, "/outbox/submit", body, token) for port in ports]
+                blocked(2)
+                expect(sql("SELECT last_value,is_called FROM check_attempt;"), "2|t")
+                expect(sql("SELECT count(*) FROM check_marker;"), "0")
+            first, second = [job.result(timeout=10) for job in pending]
+        expect(first[0], 200)
+        expect(second, first)
+        receipt = first[1].decode()
+        expect(sql("SELECT operation_id FROM nd_submission;"), receipt)
+        expect(sql("SELECT operation_id FROM nd_outbox;"), receipt)
+        expect(sql("SELECT operation_id FROM nd_submission_slot WHERE operation_id IS NOT NULL;"), receipt)
+        expect(sql("SELECT last_value FROM check_attempt;"), "2")
+        expect(sql("SELECT count(*) FROM check_marker;"), "1")
+        if not domain:
+            expect(sql("SELECT operation_id FROM check_marker;"), receipt)
+        print(f"DC-54 V079 PASS (domain={domain}): two concurrent CHECK executions, one receipt and one marker")
 
 
 def verify_persisted_event(binary):
@@ -509,9 +613,21 @@ def run(binary):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
-    parser.add_argument("--statement-admission-only", action="store_true")
+    focused = parser.add_mutually_exclusive_group()
+    focused.add_argument("--statement-admission-only", action="store_true")
+    focused.add_argument("--ddl-admission-only", action="store_true")
+    focused.add_argument("--check-race-only", action="store_true")
     args = parser.parse_args()
     binary = str(args.binary.resolve())
+    if not args.statement_admission_only and not args.ddl_admission_only:
+        check_admission_race(binary)
+        check_admission_race(binary, domain=True)
+    if args.check_race_only:
+        raise SystemExit(0)
+    if not args.statement_admission_only:
+        ddl_admission(binary)
+    if args.ddl_admission_only:
+        raise SystemExit(0)
     statement_admission(binary)
     if args.statement_admission_only:
         raise SystemExit(0)

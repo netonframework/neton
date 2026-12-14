@@ -283,11 +283,14 @@ class DurableClient(
         // Even a zero-row INSERT fires statement triggers. Discard their effects before
         // resolving a read-only refusal or replay, including a shared-gate conflict.
         val row = if (ordinary) db.joinedMutation {
-            execute("SAVEPOINT nd_event_admission")
+            val guarded = bridge.needsEventSavepoint()
+            if (guarded) execute("SAVEPOINT nd_event_admission")
             val candidate = insert()
-            if (candidate == null || shared && candidate.stringOrNull("id") == null)
-                execute("ROLLBACK TO SAVEPOINT nd_event_admission")
-            execute("RELEASE SAVEPOINT nd_event_admission")
+            if (candidate == null || shared && candidate.stringOrNull("id") == null) {
+                if (guarded) execute("ROLLBACK TO SAVEPOINT nd_event_admission")
+                else bridge.verifyEmptyEventInsert()
+            }
+            if (guarded) execute("RELEASE SAVEPOINT nd_event_admission")
             candidate
         } else insert()
         if (ordinary && (row == null || shared && row.stringOrNull("id") == null)) {

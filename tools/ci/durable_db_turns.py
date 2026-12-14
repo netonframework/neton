@@ -7,6 +7,7 @@ import secrets
 import select
 import socket
 import socketserver
+import sys
 import threading
 import time
 from unittest.mock import patch
@@ -178,9 +179,25 @@ def observe(binary, *, installed=True, shared=False):
         return results
 
 
+def _check_event_turns(measured, baseline, shared):
+    # Pre-3599c162 macOS: 5 plain, 7 status, 13 JOIN, 34 for either batch.
+    # Normalize Linux connection overhead against the independent plain write,
+    # never against JOIN itself: SAVEPOINT/RELEASE must not inflate the budget.
+    plain = min(turns for turns, _ in baseline["plain"])
+    if sys.platform == "darwin":
+        plain = min(plain, 5)
+    for route, extra in (("plain", 0), ("status", 2), ("join", 8), ("batch", 29), ("batch-join", 29)):
+        limit = plain + extra
+        for index, (turns, cycles) in enumerate(measured[route], 1):
+            if turns > limit or cycles > limit:
+                raise AssertionError(f"serial EVENT {route} slotAdmission={shared} sample={index}: "
+                                     f"turns={turns} readyForQuery={cycles} limit={limit} plain={plain}")
+
+
 def compare_turns(binary):
     baseline = observe(binary, installed=False)
     for shared in (False, True):
         measured = observe(binary, shared=shared)
         expect(measured["plain"], baseline["plain"])
         expect(measured["batch"], measured["batch-join"])
+        _check_event_turns(measured, baseline, shared)
