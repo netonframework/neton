@@ -3,11 +3,48 @@ import neton.database.api.DbContext
 import neton.saga.CompensationClaim
 import neton.saga.CompensationFinish
 import neton.saga.CompensationStore
+import neton.saga.PostgresRecoveryQueueGate
+import neton.saga.SagaCancelCommand
+import neton.saga.SagaCancellation
+import neton.saga.SagaStartScope
+import neton.saga.SagaStarts
+import neton.saga.SerialSagaWriterFenced
 import neton.saga.SagaCompensationMember
 import neton.saga.SagaHandoffPlan
 import neton.saga.WholeSagaSnapshotHandoff
 
 private class StopBeforeSagaActivation : Exception()
+
+internal suspend fun verifyRestoredCompensation(source: DbContext, target: DbContext) {
+    suspend fun fenced(block: suspend () -> Unit) {
+        try {
+            block()
+            error("Restored store returned an authoritative result")
+        } catch (_: SerialSagaWriterFenced) {
+            // Missing records and ordinary SQL errors must not satisfy this check.
+        }
+    }
+    for (db in listOf(source, target)) {
+        val store = CompensationStore(db)
+        val snapshots = WholeSagaSnapshotHandoff(db, String.serializer(), 1)
+        val queue = PostgresRecoveryQueueGate("archived", 3, 1, 1)
+        fenced { queue.requireLiveDispatch(db) }
+        fenced { db.transaction { queue.enter(this) } }
+        fenced { store.claim("standalone", 10_000) { error("attention on restored command") } }
+        fenced { store.retirement("standalone") }
+        fenced { store.activation("standalone", "original", "target-1", "source-1") }
+        fenced { store.findRecovery("standalone", "recovery", 1, 1, "actor", "evidence") { _, _, _ -> true } }
+        fenced { db.transaction { store.admitResult("first") } }
+        fenced { snapshots.retirement("members") }
+        fenced { db.transaction { snapshots.acceptsNewCommands("members") } }
+        fenced {
+            snapshots.activate(SagaHandoffPlan("members", "pinned-members", "source-1", "target-1"),
+                { error("restored target queried a peer") }, { _, _ -> true }) { error("import on restored target") }
+        }
+        fenced { SagaStarts(db, SagaStartScope("app", "local", "caller")).findStart("flow", "original") }
+        fenced { SagaCancellation(db, "app").findCancel(SagaCancelCommand("members", "cancel", 1, "stop"), "actor") { true } }
+    }
+}
 
 internal suspend fun verifySagaMembers(source: DbContext, target: DbContext) {
     val plan = SagaHandoffPlan("members", "pinned-members", "source-1", "target-1")

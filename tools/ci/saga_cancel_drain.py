@@ -12,8 +12,9 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
-from durable_dc03 import _hold_fixture_lock, database, expect, request, start
+from durable_dc03 import ROOT, _hold_fixture_lock, database, expect, request, start
 
 
 def run(binary, mode):
@@ -343,12 +344,155 @@ def run(binary, mode):
         print("Whole Saga PASS: stable start, timer, receipts and audit preserved; target consumes late result once")
 
 
+def verify_compensation_restore(binary):
+    scripts = ROOT / "neton-saga/sql/postgresql/backup"
+    prepare = scripts / "prepare_compensation_restore.sql"
+    quarantine = scripts / "quarantine_restored_compensation.sql"
+    marker = "public.ns_compensation_restore_quarantine"
+    tables = ("ns_compensation", "ns_compensation_audit", "ns_compensation_recovery",
+              "ns_compensation_drain", "ns_compensation_handoff", "ns_saga_snapshot",
+              "ns_saga_compensation_member")
+    inventory = "SELECT " + ",".join(
+        f"(SELECT jsonb_agg(to_jsonb(t) ORDER BY to_jsonb(t)) FROM public.{table} t)"
+        for table in (*tables, "saga_state", "saga_queue")
+    ) + ";"
+
+    def verify(binary_mode, source, target):
+        result = subprocess.run([binary, binary_mode], check=True, timeout=30, stdout=subprocess.PIPE, text=True,
+                                env=dict(os.environ, DC03_INBOX_SOURCE=source, DC03_INBOX_TARGET=target))
+        print(result.stdout, end="")
+        return result.stdout.splitlines()
+
+    with ExitStack() as stack:
+        work = Path(stack.enter_context(TemporaryDirectory()))
+        source = stack.enter_context(database("coordinator"))
+        target = stack.enter_context(database("coordinator"))
+        verify("--verify-saga-members", source[0], target[0])
+        auth, operator = (secrets.token_hex(32) for _ in range(2))
+        stock_uri, stock = stack.enter_context(database("stock"))
+        _, port = start(stack, binary, "stock", stock_uri, auth)
+        observed = []
+
+        class Witness(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                raw = self.rfile.read(int(self.headers["Content-Length"]))
+                observed.append(self.path)
+                status, result = request(port, self.path, raw, auth)
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(result)))
+                self.end_headers()
+                self.wfile.write(result)
+
+        relay = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), Witness))
+        thread = threading.Thread(target=relay.serve_forever, daemon=True)
+        thread.start()
+        stack.callback(thread.join)
+        stack.callback(relay.shutdown)
+        url = f"http://127.0.0.1:{relay.server_port}"
+
+        def coordinator(uri):
+            return start(stack, binary, "coordinator", uri, auth, operator=operator,
+                         saga_urls={"stock": url, "payment": url}, control={"RESOURCE": "source"})[1]
+
+        live = coordinator(source[0])
+        saga = uuid.uuid4().hex
+        message = f"{saga}:reserve:command"
+        expect(request(live, "/saga/begin", f"{saga}:{int(time.time()) + 3600}", auth), (200, b"READY"))
+
+        def restore(side, original):
+            uri, sql = original
+            expect(sql("SELECT id FROM ns_compensation_handoff;"), "standalone")
+            expect(sql("SELECT saga_id,phase FROM ns_saga_snapshot WHERE saga_id='members';"),
+                   "members|RETIRED" if side == "source" else "members|ACTIVE")
+            saved = sql(inventory)
+            archive, script = work / f"{side}.dump", work / f"{side}.sql"
+            subprocess.run(["pg_dump", "--format=custom", "--file", archive, uri], check=True)
+            if side == "source":
+                expect(sql("SELECT attempted,receipt IS NULL FROM saga_queue;"), "f|t")
+                expect(request(live, "/saga/dispatch", message, auth), (200, b"HANDED_OFF"))
+                expect(sql("SELECT attempted,receipt IS NULL FROM saga_queue;"), "t|f")
+                expect(observed, ["/saga/receive"])
+            subprocess.run(["pg_restore", "--clean", "--if-exists", "--no-owner", "--no-privileges",
+                            "--file", script, archive], check=True)
+            restored_uri, restored = stack.enter_context(database("empty_restore"))
+            name = restored("SELECT current_database();")
+            psql = ["psql", "-Xqw", "-v", "ON_ERROR_STOP=1", "-d", restored_uri]
+
+            def apply(epoch, *, prepared=True, damage=None):
+                args = psql + ["--single-transaction", "-v", f"restored_database={name}",
+                               "-v", f"restored_epoch={epoch}"]
+                if prepared:
+                    args += ["-f", prepare]
+                args += ["-f", script]
+                if damage:
+                    args += ["-c", damage]
+                return subprocess.run(args + ["-f", quarantine], capture_output=True, text=True)
+
+            # Without preparation even the archive's DDL must disappear on failure.
+            unprepared = apply(2, prepared=False)
+            assert unprepared.returncode and "restore must be prepared" in unprepared.stderr.lower(), unprepared.stderr
+            expect(restored(f"""
+                SELECT to_regclass('public.ns_compensation') IS NULL,
+                       to_regclass('public.ns_saga_snapshot') IS NULL,to_regclass('{marker}') IS NULL;
+            """), "t|t|t")
+            for change, reason in (
+                ("UPDATE public.ns_compensation SET retired=NOT retired WHERE id='standalone'",
+                 "retired flag or handoff inconsistent"),
+                ("DELETE FROM public.ns_saga_compensation_member WHERE command_id='first'",
+                 "retired flag or handoff inconsistent" if side == "source" else "snapshot members missing"),
+                ("""INSERT INTO public.ns_compensation_recovery(id,request_id,generation,workflow_version,actor,evidence)
+                    VALUES ('standalone','resume',1,1,'operator','checked')""", "audit missing or inconsistent"),
+            ):
+                damaged = apply(2, damage=change)
+                assert damaged.returncode and reason in damaged.stderr, damaged.stderr
+                expect(restored(f"""
+                    SELECT to_regclass('public.ns_compensation') IS NULL,
+                           to_regclass('public.ns_saga_snapshot') IS NULL,to_regclass('{marker}') IS NULL;
+                """), "t|t|t")
+            sealed = apply(2)
+            assert sealed.returncode == 0, sealed.stderr
+            epoch_sql = f"SELECT singleton,restore_epoch FROM {marker};"
+            expect(restored(epoch_sql), "t|2")
+            expect(restored(inventory), saved)
+
+            # An older reservation must not replace the sealed tables even with identical contents.
+            relation = "SELECT 'public.ns_compensation'::regclass::oid;"
+            before = restored(relation)
+            stale = apply(1)
+            assert stale.returncode and "Restore epoch must exceed existing compensation target epochs" in stale.stderr, (
+                stale.stderr)
+            expect(restored(relation), before)
+            expect(restored(epoch_sql), "t|2")
+            for table in (*tables, "ns_compensation_restore_quarantine"):
+                blocked = subprocess.run(psql + ["-c", f"DELETE FROM public.{table}"],
+                                         capture_output=True, text=True)
+                assert blocked.returncode and "quarantined" in blocked.stderr.lower(), (table, blocked.stderr)
+            expect(restored(inventory), saved)
+            expect(restored(epoch_sql), "t|2")
+            return restored_uri, restored, saved
+
+        copies = [restore("source", source), restore("target", target)]
+        output = verify("--verify-restored-compensation", copies[0][0], copies[1][0])
+        archived = coordinator(copies[0][0])
+        for key in (message, ""):
+            expect(request(archived, "/saga/dispatch", key, auth), (503, b"SAGA_WRITER_FENCED"))
+        expect(observed, ["/saga/receive"])
+        expect(stock("SELECT reserved,releases FROM reservation WHERE saga_id=:'id';", id=saga), "t|0")
+        expect(copies[0][1]("SELECT attempted,receipt IS NULL FROM saga_queue;"), "f|t")
+        expect("DC-21 compensation PASS: both archived stores fenced before replay" in output, True)
+        for _, restored, saved in copies:
+            expect(restored(inventory), saved)
+            expect(restored(f"SELECT singleton,restore_epoch FROM {marker};"), "t|2")
+        print("DC-21 compensation PASS: both restored handoffs sealed; unprepared and stale restores rolled back")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     binary = parser.parse_args().binary.resolve(strict=True)
     for mode in ("cancel", "drain"):
         run(binary, mode)
-    with database("coordinator") as (source, _), database("coordinator") as (target, _):
-        subprocess.run([binary, "--verify-saga-members"], check=True, timeout=30,
-                       env=dict(os.environ, DC03_INBOX_SOURCE=source, DC03_INBOX_TARGET=target))
+    verify_compensation_restore(binary)

@@ -30,6 +30,7 @@ class WholeSagaSnapshotHandoff<T : Any>(
     /** Register all (and only) members when their immutable outbox intents are created. No append or replace. */
     suspend fun register(sagaId: String, members: List<SagaCompensationMember>) {
         check(db.inTransaction())
+        db.requireSerialSagaLiveRestoreBoundary()
         require(validId(sagaId) && validMembers(members.map { it.commandId }) && members.all { it.maxAttempts > 0 })
         val expected = members.sortedBy { it.commandId }
         val keys = mapOf("id" to sagaId)
@@ -57,6 +58,7 @@ class WholeSagaSnapshotHandoff<T : Any>(
     /** After acquiring the application checkpoint lock in this transaction, call before mutating it. */
     suspend fun isRetired(sagaId: String): Boolean {
         check(db.inTransaction())
+        db.requireSerialSagaLiveRestoreBoundary()
         return db.fetchAll("SELECT 1 FROM ns_saga_snapshot WHERE saga_id=:id AND phase='RETIRED'",
             mapOf("id" to sagaId)).isNotEmpty()
     }
@@ -64,6 +66,7 @@ class WholeSagaSnapshotHandoff<T : Any>(
     /** Call under the application checkpoint lock before deciding a new command or authorizing a forward send. */
     suspend fun acceptsNewCommands(sagaId: String): Boolean {
         check(db.inTransaction())
+        db.requireSerialSagaLiveRestoreBoundary()
         return db.fetchAll("SELECT 1 FROM ns_saga_snapshot WHERE saga_id=:id AND phase IN ('DRAINING','RETIRED')",
             mapOf("id" to sagaId)).isEmpty()
     }
@@ -78,6 +81,7 @@ class WholeSagaSnapshotHandoff<T : Any>(
         check(!db.inTransaction() && validId(plan.id))
         return db.transaction {
             limitSerialSagaWaits(lockMillis = 1_000, statementMillis = 8_000)
+            requireSerialSagaLiveRestoreBoundary()
             val args = plan.args()
             val row = fetchAll("SELECT phase,plan,source,target,payload,deadline::text AS cutoff FROM ns_saga_snapshot WHERE saga_id=:id FOR UPDATE",
                 mapOf("id" to plan.id)).singleOrNull() ?: return@transaction null
@@ -132,6 +136,7 @@ class WholeSagaSnapshotHandoff<T : Any>(
         return db.transaction {
             execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
             limitSerialSagaWaits(lockMillis = 1_000, statementMillis = 8_000)
+            requireSerialSagaLiveRestoreBoundary()
             val row = fetchAll("SELECT plan,source,target,payload FROM ns_saga_snapshot WHERE saga_id=:id AND phase='RETIRED'",
                 mapOf("id" to sagaId)).singleOrNull() ?: return@transaction null
             verifiedRetirement(SagaSnapshotTransfer(sagaId, row.string("plan"), row.string("source"),
@@ -159,6 +164,7 @@ class WholeSagaSnapshotHandoff<T : Any>(
         check(!db.inTransaction() && validId(plan.id))
         db.transaction {
             limitSerialSagaWaits(lockMillis = 1_000, statementMillis = 8_000)
+            requireSerialSagaLiveRestoreBoundary()
             activation(plan)
         }?.let { return it }
         val proof = withTimeoutOrNull(8_000) { trustedRetirement(plan) } ?: return null
@@ -172,6 +178,7 @@ class WholeSagaSnapshotHandoff<T : Any>(
         if (!validMembers(ids) || ids != ids.sorted() || !members.all { it.valid() } || !verify(snapshot, ids)) return null
         return db.transaction {
             limitSerialSagaWaits(lockMillis = 1_000, statementMillis = 8_000)
+            requireSerialSagaLiveRestoreBoundary()
             execute("SAVEPOINT ns_snapshot_activation")
             val inserted = fetchAll("""
                 INSERT INTO ns_saga_snapshot(saga_id,phase,plan,source,target,payload,activation_id)

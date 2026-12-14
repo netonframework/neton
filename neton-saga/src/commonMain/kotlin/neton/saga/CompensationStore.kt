@@ -44,6 +44,7 @@ class CompensationStore(private val db: DbContext) {
     /** Register in the transaction that enqueues the immutable compensation command. */
     suspend fun register(id: String, maxAttempts: Int) {
         check(db.inTransaction())
+        db.requireSerialSagaLiveRestoreBoundary()
         require(id.isNotBlank() && maxAttempts > 0)
         db.joinSagaMutation({ insertMember(id, maxAttempts) }) {
             check(fetchAll("""
@@ -63,6 +64,7 @@ class CompensationStore(private val db: DbContext) {
         check(!db.inTransaction())
         return try { db.transaction {
             limitSerialSagaWaits(lockMillis = 3_000, statementMillis = 8_000)
+            requireSerialSagaLiveRestoreBoundary()
             val capacity = admission()
             val row = lock(id)
             if (row.retired) return@transaction CompensationClaim.Unavailable.RETIRED
@@ -97,6 +99,7 @@ class CompensationStore(private val db: DbContext) {
         check(!db.inTransaction())
         return try { db.transaction {
             limitSerialSagaWaits(lockMillis = 3_000, statementMillis = 8_000)
+            requireSerialSagaLiveRestoreBoundary()
             val row = lockForSettlement(claim.id, renewing = true)
             if (row.retired || draining(claim.id) || row.state != "LEASED" || row.generation != claim.generation) return@transaction false
             val cutoff = fetchAll("""
@@ -126,6 +129,7 @@ class CompensationStore(private val db: DbContext) {
         require(requestId.length in 1..128 && actor.length in 1..128 && evidence.length in 1..1024)
         val result = try { db.transaction {
             limitSerialSagaWaits(lockMillis = 3_000, statementMillis = 8_000)
+            requireSerialSagaLiveRestoreBoundary()
             val row = lockOrNull(id) ?: return@transaction CompensationRecovery.CONFLICT
             val key = mapOf("id" to id, "request" to requestId)
             val prior = recordedRecovery(key, generation, version, actor, evidence)
@@ -171,6 +175,7 @@ class CompensationStore(private val db: DbContext) {
         require(requestId.length in 1..128 && actor.length in 1..128 && evidence.length in 1..1024)
         val result = db.transaction {
             limitSerialSagaWaits(lockMillis = 1_000, statementMillis = 3_000)
+            requireSerialSagaLiveRestoreBoundary()
             recordedRecovery(mapOf("id" to id, "request" to requestId), generation, version, actor, evidence)
         }
         return if (authorize(actor, id, evidence)) result else CompensationRecovery.FORBIDDEN
@@ -228,6 +233,7 @@ class CompensationStore(private val db: DbContext) {
         check(!db.inTransaction())
         return try { transaction {
             limitSerialSagaWaits(lockMillis = 3_000, statementMillis = 8_000)
+            requireSerialSagaLiveRestoreBoundary()
             val id = claim.id
             val row = lockForSettlement(id, renewing = false)
             if (row.retired || row.state != "LEASED" || row.generation != claim.generation || !unexpired(id) || drainExpired(id)) {
@@ -298,12 +304,14 @@ class CompensationStore(private val db: DbContext) {
     /** Serialize a business-result writer with retirement, before writing the result Inbox. */
     suspend fun ownsResult(id: String): Boolean {
         check(db.inTransaction())
+        db.requireSerialSagaLiveRestoreBoundary()
         return db.lockOrNull(id)?.retired == false
     }
 
     /** Before freezing, accept matching late facts without allowing the expired worker to advance the Saga. */
     suspend fun admitResult(id: String): CompensationResultAdmission {
         check(db.inTransaction())
+        db.requireSerialSagaLiveRestoreBoundary()
         val row = db.lockOrNull(id) ?: return CompensationResultAdmission.REJECT
         return when {
             row.retired -> CompensationResultAdmission.REJECT
@@ -316,6 +324,7 @@ class CompensationStore(private val db: DbContext) {
         check(!db.inTransaction())
         return db.transaction {
             limitSerialSagaWaits(lockMillis = 1_000, statementMillis = 3_000)
+            requireSerialSagaLiveRestoreBoundary()
             if (lockOrNull(id)?.retired == true) transfer(id)?.also { verifyMember(it.member(), retired = true) } else null
         }
     }
@@ -329,6 +338,7 @@ class CompensationStore(private val db: DbContext) {
         check(!db.inTransaction())
         return db.transaction {
             limitSerialSagaWaits(lockMillis = 1_000, statementMillis = 8_000)
+            requireSerialSagaLiveRestoreBoundary()
             val row = lockOrNull(id) ?: return@transaction null
             if (fetchAll("SELECT 1 FROM ns_saga_compensation_member WHERE command_id=:id", mapOf("id" to id)).isNotEmpty())
                 return@transaction null
@@ -395,6 +405,7 @@ class CompensationStore(private val db: DbContext) {
             proof.generation < 1 || !proof.member().valid()) return null
         return db.transaction {
             limitSerialSagaWaits(lockMillis = 1_000, statementMillis = 8_000)
+            requireSerialSagaLiveRestoreBoundary()
             val key = mapOf("id" to proof.id)
             val existing = lockOrNull(proof.id)
             val inserted = existing == null && tryHandoffInsert("""
@@ -442,9 +453,13 @@ class CompensationStore(private val db: DbContext) {
     }
 
     suspend fun activation(id: String, plan: String, local: String, source: String): String? {
-        if (db.inTransaction()) return db.readActivation(id, plan, local, source)
+        if (db.inTransaction()) {
+            db.requireSerialSagaLiveRestoreBoundary()
+            return db.readActivation(id, plan, local, source)
+        }
         return db.transaction {
             limitSerialSagaWaits(lockMillis = 1_000, statementMillis = 3_000)
+            requireSerialSagaLiveRestoreBoundary()
             readActivation(id, plan, local, source)
         }
     }

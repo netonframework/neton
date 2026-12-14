@@ -29,6 +29,7 @@ class SagaStarts(private val db: DbContext, private val scope: SagaStartScope) {
         require(version > 0 && digest.length == 64 && digest.all { it in '0'..'9' || it in 'a'..'f' })
         return db.transaction {
             limitSerialSagaWaits(lockMillis = 3_000, statementMillis = 8_000)
+            requireSerialSagaLiveRestoreBoundary()
             bind(this, flow, key, version, digest) { receipt ->
                 create(receipt)
                 // Only standalone starts own the flush before bind re-reads the receipt.
@@ -76,6 +77,7 @@ class SagaStarts(private val db: DbContext, private val scope: SagaStartScope) {
         val params = args(flow, key)
         return db.transaction {
             limitSerialSagaWaits(lockMillis = 1_000, statementMillis = 3_000)
+            requireSerialSagaLiveRestoreBoundary()
             read(params)?.let(::receipt)
         }
     }
@@ -83,6 +85,7 @@ class SagaStarts(private val db: DbContext, private val scope: SagaStartScope) {
     /** Export the original binding under the caller's checkpoint lock, not a newly generated ID. */
     suspend fun snapshotBinding(sagaId: String): SagaStartBinding? {
         check(db.inTransaction())
+        db.requireSerialSagaLiveRestoreBoundary()
         return db.fetchAll("""
             SELECT namespace,tenant,caller_scope,flow_name,start_key,flow_version,input_digest
             FROM ns_saga_start WHERE saga_id=CAST(:id AS uuid)
@@ -100,6 +103,7 @@ class SagaStarts(private val db: DbContext, private val scope: SagaStartScope) {
     /** An existing key or Saga ID is a destination conflict, never an overwrite. */
     suspend fun restoreBinding(binding: SagaStartBinding) {
         check(db.inTransaction())
+        db.requireSerialSagaLiveRestoreBoundary()
         require(accepts(binding, binding.sagaId, binding.flow))
         val params = args(binding.flow, binding.key) + mapOf("version" to binding.flowVersion,
             "digest" to binding.inputDigest, "id" to binding.sagaId)

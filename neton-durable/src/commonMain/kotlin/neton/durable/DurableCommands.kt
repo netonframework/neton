@@ -38,7 +38,13 @@ class CommandIdentityConflict : Exception()
 class CommandEvidenceUnavailable : IllegalStateException("Management decision unavailable")
 
 /** Fixed command outcomes plus one audit record, scoped to an authenticated actor. */
-class DurableCommands(private val db: DbContext, private val scope: String) {
+class DurableCommands @InternalNetonApi constructor(
+    private val db: DbContext,
+    private val scope: String,
+    private val requireDomainAuthority: suspend DbContext.() -> Unit,
+) {
+    @OptIn(InternalNetonApi::class)
+    constructor(db: DbContext, scope: String) : this(db, scope, {})
     init { require(db.dialect is PostgresDialect && scope.length in 1..128) }
 
     /**
@@ -84,6 +90,7 @@ class DurableCommands(private val db: DbContext, private val scope: String) {
         verifyEvidence: suspend DbContext.(CommandReceipt) -> Unit,
         decide: suspend DbContext.(String) -> CommandDecision): CommandReceipt = db.transaction {
         limitDurableWaits(requireReadCommitted = true)
+        requireDomainAuthority()
         fence()
         if (!timerRestoreAvailable()) throw CommandEvidenceUnavailable()
         // A committed replay needs neither an INSERT lock nor a speculative trigger invocation.
@@ -197,6 +204,7 @@ class DurableCommands(private val db: DbContext, private val scope: String) {
             try {
                 db.transaction {
                     limitDurableWaits(lockMillis = 1_000, requireReadCommitted = true)
+                    requireDomainAuthority()
                     fence()
                     if (!timerRestoreAvailable()) throw CommandEvidenceUnavailable()
                     if (localHistory) requireLocalCommandHistory(scope)

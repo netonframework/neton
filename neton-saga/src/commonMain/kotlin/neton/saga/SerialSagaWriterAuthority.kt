@@ -44,7 +44,10 @@ internal suspend fun DbContext.serialSagaScopeLock(scope: SagaStartScope, exclus
 }
 
 internal suspend fun DbContext.serialSagaRestoreQuarantined(): Boolean =
-    fetchAll("SELECT to_regclass('public.ns_serial_saga_restore_quarantine') IS NOT NULL AS quarantined")
+    fetchAll("""
+        SELECT to_regclass('public.ns_serial_saga_restore_quarantine') IS NOT NULL
+            OR to_regclass('public.ns_compensation_restore_quarantine') IS NOT NULL AS quarantined
+    """.trimIndent())
         .single().boolean("quarantined")
 
 /** Share the restore script's lock only with local transactions, never across peer I/O. */

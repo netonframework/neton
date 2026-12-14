@@ -12,7 +12,8 @@ data class SagaCancelCommand(val sagaId: String, val commandId: String, val expe
 
 /** Persist a cancellation decision and its audit, not a claim that compensation has completed. */
 class SagaCancellation(private val db: DbContext, commandScope: String) {
-    private val commands = DurableCommands(db, commandScope)
+    @OptIn(neton.core.annotations.InternalNetonApi::class)
+    private val commands = DurableCommands(db, commandScope) { requireSerialSagaLiveRestoreBoundary() }
 
     /**
      * Use a trusted actor and side-effect-free authorization. [decide] owns the local checkpoint

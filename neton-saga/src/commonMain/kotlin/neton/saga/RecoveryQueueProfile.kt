@@ -78,6 +78,13 @@ class PostgresRecoveryQueueGate(private val scope: String, private val physical:
 
     init { require(scope.length in 1..128 && '\u0000' !in scope) }
 
+    /** Check even when resuming an existing queue entry that needs no new admission.
+     * Restore targets must remain offline until quarantine is committed. */
+    suspend fun requireLiveDispatch(db: DbContext) {
+        check(!db.inTransaction())
+        db.transaction { requireSerialSagaLiveRestoreBoundary() }
+    }
+
     /**
      * Checks the whole batch under the transaction gate. [pending] counts pending rows in the
      * same queue/transaction, scanning at most the supplied physical limit. Null authorizes this
@@ -115,6 +122,7 @@ class PostgresRecoveryQueueGate(private val scope: String, private val physical:
     @OptIn(InternalNetonApi::class)
     private suspend fun <T> withBoundedLockWait(tx: DbContext, block: suspend DbContext.() -> T): T {
         check(tx.dialect is PostgresDialect && tx.inTransaction())
+        tx.requireSerialSagaLiveRestoreBoundary()
         val timing = tx.fetchAll("""
             SELECT setting AS previous, current_setting('transaction_isolation') AS level,
                    CASE WHEN setting::integer NOT BETWEEN 1 AND 2000 THEN set_config('lock_timeout','2s',true) END AS capped

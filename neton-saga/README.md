@@ -217,7 +217,18 @@ the snapshot. Activation makes that local evidence eligible for the target worke
 without authorizing another network attempt. A target that cannot retain the
 evidence does not activate.
 
-For disaster recovery, restore only to an isolated PostgreSQL database under
+For standalone compensation and whole-snapshot stores (V001 through V010),
+use the same isolated restore procedure below with
+`sql/postgresql/backup/prepare_compensation_restore.sql`, the archive SQL and
+`sql/postgresql/backup/quarantine_restored_compensation.sql`, in that order.
+Keep workers offline throughout. The seal preserves compensation, handoff,
+start and management history for reconciliation; it does not seal arbitrary
+application tables or authorize a new writer. Queue dispatchers must call
+`PostgresRecoveryQueueGate.requireLiveDispatch(db)` before selecting or
+resending existing work, including work that needs no new admission.
+Do not drop a quarantine marker to resume delivery.
+
+For serial Saga disaster recovery, restore only to an isolated PostgreSQL database under
 a maintenance role. In one `psql --single-transaction -v ON_ERROR_STOP=1` call,
 apply `sql/postgresql/backup/prepare_serial_saga_restore.sql`, the archive SQL,
 then `sql/postgresql/backup/quarantine_restored_serial_saga.sql`. Pass

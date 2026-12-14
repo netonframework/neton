@@ -606,6 +606,7 @@ internal class HttpSaga(private val db: DbContext, private val role: String, pri
     }
 
     suspend fun dispatch(id: String): String {
+        queueGate.requireLiveDispatch(db)
         val pending = id.ifEmpty {
             val versionFilter = if (role == "coordinator") """
                 AND EXISTS (SELECT 1 FROM saga_state s WHERE s.id=split_part(q.message_id,':',1) AND $supportedCheckout)

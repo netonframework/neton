@@ -110,6 +110,7 @@ fun main(args: Array<String>) {
         return
     }
     if (args.singleOrNull() in setOf("--verify-inbox-migration", "--verify-migration-group", "--verify-saga-members",
+            "--verify-restored-compensation",
             "--verify-timer-migration", "--verify-inbox-authority", "--verify-payload-authority",
             "--prepare-result-cutover", "--activate-result-cutover")) {
         runBlocking {
@@ -120,6 +121,7 @@ fun main(args: Array<String>) {
                     when (args[0]) {
                         "--verify-migration-group" -> verifyMigrationGroup(from, to)
                         "--verify-saga-members" -> verifySagaMembers(from, to)
+                        "--verify-restored-compensation" -> verifyRestoredCompensation(from, to)
                         "--verify-timer-migration" -> verifyTimerMigration(from, to)
                         "--verify-inbox-authority" -> verifyInboxAuthority(from, to)
                         "--prepare-result-cutover", "--activate-result-cutover" ->
@@ -147,6 +149,7 @@ fun main(args: Array<String>) {
         println(when (args[0]) {
             "--verify-migration-group" -> "Grouped migration PASS: partial retirement fenced, original proof resumes, each target opens once"
             "--verify-saga-members" -> "Saga members PASS: all claims drained, failed apply rolled back, original plan opens once"
+            "--verify-restored-compensation" -> "DC-21 compensation PASS: both archived stores fenced before replay"
             "--verify-timer-migration" -> "Timer migration step complete"
             "--verify-inbox-authority" -> "Inbox authority PASS: original receipt, no source fallback, no repeat effect"
             "--verify-payload-authority" -> "Payload authority PASS: original batch slot, target proof and lease, no fallback"
@@ -987,6 +990,9 @@ fun main(args: Array<String>) {
                             ctx.response.text("unauthorized")
                         } else try {
                             ctx.response.text(saga.dispatch(ctx.request.text()))
+                        } catch (_: neton.saga.SerialSagaWriterFenced) {
+                            ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
+                            ctx.response.text("SAGA_WRITER_FENCED")
                         } catch (error: CheckoutRecoveryQueueUnavailable) {
                             ctx.recoveryQueuePaused(error)
                         } catch (_: neton.saga.RecoveryQueueProfileMismatch) {
