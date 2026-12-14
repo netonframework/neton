@@ -262,15 +262,17 @@ def run(binary, scenario, *, short_lease=False):
                         with _hold_fixture_lock(coordinator_sql, """
                             LOCK TABLE saga_queue IN ACCESS EXCLUSIVE MODE; SELECT pg_backend_pid();
                         """.strip(), "compensation handoff callback during drain") as blocked:
+                            # Cross the drain deadline while blocked, well before the 3s SQL lock timeout.
                             coordinator_sql("""
                                 UPDATE ns_compensation SET lease_until=clock_timestamp()+interval '60 seconds';
-                                UPDATE ns_saga_snapshot SET deadline=clock_timestamp()+interval '3 seconds' WHERE phase='DRAINING';
+                                UPDATE ns_saga_snapshot SET deadline=clock_timestamp()+interval '1500 milliseconds' WHERE phase='DRAINING';
                             """)
                             if scenario == "drain-write":
                                 delay_write()
                             resume_ack.set()
                             blocked(1)
                             if scenario == "drain-finish-expiry":
+                                expect(coordinator_sql("SELECT deadline>clock_timestamp() FROM ns_saga_snapshot WHERE phase='DRAINING';"), "t")
                                 coordinator_sql("SELECT pg_sleep_until(deadline+interval '1 millisecond') FROM ns_saga_snapshot;")
                             expect(coordinator_sql("SELECT lease_until>clock_timestamp() FROM ns_compensation;"), "t")
                         expect(pending.result(timeout=8), (200, b"FENCED"))

@@ -421,10 +421,12 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
             val admission = authoritative(claim = false) ?: return@dispatchTransaction
             val exclusive = exclusiveEvent("o", admission.boolean("plans_enabled"), grouped = true)
             val cutoff = fetchAll("""
-                SELECT LEAST(o.lease_until,to_timestamp(o.accept_until),w.drain_deadline)::text AS cutoff
-                FROM nd_outbox o CROSS JOIN nd_outbox_writer w
-                WHERE w.singleton AND $ownedClaim AND $exclusive
-                FOR UPDATE OF o
+                SELECT cutoff::text AS cutoff FROM (
+                    SELECT LEAST(o.lease_until,to_timestamp(o.accept_until),w.drain_deadline) AS cutoff
+                    FROM nd_outbox o CROSS JOIN nd_outbox_writer w
+                    WHERE w.singleton AND $ownedClaim AND $exclusive
+                    FOR UPDATE OF o
+                ) locked_claim WHERE cutoff>clock_timestamp()
             """.trimIndent(), key).singleOrNull()?.string("cutoff") ?: return@dispatchTransaction
             val scheduled = fetchAll("""
                 WITH schedule AS MATERIALIZED (

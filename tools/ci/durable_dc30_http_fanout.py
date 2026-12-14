@@ -15,7 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
-from durable_dc03 import ROOT, _hold_fixture_lock, advance_retention_clock, database, expect, request, start, stop
+from durable_dc03 import ROOT, _hold_fixture_lock, advance_retention_clock, database, expect, hold_table, request, start, stop
 from durable_outbox_copy import read_across_activation_change, wait_for as wait_until
 from durable_outbox_trace import OTHER, PARENT, TRACE, WIRE, post
 from durable_query_command import cutover_single_plan
@@ -75,13 +75,20 @@ def verify_storage_profile(binary):
         expect(sql("SELECT count(*) FROM nd_outbox;"), "2")
         stop(sender)
         inbox, receive = stack.enter_context(database("receiver"))
+        receive("CREATE TABLE receipt_gate(id integer PRIMARY KEY); INSERT INTO receipt_gate VALUES (1);")
         for table, column, asynchronous in (("nd_dc03_inbox", "is_alias", False),
                                             ("nd_async_inbox", "canonical_message_id", True)):
             receive(f"DROP INDEX {table}_canonical_invocation;")
             refuse(inbox, table, "receiver", async_inbox=asynchronous)
             receive(f"""CREATE UNIQUE INDEX {table}_canonical_invocation
                        ON {table}(namespace,tenant,source_id,target_id,invocation_id) WHERE {column} IS NULL;""")
-            worker, _ = start(stack, binary, "receiver", inbox, token, async_inbox=asynchronous)
+            if asynchronous:
+                # Readiness alone does not guarantee the background worker reached the fixture gate.
+                with hold_table(receive, "receipt_gate") as blocked:
+                    worker, _ = start(stack, binary, "receiver", inbox, token, async_inbox=True)
+                    blocked(1)
+            else:
+                worker, _ = start(stack, binary, "receiver", inbox, token)
             stop(worker)
         print("DC-15 storage startup PASS: missing schema, lease, immediate key and canonical indexes fenced")
 
