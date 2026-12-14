@@ -439,6 +439,8 @@ def verify_compensation_restore(binary):
                        to_regclass('public.ns_saga_snapshot') IS NULL,to_regclass('{marker}') IS NULL;
             """), "t|t|t")
             for change, reason in (
+                ("CREATE TABLE public.ns_serial_saga_cutover(writer_epoch bigint)",
+                 "Mixed archive requires the Serial Saga restore procedure"),
                 ("UPDATE public.ns_compensation SET retired=NOT retired WHERE id='standalone'",
                  "retired flag or handoff inconsistent"),
                 ("DELETE FROM public.ns_saga_compensation_member WHERE command_id='first'",

@@ -231,6 +231,11 @@ application tables or authorize a new writer. Queue dispatchers must call
 resending existing work, including work that needs no new admission.
 Do not drop a quarantine marker to resume delivery.
 
+For mixed archives containing both serial Saga and compensation tables, use
+the serial procedure only. Keep the backup scripts together: psql includes
+the compensation seal relative to the serial script. Both seals must commit
+with the same reserved epoch or the entire restore rolls back.
+
 For serial Saga disaster recovery, restore only to an isolated PostgreSQL database under
 a maintenance role. In one `psql --single-transaction -v ON_ERROR_STOP=1` call,
 apply `sql/postgresql/backup/prepare_serial_saga_restore.sql`, the archive SQL,

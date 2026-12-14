@@ -156,6 +156,27 @@ def verify_restore_seals(sql):
         DO $$
         DECLARE tbl regclass;
         BEGIN
+            IF NOT EXISTS (
+                SELECT FROM public.ns_compensation_restore_quarantine c
+                JOIN public.ns_serial_saga_restore_quarantine s USING(singleton,restore_epoch)
+                WHERE c.singleton
+            ) THEN
+                RAISE EXCEPTION 'Compensation and Serial Saga restore epochs differ or are missing';
+            END IF;
+            FOREACH tbl IN ARRAY ARRAY['public.ns_compensation_restore_quarantine',
+                'public.ns_compensation','public.ns_compensation_audit','public.ns_compensation_recovery',
+                'public.ns_saga_snapshot']::regclass[] LOOP
+                IF NOT EXISTS (SELECT FROM pg_trigger WHERE tgrelid=tbl AND tgname='ns_restored_compensation_seal'
+                               AND tgenabled='A' AND tgtype=62) THEN
+                    RAISE EXCEPTION 'Missing ALWAYS compensation statement seal on %', tbl;
+                END IF;
+                BEGIN
+                    EXECUTE format('DELETE FROM %s', tbl);
+                    RAISE EXCEPTION 'Writable restored compensation table %', tbl;
+                EXCEPTION WHEN SQLSTATE '55000' THEN
+                    IF SQLERRM NOT LIKE 'Restored compensation is quarantined%' THEN RAISE; END IF;
+                END;
+            END LOOP;
             FOREACH tbl IN ARRAY ARRAY['public.ns_serial_saga_restore_quarantine',
                 'public.ns_saga_start','public.ns_serial_saga','public.ns_serial_saga_intent',
                 'public.ns_serial_saga_cutover','public.ns_serial_saga_command_scope','public.ns_serial_saga_recovery_evidence',
@@ -2188,7 +2209,8 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             seal = backup_sql / "quarantine_restored_serial_saga.sql"
             name = restored("SELECT current_database();")
 
-            def restore(archive_sql, epoch, target_name=name, *, prepared=True, incomplete=False):
+            def restore(archive_sql, epoch, target_name=name, *, prepared=True, incomplete=False,
+                        suppress_epoch=False, missing_audit=False):
                 command = ["psql", "-Xq", "-v", "ON_ERROR_STOP=1", "--single-transaction", "-d", restored_uri,
                            "-v", f"restored_epoch={epoch}", "-v", f"restored_database={target_name}"]
                 if prepared:
@@ -2196,6 +2218,18 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 command += ["-f", archive_sql]
                 if incomplete:
                     command += ["-c", "DROP TABLE public.ns_serial_saga_worker_capacity"]
+                if missing_audit:
+                    command += ["-c", "DROP TABLE public.ns_compensation_audit CASCADE"]
+                if suppress_epoch:
+                    command += ["-c", """
+                        CREATE FUNCTION public.skip_serial_epoch() RETURNS trigger LANGUAGE plpgsql AS $$
+                        BEGIN
+                            PERFORM nextval('public.serial_epoch_attempt');
+                            RETURN NULL;
+                        END $$;
+                        CREATE TRIGGER skip_serial_epoch BEFORE INSERT ON public.ns_serial_saga_restore_quarantine
+                            FOR EACH ROW EXECUTE FUNCTION public.skip_serial_epoch();
+                    """]
                 return subprocess.run(command + ["-f", seal], capture_output=True, text=True)
 
             wrong = restore(script, 2, "wrong-target")
@@ -2225,6 +2259,47 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             assert stale.returncode and "exceed existing Serial Saga target epochs" in stale.stderr, stale.stderr
             expect(restored(epoch_query), "4")
             expect(restored(intent_sql), archived_intent)
+            # Both reservations exceed the target's Serial epoch and the archive's epoch.
+            # Only the shared compensation reservation should reject them at prepare time.
+            def set_compensation_epoch(epoch):
+                restored("""
+                    BEGIN;
+                    ALTER TABLE public.ns_compensation_restore_quarantine DISABLE TRIGGER ns_restored_compensation_seal;
+                    UPDATE public.ns_compensation_restore_quarantine SET restore_epoch=:'epoch';
+                    ALTER TABLE public.ns_compensation_restore_quarantine ENABLE ALWAYS TRIGGER ns_restored_compensation_seal;
+                    COMMIT;
+                """, epoch=epoch)
+
+            verify_restore_seals(restored)
+            set_compensation_epoch(6)
+            try:
+                for epoch in (5, 6):
+                    rejected = restore(older_sql, epoch)
+                    assert rejected.returncode and "exceed existing Serial Saga target epochs" in rejected.stderr, rejected.stderr
+                    expect(restored("SELECT restore_epoch FROM public.ns_compensation_restore_quarantine;"), "6")
+                    expect(restored(epoch_query), "4")
+                    expect(restored(intent_sql), archived_intent)
+            finally:
+                set_compensation_epoch(4)
+
+            missing = restore(older_sql, 5, missing_audit=True)
+            assert missing.returncode and 'relation "public.ns_compensation_audit" does not exist' in missing.stderr, missing.stderr
+            expect(restored(epoch_query), "4")
+            expect(restored(intent_sql), archived_intent)
+            verify_restore_seals(restored)
+
+            # A nontransactional witness survives rollback of the archive and injected trigger.
+            restored("CREATE SEQUENCE public.serial_epoch_attempt;")
+            try:
+                suppressed = restore(older_sql, 5, suppress_epoch=True)
+                assert suppressed.returncode and "Serial Saga restore epoch was not recorded" in suppressed.stderr, suppressed.stderr
+                expect(restored("SELECT last_value,is_called FROM public.serial_epoch_attempt;"), "1|t")
+                expect(restored("SELECT to_regprocedure('public.skip_serial_epoch()') IS NULL;"), "t")
+                expect(restored(epoch_query), "4")
+                expect(restored(intent_sql), archived_intent)
+                verify_restore_seals(restored)
+            finally:
+                restored("DROP SEQUENCE public.serial_epoch_attempt;")
             with _hold_fixture_lock(restored, """
                 SELECT pg_backend_pid() FROM pg_advisory_xact_lock(hashtextextended('neton:serial-saga:backup-restore',0));
             """, "concurrent Serial Saga restore"):
@@ -5029,8 +5104,12 @@ if __name__ == "__main__":
     parser.add_argument("--recovery-proof-only", action="store_true")
     parser.add_argument("--cancel-migration-only", action="store_true")
     parser.add_argument("--delivery-trace-only", action="store_true")
+    parser.add_argument("--backup-only", action="store_true")
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
+    if args.backup_only:
+        run(binary, backup=True)
+        raise SystemExit(0)
     if args.delivery_trace_only:
         run(binary, nested_trace=True)
         for interruption in ("TIMEOUT", "CLIENT_TIMEOUT", "CANCELLED"):

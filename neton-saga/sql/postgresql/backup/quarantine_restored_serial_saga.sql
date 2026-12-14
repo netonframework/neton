@@ -11,6 +11,7 @@ BEGIN
 END;
 $$;
 
+SET CONSTRAINTS ALL IMMEDIATE;
 CREATE TABLE IF NOT EXISTS public.ns_serial_saga_restore_quarantine (
     singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
     restore_epoch bigint NOT NULL CHECK (restore_epoch > 0)
@@ -30,9 +31,6 @@ BEGIN
     ) THEN
         RAISE EXCEPTION 'Restore epoch must exceed archived Serial Saga epochs';
     END IF;
-    DROP TRIGGER IF EXISTS ns_restored_saga_seal ON public.ns_serial_saga_restore_quarantine;
-    INSERT INTO public.ns_serial_saga_restore_quarantine(restore_epoch) VALUES (reserved)
-    ON CONFLICT (singleton) DO UPDATE SET restore_epoch=EXCLUDED.restore_epoch;
 END;
 $$;
 
@@ -51,7 +49,7 @@ DECLARE
     -- Command history is shared: this recovery database must never serve live workloads.
     sealed_tables text[] := ARRAY['ns_saga_start','ns_serial_saga','ns_serial_saga_intent',
         'ns_serial_saga_cutover','ns_serial_saga_command_scope','ns_serial_saga_recovery_evidence',
-        'nd_management_command','nd_management_audit','ns_serial_saga_restore_quarantine'];
+        'nd_management_command','nd_management_audit'];
 BEGIN
     -- V024 requires a one-to-one match, including applied receipts whose checkpoint is gone.
     IF EXISTS (
@@ -205,5 +203,35 @@ BEGIN
             ON public.%I FOR EACH STATEMENT EXECUTE FUNCTION public.ns_reject_restored_serial_saga_write()', relation);
         EXECUTE format('ALTER TABLE public.%I ENABLE ALWAYS TRIGGER ns_restored_saga_seal', relation);
     END LOOP;
+END;
+$$;
+
+-- Check both archived epochs before replacing the serial marker. Partial
+-- compensation schemas must fail rather than silently skip the second seal.
+SELECT EXISTS (
+    SELECT FROM pg_catalog.pg_class WHERE relnamespace='public'::regnamespace
+    AND (relname ~ '^ns_compensation(_|$)' OR relname IN
+        ('ns_saga_snapshot','ns_saga_compensation_member','ns_recovery_queue_profile'))
+) AS has_compensation \gset
+\if :has_compensation
+SELECT set_config('neton.restored_serial_sealing_tx', pg_current_xact_id()::text, true);
+\ir quarantine_restored_compensation.sql
+\endif
+
+DO $$
+DECLARE
+    reserved bigint := current_setting('neton.restored_saga_epoch')::bigint;
+BEGIN
+    DROP TRIGGER IF EXISTS ns_restored_saga_seal ON public.ns_serial_saga_restore_quarantine;
+    INSERT INTO public.ns_serial_saga_restore_quarantine(restore_epoch) VALUES (reserved)
+    ON CONFLICT (singleton) DO UPDATE SET restore_epoch=EXCLUDED.restore_epoch;
+    IF (SELECT restore_epoch FROM public.ns_serial_saga_restore_quarantine WHERE singleton)
+            IS DISTINCT FROM reserved THEN
+        RAISE EXCEPTION 'Serial Saga restore epoch was not recorded';
+    END IF;
+    CREATE TRIGGER ns_restored_saga_seal BEFORE INSERT OR UPDATE OR DELETE OR TRUNCATE
+        ON public.ns_serial_saga_restore_quarantine FOR EACH STATEMENT
+        EXECUTE FUNCTION public.ns_reject_restored_serial_saga_write();
+    ALTER TABLE public.ns_serial_saga_restore_quarantine ENABLE ALWAYS TRIGGER ns_restored_saga_seal;
 END;
 $$;

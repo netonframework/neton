@@ -10,6 +10,11 @@ BEGIN
     IF current_database() IS DISTINCT FROM current_setting('neton.restored_compensation_database') THEN
         RAISE EXCEPTION 'Restored compensation database does not match reservation';
     END IF;
+    IF EXISTS (SELECT FROM pg_catalog.pg_class WHERE relnamespace='public'::regnamespace
+               AND relname ~ '^ns_serial_saga(_|$)')
+       AND current_setting('neton.restored_serial_sealing_tx', true) IS DISTINCT FROM pg_current_xact_id()::text THEN
+        RAISE EXCEPTION 'Mixed archive requires the Serial Saga restore procedure';
+    END IF;
 END;
 $$;
 
@@ -187,6 +192,12 @@ BEGIN
     -- Statement seals also reject empty writes, COPY, TRUNCATE and replica-mode DML.
     FOREACH relation IN ARRAY sealed_tables LOOP
         EXECUTE format('DROP TRIGGER IF EXISTS ns_restored_compensation_seal ON public.%I', relation);
+        -- The serial procedure already sealed the shared tables. Preserve
+        -- its diagnostic instead of adding a second, earlier firing trigger.
+        IF current_setting('neton.restored_serial_sealing_tx', true) = pg_current_xact_id()::text
+           AND relation IN ('ns_saga_start','nd_management_command','nd_management_audit') THEN
+            CONTINUE;
+        END IF;
         EXECUTE format('CREATE TRIGGER ns_restored_compensation_seal BEFORE INSERT OR UPDATE OR DELETE OR TRUNCATE
             ON public.%I FOR EACH STATEMENT EXECUTE FUNCTION public.ns_reject_restored_compensation_write()', relation);
         EXECUTE format('ALTER TABLE public.%I ENABLE ALWAYS TRIGGER ns_restored_compensation_seal', relation);
