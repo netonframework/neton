@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import os
 import secrets
 import threading
 import time
@@ -9,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import patch
 
 from durable_dc03 import _hold_fixture_lock, database, expect, install_target_timeout_checks, request, start, stop
 from durable_outbox_copy import wait_for
@@ -342,7 +344,7 @@ def recover_suppressed_write(binary):
         print("DC-05 PASS: suppressed claim and ACK roll back, original key recovers once")
 
 
-def recover_saturated_outage(binary, *, skew=False):
+def recover_saturated_outage(binary, *, skew=False, outage_seconds=60):
     with ExitStack() as stack:
         sender_uri, sql = stack.enter_context(database("outbox"))
         receiver_uri, recv_sql = stack.enter_context(database("receiver"))
@@ -491,7 +493,7 @@ def recover_saturated_outage(binary, *, skew=False):
         if skew:
             # Keep the relay disconnected while both replacement workers continue polling.
             started = time.monotonic()
-            while time.monotonic() - started < 60:
+            while time.monotonic() - started < outage_seconds:
                 time.sleep(2)
                 current = int(sql("SELECT last_value FROM fixture_dispatch_polls;"))
                 assert current > polls, "dispatch stopped polling during the outage"
@@ -528,7 +530,7 @@ def recover_saturated_outage(binary, *, skew=False):
         if skew:
             expect(sql("""SELECT count(*) FROM fixture_retry_turn WHERE kind='CLAIM' AND attempt=3
                        AND observed > pg_catalog.clock_timestamp()+interval '55 minutes';"""), "25")
-            print("DC-11 SQL clock PASS: 60s disconnected polling, -1h to +1h sender skew, unchanged retry deadlines")
+            print(f"DC-11 SQL clock PASS: {outage_seconds}s disconnected polling, -1h to +1h sender skew, unchanged retry deadlines")
         expect([worker.poll() for worker, _ in restarted], [None, None])
         print("DC-11 Outbox PASS: saturated outage, persisted jitter and restart cutoff, two concurrent sends, one effect per message")
 
@@ -633,9 +635,16 @@ def recover_mixed_expiry(binary):
                 DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.delivery_state='QUARANTINED')
                 EXECUTE FUNCTION damage_quarantine();
         """)
-        damaged, _ = start(stack, binary, "outbox", sender_uri, auth, relay.server_port)
+        def single_attempt():
+            # A sequence witnesses the trigger, not rollback. Stop retries and await
+            # the worker failure so a later independent sweep cannot race the snapshot.
+            with patch.dict(os.environ, DC03_OUTBOX_STOP_ON_FAILURE="1"):
+                return start(stack, binary, "outbox", sender_uri, auth, relay.server_port, outbox_drain=True)
+
+        damaged, port = single_attempt()
         wait_for(lambda: sql("SELECT is_called FROM quarantine_witness;"), lambda value: value == "t",
                  "EVENT quarantine reached deferred payload change")
+        expect(request(port, "/outbox/await-relay", "", auth), (200, b"WORKER_FAILED"))
         expect(sql(snapshot), before)
         stop(damaged)
         expect(seen, [attempted])
@@ -660,9 +669,10 @@ def recover_mixed_expiry(binary):
                 CREATE :kind TRIGGER damage_swept_peer AFTER UPDATE OF delivery_state ON nd_outbox :timing
                     FOR EACH ROW WHEN (NEW.delivery_state='LEASED') EXECUTE FUNCTION damage_swept_peer();
             """, kind=kind, timing=timing)
-            damaged, _ = start(stack, binary, "outbox", sender_uri, auth, relay.server_port)
+            damaged, port = single_attempt()
             wait_for(lambda: sql("SELECT is_called FROM quarantine_witness;"), lambda value: value == "t",
                      "EVENT claim changed a swept peer")
+            expect(request(port, "/outbox/await-relay", "", auth), (200, b"WORKER_FAILED"))
             expect(sql(snapshot), before)
             stop(damaged)
             expect(seen, [attempted])
@@ -907,10 +917,12 @@ if __name__ == "__main__":
     focused.add_argument("--poison-expiry-only", action="store_true")
     focused.add_argument("--poison-claim-only", action="store_true")
     focused.add_argument("--clock-outage-only", action="store_true")
+    focused.add_argument("--extended-clock-outage", action="store_true",
+                         help="Run the SQL clock skew and saturated recovery case with a 180s outage")
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
-    if args.clock_outage_only:
-        recover_saturated_outage(binary, skew=True)
+    if args.clock_outage_only or args.extended_clock_outage:
+        recover_saturated_outage(binary, skew=True, outage_seconds=180 if args.extended_clock_outage else 60)
         raise SystemExit(0)
     if not args.mixed_expiry_only:
         if not args.poison_expiry_only:

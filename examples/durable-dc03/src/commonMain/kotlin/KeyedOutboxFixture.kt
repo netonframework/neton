@@ -239,6 +239,7 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
     })
         .map { OutboxFanOutTarget(it, "notifications") }
     val drainFixture = getEnv("DC03_OUTBOX_DRAIN") == "1"
+    val singleAttempt = getEnv("DC03_OUTBOX_STOP_ON_FAILURE") == "1"
     val eventStopAuth = getEnv("DC03_TRACE_EVENT_STOP_TOKEN")?.let { "Bearer $it" }
     val witness = if ((drainFixture || eventStopAuth != null) && peerUrl != null) OutboxRelayWitness(db) else null
     val resultPeers = listOf("ledger", "audit").mapNotNull { name ->
@@ -319,6 +320,8 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
                     leaseMillis = if (drainFixture) 120_000 else 10_000,
                     initialBackoffMillis = 750, maxBackoffMillis = 3_000,
                     onWorkerFailure = {
+                        // Freeze the first failed turn before recovery can claim another row.
+                        if (singleAttempt) coroutineContext[Job]!!.cancel()
                         witness?.firstTurn?.complete(false)
                         witness?.nextTurn?.complete("WORKER_FAILED")
                     }).run(onStoragePaused = {
