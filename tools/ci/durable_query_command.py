@@ -1585,6 +1585,41 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
             check_terminal(True)
             expect(original.poll(), None)
             stop(original)
+            # Collide only the second plan's message key. Its wire and submission
+            # digest must still validate independently of the untouched first plan.
+            second_wire = src("SELECT query_wire FROM nd_result_target WHERE message_id='restored-unsent';")
+
+            def plan_values(message_id):
+                wire = second_wire.replace('"messageId":"restored-unsent"', f'"messageId":"{message_id}"')
+                expect(json.loads(wire)["identity"]["messageId"], message_id)
+                member = ["ledger", message_id, digest, deadline, wire]
+                canonical = json.dumps(["neton-query-intent-v1", "restored-unsent", retention, member],
+                                       separators=(",", ":"))
+                return dict(message=message_id, wire=wire,
+                            plan_digest="v1:sha256:" + hashlib.sha256(canonical.encode()).hexdigest())
+
+            unique = plan_values("restored-unsent")
+            duplicate = plan_values("command-dispatch")
+            second_digest = "SELECT request_digest FROM nd_submission WHERE submission_key='restored-unsent';"
+            expect(src(second_digest), unique["plan_digest"])
+            change_message = """
+                UPDATE public.nd_result_target SET message_id=:'message', query_wire=:'wire'
+                WHERE target_id='ledger' AND operation_id IN
+                    (SELECT operation_id FROM public.nd_submission WHERE submission_key='restored-unsent');
+                UPDATE public.nd_submission SET request_digest=:'plan_digest' WHERE submission_key='restored-unsent';
+            """
+            src("BEGIN;" + change_message + "COMMIT;", **duplicate)
+            try:
+                expect(src("""
+                    SELECT count(DISTINCT p.operation_id) FROM nd_result_plan p JOIN nd_result_target t USING(operation_id)
+                    WHERE t.target_id='ledger' AND t.message_id='command-dispatch'
+                    GROUP BY p.namespace,p.tenant,p.caller_scope;
+                """), "2")
+                check_terminal(False)
+            finally:
+                src("BEGIN;" + change_message + "COMMIT;", **unique)
+            expect(src(second_digest), unique["plan_digest"])
+            check_terminal(True)
             expect(src(snapshot_sql), pinned)
             expect((len(wires), len(lookups)), counts)
             expect([json.loads(wire)["identity"]["messageId"] for wire in wires],
@@ -1614,6 +1649,7 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
                             "-v", "restored_resource=outbox-fixture", "--single-transaction",
                             "-d", restored_uri, "-f", PREPARE, "-f", script]
             for damage in (
+                "UPDATE public.nd_submission SET details_compacted=true WHERE submission_key='restored-unsent';",
                 """DELETE FROM public.nd_result_target WHERE operation_id IN
                        (SELECT operation_id FROM public.nd_submission WHERE submission_key='restored-unsent');
                    DELETE FROM public.nd_result_plan WHERE operation_id IN
@@ -1631,6 +1667,11 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
                 assert rejected.returncode and "Inconsistent restored Outbox sender" in rejected.stderr, (
                     damage, rejected.stderr)
                 expect(restored_sql(prior_state), before_restore)
+            variables = [arg for key, value in duplicate.items() for arg in ("-v", f"{key}={value}")]
+            rejected = subprocess.run(restore_args + variables + ["-f", "-", "-f", QUARANTINE],
+                                      input=change_message, capture_output=True, text=True)
+            assert rejected.returncode and "Duplicate restored Outbox sender message" in rejected.stderr, rejected.stderr
+            expect(restored_sql(prior_state), before_restore)
             subprocess.run(restore_args + ["-f", QUARANTINE], check=True)
             expect(restored_sql(snapshot_sql), snapshot)
             expect(restored_sql("SELECT generation,writable FROM nd_outbox_writer;"), "2|f")

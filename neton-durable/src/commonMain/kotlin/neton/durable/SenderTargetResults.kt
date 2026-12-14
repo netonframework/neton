@@ -298,7 +298,7 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
             SELECT encode(sha256(convert_to(jsonb_build_array(s,p,t,r)::text,'UTF8')),'hex') AS fingerprint,
                 $immutable AS unchanged
             $PLAN_FROM LEFT JOIN nd_remote_result r USING (operation_id,target_id)
-            WHERE s.operation_id=$OP ORDER BY t.target_id COLLATE "C" LIMIT 17
+            WHERE s.operation_id=$OP AND $UNIQUE_SENDER_MESSAGE ORDER BY t.target_id COLLATE "C" LIMIT 17
         """.trimIndent(), mapOf("id" to id)).map { it.string("fingerprint") to it.stringOrNull("unchanged") }
         val expected = snapshot()
         if (expected.size !in 1..16) throw OutboxAdmissionRejected()
@@ -331,7 +331,7 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
                 LEFT JOIN nd_remote_result r USING(operation_id,target_id)
                 WHERE $QUERY_EXCLUSIVE AND p.operation_id=$OP AND p.namespace=:ns AND p.tenant=:tenant AND p.caller_scope=:caller
                   AND s.submission_key=:key AND s.request_digest=$DIGEST AND s.retention_until=:retain
-                  AND NOT s.details_compacted AND p.invocation_id=:inv
+                  AND NOT s.details_compacted AND p.invocation_id=:inv AND $UNIQUE_SENDER_MESSAGE
                 LIMIT 17
             """.trimIndent(), binding)
             if (saved.size != fixed.size) throw OutboxAdmissionRejected()
@@ -776,12 +776,23 @@ private fun senderPlanInput(profile: String, invocation: String, retention: Long
                 JsonPrimitive(deadline)) + listOfNotNull(wires[id.target]?.let(::JsonPrimitive)))
         }).toString()
 
+// Receiver deduplication excludes the invocation, even after ownership transfer.
+private const val UNIQUE_SENDER_MESSAGE = """
+    NOT EXISTS (
+        SELECT FROM nd_result_plan other_plan JOIN nd_result_target other_target USING(operation_id)
+        WHERE other_plan.namespace=p.namespace AND other_plan.tenant=p.tenant
+          AND other_plan.caller_scope=p.caller_scope AND other_plan.operation_id<>p.operation_id
+          AND other_target.target_id=t.target_id AND other_target.message_id=t.message_id
+    )
+"""
+
 internal const val PLAN_FIELDS = """
     p.operation_id::text AS plan_id,p.namespace,p.tenant,p.caller_scope,p.invocation_id,
     s.retention_until,s.request_digest AS plan_digest,t.target_id,t.message_id,t.request_digest,t.accept_until,
     to_jsonb(t)->>'query_wire' AS stored_wire,
     to_jsonb(p)->>'callback_local_effect' IS NOT NULL AS local_callback,
-    ((to_jsonb(t)->>'terminal_conflict_digest' IS NULL OR r.receipt_id IS NOT NULL)
+    ($UNIQUE_SENDER_MESSAGE AND NOT s.details_compacted
+      AND (to_jsonb(t)->>'terminal_conflict_digest' IS NULL OR r.receipt_id IS NOT NULL)
       AND (r.receipt_id IS NULL OR to_jsonb(t)->'query_dispatch'->>'receiptId' IS NULL
         OR to_jsonb(t)->'query_dispatch'->>'receiptId'=r.receipt_id::text)) AS evidence_intact
 """

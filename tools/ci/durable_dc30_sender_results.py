@@ -154,6 +154,36 @@ def run(binary):
             envelopes[name] = dict(identity=identity, amount=amount, expiresAt=expiry)
         register = dict(key="original", retentionUntil=expiry + 600,
                         targets=[dict(identity=e["identity"], acceptUntil=expiry) for e in envelopes.values()])
+
+        def register_other(message):
+            identity = dict(envelopes["ledger"]["identity"], invocationId="other-invocation", messageId=message)
+            other = dict(register, key="other-plan", targets=[dict(identity=identity, acceptUntil=expiry)])
+            code, body = result(origin, "register", other)
+            expect(code, 200)
+            return body.decode()
+
+        def remove_other(op):
+            src("""
+                BEGIN;
+                DELETE FROM nd_result_target WHERE operation_id=:'id';
+                DELETE FROM nd_result_plan WHERE operation_id=:'id';
+                DELETE FROM nd_submission WHERE operation_id=:'id' AND submission_key='other-plan';
+                COMMIT;
+            """, id=op)
+
+        def pending_record(op):
+            return json.loads(src("""
+                SELECT jsonb_build_object('submission',to_jsonb(s),'result_plan',jsonb_strip_nulls(to_jsonb(p)),
+                    'targets',(SELECT jsonb_agg(jsonb_build_object(
+                        'target',jsonb_strip_nulls(to_jsonb(t)),'terminal',NULL) ORDER BY t.target_id)
+                        FROM nd_result_target t WHERE t.operation_id=p.operation_id))
+                FROM nd_submission s JOIN nd_result_plan p USING(operation_id) WHERE p.operation_id=:'id';
+            """, id=op))
+
+        # Register separately so both plans have genuine digests for the same ledger message.
+        other_id = register_other("externally-dispatched")
+        other_record = pending_record(other_id)
+        remove_other(other_id)
         expect(request(origin, "/outbox/results/register", json.dumps(register))[0], 401)
         status, raw = result(origin, "register", register)
         expect(status, 200)
@@ -198,8 +228,25 @@ def run(binary):
         expect(src("SELECT count(*) FROM nd_outbox;"), "0")
         expect([item.get("terminal") for item in view(origin)["targets"]], [None, None])
 
-        # A surviving key with neither representation is not a missing operation.
         original_view = view(origin)
+        original_record = pending_record(operation)
+        other_id = register_other("other-message")
+        expect(view(origin), original_view)
+        expect(call(origin, "/outbox/find", dict(key="original")), (200, raw))
+        change_message = """
+            UPDATE nd_result_target SET message_id=:'message' WHERE operation_id=:'id' AND target_id='ledger'
+            RETURNING target_id;
+        """
+        expect(src(change_message, id=other_id, message="externally-dispatched"), "ledger")
+        expect(pending_record(operation), original_record)
+        view(origin, "Unknown")
+        expect(call(origin, "/outbox/find", dict(key="original")), (200, b"UNKNOWN"))
+        expect(src(change_message, id=other_id, message="other-message"), "ledger")
+        expect(view(origin), original_view)
+        expect(call(origin, "/outbox/find", dict(key="original")), (200, raw))
+        remove_other(other_id)
+
+        # A surviving key with neither representation is not a missing operation.
         submission = "SELECT to_jsonb(s) FROM nd_submission s WHERE operation_id=:'id';"
         original_key = src(submission, id=operation)
         expect(json.loads(original_key)["submission_key"], "original")
@@ -501,9 +548,9 @@ def run(binary):
         intent_cursor = "s:" + intent_id.decode()
         expect({second["last"], third["last"]}, {"s:" + operation, intent_cursor})
 
-        def copy(port, index, page):
+        def copy(port, index, page, size=1):
             return call(port, "/migration/cutover/copy-outbox", dict(plan=plan, token=controller, id=f"page-{index}",
-                        expectedVersion=index, cursor=index, nextCursor=index + 1, page=page))
+                        expectedVersion=index, cursor=index, nextCursor=index + size, page=page))
 
         def reject_plan_page(port, index, page, records):
             # Recompute the transport digest so rejection must come from the plan itself.
@@ -520,10 +567,11 @@ def run(binary):
                 FROM nd_migration_control;
             """
             checkpoint = dst(state)
-            expect(copy(port, index, damaged), (409, b"CONFLICT"))
+            expect(copy(port, index, damaged, len(records)), (409, b"CONFLICT"))
             expect(dst(state), checkpoint)
-            expect(dst("SELECT count(*) FROM nd_submission WHERE operation_id=:'id';",
-                       id=records[0]["submission"]["operation_id"]), "0")
+            for record in records:
+                expect(dst("SELECT count(*) FROM nd_submission WHERE operation_id=:'id';",
+                           id=record["submission"]["operation_id"]), "0")
             expect(dst("SELECT count(*) FROM nd_migration_batch WHERE batch_id=:'id';", id=f"page-{index}"), "0")
 
         _, reserve = migration(target, bindings[1])
@@ -539,6 +587,10 @@ def run(binary):
         expect(control(dest_control, "verify", 1), (200, b"VERIFIED"))
         expect(control(dest_control, "activate-outbox", 1), (409, b"CONFLICT"))
         expect(dst("SELECT writable FROM nd_outbox_writer;"), "f")
+        # Before either plan page, retry the same checkpoint with two individually valid plans.
+        collision = sorted([original_record, other_record], key=lambda row: row["result_plan"]["operation_id"])
+        last = "s:" + collision[-1]["result_plan"]["operation_id"]
+        reject_plan_page(dest_control, 1, dict(second, last=last), collision)
         for index, page in enumerate((second, third), start=1):
             if page["last"] == "s:" + operation:
                 before_fail = dst("SELECT cursor_pos,manifest_version FROM nd_migration_control;")

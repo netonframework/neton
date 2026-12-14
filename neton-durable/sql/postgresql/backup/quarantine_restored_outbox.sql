@@ -404,8 +404,16 @@ BEGIN
         LEFT JOIN public.nd_outbox o USING(namespace,tenant,caller_scope,operation_id)
         LEFT JOIN public.nd_result_plan p USING(namespace,tenant,caller_scope,operation_id)
         WHERE (o.operation_id IS NULL) = (p.operation_id IS NULL)
+           OR (p.operation_id IS NOT NULL AND s.details_compacted)
     ) THEN
         RAISE EXCEPTION 'Inconsistent restored Outbox sender ownership';
+    END IF;
+    IF EXISTS (
+        SELECT FROM public.nd_result_plan p JOIN public.nd_result_target t USING(operation_id)
+        GROUP BY p.namespace,p.tenant,p.caller_scope,t.target_id,t.message_id
+        HAVING count(*)>1
+    ) THEN
+        RAISE EXCEPTION 'Duplicate restored Outbox sender message';
     END IF;
 
     -- Mirror validSenderPlan and senderPlanInput. QUERY includes the exact wire in the
