@@ -23,8 +23,8 @@ data class RecoveryQueueDenial(val lane: RecoveryQueueLane, val reason: Recovery
 /** PostgreSQL has aborted the transaction. Roll it back before retrying admission. */
 class RecoveryQueueGateBusy(cause: Throwable) : IllegalStateException("Recovery queue gate is busy", cause)
 
-/** An admitted queue changed limits inside the transaction. No reservation committed. */
-class RecoveryQueueProfileMismatch : IllegalStateException("Recovery queue profile changed before commit")
+/** The pinned limits or final queue occupancy no longer match the admitted profile. */
+class RecoveryQueueProfileMismatch : IllegalStateException("Recovery queue profile mismatch before commit")
 
 /**
  * Pending durable rows, not bytes or available disk space. Each recovery lane can
@@ -57,6 +57,10 @@ class RecoveryQueueProfile(
             RecoveryQueuePause.NORMAL_LIMIT else RecoveryQueuePause.LANE_RESERVATION
     }
 
+    internal fun preservesReserves(usage: RecoveryQueueUsage): Boolean =
+        usage.normal.toLong() + maxOf(usage.compensation, compensationReserve) +
+            maxOf(usage.result, resultReserve) <= physical
+
     internal fun checkBatch(lanes: List<RecoveryQueueLane>, usage: RecoveryQueueUsage): RecoveryQueueDenial? {
         val counts = intArrayOf(usage.normal, usage.compensation, usage.result)
         for (lane in lanes) {
@@ -87,7 +91,8 @@ class PostgresRecoveryQueueGate(private val scope: String, private val physical:
 
     /**
      * Checks the whole batch under the transaction gate. [pending] counts pending rows in the
-     * same queue/transaction, scanning at most the supplied physical limit. Null authorizes this
+     * same queue/transaction, scanning up to the supplied limit (one extra row at commit).
+     * It must be repeatable and read only. Null authorizes this
      * batch to be written once, in [tx] before it commits; it does not create a durable reservation.
      * A gate-lock error aborts the owner transaction and must propagate out of it.
      */
@@ -101,7 +106,9 @@ class PostgresRecoveryQueueGate(private val scope: String, private val physical:
      * Count and insert a nonempty pending batch under the same bounded lock wait.
      * [write] runs once on admission, never on denial. Use only local queue SQL and
      * propagate failures out of the owner transaction; the gate lasts until commit.
+     * The repeatable [pending] query runs again after deferred writes, before commit.
      */
+    @OptIn(DbTransactionBridgeApi::class)
     suspend fun admitAndWrite(tx: DbContext, lanes: List<RecoveryQueueLane>,
         pending: suspend DbContext.(limit: Int) -> RecoveryQueueUsage,
         write: suspend DbContext.() -> Unit): RecoveryQueueDenial? {
@@ -110,7 +117,25 @@ class PostgresRecoveryQueueGate(private val scope: String, private val physical:
             if (!bindProfile()) RecoveryQueueDenial(first, RecoveryQueuePause.PROFILE_MISMATCH)
             else {
                 val denial = profile.checkBatch(lanes, pending(physical))
-                if (denial == null) write()
+                if (denial == null) {
+                    try {
+                        write()
+                        verifyTransactionBeforeCommit {
+                            withBoundedLockWait(tx) {
+                                flushSagaWrites()
+                                // A saturated count at the physical limit cannot distinguish overflow.
+                                val bound = if (physical == Int.MAX_VALUE) physical else physical + 1
+                                val final = pending(bound)
+                                if (!profile.preservesReserves(final) ||
+                                    final.normal.toLong() + final.compensation + final.result >= bound)
+                                    throw RecoveryQueueProfileMismatch()
+                            }
+                        }
+                    } catch (failure: Throwable) {
+                        markTransactionRollbackOnly(failure)
+                        throw failure
+                    }
+                }
                 denial
             }
         }

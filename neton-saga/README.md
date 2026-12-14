@@ -392,7 +392,13 @@ same stable scope and limits on every replica that writes to a queue. The first
 committed use pins the profile; it can also be provisioned before traffic.
 Conflicting configuration is refused rather than weakening a recovery reserve.
 
-Call `PostgresRecoveryQueueGate.enter` before counting or inserting pending rows
+Prefer `PostgresRecoveryQueueGate.admitAndWrite` for queue inserts. Supply a
+read-only count of pending rows by lane, bounded by the given limit. It runs
+again before commit, scanning up to one extra row to detect overflow. Deferred
+writes that consume protected slots roll back the transaction. At an
+`Int.MAX_VALUE` physical limit a saturated count cannot prove absence of
+overflow, so it is rejected. Lower-level callers that own the equivalent
+final inventory check must call `PostgresRecoveryQueueGate.enter` before counting or inserting pending rows
 in the same READ COMMITTED transaction. `RecoveryQueueProfile` implements lane
 admission; the application still owns its queue table and takes no external I/O
 under the admission gate. The PostgreSQL gate waits for at most two seconds

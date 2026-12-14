@@ -151,6 +151,39 @@ def run(binary):
         expect(call("start-status", keys[0])[0], 404)
         expect(pending(), "0")
         coordinator("DROP TRIGGER redirect_reserve ON saga_queue;")
+        # Keep the profile intact but consume protected capacity after the admitted start writes.
+        coordinator("""
+            CREATE SEQUENCE fixture_queue_overflow_seen;
+            CREATE FUNCTION overflow_pending_queue() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                INSERT INTO saga_queue(message_id,wire) VALUES ('fixture-overflow:reserve:command',NEW.wire);
+                IF TG_ARGV[0]='4' THEN
+                    INSERT INTO saga_queue(message_id,wire) VALUES
+                        ('fixture-overflow:release:command',NEW.wire),
+                        ('fixture-overflow:reserve:result',NEW.wire);
+                END IF;
+                IF (SELECT count(*) FROM saga_queue WHERE receipt IS NULL) <> TG_ARGV[0]::integer THEN
+                    RAISE EXCEPTION 'unexpected pending count during deferred queue overflow';
+                END IF;
+                PERFORM nextval('fixture_queue_overflow_seen');
+                RETURN NULL;
+            END $$;
+        """)
+        for attempt, total in enumerate((2, 4), 1):
+            coordinator("""
+                CREATE CONSTRAINT TRIGGER overflow_pending_queue AFTER INSERT ON saga_queue
+                    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+                    WHEN (NEW.message_id LIKE '%:reserve:command' AND NEW.message_id NOT LIKE 'fixture-overflow:%')
+                    EXECUTE FUNCTION overflow_pending_queue(:'total');
+            """, total=total)
+            expect(call("start", f"{keys[0]}|1|{expiry}", instance=other_port),
+                   (503, b"RECOVERY_QUEUE_PAUSED:PROFILE_MISMATCH"))
+            expect(coordinator("SELECT last_value,is_called FROM fixture_queue_overflow_seen;"), f"{attempt}|t")
+            expect(call("start-status", keys[0])[0], 404)
+            expect(pending(), "0")
+            expect(coordinator("SELECT count(*) FROM saga_queue WHERE message_id LIKE 'fixture-overflow:%';"), "0")
+            coordinator("DROP TRIGGER overflow_pending_queue ON saga_queue;")
+        coordinator("DROP FUNCTION overflow_pending_queue(); DROP SEQUENCE fixture_queue_overflow_seen;")
         with ThreadPoolExecutor(max_workers=2) as executor:
             with hold_table(coordinator, "saga_queue") as blocked:
                 requests = [executor.submit(call, "start", f"{key}|1|{expiry}", instance=target)

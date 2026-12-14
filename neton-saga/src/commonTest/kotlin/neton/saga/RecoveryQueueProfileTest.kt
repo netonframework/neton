@@ -4,8 +4,22 @@ import kotlinx.coroutines.runBlocking
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
 
 class RecoveryQueueProfileTest {
+    @Test
+    fun finalInventoryProtectsBothReservesAndAllowsBorrowingSpareCapacity() {
+        val profile = RecoveryQueueProfile(6, 2, 1)
+        assertTrue(profile.preservesReserves(RecoveryQueueUsage(3, 0, 0)))
+        assertTrue(profile.preservesReserves(RecoveryQueueUsage(1, 4, 1)))
+        assertTrue(profile.preservesReserves(RecoveryQueueUsage(1, 2, 3)))
+        assertFalse(profile.preservesReserves(RecoveryQueueUsage(4, 0, 0)))
+        assertFalse(profile.preservesReserves(RecoveryQueueUsage(1, 5, 0)))
+        assertFalse(profile.preservesReserves(RecoveryQueueUsage(1, 1, 4)))
+        assertFalse(profile.preservesReserves(RecoveryQueueUsage(Int.MAX_VALUE, 1, 1)))
+    }
+
     @Test
     fun bothRecoveryLanesKeepSlotsWhenNormalAdmissionStops() {
         val profile = RecoveryQueueProfile(4, 1, 1)
