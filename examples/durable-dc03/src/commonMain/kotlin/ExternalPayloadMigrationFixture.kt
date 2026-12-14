@@ -5,6 +5,7 @@ import neton.durable.ExternalPayloadMigration
 import neton.durable.ExternalPayloadAuthorityRead
 import neton.durable.MigrationAuthority
 import neton.durable.MigrationBatch
+import neton.durable.MigrationBatchConflict
 import neton.durable.MigrationBatches
 import neton.durable.MigrationCutoverPlan
 import neton.durable.MigrationExternalProfile
@@ -17,7 +18,9 @@ import neton.durable.MigrationRetirementReceipt
 import neton.durable.MultiResourceMigration
 import neton.durable.PayloadCatalog
 import neton.durable.PayloadMigrationCutover
+import neton.durable.PayloadReferencePaused
 import neton.durable.PayloadUpload
+import neton.durable.detachOwned
 import neton.durable.transaction
 import neton.http.client.HttpClient
 import neton.http.client.HttpClientMethod
@@ -264,6 +267,32 @@ internal class ExternalPayloadMigrationFixture(private val db: DbContext, privat
                 bytes.decodeToString()
             } ?: throw MigrationPayloadCopyRejectedForFixture()
             "attach" -> if (db.transaction(target) { target.attach(key, owner) }) "ATTACHED" else throw MigrationPayloadCopyRejectedForFixture()
+            "route-detach", "route-corrupt" -> try {
+                val address = fields[2].split(':')
+                require(address.size == 3)
+                val (batchId, slot, manifestDigest) = address
+                val route = reader(member.copy(manifestDigest = manifestDigest))
+                db.detachOwned(route, batchId, slot, owner) { objectKey ->
+                    val params = mapOf("owner" to owner, "key" to objectKey)
+                    val binding = "owner=:owner AND object_key=CAST(:key AS uuid)"
+                    if (fetchAll("SELECT owner FROM fixture_installed_payload_owner WHERE $binding FOR UPDATE", params).isEmpty() ||
+                        execute("DELETE FROM fixture_installed_payload_owner WHERE $binding", params) != 1L)
+                        throw MigrationPayloadCopyRejectedForFixture()
+                    if (fields[1] == "route-corrupt") {
+                        check(execute("""
+                            UPDATE nd_migration_control SET verified_digest=CASE
+                                WHEN verified_digest=repeat('0',64) THEN repeat('1',64) ELSE repeat('0',64) END
+                            WHERE resource_id=:resource AND migration_id=:migration AND phase='ACTIVATED'
+                        """.trimIndent(), mapOf("resource" to member.plan.targetResource,
+                            "migration" to member.plan.migration)) == 1L)
+                    }
+                    "DETACHED"
+                }
+            } catch (_: MigrationBatchConflict) {
+                throw MigrationPayloadCopyRejectedForFixture()
+            } catch (_: PayloadReferencePaused) {
+                throw MigrationPayloadCopyRejectedForFixture()
+            }
             "detach" -> db.transaction(target) {
                 val params = mapOf("owner" to owner, "key" to key)
                 if (fetchAll("""

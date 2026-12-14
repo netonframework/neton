@@ -24,9 +24,11 @@ suspend fun <R> DbContext.transaction(broker: ExternalMultipartPayloads, block: 
 
 @OptIn(DbTransactionBridgeApi::class)
 internal class PayloadReferenceTransaction(private val db: DbContext, private val admit: suspend (DbContext) -> Boolean) {
-    suspend fun <R> transaction(context: DbContext, block: suspend DbContext.() -> R): R {
+    suspend fun <R> transaction(context: DbContext, block: suspend DbContext.() -> R,
+        verifyExit: (suspend DbContext.() -> Unit)? = null): R {
         check(context === db) { "Payload references require their exact bound DbContext" }
         if (db.transactionIdentity() != null) {
+            check(verifyExit == null) { "A routed payload operation requires its own transaction" }
             requireEnlisted()
             return db.joinedMutation(block)
         }
@@ -48,11 +50,12 @@ internal class PayloadReferenceTransaction(private val db: DbContext, private va
                     currentCoroutineContext().ensureActive()
                     // A caught JOIN failure must win before any deferred reference writes run.
                     db.requireDurableOwnerExit()
-                    if (proof.checks.isNotEmpty()) {
+                    if (proof.checks.isNotEmpty() || verifyExit != null) {
                         db.flushDurableWrites()
                         proof.checks.values.forEach { it() }
                         // Shared admission excludes other drainers, not deferred effects in this transaction.
                         if (!admit(db)) throw PayloadReferencePaused()
+                        verifyExit?.invoke(db)
                     }
                     currentCoroutineContext().ensureActive()
                     result

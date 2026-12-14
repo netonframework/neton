@@ -537,8 +537,12 @@ def run_owned(binary):
             route = f"plain:{slot}:-:{manifest}" if owner_name is None else f"owned:{slot}:{owner_name}:{manifest}"
             return call(endpoint("lookup"), f"{original_batch}|{route}|{uuid.uuid4()}")
 
-        def probe(operation, owner_name):
-            return call("external-payload/prepare", f"owned-target|{operation}|{target_key}|{owner_name}")
+        def probe(operation, owner_name, key=target_key):
+            return call("external-payload/prepare", f"owned-target|{operation}|{key}|{owner_name}")
+
+        def routed_detach(original_batch=batch, slot="body", digest=manifest, owner_name="owner-a", *, corrupt=False):
+            operation = "route-corrupt" if corrupt else "route-detach"
+            return probe(operation, owner_name, f"{original_batch}:{slot}:{digest}")
 
         def target_state():
             return target_sql("""
@@ -766,18 +770,99 @@ def run_owned(binary):
                 expect(target_state(), "LIVE|SETTLED|f|owner-a|owner-a")
             expect(stale.result(timeout=8), (503, b"UNKNOWN"))
             expect(target_sql("SELECT count(*) FROM nd_payload_reader;"), "0")
+            # The sequence survives rollback. Only a committed detach may leave a business effect.
+            target_sql("""
+                CREATE TABLE fixture_routed_delete(seq bigserial PRIMARY KEY, owner text, object_key uuid);
+                CREATE FUNCTION witness_routed_delete() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    INSERT INTO fixture_routed_delete(owner,object_key) VALUES (OLD.owner,OLD.object_key);
+                    RETURN NULL;
+                END $$;
+                CREATE TRIGGER witness_routed_delete AFTER DELETE ON fixture_installed_payload_owner
+                    FOR EACH ROW EXECUTE FUNCTION witness_routed_delete();
+            """)
+            owner_proof = """
+                SELECT (SELECT to_jsonb(o) FROM fixture_installed_payload_owner o),
+                       (SELECT to_jsonb(r) FROM nd_payload_ref r),
+                       (SELECT to_jsonb(p) FROM nd_migration_batch_payload p),
+                       (SELECT to_jsonb(b) FROM nd_migration_batch b),
+                       (SELECT to_jsonb(c) FROM nd_migration_control c),
+                       (SELECT to_jsonb(a) FROM nd_migration_activation a);
+            """
+            before_detach = target_sql(owner_proof)
+            attempts = "SELECT last_value,is_called FROM fixture_routed_delete_seq_seq;"
+            wrong_digest = ("0" if manifest[0] != "0" else "1") + manifest[1:]
+            for invalid in (dict(original_batch="absent"), dict(slot="absent"),
+                            dict(owner_name="owner-b"), dict(digest=wrong_digest)):
+                expect(routed_detach(**invalid), (409, b"REFUSED"))
+                expect(target_sql(owner_proof), before_detach)
+            expect(target_sql(attempts), "1|f")
+            source_sql("ALTER TABLE nd_migration_retirement RENAME TO fixture_unavailable_retirement;")
+            try:
+                expect(routed_detach(), (409, b"REFUSED"))
+                expect(target_sql(attempts), "1|f")
+                expect(target_sql(owner_proof), before_detach)
+            finally:
+                source_sql("ALTER TABLE fixture_unavailable_retirement RENAME TO nd_migration_retirement;")
+            expect(routed_detach(corrupt=True), (409, b"REFUSED"))
+            expect(target_sql(attempts), "1|t")
+            target_sql("""
+                CREATE SEQUENCE fixture_deferred_detach;
+                CREATE FUNCTION invalidate_detach() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    PERFORM nextval('fixture_deferred_detach');
+                    UPDATE nd_migration_control SET verified_digest=repeat('a',64)
+                        WHERE phase='ACTIVATED';
+                    RETURN NULL;
+                END $$;
+                CREATE CONSTRAINT TRIGGER invalidate_detach AFTER DELETE ON nd_payload_ref
+                    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION invalidate_detach();
+            """)
+            expect(routed_detach(), (409, b"REFUSED"))
+            expect(target_sql("SELECT last_value,is_called FROM fixture_deferred_detach;"), "1|t")
+            expect(target_sql(attempts), "2|t")
+            target_sql("DROP TRIGGER invalidate_detach ON nd_payload_ref;")
+            target_sql("""
+                CREATE TABLE fixture_cleanup_slots AS
+                WITH pending AS (
+                    INSERT INTO nd_payload(tenant,upload_until,retain_until,state,digest)
+                    SELECT 'migration-target',now(),now()+interval '1 hour','LIVE',repeat('a',64)
+                    FROM generate_series(1,100) RETURNING object_key
+                ) SELECT object_key FROM pending;
+            """)
+            pending = """SELECT count(*) FROM nd_payload p WHERE tenant='migration-target' AND NOT cleanup_final
+                         AND NOT EXISTS (SELECT FROM nd_payload_ref r WHERE r.tenant=p.tenant AND r.object_key=p.object_key);"""
+            expect(target_sql(pending), "100")
+            expect(routed_detach(), (409, b"REFUSED"))
+            expect(target_sql(attempts), "3|t")
+            expect(target_sql(pending), "100")
+            target_sql("""DELETE FROM nd_payload WHERE tenant='migration-target' AND object_key IN
+                          (SELECT object_key FROM fixture_cleanup_slots LIMIT 1);""")
+            expect(target_sql(pending), "99")
+            expect(target_sql("SELECT count(*) FROM fixture_routed_delete;"), "0")
+            expect(target_sql(owner_proof), before_detach)
+            expect(target_state(), "LIVE|SETTLED|f|owner-a|owner-a")
+            expect(target_sql("SELECT owner,object_key FROM fixture_installed_payload_owner;"), f"owner-a|{target_key}")
             expect(lookup("owner-a"), (200, value.encode()))
             expect(target_sql("SELECT count(*) FROM fixture_verified_get;"), "4")
             with _hold_fixture_lock(target_sql, "SELECT pg_backend_pid() FROM payload_renew_gate FOR UPDATE;",
                                     "owned payload verified GET") as reached:
                 in_flight = reader.submit(lookup, "owner-a")
                 reached(1)
-                expect(probe("detach", "owner-a"), (200, b"DETACHED"))
+                expect(routed_detach(), (200, b"DETACHED"))
                 expect(call("external-payload/collect-key", target_key), (409, b"REFUSED"))
                 expect(target_exists(target_key), True)
             expect(in_flight.result(timeout=8), (503, b"UNKNOWN"))
         expect(target_sql("SELECT count(*) FROM fixture_verified_get;"), "5")
         expect(target_sql("SELECT count(*) FROM nd_payload_reader;"), "0")
+        expect(routed_detach(), (409, b"REFUSED"))
+        expect(target_sql(attempts), "4|t")
+        expect(target_sql(pending), "100")
+        target_sql("""DELETE FROM nd_payload WHERE tenant='migration-target' AND object_key IN
+                      (SELECT object_key FROM fixture_cleanup_slots);""")
+        expect(target_sql(pending), "1")
+        print("DC-38/DC-51/DC-54 routed detach PASS: original owner, retirement, deferred rollback and final cleanup slot")
+        expect(target_sql("SELECT owner,object_key FROM fixture_routed_delete;"), f"owner-a|{target_key}")
         expect(probe("detach", "owner-a"), (409, b"REFUSED"))
         expect(lookup("owner-a"), (503, b"UNKNOWN"))
         expect(target_sql("SELECT count(*) FROM fixture_installed_payload_owner;"), "0")

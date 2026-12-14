@@ -466,6 +466,9 @@ class PayloadCatalog private constructor(
     internal suspend fun <R> referenceTransaction(context: DbContext, block: suspend DbContext.() -> R): R =
         references.transaction(context, block)
 
+    internal suspend fun <R> routedReferenceTransaction(context: DbContext, verifyExit: suspend DbContext.() -> Unit,
+        block: suspend DbContext.() -> R): R = references.transaction(context, block, verifyExit)
+
     internal fun multipartReferenceBridge() = PayloadReferenceTransaction(db, ::requireReferenceIsolation)
 
     private suspend fun requireReferenceIsolation(tx: DbContext): Boolean {
