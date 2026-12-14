@@ -232,7 +232,7 @@ internal class ExternalPayloadMigrationFixture(private val db: DbContext, privat
             "joint-group-generic" -> batches.activateGrouped(authority, actual, groupBarrier()) {
                 error("Generic grouped activation bypassed the closed payload profile")
             }.receiptId
-            "joint-activate", "joint-activate-rollback", "joint-group-activate" -> {
+            "joint-activate", "joint-activate-rollback", "joint-activate-child", "joint-group-activate" -> {
                 val install: suspend DbContext.(List<MigrationOwnedPayload>) -> Unit = { copies ->
                     check(copies.size.toLong() == actual.manifestVersion)
                     for ((binding, owner) in copies) {
@@ -241,6 +241,7 @@ internal class ExternalPayloadMigrationFixture(private val db: DbContext, privat
                         """.trimIndent(), mapOf("owner" to owner, "key" to binding.objectKey)) == 1L)
                     }
                     fetchAll("SELECT nextval('fixture_owned_install_attempt') AS witness")
+                    if (operation == "joint-activate-child") leavePendingBridgeChild()
                     if (operation == "joint-activate-rollback") throw MigrationPayloadCopyRejectedForFixture()
                 }
                 if (operation == "joint-group-activate")

@@ -59,12 +59,29 @@ internal fun durableControlFixture(args: Array<String>, port: Int, auth: String,
                     return@post ctx.response.text("unauthorized")
                 }
                 val rejected = IllegalStateException("joined operation failed")
+                val childAt = db.fetchAll("SELECT child_at FROM fixture_decision").single().string("child_at")
+                var checks = 0
+                var leftChild = false
+                suspend fun authorize(): Boolean {
+                    val granted = allowed()
+                    // Skip preflight; the next check runs after reserving the command key.
+                    if (granted && childAt == "authorize" && ++checks == 2) {
+                        leftChild = true
+                        leavePendingBridgeChild()
+                    }
+                    return granted
+                }
                 try {
-                    val result = commands.execute("operator", ctx.request.text(), "b".repeat(64), ::allowed) {
+                    val result = commands.execute("operator", ctx.request.text(), "b".repeat(64), ::authorize) {
                         val row = fetchAll("UPDATE fixture_decision SET effects=effects+1 RETURNING abort_join").single()
                         if (row.boolean("abort_join")) {
                             markTransactionRollbackOnly(rejected)
                             fetchAll("SELECT nextval('fixture_failed_join')")
+                        }
+                        if (childAt == "decide") {
+                            fetchAll("SELECT nextval('fixture_child_decision')")
+                            leftChild = true
+                            leavePendingBridgeChild()
                         }
                         CommandDecision.APPLIED
                     }
@@ -73,9 +90,13 @@ internal fun durableControlFixture(args: Array<String>, port: Int, auth: String,
                     ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
                     ctx.response.text("UNKNOWN")
                 } catch (failure: IllegalStateException) {
-                    if (failure !== rejected) throw failure
+                    val reason = when {
+                        failure === rejected -> "ROLLBACK_ONLY"
+                        leftChild && failure.message == "Durable transaction has unfinished child jobs" -> "UNFINISHED_CHILD"
+                        else -> throw failure
+                    }
                     ctx.response.status = HttpStatus.CONFLICT
-                    ctx.response.text("ROLLBACK_ONLY")
+                    ctx.response.text(reason)
                 }
             }
             post("/control/prepared-timer") { ctx ->

@@ -34,6 +34,10 @@ internal suspend fun DbContext.lockOutboxOperation(scope: OutboxScope, operation
 @OptIn(DbTransactionBridgeApi::class)
 internal suspend fun DbContext.requireDurableCommit() = requireTransactionCommittable()
 
+// Check before the owner Job can wait for a child blocked by this transaction's locks.
+@OptIn(DbTransactionBridgeApi::class)
+internal suspend fun DbContext.requireCallbackExit() = requireDurableOwnerExit()
+
 /** Only wrap admitted mutations, never a read-only conflict or pre-admission rejection. */
 @OptIn(DbTransactionBridgeApi::class)
 internal suspend fun <R> DbContext.joinedMutation(block: suspend DbContext.() -> R): R = try {

@@ -40,7 +40,7 @@ suspend fun DbContext.flushDurableMaintenanceWrites() = flushDurableWrites()
 // For standalone migration boundaries only: never force an application's deferred constraints early.
 internal suspend fun <T> DbContext.finishMigrationWork(work: suspend DbContext.() -> T): T {
     val result = work()
-    requireDurableCommit()
+    requireCallbackExit()
     flushDurableWrites()
     requireDurableCommit()
     return result

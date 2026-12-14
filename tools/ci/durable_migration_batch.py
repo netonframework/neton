@@ -33,6 +33,30 @@ def reject_deferred_change(sql, call, operation, body, change):
     sql("DROP TRIGGER control_fault ON nd_migration_control; DROP FUNCTION change_control(); DROP SEQUENCE control_fault;")
 
 
+def reject_before_flush(sql, table, attempt, expected=b"UNFINISHED_CHILD"):
+    before = sql("SELECT to_jsonb(c) FROM nd_migration_control c ORDER BY resource_id;")
+    # Sequence advances survive rollback, unlike the callback's own writes.
+    sql(f"""
+        CREATE SEQUENCE fixture_migration_flush;
+        CREATE FUNCTION witness_migration_flush() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            PERFORM nextval('fixture_migration_flush');
+            RETURN NEW;
+        END $$;
+        CREATE CONSTRAINT TRIGGER witness_flush AFTER INSERT OR UPDATE ON {table}
+            DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION witness_migration_flush();
+    """)
+    expect(attempt(), (409, expected))
+    expect(sql("SELECT is_called FROM fixture_migration_flush;"), "f")
+    expect(sql("SELECT to_jsonb(c) FROM nd_migration_control c ORDER BY resource_id;"), before)
+
+
+def finish_flush_probe(sql, table, *, retried=True):
+    expect(sql("SELECT is_called FROM fixture_migration_flush;"), "t" if retried else "f")
+    sql(f"DROP TRIGGER witness_flush ON {table}; DROP FUNCTION witness_migration_flush(); "
+        "DROP SEQUENCE fixture_migration_flush;")
+
+
 def run(binary):
     with ExitStack() as stack:
         uri, sql = stack.enter_context(database("migration"))
@@ -59,22 +83,8 @@ def run(binary):
         expect(request(port, "/migration/batch", first), (401, b"unauthorized"))
 
         def reject_failed_join(operation, body, table):
-            before = sql("SELECT to_jsonb(c) FROM nd_migration_control c;")
-            sql(f"""
-                CREATE SEQUENCE fixture_migration_flush;
-                CREATE FUNCTION witness_migration_flush() RETURNS trigger LANGUAGE plpgsql AS $$
-                BEGIN
-                    PERFORM nextval('fixture_migration_flush');
-                    RETURN NEW;
-                END $$;
-                CREATE CONSTRAINT TRIGGER witness_flush AFTER INSERT OR UPDATE ON {table}
-                    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION witness_migration_flush();
-            """)
-            expect(call("abort-" + operation, body), (409, b"CONFLICT"))
-            expect(sql("SELECT is_called FROM fixture_migration_flush;"), "f")
-            expect(sql("SELECT to_jsonb(c) FROM nd_migration_control c;"), before)
-            sql(f"DROP TRIGGER witness_flush ON {table}; DROP FUNCTION witness_migration_flush(); "
-                "DROP SEQUENCE fixture_migration_flush;")
+            reject_before_flush(sql, table, lambda: call("abort-" + operation, body), b"CONFLICT")
+            finish_flush_probe(sql, table, retried=False)
 
         reject_failed_join("batch", first, "fixture_import")
         late_binding = """
@@ -105,6 +115,9 @@ def run(binary):
 
         _, port = start(stack, binary, "migration", uri, auth)
         second_worker, other_port = start(stack, binary, "migration", uri, auth)
+        reject_before_flush(sql, "fixture_import", lambda: call("batch-child", first))
+        expect(snapshot(), initial)
+        expect(sql("SELECT count(*) FROM nd_migration_mapping;"), "0")
         with ThreadPoolExecutor(max_workers=3) as pool:
             with hold_table(sql, "migration_commit_gate") as blocked:
                 winning = pool.submit(call, "batch", first, port)
@@ -120,6 +133,7 @@ def run(binary):
         receipt = json.loads(original)
         expect(receipt["receiptId"], sql("SELECT receipt_id::text FROM nd_migration_batch WHERE batch_id='first';"))
         expect(snapshot(), "1|1|-|FROZEN|1|1")
+        finish_flush_probe(sql, "fixture_import")
         first_target = sql("SELECT target_id::text FROM nd_migration_mapping WHERE source_resource='legacy-a';")
         if not first_target:
             raise AssertionError("first mapping did not commit")
@@ -246,7 +260,11 @@ def run(binary):
                                "CREATE TABLE public.nd_payload_restore_quarantine(reason text)")
         reject_deferred_change(sql, call, "activate", f"controller|2|{digest}",
                                "UPDATE nd_migration_control SET cursor_pos=cursor_pos+1")
-        expect(call("activate", f"controller|2|{digest}"), (200, b"ACTIVATED"))
+        activation_key = f"controller|2|{digest}"
+        reject_before_flush(sql, "nd_migration_control", lambda: call("activate-child", activation_key))
+        expect(snapshot(), "2|2|2|FROZEN|2|2")
+        expect(call("activate", activation_key), (200, b"ACTIVATED"))
+        finish_flush_probe(sql, "nd_migration_control")
         expect(call("batch", "controller|third|2|2|3|three"), (409, b"CONFLICT"))
         expect(snapshot(), "2|2|2|ACTIVATED|2|2")
         print("DC-50 PASS: no partial checkpoint, concurrent replay, commit recovery, stale manifest cannot activate")
@@ -489,8 +507,13 @@ def cross_db_cutover(binary):
         expect(call(rebuilt_port, "activate", body(new_generation)), (409, b"CONFLICT"))
         expect(call(rebuilt_port, "activation", body(new_generation)), (404, b"NOT_FOUND"))
 
-        # Drop the response after a PostgreSQL witness sees the original activation receipt and local effect.
         payload = body()
+        reject_before_flush(sql_a, "fixture_import", lambda: call(dest_a, "activate-child", payload))
+        expect(sql_a("SELECT count(*) FROM nd_migration_activation;"), "0")
+        expect(sql_a("SELECT count(*) FROM fixture_import WHERE source_id=0;"), "0")
+        expect(call(dest_a, "activation"), (404, b"NOT_FOUND"))
+
+        # Drop the response after a PostgreSQL witness sees the original activation receipt and local effect.
         with socket.create_connection(("127.0.0.1", dest_a), timeout=10) as conn:
             head = (f"POST /migration/cutover/activate HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {auth}\r\n"
                     f"Content-Type: application/json\r\nContent-Length: {len(payload)}\r\nConnection: close\r\n\r\n").encode()
@@ -510,6 +533,7 @@ def cross_db_cutover(binary):
             worker.kill()
             worker.wait(timeout=5)
 
+        finish_flush_probe(sql_a, "fixture_import")
         sql_a("UPDATE nd_migration_control SET controller_until=clock_timestamp() WHERE resource_id='dest-a';")
         _, dest_a = launch(target_a, "dest-a")  # No source round trip is needed to recover original receipt.
         status, original = call(dest_a, "activation", body(token=""))

@@ -223,6 +223,7 @@ class FrozenVersionTarget(
             val copied = readManifest(pin)
             if (manifestDigest(pin, copied) != checkpoint.manifestDigest) throw MigrationBatchConflict()
             install(copied.map { it.payload })
+            requireCallbackExit()
             lockPayloads()
             if (readManifest(pin) != copied) throw MigrationBatchConflict()
             with(batches) { publishFrozenVersionOwners(scope.targetTenant, copied.map { it.payload to it.receipt }) }

@@ -132,6 +132,7 @@ class PayloadMigrationCutover(
             // Keep application owner -> payload lock order. MigrationBatches rechecks its
             // canonical pending manifest after this callback, with these locks still held.
             install(owners)
+            requireCallbackExit()
             locked = ownerSnapshot(tenant, published = false)
             if (locked.size != owners.size) throw MigrationBatchConflict()
         }

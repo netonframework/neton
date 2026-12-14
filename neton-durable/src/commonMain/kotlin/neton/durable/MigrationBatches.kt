@@ -194,7 +194,7 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
             val payloads = payloadCheckpoint(query, receipt, bindings.size, targetOwner, retainUntilEpochMillis)
             val mappings = records.map { mapSource(query, it) }
             apply(mappings.toList())
-            requireDurableCommit()
+            requireCallbackExit()
             if (execute("""
                 UPDATE nd_migration_control SET cursor_pos=:cursor,manifest_version=:version,verified_version=NULL,verified_digest=NULL
                 WHERE resource_id=:resource AND migration_id=:migration AND phase='FROZEN'
@@ -564,11 +564,13 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
         require(hash(digest))
         return controlled(authority, lockMillis = lockMillis) { row ->
             verifyDomain()
+            requireCallbackExit()
             if (row.boolean("frozen_version_target") || row.long("manifest_version") != version) return@controlled false
             if (execute("UPDATE nd_migration_control SET verified_version=:version,verified_digest=:digest WHERE resource_id=:resource AND migration_id=:migration",
                     scope(authority) + mapOf("version" to version, "digest" to digest)) != 1L) throw MigrationBatchConflict()
             checkManifest(authority, row, digest, activating = false)
             verifyDomain()
+            requireCallbackExit()
             true
         }
     }
@@ -585,7 +587,7 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
 
     private suspend fun DbContext.checkManifest(authority: MigrationAuthority, before: Row, digest: String,
         activating: Boolean) {
-        requireDurableCommit()
+        requireCallbackExit()
         flushDurableWrites()
         if (fetchAll("""
             SELECT 1 FROM nd_migration_control WHERE resource_id=:resource AND migration_id=:migration
@@ -650,6 +652,7 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
             """.trimIndent(), mapOf("resource" to resource, "migration" to plan.migration,
                 "digest" to plan.sourceSnapshotDigest)).singleOrNull() ?: return@storageTransaction false
             checkSnapshot(version.long("manifest_version"))
+            requireCallbackExit()
             true
         }
     }
@@ -984,7 +987,7 @@ class MigrationBatches(private val db: DbContext, private val resource: String) 
                     throw MigrationBatchConflict()
             } else if (barrier != null) throw MigrationBatchConflict()
             admit()
-            requireDurableCommit()
+            requireCallbackExit()
             val profileColumn = when {
                 frozenProfile != null -> ",frozen_version_profile_digest"
                 closedProfile != null -> ",closed_external_profile_digest"

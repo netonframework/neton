@@ -298,7 +298,7 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
                     }
                 }
                 val jointOps = if (drainEnabled) listOf("joint-profile", "joint-retire", "joint-activate",
-                    "joint-activate-rollback", "joint-generic", "joint-activation", "joint-roster",
+                    "joint-activate-rollback", "joint-activate-child", "joint-generic", "joint-activation", "joint-roster",
                     "joint-pin", "joint-pin-wrong", "joint-retire-peer", "joint-group-activate",
                     "joint-group-generic", "joint-group-activation", "joint-peer-member", "joint-peer-activate",
                     "joint-peer-activation") else emptyList()
@@ -354,6 +354,12 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
                             catch (_: PayloadReferencePaused) { null }
                             catch (_: PayloadIntegrityFailure) { null }
                             catch (_: PayloadLeaseExpired) { null }
+                            catch (failure: IllegalStateException) {
+                                if (op != "joint-activate-child" || failure.message != "Durable transaction has unfinished child jobs")
+                                    throw failure
+                                ctx.response.status = HttpStatus.CONFLICT
+                                return@post ctx.response.text("UNFINISHED_CHILD")
+                            }
                             catch (_: IllegalArgumentException) { null }
                             if (result == null) ctx.response.status = HttpStatus.CONFLICT
                             ctx.response.text(result ?: "REFUSED")

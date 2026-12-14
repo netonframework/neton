@@ -31,7 +31,7 @@ class CommittedDelivery(internal val db: DbContext) {
         val receiptId = db.inboxTransaction(id.inboxScope(), InboxProfile.COMMITTED,
             boundaryError = "A receipt cannot escape an uncommitted outer transaction") {
             before()
-            requireInboxOwnerExit()
+            requireCallbackExit()
             receiveInTransaction(id, expiresAt, effect)
         }
         return DeliveryReceipt(id, receiptId, "SUCCEEDED", 1)
@@ -92,7 +92,7 @@ class CommittedDelivery(internal val db: DbContext) {
                 val rid = inserted.string("rid")
                 verifyStored(rid, alias = false)
                 effect()
-                requireInboxOwnerExit()
+                requireCallbackExit()
                 staged(verifyStored(rid, alias = false))
             }
             val row = find(id) ?: run {

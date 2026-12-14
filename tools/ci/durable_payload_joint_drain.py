@@ -608,10 +608,14 @@ def run_owned(binary):
                 DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.owner='owner-a')
                 EXECUTE FUNCTION fixture_drift_on_publish();
         """)
+        expect(call(endpoint("activate-child"), wire), (409, b"UNFINISHED_CHILD"))
+        expect(witness(), "2|t")
+        expect(target_sql("SELECT is_called FROM fixture_publication_fault;"), "f")
+        pending()
         for fault in (1, 2):
             expect(call(endpoint("activate"), wire), (409, b"REFUSED"))
             expect(target_sql("SELECT last_value,is_called FROM fixture_publication_fault;"), f"{fault}|t")
-            expect(witness(), f"{fault + 1}|t")
+            expect(witness(), f"{fault + 2}|t")
             pending()
             expect(target_sql("""
                 SELECT manifest_version,verified_version,verified_digest,cursor_pos FROM nd_migration_control;
@@ -636,7 +640,7 @@ def run_owned(binary):
         """)
         expect(call(endpoint("activate"), wire), (409, b"REFUSED"))
         expect(target_sql("SELECT is_called FROM fixture_receipt_fault;"), "t")
-        expect(witness(), "4|t")
+        expect(witness(), "5|t")
         pending()
         expect(target_exists(target_key), True)
         target_sql("DROP TRIGGER drift_on_receipt ON nd_migration_activation;")
@@ -645,16 +649,16 @@ def run_owned(binary):
         pending()
         expect(json.loads(ok("external-payload/copy", f"owned-copy|owner-a|{copy}")), copied)
         expect(ok(endpoint("profile"), wire), manifest)
-        expect(decisions, [False, True, True, True, True])
+        expect(decisions, [False] + [True] * 5)
 
         with unread_post(port, "/" + endpoint("activate"), wire, token):
             committed = wait_for(lambda: target_sql("SELECT receipt_id FROM nd_migration_activation;"),
                                  bool, "owned activation committed before HTTP response is discarded")
             expect(target_state(), "LIVE|SETTLED|f|owner-a|owner-a")
             expect(target_sql("SELECT owner,object_key FROM fixture_installed_payload_owner;"), f"owner-a|{target_key}")
-            expect(witness(), "5|t")
+            expect(witness(), "6|t")
             kill(proc)
-        expect(decisions, [False, True, True, True, True, True])
+        expect(decisions, [False] + [True] * 6)
 
         verify_original = verify_store
         verify_store = None
@@ -671,8 +675,8 @@ def run_owned(binary):
         expect(call(endpoint("activate"), "owned|controller|" + placeholder), (409, b"REFUSED"))
         expect(ok(endpoint("activate"), wire), committed)
         expect(ok(endpoint("activate-rollback"), wire), committed)  # would fail if install ran again
-        expect(witness(), "5|t")
-        expect(decisions, [False, True, True, True, True, True])
+        expect(witness(), "6|t")
+        expect(decisions, [False] + [True] * 6)
         print("DC-47/DC-51 owner publication PASS: deferred retention and pin drift roll back; original plan recovers")
         receipt = json.loads(ok(endpoint("activation"), wire))
         expect(receipt["receiptId"], committed)

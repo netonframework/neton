@@ -154,6 +154,7 @@ internal fun migrationFixture(args: Array<String>, port: Int, auth: String, db: 
             }
             for (operation in listOf("reservation", "standby", "verify", "retire", "retire-outbox", "retirement",
                 "retire-outbox-plan-only", "prepare-outbox-successor",
+                "activate-child",
                 "activate", "activate-outbox", "activation", "activate-grouped-outbox", "grouped-activation"))
                 post("/migration/cutover/$operation") { ctx ->
                     if (ctx.request.headers["Authorization"] != auth) {
@@ -195,9 +196,10 @@ internal fun migrationFixture(args: Array<String>, port: Int, auth: String, db: 
                             "retirement" -> batches.retirement(plan)?.let { Json.encodeToString(it) }
                             "activate-outbox" -> Json.encodeToString(
                                 batches.activateOutbox(authority, plan, version, digest, ::trustedRetirement))
-                            "activate" -> Json.encodeToString(batches.activate(authority, plan, version, digest, ::trustedRetirement) {
+                            "activate", "activate-child" -> Json.encodeToString(batches.activate(authority, plan, version, digest, ::trustedRetirement) {
                                 // Representative activation-local work; it must never replay.
                                 check(execute("INSERT INTO fixture_import(source_id,value) VALUES (0,'opened')") == 1L)
+                                if (operation == "activate-child") leavePendingBridgeChild()
                             })
                             else -> {
                                 val group = req.expectedGroup
@@ -215,13 +217,18 @@ internal fun migrationFixture(args: Array<String>, port: Int, auth: String, db: 
                     } catch (_: MigrationBatchConflict) {
                         ctx.response.status = HttpStatus.CONFLICT
                         ctx.response.text("CONFLICT")
+                    } catch (failure: IllegalStateException) {
+                        if (operation != "activate-child" || failure.message != "Durable transaction has unfinished child jobs")
+                            throw failure
+                        ctx.response.status = HttpStatus.CONFLICT
+                        ctx.response.text("UNFINISHED_CHILD")
                     } catch (_: IllegalArgumentException) {
                         ctx.response.status = HttpStatus.BAD_REQUEST
                         ctx.response.text("INVALID")
                     }
                 }
             for (operation in listOf("batch", "verify", "activate", "takeover", "renew", "misuse", "copy", "collect",
-                "abort-batch", "abort-activate")) post("/migration/$operation") { ctx ->
+                "batch-child", "activate-child", "abort-batch", "abort-activate")) post("/migration/$operation") { ctx ->
                 if (ctx.request.headers["Authorization"] != auth) {
                     ctx.response.status = HttpStatus.UNAUTHORIZED
                     ctx.response.text("unauthorized")
@@ -260,7 +267,7 @@ internal fun migrationFixture(args: Array<String>, port: Int, auth: String, db: 
                                 throw error
                             }
                         }
-                        "batch", "abort-batch" -> {
+                        "batch", "batch-child", "abort-batch" -> {
                             require(fields.size in setOf(6, 9) && fields[5].matches(Regex("[a-z]{1,32}")))
                             val cursor = fields[3].toLong()
                             val next = fields[4].toLong()
@@ -289,6 +296,7 @@ internal fun migrationFixture(args: Array<String>, port: Int, auth: String, db: 
                                             "external" to mapping.source.externalIdempotencyKey))
                                 }
                                 if (operation == "abort-batch") markTransactionRollbackOnly(MigrationBatchConflict())
+                                if (operation == "batch-child") leavePendingBridgeChild()
                             })
                         }
                         "verify" -> {
@@ -303,6 +311,7 @@ internal fun migrationFixture(args: Array<String>, port: Int, auth: String, db: 
                                     check(execute("UPDATE nd_migration_control SET phase='ACTIVATED' WHERE resource_id=:resource",
                                         mapOf("resource" to resource)) == 1L)
                                     if (operation == "abort-activate") markTransactionRollbackOnly(MigrationBatchConflict())
+                                    if (operation == "activate-child") leavePendingBridgeChild()
                                 }) throw MigrationBatchConflict()
                             "ACTIVATED"
                         }
@@ -314,6 +323,12 @@ internal fun migrationFixture(args: Array<String>, port: Int, auth: String, db: 
                 } catch (_: PayloadUploadUnavailable) {
                     ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
                     ctx.response.text("PAYLOAD_UPLOAD_PAUSED")
+                } catch (failure: IllegalStateException) {
+                    if (operation !in setOf("batch-child", "activate-child") ||
+                        failure.message != "Durable transaction has unfinished child jobs")
+                        throw failure
+                    ctx.response.status = HttpStatus.CONFLICT
+                    ctx.response.text("UNFINISHED_CHILD")
                 } catch (_: IllegalArgumentException) {
                     ctx.response.status = HttpStatus.BAD_REQUEST
                     ctx.response.text("INVALID")

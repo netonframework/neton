@@ -18,8 +18,8 @@ def command_commit_fence(binary):
         uri, sql = stack.enter_context(database("control"))
         auth = secrets.token_hex(32)
         sql("""
-            CREATE TABLE fixture_decision(effects int,abort_join boolean,restore boolean);
-            INSERT INTO fixture_decision VALUES (0,true,false);
+            CREATE TABLE fixture_decision(effects int,abort_join boolean,restore boolean,child_at text NOT NULL);
+            INSERT INTO fixture_decision VALUES (0,true,false,'none');
             CREATE SEQUENCE fixture_failed_join;
             CREATE SEQUENCE fixture_audit_flush;
             CREATE FUNCTION witness_command_exit() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -45,7 +45,28 @@ def command_commit_fence(binary):
         expect(sql("SELECT is_called FROM fixture_failed_join;"), "t")
         expect(sql("SELECT is_called FROM fixture_audit_flush;"), "f")
         expect(sql(state), "0|0|0|t")
-        sql("UPDATE fixture_decision SET abort_join=false,restore=true;")
+        # A child in authorize can abort before the audit even exists. Witness
+        # the reservation itself and its deferred effect independently of audit.
+        sql("""
+            CREATE SEQUENCE fixture_key_insert;
+            CREATE SEQUENCE fixture_key_flush;
+            CREATE SEQUENCE fixture_child_decision;
+            CREATE FUNCTION witness_command_key() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN PERFORM nextval(TG_ARGV[0]::regclass); RETURN NULL; END $$;
+            CREATE TRIGGER key_insert AFTER INSERT ON nd_management_command
+                FOR EACH ROW EXECUTE FUNCTION witness_command_key('fixture_key_insert');
+            CREATE CONSTRAINT TRIGGER key_flush AFTER INSERT ON nd_management_command
+                DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION witness_command_key('fixture_key_flush');
+        """)
+        for n, callback in enumerate(("decide", "authorize"), 1):
+            sql("UPDATE fixture_decision SET abort_join=false,child_at=:'callback';", callback=callback)
+            expect(submit(), (409, b"UNFINISHED_CHILD"))
+            expect(sql("SELECT last_value,is_called FROM fixture_key_insert;"), f"{n}|t")
+            expect(sql("SELECT last_value,is_called FROM fixture_child_decision;"), "1|t")
+            expect(sql("SELECT is_called FROM fixture_key_flush;"), "f")
+            expect(sql("SELECT is_called FROM fixture_audit_flush;"), "f")
+            expect(sql(state), "0|0|0|t")
+        sql("UPDATE fixture_decision SET child_at='none',restore=true;")
         expect(submit(), (503, b"UNKNOWN"))
         expect(sql("SELECT is_called FROM fixture_audit_flush;"), "t")
         expect(sql(state), "0|0|0|t")
@@ -57,6 +78,8 @@ def command_commit_fence(binary):
         expect(request(port, "/control/receipt", "original", auth), (200, receipt))
         expect(sql(state), "1|1|1|t")
         expect(sql("SELECT last_value FROM fixture_audit_flush;"), "2")
+        expect(sql("SELECT last_value,is_called FROM fixture_key_flush;"), "2|t")
+        expect(sql("SELECT last_value FROM fixture_key_insert;"), "4")
         print("DC-31/54 PASS: no rollback-only flush, restore fence rolls back audit, original receipt once")
 
 
