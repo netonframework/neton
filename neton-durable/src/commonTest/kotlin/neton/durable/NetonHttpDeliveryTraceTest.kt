@@ -29,6 +29,8 @@ class NetonHttpDeliveryTraceTest {
             assertFailsWith<CancellationException> {
                 withDeliveryParent(null, null) {
                     assertNull(currentDeliveryTrace())
+                    assertNull(currentHttpTrace())
+                    assertNull(currentCoroutineContext()[LogContext]?.spanId)
                     withOutboxHttpAttempt(null) {
                         assertNull(currentHttpTrace())
                         assertNull(currentOutboxHttpAttempt())

@@ -124,6 +124,9 @@ invocation or result, and pre-V017 rows with no trace remain untraced.
 If a transport runs another Saga worker inline, the inner exchange uses only
 its own persisted trace, even when that means no trace. Returning to the outer
 transport restores the original correlation.
+During a built-in HTTP dispatch or query, client instrumentation sees the same
+fresh span in `currentHttpTrace()` and `LogContext`, with the committed start
+span as its parent. This local correlation does not enable peer propagation.
 
 V013 supports moving a dedicated scope once between fenced writer epochs.
 Install the same retention schema on both databases, reserve the pinned

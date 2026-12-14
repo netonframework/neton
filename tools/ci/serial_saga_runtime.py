@@ -549,6 +549,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 **({"SERIAL_VERSIONS": versions} if versions else {}),
                 **({"SERIAL_PROPAGATE": "1", "SERIAL_ATTEMPTS": "1", "SERIAL_STOP_CONTROL": "1"}
                    if nested_trace and versions else {}),
+                **({"SERIAL_CHECK_CONTEXT": "1"} if interruption or (nested_trace and versions) else {}),
                 **({"SERIAL_CAPACITY_POOL": capacity_pool} if capacity_pool else {}),
                 **({"SERIAL_AUTO": "1"} if auto else {}),
                 **({"SERIAL_PROPAGATE": "1", "SERIAL_ATTEMPTS": "1"}
@@ -574,8 +575,22 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
         def call(operation, body="", auth=token, **headers):
             return request(port, f"/serial/{operation}", body, auth, **headers)
 
-        def progress():
-            expect(call("tick"), (200, b"PROGRESSED"))
+        def progress(**headers):
+            expect(call("tick", **headers), (200, b"PROGRESSED"))
+
+        tick_parent = f"00-{'e' * 32}-{'f' * 16}-01"
+
+        def client_contexts():
+            return [line.split()[1:] for line in process_log(proc.pid).splitlines()
+                    if line.startswith("SERIAL_HTTP_CONTEXT ")]
+
+        def restored_tick():
+            restored = [line.split()[1:] for line in process_log(proc.pid).splitlines()
+                        if line.startswith("SERIAL_HTTP_RESTORED ")]
+            trace, span, parent = restored[-1]
+            expect((trace, parent), ("e" * 32, "f" * 16))
+            expect(len(span), 16)
+            expect(span != parent, True)
 
         def make_due():
             coordinator("""
@@ -706,18 +721,32 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 parent = str(i + 1) * 32
                 wire = json.dumps(dict(key=f"outer-{i}", version=2, input="other-order"))
                 expect(call("start", wire, traceparent=f"00-{parent}-{'b' * 16}-01")[0], 200)
+                start_span = coordinator("SELECT start_span_id FROM ns_serial_saga WHERE trace_id=:'id';", id=parent)
+                expect(len(start_span), 16)
                 coordinator("""UPDATE ns_serial_saga_intent SET due_ms=CASE WHEN operation='capture-v2' THEN 0 ELSE 1 END
                                WHERE result_json IS NULL;""")
-                expect(call("nested-tick", "", operator), (200, b"PROGRESSED"))
+                expect(call("nested-tick", "", operator, traceparent=tick_parent), (200, b"PROGRESSED"))
                 inner, outer = delivery_traces[-2:]
                 expect(inner[:2], ("/serial/" + method, "capture"))
                 expect(outer[:2], ("/serial/dispatch", "capture-v2"))
                 expect("traceparent" in {k.lower() for k in inner[2]}, False)
                 headers = {k.lower(): v for k, v in outer[2].items()}
                 expect(headers["traceparent"].split("-")[1], parent)
+                logical = [line.split()[1:] for line in process_log(proc.pid).splitlines()
+                           if line.startswith("SERIAL_TRANSPORT_CONTEXT ")]
+                expect(len(logical), i + 1)
+                trace, local_span, root = logical[-1]
+                expect(trace, parent)
+                expect(root, coordinator("SELECT start_span_id FROM ns_serial_saga WHERE trace_id=:'trace';", trace=trace))
+                expect(len({local_span, root, headers["traceparent"].split("-")[2]}), 3)
                 logs = [line.split() for line in process_log(proc.pid).splitlines() if line.startswith("SERIAL_HTTP_END ")]
                 expect(logs[-2][-2:], ["null", "null"])
                 expect(logs[-1][-2:], [parent, headers["traceparent"].split("-")[2]])
+                contexts = client_contexts()
+                expect(len(contexts), 2 * (i + 1))
+                expect(contexts[-2:], [[method, "null", "null", "null"],
+                                       ["dispatch", parent, logs[-1][-1], start_span]])
+                restored_tick()
             expect(call("start", old), (200, original))
             expect(payment("SELECT count(*) FROM serial_fixture_effect WHERE operation='capture';"), "1")
             expect(coordinator("SELECT attempt,succeeded FROM ns_serial_saga_intent WHERE operation='capture';"), "2|t")
@@ -872,6 +901,8 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             status, saga = call("start", json.dumps(dict(key="transport-interruption", version=1, input="order-7")),
                                 traceparent=f"00-{trace_id}-{'b' * 16}-01")
             expect(status, 200)
+            start_span = coordinator("SELECT start_span_id FROM ns_serial_saga;")
+            expect(len(start_span), 16)
             progress()  # Complete inventory before starting the capture exchange.
             if cancellation_drift:
                 coordinator("""
@@ -930,6 +961,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             _, _, _, duration, observed, first_span = event
             assert int(duration) >= 0
             expect(observed, trace_id)
+            expect(client_contexts()[-1], ["dispatch", trace_id, first_span, start_span])
             expect(call("status", saga), (200, b"WAITING|1|capture"))
             expect(coordinator(invocation).split("|")[-1], "t")
             if interruption == "CLIENT_TIMEOUT":
@@ -944,7 +976,14 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 expect(coordinator(invocation), before)
             coordinator("""UPDATE ns_serial_saga_intent SET due_ms=1,lease_until_ms=1 WHERE operation='capture';
                            UPDATE ns_serial_saga_worker_capacity SET lease_until_ms=1;""")
-            progress()
+            progress(traceparent=tick_parent)
+            restored_tick()
+            query_headers = {k.lower(): v for k, v in delivery_traces[-1][2].items()}
+            expect(delivery_traces[-1][:2], ("/serial/query", "capture"))
+            query_span = query_headers["traceparent"].split("-")[2]
+            expect(query_span != first_span, True)
+            expect(client_contexts(), [["query", trace_id, query_span, start_span]])
+            expect(coordinator("SELECT trace_id,start_span_id FROM ns_serial_saga;"), f"{trace_id}|{start_span}")
             if late_after_stop:
                 expect(call("status", saga), (200, b"WAITING|1|capture"))
                 expect(coordinator(invocation).split("|")[:2], [before.split("|")[0], "2"])
@@ -4989,8 +5028,14 @@ if __name__ == "__main__":
     parser.add_argument("--transition-integrity-only", action="store_true")
     parser.add_argument("--recovery-proof-only", action="store_true")
     parser.add_argument("--cancel-migration-only", action="store_true")
+    parser.add_argument("--delivery-trace-only", action="store_true")
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
+    if args.delivery_trace_only:
+        run(binary, nested_trace=True)
+        for interruption in ("TIMEOUT", "CLIENT_TIMEOUT", "CANCELLED"):
+            run(binary, interruption=interruption)
+        raise SystemExit(0)
     if args.cancel_migration_only:
         run(binary, automatic=True, migrate=True, business_start=True, linked_business=True, legacy_cancel=True)
         run(binary, automatic=True, migrate=True, business_start=True, linked_business=True)

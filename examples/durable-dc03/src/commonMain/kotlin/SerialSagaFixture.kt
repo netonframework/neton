@@ -4,10 +4,12 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.job
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -28,9 +30,11 @@ import neton.http.client.HttpClientException
 import neton.http.client.HttpClientMethod
 import neton.http.client.HttpClientRequest
 import neton.http.client.create
+import neton.http.diagnostics.currentHttpTrace
 import neton.http.diagnostics.httpTraceContext
 import neton.http.http
 import neton.logging.Fields
+import neton.logging.LogContext
 import neton.logging.LogLevel
 import neton.logging.Logger
 import neton.logging.defaultLoggerFactory
@@ -75,6 +79,7 @@ import neton.saga.SerialSagaWriterFenced
 import neton.saga.SerialSagaMaintenanceBusy
 import neton.saga.SagaResultDisposition
 import neton.saga.authorityProof
+import neton.saga.currentSagaDeliveryTrace
 import neton.durable.DurableStoragePaused
 import neton.durable.DurableCommitUnavailable
 import neton.durable.MigrationActivationReceipt
@@ -84,6 +89,18 @@ import neton.durable.TimerMove
 
 @Serializable
 private data class SerialNextMove(val plan: SerialSagaMigrationPlan, val previous: SerialSagaActivation)
+
+private suspend fun <T> preservingSerialContext(block: suspend () -> T): T {
+    val http = currentHttpTrace()
+    val log = currentCoroutineContext()[LogContext]
+    val delivery = currentSagaDeliveryTrace()
+    try {
+        return block()
+    } finally {
+        check(currentHttpTrace() === http && currentCoroutineContext()[LogContext] == log &&
+            currentSagaDeliveryTrace() === delivery)
+    }
+}
 
 private suspend fun checkSerialBoundaries(db: DbContext, runtime: SerialSagaRuntime, move: SerialSagaMigration,
     plan: SerialSagaMigrationPlan, source: Boolean): String = withTimeout(5_000L) {
@@ -206,6 +223,18 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
         controlRead("move-dependency", json.encodeToString(member))?.let {
             json.decodeFromString<MigrationActivationReceipt>(it)
         }
+    val checkContext = getEnv("DC03_TRACE_SERIAL_CHECK_CONTEXT") == "1"
+    suspend fun tick(block: suspend () -> SagaWorkerOutcome): String {
+        if (!checkContext) return block().name
+        val ingress = checkNotNull(currentHttpTrace())
+        check(currentSagaDeliveryTrace() == null)
+        val ambient = LogContext(ingress.traceId, ingress.spanId, requestId = "tick-request", userId = "tick-user")
+        val outcome = preservingSerialContext {
+            withContext(ambient) { preservingSerialContext(block) }
+        }
+        println("SERIAL_HTTP_RESTORED ${ingress.traceId} ${ingress.spanId} ${ingress.parentSpanId}")
+        return outcome.name
+    }
     val transport = client?.let { httpClient ->
         val peers = mapOf("stock" to checkNotNull(getEnv("DC03_TRACE_STOCK")),
             "payment" to checkNotNull(getEnv("DC03_TRACE_PAYMENT")))
@@ -220,7 +249,26 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
                     if (fields["outcome"] == "MATCHED") error("fixture Saga attempt logger failed")
                 }
             }
-        NetonHttpSagaStepTransport(httpClient, peers.mapValues { (_, origin) ->
+        val borrowed = if (!checkContext) httpClient else object : HttpClient by httpClient {
+            override fun stream(request: HttpClientRequest) = flow {
+                val delivery = currentSagaDeliveryTrace()
+                val http = currentHttpTrace()
+                val log = currentCoroutineContext()[LogContext]
+                if (delivery == null) {
+                    check(http == null && (log == null || log == LogContext("")))
+                    check(request.headers["traceparent"] == null)
+                } else {
+                    checkNotNull(http)
+                    check(http.traceId == delivery.traceId && http.parentSpanId == delivery.startSpanId)
+                    check(http.spanId != delivery.startSpanId && log == LogContext(http.traceId, http.spanId))
+                    check(request.headers["traceparent"] == "00-${http.traceId}-${http.spanId}-00")
+                }
+                println("SERIAL_HTTP_CONTEXT ${request.url.substringAfterLast('/')} " +
+                    "${http?.traceId} ${http?.spanId} ${http?.parentSpanId}")
+                httpClient.stream(request).collect { emit(it) }
+            }
+        }
+        NetonHttpSagaStepTransport(borrowed, peers.mapValues { (_, origin) ->
             SagaHttpPeer("$origin/serial/dispatch", "$origin/serial/query", auth,
                 propagateDeliveryTrace = getEnv("DC03_TRACE_SERIAL_PROPAGATE") == "1")
         }, attemptLogger)
@@ -362,19 +410,26 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
                         worker?.cancelAndJoin()
                         "STOPPED"
                     }
-                    "nested-tick" -> {
+                    "nested-tick" -> tick {
                         val runtime = checkNotNull(saga)
                         val http = checkNotNull(transport)
                         runtime.runOne(object : SagaStepTransport by http {
                             override suspend fun dispatch(intent: SagaStepIntent): SagaStepResult? {
-                                check(runtime.runOne(http) == SagaWorkerOutcome.PROGRESSED)
-                                return http.dispatch(intent)
+                                val parent = checkNotNull(currentSagaDeliveryTrace())
+                                val local = checkNotNull(currentHttpTrace())
+                                check(local.traceId == parent.traceId && local.parentSpanId == parent.startSpanId)
+                                check(currentCoroutineContext()[LogContext] == LogContext(local.traceId, local.spanId))
+                                println("SERIAL_TRANSPORT_CONTEXT ${local.traceId} ${local.spanId} ${local.parentSpanId}")
+                                check(preservingSerialContext { runtime.runOne(http) } == SagaWorkerOutcome.PROGRESSED)
+                                return preservingSerialContext { http.dispatch(intent) }
                             }
-                        }).name
+                        })
                     }
-                    "tick" -> checkNotNull(saga).runOne(checkNotNull(transport)) {
-                        println("SERIAL_SAGA_REPLY_DISCARDED reason=${it.name}")
-                    }.name
+                    "tick" -> tick {
+                        checkNotNull(saga).runOne(checkNotNull(transport)) {
+                            println("SERIAL_SAGA_REPLY_DISCARDED reason=${it.name}")
+                        }
+                    }
                     "result" -> json.decodeFromString<SerialEvidence>(raw).let {
                         val disposition = checkNotNull(saga).recordResult(it.ref, it.result)
                         ctx.response.status = when (disposition) {

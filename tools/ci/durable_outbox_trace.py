@@ -120,11 +120,12 @@ def run(binary):
         for gate in held_attempts.values():
             stack.callback(gate.set)
 
-        def sender(propagate, fail_observer=False, allow_stop=False, client_timeout=False):
+        def sender(propagate, fail_observer=False, allow_stop=False, client_timeout=False, legacy=False):
             return start(stack, binary, "outbox", sender_uri, token, trace={
                 "FIXTURE": "1", "PROPAGATE": str(int(propagate)),
                 "FAIL_OBSERVER": str(int(fail_observer)),
                 "ALLOW_STOP": str(int(allow_stop)),
+                "LEGACY": str(int(legacy)),
                 "PEER": f"http://127.0.0.1:{relay.server_port}/trace-receive",
             } | ({"HTTP_TIMEOUT_MS": "2000"} if client_timeout else {}))
 
@@ -152,6 +153,22 @@ def run(binary):
         def attempt_logs(process):
             return [(outcome, trace, span) for outcome, _, trace, span in re.findall(
                 r"^OUTBOX_ATTEMPT_END (\w+) (\d+) (\S+) (\S+)$", process_log(process.pid), re.MULTILINE)]
+
+        def delivery_spans(process, operation, expected, *, in_flight=False):
+            stored = sender_sql("""
+                SELECT delivery_trace_id,delivery_parent_span_id FROM nd_outbox WHERE operation_id=:'op';
+            """, op=operation)
+            log = process_log(process.pid)
+            entries = re.findall(r"^OUTBOX_DELIVERY_BEGIN (\S+) (\S+) (\S+)$", log, re.MULTILINE)
+            expect(len(entries), expected)
+            spans = []
+            for trace, span, parent in entries:
+                expect(f"{trace}|{parent}", stored)
+                assert re.fullmatch(r"[0-9a-f]{16}", span) and span not in ("0" * 16, parent, PARENT)
+                spans.append(span)
+            restored = re.findall(r"^OUTBOX_DELIVERY_RESTORED (\S+)$", log, re.MULTILINE)
+            expect(restored, spans[:-1] if in_flight else spans)
+            return spans
 
         def delivered(operation, attempts, receipt):
             deadline = time.monotonic() + 12
@@ -181,6 +198,7 @@ def run(binary):
             FROM nd_outbox WHERE operation_id=:'op';
         """, op=operation), f"LEASED|2|{TRACE}|{origin_span}|t")
         expect(sender_sql("SELECT count(*) FROM nd_outbox WHERE to_jsonb(nd_outbox)::text LIKE '%not-for-delivery%'"), "0")
+        logical = delivery_spans(proc, operation, 2, in_flight=True)
         proc.kill()
         proc.wait(timeout=5)
         release_dropped_ack.set()
@@ -201,6 +219,8 @@ def run(binary):
             FROM trace_fixture_attempt;
         """), ",".join(f"{TRACE}/{span}/{committed}" for span in spans[1:]))
         delivered(operation, 3, committed)
+        logical += delivery_spans(proc, operation, 1)
+        expect(len(set(logical + spans)), 6)
         expect(attempt_logs(proc), [("MATCHED", TRACE, spans[2])])
         expect(receiver_sql("SELECT balance,applies FROM ledger"), "7|1")
 
@@ -237,6 +257,7 @@ def run(binary):
             SELECT string_agg(span_id,',' ORDER BY seq) FROM trace_fixture_sender_attempt WHERE trace_id=:'id';
         """, id=OTHER).split(",")
         expect(len(set(other_spans)), 3)
+        expect(len(set(delivery_spans(proc, unrelated, 3) + other_spans)), 6)
         expect(attempt_logs(proc), list(zip(("MATCHED", "MISMATCHED", "MATCHED"), (OTHER,) * 3, other_spans)))
         expect(sender_sql("SELECT last_value FROM trace_fixture_finish_attempt;"), "2")
         expect(sender_sql("""
@@ -272,6 +293,8 @@ def run(binary):
         assert claim.startswith("LEASED|1|") and claim.endswith("|t|t"), claim
         expect(post(port, "/trace-stop-worker", "", "wrong-token")[0], 401)
         expect(post(port, "/trace-stop-worker", "", token), (200, b"STOPPED"))
+        expect(delivery_spans(proc, cancelled, 1)[0] != trace_span(cancelled_trace), True)
+        expect(process_log(proc.pid).splitlines().count("OUTBOX_WORKER_RESTORED"), 1)
         expect(attempt_logs(proc), [("CANCELLED", TRACE, trace_span(cancelled_trace))])
         expect(sender_sql(claim_query, op=cancelled), claim)
         expect(receiver_sql("SELECT balance,applies FROM ledger"), "28|4")
@@ -478,6 +501,32 @@ def run(binary):
             applies += 1
             expect(receiver_sql("SELECT balance,applies FROM ledger"), f"{7 * applies}|{applies}")
             print(f"DC-05 EVENT {key} claim PASS: no wire or attempt until the original claim is intact")
+
+        # Model a pre-tracing row before a worker can claim it. Even a propagation-enabled
+        # transport must not borrow the unrelated trace or user from its host coroutine.
+        idle, port = start(stack, binary, "outbox", sender_uri, token, trace={"FIXTURE": "1"})
+        legacy, _ = submit(port, json.dumps({"key": "legacy", "deadline": int(time.time()) + 180}), OTHER)
+        stop(idle)
+        message = sender_sql("""
+            UPDATE nd_outbox SET delivery_trace_id=NULL,delivery_parent_span_id=NULL
+            WHERE operation_id=:'op' AND delivery_state='READY' AND attempts=0 RETURNING message_id;
+        """, op=legacy)
+        assert message
+        before = count
+        proc, port = sender(True, allow_stop=True, legacy=True)
+        raw, header, receipt = observed(before + 1)
+        expect(json.loads(raw)["identity"]["messageId"], message)
+        expect(header, None)
+        delivered(legacy, 1, receipt)
+        expect(post(port, "/trace-stop-worker", "", token), (200, b"STOPPED"))
+        log = process_log(proc.pid).splitlines()
+        for marker in ("OUTBOX_DELIVERY_BEGIN null none null", "OUTBOX_LEGACY_END MATCHED",
+                       "OUTBOX_DELIVERY_RESTORED none", "OUTBOX_WORKER_RESTORED"):
+            expect(log.count(marker), 1)
+        expect(attempt_logs(proc), [])
+        expect(count, before + 1)
+        expect(sender_sql("SELECT delivery_trace_id IS NULL,delivery_parent_span_id IS NULL "
+                          "FROM nd_outbox WHERE operation_id=:'op';", op=legacy), "t|t")
     print("N12-05 Outbox trace PASS: stable trace, restart, opt-out, classified logs, timeout and cancellation recovery")
 
 

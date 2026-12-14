@@ -2,18 +2,17 @@ package neton.saga
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
-import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import neton.core.annotations.InternalNetonApi
 import neton.core.http.HttpHeaders
+import neton.durable.durableAttemptContext
 import neton.durable.readDurableReceiptText
 import neton.http.client.HttpClient
 import neton.http.client.HttpClientBody
 import neton.http.client.HttpClientMethod
 import neton.http.client.HttpClientRequest
-import neton.logging.LogContext
 import neton.logging.LogLevel
 import neton.logging.Logger
 import kotlin.time.TimeSource
@@ -55,26 +54,20 @@ class NetonHttpSagaStepTransport(private val client: HttpClient, participants: M
 
     override suspend fun query(intent: SagaStepIntent): SagaStepResult? = exchange(intent, query = true)
 
-    @OptIn(ExperimentalUuidApi::class)
+    @OptIn(ExperimentalUuidApi::class, InternalNetonApi::class)
     private suspend fun exchange(intent: SagaStepIntent, query: Boolean): SagaStepResult? {
         val peer = participants[intent.participant] ?: return null
         val request = HttpClientRequest(HttpClientMethod.Post, if (query) peer.queryUrl else peer.dispatchUrl,
             HttpHeaders.of("Authorization" to peer.authorization), HttpClientBody.Json(Json.encodeToString(intent)))
         val trace = currentSagaDeliveryTrace()
         val logger = attemptLogger?.takeIf { runCatching { it.isEnabled(LogLevel.DEBUG) }.getOrDefault(false) }
-        if (trace != null) {
-            val span = Uuid.random().toHexString().take(16)
-            val traced = if (peer.propagateDeliveryTrace)
-                request.copy(headers = request.headers.set("traceparent", "00-${trace.traceId}-$span-00")) else request
-            return withContext(LogContext(traceId = trace.traceId, spanId = span)) {
-                if (logger == null) readReceipt(traced, intent)
-                else observedExchange(logger, traced, intent, query, trace.traceId, span)
-            }
-        }
-        suspend fun untraced() = if (logger == null) readReceipt(request, intent)
-            else observedExchange(logger, request, intent, query, null, null)
-        return if (currentCoroutineContext()[LogContext] == null) untraced()
-            else withContext(LogContext("")) { untraced() }
+        val span = trace?.let { Uuid.random().toHexString().take(16) }
+        val outbound = if (trace != null && peer.propagateDeliveryTrace)
+            request.copy(headers = request.headers.set("traceparent", "00-${trace.traceId}-$span-00")) else request
+        suspend fun send() = if (logger == null) readReceipt(outbound, intent)
+            else observedExchange(logger, outbound, intent, query, trace?.traceId, span)
+        val context = durableAttemptContext(trace?.traceId, span, trace?.startSpanId) ?: return send()
+        return withContext(context) { send() }
     }
 
     private enum class Outcome { MATCHED, MISMATCHED, NO_VALID_RESPONSE, MALFORMED, TIMEOUT, CANCELLED, ERROR }

@@ -55,6 +55,17 @@ internal class OutboxAttemptContext(val attempt: OutboxHttpAttempt?) : AbstractC
 /** Available to client instrumentation during the attempt, regardless of peer propagation opt-in. */
 suspend fun currentOutboxHttpAttempt(): OutboxHttpAttempt? = currentCoroutineContext()[OutboxAttemptContext]?.attempt
 
+/** A transport may make zero or several network attempts. Never reuse its span for a wire attempt. */
+@InternalNetonApi
+@OptIn(ExperimentalUuidApi::class)
+suspend fun durableDeliveryContext(traceId: String?, parentSpanId: String?): CoroutineContext? =
+    durableCorrelation(traceId, traceId?.let { Uuid.random().toHexString().take(16) }, parentSpanId)
+
+/** Other durable transports must not inherit a worker's request or an enclosing Outbox attempt. */
+@InternalNetonApi
+suspend fun durableAttemptContext(traceId: String?, spanId: String?, parentSpanId: String?): CoroutineContext? =
+    durableCorrelation(traceId, spanId, parentSpanId)
+
 @OptIn(InternalNetonApi::class)
 internal suspend fun durableCorrelation(traceId: String?, spanId: String?, parentSpanId: String?,
     attempt: OutboxHttpAttempt? = null): CoroutineContext? {
@@ -71,10 +82,11 @@ internal suspend inline fun <T> withOutboxHttpAttempt(attempt: OutboxHttpAttempt
     return withContext(context) { exchange() }
 }
 
+@OptIn(InternalNetonApi::class)
 internal suspend inline fun <T> withDeliveryParent(traceId: String?, parentSpanId: String?, crossinline work: suspend () -> T): T {
-    if (traceId == null && currentDeliveryTrace() == null) return work()
+    val context = durableDeliveryContext(traceId, parentSpanId) ?: return work()
     val parent = if (traceId == null) OutboxDeliveryTrace.absent else OutboxDeliveryTrace(traceId, checkNotNull(parentSpanId))
-    return withContext(parent) { work() }
+    return withContext(context + parent) { work() }
 }
 
 /** Borrows the client and optional nonblocking logger. The logger observes HTTP delivery, not durable settlement. */

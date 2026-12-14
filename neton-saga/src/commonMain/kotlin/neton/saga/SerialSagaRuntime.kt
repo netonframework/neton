@@ -19,6 +19,7 @@ import neton.durable.CommandDenied
 import neton.durable.CommandReceipt
 import neton.durable.DurableCommands
 import neton.durable.DurableStoragePaused
+import neton.durable.durableDeliveryContext
 import neton.http.diagnostics.currentHttpTrace
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.coroutines.AbstractCoroutineContextElement
@@ -401,6 +402,7 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
 
     // A full worker pool is still IDLE to a manual tick. The lifecycle worker must
     // distinguish it from an empty queue, after the gate transaction has exited.
+    @OptIn(neton.core.annotations.InternalNetonApi::class)
     private suspend fun poll(transport: SagaStepTransport,
         onDiscardedReply: (SagaDiscardedReplyReason) -> Unit, scan: ClaimScan = ClaimScan()): SagaWorkerOutcome? {
         currentCoroutineContext().ensureActive()
@@ -427,8 +429,11 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
                 }
                 val state = checkNotNull(transportState)
                 val traceId = state.stringOrNull("trace_id")
+                val startSpan = state.stringOrNull("start_span_id")
+                val local = durableDeliveryContext(traceId, startSpan)
+                val parent = if (traceId == null) noDeliveryTrace else SagaDeliveryTrace(traceId, checkNotNull(startSpan))
                 when {
-                    traceId != null -> withContext(SagaDeliveryTrace(traceId, state.string("start_span_id"))) { exchange() }
+                    local != null -> withContext(local + parent) { exchange() }
                     currentSagaDeliveryTrace() != null -> withContext(noDeliveryTrace) { exchange() }
                     else -> exchange()
                 }

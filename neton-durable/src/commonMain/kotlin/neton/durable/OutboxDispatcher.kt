@@ -6,7 +6,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonPrimitive
@@ -406,7 +405,7 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
         // A claim can cross the send cutoff before I/O starts. The sweep handles expired claims.
         if (permitted <= 0) return true
         val (key, ack) = withDispatchLease(claim.key, minOf(leaseMillis / 3, sendMillis / 2), permitted, ::renew) {
-            withContext(claim.trace ?: OutboxDeliveryTrace.absent) { transport.deliver(claim.event) }
+            withDeliveryParent(claim.trace?.traceId, claim.trace?.parentSpanId) { transport.deliver(claim.event) }
         } ?: return true
         val valid = ack?.takeIf { it.confirmsHandoff(claim.event.identity) }
         val shift = (claim.attempts - 1).coerceAtMost(14)
