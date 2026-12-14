@@ -95,6 +95,7 @@ internal object OutboxCopy {
     """
 
     suspend fun manifest(db: DbContext, installedTarget: Boolean = false): String {
+        if (!db.submissionSlotsIntact()) throw MigrationBatchConflict()
         val row = db.fetchAll("""
             SELECT count(*) AS total,count(*) FILTER (WHERE cursor LIKE 'r:%') AS history_count,
                 count(*) FILTER (WHERE cursor LIKE 's:%') AS plan_count,

@@ -57,6 +57,44 @@ internal suspend fun verifySagaMembers(source: DbContext, target: DbContext) {
 private suspend fun verifyCommandHandoff(source: DbContext, target: DbContext) {
     val origin = CompensationStore(source)
     val id = "standalone"
+    suspend fun DbContext.commandSnapshot() = fetchAll("""
+        SELECT jsonb_build_array(
+            (SELECT to_jsonb(c) FROM ns_compensation c WHERE id='standalone'),
+            (SELECT to_jsonb(d) FROM ns_compensation_drain d WHERE id='standalone'),
+            (SELECT to_jsonb(h) FROM ns_compensation_handoff h WHERE id='standalone'),
+            (SELECT to_jsonb(s) FROM saga_state s WHERE id='standalone')
+        )::text AS snapshot
+    """.trimIndent()).single().string("snapshot")
+
+    suspend fun DbContext.rejectDrift(change: String, attempt: suspend () -> Unit) {
+        val before = commandSnapshot()
+        execute("CREATE SEQUENCE command_drift_seen")
+        execute("""
+            CREATE FUNCTION drift_command_handoff() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                $change WHERE id=NEW.id;
+                IF FOUND THEN PERFORM nextval('command_drift_seen'); END IF;
+                RETURN NULL;
+            END $$
+        """.trimIndent())
+        execute("""
+            CREATE CONSTRAINT TRIGGER drift_command_handoff AFTER INSERT ON ns_compensation_handoff
+            DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.id='standalone')
+            EXECUTE FUNCTION drift_command_handoff()
+        """.trimIndent())
+        try {
+            val failure = runCatching { attempt() }.exceptionOrNull()
+            check(failure is IllegalStateException) { "Expected rejected handoff drift ($change), got $failure" }
+            check(fetchAll("SELECT is_called AND last_value=1 AS witnessed FROM command_drift_seen")
+                .single().boolean("witnessed"))
+            check(commandSnapshot() == before) { "Handoff drift escaped rollback: $change" }
+        } finally {
+            execute("DROP TRIGGER drift_command_handoff ON ns_compensation_handoff")
+            execute("DROP FUNCTION drift_command_handoff()")
+            execute("DROP SEQUENCE command_drift_seen")
+        }
+    }
+
     source.transaction { origin.register(id, 3) }
     val claim = origin.claim(id, 120_000) {} as CompensationClaim.Acquired
     suspend fun retire(plan: String) = origin.retire(id, plan, "source-1", "target-1",
@@ -70,12 +108,15 @@ private suspend fun verifyCommandHandoff(source: DbContext, target: DbContext) {
         FOR EACH ROW EXECUTE FUNCTION reject_duplicate_drain()""")
     check(retire("original") == null && retire("different") == null)
     check(origin.finish(claim, true, {}, {}) == CompensationFinish.HANDED_OFF)
+    source.rejectDrift("UPDATE ns_compensation SET retired=false") { retire("original") }
     val proof = checkNotNull(retire("original"))
     check(retire("original") == proof && retire("different") == null)
     suspend fun activate() = CompensationStore(target).activate(proof, "target-1", "source-1") {
         check(it == "checkpoint")
         execute("INSERT INTO saga_state(id,state) VALUES ('standalone','COMPENSATED')")
     }
+    target.rejectDrift("UPDATE ns_compensation SET generation=generation+1") { activate() }
+    target.rejectDrift("UPDATE ns_compensation_handoff SET activation_id=gen_random_uuid()") { activate() }
     val receipt = checkNotNull(activate())
     target.execute("""
         CREATE FUNCTION reject_duplicate_import() RETURNS trigger LANGUAGE plpgsql AS $$

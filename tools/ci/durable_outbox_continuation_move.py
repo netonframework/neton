@@ -246,6 +246,13 @@ def run(binary, with_restore=False, with_saga_group=False, with_frozen_saga_grou
     with ExitStack() as stack:
         source_uri, source = stack.enter_context(database("outbox_migration"))
         target_uri, target = stack.enter_context(database("outbox_migration"))
+        with_slots = not (with_restore or with_saga_group or with_frozen_saga_group)
+        if with_slots:
+            target((ROOT / "neton-durable/sql/postgresql/V079__outbox_submission_slots.sql").read_text())
+        slot_usage = """
+            SELECT count(*),count(operation_id),count(*) FILTER (WHERE operation_id=:'child')
+            FROM nd_submission_slot;
+        """
         source_binding, target_binding = ("continuation-origin", 7), ("continuation-target", 8)
         auth, controller = secrets.token_hex(32), "continuation-controller"
         for sql, binding, writable in ((source, source_binding, True), (target, target_binding, False)):
@@ -508,6 +515,35 @@ def run(binary, with_restore=False, with_saga_group=False, with_frozen_saga_grou
                     DROP SEQUENCE changed_after_open;
                 """)
                 print("DC-47 Outbox PASS: post-phase application drift rolls back opening and installed reservations")
+                if with_slots:
+                    # Leave every imported key charged but remove the physical room for beta's reserved child.
+                    expect(target(slot_usage, child=unspent_child), "4096|4|0")
+                    target("""
+                        CREATE SEQUENCE lost_free_slots;
+                        CREATE FUNCTION remove_free_slots() RETURNS trigger LANGUAGE plpgsql AS $$
+                        BEGIN
+                            DELETE FROM nd_submission_slot WHERE operation_id IS NULL;
+                            IF FOUND THEN PERFORM nextval('lost_free_slots'); END IF;
+                            RETURN NULL;
+                        END $$;
+                        CREATE CONSTRAINT TRIGGER remove_free_slots AFTER UPDATE OF phase ON nd_migration_control
+                            DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.phase='ACTIVATED')
+                            EXECUTE FUNCTION remove_free_slots();
+                    """)
+                    expect(call(importer, path, input), (409, b"CONFLICT"))
+                    expect(target("SELECT last_value,is_called FROM lost_free_slots;"), "1|t")
+                    expect(target(slot_usage, child=unspent_child), "4096|4|0")
+                    expect(target("""
+                        SELECT writable,(SELECT count(*) FROM fixture_continuation_workflow),
+                            (SELECT count(*) FROM fixture_continuation_effect),(SELECT count(*) FROM nd_outbox_continuation),
+                            (SELECT count(*) FROM nd_outbox_continuation_profile),(SELECT count(*) FROM nd_migration_activation)
+                        FROM nd_outbox_writer;
+                    """), "f|0|0|0|0|0")
+                    target("""
+                        DROP TRIGGER remove_free_slots ON nd_migration_control;
+                        DROP FUNCTION remove_free_slots();
+                        DROP SEQUENCE lost_free_slots;
+                    """)
                 with unread_post(importer, path, json.dumps(input), auth):
                     receipt_id = wait_for(lambda: target("SELECT receipt_id FROM nd_migration_activation;"),
                                           bool, "Outbox activation committed without its reply")
@@ -603,6 +639,15 @@ def run(binary, with_restore=False, with_saga_group=False, with_frozen_saga_grou
         expect(workflow(route, "beta", "caught", parent=unspent_parent), (409, b"ROLLED_BACK"))
         expect(target("SELECT count(*) FROM fixture_continuation_effect;"), "1")
         expect(workflow(route, "beta", "find", key="not-yet-spent:next"), (200, b"NOT_FOUND"))
+        if with_slots:
+            expect(target(slot_usage, child=unspent_child), "4096|4|0")
+            # A damaged local slot inventory must not let a business callback commit.
+            expect(target("DELETE FROM nd_submission_slot WHERE slot=4096 AND operation_id IS NULL RETURNING slot;"),
+                   "4096")
+            expect(workflow(route, "beta", "redeem", parent=unspent_parent), (503, b"ADMISSION_REJECTED"))
+            expect(target(slot_usage, child=unspent_child), "4095|4|0")
+            expect(target("SELECT count(*) FROM fixture_continuation_effect;"), "1")
+            target("INSERT INTO nd_submission_slot(slot) VALUES (4096);")
         with unread_post(route, "/continuation/beta/redeem", json.dumps(dict(parent=unspent_parent)), auth):
             wait_for(lambda: target("SELECT count(*) FROM fixture_continuation_effect WHERE id=:'id';",
                                     id=unspent_child), lambda count: count == "1", "routed redemption committed")
@@ -613,6 +658,8 @@ def run(binary, with_restore=False, with_saga_group=False, with_frozen_saga_grou
         expect(workflow(target_app, "beta", "redeem", parent=unspent_parent), (200, unspent_child.encode()))
         expect(workflow(target_app, "beta", "redeem", parent=unspent_parent), (200, unspent_child.encode()))
         expect(workflow(target_app, "beta", "normal", key="still-capped"), (503, b"ADMISSION_REJECTED"))
+        if with_slots:
+            expect(target(slot_usage, child=unspent_child), "4096|5|1")
         expect(target("SELECT count(*) FROM fixture_continuation_effect;"), "2")
         expect(source("SELECT count(*) FROM fixture_continuation_effect;"), "1")
         expect(lineage(target, spent_child), lineage(source, spent_parent))

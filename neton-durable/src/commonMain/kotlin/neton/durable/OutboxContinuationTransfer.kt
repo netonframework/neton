@@ -67,7 +67,7 @@ internal object OutboxContinuationTransfer {
             "source_epoch" to move.sourceEpoch, "target" to move.targetResource, "target_epoch" to move.targetEpoch,
             "incarnation" to move.targetIncarnation, "offer" to id)).single().offer()
 
-    suspend fun pristine(db: DbContext, move: OutboxContinuationMove): Boolean = db.fetchAll("""
+    suspend fun pristine(db: DbContext, move: OutboxContinuationMove): Boolean = db.submissionSlotsIntact() && db.fetchAll("""
         SELECT NOT EXISTS (SELECT 1 FROM nd_submission)
            AND NOT EXISTS (SELECT 1 FROM nd_management_command WHERE scope='outbox-recovery-v1')
            AND NOT EXISTS (SELECT 1 FROM nd_outbox_recovery_audit)

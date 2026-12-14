@@ -333,6 +333,7 @@ internal class DurableTransactionBridge(private val db: DbContext, private val w
     // A nested INSERT can consume the same last slot as its enclosing INSERT.
     // Check both lanes once per fresh writer, after deferred effects and before expiry checks.
     private suspend fun DbContext.verifyContinuationBudget() {
+        if (!submissionSlotsIntact()) throw OutboxAdmissionRejected()
         if (fetchAll("""
             WITH usage AS (
                 SELECT count(*) AS reserved, count(s.operation_id) AS spent
@@ -439,14 +440,12 @@ private const val EMPTY_INSERT_SAFE = """
     )
 """
 
-// Only one branch can lock a row. Unprovisioned and continuation writers still
-// serialize their count-based budgets; legacy writers conflict with both modes.
-private const val EVENT_GATE = """
+private const val SUBMISSION_PROFILE = """
     WITH tables AS (
         SELECT 'nd_submission'::regclass AS keys_table, to_regclass('nd_submission_slot') AS slots
     ), profile AS MATERIALIZED (
         -- A partial installation must not silently switch to a different capacity model.
-        SELECT slots IS NOT NULL AND to_regclass('nd_outbox_continuation_profile') IS NULL AS enabled
+        SELECT slots, slots IS NOT NULL AND to_regclass('nd_outbox_continuation_profile') IS NULL AS enabled
         FROM tables
         WHERE (slots IS NULL AND to_regprocedure('nd_charge_submission_slot()') IS NULL)
            OR EXISTS (
@@ -463,7 +462,33 @@ private const val EVENT_GATE = """
               AND reverse_fk.conkey=ARRAY[s.attnum] AND reverse_fk.confkey=ARRAY[k.attnum]
             WHERE k.attrelid=keys_table AND k.attname='operation_id' AND NOT k.attisdropped
         )
-    ), parallel_writer AS MATERIALIZED (
+    )
+"""
+
+// Both foreign keys protect occupied slots, but neither protects the free reserve.
+// Slot numbers are local and must never enter the portable manifest.
+internal suspend fun DbContext.submissionSlotsIntact(): Boolean {
+    val profile = fetchAll("""
+        $SUBMISSION_PROFILE
+        SELECT slots IS NOT NULL AS charged, EXISTS (
+            SELECT 1 FROM pg_catalog.pg_trigger
+            WHERE tgrelid='nd_submission'::regclass AND tgname='nd_charge_submission_slot'
+              AND tgfoid=to_regprocedure('nd_charge_submission_slot()') AND tgenabled IN ('O','A')
+              AND tgtype=5
+        ) AS charging FROM profile
+    """.trimIndent()).singleOrNull() ?: return false
+    if (!profile.boolean("charged")) return true
+    return profile.boolean("charging") && fetchAll("""
+        SELECT count(*)=$MAX_OUTBOX_SUBMISSIONS AND min(slot)=1 AND max(slot)=$MAX_OUTBOX_SUBMISSIONS
+          AND count(operation_id)=(SELECT count(*) FROM nd_submission) AS intact
+        FROM nd_submission_slot
+    """.trimIndent()).single().boolean("intact")
+}
+
+// Only one branch can lock a row. Unprovisioned and continuation writers still
+// serialize their count-based budgets; legacy writers conflict with both modes.
+private const val EVENT_GATE = """
+    $SUBMISSION_PROFILE, parallel_writer AS MATERIALIZED (
         SELECT resource_id,generation,writable,drain_deadline IS NOT NULL AS draining,true AS shared_gate,
             ctid::text AS writer_tuple,tableoid::text AS writer_relation
         FROM nd_outbox_writer WHERE singleton AND (SELECT enabled FROM profile) FOR SHARE

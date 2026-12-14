@@ -315,7 +315,8 @@ class CompensationStore(private val db: DbContext) {
     suspend fun retirement(id: String): CompensationTransfer? {
         check(!db.inTransaction())
         return db.transaction {
-            if (lockOrNull(id)?.retired == true) transfer(id) else null
+            limitSerialSagaWaits(lockMillis = 1_000, statementMillis = 3_000)
+            if (lockOrNull(id)?.retired == true) transfer(id)?.also { verifyMember(it.member(), retired = true) } else null
         }
     }
 
@@ -327,11 +328,13 @@ class CompensationStore(private val db: DbContext) {
         require(plan.isNotBlank() && source.isNotBlank() && target.isNotBlank() && source != target)
         check(!db.inTransaction())
         return db.transaction {
+            limitSerialSagaWaits(lockMillis = 1_000, statementMillis = 8_000)
             val row = lockOrNull(id) ?: return@transaction null
             if (fetchAll("SELECT 1 FROM ns_saga_compensation_member WHERE command_id=:id", mapOf("id" to id)).isNotEmpty())
                 return@transaction null
             transfer(id)?.let {
                 return@transaction it.takeIf { row.retired && it.plan == plan && it.source == source && it.target == target }
+                    ?.also { proof -> verifyMember(proof.member(), retired = true) }
             }
             if (row.retired || row.generation == 0) return@transaction null
             val keys = mapOf("id" to id, "plan" to plan, "source" to source, "target" to target)
@@ -343,21 +346,45 @@ class CompensationStore(private val db: DbContext) {
                     VALUES(:id,:plan,:source,:target) ON CONFLICT DO NOTHING
                 """.trimIndent(), keys)
             }
-            if (fetchAll("SELECT 1 FROM ns_compensation_drain WHERE id=:id AND plan=:plan AND source=:source AND target=:target",
-                    keys).isEmpty()) return@transaction null
+            suspend fun deadline() = fetchAll("""
+                SELECT deadline::text AS cutoff FROM ns_compensation_drain
+                WHERE id=:id AND plan=:plan AND source=:source AND target=:target
+            """.trimIndent(), keys).singleOrNull()?.string("cutoff")
+            val cutoff = deadline() ?: return@transaction null
+            suspend fun verifyDrain(expected: Row) {
+                flushSagaWrites()
+                check(deadline() == cutoff && lock(id) == expected)
+            }
             if (row.state == "LEASED") {
-                if (unexpired(id) && !drainExpired(id)) return@transaction null
+                if (unexpired(id) && !drainExpired(id)) {
+                    verifyDrain(row)
+                    return@transaction null
+                }
                 // An expired worker is fenced, and its attempt remains consumed.
                 if (row.generation == row.max) attention(id, row.generation, "LEASE_EXPIRED", onAttention)
                 else setState(id, "READY")
             }
-            val payload = snapshot() ?: return@transaction null
-            insertHandoff(id, plan, source, target, payload, history(id, "ns_compensation_audit"),
-                history(id, "ns_compensation_recovery"))
+            val frozen = if (row.state != "LEASED") row else row.copy(
+                state = if (row.generation == row.max) "NEEDS_ATTENTION" else "READY", cutoff = null)
+            val payload = snapshot() ?: run {
+                verifyDrain(frozen)
+                return@transaction null
+            }
+            val audit = history(id, "ns_compensation_audit")
+            val recovery = history(id, "ns_compensation_recovery")
+            insertHandoff(id, plan, source, target, payload, audit, recovery)
             check(execute("UPDATE ns_compensation SET retired=true WHERE id=:id", mapOf("id" to id)) == 1L)
-            transfer(id)
+            verifyDrain(frozen.copy(retired = true))
+            val proof = checkNotNull(transfer(id))
+            check(proof.plan == plan && proof.source == source && proof.target == target && proof.payload == payload &&
+                proof.audit == audit && proof.recovery == recovery && proof.member().valid())
+            verifyMember(proof.member(), retired = true)
+            proof
         }
     }
+
+    private fun CompensationTransfer.member() =
+        FrozenCompensation(id, generation, budget, state, dueAt, audit, recovery)
 
     /** Call only with proof fetched from the preconfigured trusted source, never a client-supplied snapshot. */
     suspend fun activate(proof: CompensationTransfer, local: String, expectedSource: String,
@@ -365,10 +392,9 @@ class CompensationStore(private val db: DbContext) {
     ): String? {
         check(!db.inTransaction())
         if (proof.target != local || proof.source != expectedSource || local == expectedSource ||
-            proof.generation !in 1..proof.budget ||
-            proof.state !in setOf("READY", "HANDED_OFF", "NEEDS_ATTENTION") ||
-            (proof.state == "READY" && proof.generation == proof.budget)) return null
+            proof.generation < 1 || !proof.member().valid()) return null
         return db.transaction {
+            limitSerialSagaWaits(lockMillis = 1_000, statementMillis = 8_000)
             val key = mapOf("id" to proof.id)
             val existing = lockOrNull(proof.id)
             val inserted = existing == null && tryHandoffInsert("""
@@ -376,25 +402,33 @@ class CompensationStore(private val db: DbContext) {
                 VALUES(:id,:max,:gen,CAST(:due AS timestamptz),:state) ON CONFLICT(id) DO NOTHING
             """.trimIndent(), key + mapOf("max" to proof.budget, "gen" to proof.generation, "due" to proof.dueAt, "state" to proof.state))
             if (!inserted) {
-                if (existing == null) lock(proof.id)
-                val previous = fetchAll("""
-                    SELECT plan,source,target,payload,generation,budget,state,audit,recovery,activation_id::text AS activation,
-                           due_at=CAST(:due AS timestamptz) AS due_matches
-                    FROM ns_compensation_handoff WHERE id=:id
-                """.trimIndent(), key + ("due" to proof.dueAt)).singleOrNull()
-                return@transaction previous?.takeIf {
-                    it.string("plan") == proof.plan && it.string("source") == proof.source &&
-                        it.string("target") == proof.target && it.string("payload") == proof.payload &&
-                        it.int("generation") == proof.generation && it.int("budget") == proof.budget && it.boolean("due_matches") &&
-                        it.string("state") == proof.state && it.string("audit") == proof.audit && it.string("recovery") == proof.recovery
-                }?.string("activation")
+                if ((existing ?: lock(proof.id)).retired) return@transaction null
+                return@transaction matchingActivation(proof)
             }
-            insertHandoff(proof.id, proof.plan, proof.source, proof.target, proof.payload, proof.audit, proof.recovery)
+            val receipt = insertHandoff(proof.id, proof.plan, proof.source, proof.target, proof.payload, proof.audit, proof.recovery)
             restoreHistory("ns_compensation_audit", proof.id, proof.audit)
             restoreHistory("ns_compensation_recovery", proof.id, proof.recovery)
             import(proof.payload)
-            checkNotNull(activation(proof.id, proof.plan, local, expectedSource))
+            flushSagaWrites()
+            verifyMember(proof.member(), retired = false)
+            check(matchingActivation(proof) == receipt)
+            receipt
         }
+    }
+
+    private suspend fun DbContext.matchingActivation(proof: CompensationTransfer): String? {
+        val key = mapOf("id" to proof.id)
+        val previous = fetchAll("""
+            SELECT plan,source,target,payload,generation,budget,state,audit,recovery,activation_id::text AS activation,
+                   due_at=CAST(:due AS timestamptz) AS due_matches
+            FROM ns_compensation_handoff WHERE id=:id
+        """.trimIndent(), key + ("due" to proof.dueAt)).singleOrNull()
+        return previous?.takeIf {
+            it.string("plan") == proof.plan && it.string("source") == proof.source &&
+                it.string("target") == proof.target && it.string("payload") == proof.payload &&
+                it.int("generation") == proof.generation && it.int("budget") == proof.budget && it.boolean("due_matches") &&
+                it.string("state") == proof.state && it.string("audit") == proof.audit && it.string("recovery") == proof.recovery
+        }?.string("activation")
     }
 
     // ON CONFLICT suppresses the row, not BEFORE INSERT writes. Discard those writes
@@ -407,8 +441,16 @@ class CompensationStore(private val db: DbContext) {
         return changed == 1L
     }
 
-    suspend fun activation(id: String, plan: String, local: String, source: String): String? =
-        db.fetchAll("""
+    suspend fun activation(id: String, plan: String, local: String, source: String): String? {
+        if (db.inTransaction()) return db.readActivation(id, plan, local, source)
+        return db.transaction {
+            limitSerialSagaWaits(lockMillis = 1_000, statementMillis = 3_000)
+            readActivation(id, plan, local, source)
+        }
+    }
+
+    private suspend fun DbContext.readActivation(id: String, plan: String, local: String, source: String): String? =
+        fetchAll("""
             SELECT h.activation_id::text AS activation FROM ns_compensation_handoff h JOIN ns_compensation c USING(id)
             WHERE h.id=:id AND h.plan=:plan AND h.target=:target AND h.source=:source AND NOT c.retired
         """.trimIndent(), mapOf("id" to id, "plan" to plan, "target" to local, "source" to source))
@@ -514,15 +556,15 @@ class CompensationStore(private val db: DbContext) {
     }
 
     private suspend fun DbContext.insertHandoff(id: String, plan: String, source: String, target: String, payload: String,
-        audit: String, recovery: String) {
-        check(execute("""
+        audit: String, recovery: String): String =
+        fetchAll("""
             INSERT INTO ns_compensation_handoff(id,plan,source,target,payload,generation,budget,due_at,state,audit,recovery)
             SELECT id,:plan,:source,:target,:payload,generation,max_attempts,next_attempt_at,state,:audit,:recovery
             FROM ns_compensation WHERE id=:id
+            RETURNING activation_id::text AS receipt
         """.trimIndent(),
             mapOf("id" to id, "plan" to plan, "source" to source, "target" to target, "payload" to payload,
-                "audit" to audit, "recovery" to recovery)) == 1L)
-    }
+                "audit" to audit, "recovery" to recovery)).single().string("receipt")
 
     private suspend fun DbContext.transfer(id: String): CompensationTransfer? =
         fetchAll("""
