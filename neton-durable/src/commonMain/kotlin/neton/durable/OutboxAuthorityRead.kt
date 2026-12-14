@@ -178,8 +178,9 @@ class OutboxAuthorityRead(
 
     internal suspend fun <R> prepareOutbox(context: DbContext, scope: OutboxScope,
         block: suspend DbContext.(EnlistedRoutedOutbox) -> R): R {
-        return DurableTransactionBridge(targetDb, writer).routed(context, this, scope, boundedResolver::resolve, {
-            val lifetime = outboxLifetime()
+        val bridge = DurableTransactionBridge(targetDb, writer)
+        return bridge.routed(context, this, scope, boundedResolver::resolve, {
+            val lifetime = bridge.outboxLifetime()
             EnlistedRoutedOutbox(DurableClient(targetDb, scope, writer),
                 EnlistedSenderCommands(SenderTargetResults(targetDb, scope, writer), lifetime),
                 OutboxFanOutEnlistment(OutboxFanOut(targetDb, scope, writer), lifetime), lifetime)

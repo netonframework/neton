@@ -186,6 +186,44 @@ def run(binary):
         expect(ok("multipart-detach", upload), "DETACHED")
         expect(call("multipart-read-version", f"{upload}|{uuid.uuid4()}"), refused)
 
+        # Reattaching a LIVE object needs a new reference, not another promotion.
+        # Match the reference transaction so the concurrent janitor cannot pollute the witness.
+        binding = """
+            SELECT state,provider_version,digest,
+                   ARRAY(SELECT owner FROM nd_payload_ref WHERE object_key=:'key' ORDER BY owner)
+            FROM nd_payload WHERE object_key=:'key';
+        """
+        expect(sql(binding, key=key), f"LIVE|{original}|{digest}|{{}}")
+        sql("""
+            CREATE TABLE fixture_reattach_effect(tx xid8, action text);
+            CREATE FUNCTION witness_reattach() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                INSERT INTO fixture_reattach_effect VALUES (pg_current_xact_id(), TG_OP);
+                RETURN NULL;
+            END $$;
+            CREATE TRIGGER witness_reattach_ref AFTER INSERT ON nd_payload_ref
+                FOR EACH ROW WHEN (NEW.object_key=:'key') EXECUTE FUNCTION witness_reattach();
+            CREATE TRIGGER witness_reattach_state BEFORE UPDATE OF state ON nd_payload
+                FOR EACH STATEMENT EXECUTE FUNCTION witness_reattach();
+        """, key=key)
+        try:
+            expect(ok("multipart-attach", upload), "ATTACHED")
+            expect(sql("""
+                SELECT action FROM fixture_reattach_effect
+                WHERE tx IN (SELECT tx FROM fixture_reattach_effect WHERE action='INSERT');
+            """), "INSERT")
+            expect(sql(binding, key=key), f"LIVE|{original}|{digest}|{{owner}}")
+        finally:
+            sql("""
+                DROP TRIGGER witness_reattach_ref ON nd_payload_ref;
+                DROP TRIGGER witness_reattach_state ON nd_payload;
+                DROP FUNCTION witness_reattach();
+                DROP TABLE fixture_reattach_effect;
+            """)
+        expect(ok("multipart-read-version", f"{upload}|{uuid.uuid4()}"), content.decode())
+        expect(ok("multipart-detach", upload), "DETACHED")
+        expect(call("multipart-read-version", f"{upload}|{uuid.uuid4()}"), refused)
+
         # The actual janitor may collect immediately after the test expires the retention clock.
         sql("UPDATE nd_payload SET retain_until=clock_timestamp(),upload_until=clock_timestamp() WHERE object_key=:'key';", key=key)
         wait_for(lambda: sql("SELECT cleanup_final FROM nd_payload WHERE object_key=:'key';", key=key),

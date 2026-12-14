@@ -534,10 +534,16 @@ class PayloadCatalog private constructor(
 
     private suspend fun attachLocked(objectKey: String, owner: String, payload: Row): Boolean = db.joinedMutation {
         // Read after acquiring the payload lock. A replay must not fire reference or promotion triggers.
-        if (payload.string("state") == "LIVE" && hasReference(objectKey, owner)) return@joinedMutation true
+        val live = payload.string("state") == "LIVE"
+        if (live && hasReference(objectKey, owner)) return@joinedMutation true
         val args = key(objectKey) + ("owner" to owner)
         if (execute("INSERT INTO nd_payload_ref(tenant,object_key,owner) VALUES (:tenant,CAST(:key AS uuid),:owner) ON CONFLICT DO NOTHING",
                 args) != 1L) throw PayloadReferencePaused()
+        // Zero-row UPDATE still fires statement triggers. A LIVE object only needs a new reference.
+        if (live) {
+            if (!hasReference(objectKey, owner)) throw PayloadReferencePaused()
+            return@joinedMutation true
+        }
         val linked = fetchAll("""
             WITH promoted AS (
                 UPDATE nd_payload SET state='LIVE' WHERE $predicate AND state='STAGED'

@@ -77,7 +77,7 @@ class OutboxFanOut(private val db: DbContext, private val scope: OutboxScope, wr
         append(key, targets, operationType, schemaVersion, payload, acceptUntil, executeUntil, retentionUntil, null, false)
 
     internal suspend fun <R> prepare(context: DbContext, block: suspend DbContext.(OutboxFanOutEnlistment) -> R): R =
-        bridge.transaction(context) { block(OutboxFanOutEnlistment(this@OutboxFanOut, outboxLifetime())) }
+        bridge.transaction(context) { block(OutboxFanOutEnlistment(this@OutboxFanOut, bridge.outboxLifetime())) }
 
     internal suspend fun enqueuePrepared(key: String, targets: List<OutboxFanOutTarget>, operationType: String, schemaVersion: Int,
         payload: String, acceptUntil: Long, executeUntil: Long, retentionUntil: Long,

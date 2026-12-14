@@ -199,7 +199,7 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
 
     internal suspend fun <R> prepareCommands(context: DbContext,
         block: suspend DbContext.(EnlistedSenderCommands) -> R): R =
-        bridge.transaction(context) { block(EnlistedSenderCommands(this@SenderTargetResults, outboxLifetime())) }
+        bridge.transaction(context) { block(EnlistedSenderCommands(this@SenderTargetResults, bridge.outboxLifetime())) }
 
     private suspend fun reserve(key: String, targets: List<InboxResultTarget>, retentionUntil: Long,
         commands: Map<String, DurableQueryCommand>, effect: (suspend DbContext.(String) -> Unit)? = null,

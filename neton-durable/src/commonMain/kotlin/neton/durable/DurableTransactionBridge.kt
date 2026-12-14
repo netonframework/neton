@@ -49,13 +49,6 @@ internal suspend fun <R> DbContext.joinedMutation(block: suspend DbContext.() ->
     throw failure
 }
 
-/** A later transaction can have the same writer and coroutine, but must not revive an old capability. */
-@OptIn(DbTransactionBridgeApi::class)
-internal suspend fun DbContext.outboxLifetime(): suspend () -> Unit {
-    val identity = checkNotNull(transactionIdentity())
-    return { check(transactionIdentity() === identity) { "Outbox enlistment has expired" } }
-}
-
 // The writer row stays locked until commit. Its tuple location is meaningful only
 // inside that transaction: even our own deferred triggers must not replace it.
 internal suspend fun DbContext.verifyLockedOutboxWriter(tuple: String) {
@@ -214,6 +207,22 @@ internal class DurableTransactionBridge(private val db: DbContext, private val w
         val failure = IllegalStateException(message)
         if (proof.hasIntent) db.markTransactionRollbackOnly(failure)
         throw failure
+    }
+
+    suspend fun outboxLifetime(): suspend () -> Unit {
+        val identity = checkNotNull(db.transactionIdentity())
+        return {
+            val current = db.transactionIdentity()
+            if (current !== identity) {
+                val context = currentCoroutineContext()
+                val proof = context[Enlistment]
+                if (proof != null && proof.db === db && proof.identity === current &&
+                    proof.owner != null && proof.owner === context[Job]) {
+                    rejectBinding(proof, "Outbox enlistment has expired")
+                }
+                error("Outbox enlistment has expired")
+            }
+        }
     }
 
     suspend fun requireEnlisted() {

@@ -96,6 +96,12 @@ internal class TimerTransaction(
     }
 
     suspend fun <R> use(block: suspend DurableTimers.() -> R): R {
+        val active = currentCoroutineContext()[Key]
+        if (active != null && active !== this && active.db === db) {
+            // Only the current owner can poison its batch, never a child probing a stale handle.
+            active.requireOwner()
+            return active.rollbackOnFailure { error("Timer capability has expired") }
+        }
         requireOwner()
         return rollbackOnFailure { block(timers) }
     }

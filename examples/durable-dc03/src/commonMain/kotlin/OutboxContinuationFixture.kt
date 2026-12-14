@@ -48,13 +48,14 @@ private suspend fun DbContext.workflowChild(namespace: String, parent: String, c
 
 internal fun RequestEngine.routedContinuationFixture(db: DbContext, authority: OutboxAuthorityRead, auth: String) {
     val scope = OutboxScope("beta", "local", "orders")
-    for (op in listOf("begin", "redeem", "caught", "escape", "find")) {
+    for (op in listOf("begin", "redeem", "caught", "escape", "caught-escape", "find")) {
         post("/continuation/beta/$op") { ctx ->
             if (ctx.request.headers["Authorization"] != auth) {
                 ctx.response.status = HttpStatus.UNAUTHORIZED
                 return@post ctx.response.text("unauthorized")
             }
             val input = Json.decodeFromString<ContinuationInput>(ctx.request.text())
+            var caughtExpired: IllegalStateException? = null
             try {
                 if (op == "find") {
                     val result = authority.findSubmission(scope, input.key)
@@ -64,7 +65,7 @@ internal fun RequestEngine.routedContinuationFixture(db: DbContext, authority: O
                         else -> "UNAVAILABLE"
                     })
                 }
-                val stale = if (op == "escape") db.transaction(authority, scope) { it } else null
+                val stale = if (op == "escape" || op == "caught-escape") db.transaction(authority, scope) { it } else null
                 val result = db.transaction(authority, scope) { routed ->
                     if (op == "begin") return@transaction routed.enqueueWithContinuation(
                         event(input.key, input.payload, input.deadline, "workflow"),
@@ -72,9 +73,16 @@ internal fun RequestEngine.routedContinuationFixture(db: DbContext, authority: O
                     val parent = requireNotNull(input.parent)
                     val child = workflowChild("beta", parent)
                     if (stale != null) {
+                        if (op == "caught-escape") {
+                            routed.enqueueContinuation(parent, child) {
+                                check(execute("INSERT INTO fixture_continuation_effect VALUES (CAST(CAST(:id AS text) AS uuid))",
+                                    mapOf("id" to it.operationId)) == 1L)
+                            }
+                        }
                         try {
                             stale.enqueueContinuation(parent, child)
-                        } catch (_: IllegalStateException) {
+                        } catch (failure: IllegalStateException) {
+                            caughtExpired = failure
                             return@transaction "EXPIRED"
                         }
                         error("Expired transaction admitted a continuation")
@@ -99,6 +107,10 @@ internal fun RequestEngine.routedContinuationFixture(db: DbContext, authority: O
             } catch (_: ContinuationFixtureRollback) {
                 ctx.response.status = HttpStatus.CONFLICT
                 ctx.response.text("ROLLED_BACK")
+            } catch (failure: IllegalStateException) {
+                if (op != "caught-escape" || failure !== caughtExpired) throw failure
+                ctx.response.status = HttpStatus.CONFLICT
+                ctx.response.text("EXPIRED_ROLLBACK")
             }
         }
     }

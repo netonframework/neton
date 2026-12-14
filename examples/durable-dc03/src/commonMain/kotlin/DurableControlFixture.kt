@@ -107,13 +107,15 @@ internal fun durableControlFixture(args: Array<String>, port: Int, auth: String,
                 var mode = ""
                 var caughtStale = false
                 var caughtForeign = false
+                var caughtEscaped = false
                 try {
                     val probe = Json.decodeFromString<PreparedTimerProbe>(ctx.request.text())
                     mode = probe.mode
                     val direct = mode in setOf("plain-recreate", "plain-schedule", "plain-cancel", "plain-retire")
                     require(direct || mode in setOf("commit", "cancel", "recreate", "retire", "rollback", "catch-stale",
                         "unprepared", "escaped", "foreign", "child", "unfinished-child",
-                        "catch-foreign-cancel", "catch-foreign-join"))
+                        "catch-foreign-cancel", "catch-foreign-join", "catch-escaped"))
+                    val expired = if (mode == "catch-escaped") db.transaction(timers) { it } else null
                     val result = when (mode) {
                         "plain-recreate", "plain-schedule", "plain-cancel", "plain-retire" -> db.transaction {
                             when (mode) {
@@ -181,6 +183,17 @@ internal fun durableControlFixture(args: Array<String>, port: Int, auth: String,
                                 PreparedTimerReply(next, outer, joinedSession)
                             }
                             if (mode == "rollback") throw PreparedTimerRollback()
+                            if (expired != null) {
+                                // The owner is current; only the capability belongs to a completed transaction.
+                                check(expired !== enlisted)
+                                try {
+                                    expired.cancel(joinedReply.owner)
+                                    throw AssertionError("Expired timer capability cancelled the new generation")
+                                } catch (_: IllegalStateException) {
+                                    caughtEscaped = true
+                                    fetchAll("SELECT nextval('fixture_timer_escaped_caught')")
+                                }
+                            }
                             if (mode == "catch-foreign-cancel" || mode == "catch-foreign-join") {
                                 // Same database and scope, but not the instance enlisted by the owner.
                                 val other = DurableTimers(db, "fixture")
@@ -204,6 +217,7 @@ internal fun durableControlFixture(args: Array<String>, port: Int, auth: String,
                     }
                     if (caughtStale) throw AssertionError("A caught timer mutation failure did not abort the transaction")
                     if (caughtForeign) throw AssertionError("A caught foreign timer failure did not abort the transaction")
+                    if (caughtEscaped) throw AssertionError("A caught expired timer capability did not abort the transaction")
                     ctx.response.text(Json.encodeToString(result))
                 } catch (_: TimerTransactionPaused) {
                     ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
@@ -216,6 +230,7 @@ internal fun durableControlFixture(args: Array<String>, port: Int, auth: String,
                         mode == "unfinished-child" && failure is IllegalStateException &&
                             failure.message == "Durable transaction has unfinished child jobs" -> "UNFINISHED_CHILD"
                         caughtForeign && failure is IllegalStateException -> "ROLLBACK_ONLY"
+                        caughtEscaped && failure is IllegalStateException -> "ROLLBACK_ONLY"
                         failure is IllegalStateException && failure.message?.startsWith("Timer owner writes require") == true -> "BAD_SCOPE"
                         caughtStale && (failure is TimerOwnerChanged || failure is IllegalStateException) -> "ROLLBACK_ONLY"
                         failure is IllegalStateException && mode in setOf("unprepared", "escaped", "foreign", "child") -> "BAD_SCOPE"
