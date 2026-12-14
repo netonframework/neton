@@ -81,11 +81,11 @@ class CommittedDelivery(internal val db: DbContext) {
             return rid
         }
         return with(db) {
-            val inserted = fetchAll("""
+            val inserted = insertInboxRow("""
                 INSERT INTO nd_dc03_inbox(namespace,tenant,source_id,target_id,message_id,invocation_id,digest,expires_at)
                 SELECT :ns,:tenant,:src,:dst,:msg,:op,:digest,:expiry WHERE :expiry > extract(epoch from clock_timestamp())
                 ON CONFLICT DO NOTHING RETURNING receipt_id::text AS rid,expires_at>extract(epoch FROM clock_timestamp()) AS in_window
-            """.trimIndent(), parameters).singleOrNull()
+            """.trimIndent(), parameters)
             checkNew(inserted)
             if (inserted != null) return@with joinedMutation {
                 // The effect can run arbitrary local SQL. A changed receipt must abort even a caught JOIN.
@@ -102,11 +102,11 @@ class CommittedDelivery(internal val db: DbContext) {
                 if (canonical.string("digest") != id.requestDigest || canonical.long("expires_at") != expiresAt) {
                     throw DeliveryConflict()
                 }
-                val alias = fetchAll("""
+                val alias = insertInboxRow("""
                     INSERT INTO nd_dc03_inbox(namespace,tenant,source_id,target_id,message_id,invocation_id,digest,expires_at,is_alias)
                     SELECT :ns,:tenant,:src,:dst,:msg,:op,:digest,:expiry,true WHERE :expiry > extract(epoch from clock_timestamp())
                     ON CONFLICT DO NOTHING RETURNING $rowFields,expires_at>extract(epoch FROM clock_timestamp()) AS in_window
-                """.trimIndent(), parameters).singleOrNull().also { checkNew(it) }
+                """.trimIndent(), parameters).also { checkNew(it) }
                 if (alias == null) find(id) ?: missingReceipt()
                 else joinedMutation {
                     val stored = verifyStored(alias.string("rid"), alias = true)

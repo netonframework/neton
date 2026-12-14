@@ -217,6 +217,66 @@ def run(binary):
         print("DC-14/DC-25 PASS: worker crash, stable 202, message alias shares canonical result, one effect")
 
 
+def async_insert_effects(binary):
+    with ExitStack() as stack:
+        uri, sql = stack.enter_context(database("receiver"))
+        token = secrets.token_hex(32)
+        sql("""
+            CREATE TABLE receipt_gate(id integer PRIMARY KEY);
+            INSERT INTO receipt_gate VALUES (1);
+            CREATE TABLE inbox_business_write(
+                attempt bigserial PRIMARY KEY, message_id text NOT NULL, canonical_message_id text, receipt_id uuid NOT NULL
+            );
+            CREATE FUNCTION witness_inbox_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                INSERT INTO inbox_business_write(message_id,canonical_message_id,receipt_id)
+                VALUES (NEW.message_id,NEW.canonical_message_id,NEW.receipt_id);
+                RETURN NEW;
+            END $$;
+            CREATE TRIGGER witness_inbox_insert BEFORE INSERT ON nd_async_inbox
+                FOR EACH ROW EXECUTE FUNCTION witness_inbox_insert();
+        """)
+        expiry = int(sql("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint+300;"))
+        identity = dict(protocolVersion=1, namespace="dc03", tenant="local", source="orders", target="ledger",
+                        messageId="original", invocationId="credit-witness",
+                        requestDigest=hashlib.sha256(b"credit:v1:7").hexdigest())
+
+        def accept(message):
+            key = dict(identity, messageId=message)
+            wire = json.dumps(dict(identity=key, amount=7, expiresAt=expiry))
+            status, body = request(port, "/async/accept", wire, token)
+            expect(status, 202)
+            receipt = json.loads(body)
+            expect(receipt["identity"], key)
+            expect(receipt["state"], "RECEIVED")
+            return receipt
+
+        def witnessed(attempts, committed):
+            # Sequence increments survive savepoint rollback; the business rows must not.
+            expect(sql("SELECT last_value FROM inbox_business_write_attempt_seq WHERE is_called;"), str(attempts))
+            expect(sql("SELECT attempt,message_id,canonical_message_id,receipt_id "
+                       "FROM inbox_business_write ORDER BY attempt;"), committed)
+
+        with hold_table(sql, "receipt_gate") as blocked:
+            worker, port = start(stack, binary, "receiver", uri, token, async_inbox=True)
+            blocked(1)
+            original = accept("original")
+            first = f"1|original||{original['receiptId']}"
+            witnessed(1, first)
+            expect(accept("original"), original)
+            witnessed(2, first)
+            # Attempt 3 loses the invocation conflict; only attempt 4 inserts the alias.
+            alias = accept("alias")
+            expect(alias["receiptId"] != original["receiptId"], True)
+            pair = first + f"\n4|alias|original|{alias['receiptId']}"
+            witnessed(4, pair)
+            expect(accept("alias"), alias)
+            witnessed(5, pair)
+            expect(sql("SELECT count(*) FROM nd_async_inbox;"), "2")
+            stop(worker)
+        print("DC-54 PASS: only fresh async Inbox messages and aliases commit BEFORE INSERT business writes")
+
+
 def suppressed_join(binary):
     with ExitStack() as stack:
         uri, sql = stack.enter_context(database("receiver"))
@@ -1187,6 +1247,7 @@ if __name__ == "__main__":
     decision_deadline(binary, during_sink=True)
     fan_out_targets(binary)
     suppressed_join(binary)
+    async_insert_effects(binary)
     run(binary)
     for async_profile in (False, True):
         deadline_on_insert(binary, async_profile)

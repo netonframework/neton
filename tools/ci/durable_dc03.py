@@ -446,10 +446,60 @@ def run(binary):
         expect(receiver_sql("SELECT count(*) FROM nd_dc03_inbox;"), "3")
         expect(receiver_sql("SELECT balance,applies FROM ledger;"), "21|3")
         receiver_sql("ALTER TABLE ledger DROP CONSTRAINT fixture_limit;")
+        # Statement triggers see even an empty SELECT; row triggers also see discarded conflicts.
+        receiver_sql("""
+            CREATE TABLE inbox_insert_witness(level_name text NOT NULL, message_id text, is_alias boolean);
+            CREATE FUNCTION witness_inbox_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                IF TG_LEVEL='STATEMENT' THEN
+                    INSERT INTO inbox_insert_witness(level_name) VALUES (TG_LEVEL);
+                    RETURN NULL;
+                END IF;
+                INSERT INTO inbox_insert_witness VALUES (TG_LEVEL,NEW.message_id,NEW.is_alias);
+                RETURN NEW;
+            END $$;
+            CREATE TRIGGER witness_statement BEFORE INSERT ON nd_dc03_inbox
+                FOR EACH STATEMENT EXECUTE FUNCTION witness_inbox_insert();
+            CREATE TRIGGER witness_row BEFORE INSERT ON nd_dc03_inbox
+                FOR EACH ROW EXECUTE FUNCTION witness_inbox_insert();
+            CREATE TABLE fixture_inbox_expiry_commit(message_id text PRIMARY KEY);
+        """)
+        witnesses = """
+            SELECT level_name,message_id,is_alias FROM inbox_insert_witness
+            ORDER BY level_name,message_id;
+        """
         ok = request(second_port, "/receive", raw, token)
         expect(ok[0], 200)
+        canonical_write = f"ROW|{msg['identity']['messageId']}|\nSTATEMENT||"
+        expect(receiver_sql(witnesses), canonical_write)
         expect(request(second_port, "/receive", raw, token), ok)
+        expect(receiver_sql(witnesses), canonical_write)
         expect(receiver_sql("SELECT count(*) FROM nd_dc03_inbox;"), "4")
+        expect(receiver_sql("SELECT balance,applies FROM ledger;"), "30|4")
+
+        receiver_sql("TRUNCATE inbox_insert_witness;")
+        alias_id = dict(msg["identity"], messageId=uuid.uuid4().hex)
+        alias_raw = json.dumps(dict(msg, identity=alias_id))
+        alias = request(second_port, "/receive", alias_raw, token)
+        expect(alias[0], 200)
+        ack = json.loads(alias[1])
+        expect(ack["identity"], alias_id)
+        expect(ack["state"], "SUCCEEDED")
+        expect(ack["receiptId"] != json.loads(ok[1])["receiptId"], True)
+        alias_write = f"ROW|{alias_id['messageId']}|t\nSTATEMENT||"
+        expect(receiver_sql(witnesses), alias_write)
+        expect(request(second_port, "/receive", alias_raw, token), alias)
+        expect(receiver_sql(witnesses), alias_write)
+        expect(receiver_sql("SELECT receipt_id FROM nd_dc03_inbox WHERE message_id=:'id' AND is_alias;",
+                            id=alias_id["messageId"]), ack["receiptId"])
+
+        # A caught expiry in a prepared JOIN commits the outer business write, not the empty INSERT.
+        expired_id = dict(msg["identity"], messageId=uuid.uuid4().hex, invocationId=uuid.uuid4().hex)
+        expired = json.dumps(dict(msg, identity=expired_id, expiresAt=1))
+        expect(request(second_port, "/nested-expiry", expired, token), (410, b"EXPIRED"))
+        expect(receiver_sql("SELECT message_id FROM fixture_inbox_expiry_commit;"), expired_id["messageId"])
+        expect(receiver_sql(witnesses), alias_write)
+        expect(receiver_sql("SELECT count(*),count(*) FILTER (WHERE is_alias) FROM nd_dc03_inbox;"), "5|1")
         expect(receiver_sql("SELECT balance,applies FROM ledger;"), "30|4")
         print("DC-01/DC-03 PASS: producer killed before/after commit; commit observed before lost ACK; both services restarted; wrong ACK rejected; "
               "same envelope replayed; durable receipt matched; duplicate business effect excluded")

@@ -194,13 +194,25 @@ class AsyncInbox private constructor(private val db: DbContext, private val scop
         val bindingArgs = pooledSink?.initialBinding().orEmpty()
         val write: suspend DbContext.() -> AsyncInboxReceipt = {
             pooledSink?.requirePool(this)
-            val inserted = fetchAll("""
+            // Preserve deferred replay diagnostics without flushing a JOIN owner's pending work.
+            val verifyReplay: (suspend () -> Unit)? = if (enlisted != null) null else ({
+                val prior = find(id, snapshot = true)
+                if (prior != null) {
+                    flushDurableWrites { throw InboxUnavailable() }
+                    val current = find(id, snapshot = true) ?: throw InboxUnavailable()
+                    if (current.string("fingerprint") != prior.string("fingerprint") ||
+                        (prior.stringOrNull("result") != null || prior.stringOrNull("rejection") != null) &&
+                        (prior.stringOrNull("result") != current.stringOrNull("result") ||
+                            prior.stringOrNull("rejection") != current.stringOrNull("rejection"))) throw InboxUnavailable()
+                }
+            })
+            val inserted = insertInboxRow("""
                 INSERT INTO nd_async_inbox(namespace,tenant,source_id,target_id,message_id,invocation_id,digest,accept_until,
                     payload$traceColumns$bindingColumns)
                 SELECT :ns,:tenant,:src,:dst,:msg,:inv,:digest,:deadline,:payload$traceValues$bindingValues
                 WHERE :deadline > extract(epoch FROM clock_timestamp()) $bindingDeadline ON CONFLICT DO NOTHING
                 RETURNING accept_until>extract(epoch FROM clock_timestamp()) AS in_window,receipt_id::text AS rid
-            """.trimIndent(), params + traceArgs + bindingArgs).singleOrNull()
+            """.trimIndent(), params + traceArgs + bindingArgs, verifyReplay)
             // The row can wait in INSERT after the input filter has already passed.
             if (inserted?.boolean("in_window") == false) throw DeliveryExpired()
             if (inserted != null) {
@@ -229,12 +241,12 @@ class AsyncInbox private constructor(private val db: DbContext, private val scop
                 """.trimIndent(), scope.params() + ("inv" to id.invocationId)).singleOrNull() ?: throw DeliveryExpired()
                 if (canonical.string("digest") != id.requestDigest || canonical.long("accept_until") != acceptUntil ||
                     canonical.string("payload") != canonicalPayload) throw DeliveryConflict()
-                val alias = fetchAll("""
+                val alias = insertInboxRow("""
                     INSERT INTO nd_async_inbox(namespace,tenant,source_id,target_id,message_id,invocation_id,digest,accept_until,payload,canonical_message_id)
                     SELECT :ns,:tenant,:src,:dst,:msg,:inv,:digest,:deadline,'',:canonical
                     WHERE :deadline > extract(epoch FROM clock_timestamp()) ON CONFLICT DO NOTHING
                     RETURNING accept_until>extract(epoch FROM clock_timestamp()) AS in_window,receipt_id::text AS rid
-                """.trimIndent(), params - "payload" + ("canonical" to canonical.string("message_id"))).singleOrNull()
+                """.trimIndent(), params - "payload" + ("canonical" to canonical.string("message_id")), verifyReplay)
                 if (alias?.boolean("in_window") == false) throw DeliveryExpired()
                 val saved = find(id, snapshot = true) ?: throw DeliveryExpired()
                 if (saved.string("canonical_rid") != canonical.string("rid")) throw InboxUnavailable()
@@ -247,7 +259,7 @@ class AsyncInbox private constructor(private val db: DbContext, private val scop
             }
             if (row.string("payload") != canonicalPayload) throw DeliveryConflict()
             val receipt = row.receipt(id, acceptUntil)
-            // A conflicting insert can still stage deferred writes through BEFORE INSERT.
+            // Pin the authoritative row after discarded attempts have been rolled back.
             val fingerprint = row.string("fingerprint")
             val canonical = inserted != null
             val reserved = row.string("canonical_rid").takeIf { !canonical && row.boolean("bound") }

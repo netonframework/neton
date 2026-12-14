@@ -6,6 +6,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import neton.database.api.DbContext
+import neton.database.api.Row
 import neton.database.api.DbTransactionBridgeApi
 import neton.database.api.markTransactionRollbackOnly
 import neton.database.api.transactionIdentity
@@ -183,6 +184,19 @@ internal suspend fun <R> DbContext.inboxTransaction(
             }
         }
     }
+}
+
+// ON CONFLICT and suppressed inserts can leave trigger writes even with no RETURNING row.
+internal suspend fun DbContext.insertInboxRow(sql: String, params: Map<String, Any?>,
+    beforeDiscard: (suspend () -> Unit)? = null): Row? {
+    execute("SAVEPOINT nd_inbox_attempt")
+    val row = fetchAll(sql, params).singleOrNull()
+    if (row == null) {
+        beforeDiscard?.invoke()
+        execute("ROLLBACK TO SAVEPOINT nd_inbox_attempt")
+    }
+    execute("RELEASE SAVEPOINT nd_inbox_attempt")
+    return row
 }
 
 /** Never acquire a migration gate after the caller has taken business locks. */
