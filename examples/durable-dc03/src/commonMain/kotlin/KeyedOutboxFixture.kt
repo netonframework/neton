@@ -764,7 +764,7 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
                 "legacy-bus", "legacy-bus-caught", "legacy-bus-reverse", "legacy-bus-duplicate")
             for (op in legacyRoutes + listOf("plain", "batch", "batch-join", "submit", "submit-other", "find", "find-other", "find-tenant", "find-next", "find-command",
                 "join", "late-id", "rollback", "unfinished-child", "caught-join", "caught-admission",
-                "ddl-admission", "misuse")) post("/outbox/$op") { ctx ->
+                "ddl-admission", "wrong-writer", "wrong-writer-join", "misuse")) post("/outbox/$op") { ctx ->
                 if (ctx.request.headers["Authorization"] != auth) {
                     ctx.response.status = HttpStatus.UNAUTHORIZED
                     ctx.response.text("unauthorized")
@@ -920,6 +920,31 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
                                 execute("INSERT INTO outbox_fixture_business(submission_key) VALUES (:key)",
                                     mapOf("key" to "conflict-${input.key}"))
                                 "CAUGHT_CONFLICT"
+                            }
+                        }
+                        "wrong-writer", "wrong-writer-join" -> {
+                            var caught: IllegalStateException? = null
+                            try {
+                                db.transaction(outbox) {
+                                    check(execute("INSERT INTO outbox_fixture_business(submission_key) VALUES (:key)",
+                                        mapOf("key" to input.key)) == 1L)
+                                    outbox.enqueue(input.submission())
+                                    try {
+                                        if (op == "wrong-writer") {
+                                            nextRoute.enqueue(input.copy(key = "wrong-${input.key}").submission())
+                                        } else {
+                                            db.transaction(nextRoute) { throw AssertionError("Wrong writer entered JOIN") }
+                                        }
+                                    } catch (failure: IllegalStateException) {
+                                        caught = failure
+                                    }
+                                    // Return normally: only the bridge may force the owner to roll back.
+                                    "UNEXPECTED_COMMIT"
+                                }
+                            } catch (failure: IllegalStateException) {
+                                if (failure !== caught) throw failure
+                                ctx.response.status = HttpStatus.CONFLICT
+                                "ROLLED_BACK"
                             }
                         }
                         "caught-join" -> db.transaction(outbox) {

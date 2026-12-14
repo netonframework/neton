@@ -12,6 +12,48 @@ from pathlib import Path
 from durable_dc03 import ROOT, _hold_fixture_lock, database, expect, hold_table, request, start
 
 
+def wrong_writer_rollback(binary):
+    for slots in (False, True):
+        with ExitStack() as stack:
+            uri, sql = stack.enter_context(database("outbox"))
+            if slots:
+                sql((ROOT / "neton-durable/sql/postgresql/V079__outbox_submission_slots.sql").read_text())
+            token = secrets.token_hex(32)
+            _, port = start(stack, binary, "outbox", uri, token)
+            deadline = int(sql("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint+600;"))
+            # Nontransactional witnesses distinguish a real rollback from an early refusal.
+            sql("""
+                CREATE SEQUENCE business_seen;
+                CREATE SEQUENCE event_seen;
+                CREATE FUNCTION witness_writer() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN PERFORM nextval(TG_ARGV[0]::regclass); RETURN NEW; END $$;
+                CREATE TRIGGER witness_business AFTER INSERT ON outbox_fixture_business
+                    FOR EACH ROW EXECUTE FUNCTION witness_writer('business_seen');
+                CREATE TRIGGER witness_event AFTER INSERT ON nd_outbox
+                    FOR EACH ROW EXECUTE FUNCTION witness_writer('event_seen');
+            """)
+            for n, route in enumerate(("wrong-writer", "wrong-writer-join"), 1):
+                wire = json.dumps(dict(key=route, payload="7", deadline=deadline))
+                reply = request(port, "/outbox/" + route, wire, token)
+                expect(sql("""SELECT b.last_value,b.is_called,e.last_value,e.is_called
+                              FROM business_seen b,event_seen e;"""), f"{n}|t|{n}|t")
+                expect(sql("""SELECT (SELECT count(*) FROM outbox_fixture_business),
+                                     (SELECT count(*) FROM nd_submission),
+                                     (SELECT count(*) FROM nd_outbox);"""), "0|0|0")
+                if slots:
+                    expect(sql("SELECT count(operation_id) FROM nd_submission_slot;"), "0")
+                expect(reply, (409, b"ROLLED_BACK"))
+                expect(request(port, "/outbox/find", wire, token), (200, b"NOT_FOUND"))
+            expect(request(port, "/outbox/misuse", wire, token), (200, b"REJECTED"))
+            status, receipt = request(port, "/outbox/join", wire, token)
+            expect(status, 200)
+            expect(request(port, "/outbox/find", wire, token), (200, receipt))
+            expect(sql("""SELECT s.operation_id FROM outbox_fixture_business b
+                          JOIN nd_submission s USING(submission_key) JOIN nd_outbox o USING(operation_id);"""),
+                   receipt.decode())
+    print("DC-54 Outbox PASS: caught wrong-generation enqueue and JOIN roll back business, key, event and slot")
+
+
 def statement_admission(binary):
     with ExitStack() as stack:
         uri, sql = stack.enter_context(database("outbox"))
@@ -617,8 +659,12 @@ if __name__ == "__main__":
     focused.add_argument("--statement-admission-only", action="store_true")
     focused.add_argument("--ddl-admission-only", action="store_true")
     focused.add_argument("--check-race-only", action="store_true")
+    focused.add_argument("--wrong-writer-only", action="store_true")
     args = parser.parse_args()
     binary = str(args.binary.resolve())
+    if args.wrong_writer_only:
+        wrong_writer_rollback(binary)
+        raise SystemExit(0)
     if not args.statement_admission_only and not args.ddl_admission_only:
         check_admission_race(binary)
         check_admission_race(binary, domain=True)
@@ -632,6 +678,7 @@ if __name__ == "__main__":
     if args.statement_admission_only:
         raise SystemExit(0)
     verify_persisted_event(binary)
+    wrong_writer_rollback(binary)
     unfinished_child(binary)
     mixed_deadlines(binary)
     run(binary)

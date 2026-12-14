@@ -102,8 +102,8 @@ internal class TimerTransaction(
 
     suspend fun <R> mutate(resource: DurableTimers, slot: String?, block: suspend DbContext.() -> R, stale: (R) -> Boolean): R {
         requireOwner()
-        check(resource === timers) { "Cannot use another timer resource in a prepared transaction" }
         return rollbackOnFailure {
+            check(resource === timers) { "Cannot use another timer resource in a prepared transaction" }
             check(slot == null || slot != settlingSlot) { "Only lease settlement may change the firing timer" }
             block(db).also { if (stale(it)) throw TimerOwnerChanged() }
         }
@@ -122,9 +122,12 @@ internal class TimerTransaction(
             check(context === db) { "Timer writes require their exact bound DbContext" }
             val joined = currentCoroutineContext()[Key]
             if (db.transactionIdentity() != null) {
-                check(joined != null && joined.binding === binding) { "Timer writes require a prepared timer transaction" }
+                check(joined != null) { "Timer writes require a prepared timer transaction" }
                 joined.requireOwner()
-                return joined.rollbackOnFailure { block(db, joined.capability) }
+                return joined.rollbackOnFailure {
+                    check(joined.binding === binding) { "Timer writes require a prepared timer transaction" }
+                    block(db, joined.capability)
+                }
             }
             check(joined == null) { "Unexpected timer transaction scope" }
             val timers = resolve()

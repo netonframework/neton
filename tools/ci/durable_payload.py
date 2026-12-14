@@ -375,7 +375,7 @@ def run(binary):
         expect(call("put", f"{key}|hello"), (200, b"STORED"))
         expect(call("stage", f"{key}|{upload_token}"), (200, b"STAGED"))
         verify_attach_atomicity(sql, call, "attach", f"{key}|owner")
-        # Outer failure, caught JOIN and unfinished child each insert a reference.
+        # Outer failure, caught JOIN, two wrong catalogs and unfinished child each insert a reference.
         # Sequence increments survive rollback; none may flush deferred writes.
         sql("""
             CREATE SEQUENCE fixture_ref_inserted;
@@ -394,8 +394,8 @@ def run(binary):
                 DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION fixture_ref_witness('fixture_ref_deferred');
         """)
         expect(call("reference-bridge-check", f"{key}|owner"), (200, b"VERIFIED"))
-        expect(sql("SELECT last_value FROM fixture_ref_inserted;"), "3")
-        expect(sql("SELECT last_value,is_called FROM fixture_post_join;"), "1|t")
+        expect(sql("SELECT last_value FROM fixture_ref_inserted;"), "5")
+        expect(sql("SELECT last_value,is_called FROM fixture_post_join;"), "3|t")
         expect(sql("SELECT is_called FROM fixture_ref_deferred;"), "f")
         expect(state(key), "STAGED")
         expect(sql("SELECT count(*) FROM nd_payload_ref;"), "0")
@@ -415,7 +415,7 @@ def run(binary):
                 blocked(2)
             expect(attaching.result(), (200, b"ATTACHED"))
             expect(collecting.result(), (409, b"REFUSED"))
-            expect(sql("SELECT last_value FROM fixture_ref_inserted;"), "4")
+            expect(sql("SELECT last_value FROM fixture_ref_inserted;"), "6")
             expect(sql("SELECT last_value,is_called FROM fixture_ref_deferred;"), "1|t")
             sql("""
                 DROP TRIGGER fixture_ref_inserted ON nd_payload_ref;

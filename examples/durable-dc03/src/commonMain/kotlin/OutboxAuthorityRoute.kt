@@ -66,7 +66,8 @@ private data class PreparedRegistration(val plan: FixtureResultRegistration,
 @Serializable
 private data class AuthorityFanOutInput(val key: String, val payload: String, val deadline: Long,
     val prepared: Boolean = false, val rollBack: Boolean = false,
-    val query: DurableQueryCommand? = null, val eventKey: String? = null, val failJoin: Boolean = false)
+    val query: DurableQueryCommand? = null, val eventKey: String? = null, val failJoin: Boolean = false,
+    val wrongScopeAfterWrite: Boolean = false)
 
 private class AuthorityQueryRollback : Exception()
 
@@ -247,6 +248,7 @@ internal fun RequestEngine.outboxAuthorityStatusRoute(db: DbContext, read: Outbo
             ctx.response.text("unauthorized")
             return@post null
         }
+        var rejectedScope: Throwable? = null
         val (status, body) = try {
             val input = Json.decodeFromString<AuthorityFanOutInput>(ctx.request.text())
             val targets = listOf("audit", "ledger").map { OutboxFanOutTarget(it, "notifications") }
@@ -278,6 +280,14 @@ internal fun RequestEngine.outboxAuthorityStatusRoute(db: DbContext, read: Outbo
                         input.eventKey?.let { joined.enqueueEvent(AuthoritySubmission(it, input.payload, input.deadline).submission()) }
                         if (input.failJoin) throw AuthorityQueryRollback()
                     }
+                    if (input.wrongScopeAfterWrite) {
+                        rejectedScope = runCatching {
+                            transaction(read, scope.copy(tenant = "other")) {
+                                throw AssertionError("Foreign routed JOIN entered its block")
+                            }
+                        }.exceptionOrNull()
+                        check(rejectedScope is IllegalStateException)
+                    }
                     group
                 } catch (_: AuthorityQueryRollback) {
                     null
@@ -296,6 +306,9 @@ internal fun RequestEngine.outboxAuthorityStatusRoute(db: DbContext, read: Outbo
             HttpStatus.CONFLICT to "ROLLED_BACK"
         } catch (_: SubmissionConflict) {
             HttpStatus.CONFLICT to "CONFLICT"
+        } catch (failure: IllegalStateException) {
+            if (failure === rejectedScope) HttpStatus.CONFLICT to "ROLLBACK_ONLY"
+            else HttpStatus.SERVICE_UNAVAILABLE to "COMMIT_UNKNOWN"
         } catch (_: Exception) {
             HttpStatus.SERVICE_UNAVAILABLE to "COMMIT_UNKNOWN"
         }

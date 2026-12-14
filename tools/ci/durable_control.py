@@ -988,6 +988,7 @@ def prepared_timer(binary):
         sql("""
             CREATE SEQUENCE fixture_timer_inserted;
             CREATE SEQUENCE fixture_timer_deferred;
+            CREATE SEQUENCE fixture_timer_foreign_caught;
             CREATE FUNCTION fixture_timer_witness() RETURNS trigger LANGUAGE plpgsql AS $$
             BEGIN
                 PERFORM nextval(TG_ARGV[0]::regclass);
@@ -1006,6 +1007,14 @@ def prepared_timer(binary):
         expect(sql("SELECT is_called FROM fixture_timer_deferred;"), "f")
         expect(state(), unchanged)
 
+        for n, mode in enumerate(("catch-foreign-cancel", "catch-foreign-join"), 1):
+            expect(mutation(mode, owner), (409, b"ROLLBACK_ONLY"))
+            expect(sql("SELECT last_value FROM fixture_timer_bridge_entered;"), str(3 + n))
+            expect(sql("SELECT last_value FROM fixture_timer_inserted;"), str(1 + n))
+            expect(sql("SELECT last_value,is_called FROM fixture_timer_foreign_caught;"), f"{n}|t")
+            expect(sql("SELECT is_called FROM fixture_timer_deferred;"), "f")
+            expect(state(), unchanged)
+
         def committed(mode, previous):
             status, raw = mutation(mode, previous)
             expect(status, 200)
@@ -1018,13 +1027,13 @@ def prepared_timer(binary):
 
         scheduled = committed("commit", owner)
         expect(state(), f"1|{owner['incarnation']}|{scheduled['generation']}|1")
-        expect(sql("SELECT last_value FROM fixture_timer_inserted;"), "2")
+        expect(sql("SELECT last_value FROM fixture_timer_inserted;"), "4")
         expect(sql("SELECT last_value,is_called FROM fixture_timer_deferred;"), "1|t")
         sql("""
             DROP TRIGGER fixture_timer_inserted ON nd_timer;
             DROP TRIGGER fixture_timer_deferred ON nd_timer;
             DROP FUNCTION fixture_timer_witness();
-            DROP SEQUENCE fixture_timer_inserted,fixture_timer_deferred;
+            DROP SEQUENCE fixture_timer_inserted,fixture_timer_deferred,fixture_timer_foreign_caught;
         """)
         timer = """
             SELECT state,due_ms FROM nd_timer WHERE scope='fixture' AND slot='prepared-timer' AND generation=:'generation';

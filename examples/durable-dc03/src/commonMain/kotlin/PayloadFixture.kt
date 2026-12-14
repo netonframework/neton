@@ -557,6 +557,25 @@ internal fun payloadFixture(args: Array<String>, port: Int, auth: String, db: Db
                                             mapOf("id" to owner)) == 1L)
                                     }
                                 }.exceptionOrNull() === rollback)
+                                for (nested in listOf(false, true)) {
+                                    var rejected: Throwable? = null
+                                    val aborted = runCatching {
+                                        db.transaction(catalog) {
+                                            check(fetchAll("SELECT 1 FROM fixture_payload_owner WHERE id=:id FOR UPDATE",
+                                                mapOf("id" to owner)).isNotEmpty())
+                                            check(catalog.attach(key, owner))
+                                            val other = PayloadCatalog(db, "local")
+                                            rejected = runCatching {
+                                                if (nested) transaction(other) { throw AssertionError("Foreign catalog admitted") }
+                                                else other.detach(key, owner)
+                                            }.exceptionOrNull()
+                                            check(rejected is IllegalStateException)
+                                            check(execute("UPDATE fixture_payload_owner SET id=id WHERE id=:id",
+                                                mapOf("id" to owner)) == 1L)
+                                        }
+                                    }.exceptionOrNull()
+                                    check(rejected != null && aborted === rejected)
+                                }
                                 val unfinished = runCatching {
                                     db.transaction<Unit>(catalog) {
                                         check(fetchAll("SELECT 1 FROM fixture_payload_owner WHERE id=:id FOR UPDATE",

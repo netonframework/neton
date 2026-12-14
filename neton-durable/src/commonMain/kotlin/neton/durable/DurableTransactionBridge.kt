@@ -88,10 +88,10 @@ internal class DurableTransactionBridge(private val db: DbContext, private val w
         check(context === db) { "Routed Outbox requires the bound target" }
         if (db.transactionIdentity() != null) {
             requireEnlisted()
-            val route = currentCoroutineContext()[Enlistment]?.route
-            check(route != null && route.authority === authority && route.scope == scope) {
-                "Only the original routed Outbox and scope may join"
-            }
+            val proof = checkNotNull(currentCoroutineContext()[Enlistment])
+            val route = proof.route
+            if (route == null || route.authority !== authority || route.scope != scope)
+                rejectBinding(proof, "Only the original routed Outbox and scope may join")
             return db.joinedMutation { block(route.handle) }
         }
         check(currentCoroutineContext()[Enlistment] == null)
@@ -100,8 +100,10 @@ internal class DurableTransactionBridge(private val db: DbContext, private val w
         return open(write = true, block = {
             target.requireCurrentActivation(activation)
             val handle = prepare()
-            checkNotNull(currentCoroutineContext()[Enlistment]).route = Route(authority, scope, handle)
-            verifyAtOwnerExit {
+            val proof = checkNotNull(currentCoroutineContext()[Enlistment])
+            proof.route = Route(authority, scope, handle)
+            // The routing fence is admission, not a staged message.
+            proof.checks.add {
                 db.lockWriter(write = true)
                 target.requireCurrentActivation(activation)
             }
@@ -206,15 +208,26 @@ internal class DurableTransactionBridge(private val db: DbContext, private val w
         return db.lockWriter(write = true).string("writer_tuple")
     }
 
+    // A failed second write must not publish a partial batch, even if the owner
+    // catches the error. A rejected probe before the first intent stays read-only.
+    private suspend fun rejectBinding(proof: Enlistment, message: String): Nothing {
+        val failure = IllegalStateException(message)
+        if (proof.hasIntent) db.markTransactionRollbackOnly(failure)
+        throw failure
+    }
+
     suspend fun requireEnlisted() {
         val context = currentCoroutineContext()
         context.ensureActive()
         val proof = context[Enlistment]
-        check(proof != null && proof.write && proof.db === db && proof.writer == writer &&
+        check(proof != null && proof.write && proof.db === db &&
             proof.owner != null && proof.owner === context[Job] && proof.identity === db.transactionIdentity()) {
             "Outbox enqueue requires an active, prepared transaction in the owning coroutine"
         }
-        check(!proof.shared || eventOnly) { "Cannot upgrade shared event admission to a composite writer" }
+        if (proof.writer != writer)
+            rejectBinding(proof, "Outbox enqueue requires an active, prepared transaction in the owning coroutine")
+        if (proof.shared && !eventOnly)
+            rejectBinding(proof, "Cannot upgrade shared event admission to a composite writer")
         db.requireDurableCommit()
     }
 
@@ -234,6 +247,7 @@ internal class DurableTransactionBridge(private val db: DbContext, private val w
         requireEnlisted()
         val proof = checkNotNull(currentCoroutineContext()[Enlistment])
         proof.checks.add(check)
+        proof.hasIntent = true
         if (acceptUntil != null) {
             proof.earliest = minOf(proof.earliest ?: acceptUntil, acceptUntil)
         }
@@ -371,6 +385,7 @@ internal class DurableTransactionBridge(private val db: DbContext, private val w
         AbstractCoroutineContextElement(Enlistment) {
         var owner: Job? = null
         var shared = false
+        var hasIntent = false
         var emptyInsertSafe = false
         var route: Route? = null
         var earliest: Long? = null

@@ -6,6 +6,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import neton.database.api.DbContext
 import neton.database.api.DbTransactionBridgeApi
+import neton.database.api.markTransactionRollbackOnly
 import neton.database.api.requireDurableOwnerExit
 import neton.database.api.transactionIdentity
 import kotlin.coroutines.AbstractCoroutineContextElement
@@ -64,8 +65,13 @@ internal class PayloadReferenceTransaction(private val db: DbContext, private va
         val context = currentCoroutineContext()
         context.ensureActive()
         val proof = context[Proof]
-        check(proof != null && proof.bridge === this && proof.owner != null && proof.owner === context[Job] &&
+        check(proof != null && proof.bridge.db === db && proof.owner != null && proof.owner === context[Job] &&
             proof.identity === db.transactionIdentity()) { "Payload references require their prepared owner transaction" }
+        if (proof.bridge !== this) {
+            val failure = IllegalStateException("Payload references require their prepared owner transaction")
+            if (proof.checks.isNotEmpty()) db.markTransactionRollbackOnly(failure)
+            throw failure
+        }
     }
 
     // A JOIN may detach and reattach. Keep the first object identity and the last intent per owner.

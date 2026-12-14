@@ -968,6 +968,11 @@ def verify_prepared_cutover(binary):
         expect(tgt("SELECT count(*) FROM nd_outbox;"), "4")
         expect(tgt("SELECT count(*) FROM fixture_fanout_effect;"), "1")
         expect(tgt("SELECT count(*) FROM nd_result_target;"), "0")
+        expect(request(port, routed_path, json.dumps(dict(json.loads(composed), wrongScopeAfterWrite=True)), token),
+               (409, b"ROLLBACK_ONLY"))
+        expect(tgt("SELECT count(*) FROM nd_outbox;"), "4")
+        expect(tgt("SELECT count(*) FROM fixture_fanout_effect;"), "1")
+        expect(tgt("SELECT count(*) FROM nd_result_target;"), "0")
         # Inject loss of the local activation at commit, after resolving the source.
         activation = tgt("SELECT receipt_id FROM nd_migration_activation;")
         tgt("""
