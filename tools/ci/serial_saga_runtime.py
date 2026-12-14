@@ -760,6 +760,61 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             progress()
             expect(traffic[("/serial/dispatch", "reserve")], 1)
             print("DC-18 scope PASS: one first writer, no implicit legacy rebinding, original permit after restart")
+
+            race_uri, race_sql = stack.enter_context(database("coordinator"))
+            install(race_sql)
+            race_sql("""
+                CREATE TABLE fixture_scope_gate(id integer PRIMARY KEY);
+                INSERT INTO fixture_scope_gate VALUES (1);
+                CREATE SEQUENCE scope_insert_attempt;
+                CREATE TABLE fixture_scope_effect(attempt bigint NOT NULL);
+                CREATE FUNCTION witness_scope_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    INSERT INTO fixture_scope_effect VALUES (nextval('scope_insert_attempt'));
+                    PERFORM id FROM fixture_scope_gate;
+                    RETURN NEW;
+                END $$;
+                CREATE TRIGGER witness_scope_insert BEFORE INSERT ON ns_serial_saga_scope_capacity
+                    FOR EACH ROW EXECUTE FUNCTION witness_scope_insert();
+            """)
+            writers = [boot(race_uri, capacity_pool="disabled")[1] for _ in range(2)]
+            expect(race_sql(binding), "")
+            keys = ("scope-left", "scope-right")
+            starts = [json.dumps(dict(key=key, version=1, input="order-7")) for key in keys]
+            with ThreadPoolExecutor(2) as batch:
+                with _hold_fixture_lock(race_sql, """
+                    LOCK TABLE fixture_scope_gate IN ACCESS EXCLUSIVE MODE; SELECT pg_backend_pid();
+                """.strip(), "first unpooled scope inserts") as blocked:
+                    pending = [batch.submit(request, at, "/serial/start", wire, token)
+                               for at, wire in zip(writers, starts)]
+                    blocked(2)
+                    # The helper counts transitive blockers too. Both backends must be inside the trigger.
+                    expect(race_sql("""
+                        SELECT count(DISTINCT pid) FROM pg_locks
+                        WHERE database=(SELECT oid FROM pg_database WHERE datname=current_database())
+                          AND relation='fixture_scope_gate'::regclass AND mode='AccessShareLock' AND NOT granted;
+                    """), "2")
+                results = [future.result(timeout=10) for future in pending]
+            expect([status for status, _ in results], [200, 200])
+            expect(len({body for _, body in results}), 2)
+
+            def check_scope_race():
+                expect(race_sql("SELECT last_value,is_called FROM scope_insert_attempt;"), "2|t")
+                expect(race_sql("SELECT count(*) FROM fixture_scope_effect;"), "1")
+                expect(race_sql(binding), "disabled")
+                expect(race_sql("""
+                    SELECT start_key,replace(saga_id::text,'-','') FROM ns_saga_start ORDER BY start_key;
+                """), "\n".join(f"{key}|{body.decode()}" for key, (_, body) in zip(keys, results)))
+                expect(race_sql("""
+                    SELECT (SELECT count(*) FROM ns_serial_saga), (SELECT count(*) FROM ns_serial_saga_intent),
+                           (SELECT count(*) FROM ns_serial_saga_pending_capacity);
+                """), "2|2|0")
+
+            check_scope_race()
+            for at, wire, result in zip(reversed(writers), starts, results):
+                expect(request(at, "/serial/start", wire, token), result)
+            check_scope_race()
+            print("DC-18 scope PASS: two unpooled starts, one committed binding effect, stable cross-instance replay")
             return
         if version_rollout:
             v1 = json.dumps(dict(key="original-v1", version=1, input="order-v1"))
@@ -4112,6 +4167,22 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             expect(coordinator("SELECT count(*) FROM ns_serial_saga_command_scope JOIN missing_domain USING(command_scope);"), "0")
             coordinator("INSERT INTO ns_serial_saga_command_scope SELECT * FROM missing_domain; DROP TABLE missing_domain;")
             expect(call("recover-status", wire, operator), (200, body))
+
+            def verify_registered_replay(sql, commands):
+                sql("""
+                    CREATE SEQUENCE command_registry_attempt;
+                    CREATE FUNCTION witness_registry() RETURNS trigger LANGUAGE plpgsql AS $$
+                    BEGIN PERFORM nextval('command_registry_attempt'); RETURN NULL; END $$;
+                    CREATE TRIGGER witness_registry BEFORE INSERT ON ns_serial_saga_command_scope
+                        FOR EACH STATEMENT EXECUTE FUNCTION witness_registry();
+                """)
+                for action, payload, expected in commands:
+                    expect(call(action, payload, operator), expected)
+                    expect(sql("SELECT is_called FROM command_registry_attempt;"), "f")
+                sql("DROP TRIGGER witness_registry ON ns_serial_saga_command_scope; "
+                    "DROP FUNCTION witness_registry(); DROP SEQUENCE command_registry_attempt;")
+
+            verify_registered_replay(coordinator, [("recover", wire, (200, body))])
             if dynamic_commands:
                 coordinator("""
                     CREATE TABLE prior_recovery AS SELECT * FROM ns_serial_saga_recovery_evidence;
@@ -4783,6 +4854,10 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 for query in (key, by_id):
                     expect(call("management-audit", query, operator), audit_reply)
             print("DC-31/DC-39 PASS: crossed recovery evidence rejected on audit, migration replay and original-key lookup")
+            verify_registered_replay(target, [("cancel", cancel_wire, cancel_reply),
+                                              ("archive", archive_wire, (200, archived_receipt)),
+                                              ("recover", wire, (200, body))])
+            expect((target(audit_sql), target(archived_sql)), before)
             recovery_lookup = json.dumps(dict(plan=json.loads(plan), receiptId=receipt))
             target("""
                 CREATE TABLE saved_registry AS SELECT * FROM ns_serial_saga_command_scope

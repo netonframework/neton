@@ -110,6 +110,14 @@ internal suspend fun DbContext.limitSerialSagaWaits(lockMillis: Int = 1000, stat
 
 internal enum class SerialSagaResultAdmission { ACTIVE, EVIDENCE_ONLY, FENCED }
 
+// Registration races may resolve to a compatible winner. Keep its row, not the
+// loser's speculative trigger writes, without flushing the caller's constraints.
+private suspend fun DbContext.registerSerialBinding(sql: String, args: Map<String, Any?>) {
+    execute("SAVEPOINT ns_serial_binding")
+    if (execute(sql, args) == 0L) execute("ROLLBACK TO SAVEPOINT ns_serial_binding")
+    execute("RELEASE SAVEPOINT ns_serial_binding")
+}
+
 // Under the scope lock. Only a first start or a pinned plan may choose a pool.
 // A worker polling an empty scope must not fix the application's configuration.
 internal suspend fun DbContext.serialSagaPoolMatches(
@@ -127,7 +135,7 @@ internal suspend fun DbContext.serialSagaPoolMatches(
     """.trimIndent(), scope.serialArgs).isNotEmpty()
     if (existing) return lookup() == true
     if (!bind) return null
-    execute("""
+    registerSerialBinding("""
         INSERT INTO ns_serial_saga_scope_capacity(namespace,tenant,caller_scope,pool)
         VALUES (:ns,:tenant,:caller,:pool) ON CONFLICT DO NOTHING
     """.trimIndent(), args)
@@ -212,23 +220,21 @@ internal suspend fun DbContext.registerSerialCommand(scope: SagaStartScope, hash
     val args = scope.serialArgs + ("hash" to hash)
     // Only a new domain may be registered by a submission. Replaying an existing
     // command cannot supply the missing ownership evidence for its entire history.
-    if (fetchAll("""
-        SELECT 1 WHERE EXISTS (SELECT FROM nd_management_command WHERE scope=:hash)
-          AND NOT EXISTS (SELECT FROM ns_serial_saga_command_scope WHERE $SERIAL_SCOPE AND command_scope=:hash)
-    """.trimIndent(), args).isNotEmpty()) throw CommandEvidenceUnavailable()
-    if (!typed) {
-        execute("""
-            INSERT INTO ns_serial_saga_command_scope(namespace,tenant,caller_scope,command_scope)
-            VALUES (:ns,:tenant,:caller,:hash) ON CONFLICT (namespace,tenant,caller_scope,command_scope) DO NOTHING
-        """.trimIndent(), args)
-        return
-    }
-    // Do not rewrite or exclusively lock an already registered domain on every command.
-    execute("""
-        INSERT INTO ns_serial_saga_command_scope(namespace,tenant,caller_scope,command_scope,command_kind)
-        VALUES (:ns,:tenant,:caller,:hash,:kind) ON CONFLICT (namespace,tenant,caller_scope,command_scope) DO NOTHING
-    """.trimIndent(), args + ("kind" to kind.name))
     val where = "namespace=:ns AND tenant=:tenant AND caller_scope=:caller AND command_scope=:hash"
+    val binding = fetchAll("""
+        SELECT EXISTS (SELECT FROM nd_management_command WHERE scope=:hash) AS history,
+            EXISTS (SELECT FROM ns_serial_saga_command_scope WHERE $where) AS registered
+    """.trimIndent(), args).single()
+    if (!binding.boolean("registered")) {
+        if (binding.boolean("history")) throw CommandEvidenceUnavailable()
+        val column = if (typed) ",command_kind" else ""
+        val value = if (typed) ",:kind" else ""
+        registerSerialBinding("""
+            INSERT INTO ns_serial_saga_command_scope(namespace,tenant,caller_scope,command_scope$column)
+            VALUES (:ns,:tenant,:caller,:hash$value) ON CONFLICT (namespace,tenant,caller_scope,command_scope) DO NOTHING
+        """.trimIndent(), if (typed) args + ("kind" to kind.name) else args)
+    }
+    if (!typed) return
     val row = fetchAll("SELECT command_kind FROM ns_serial_saga_command_scope WHERE $where", args).singleOrNull()
         ?: throw SerialSagaWriterFenced()
     if (row.stringOrNull("command_kind") == null) {
