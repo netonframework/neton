@@ -336,7 +336,7 @@ def cutover_single_plan(stack, binary, source, target, src, target_sql, origin, 
 
 def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=False, interrupt=None, restore=False,
                     accept_cutoff=False, retention_cutoff=False, integrity=False, claim_fault=False, routed=False,
-                    fairness=False, sweep_fairness=False):
+                    fairness=False, sweep_fairness=False, claim_fairness=None):
     with ExitStack() as stack:
         sender_db, src = stack.enter_context(database("outbox_migration" if migrate else "outbox"))
         receiver_db, dst = stack.enter_context(database("receiver"))
@@ -402,7 +402,7 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
                         accepted.set()
                         expect(release.wait(8), True)
                         if not any((claim_fault, settle_wait, locked_expired, accept_cutoff, retention_cutoff,
-                                    integrity, fairness, sweep_fairness)):
+                                    integrity, fairness, sweep_fairness, claim_fairness)):
                             self.close_connection = True
                             return
                     elif settle_wait or interrupt:
@@ -452,12 +452,13 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
                                            "DC03_RESULT_PUSH_TOKEN_LEDGER": evidence_token}
                             | ({"DC03_QUERY_DISPATCH_URL": f"http://127.0.0.1:{relay.server_port}/command/accept"} if dispatch else {})
                             | ({"DC03_EXPORT_RESULT_TRACE": "1"} if claim_fault and not dispatch else {})
-                            | ({"DC03_COMMAND_STOP_TOKEN": stop_token} if interrupt == "CANCELLED" or integrity or fairness else {})
+                            | ({"DC03_COMMAND_STOP_TOKEN": stop_token}
+                               if interrupt == "CANCELLED" or integrity or fairness or claim_fairness else {})
                             | ({"DC03_COMMAND_HTTP_TIMEOUT_MS": "2500"} if interrupt == "CLIENT_TIMEOUT" else {})):
                 return start(stack, binary, "outbox", uri, send_token, outbox_drain=migrate, outbox_binding=binding,
                              trace={"COMMAND_LOG": "1"})
 
-        sender, sender_port = boot_sender(dispatch=not (locked_expired or claim_fault or sweep_fairness))
+        sender, sender_port = boot_sender(dispatch=not (locked_expired or claim_fault or sweep_fairness or claim_fairness))
         deadline = int(src("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint+:'seconds';",
                            seconds=6 if accept_cutoff or retention_cutoff else 600))
         digest = hashlib.sha256(b'["neton-command-query-v1", "credit", 1, "7"]').hexdigest()
@@ -475,6 +476,83 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
         def attempt_logs(worker):
             return re.findall(r"^COMMAND_HTTP_END (attempt|lookup) (\w+) (\d+) ([0-9a-f]{32}) ([0-9a-f]{16})$",
                               process_log(worker.pid), re.MULTILINE)
+
+        if claim_fairness:
+            if claim_fairness not in ("send", "poll"):
+                raise ValueError(claim_fairness)
+            polling = claim_fairness == "poll"
+            key = "command-peer"
+            peer = dict(command, identity=dict(identity, messageId=key, invocationId=key))
+            body = json.dumps(dict(key=key, commands=[peer], retentionUntil=retention))
+            expect(request(sender_port, "/outbox/query-commands", body, send_token)[0], 200)
+            release.set()
+            if polling:
+                # Obtain both receipts before enabling receiver effects or terminal responses.
+                _, staging_port = boot_sender()
+                wait_for(lambda: src("SELECT count(*) FROM nd_result_target WHERE query_dispatch->>'state'='HANDED_OFF';"),
+                         lambda count: count == "2", "both QUERY handoffs before poll fault")
+                expect(request(staging_port, "/fixture/command-worker/stop", "", stop_token), (200, b"stopped"))
+                src("UPDATE nd_result_target SET query_dispatch=query_dispatch-'nextPollAt'-'token'-'leaseUntil';")
+                lookups.clear()
+
+            # Both due times coalesce to zero. Use the dispatcher's UUID tie-break, not enqueue order.
+            broken, healthy = src("SELECT message_id FROM nd_result_target ORDER BY operation_id,target_id;").splitlines()
+            snapshot = "SELECT to_jsonb(t) FROM nd_result_target t WHERE message_id=:'id';"
+            original = src(snapshot, id=broken)
+            src("""
+                CREATE SEQUENCE failed_query_claim;
+                CREATE FUNCTION fail_query_head() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    PERFORM nextval('failed_query_claim');
+                    RAISE EXCEPTION 'persistent QUERY claim failure';
+                END $$;
+                CREATE TRIGGER fail_query_head BEFORE UPDATE OF query_dispatch ON nd_result_target
+                    FOR EACH ROW WHEN (NEW.message_id=:'broken' AND NEW.query_dispatch->>'state'=:'state'
+                        AND NEW.query_dispatch->>'token' IS NOT NULL)
+                    EXECUTE FUNCTION fail_query_head();
+            """, broken=broken, state="HANDED_OFF" if polling else "LEASED")
+            stop(receiver)
+            _, receiver_port = boot_receiver(worker=True)
+            if polling:
+                wait_for(lambda: dst("SELECT balance,applies FROM ledger;"), lambda row: row == "14|2",
+                         "both terminal results ready before poll claims")
+            allow_terminal.set()
+            worker, worker_port = boot_sender()
+            settled = """
+                SELECT r.receipt_id,r.state,r.result FROM nd_remote_result r
+                JOIN nd_result_target t USING(operation_id,target_id) WHERE t.message_id=:'id';
+            """
+
+            def messages(rows):
+                return [json.loads(raw)["identity"]["messageId"] for raw in rows]
+
+            def check_results(resolved):
+                sent = [healthy, broken] if polling else resolved
+                expect(sorted(messages(wires)), sorted(sent))
+                expect(len(set(receipts)), len(sent))
+                by_message = dict(zip(messages(wires), receipts, strict=True))
+                for msg in resolved:
+                    expect(src(settled, id=msg), f"{by_message[msg]}|SUCCEEDED|credited:7")
+                expect(dst("SELECT balance,applies FROM ledger;"), f"{7 * len(sent)}|{len(sent)}")
+
+            wait_for(lambda: src("SELECT last_value FROM failed_query_claim;"), lambda n: int(n) >= 2,
+                     f"persistent first QUERY {claim_fairness} claim failure")
+            wait_for(lambda: src(settled, id=healthy), bool, "later same-lane QUERY settles before repair")
+            expect(src(snapshot, id=broken), original)
+            expect(src(settled, id=broken), "")
+            expect(set(messages(lookups)), {healthy})
+            check_results([healthy])
+
+            src("DROP TRIGGER fail_query_head ON nd_result_target;")
+            wait_for(lambda: src(settled, id=broken), bool, "same QUERY worker settles repaired head")
+            expect(request(worker_port, "/fixture/command-worker/stop", "", stop_token), (200, b"stopped"))
+            expect(worker.poll(), None)
+            expect(src("SELECT count(*) FROM nd_remote_result;"), "2")
+            if polling:
+                expect(messages(lookups), [healthy, broken])
+            check_results([healthy, broken])
+            print(f"QUERY {claim_fairness} PASS: same-lane progress before repair, both receipts settle once")
+            return
 
         if sweep_fairness:
             # Stage every intent before the only dispatcher starts. UUID order, not
@@ -1284,6 +1362,8 @@ if __name__ == "__main__":
     verify_dispatch(executable, claim_fault="skip")
     verify_dispatch(executable, fairness=True)
     verify_dispatch(executable, sweep_fairness=True)
+    verify_dispatch(executable, claim_fairness="send")
+    verify_dispatch(executable, claim_fairness="poll")
     verify_dispatch(executable, settle_wait="skip")
     verify_dispatch(executable, migrate=True)
     verify_dispatch(executable, migrate=True, routed=True)

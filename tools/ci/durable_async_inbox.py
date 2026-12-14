@@ -423,7 +423,7 @@ def worker_recovers_in_place(binary):
 
 
 def worker_fairness(binary):
-    for deciding in (False, True):
+    for deciding, abort in ((False, False), (True, False), (True, True)):
         with ExitStack() as stack:
             uri, sql = stack.enter_context(database("receiver"))
             token = secrets.token_hex(32)
@@ -443,15 +443,18 @@ def worker_fairness(binary):
                         FROM blocked_first a CROSS JOIN blocked_second b;
                     IF NEW.message_id='fair-01' THEN
                         PERFORM nextval('blocked_first');
+                        IF TG_ARGV[0]='abort' THEN RAISE EXCEPTION 'failed first grant'; END IF;
                         RETURN NULL;
                     ELSIF NEW.message_id='fair-02' THEN
                         PERFORM nextval('blocked_second');
+                        IF TG_ARGV[0]='abort' THEN RAISE EXCEPTION 'failed second grant'; END IF;
                         RETURN NULL;
                     END IF;
                     RETURN NEW;
                 END $$;
                 CREATE TRIGGER suppress_oldest BEFORE UPDATE OF {column} ON nd_async_inbox
-                    FOR EACH ROW WHEN (NEW.{column} IS NOT NULL) EXECUTE FUNCTION suppress_oldest();
+                    FOR EACH ROW WHEN (NEW.{column} IS NOT NULL)
+                    EXECUTE FUNCTION suppress_oldest('{"abort" if abort else "suppress"}');
             """)
             expiry = int(sql("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint+120;"))
             amounts = {"fair-01": 2, "fair-02": 5, "fair-03": 11}
@@ -511,7 +514,7 @@ def worker_fairness(binary):
             expect(sql("SELECT count(*) FROM nd_async_inbox;"), "3")
             intents = sql("SELECT jsonb_agg(receipt ORDER BY receipt->'identity'->>'messageId') FROM fixture_result_intent;")
             expect(json.loads(intents), [completed[message] for message in amounts])
-            print(f"DC-14 Inbox fairness PASS: two suppressed {column} writes, healthy progress and same-worker recovery")
+            print(f"DC-14 Inbox fairness PASS: two failed {column} writes (abort={abort}), healthy progress and same-worker recovery")
 
 
 def witness_sink(sql):

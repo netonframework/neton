@@ -103,6 +103,7 @@ class AsyncInbox private constructor(private val db: DbContext, private val scop
     // Worker-local scheduling hint only. A rollback leaves the original receipt eligible.
     // Seek with the ready index instead of accumulating skipped IDs or scanning by offset.
     private class RecoveryScan {
+        var probeGrant = false
         var after: Map<String, String> = emptyMap()
             private set
         val filter: String get() = if (after.isEmpty()) "" else
@@ -112,7 +113,10 @@ class AsyncInbox private constructor(private val db: DbContext, private val scop
             after = mapOf("afterTime" to row.string("received"), "afterMessage" to row.string("message_id"))
         }
 
-        fun reset() { after = emptyMap() }
+        fun reset() {
+            after = emptyMap()
+            probeGrant = false
+        }
     }
 
     /**
@@ -361,13 +365,32 @@ class AsyncInbox private constructor(private val db: DbContext, private val scop
 
     private suspend fun claimDecision(leaseMillis: Long, scan: RecoveryScan?): Row? = try {
         db.inboxTransaction(scope, InboxProfile.ASYNC) {
+            val eligible = """
+                $where AND canonical_message_id IS NULL AND result IS NULL AND rejection IS NULL
+                  AND (owner_until IS NULL OR owner_until<=clock_timestamp())
+            """.trimIndent()
+            var filter = scan?.filter.orEmpty()
+            var args = scope.params() + scan?.after.orEmpty()
+            if (scan != null) {
+                // An aborting trigger returns no candidate. On retry, advance the
+                // worker's hint under the row lock before attempting the grant.
+                if (scan.probeGrant) {
+                    val locked = fetchAll("""
+                        SELECT receipt_id::text AS rid,message_id,received_at::text AS received
+                        FROM nd_async_inbox WHERE $eligible $filter
+                        ORDER BY received_at,message_id LIMIT 1 FOR NO KEY UPDATE SKIP LOCKED
+                    """.trimIndent(), args).singleOrNull() ?: return@inboxTransaction null
+                    scan.selected(locked)
+                    filter = "AND receipt_id=CAST(:selected AS uuid)"
+                    args = scope.params() + ("selected" to locked.string("rid"))
+                }
+                scan.probeGrant = true
+            }
             fetchAll("""
             WITH candidate AS (
                 SELECT receipt_id,message_id,received_at::text AS received,$inputDigest AS input_digest,gen_random_uuid() AS token,
                        clock_timestamp()+CAST(:lease AS bigint)*interval '1 millisecond' AS cutoff
-                FROM nd_async_inbox WHERE $where AND canonical_message_id IS NULL AND result IS NULL AND rejection IS NULL
-                  AND (owner_until IS NULL OR owner_until<=clock_timestamp())
-                  ${scan?.filter.orEmpty()}
+                FROM nd_async_inbox WHERE $eligible $filter
                 ORDER BY received_at,message_id LIMIT 1 FOR NO KEY UPDATE SKIP LOCKED
             ), installed AS (
                 UPDATE nd_async_inbox i SET owner_token=c.token,owner_until=c.cutoff
@@ -375,7 +398,8 @@ class AsyncInbox private constructor(private val db: DbContext, private val scop
             ) SELECT c.receipt_id::text AS rid,c.token::text AS token,c.input_digest,c.message_id,c.received,
                      extract(epoch FROM c.cutoff)::text AS cutoff,EXISTS (SELECT FROM installed) AS written
               FROM candidate c
-            """.trimIndent(), scope.params() + scan?.after.orEmpty() + ("lease" to leaseMillis)).singleOrNull()?.also {
+            """.trimIndent(), args + ("lease" to leaseMillis)).singleOrNull()?.also {
+                scan?.probeGrant = false
                 scan?.selected(it)
                 // A suppressed UPDATE may have trigger writes; only an empty candidate can commit as idle.
                 if (!it.boolean("written")) throw DecisionClaimExpired()

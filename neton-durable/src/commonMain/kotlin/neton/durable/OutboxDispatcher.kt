@@ -111,7 +111,7 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
             repeat(concurrency) {
                 launch {
                     var recoveryDelay = pollMillis.coerceAtMost(5_000)
-                    val scan = SweepScan()
+                    val scan = DispatchScan()
                     while (currentCoroutineContext().isActive) {
                         try {
                             if (!dispatchOne(scan)) delay(pollMillis)
@@ -174,9 +174,11 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
 
     // Worker-local scheduling hints only. A failed UPDATE says nothing about which
     // member of the batch was bad, so revisit it one locked row at a time.
-    private class SweepScan {
+    private class DispatchScan {
         var isolated = false
         var after: Pair<String, String>? = null
+        var probeClaim = false
+        var claimAfter: Pair<String, String>? = null
     }
 
     private val expiredSelection = """
@@ -190,7 +192,7 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
             OR accept_until <= extract(epoch FROM clock_timestamp()))
     """.trimIndent()
 
-    private suspend fun DbContext.sweepExpired(scan: SweepScan): String? {
+    private suspend fun DbContext.sweepExpired(scan: DispatchScan): String? {
         val params = mapOf("attempts" to maxAttempts)
         if (scan.isolated) {
             val cursor = scan.after
@@ -235,7 +237,33 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
         return quarantine.stringOrNull("proof")
     }
 
-    private suspend fun claim(scan: SweepScan): Claim? = dispatchTransaction {
+    private val eligible = """
+        attempts < CASE WHEN replay_limit>0 THEN replay_limit ELSE :attempts END
+        AND accept_until > extract(epoch FROM clock_timestamp())
+        AND $groupIntact
+        AND ((delivery_state IN ('READY','RETRY_WAIT') AND next_attempt_at <= clock_timestamp())
+          OR (delivery_state='LEASED' AND lease_until <= clock_timestamp()))
+    """.trimIndent()
+
+    // Only after a failed claim: remember the locked key before even a BEFORE
+    // trigger can abort. Recheck eligibility in the UPDATE under the same lock.
+    private suspend fun DbContext.probeDue(scan: DispatchScan): String? {
+        val after = scan.claimAfter
+        val suffix = if (after == null) "" else """
+            AND (next_attempt_at,message_id) > (CAST(CAST(:scheduled AS text) AS timestamptz),CAST(:id AS uuid))
+        """
+        val args = mapOf("attempts" to maxAttempts) + if (after == null) emptyMap()
+            else mapOf("scheduled" to after.first, "id" to after.second)
+        val row = fetchAll("""
+            SELECT message_id::text AS id,next_attempt_at::text AS scheduled
+            FROM nd_outbox o WHERE $eligible $suffix
+            ORDER BY next_attempt_at,message_id LIMIT 1 FOR UPDATE SKIP LOCKED
+        """.trimIndent(), args).singleOrNull()
+        scan.claimAfter = row?.let { it.string("scheduled") to it.string("id") }
+        return scan.claimAfter?.second
+    }
+
+    private suspend fun claim(scan: DispatchScan): Claim? = dispatchTransaction {
         // The shared writer binding serializes only short claim transactions, so the cap is cross-process.
         val admission = authoritative(claim = true) ?: return@dispatchTransaction null
         val limit = admission.int("dispatch_limit")
@@ -250,16 +278,19 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
             verifyAdmission(admission, proof)
             return@dispatchTransaction null
         }
+        val selected = if (scan.probeClaim) probeDue(scan) else null
+        if (scan.probeClaim && selected == null) {
+            scan.probeClaim = false
+            verifyAdmission(admission, proof)
+            return@dispatchTransaction null
+        }
+        val restriction = if (selected == null) "" else "AND o.message_id=CAST(:selected AS uuid)"
         val row = fetchAll("""
             WITH dispatcher AS MATERIALIZED (SELECT set_config('neton.outbox_fanout_dispatch','1',true)), due AS MATERIALIZED (
                 SELECT o.message_id,$nextFingerprint AS expected,o.next_attempt_at,gen_random_uuid() AS token,
                     LEAST(clock_timestamp()+CAST(:lease AS bigint)*interval '1 millisecond',
                         to_timestamp(o.accept_until)) AS granted FROM nd_outbox o
-                WHERE attempts < CASE WHEN replay_limit>0 THEN replay_limit ELSE :attempts END
-                  AND accept_until > extract(epoch FROM clock_timestamp())
-                  AND $groupIntact
-                  AND ((delivery_state IN ('READY','RETRY_WAIT') AND next_attempt_at <= clock_timestamp())
-                    OR (delivery_state='LEASED' AND lease_until <= clock_timestamp()))
+                WHERE $eligible $restriction
                 ORDER BY next_attempt_at,message_id LIMIT 1 FOR UPDATE SKIP LOCKED
             ), claimed AS (
             UPDATE nd_outbox o SET delivery_state='LEASED', lease_token=due.token,
@@ -274,7 +305,7 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
             )
             SELECT claimed.*,claimed.message_id IS NOT NULL AS installed
             FROM due LEFT JOIN claimed ON claimed.message_id=due.message_id::text
-        """.trimIndent(), limits).singleOrNull()
+        """.trimIndent(), if (selected == null) limits else limits + ("selected" to selected)).singleOrNull()
         if (row == null) {
             verifyAdmission(admission, proof)
             return@dispatchTransaction null
@@ -342,15 +373,18 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
         renewed
     }
 
-    private suspend fun dispatchOne(scan: SweepScan): Boolean {
+    private suspend fun dispatchOne(scan: DispatchScan): Boolean {
         check(!db.inTransaction()) { "Outbox dispatch must not join a caller transaction" }
         currentCoroutineContext().ensureActive()
         val claim = try {
             claim(scan)
         } catch (failure: Exception) {
             scan.isolated = true
+            scan.probeClaim = true
             throw failure
         } ?: return false
+        scan.probeClaim = false
+        scan.claimAfter = null
         val beforeAuthorization = TimeSource.Monotonic.markNow()
         val budget = dispatchTransaction {
             fetchAll("""

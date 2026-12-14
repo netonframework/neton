@@ -714,6 +714,33 @@ def recover_mixed_expiry(binary):
         print("DC-11 mixed backlog PASS: 64-row sweep, both live sends past locked expiry, original receipt recovered without resend")
 
 
+def counting_relay(stack, receiver, auth):
+    seen = []
+
+    class Relay(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_POST(self):
+            wire = self.rfile.read(int(self.headers["Content-Length"]))
+            seen.append(json.loads(wire)["identity"]["invocationId"])
+            expect(self.path, "/outbox/receive")
+            expect(self.headers["Authorization"], "Bearer " + auth)
+            status, receipt = request(receiver, self.path, wire, auth)
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(receipt)))
+            self.end_headers()
+            self.wfile.write(receipt)
+
+    relay = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), Relay))
+    thread = threading.Thread(target=relay.serve_forever, daemon=True)
+    thread.start()
+    stack.callback(thread.join, 5)
+    stack.callback(relay.shutdown)
+    return relay.server_port, seen
+
+
 def recover_poison_expiry(binary, *, deferred):
     with ExitStack() as stack:
         sender_uri, sql = stack.enter_context(database("outbox"))
@@ -752,30 +779,8 @@ def recover_poison_expiry(binary, *, deferred):
         """, bad=bad, deadline=short, kind="CONSTRAINT" if deferred else "",
             timing="DEFERRABLE INITIALLY DEFERRED" if deferred else "")
 
-        seen = []
-
-        class Relay(BaseHTTPRequestHandler):
-            def log_message(self, *_):
-                pass
-
-            def do_POST(self):
-                wire = self.rfile.read(int(self.headers["Content-Length"]))
-                seen.append(json.loads(wire)["identity"]["invocationId"])
-                expect(self.path, "/outbox/receive")
-                expect(self.headers["Authorization"], "Bearer " + auth)
-                status, receipt = request(receiver, self.path, wire, auth)
-                self.send_response(status)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(receipt)))
-                self.end_headers()
-                self.wfile.write(receipt)
-
-        relay = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), Relay))
-        thread = threading.Thread(target=relay.serve_forever, daemon=True)
-        thread.start()
-        stack.callback(thread.join, 5)
-        stack.callback(relay.shutdown)
-        worker, _ = start(stack, binary, "outbox", sender_uri, auth, relay.server_port)
+        relay_port, seen = counting_relay(stack, receiver, auth)
+        worker, _ = start(stack, binary, "outbox", sender_uri, auth, relay_port)
 
         def quarantined(operation):
             return sql("""
@@ -815,12 +820,92 @@ def recover_poison_expiry(binary, *, deferred):
         print(f"EVENT quarantine isolation PASS (deferred={deferred}): peer drained, live delivered once, poison recovered")
 
 
+def recover_poison_claim(binary, *, deferred):
+    with ExitStack() as stack:
+        sender_uri, sql = stack.enter_context(database("outbox"))
+        receiver_uri, recv_sql = stack.enter_context(database("receiver"))
+        auth = secrets.token_hex(32)
+        _, receiver = start(stack, binary, "receiver", receiver_uri, auth)
+        _, submitter = start(stack, binary, "outbox", sender_uri, auth)
+        relay_port, seen = counting_relay(stack, receiver, auth)
+        sql("UPDATE nd_outbox_writer SET dispatch_limit=1;")
+        deadline = int(sql("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint+600;"))
+        body = json.dumps(dict(key="claim-head", payload="7", deadline=deadline))
+        status, original = request(submitter, "/outbox/join", body, auth)
+        expect(status, 200)
+        head = original.decode()
+        snapshot = "SELECT to_jsonb(o) FROM nd_outbox o WHERE operation_id=:'id';"
+        before = sql(snapshot, id=head)
+        message = json.loads(before)["message_id"]
+        sql("""
+            CREATE SEQUENCE claim_fault;
+            CREATE FUNCTION fail_claim() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                IF TG_ARGV[0]='deferred' THEN
+                    UPDATE nd_outbox SET payload=payload||'0' WHERE message_id=NEW.message_id;
+                    IF NOT FOUND THEN RAISE EXCEPTION 'missing claim'; END IF;
+                    PERFORM nextval('claim_fault');
+                    RETURN NULL;
+                END IF;
+                PERFORM nextval('claim_fault');
+                RAISE EXCEPTION 'persistent EVENT claim fault';
+            END $$;
+            CREATE :kind TRIGGER fail_claim AFTER UPDATE OF delivery_state ON nd_outbox :timing
+                FOR EACH ROW WHEN (NEW.message_id=:'message'::uuid AND NEW.delivery_state='LEASED')
+                EXECUTE FUNCTION fail_claim(:'mode');
+        """, message=message, mode="deferred" if deferred else "immediate",
+            kind="CONSTRAINT" if deferred else "", timing="DEFERRABLE INITIALLY DEFERRED" if deferred else "")
+
+        def handoff(operation):
+            return sql("""
+                SELECT receipt_id::text FROM nd_outbox WHERE operation_id=:'id'
+                  AND delivery_state='HANDED_OFF' AND attempts=1 AND receipt_id IS NOT NULL
+                  AND lease_token IS NULL AND lease_until IS NULL;
+            """, id=operation)
+
+        # The head is the only due EVENT until its claim has actually failed.
+        worker, port = start(stack, binary, "outbox", sender_uri, auth, relay_port)
+        wait_for(lambda: sql("SELECT is_called FROM claim_fault;"), lambda v: v == "t", "first claim fault")
+        expect(sql(snapshot, id=head), before)
+        expect(seen, [])
+        status, later = request(port, "/outbox/submit",
+                                json.dumps(dict(key="claim-later", payload="11", deadline=deadline)), auth)
+        expect(status, 200)
+        live = later.decode()
+        wait_for(lambda: handoff(live), bool, "later EVENT blocked by failing claim")
+        receipt = handoff(live)
+        # A further failed attempt proves the worker is still polling the original key.
+        failures = int(sql("SELECT last_value FROM claim_fault;"))
+        wait_for(lambda: int(sql("SELECT last_value FROM claim_fault;")), lambda n: n > failures,
+                 "failed claim was not revisited")
+        expect(sql(snapshot, id=head), before)
+        expect(seen, [live])
+        expect(recv_sql("SELECT receipt_id::text FROM nd_dc03_inbox;"), receipt)
+        expect(recv_sql("SELECT balance,applies FROM ledger;"), "11|1")
+
+        # No restart, re-enqueue or retry request before the original message settles.
+        sql("DROP TRIGGER fail_claim ON nd_outbox;")
+        wait_for(lambda: handoff(head), bool, "original EVENT did not recover after claim repair")
+        expect(worker.poll(), None)
+        expect(sql("SELECT message_id FROM nd_outbox WHERE operation_id=:'id';", id=head), message)
+        expect(request(port, "/outbox/submit", body, auth), (200, original))
+        expect(sql("SELECT count(*) FROM outbox_fixture_business;"), "1")
+        expect(sql("SELECT count(*) FROM nd_outbox;"), "2")
+        expect(handoff(live), receipt)
+        expect(sorted(recv_sql("SELECT receipt_id::text FROM nd_dc03_inbox;").splitlines()),
+               sorted([receipt, handoff(head)]))
+        expect(recv_sql("SELECT balance,applies FROM ledger;"), "18|2")
+        expect(seen, [live, head])
+        print(f"EVENT claim isolation PASS (deferred={deferred}): later delivery once, original key recovered")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     focused = parser.add_mutually_exclusive_group()
     focused.add_argument("--mixed-expiry-only", action="store_true")
     focused.add_argument("--poison-expiry-only", action="store_true")
+    focused.add_argument("--poison-claim-only", action="store_true")
     focused.add_argument("--clock-outage-only", action="store_true")
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
@@ -828,6 +913,11 @@ if __name__ == "__main__":
         recover_saturated_outage(binary, skew=True)
         raise SystemExit(0)
     if not args.mixed_expiry_only:
+        if not args.poison_expiry_only:
+            for deferred in (False, True):
+                recover_poison_claim(binary, deferred=deferred)
+            if args.poison_claim_only:
+                raise SystemExit(0)
         for deferred in (False, True):
             recover_poison_expiry(binary, deferred=deferred)
         if args.poison_expiry_only:
