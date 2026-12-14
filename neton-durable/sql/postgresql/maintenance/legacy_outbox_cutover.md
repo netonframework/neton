@@ -20,6 +20,11 @@ than restoring credentials or reopening the old route.
    Give the dedicated legacy role schema USAGE and only the needed source
    table permissions. No legacy credentials may own the tables, use a
    privileged role, or write the Durable target.
+   When V030 is installed, the activation operator and the replacement
+   publisher/reader need SELECT on `nd_result_plan.operation_id` to exclude
+   competing sender plans. Do not grant this to the retired role. Imported
+   events cannot belong to a fan-out group or double as a command plan;
+   either mismatch rolls back activation. V030 itself is not required.
 2. Point the chosen legacy store at the explicit `source_event` shape, or
    materialize the rows there after draining the actual application source.
    In the latter case the operator **must separately fence the actual legacy

@@ -254,6 +254,12 @@ BEGIN
     UPDATE public.nd_outbox_writer SET writable=true,generation=p.epoch+1 WHERE singleton;
     -- A suppressed INSERT or a deferred rewrite must roll back the opening of the writer too.
     SET CONSTRAINTS ALL IMMEDIATE;
+    -- V030 is optional on legacy installations. Inspect ownership after deferred writes.
+    IF to_regclass('public.nd_result_plan') IS NOT NULL THEN
+        IF EXISTS (SELECT FROM public.nd_outbox JOIN public.nd_result_plan USING(operation_id)) THEN
+            RAISE EXCEPTION 'legacy event also owns a sender plan';
+        END IF;
+    END IF;
     IF NOT EXISTS (SELECT FROM nd_legacy_outbox.plan WHERE id=plan_key AND phase='ACTIVATED'
                    AND activation_receipt=receipt AND manifest=expected)
         OR nd_legacy_outbox.manifest(plan_key) IS DISTINCT FROM expected
@@ -275,6 +281,7 @@ BEGIN
                 AND o.message_id=s.message_id AND o.destination=p.destination AND o.target_id=p.target
                 AND o.subscription_version=p.subscription_version AND o.operation_type=p.event_type
                 AND o.schema_version=p.schema_version AND o.kind='EVENT' AND o.reply_mode='NONE'
+                AND to_jsonb(o)->>'fanout_invocation_id' IS NULL
                 AND o.payload=s.payload AND o.attempts=0 AND o.delivery_state='READY'
                 AND o.next_attempt_at=to_timestamp(s.ready_at) AND o.accept_until=s.accept_until
                 AND o.execute_until=s.execute_until AND o.accept_until>extract(epoch FROM clock_timestamp())

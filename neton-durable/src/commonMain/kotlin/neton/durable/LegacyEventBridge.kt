@@ -93,14 +93,15 @@ class LegacyEventBridge(
 
     suspend fun enqueue(eventId: String, record: PendingEventRecord, acceptUntil: Long,
         executeUntil: Long, retentionUntil: Long): EnlistedMessage = gate.enlistedMutation {
-        val route = resolve(eventId).route
+        val plans = gate.plansEnabled()
+        val route = resolve(eventId, plans).route
         if (record.listenerId != scope.caller || record.eventType != route.type) throw SubmissionConflict()
         val submission = Submission(route.key, route.destination, route.target, route.subscription,
             route.type, route.schema, record.payload, acceptUntil, executeUntil, retentionUntil)
         val result = client.enqueue(submission)
         if (route.imported != null && result.operationId != route.imported) throw OutboxWriterUnavailable()
         gate.verifyAtOwnerExit {
-            val saved = resolve(eventId)
+            val saved = resolve(eventId, plans)
             if (saved.route != route || saved.id != result.operationId) throw OutboxWriterUnavailable()
         }
         result
@@ -125,7 +126,7 @@ class LegacyEventBridge(
         return withTimeoutOrNull(AUTHORITY_READ_MILLIS) {
             if (!authorize()) return@withTimeoutOrNull OutboxOperationStatus.Forbidden
             val observation = try {
-                gate.readAudit { resolve(eventId).status }
+                gate.readSnapshot(null) { resolve(eventId, it.boolean("plans_enabled")).status }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
@@ -161,7 +162,7 @@ class LegacyEventBridge(
 
     private data class Resolved(val route: Route, val id: String?, val status: OutboxOperationStatus)
 
-    private suspend fun resolve(eventId: String): Resolved {
+    private suspend fun resolve(eventId: String, plans: Boolean): Resolved {
         require(eventId.isNotBlank() && '\u0000' !in eventId &&
             eventId.encodeToByteArray(throwOnInvalidSequence = true).size <= 256)
         // Observe the receipt and the envelope in one snapshot. Delivery may advance independently,
@@ -186,6 +187,7 @@ class LegacyEventBridge(
               AND p.manifest=:manifest AND p.manifest=nd_legacy_outbox.manifest(p.id)
               AND p.namespace=:ns AND p.tenant=:tenant AND p.listener=:listener
               AND p.resource=:resource AND p.epoch=:epoch-1 AND e.quarantine IS NULL
+              AND ${exclusiveEvent("o", plans)}
               AND ((e.old_id IS NULL AND s.operation_id IS NULL) OR (
                   o.kind='EVENT' AND o.reply_mode='NONE' AND o.destination=p.destination AND o.target_id=p.target
                   AND o.subscription_version=p.subscription_version AND o.operation_type=p.event_type

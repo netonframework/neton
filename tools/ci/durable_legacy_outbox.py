@@ -245,6 +245,41 @@ def run(binary):
             expect(sql("SELECT generation,writable FROM nd_outbox_writer;"), "1|f")
             expect(sql("SELECT (SELECT count(*) FROM nd_submission),count(*) FROM nd_outbox;"), "0|0")
             sql("DROP TRIGGER damage ON nd_outbox;")
+
+        sql("""
+            CREATE SEQUENCE import_conflict_seen;
+            CREATE FUNCTION conflict_import() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                IF TG_ARGV[0]='plan' THEN
+                    INSERT INTO public.nd_result_plan(operation_id,namespace,tenant,caller_scope,invocation_id)
+                    VALUES (NEW.operation_id,NEW.namespace,NEW.tenant,NEW.caller_scope,NEW.operation_id::text);
+                ELSE
+                    UPDATE public.nd_outbox SET fanout_invocation_id=NEW.operation_id
+                    WHERE operation_id=NEW.operation_id;
+                END IF;
+                IF FOUND THEN PERFORM nextval('public.import_conflict_seen'); END IF;
+                RETURN NULL;
+            END $$;
+        """)
+        for attempt, (fault, timing, reason) in enumerate((
+            ("plan", "", "legacy event also owns a sender plan"),
+            ("fanout", "DEFERRABLE INITIALLY DEFERRED", "legacy activation evidence mismatch"),
+        ), start=1):
+            sql(f"""
+                CREATE CONSTRAINT TRIGGER conflict_import AFTER INSERT ON nd_outbox {timing}
+                    FOR EACH ROW EXECUTE FUNCTION conflict_import(:'fault');
+            """, fault=fault)
+            rejects("SELECT nd_legacy_outbox.activate(:'p',:'d');", reason, p=PLAN, d=digest)
+            expect(sql("SELECT last_value,is_called FROM import_conflict_seen;"), f"{attempt}|t")
+            expect(sql("SELECT phase,manifest,activation_receipt IS NULL FROM nd_legacy_outbox.plan;"),
+                   f"VERIFIED|{digest}|t")
+            expect(sql("SELECT generation,writable FROM nd_outbox_writer;"), "1|f")
+            expect(sql("""
+                SELECT (SELECT count(*) FROM nd_submission),(SELECT count(*) FROM nd_outbox),
+                       (SELECT count(*) FROM nd_result_plan);
+            """), "0|0|0")
+            expect(receiver_sql("SELECT applies FROM ledger;"), "0")
+            sql("DROP TRIGGER conflict_import ON nd_outbox;")
         receipt = sql("SELECT nd_legacy_outbox.activate(:'p',:'d');", p=PLAN, d=digest)
         expect(receipt != interrupted_receipt, True)
         rejects("UPDATE nd_legacy_outbox.plan SET phase='VERIFIED',activation_receipt=NULL;", "history is immutable")
@@ -395,6 +430,35 @@ def run(binary):
         expect(decoded(observe(restarted, "status")), handed_off)
         for route in ("status", "await"):
             expect(decoded(observe(restarted, route, "invoice/53")), found(fresh_id, message, ack))
+
+        def check_handoffs():
+            for event_id, operation, expected in (("invoice/49", IID, handed_off),
+                                                   ("invoice/53", fresh_id, found(fresh_id, message, ack))):
+                expect(observe(restarted, "lookup", event_id), (200, operation.encode()))
+                for route in ("status", "await"):
+                    expect(decoded(observe(restarted, route, event_id)), expected)
+
+        # Legacy EVENT-only installations need not have V030.
+        sql("ALTER TABLE nd_result_plan RENAME TO hidden_result_plan;")
+        try:
+            check_handoffs()
+        finally:
+            sql("ALTER TABLE hidden_result_plan RENAME TO nd_result_plan;")
+
+        # Exercise the imported and freshly registered keys independently.
+        for event_id, operation in (("invoice/49", IID), ("invoice/53", fresh_id)):
+            expect(sql("""
+                INSERT INTO nd_result_plan(operation_id,namespace,tenant,caller_scope,invocation_id)
+                SELECT operation_id,namespace,tenant,caller_scope,operation_id::text
+                FROM nd_outbox WHERE operation_id=:'id' AND kind='EVENT' RETURNING operation_id;
+            """, id=operation), operation)
+            try:
+                unknown(restarted, event_id)
+            finally:
+                expect(sql("DELETE FROM nd_result_plan WHERE operation_id=:'id' RETURNING operation_id;",
+                           id=operation), operation)
+            check_handoffs()
+
         sql("UPDATE nd_outbox SET payload='changed' WHERE operation_id=:'id';", id=fresh_id)
         try:
             unknown(restarted, "invoice/53")
