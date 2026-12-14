@@ -16,7 +16,7 @@ kotlin {
         target.compilations.getByName("main").defaultSourceSet.kotlin.srcDir(
             if (storage) "src/storageMain/kotlin" else "src/memoryMain/kotlin"
         )
-        project.dependencies.add("ksp$platform", project(":neton-ksp"))
+        project.dependencies.add("ksp$platform", project.dependencies.project(mapOf("path" to ":neton-ksp")))
         target.binaries.executable {
             entryPoint = "sample.main"
             val lib = project(":neton-core").file("build/nativeInterop/${target.name}")
