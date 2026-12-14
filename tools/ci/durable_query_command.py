@@ -1101,12 +1101,42 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
                     expect(revoked.result(), (403, b"FORBIDDEN"))
                     expect(src(snapshot), before)
                     expect(request(quiet_port, policy, "allow", send_token), (200, b"updated"))
+                    submission_snapshot = "SELECT to_jsonb(s) FROM nd_submission s;"
+                    original_submission = src(submission_snapshot)
+                    src("CREATE SEQUENCE handoff_submission_drift;")
+                    for attempt, mutation in enumerate(("retention_until=retention_until+1",
+                                                        "submission_key='replaced-at-handoff'"), 1):
+                        src(f"""
+                            CREATE FUNCTION drift_handoff_submission() RETURNS trigger LANGUAGE plpgsql AS $$
+                            BEGIN
+                                UPDATE nd_submission SET {mutation}
+                                WHERE operation_id=NEW.operation_id;
+                                IF FOUND THEN PERFORM nextval('handoff_submission_drift'); END IF;
+                                RETURN NULL;
+                            END $$;
+                            CREATE CONSTRAINT TRIGGER drift_handoff_submission AFTER UPDATE OF query_dispatch ON nd_result_target
+                                DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION drift_handoff_submission();
+                        """)
+                        expect(handoff(received), (503, b"UNKNOWN"))
+                        expect(src("SELECT last_value,is_called FROM handoff_submission_drift;"), f"{attempt}|t")
+                        expect(src(submission_snapshot), original_submission)
+                        expect(request(quiet_port, "/outbox/find", json.dumps(dict(key="dispatch")), send_token),
+                               (200, b"NOT_FOUND"))
+                        expect(request(quiet_port, "/outbox/find-command", json.dumps(dict(key="dispatch")), send_token),
+                               (200, operation))
+                        expect(src(snapshot), before)
+                        expect(src("SELECT count(*) FROM handoff_writes;"), "0")
+                        expect(src("SELECT count(*) FROM nd_remote_result;"), "0")
+                        src("DROP TRIGGER drift_handoff_submission ON nd_result_target; DROP FUNCTION drift_handoff_submission();")
                     with _hold_fixture_lock(src, "SELECT pg_backend_pid() FROM nd_result_target FOR UPDATE;",
                                             "concurrent late QUERY handoff") as blocked:
                         pending = [pool.submit(handoff, received) for _ in range(2)]
                         blocked(2)
                         expect(src(snapshot), before)
                     expect(sorted(f.result() for f in pending), [(200, b"ALREADY_APPLIED"), (200, b"APPLIED")])
+                    expect(src(submission_snapshot), original_submission)
+                    expect(request(quiet_port, "/outbox/find-command", json.dumps(dict(key="dispatch")), send_token),
+                           (200, operation))
                 pinned = src(snapshot)
                 expect(src("""
                     SELECT query_dispatch->>'state',query_dispatch->>'attempts',query_dispatch->>'receiptId',

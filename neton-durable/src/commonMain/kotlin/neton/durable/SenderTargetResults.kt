@@ -494,8 +494,8 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
                         t.query_dispatch->>'receiptId' AS known,t.query_dispatch->>'lastFailure' AS failure,
                         t.query_dispatch->>'handoffConflict' AS conflict,
                         (t.query_dispatch->>'attempts')::int AS attempts,
-                        (to_jsonb(t)-'query_dispatch')::text AS envelope
-                    FROM nd_result_target t JOIN nd_result_plan p USING(operation_id)
+                        $TARGET_BINDING AS binding
+                    $PLAN_FROM
                     WHERE t.operation_id=$OP AND t.target_id=:target AND p.namespace=:ns
                       AND p.tenant=:tenant AND p.caller_scope=:caller AND t.query_wire IS NOT NULL
                     FOR UPDATE OF t
@@ -548,13 +548,13 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
                     it.target.identity.target == identity.target
                 } == saved)
                 check(fetchAll("""
-                    SELECT 1 FROM nd_result_target t JOIN nd_submission s USING(operation_id)
+                    SELECT 1 $PLAN_FROM
                     CROSS JOIN nd_outbox_writer w WHERE w.singleton AND w.writable
                       AND (w.drain_deadline IS NULL OR w.drain_deadline>clock_timestamp())
                       AND s.retention_until>extract(epoch FROM clock_timestamp()) AND NOT s.details_compacted
                       AND t.operation_id=$OP AND t.target_id=:target AND t.query_dispatch=CAST(:expected AS jsonb)
-                      AND (to_jsonb(t)-'query_dispatch')::text=:envelope
-                """.trimIndent(), proof + ("envelope" to locked.string("envelope"))).size == 1)
+                      AND $TARGET_BINDING=:binding
+                """.trimIndent(), proof + ("binding" to locked.string("binding"))).size == 1)
                 check(stillAllowed())
                 if (original == null) CommandHandoffObservation.APPLIED else CommandHandoffObservation.CONFLICT
             }
@@ -628,29 +628,34 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
                             if (terminal.receiptId != receipt.receiptId) return@settleEvidence SenderResultReconciliation.CONFLICT
                             val diagnostic = fetchAll("""
                                 SELECT to_jsonb(t)->>'terminal_conflict_digest' AS digest,
+                                  $CONFLICT_BINDING AS binding,
+                                  floor(extract(epoch FROM clock_timestamp())*1000)::bigint AS recorded_at,
                                   jsonb_exists_all(to_jsonb(t),ARRAY['terminal_conflict_digest','terminal_conflict_at_ms']) AS installed
-                                FROM nd_result_target t WHERE operation_id=$OP AND target_id=:target
+                                $PLAN_FROM JOIN nd_remote_result r USING(operation_id,target_id)
+                                WHERE t.operation_id=$OP AND t.target_id=:target
                             """.trimIndent(), id).single()
                             if (diagnostic.stringOrNull("digest") != null)
                                 return@settleEvidence SenderResultReconciliation.CONFLICT
                             if (!diagnostic.boolean("installed"))
                                 return@settleEvidence SenderResultReconciliation.UNKNOWN
                             val fingerprint = "neton-sender-terminal-conflict-v1:" + Json.encodeToString(receipt)
+                            val audit = proof + mapOf("fingerprint" to fingerprint, "recorded" to diagnostic.long("recorded_at"))
                             val recorded = execute("""
                                 UPDATE nd_result_target SET
                                   terminal_conflict_digest=encode(sha256(convert_to(:fingerprint,'UTF8')),'hex'),
-                                  terminal_conflict_at_ms=floor(extract(epoch FROM clock_timestamp())*1000)::bigint
+                                  terminal_conflict_at_ms=CAST(:recorded AS bigint)
                                 WHERE operation_id=$OP AND target_id=:target AND terminal_conflict_digest IS NULL
                                   AND $fenced
-                            """.trimIndent(), proof + ("fingerprint" to fingerprint))
+                            """.trimIndent(), audit)
                             check(recorded == 1L)
                             flushDurableWrites()
                             check(fetchAll("""
-                                SELECT 1 FROM nd_result_target
-                                WHERE operation_id=$OP AND target_id=:target
-                                  AND terminal_conflict_digest=encode(sha256(convert_to(:fingerprint,'UTF8')),'hex')
-                                  AND terminal_conflict_at_ms>0 AND $fenced
-                            """.trimIndent(), proof + ("fingerprint" to fingerprint)).size == 1)
+                                SELECT 1 $PLAN_FROM JOIN nd_remote_result r USING(operation_id,target_id)
+                                WHERE t.operation_id=$OP AND t.target_id=:target
+                                  AND t.terminal_conflict_digest=encode(sha256(convert_to(:fingerprint,'UTF8')),'hex')
+                                  AND t.terminal_conflict_at_ms=CAST(:recorded AS bigint)
+                                  AND $CONFLICT_BINDING=:binding AND $fenced
+                            """.trimIndent(), audit + ("binding" to diagnostic.string("binding"))).size == 1)
                             check((readPlan(operationId) as? SenderResultPlanStatus.Found)?.targets
                                 ?.singleOrNull { it.target == expected }?.terminal == terminal)
                             check(stillAllowed())
@@ -777,6 +782,11 @@ private const val PLAN_FROM = """
 
 private const val TARGET_BINDING = """
     encode(sha256(convert_to(jsonb_build_array(s,p,to_jsonb(t)-'query_dispatch')::text,'UTF8')),'hex')
+"""
+
+// Only the two diagnostic fields may change; preserve the dispatch and the original observation.
+private const val CONFLICT_BINDING = """
+    encode(sha256(convert_to(jsonb_build_array(s,p,to_jsonb(t)-'terminal_conflict_digest'-'terminal_conflict_at_ms',r)::text,'UTF8')),'hex')
 """
 
 internal suspend fun DbContext.hasCompleteSenderPlan(id: String): Boolean =

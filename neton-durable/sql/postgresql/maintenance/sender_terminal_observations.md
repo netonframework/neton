@@ -262,6 +262,10 @@ retires the outstanding dispatch lease in the same transaction. It preserves
 the attempt count and binds the original receipt so a late worker cannot
 schedule a resend. Targets without a dispatch record stay that way. Settlement
 rechecks local permission after lock waits, including on terminal replay.
+Before commit, handoff verifies the original submission key and plan. A
+contradictory terminal for the same receipt may add only the first conflict
+digest and its database timestamp. Changes to the original observation,
+dispatch or submission during this write roll back the diagnostic as well.
 
 Apply V030 before using this profile or the updated copy controller. Both
 ends must use the updated controller when a writer contains result plans.

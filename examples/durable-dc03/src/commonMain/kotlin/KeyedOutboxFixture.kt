@@ -762,7 +762,7 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
                 "legacy-lookup", "legacy-status", "legacy-await",
                 "legacy-store", "legacy-store-other", "legacy-store-caught", "legacy-store-rollback",
                 "legacy-bus", "legacy-bus-caught", "legacy-bus-reverse", "legacy-bus-duplicate")
-            for (op in legacyRoutes + listOf("plain", "batch", "batch-join", "submit", "submit-other", "find", "find-other", "find-tenant", "find-next",
+            for (op in legacyRoutes + listOf("plain", "batch", "batch-join", "submit", "submit-other", "find", "find-other", "find-tenant", "find-next", "find-command",
                 "join", "late-id", "rollback", "unfinished-child", "caught-join", "caught-admission",
                 "ddl-admission", "misuse")) post("/outbox/$op") { ctx ->
                 if (ctx.request.headers["Authorization"] != auth) {
@@ -879,9 +879,10 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
                         }
                         "submit", "submit-other" ->
                             (if (op == "submit") outbox else alternateCaller).submit(input.submission()).operationId
-                        "find", "find-other", "find-tenant", "find-next" -> {
+                        "find", "find-other", "find-tenant", "find-next", "find-command" -> {
                             val scoped = when (op) {
                                 "find-other" -> alternateCaller
+                                "find-command" -> DurableClient(db, OutboxScope(commandNamespace, "local", "orders"), writer)
                                 "find-tenant" -> alternateTenant
                                 "find-next" -> nextRoute
                                 else -> outbox

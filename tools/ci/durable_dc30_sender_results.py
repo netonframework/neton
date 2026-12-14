@@ -282,6 +282,32 @@ def run(binary):
             expect(push(origin, "audit", contradiction), (503, b"UNKNOWN"))
             expect(diagnostic(src, "audit"), "|")
             src("DROP TRIGGER change_diagnostic ON nd_result_target; DROP FUNCTION change_diagnostic();")
+            saved_rows = """SELECT to_jsonb(t),to_jsonb(r) FROM nd_result_target t
+                            LEFT JOIN nd_remote_result r USING(operation_id,target_id)
+                            WHERE t.operation_id=:'id' ORDER BY t.target_id;"""
+            original_rows = src(saved_rows, id=operation)
+            src("CREATE SEQUENCE deferred_conflict_seen;")
+            for attempt, mutation in enumerate(("terminal_conflict_at_ms=1", "accept_until=accept_until-1"), 1):
+                # Only the initial diagnostic write queues the trigger. nextval survives rollback.
+                src(f"""
+                    CREATE FUNCTION drift_conflict() RETURNS trigger LANGUAGE plpgsql AS $$
+                    BEGIN
+                        UPDATE nd_result_target SET {mutation}
+                        WHERE operation_id=NEW.operation_id AND target_id=NEW.target_id;
+                        IF FOUND THEN PERFORM nextval('deferred_conflict_seen'); END IF;
+                        RETURN NULL;
+                    END $$;
+                    CREATE CONSTRAINT TRIGGER drift_conflict AFTER UPDATE OF terminal_conflict_digest ON nd_result_target
+                        DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+                        WHEN (OLD.terminal_conflict_digest IS NULL AND NEW.terminal_conflict_digest IS NOT NULL)
+                        EXECUTE FUNCTION drift_conflict();
+                """)
+                expect(push(origin, "audit", contradiction), (503, b"UNKNOWN"))
+                expect(src("SELECT last_value,is_called FROM deferred_conflict_seen;"), f"{attempt}|t")
+                expect(diagnostic(src, "audit"), "|")
+                expect(src(saved_rows, id=operation), original_rows)
+                src("DROP TRIGGER drift_conflict ON nd_result_target; DROP FUNCTION drift_conflict();")
+            src("DROP SEQUENCE deferred_conflict_seen;")
             lock = f"""
                 SELECT pg_backend_pid() FROM nd_result_target
                 WHERE operation_id='{uuid.UUID(operation)}' AND target_id='audit' FOR UPDATE;
@@ -304,6 +330,7 @@ def run(binary):
             fingerprint, at_ms = original_diagnostic.split("|")
             expect(fingerprint, hashlib.sha256(b"neton-sender-terminal-conflict-v1:" + contradiction).hexdigest())
             assert int(at_ms) > 0, original_diagnostic
+            expect(int(at_ms) == 1, False)
             again = json.dumps(dict(json.loads(contradiction), rejection="ANOTHER_CONTRADICTION"))
             expect(push(origin, "audit", again), (409, b"CONFLICT"))
             expect(diagnostic(src, "audit"), original_diagnostic)
