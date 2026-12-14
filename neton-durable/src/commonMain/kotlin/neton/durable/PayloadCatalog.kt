@@ -529,14 +529,15 @@ class PayloadCatalog private constructor(
         if (row.stringOrNull("multipart_owner") != null || row.stringOrNull("direct_owner") != null) return null
         if (row.stringOrNull("migration_bound_owner") != null) return null
         if (row.string("state") !in setOf("STAGED", "LIVE") || row.integrityProblem() != null) return null
-        return row.takeIf { attachLocked(objectKey, owner) }
+        return row.takeIf { attachLocked(objectKey, owner, row) }
     }
 
-    private suspend fun attachLocked(objectKey: String, owner: String): Boolean = db.joinedMutation {
+    private suspend fun attachLocked(objectKey: String, owner: String, payload: Row): Boolean = db.joinedMutation {
+        // Read after acquiring the payload lock. A replay must not fire reference or promotion triggers.
+        if (payload.string("state") == "LIVE" && hasReference(objectKey, owner)) return@joinedMutation true
         val args = key(objectKey) + ("owner" to owner)
-        execute("INSERT INTO nd_payload_ref(tenant,object_key,owner) VALUES (:tenant,CAST(:key AS uuid),:owner) ON CONFLICT DO NOTHING",
-            args)
-        // A zero row count may be a replay or a suppressed write. Require both owner and LIVE.
+        if (execute("INSERT INTO nd_payload_ref(tenant,object_key,owner) VALUES (:tenant,CAST(:key AS uuid),:owner) ON CONFLICT DO NOTHING",
+                args) != 1L) throw PayloadReferencePaused()
         val linked = fetchAll("""
             WITH promoted AS (
                 UPDATE nd_payload SET state='LIVE' WHERE $predicate AND state='STAGED'
@@ -555,7 +556,7 @@ class PayloadCatalog private constructor(
     suspend fun attachExternal(owner: String, upload: PayloadUpload): Boolean {
         val row = lockDirectReference(owner, upload) ?: return false
         if (row.integrityProblem() != null) return false
-        if (!attachLocked(upload.key, owner)) return false
+        if (!attachLocked(upload.key, owner, row)) return false
         return trackDirectReference(owner, upload, true, row.string("binding"))
     }
 
@@ -578,7 +579,7 @@ class PayloadCatalog private constructor(
         checkNotNull(externalClosureVerifier)
         references.requireEnlisted()
         return db.fetchAll("""
-            SELECT integrity_problem,$referenceBinding AS binding FROM nd_payload WHERE ${directScope(owner)}
+            SELECT state,integrity_problem,$referenceBinding AS binding FROM nd_payload WHERE ${directScope(owner)}
               AND upload_phase='EXTERNAL_CLOSED' AND state IN ('STAGED','LIVE') AND $migrationRestoreOpen FOR UPDATE
         """.trimIndent(), directParams(owner, upload)).singleOrNull()
     }
@@ -1054,7 +1055,7 @@ class PayloadCatalog private constructor(
               AND $migrationRestoreOpen FOR UPDATE
         """.trimIndent(), params).singleOrNull() ?: return null
         if (row.string("state") !in setOf("STAGED", "LIVE") || row.integrityProblem() != null) return null
-        return row.string("binding").takeIf { attachLocked(params.getValue("key"), params.getValue("owner")) }
+        return row.string("binding").takeIf { attachLocked(params.getValue("key"), params.getValue("owner"), row) }
     }
 
     internal suspend fun detachMultipart(params: Map<String, String>, versioned: Boolean): String? {

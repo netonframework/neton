@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 
 from durable_dc03 import ROOT, database, expect, request, start, stop
 from durable_payload_external_closure import Minio
-from durable_payload import verify_attach_atomicity
+from durable_payload import verify_attach_atomicity, verify_attach_replay
 from direct_probe_fault import block_release, reconcile
 
 
@@ -132,6 +132,7 @@ def run(binary):
         verify_attach_atomicity(sql, call, "direct-attach", upload)
         expect(ok("direct-attach", upload), "ATTACHED")
         expect(ok("direct-attach", upload), "ATTACHED")
+        verify_attach_replay(sql, call, "direct-attach", upload, version=original)
         expect(sql("SELECT provider_version FROM nd_payload WHERE object_key=:'key';", key=key), original)
         sql("""
             DO $$ BEGIN

@@ -16,7 +16,7 @@ from durable_external_payload_migration import object_relay
 from durable_outbox_copy import wait_for
 from durable_payload_external_closure import Minio
 from multipart_probe_fault import release_after_exit, suppress_release
-from durable_payload import verify_attach_atomicity
+from durable_payload import verify_attach_atomicity, verify_attach_replay
 from saga_forward_cutover import kill, unread_post
 
 
@@ -172,6 +172,7 @@ def run(binary):
         sql("DROP TRIGGER fixture_undo_attach ON nd_payload;")
         expect(ok("multipart-attach", upload), "ATTACHED")
         expect(ok("multipart-attach", upload), "ATTACHED")
+        verify_attach_replay(sql, call, "multipart-attach", upload, version=original)
         expect(sql("SELECT provider_version,digest FROM nd_payload WHERE object_key=:'key';", key=key), f"{original}|{digest}")
         expect(ok("multipart-read-version", f"{upload}|{uuid.uuid4()}"), content.decode())
         expect(call("multipart-read-version", f"{key}|{uuid.uuid4()}|{uuid.uuid4()}"), refused)

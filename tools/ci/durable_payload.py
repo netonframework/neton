@@ -72,6 +72,44 @@ def verify_reference_binding(sql, call, operation, body, *, migrated_key=None):
     print(f"DC-33/DC-54 {operation} PASS: original object and owners survive {faults}")
 
 
+def verify_attach_replay(sql, call, operation, body, *, version=None):
+    key = body.split("|", 1)[0]
+    snapshot = """
+        SELECT jsonb_build_object('payload',to_jsonb(p),'owners',
+            ARRAY(SELECT owner FROM nd_payload_ref WHERE object_key=p.object_key ORDER BY owner))
+        FROM nd_payload p WHERE object_key=:'key';
+    """
+    before = json.loads(sql(snapshot, key=key))
+    expect(before["owners"], ["owner"])
+    expect(before["payload"]["state"], "LIVE")
+    expect(before["payload"].get("provider_version"), version)
+    # Statement-level witnesses catch even zero-row writes and survive savepoint rollback.
+    sql("""
+        CREATE SEQUENCE replay_ref_insert;
+        CREATE SEQUENCE replay_state_update;
+        CREATE FUNCTION witness_attach_replay() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            PERFORM nextval(TG_ARGV[0]::regclass);
+            RETURN NULL;
+        END $$;
+        CREATE TRIGGER replay_ref_insert BEFORE INSERT ON nd_payload_ref
+            FOR EACH STATEMENT EXECUTE FUNCTION witness_attach_replay('replay_ref_insert');
+        CREATE TRIGGER replay_state_update BEFORE UPDATE OF state ON nd_payload
+            FOR EACH STATEMENT EXECUTE FUNCTION witness_attach_replay('replay_state_update');
+    """)
+    try:
+        expect(call(operation, body), (200, b"ATTACHED"))
+        expect(sql("SELECT i.is_called,u.is_called FROM replay_ref_insert i CROSS JOIN replay_state_update u;"), "f|f")
+        expect(json.loads(sql(snapshot, key=key)), before)
+    finally:
+        sql("""
+            DROP TRIGGER replay_ref_insert ON nd_payload_ref;
+            DROP TRIGGER replay_state_update ON nd_payload;
+            DROP FUNCTION witness_attach_replay();
+            DROP SEQUENCE replay_ref_insert,replay_state_update;
+        """)
+
+
 def verify_attach_atomicity(sql, call, operation, body):
     verify_reference_binding(sql, call, operation, body)
     key = body.split("|")[0]
@@ -425,6 +463,7 @@ def run(binary):
                 DROP SEQUENCE fixture_ref_inserted,fixture_ref_deferred,fixture_post_join;
             """)
             print("DC-54 payload PASS: caught JOIN preserves original failure without flushing deferred writes")
+            verify_attach_replay(sql, call, "attach", f"{key}|owner")
             verify_reference_binding(sql, call, "detach", f"{key}|owner")
             expect(exists(key), True)
             expect(call("read", f"{alias}|owner|{uuid.uuid4()}"), (409, b"REFUSED"))
