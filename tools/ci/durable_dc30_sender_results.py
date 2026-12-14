@@ -16,6 +16,68 @@ from durable_dc03 import ROOT, _hold_fixture_lock, database, expect, hold_table,
 from durable_outbox_copy import wait_for
 
 
+def verify_terminal_push(sql, port, token, push_token, registration, receipt):
+    status, operation = request(port, "/outbox/results/register", json.dumps(registration), token)
+    expect(status, 200)
+    command = dict(operationId=operation.decode(), receipt=json.loads(receipt))
+    wire = json.dumps(command)
+    policy = "/fixture/sender-evidence-policy"
+    lock = f"""SELECT pg_backend_pid() FROM nd_result_target
+               WHERE operation_id='{uuid.UUID(command["operationId"])}' AND target_id='ledger' FOR UPDATE;"""
+
+    def push():
+        return request(port, "/outbox/results/observe", wire, push_token)
+
+    def revoke_while_blocked(label):
+        with ThreadPoolExecutor(1) as pool:
+            try:
+                with _hold_fixture_lock(sql, lock, label) as waiting:
+                    pending = pool.submit(push)
+                    waiting(1)
+                    expect(request(port, policy, "deny", token), (200, b"updated"))
+                expect(pending.result(timeout=5), (403, b"FORBIDDEN"))
+            finally:
+                expect(request(port, policy, "allow", token), (200, b"updated"))
+
+    targets = "SELECT to_jsonb(t) FROM nd_result_target t ORDER BY target_id;"
+    terminals = "SELECT to_jsonb(r) FROM nd_remote_result r ORDER BY target_id;"
+    original = sql(targets)
+    revoke_while_blocked("first terminal push revocation")
+    expect(sql(terminals), "")
+    expect(sql(targets), original)
+
+    # The sequence survives rollback and proves the deferred rewrite actually ran.
+    sql("""
+        CREATE SEQUENCE target_drift_seen;
+        CREATE FUNCTION change_push_target() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            UPDATE nd_result_target SET message_id='substituted'
+            WHERE operation_id=NEW.operation_id AND target_id=NEW.target_id;
+            IF FOUND THEN PERFORM nextval('target_drift_seen'); END IF;
+            RETURN NULL;
+        END $$;
+        CREATE CONSTRAINT TRIGGER change_push_target AFTER INSERT ON nd_remote_result
+            DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION change_push_target();
+    """)
+    expect(push(), (503, b"UNKNOWN"))
+    expect(sql("SELECT last_value,is_called FROM target_drift_seen;"), "1|t")
+    expect(sql(terminals), "")
+    expect(sql(targets), original)
+    sql("DROP TRIGGER change_push_target ON nd_remote_result; DROP FUNCTION change_push_target();")
+
+    accepted = push()
+    expect(accepted[0], 200)
+    expect(json.loads(accepted[1]), dict(protocolVersion=1, result=command))
+    committed = sql(terminals)
+    expect(json.loads(committed)["receipt_id"], command["receipt"]["receiptId"])
+    revoke_while_blocked("exact terminal replay revocation")
+    expect(sql(terminals), committed)
+    expect(push(), accepted)
+    expect(sql(terminals), committed)
+    expect(sql(targets), original)
+    print("DC-30 terminal push PASS: first and replay revocation withhold ACK; deferred target drift rolls back")
+
+
 def run(binary):
     with ExitStack() as stack:
         source, src = stack.enter_context(database("outbox_migration"))
@@ -256,6 +318,13 @@ def run(binary):
         expect(json.loads(success)["state"], "SUCCEEDED")
         expect(ledger_sql("SELECT balance,applies FROM ledger;"), "7|1")
         expect(audit_sql("SELECT balance,applies FROM ledger;"), "0|0")
+
+        isolated_uri, isolated = stack.enter_context(database("outbox"))
+        isolated(intent_schema)
+        isolated(conflict_schema)
+        probe, probe_port = observer(isolated_uri, ("outbox-fixture", 1))
+        verify_terminal_push(isolated, probe_port, token, push_tokens["ledger"], register, success)
+        stop(probe)
 
         status, none = call(origin, "/outbox/submit", dict(key="event-none", payload="9", deadline=expiry))
         expect(status, 200)

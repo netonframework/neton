@@ -339,7 +339,7 @@ def cutover_single_plan(stack, binary, source, target, src, target_sql, origin, 
 
 def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=False, interrupt=None, restore=False,
                     accept_cutoff=False, retention_cutoff=False, integrity=False, claim_fault=False, routed=False,
-                    fairness=False, sweep_fairness=False, claim_fairness=None):
+                    fairness=False, sweep_fairness=False, claim_fairness=None, terminal_first=False):
     with ExitStack() as stack:
         sender_db, src = stack.enter_context(database("outbox_migration" if migrate else "outbox"))
         receiver_db, dst = stack.enter_context(database("receiver"))
@@ -370,7 +370,7 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
             with patch.dict("os.environ", {"DC03_QUERY_COMMAND": "1", "DC03_QUERY_COMMAND_WORKER": str(int(worker))}):
                 return start(stack, binary, "receiver", receiver_db, receive_token)
 
-        receiver, receiver_port = boot_receiver(worker=False)
+        receiver, receiver_port = boot_receiver(worker=terminal_first)
 
         class Relay(BaseHTTPRequestHandler):
             def log_message(self, *_):
@@ -394,7 +394,7 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
                 expect(self.headers["Authorization"], f"Bearer {receive_token}")
                 expect(self.headers["traceparent"], None)  # Local correlation does not opt into propagation.
                 raw = self.rfile.read(int(self.headers["Content-Length"]))
-                if integrity:
+                if integrity or terminal_first:
                     observed.append((self.path, json.loads(raw)["identity"]["messageId"]))
                 status, payload = request(receiver_port, self.path, raw, receive_token)
                 if self.path == "/command/accept":
@@ -405,7 +405,7 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
                         accepted.set()
                         expect(release.wait(8), True)
                         if not any((claim_fault, settle_wait, locked_expired, accept_cutoff, retention_cutoff,
-                                    integrity, fairness, sweep_fairness, claim_fairness)):
+                                    integrity, fairness, sweep_fairness, claim_fairness, terminal_first)):
                             self.close_connection = True
                             return
                     elif settle_wait or interrupt:
@@ -767,6 +767,53 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
         if not accepted.wait(8):
             raise AssertionError(f"No durable receipt; dispatch={src('SELECT query_dispatch FROM nd_result_target;')!r}")
         expect(src("SELECT query_dispatch->>'state',query_dispatch->>'attempts' FROM nd_result_target;"), "LEASED|1")
+        if terminal_first:
+            # The single dispatcher is still waiting on the original 202. An exhausted
+            # sentinel witnesses its next sweep without a second delivery or a sleep.
+            sentinel = dict(command, identity=dict(identity, messageId="next-pass", invocationId="next-pass"))
+            body = json.dumps(dict(key="next-pass", commands=[sentinel], retentionUntil=retention))
+            expect(request(sender_port, "/outbox/query-commands", body, send_token)[0], 200)
+            expect(src("""
+                UPDATE nd_result_target SET query_dispatch='{"state":"RETRY","attempts":8}'
+                WHERE message_id='next-pass' AND query_dispatch IS NULL RETURNING message_id;
+            """), "next-pass")
+            _, raw = wait_for(lambda: request(receiver_port, "/command/query", json.dumps(command), receive_token),
+                              lambda reply: reply[0] == 200, "receiver terminal before first send reply")
+            terminal = dict(identity=identity, receiptId=receipts[0], state="SUCCEEDED", result="credited:7")
+            expect(json.loads(raw), terminal)
+            evidence = dict(operationId=operation.decode(), receipt=terminal)
+
+            def observe_terminal():
+                return request(sender_port, "/outbox/results/observe", json.dumps(evidence), evidence_token)
+
+            snapshot = """
+                SELECT query_dispatch->>'state',query_dispatch->>'receiptId',query_dispatch->>'attempts',
+                       query_dispatch->>'token' IS NULL,query_dispatch->>'leaseUntil' IS NULL,command_trace_id
+                FROM nd_result_target WHERE message_id='command-dispatch';
+            """
+            settled = f"HANDED_OFF|{receipts[0]}|1|t|t|{trace_id}"
+            expect(src("SELECT count(*) FROM nd_remote_result;"), "0")
+            ack = observe_terminal()
+            expect(ack[0], 200)
+            expect(json.loads(ack[1]), dict(protocolVersion=1, result=evidence))
+            expect(src(snapshot), settled)
+            expect(attempt_logs(sender), [])
+            release.set()
+            logs = wait_for(lambda: attempt_logs(sender), bool, "delayed RECEIVED response processed")
+            expect([(kind, outcome, trace) for kind, outcome, _, trace, _ in logs],
+                   [("attempt", "RECEIVED_RESPONSE", trace_id)])
+            wait_for(lambda: src("SELECT query_dispatch->>'state' FROM nd_result_target WHERE message_id='next-pass';"),
+                     lambda state: state == "NEEDS_ATTENTION", "dispatcher passed delayed send settlement")
+            expect(observe_terminal(), ack)
+            expect(src(snapshot), settled)
+            expect(src("SELECT operation_id,receipt_id,state,result FROM nd_remote_result;"),
+                   f"{operation.decode()}|{receipts[0]}|SUCCEEDED|credited:7")
+            expect(observed, [("/command/accept", identity["messageId"])])
+            expect([json.loads(wire) for wire in wires], [command])
+            expect(lookups, [])
+            expect(dst("SELECT balance,applies FROM ledger;"), "7|1")
+            print("DC-30 QUERY terminal first PASS: original receipt supersedes lease; delayed ACK cannot resend")
+            return
         expect(dst("SELECT balance,applies FROM ledger;"), "0|0")
         if accept_cutoff == "leased":
             status, raw = request(receiver_port, "/command/query", json.dumps(command), receive_token)
@@ -1545,6 +1592,7 @@ if __name__ == "__main__":
     verify_dispatch(executable, settle_wait="in-flight")
     verify_dispatch(executable, accept_cutoff=True)
     verify_dispatch(executable, accept_cutoff="leased")
+    verify_dispatch(executable, terminal_first=True)
     verify_dispatch(executable, accept_cutoff="handoff")
     verify_dispatch(executable, accept_cutoff="handoff", migrate=True)
     verify_dispatch(executable, migrate=True, retention_cutoff=True)

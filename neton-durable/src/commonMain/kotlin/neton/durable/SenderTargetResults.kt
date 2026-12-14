@@ -436,7 +436,7 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
         if (!access.allowed(scope, operationId)) return SenderResultReconciliation.FORBIDDEN
         if (proof == InboxTargetResult.Conflict) return SenderResultReconciliation.CONFLICT
         val receipt = (proof as? InboxTargetResult.Observed)?.receipt ?: return SenderResultReconciliation.UNKNOWN
-        return settle(operationId, expected, receipt, activation = activation, authorizeConflict = localConflictAccess)
+        return settle(operationId, expected, receipt, activation = activation, stillAllowed = localConflictAccess)
     }
 
     /**
@@ -467,7 +467,7 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
             SenderResultPlanStatus.Forbidden -> return SenderResultReconciliation.FORBIDDEN
             else -> return SenderResultReconciliation.UNKNOWN
         }
-        return settle(operationId, expected, receipt, activation = activation, authorizeConflict = localConflictAccess)
+        return settle(operationId, expected, receipt, activation = activation, stillAllowed = localConflictAccess)
     }
 
     /** Accept independently authenticated RECEIVED evidence, not a worker lease or a terminal ACK.
@@ -568,7 +568,7 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
     private suspend fun settle(operationId: String, expected: InboxResultTarget,
         receipt: AsyncInboxReceipt, claim: Map<String, String>? = null,
         activation: MigrationActivationReceipt? = null,
-        authorizeConflict: () -> Boolean = { true }): SenderResultReconciliation {
+        stillAllowed: () -> Boolean = { true }): SenderResultReconciliation {
         if (!receipt.matchesAsyncInboxResult(expected.identity)) return SenderResultReconciliation.CONFLICT
         if (receipt.state == AsyncInboxState.RECEIVED) return SenderResultReconciliation.NON_TERMINAL
 
@@ -576,10 +576,26 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
             bridge.settleEvidence(activation) {
                 val targetId = expected.identity.target
                 val id = mapOf("id" to operationId, "target" to targetId)
+                // V030 has no dispatch column. A terminal pushed independently of a
+                // worker must also fence an in-flight send before its HTTP reply arrives.
+                val dispatch = "(to_jsonb(t)->'query_dispatch')"
                 val locked = fetchAll("""
-                    SELECT to_jsonb(t)->'query_dispatch'->>'receiptId' AS handoff_receipt
-                    FROM nd_result_target t WHERE operation_id=$OP AND target_id=:target FOR UPDATE
-                """.trimIndent(), id).singleOrNull() ?: return@settleEvidence SenderResultReconciliation.UNKNOWN
+                    SELECT $dispatch->>'receiptId' AS handoff_receipt,
+                        to_jsonb(t)->>'query_dispatch' AS previous,
+                        CASE WHEN $dispatch->>'state' IN ('LEASED','RETRY','NEEDS_ATTENTION')
+                                  AND ($dispatch->>'attempts')::int BETWEEN 1 AND 8
+                                  AND $dispatch->>'receiptId' IS NULL
+                             THEN jsonb_build_object('state','HANDED_OFF','attempts',$dispatch->'attempts',
+                                  'receiptId',CAST(:receipt AS text))::text
+                             WHEN $dispatch->>'state'='HANDED_OFF'
+                             THEN ($dispatch-'token'-'leaseUntil'-'nextPollAt')::text
+                        END AS settled,
+                        $TARGET_BINDING AS binding
+                    $PLAN_FROM
+                    WHERE t.operation_id=$OP AND t.target_id=:target FOR UPDATE OF t
+                """.trimIndent(), id + ("receipt" to receipt.receiptId)).singleOrNull()
+                    ?: return@settleEvidence SenderResultReconciliation.UNKNOWN
+                if (!stillAllowed()) return@settleEvidence SenderResultReconciliation.FORBIDDEN
                 val knownReceipt = locked.stringOrNull("handoff_receipt")
                 if (knownReceipt != null && receipt.receiptId != knownReceipt)
                     return@settleEvidence SenderResultReconciliation.CONFLICT
@@ -598,7 +614,9 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
                 """.trimIndent()
                 val proof = if (claim == null) id else claim + id + ("receipt" to receipt.receiptId)
                 // Take a fresh snapshot after any lock wait; no candidate may win past retention.
-                when (val plan = readPlan(operationId)) {
+                val plan = readPlan(operationId)
+                if (!stillAllowed()) return@settleEvidence SenderResultReconciliation.FORBIDDEN
+                when (plan) {
                     SenderResultPlanStatus.Expired -> return@settleEvidence SenderResultReconciliation.EXPIRED
                     is SenderResultPlanStatus.Found -> {
                         val saved = plan.targets.firstOrNull { it.target.identity.target == targetId }
@@ -608,7 +626,6 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
                             if (terminal == receipt) return@settleEvidence SenderResultReconciliation.ALREADY_APPLIED
                             // A mismatched receipt does not establish provenance for the same terminal fact.
                             if (terminal.receiptId != receipt.receiptId) return@settleEvidence SenderResultReconciliation.CONFLICT
-                            if (!authorizeConflict()) return@settleEvidence SenderResultReconciliation.FORBIDDEN
                             val diagnostic = fetchAll("""
                                 SELECT to_jsonb(t)->>'terminal_conflict_digest' AS digest,
                                   jsonb_exists_all(to_jsonb(t),ARRAY['terminal_conflict_digest','terminal_conflict_at_ms']) AS installed
@@ -626,7 +643,7 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
                                 WHERE operation_id=$OP AND target_id=:target AND terminal_conflict_digest IS NULL
                                   AND $fenced
                             """.trimIndent(), proof + ("fingerprint" to fingerprint))
-                            if (recorded != 1L) return@settleEvidence SenderResultReconciliation.UNKNOWN
+                            check(recorded == 1L)
                             flushDurableWrites()
                             check(fetchAll("""
                                 SELECT 1 FROM nd_result_target
@@ -634,6 +651,9 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
                                   AND terminal_conflict_digest=encode(sha256(convert_to(:fingerprint,'UTF8')),'hex')
                                   AND terminal_conflict_at_ms>0 AND $fenced
                             """.trimIndent(), proof + ("fingerprint" to fingerprint)).size == 1)
+                            check((readPlan(operationId) as? SenderResultPlanStatus.Found)?.targets
+                                ?.singleOrNull { it.target == expected }?.terminal == terminal)
+                            check(stillAllowed())
                             return@settleEvidence SenderResultReconciliation.CONFLICT
                         }
                     }
@@ -647,18 +667,29 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
                     WHERE $fenced
                     ON CONFLICT (operation_id,target_id) DO NOTHING
                 """.trimIndent(), outcome)
-                if (inserted != 1L) return@settleEvidence SenderResultReconciliation.UNKNOWN
+                check(inserted == 1L)
+                val previous = locked.stringOrNull("previous")
+                val settled = if (claim == null) locked.stringOrNull("settled") ?: previous else previous
+                if (settled != previous) {
+                    check(execute("""
+                        UPDATE nd_result_target SET query_dispatch=CAST(:settled AS jsonb)
+                        WHERE operation_id=$OP AND target_id=:target AND query_dispatch=CAST(:previous AS jsonb)
+                    """.trimIndent(), id + mapOf("settled" to settled, "previous" to previous)) == 1L)
+                }
                 flushDurableWrites()
                 // AFTER triggers and insert-time waits run after the original WHERE fence.
                 // Throw inside the transaction so uncertain() cannot commit a substituted or late fact.
                 check(fetchAll("""
-                    SELECT 1 FROM nd_remote_result
-                    WHERE operation_id=$OP AND target_id=:target AND result_version=1
-                      AND receipt_id=CAST(CAST(:receipt AS text) AS uuid) AND state=:state
-                      AND result IS NOT DISTINCT FROM CAST(:result AS text)
-                      AND rejection IS NOT DISTINCT FROM CAST(:rejection AS text)
+                    SELECT 1 $PLAN_FROM JOIN nd_remote_result r USING(operation_id,target_id)
+                    WHERE t.operation_id=$OP AND t.target_id=:target AND r.result_version=1
+                      AND r.receipt_id=CAST(CAST(:receipt AS text) AS uuid) AND r.state=:state
+                      AND r.result IS NOT DISTINCT FROM CAST(:result AS text)
+                      AND r.rejection IS NOT DISTINCT FROM CAST(:rejection AS text)
+                      AND $TARGET_BINDING=:binding
+                      AND to_jsonb(t)->>'query_dispatch' IS NOT DISTINCT FROM CAST(:settled AS text)
                       AND $fenced
-                """.trimIndent(), outcome).size == 1)
+                """.trimIndent(), outcome + mapOf("binding" to locked.string("binding"), "settled" to settled)).size == 1)
+                check(stillAllowed())
                 SenderResultReconciliation.APPLIED
             }
         }
@@ -742,6 +773,10 @@ internal const val PLAN_FIELDS = """
 private const val PLAN_FROM = """
     FROM nd_submission s JOIN nd_result_plan p USING (operation_id,namespace,tenant,caller_scope)
     LEFT JOIN nd_result_target t USING (operation_id)
+"""
+
+private const val TARGET_BINDING = """
+    encode(sha256(convert_to(jsonb_build_array(s,p,to_jsonb(t)-'query_dispatch')::text,'UTF8')),'hex')
 """
 
 internal suspend fun DbContext.hasCompleteSenderPlan(id: String): Boolean =

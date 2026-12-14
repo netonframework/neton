@@ -257,6 +257,12 @@ Use the normal result lookup or callback to establish completion. After a move,
 use `OutboxAuthorityRead.observeCommandHandoff` with the pinned activation.
 On `UNKNOWN`, retry the same evidence against the authority, not the command.
 
+If an authenticated terminal arrives before the send reply, settlement also
+retires the outstanding dispatch lease in the same transaction. It preserves
+the attempt count and binds the original receipt so a late worker cannot
+schedule a resend. Targets without a dispatch record stay that way. Settlement
+rechecks local permission after lock waits, including on terminal replay.
+
 Apply V030 before using this profile or the updated copy controller. Both
 ends must use the updated controller when a writer contains result plans.
 A plan, all its fixed targets and the saved immutable terminals form one
