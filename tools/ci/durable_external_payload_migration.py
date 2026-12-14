@@ -1030,6 +1030,15 @@ def run_closed_external_drain(binary):
             SELECT retirement_id,tenant,drain_id,profile FROM nd_payload_migration_quiescence;
         """)
         expect(seal, f"{retirement}|{tenant}|closed-external|CLOSED_EXTERNAL")
+        sql("""
+            CREATE SEQUENCE seal_replay_attempt;
+            CREATE FUNCTION observe_seal_replay() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN PERFORM nextval('seal_replay_attempt'); RETURN NEW; END $$;
+            CREATE TRIGGER observe_replay BEFORE INSERT ON nd_payload_migration_quiescence
+                FOR EACH ROW EXECUTE FUNCTION observe_seal_replay();
+        """)
+        expect(ok("io-drain/seal"), "SEALED")
+        expect(sql("SELECT is_called FROM seal_replay_attempt;"), "f")
         deadline = sql("SELECT deadline FROM nd_payload_io_drain WHERE tenant=:'tenant';", tenant=tenant)
         assert deadline
         before = sql("SELECT object_key,to_jsonb(p) FROM nd_payload p ORDER BY object_key;")

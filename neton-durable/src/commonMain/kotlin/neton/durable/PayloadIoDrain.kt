@@ -46,13 +46,23 @@ internal class PayloadIoDrain(private val db: DbContext, private val tenant: Str
         """.trimIndent(), scoped).singleOrNull()?.long("remaining")
     }
 
+    // INSERT ... SELECT can fire statement triggers even when admission is refused.
+    private suspend fun DbContext.insertFact(sql: String, args: Map<String, Any>) {
+        execute("SAVEPOINT nd_payload_drain_fact")
+        if (execute(sql, args) == 0L) execute("ROLLBACK TO SAVEPOINT nd_payload_drain_fact")
+        else flushDurableWrites()
+        execute("RELEASE SAVEPOINT nd_payload_drain_fact")
+    }
+
     suspend fun start(id: String, timeoutMillis: Long): PayloadIoDrainStatus? {
         require(id.length in 1..128 && timeoutMillis in 1..120_000)
         return storageTransaction {
             execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
             limitDurableWaits(statementMillis = 5_000)
             if (!gate(shared = false)) return@storageTransaction null
-            execute(if (closedExternal) """
+            if (fetchAll("SELECT 1 FROM nd_payload_io_drain WHERE tenant=:tenant", scoped).isNotEmpty())
+                return@storageTransaction status(this, id, timeoutMillis)
+            insertFact(if (closedExternal) """
                 INSERT INTO nd_payload_io_drain(tenant,drain_id,timeout_ms,deadline,profile)
                 SELECT :tenant,:id,:timeout,clock_timestamp()+CAST(:timeout AS bigint)*interval '1 millisecond','CLOSED_EXTERNAL'
                 WHERE nd_payload_closed_external_eligible(:tenant)
@@ -82,7 +92,8 @@ internal class PayloadIoDrain(private val db: DbContext, private val tenant: Str
         }
         if (hasSeal(this, args)) return@storageTransaction true
         if (!gate(shared = false)) return@storageTransaction false
-        execute("""
+        if (hasSeal(this, args)) return@storageTransaction true
+        insertFact("""
             WITH now AS MATERIALIZED (SELECT clock_timestamp() AS ts)
             INSERT INTO nd_payload_migration_quiescence(retirement_id,tenant,drain_id,proved_at,deadline)
             SELECT CAST(:receipt AS uuid),d.tenant,d.drain_id,now.ts,d.deadline
@@ -93,11 +104,18 @@ internal class PayloadIoDrain(private val db: DbContext, private val tenant: Str
                 AND (upload_phase IN ('LEGACY','IN_FLIGHT') OR (NOT cleanup_final AND
                   (state='RETIRING' OR upload_phase IN ('EXTERNAL_RESERVED','EXTERNAL_CLAIMED','EXTERNAL_CLOSED')))))
             ON CONFLICT DO NOTHING
-        """.trimIndent(), args) == 1L || hasSeal(this, args)
+        """.trimIndent(), args)
+        hasSeal(this, args)
     }
 
     private suspend fun sealClosedExternal(context: DbContext, args: Map<String, String>): Boolean = with(context) {
-        execute("""
+        val proof = """
+            SELECT 1 FROM nd_payload_migration_quiescence q JOIN nd_payload_io_drain d USING (tenant,drain_id,profile)
+            WHERE q.retirement_id=CAST(:receipt AS uuid) AND q.tenant=:tenant AND q.drain_id=:id
+              AND q.profile='CLOSED_EXTERNAL' AND $migrationRestoreOpen AND $closedExternalQuiescent
+        """.trimIndent()
+        if (fetchAll(proof, args).isNotEmpty()) return@with true
+        insertFact("""
             WITH now AS MATERIALIZED (SELECT clock_timestamp() AS ts)
             INSERT INTO nd_payload_migration_quiescence(retirement_id,tenant,drain_id,proved_at,deadline,profile)
             SELECT CAST(:receipt AS uuid),d.tenant,d.drain_id,now.ts,d.deadline,d.profile
@@ -105,11 +123,8 @@ internal class PayloadIoDrain(private val db: DbContext, private val tenant: Str
             WHERE d.tenant=:tenant AND d.drain_id=:id AND d.profile='CLOSED_EXTERNAL' AND now.ts<d.deadline
               AND $closedExternalQuiescent
             ON CONFLICT DO NOTHING
-        """.trimIndent(), args) == 1L || fetchAll("""
-            SELECT 1 FROM nd_payload_migration_quiescence q JOIN nd_payload_io_drain d USING (tenant,drain_id,profile)
-            WHERE q.retirement_id=CAST(:receipt AS uuid) AND q.tenant=:tenant AND q.drain_id=:id
-              AND q.profile='CLOSED_EXTERNAL' AND $migrationRestoreOpen AND $closedExternalQuiescent
-        """.trimIndent(), args).isNotEmpty()
+        """.trimIndent(), args)
+        fetchAll(proof, args).isNotEmpty()
     }
 
     // No catalog writer can change the inventory after this one-way drain. Read it under

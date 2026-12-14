@@ -51,4 +51,40 @@ internal suspend fun verifySagaMembers(source: DbContext, target: DbContext) {
     check(activate(fail = false, sourceAvailable = false) == receipt)
     val destination = CompensationStore(target)
     check(members.all { destination.claim(it, 120_000) {} == CompensationClaim.Unavailable.HANDED_OFF })
+    verifyCommandHandoff(source, target)
+}
+
+private suspend fun verifyCommandHandoff(source: DbContext, target: DbContext) {
+    val origin = CompensationStore(source)
+    val id = "standalone"
+    source.transaction { origin.register(id, 3) }
+    val claim = origin.claim(id, 120_000) {} as CompensationClaim.Acquired
+    suspend fun retire(plan: String) = origin.retire(id, plan, "source-1", "target-1",
+        onAttention = { error("unexpected attention") }) { "checkpoint" }
+    check(retire("original") == null)
+    source.execute("""
+        CREATE FUNCTION reject_duplicate_drain() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN RAISE EXCEPTION 'unexpected drain insert'; END $$
+    """.trimIndent())
+    source.execute("""CREATE TRIGGER reject_duplicate BEFORE INSERT ON ns_compensation_drain
+        FOR EACH ROW EXECUTE FUNCTION reject_duplicate_drain()""")
+    check(retire("original") == null && retire("different") == null)
+    check(origin.finish(claim, true, {}, {}) == CompensationFinish.HANDED_OFF)
+    val proof = checkNotNull(retire("original"))
+    check(retire("original") == proof && retire("different") == null)
+    suspend fun activate() = CompensationStore(target).activate(proof, "target-1", "source-1") {
+        check(it == "checkpoint")
+        execute("INSERT INTO saga_state(id,state) VALUES ('standalone','COMPENSATED')")
+    }
+    val receipt = checkNotNull(activate())
+    target.execute("""
+        CREATE FUNCTION reject_duplicate_import() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN RAISE EXCEPTION 'unexpected compensation insert'; END $$
+    """.trimIndent())
+    target.execute("""CREATE TRIGGER reject_duplicate BEFORE INSERT ON ns_compensation
+        FOR EACH ROW EXECUTE FUNCTION reject_duplicate_import()""")
+    check(activate() == receipt)
+    check(origin.claim(id, 120_000) {} == CompensationClaim.Unavailable.RETIRED)
+    check(CompensationStore(target).claim(id, 120_000) {} == CompensationClaim.Unavailable.HANDED_OFF)
+    println("Standalone compensation PASS: original drain, local receipt and single import")
 }

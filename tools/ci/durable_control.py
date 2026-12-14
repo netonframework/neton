@@ -922,6 +922,70 @@ def archive_owner(binary):
         print("DC-12/DC-28 timer owner PASS: active archive denied, crash rolls back, committed archive fences queued and recreated-owner stale work")
 
 
+def timer_owner_recreate(binary):
+    with ExitStack() as stack:
+        uri, sql = stack.enter_context(database("control"))
+        auth = secrets.token_hex(32)
+        sql("""
+            CREATE TABLE fixture_timer_lifecycle(slot text PRIMARY KEY,state text NOT NULL);
+            INSERT INTO fixture_timer_lifecycle VALUES ('race','ARCHIVED');
+            CREATE SEQUENCE owner_insert_attempt;
+            CREATE TABLE owner_insert_effect(attempt bigint NOT NULL);
+            CREATE FUNCTION witness_owner_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                IF TG_WHEN='BEFORE' THEN
+                    INSERT INTO owner_insert_effect VALUES (nextval('owner_insert_attempt'));
+                ELSE
+                    PERFORM id FROM timer_fire_gate WHERE id=1 FOR UPDATE;
+                END IF;
+                RETURN NULL;
+            END $$;
+            CREATE TRIGGER owner_attempt BEFORE INSERT ON nd_timer_owner
+                FOR EACH STATEMENT EXECUTE FUNCTION witness_owner_insert();
+            CREATE TRIGGER hold_winner AFTER INSERT ON nd_timer_owner
+                FOR EACH ROW EXECUTE FUNCTION witness_owner_insert();
+        """)
+        _, first = start(stack, binary, "control", uri, auth)
+        _, second = start(stack, binary, "control", uri, auth)
+
+        def value(port, op, body="race"):
+            status, raw = request(port, "/control/" + op, body, auth)
+            expect(status, 200)
+            return json.loads(raw)
+
+        attempts = "SELECT last_value,is_called FROM owner_insert_attempt;"
+        effects = "SELECT attempt FROM owner_insert_effect;"
+        current = "SELECT incarnation,generation FROM nd_timer_owner WHERE scope='fixture' AND slot='race';"
+        with ThreadPoolExecutor(2) as pool:
+            with hold_table(sql, "timer_fire_gate") as blocked:
+                creating = pool.submit(value, first, "recreate")
+                blocked(1)
+                # The first INSERT owns the unique key but is invisible to the second SELECT FOR UPDATE.
+                restoring = pool.submit(value, second, "restore-owner")
+                blocked(2)
+                expect(sql(attempts), "2|t")
+                expect(sql(effects), "")
+            initial = creating.result()
+            restored = restoring.result()
+        expect(initial["generation"], 0)
+        expect(restored["generation"], 0)
+        expect(initial["incarnation"] != restored["incarnation"], True)
+        expect(sql(current), f"{restored['incarnation']}|0")
+        expect(sql("SELECT state FROM fixture_timer_lifecycle;"), "ACTIVE")
+        expect(sql(effects), "1")
+
+        scheduled = value(first, "schedule", json.dumps(restored))
+        expect(scheduled, dict(restored, generation=1))
+        fresh = value(second, "recreate")
+        expect(fresh["generation"], 0)
+        expect(fresh["incarnation"] not in (initial["incarnation"], restored["incarnation"]), True)
+        expect(sql(current), f"{fresh['incarnation']}|0")
+        expect(sql("SELECT incarnation,generation,state FROM nd_timer;"), f"{restored['incarnation']}|1|CANCELLED")
+        expect(sql(attempts), "2|t")
+        expect(sql(effects), "1")
+        print("Timer owner PASS: losing INSERT leaves no effect; existing owner rotates without another INSERT")
+
+
 def prepared_timer(binary):
     with ExitStack() as stack:
         uri, sql = stack.enter_context(database("control"))
@@ -1195,5 +1259,6 @@ if __name__ == "__main__":
     if not (args.prepared_timer_only or args.timer_command_only):
         archive_owner(binary)
     if not args.timer_command_only:
+        timer_owner_recreate(binary)
         prepared_timer(binary)
         timer_plain_join(binary)

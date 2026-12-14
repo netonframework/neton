@@ -335,7 +335,14 @@ class CompensationStore(private val db: DbContext) {
             }
             if (row.retired || row.generation == 0) return@transaction null
             val keys = mapOf("id" to id, "plan" to plan, "source" to source, "target" to target)
-            execute("INSERT INTO ns_compensation_drain(id,plan,source,target) VALUES(:id,:plan,:source,:target) ON CONFLICT DO NOTHING", keys)
+            // The command lock serializes this id, but another id can still race for the same plan.
+            if (fetchAll("SELECT 1 FROM ns_compensation_drain WHERE id=:id OR plan=:plan",
+                    mapOf("id" to id, "plan" to plan)).isEmpty()) {
+                tryHandoffInsert("""
+                    INSERT INTO ns_compensation_drain(id,plan,source,target)
+                    VALUES(:id,:plan,:source,:target) ON CONFLICT DO NOTHING
+                """.trimIndent(), keys)
+            }
             if (fetchAll("SELECT 1 FROM ns_compensation_drain WHERE id=:id AND plan=:plan AND source=:source AND target=:target",
                     keys).isEmpty()) return@transaction null
             if (row.state == "LEASED") {
@@ -363,12 +370,13 @@ class CompensationStore(private val db: DbContext) {
             (proof.state == "READY" && proof.generation == proof.budget)) return null
         return db.transaction {
             val key = mapOf("id" to proof.id)
-            val inserted = execute("""
+            val existing = lockOrNull(proof.id)
+            val inserted = existing == null && tryHandoffInsert("""
                 INSERT INTO ns_compensation(id,max_attempts,generation,next_attempt_at,state)
                 VALUES(:id,:max,:gen,CAST(:due AS timestamptz),:state) ON CONFLICT(id) DO NOTHING
             """.trimIndent(), key + mapOf("max" to proof.budget, "gen" to proof.generation, "due" to proof.dueAt, "state" to proof.state))
-            if (inserted == 0L) {
-                lock(proof.id)
+            if (!inserted) {
+                if (existing == null) lock(proof.id)
                 val previous = fetchAll("""
                     SELECT plan,source,target,payload,generation,budget,state,audit,recovery,activation_id::text AS activation,
                            due_at=CAST(:due AS timestamptz) AS due_matches
@@ -387,6 +395,16 @@ class CompensationStore(private val db: DbContext) {
             import(proof.payload)
             checkNotNull(activation(proof.id, proof.plan, local, expectedSource))
         }
+    }
+
+    // ON CONFLICT suppresses the row, not BEFORE INSERT writes. Discard those writes
+    // before reading the winning transaction's evidence, keeping earlier locks intact.
+    private suspend fun DbContext.tryHandoffInsert(sql: String, args: Map<String, Any?>): Boolean {
+        execute("SAVEPOINT ns_compensation_insert")
+        val changed = execute(sql, args)
+        if (changed == 0L) execute("ROLLBACK TO SAVEPOINT ns_compensation_insert")
+        execute("RELEASE SAVEPOINT ns_compensation_insert")
+        return changed == 1L
     }
 
     suspend fun activation(id: String, plan: String, local: String, source: String): String? =

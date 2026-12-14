@@ -35,12 +35,19 @@ class DurableTimers internal constructor(
     suspend fun recreate(slot: String, updateOwner: suspend DbContext.() -> Unit = {}): TimerOwner {
         return ownerMutation(slot, { error("Timer scope is not writable") }, { false }) {
             updateOwner()
-            val args = args(slot)
-            execute("INSERT INTO nd_timer_owner(scope,slot) VALUES (:scope,:slot) ON CONFLICT DO NOTHING", args)
-            val old = owner(slot) ?: error("Missing timer owner")
+            val old = owner(slot) ?: insertOrLockOwner(slot)
             cancelTimer(old)
             rotateOwner(slot)
         }
+    }
+
+    private suspend fun DbContext.insertOrLockOwner(slot: String): TimerOwner {
+        // A concurrent creator can win after the miss. Discard only our empty INSERT's trigger writes.
+        execute("SAVEPOINT nd_timer_owner_insert")
+        val inserted = execute("INSERT INTO nd_timer_owner(scope,slot) VALUES (:scope,:slot) ON CONFLICT DO NOTHING", args(slot))
+        if (inserted == 0L) execute("ROLLBACK TO SAVEPOINT nd_timer_owner_insert")
+        execute("RELEASE SAVEPOINT nd_timer_owner_insert")
+        return owner(slot) ?: error("Missing timer owner")
     }
 
     /**

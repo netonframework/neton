@@ -397,10 +397,18 @@ def external_admission_excludes_managed_drain(binary):
             status, handle = pending.result()
         expect(status, 200)
         key, _ = handle.decode().split("|")
+        sql("""
+            CREATE TABLE drain_admission_effect(id integer);
+            CREATE FUNCTION record_admission() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN INSERT INTO drain_admission_effect VALUES (1); RETURN NULL; END $$;
+            CREATE TRIGGER record_admission BEFORE INSERT ON nd_payload_io_drain
+                FOR EACH STATEMENT EXECUTE FUNCTION record_admission();
+        """)
         expect(call(managed, "io-drain/start", "external-fence|30000"), (409, b"REFUSED"))
         expect(sql("SELECT upload_phase FROM nd_payload WHERE object_key=:'key';", key=key), "EXTERNAL_RESERVED")
         sql("UPDATE nd_payload SET upload_until=now(),retain_until=now() WHERE object_key=:'key';", key=key)
         expect(call(managed, "io-drain/start", "external-fence|30000"), (409, b"REFUSED"))
+        expect(sql("SELECT count(*) FROM drain_admission_effect;"), "0")
         expect(call(external, "direct-collect", key), (200, b"COLLECTED"))
 
         # Compete with an already acquired but not yet committed drain gate.
@@ -417,6 +425,20 @@ def external_admission_excludes_managed_drain(binary):
                 expect(sql("SELECT count(*) FROM nd_payload_io_drain;"), "0")
                 assert_closed()
             expect(pending.result(), (200, b"QUIESCENT"))
+        cutoff = sql("SELECT deadline FROM nd_payload_io_drain;")
+        sql("""
+            CREATE SEQUENCE drain_replay_attempt;
+            CREATE FUNCTION observe_drain_replay() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN PERFORM nextval('drain_replay_attempt'); RETURN NEW; END $$;
+            CREATE TRIGGER observe_replay BEFORE INSERT ON nd_payload_io_drain
+                FOR EACH ROW EXECUTE FUNCTION observe_drain_replay();
+        """)
+        expect(call(managed, "io-drain/start", "external-fence|30000"), (200, b"QUIESCENT"))
+        for mismatch in ("other-fence|30000", "external-fence|31000"):
+            expect(call(managed, "io-drain/start", mismatch), (409, b"REFUSED"))
+        expect(sql("SELECT deadline FROM nd_payload_io_drain;"), cutoff)
+        expect(sql("SELECT is_called FROM drain_replay_attempt;"), "f")
+        expect(sql("SELECT count(*) FROM drain_admission_effect;"), "1")
         stop(external_process)
         _, external = start(stack, binary, "payload", uri, auth, payload=external_config)
         assert_closed()

@@ -443,9 +443,19 @@ def run(binary, scenario, *, short_lease=False):
             dispatch("coordinator", "release:command", "UNKNOWN")
             expect(stock(), "f|1")
             expect(request(source_port, "/saga/retire", retire, token), (403, b"FORBIDDEN"))
+            # The HTTP checkout drains the whole snapshot, not a legacy single-command row.
+            coordinator_sql("""
+                CREATE TABLE fixture_drain_effect(plan text);
+                CREATE FUNCTION witness_drain() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN INSERT INTO fixture_drain_effect VALUES (NEW.plan); RETURN NEW; END $$;
+                CREATE TRIGGER witness_drain BEFORE UPDATE OF phase ON ns_saga_snapshot
+                    FOR EACH ROW WHEN (NEW.phase='DRAINING') EXECUTE FUNCTION witness_drain();
+            """)
             status, proof = request(source_port, "/saga/retire", retire, operator)
             expect(status, 200)
+            expect(request(source_port, "/saga/retire", retire, operator), (200, proof))
             expect(request(source_port, "/saga/retire", f"{saga}|{plan}|other-1", operator), (409, b"CONFLICT"))
+            expect(coordinator_sql("SELECT plan FROM fixture_drain_effect;"), plan)
             expect(request(source_port, "/saga/retirement", saga, operator), (200, proof))
             dispatch("coordinator", "release:command", "RETIRED")
             dispatch("stock", "release:result", "UNKNOWN")
@@ -454,8 +464,47 @@ def run(binary, scenario, *, short_lease=False):
             fake_proc.kill()
             fake_proc.wait(timeout=5)
             expect(target_sql("SELECT count(*) FROM ns_compensation;"), "0")
+            target_sql("""
+                CREATE TABLE fixture_import_gate(id integer);
+                INSERT INTO fixture_import_gate VALUES (1);
+                CREATE SEQUENCE fixture_import_attempt;
+                CREATE TABLE fixture_import_effect(relation_name text);
+                CREATE FUNCTION witness_import() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    INSERT INTO fixture_import_effect VALUES (TG_TABLE_NAME);
+                    IF TG_TABLE_NAME='ns_saga_snapshot' THEN
+                        PERFORM nextval('fixture_import_attempt');
+                        PERFORM id FROM fixture_import_gate;
+                    END IF;
+                    RETURN NEW;
+                END $$;
+                CREATE TRIGGER witness_import BEFORE INSERT ON ns_saga_snapshot
+                    FOR EACH ROW EXECUTE FUNCTION witness_import();
+                CREATE TRIGGER witness_import BEFORE INSERT ON ns_compensation
+                    FOR EACH ROW EXECUTE FUNCTION witness_import();
+            """)
+            contender, contender_port = boot_target()
+            with ThreadPoolExecutor(2) as pool:
+                with _hold_fixture_lock(target_sql, """
+                    LOCK TABLE fixture_import_gate IN ACCESS EXCLUSIVE MODE; SELECT pg_backend_pid();
+                """.strip(), "concurrent compensation snapshot imports") as blocked:
+                    imports = [pool.submit(request, at, "/saga/activate", activation, operator)
+                               for at in (target_port, contender_port)]
+                    blocked(2)
+                    expect(target_sql("SELECT last_value,is_called FROM fixture_import_attempt;"), "2|t")
+                replies = [future.result(timeout=10) for future in imports]
+            contender.kill()
+            contender.wait(timeout=5)
+
+            def check_import():
+                expect(target_sql("SELECT last_value,is_called FROM fixture_import_attempt;"), "2|t")
+                expect(target_sql("SELECT relation_name FROM fixture_import_effect ORDER BY relation_name;"),
+                       "ns_compensation\nns_saga_snapshot")
+
             active = request(target_port, "/saga/activate", activation, operator)
             expect(active[0], 200)
+            expect(replies, [active, active])
+            check_import()
             uuid.UUID(active[1].decode())
             target_proc.kill()
             target_proc.wait(timeout=5)
@@ -463,6 +512,7 @@ def run(binary, scenario, *, short_lease=False):
             source_port = services["coordinator"][1]
             _, target_port = boot_target()
             expect(request(target_port, "/saga/activate", activation, operator), active)
+            check_import()
             expect(target_sql("SELECT count(*) FROM ns_saga_snapshot WHERE phase='ACTIVE';"), "1")
             expect(target_sql(lease), "READY|1")
             target_sql("UPDATE ns_compensation SET next_attempt_at=clock_timestamp()-interval '1 second';")
