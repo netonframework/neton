@@ -3,9 +3,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.job
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
@@ -81,6 +84,47 @@ import neton.durable.TimerMove
 
 @Serializable
 private data class SerialNextMove(val plan: SerialSagaMigrationPlan, val previous: SerialSagaActivation)
+
+private suspend fun checkSerialBoundaries(db: DbContext, runtime: SerialSagaRuntime, move: SerialSagaMigration,
+    plan: SerialSagaMigrationPlan, source: Boolean): String = withTimeout(5_000L) {
+    val standby = !source && move.activation(plan) == null
+    val intent = if (standby) null else {
+        val started = checkNotNull(runtime.findStart("checkout", "original"))
+        checkNotNull(runtime.status(started.sagaId)?.current)
+    }
+    var callbacks = 0
+    val probe = object : SagaStepTransport {
+        override suspend fun dispatch(intent: SagaStepIntent): SagaStepResult? { callbacks++; return null }
+        override suspend fun query(intent: SagaStepIntent): SagaStepResult? { callbacks++; return null }
+    }
+    suspend fun reject(block: suspend () -> Unit) {
+        val failure = runCatching { block() }.exceptionOrNull()
+        if (failure !is IllegalStateException || failure.message != "Saga API requires its own transaction boundary")
+            throw failure ?: error("Standalone Saga API joined the caller")
+        check(callbacks == 0 && currentCoroutineContext().job.children.none())
+    }
+    suspend fun exercise() {
+        if (intent != null) {
+            reject { runtime.runOne(probe) }
+            reject { runtime.runWorker(probe, onWorkerFailure = { callbacks++ }) }
+            reject { runtime.recordResult(intent.ref, SagaStepResult(1, true, JsonPrimitive(intent.operation))) }
+        }
+        if (source) {
+            reject { move.prepareSource(plan) }
+            reject { move.retirement(plan) }
+            reject { move.freeze(plan) { callbacks++; null } }
+        } else {
+            reject { move.reserve(plan) }
+            reject { move.reservation(plan) }
+            reject { move.activation(plan) }
+            reject { move.activate(plan) { callbacks++; null } }
+        }
+    }
+    db.transaction { exercise() }
+    // Standby cannot admit a prepared writer. Repeat on the target after activation.
+    if (!standby) db.transaction(runtime) { exercise() }
+    if (standby) "PLAIN_REJECTED" else "BOTH_REJECTED"
+}
 
 @Serializable
 private data class SerialStart(val key: String, val version: Int, val input: JsonElement)
@@ -198,7 +242,7 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
                 "start", "start-status", "status", "tick", "result", "cancel", "cancel-status", "recover", "recover-status", "archive", "archive-status")
             else listOf("dispatch", "query")
             val cutoverRoutes = if (migration != null) listOf("move-prepare", "move-next", "move-reserve", "move-reservation", "move-freeze",
-                "move-retirement", "move-activate", "move-activation") else emptyList()
+                "move-retirement", "move-activate", "move-activation", "move-boundaries") else emptyList()
             val auditRoutes = if (migration != null) listOf("management-audit", "local-management-audit", "await-terminal") else emptyList()
             val workerRoutes = if (saga != null && getEnv("DC03_TRACE_SERIAL_STOP_CONTROL") == "1")
                 listOf("worker-stop", "nested-tick") else emptyList()
@@ -216,6 +260,7 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
                     val plan = next?.plan ?: json.decodeFromString<SerialSagaMigrationPlan>(raw)
                     val move = checkNotNull(migration)
                     val reply = try { when (operation) {
+                        "move-boundaries" -> checkSerialBoundaries(db, checkNotNull(saga), move, plan, endpoint == plan.source)
                         "move-prepare" -> "PREPARED".takeIf { move.prepareSource(plan) }
                         "move-next" -> "PREPARED".takeIf { move.prepareNextSource(plan, checkNotNull(next).previous) }
                         "move-reserve" -> "RESERVED".takeIf { move.reserve(plan) }

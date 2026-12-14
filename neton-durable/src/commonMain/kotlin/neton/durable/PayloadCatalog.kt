@@ -286,7 +286,7 @@ class PayloadCatalog private constructor(
         val verifier = externalClosureVerifier ?: return false
         val params = directParams(owner, upload)
         val scope = directScope(owner)
-        suspend fun phase(): String? = db.fetchAll("""
+        suspend fun phase(): String? = metadata("""
             SELECT upload_phase FROM nd_payload WHERE $scope AND $migrationRestoreOpen
         """.trimIndent(), params).singleOrNull()?.string("upload_phase")
         when (phase()) {
@@ -363,8 +363,8 @@ class PayloadCatalog private constructor(
         """.trimIndent())) return false
         // A thrown/unknown result deliberately leaves IN_FLIGHT, including after process death.
         put(upload.key)
-        durableStorageBoundary {
-            check(db.execute("""
+        ioTransaction {
+            check(execute("""
                 UPDATE nd_payload SET upload_phase='SETTLED',next_cleanup_at=clock_timestamp()
                 WHERE $predicate AND upload_token=CAST(:token AS uuid) AND upload_phase='IN_FLIGHT'
             """.trimIndent(), params) == 1L)
@@ -669,14 +669,14 @@ class PayloadCatalog private constructor(
         }
     }
 
-    internal suspend fun recordMultipartCreated(params: Map<String, String>, uploadId: String, versioned: Boolean) = durableStorageBoundary {
+    internal suspend fun recordMultipartCreated(params: Map<String, String>, uploadId: String, versioned: Boolean) = ioTransaction {
         val scope = versionedMultipartScope(versioned)
         val args = params + ("id" to uploadId)
-        val changed = db.execute("""
+        val changed = execute("""
             UPDATE nd_payload SET multipart_id=:id,multipart_step='OPEN'
               WHERE $scope AND multipart_step='CREATING'
         """.trimIndent(), args)
-        check(changed == 1L || (versioned && db.fetchAll("""
+        check(changed == 1L || (versioned && fetchAll("""
             SELECT 1 FROM nd_payload WHERE $scope AND multipart_id=:id AND $migrationRestoreOpen
         """.trimIndent(), args).isNotEmpty()))
     }
@@ -722,13 +722,13 @@ class PayloadCatalog private constructor(
         val receiptParams = part?.let {
             mapOf("number" to it.number.toString(), "etag" to it.etag, "bytes" to byteCount.toString())
         }.orEmpty()
-        return durableStorageBoundary {
+        return ioTransaction {
             val scope = versionedMultipartScope(versioned)
             val clearAttempt = if (partAttempt == null) "" else "multipart_part_attempt=NULL,multipart_part_number=NULL,"
             val tracked = if (partAttempt == null) "" else
                 "AND multipart_part_attempt=CAST(:attempt AS uuid) AND multipart_part_number=CAST(:number AS integer) AND $migrationRestoreOpen"
             val attemptParams = partAttempt?.let { mapOf("attempt" to it) }.orEmpty()
-            val changed = db.execute("""
+            val changed = execute("""
                 UPDATE nd_payload SET multipart_step=:next,
                   upload_phase=CASE WHEN :next='OPEN' THEN 'EXTERNAL_CLAIMED' ELSE 'EXTERNAL_CLOSED' END,
                   multipart_receipts=$receipts,
@@ -737,8 +737,8 @@ class PayloadCatalog private constructor(
                 WHERE $scope AND multipart_id=:id AND multipart_step=:operation $tracked
             """.trimIndent(), params + receiptParams + attemptParams +
                 mapOf("id" to uploadId, "operation" to operation.name, "next" to next))
-            if (partAttempt != null) return@durableStorageBoundary changed == 1L
-            check(changed == 1L || (versioned && operation == MultipartOperation.ABORTING && db.fetchAll("""
+            if (partAttempt != null) return@ioTransaction changed == 1L
+            check(changed == 1L || (versioned && operation == MultipartOperation.ABORTING && fetchAll("""
                 SELECT 1 FROM nd_payload WHERE $scope AND multipart_id=:id AND multipart_step='ABORTED' AND $migrationRestoreOpen
             """.trimIndent(), params + ("id" to uploadId)).isNotEmpty()))
             true
@@ -775,7 +775,7 @@ class PayloadCatalog private constructor(
     internal suspend fun recoverMultipartVersion(params: Map<String, String>, find: suspend (String) -> String?): Boolean {
         outsideTransaction()
         val scope = versionedMultipartScope(true)
-        val row = db.fetchAll("""
+        val row = metadata("""
             SELECT multipart_nonce::text AS nonce,multipart_id,multipart_step,multipart_completed_version
             FROM nd_payload WHERE $scope AND $migrationRestoreOpen
         """.trimIndent(), params).singleOrNull() ?: return false
@@ -900,7 +900,7 @@ class PayloadCatalog private constructor(
         currentCoroutineContext().ensureActive()
         outsideTransaction()
         val scope = "${versionedMultipartScope(true)} AND $expiredPart"
-        val row = db.fetchAll("""
+        val row = metadata("""
             SELECT multipart_nonce::text AS nonce,multipart_id,multipart_part_attempt::text AS attempt,multipart_part_number
             FROM nd_payload WHERE $scope AND $migrationRestoreOpen
         """.trimIndent(), params).singleOrNull() ?: return null
@@ -940,7 +940,7 @@ class PayloadCatalog private constructor(
         outsideTransaction()
         val scope = "${versionedMultipartScope(true)} AND multipart_lifecycle_recovery"
         val step = if (mutation == PayloadMultipartMutation.INITIATE) "CREATING" else "ABORTING"
-        val row = db.fetchAll("""
+        val row = metadata("""
             SELECT multipart_nonce::text AS nonce,multipart_id,multipart_step,
                 EXISTS (SELECT FROM nd_payload_multipart_lifecycle_proof p
                     WHERE (p.tenant,p.object_key)=(nd_payload.tenant,nd_payload.object_key) AND p.operation=:mutation) AS proved
@@ -997,7 +997,7 @@ class PayloadCatalog private constructor(
     }
 
     private suspend fun canVerifyMultipart(params: Map<String, String>): Boolean =
-        db.fetchAll("""
+        metadata("""
             SELECT 1 FROM nd_payload WHERE ${versionedMultipartScope(false)} AND multipart_step='COMPLETE'
               AND state='UPLOADING' AND upload_until>clock_timestamp()
               AND $migrationRestoreOpen
@@ -1023,7 +1023,7 @@ class PayloadCatalog private constructor(
         val scope = versionedMultipartScope(true)
         return externalProbe("MULTIPART_VERIFY", params,
             "$scope AND multipart_step='COMPLETE' AND state='UPLOADING' AND upload_until>clock_timestamp()") {
-            val row = db.fetchAll("""
+            val row = metadata("""
                 SELECT multipart_completed_version FROM nd_payload
                   WHERE $scope AND multipart_step='COMPLETE' AND $migrationRestoreOpen
             """.trimIndent(), params).singleOrNull() ?: return@externalProbe false
@@ -1038,7 +1038,7 @@ class PayloadCatalog private constructor(
 
     internal suspend fun verifiedMultipartVersion(params: Map<String, String>): String? {
         outsideTransaction()
-        return db.fetchAll("""
+        return metadata("""
             SELECT p.provider_version FROM nd_payload p
             WHERE $multipartScope AND p.multipart_nonce IS NOT NULL AND p.multipart_step='VERIFIED'
               AND p.state='LIVE' AND p.integrity_problem IS NULL AND $migrationRestoreOpen
@@ -1126,16 +1126,15 @@ class PayloadCatalog private constructor(
         require(leaseMillis in 1..30_000 && hardMillis in leaseMillis..120_000)
         val started = TimeSource.Monotonic.markNow()
         val params = key(objectKey) + ("token" to readerToken)
-        val admitted = storageTransaction {
-            execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-            if (ioDrain?.admit(this) == false) return@storageTransaction null
-            val row = lock(objectKey, migrationSource != null, ownershipChange = true) ?: return@storageTransaction null
-            if (!row.canReadAs(owner, migrationReceipt)) return@storageTransaction null
-            if (row.stringOrNull("provider_version") != providerVersion) return@storageTransaction null
-            if (migrationSource != null && !row.matchesMigrationSource(migrationSource)) return@storageTransaction null
-            if (!hasReference(objectKey, owner)) return@storageTransaction null
+        val admitted = ioTransaction {
+            if (ioDrain?.admit(this) == false) return@ioTransaction null
+            val row = lock(objectKey, migrationSource != null, ownershipChange = true) ?: return@ioTransaction null
+            if (!row.canReadAs(owner, migrationReceipt)) return@ioTransaction null
+            if (row.stringOrNull("provider_version") != providerVersion) return@ioTransaction null
+            if (migrationSource != null && !row.matchesMigrationSource(migrationSource)) return@ioTransaction null
+            if (!hasReference(objectKey, owner)) return@ioTransaction null
             row.requireHealthy()
-            val reader = reserveReader(params, leaseMillis, hardMillis, null) ?: return@storageTransaction null
+            val reader = reserveReader(params, leaseMillis, hardMillis, null) ?: return@ioTransaction null
             row.string("digest") to reader
         } ?: return null
         return readWithLease(objectKey, params, admitted.first, leaseMillis, started, admitted.second, getVerified)
@@ -1145,12 +1144,11 @@ class PayloadCatalog private constructor(
     suspend fun prepareRead(objectKey: String, owner: String, readerToken: String, leaseMillis: Long, hardMillis: Long): Boolean {
         outsideTransaction()
         require(leaseMillis in 1..30_000 && hardMillis in leaseMillis..120_000)
-        return storageTransaction {
-            execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-            if (ioDrain?.admit(this) == false) return@storageTransaction false
-            val row = lock(objectKey, ownershipChange = true) ?: return@storageTransaction false
+        return ioTransaction {
+            if (ioDrain?.admit(this) == false) return@ioTransaction false
+            val row = lock(objectKey, ownershipChange = true) ?: return@ioTransaction false
             if (!row.canReadAs(owner) || row.stringOrNull("provider_version") != null ||
-                !hasReference(objectKey, owner)) return@storageTransaction false
+                !hasReference(objectKey, owner)) return@ioTransaction false
             row.requireHealthy()
             reserveReader(key(objectKey) + ("token" to readerToken), leaseMillis, hardMillis, owner) != null
         }
@@ -1201,22 +1199,19 @@ class PayloadCatalog private constructor(
         require(leaseMillis in 1..30_000)
         val started = TimeSource.Monotonic.markNow()
         val params = key(objectKey) + ("token" to readerToken)
-        val proven = storageTransaction {
-            if (ioDrain != null) {
-                execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-                if (!ioDrain.admit(this)) return@storageTransaction null
-            }
-            val row = lock(objectKey, ownershipChange = true) ?: return@storageTransaction null
+        val proven = ioTransaction {
+            if (ioDrain?.admit(this) == false) return@ioTransaction null
+            val row = lock(objectKey, ownershipChange = true) ?: return@ioTransaction null
             if (!row.canReadAs(owner) || row.stringOrNull("provider_version") != null ||
-                !hasReference(objectKey, owner)) return@storageTransaction null
+                !hasReference(objectKey, owner)) return@ioTransaction null
             row.requireHealthy()
-            if (!lockReader(params)) return@storageTransaction null
+            if (!lockReader(params)) return@ioTransaction null
             val claimed = fetchAll("""
                 WITH now AS (SELECT clock_timestamp() AS ts)
                 UPDATE nd_payload_reader SET available=false,version=version+1 FROM now
                 WHERE $predicate AND token=CAST(:token AS uuid) AND reserved_owner=:owner AND available AND expires_at>ts
                 RETURNING ctid::text AS witness
-            """.trimIndent(), params + ("owner" to owner)).singleOrNull() ?: return@storageTransaction null
+            """.trimIndent(), params + ("owner" to owner)).singleOrNull() ?: return@ioTransaction null
             row.string("digest") to installedReader(params, claimed)
         } ?: return null
         return readWithLease(objectKey, params, proven.first, leaseMillis, started, proven.second, getVerified)
@@ -1322,11 +1317,8 @@ class PayloadCatalog private constructor(
                 outsideTransaction()
                 started = TimeSource.Monotonic.markNow()
                 budget = 0 // Unknown or rejected renewal cannot authorize delivery, even if the callback catches the failure.
-                budget = storageTransaction {
-                    if (ioDrain != null) {
-                        execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-                        if (!ioDrain.admit(this)) throw PayloadLeaseExpired()
-                    }
+                budget = ioTransaction {
+                    if (ioDrain?.admit(this) == false) throw PayloadLeaseExpired()
                     (lock(objectKey) ?: throw PayloadLeaseExpired()).requireHealthy()
                     if (!lockReader(params)) throw PayloadLeaseExpired()
                     if (!readerBudgetGate()) throw PayloadLeaseExpired()
@@ -1404,6 +1396,19 @@ class PayloadCatalog private constructor(
     private suspend fun <R> storageTransaction(block: suspend DbContext.() -> R): R =
         durableStorageBoundary { db.transaction(block) }
 
+    // Bound each database phase separately. Never hold the transaction across provider I/O.
+    private suspend fun <R> ioTransaction(block: suspend DbContext.() -> R): R {
+        outsideTransaction()
+        return storageTransaction {
+            execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            limitDurableWaits(lockMillis = 2_000, statementMillis = 5_000)
+            block()
+        }
+    }
+
+    private suspend fun metadata(sql: String, params: Map<String, Any?>): List<Row> =
+        ioTransaction { fetchAll(sql, params) }
+
     @OptIn(InternalNetonApi::class)
     private suspend fun <R> externalAdmission(block: suspend () -> R): R = try {
         block()
@@ -1440,31 +1445,28 @@ class PayloadCatalog private constructor(
 
     private suspend fun claimCollection(objectKey: String, store: String?, versioned: Boolean,
         recoveryStore: String?): CollectionClaim? =
-        storageTransaction {
-            execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-            if (ioDrain != null) {
-                if (!ioDrain.admit(this)) return@storageTransaction null
-            }
-            val row = lock(objectKey, collecting = true) ?: return@storageTransaction null
-            if (row.stringOrNull("multipart_store") != store) return@storageTransaction null
+        ioTransaction {
+            if (ioDrain?.admit(this) == false) return@ioTransaction null
+            val row = lock(objectKey, collecting = true) ?: return@ioTransaction null
+            if (row.stringOrNull("multipart_store") != store) return@ioTransaction null
             val version = if (store == null) row.stringOrNull("provider_version") else row.stringOrNull("multipart_completed_version")
             if ((if (store == null) version != null else row.stringOrNull("multipart_nonce") != null) != versioned)
-                return@storageTransaction null
+                return@ioTransaction null
             if (versioned && store != null && version == null && row.stringOrNull("multipart_step") != "ABORTED")
-                return@storageTransaction null
-            if (row.integrityProblem() != null) return@storageTransaction null
+                return@ioTransaction null
+            if (row.integrityProblem() != null) return@ioTransaction null
             if (row.long("finalized") == 1L) {
                 if (recoveryStore != null && version != null &&
-                    !exactDeleteSettled(objectKey, recoveryStore, store, version)) return@storageTransaction null
-                return@storageTransaction CollectionClaim("FINAL", version, row.string("binding"))
+                    !exactDeleteSettled(objectKey, recoveryStore, store, version)) return@ioTransaction null
+                return@ioTransaction CollectionClaim("FINAL", version, row.string("binding"))
             }
-            if (row.string("upload_phase") == "EXTERNAL_CLAIMED") return@storageTransaction null
+            if (row.string("upload_phase") == "EXTERNAL_CLAIMED") return@ioTransaction null
             val state = row.string("state")
-            if (ioDrain != null && state == "RETIRING") return@storageTransaction null
+            if (ioDrain != null && state == "RETIRING") return@ioTransaction null
             val params = key(objectKey)
             if (execute("""
                 UPDATE nd_payload SET state=CASE WHEN state='DELETED' THEN state ELSE 'RETIRING' END WHERE $collectible
-            """.trimIndent(), params) != 1L) return@storageTransaction null
+            """.trimIndent(), params) != 1L) return@ioTransaction null
             val attempt = if (recoveryStore == null || version == null) null else fetchAll("""
                 INSERT INTO nd_payload_version_delete(tenant,object_key,storage_id,version_id)
                 VALUES (:tenant,CAST(:key AS uuid),:storage,:version) RETURNING attempt_id::text AS attempt
@@ -1669,14 +1671,15 @@ class PayloadCatalog private constructor(
         outsideTransaction()
         val scope = if (store == null) unboundUpload else "multipart_store=:storage"
         val args = key(objectKey) + ("storage" to collection.storageId)
-        val attempt = db.fetchAll("""
+        val attempt = metadata("""
             SELECT d.attempt_id::text AS attempt,d.version_id,d.settled_at IS NOT NULL AS settled,$collectionBinding AS binding
             FROM nd_payload JOIN nd_payload_version_delete d USING (tenant,object_key)
             WHERE $predicate AND d.storage_id=:storage AND $scope AND $migrationRestoreOpen
         """.trimIndent(), args).singleOrNull() ?: return false
         val identity = PayloadVersionDeleteAttempt(tenant, objectKey, collection.storageId, attempt.string("version_id"), attempt.string("attempt"))
-        if (attempt.boolean("settled")) return db.exactDeleteSettled(objectKey, identity.storageId, store,
-            identity.versionId, identity.attemptId)
+        if (attempt.boolean("settled")) return ioTransaction {
+            exactDeleteSettled(objectKey, identity.storageId, store, identity.versionId, identity.attemptId)
+        }
         return externalProbe("VERSION_DELETE_PROOF", key(objectKey), "$predicate AND state='RETIRING' AND NOT cleanup_final") {
             currentCoroutineContext().ensureActive()
             val drained = collection.quiescence.verify(identity)
@@ -1703,13 +1706,8 @@ class PayloadCatalog private constructor(
         return settleBatch(keys) { recoverExactDelete(it, store, collection) }
     }
 
-    private suspend fun <T : Any> sweepWhenOpen(work: suspend DbContext.() -> T): T? {
-        val drain = ioDrain ?: return work(db)
-        return db.transaction {
-            execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-            if (drain.admit(this)) work(this) else null
-        }
-    }
+    private suspend fun <T : Any> sweepWhenOpen(work: suspend DbContext.() -> T): T? =
+        ioTransaction { if (ioDrain?.admit(this) == false) null else work(this) }
 
     private fun key(objectKey: String) = mapOf("tenant" to tenant, "key" to objectKey)
 

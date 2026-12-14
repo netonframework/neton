@@ -253,7 +253,8 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
         terminal_wait=False, next_hop=False, prepare_successor=None, worker_fencing=False, enlisted_start=False,
         business_start=False, transition_integrity=False, retry_integrity=False, dynamic_commands=False,
         late_after_stop=False, late_reconciliation=False, recovery_race=None, cancellation_drift=None,
-        linked_business=False, legacy_cancel=False, claim_fairness=False):
+        linked_business=False, legacy_cancel=False, claim_fairness=False, transaction_boundaries=False):
+    assert not transaction_boundaries or migrate
     assert not linked_business or business_start
     assert cancellation_drift in (None, "deferred", "suppressed")
     assert not cancellation_drift or interruption == "CANCELLED"
@@ -581,6 +582,51 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 UPDATE ns_serial_saga_intent i SET due_ms=0 FROM ns_serial_saga s
                 WHERE s.current_invocation=i.invocation_id;
             """)
+
+        if transaction_boundaries:
+            plan = json.dumps(dict(migrationId="serial-boundaries", source=source_endpoint, target=target_endpoint,
+                                   scope=dict(namespace="serial-fixture", tenant="local", caller="checkout"),
+                                   legacyCommandScopes=["checkout"], capacityPool="serial-fixture"))
+            _, target_port = boot(target_uri, target_endpoint)
+            status, saga = call("start", json.dumps(dict(key="original", version=1, input="order-7")))
+            expect(status, 200)
+            expect(call("move-prepare", plan, operator), (200, b"PREPARED"))
+            expect(request(target_port, "/serial/move-reserve", plan, operator), (200, b"RESERVED"))
+            snapshot = """SELECT (SELECT jsonb_agg(b) FROM ns_saga_start b),
+                (SELECT jsonb_agg(s) FROM ns_serial_saga s),
+                (SELECT jsonb_agg(i) FROM ns_serial_saga_intent i),
+                (SELECT jsonb_agg(p) FROM ns_serial_saga_pending_capacity p),
+                (SELECT jsonb_agg(w) FROM ns_serial_saga_worker_capacity w),
+                (SELECT jsonb_agg(c) FROM ns_serial_saga_scope_capacity c),
+                (SELECT jsonb_agg(m) FROM ns_serial_saga_cutover m);"""
+
+            def probe(at, expected):
+                before = coordinator(snapshot), target(snapshot), control_reads.copy()
+                expect(request(at, "/serial/move-boundaries", plan, operator), (200, expected))
+                expect((coordinator(snapshot), target(snapshot), control_reads), before)
+                expect(traffic, Counter())
+                for participant in (stock, payment):
+                    expect(participant("SELECT count(*) FROM serial_fixture_effect;"), "0")
+
+            pending = """SELECT invocation_id FROM ns_serial_saga_intent WHERE operation='reserve'
+                         AND attempt=0 AND lease_until_ms IS NULL AND result_json IS NULL;"""
+            invocation = coordinator(pending)
+            assert invocation
+            probe(port, b"BOTH_REJECTED")
+            probe(target_port, b"PLAIN_REJECTED")
+            expect(call("move-freeze", plan, operator)[0], 200)
+            port = target_port
+            expect(call("move-activate", plan, operator)[0], 200)
+            expect(target(pending), invocation)
+            probe(port, b"BOTH_REJECTED")
+            progress()
+            expect(call("result", json.dumps(evidence["reserve"])), (200, b"DUPLICATE"))
+            expect(call("status", saga), (200, b"WAITING|1|capture"))
+            expect(order, [("/serial/dispatch", "reserve")])
+            expect(stock("SELECT invocation_id FROM serial_fixture_effect;"), invocation)
+            expect(target("SELECT count(*) FROM ns_serial_saga_worker_capacity;"), "0")
+            print("DC-42/DC-54 Serial Saga PASS: standalone APIs reject JOIN before callbacks; original intent moves and runs once")
+            return
 
         if claim_fairness:
             for key in ("first", "second", "healthy"):
@@ -4843,6 +4889,7 @@ if __name__ == "__main__":
     run(binary, automatic=True, migrate=True, business_start=True, linked_business=True)
     run(binary, automatic=True, migrate=True, business_start=True, linked_business=True, legacy_cancel=True)
     run(binary, claim_expiry=True)
+    run(binary, migrate=True, transaction_boundaries=True)
     run(binary, claim_fairness=True)
     run(binary, claim_fairness="deferred")
     for fault in ("deferred", "suppressed"):

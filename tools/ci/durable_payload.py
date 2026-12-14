@@ -7,10 +7,12 @@ import secrets
 import socket
 import subprocess
 import tempfile
+import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from durable_dc03 import ROOT, _hold_fixture_lock, database, expect, hold_payload_reader, hold_payload_row, hold_table, request, start, stop
@@ -204,6 +206,148 @@ def wait_reader_deadline(sql, token):
     while sql(query, token=token) == "t":
         assert time.monotonic() < until, "reader deadline did not advance"
         time.sleep(.025)
+
+
+def payload_lock_timeouts(binary):
+    with ExitStack() as stack:
+        config, exists = minio(stack)
+        uri, sql = stack.enter_context(database("payload"))
+        auth = secrets.token_hex(32)
+        _, writer = start(stack, binary, "payload", uri, auth, payload=config)
+        pool = stack.enter_context(ThreadPoolExecutor(max_workers=1))
+        # Ordinary read does not write fixture_verified_get. Observe actual S3
+        # requests after staging, preserving the signed Host on the way to MinIO.
+        io = []
+        upstream = config["ENDPOINT"].removeprefix("http://")
+
+        class Relay(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def forward(self):
+                if self.command != "HEAD":
+                    io.append(self.command)
+                with closing(http.client.HTTPConnection(upstream, timeout=5)) as conn:
+                    conn.request(self.command, self.path, headers=dict(self.headers))
+                    response = conn.getresponse()
+                    body = response.read()
+                    self.send_response_only(response.status)
+                    for name, value in response.getheaders():
+                        if name.lower() not in ("transfer-encoding", "connection", "content-length"):
+                            self.send_header(name, value)
+                    self.send_header("Content-Length", response.getheader("Content-Length") or str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+            do_GET = do_HEAD = do_DELETE = forward
+
+        relay = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), Relay))
+        thread = threading.Thread(target=relay.serve_forever, daemon=True)
+        thread.start()
+        stack.callback(thread.join, 5)
+        stack.callback(relay.shutdown)
+        observed = dict(config, ENDPOINT=f"http://127.0.0.1:{relay.server_port}")
+        sql("""
+            CREATE TABLE reader_limits(lock_ms int, statement_ms int);
+            CREATE FUNCTION witness_reader_limits() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                INSERT INTO reader_limits SELECT
+                    (SELECT setting::int FROM pg_settings WHERE name='lock_timeout'),
+                    (SELECT setting::int FROM pg_settings WHERE name='statement_timeout');
+                RETURN NULL;
+            END $$;
+            CREATE TRIGGER reader_limits AFTER INSERT ON nd_payload_reader
+                FOR EACH ROW EXECUTE FUNCTION witness_reader_limits();
+        """)
+
+        for host_ms in (0, 300):
+            status, raw = request(writer, "/payload/begin", "managed", auth)
+            expect(status, 200)
+            key, upload = raw.decode().split("|")
+            for op, body, reply in (("managed-put", f"{key}|{upload}|original", b"STORED"),
+                                    ("stage", f"{key}|{upload}", b"STAGED"),
+                                    ("attach", f"{key}|owner", b"ATTACHED")):
+                expect(request(writer, "/payload/" + op, body, auth), (200, reply))
+            # Database defaults only affect new sessions. Start a fresh pool for each profile.
+            sql("""ALTER DATABASE :"DBNAME" SET lock_timeout=:'timeout';
+                   ALTER DATABASE :"DBNAME" SET statement_timeout=0;
+                   TRUNCATE reader_limits;""", timeout=f"{host_ms}ms")
+            worker, port = start(stack, binary, "payload", uri, auth, payload=observed)
+            io.clear()
+
+            def call(op, body):
+                return request(port, "/payload/" + op, body, auth)
+
+            def snapshot():
+                return sql("""
+                    SELECT to_jsonb(p),(SELECT jsonb_agg(r) FROM nd_payload_reader r),
+                           (SELECT count(*) FROM fixture_verified_get)
+                    FROM nd_payload p WHERE object_key=:'key';
+                """, key=key)
+
+            def timeout(op, body, lock):
+                before, traffic = snapshot(), io.copy()
+                with lock as blocked:
+                    limit = 1.5 if host_ms else 4
+                    started = time.monotonic()
+                    pending = pool.submit(call, op, body)
+                    blocked(1)
+                    expect(pending.result(timeout=max(0, limit - (time.monotonic() - started))),
+                           (503, b"PAYLOAD_LOCK_TIMEOUT"))
+                    elapsed = time.monotonic() - started
+                    assert elapsed < limit, (op, host_ms, elapsed)
+                    expect(snapshot(), before)
+                    expect(io, traffic)
+                expect(exists(key), True)
+
+            direct = f"{key}|owner|{uuid.uuid4()}"
+            timeout("read", direct, hold_payload_row(sql, key))
+            expect(call("read", direct), (200, b"original"))
+            expect(io, ["GET"])
+            expect(sql("SELECT count(*) FROM nd_payload_reader;"), "0")
+            token = str(uuid.uuid4())
+            envelope = f"{key}|owner|{token}"
+            timeout("prepare-read", envelope, hold_payload_row(sql, key))
+            expect(call("prepare-read", envelope), (200, b"PREPARED"))
+            expect(sql("SELECT token,available,version FROM nd_payload_reader;"), f"{token}|t|0")
+            expect(sql("SELECT lock_ms,statement_ms,count(*) FROM reader_limits GROUP BY 1,2;"),
+                   f"{host_ms or 2000}|5000|2")
+            expect(io, ["GET"])
+            timeout("read-prepared", envelope, hold_payload_reader(sql, key, token))
+            expect(call("read-prepared", envelope), (200, b"original"))
+            expect(io, ["GET", "GET"])
+            expect(sql("SELECT count(*) FROM nd_payload_reader;"), "0")
+            if not host_ms:
+                # Release the reader lock only when renewal has timed out and
+                # cleanup is waiting on that exact row. No GET can precede renewal.
+                with ExitStack() as locks:
+                    with hold_table(sql, "payload_renew_gate") as blocked:
+                        pending = pool.submit(call, "renew-read", envelope)
+                        blocked(1)
+                        waiting = locks.enter_context(hold_payload_reader(sql, key, token))
+                    waiting(1)
+                    deadline = time.monotonic() + 4
+                    while sql("""
+                        SELECT count(*) FROM pg_stat_activity WHERE datname=current_database()
+                          AND wait_event_type='Lock' AND query ILIKE '%DELETE FROM nd_payload_reader%';
+                    """) != "1":
+                        assert time.monotonic() < deadline, "renewal failed to enter cleanup"
+                        time.sleep(.02)
+                    expect(io, ["GET", "GET"])
+                expect(pending.result(timeout=3), (503, b"PAYLOAD_LOCK_TIMEOUT"))
+                expect(sql("SELECT count(*) FROM nd_payload_reader;"), "0")
+                expect(io, ["GET", "GET"])
+            expect(call("detach", f"{key}|owner"), (200, b"DETACHED"))
+            sql("UPDATE nd_payload SET retain_until=now(),upload_until=now() WHERE object_key=:'key';", key=key)
+            timeout("sweep", "", _hold_fixture_lock(sql,
+                    "LOCK TABLE nd_payload_reader IN EXCLUSIVE MODE; SELECT pg_backend_pid();", "cleanup"))
+            timeout("collect", key, hold_payload_row(sql, key))
+            expect(call("collect", key), (200, b"DELETED"))
+            expect(io, ["GET", "GET", "DELETE"])
+            expect(sql("SELECT state FROM nd_payload WHERE object_key=:'key';", key=key), "DELETED")
+            expect(exists(key), False)
+            stop(worker)
+        print("DC-42 payload PASS: lock timeouts precede object I/O, same-token retries and shorter host limits preserved")
 
 
 def run(binary):
@@ -1184,6 +1328,7 @@ if __name__ == "__main__":
         legacy_payload_writer_fence(binary)
         raise SystemExit(0)
     run(binary)
+    payload_lock_timeouts(binary)
     recovery(binary)
     recover_read_and_integrity(binary)
     interrupted_schema_upgrade(binary)
