@@ -21,6 +21,8 @@ import neton.durable.MigrationCutoverPlan
 import neton.durable.MigrationGroupMember
 import neton.durable.MigrationRetirementReceipt
 import neton.durable.MultiResourceMigration
+import neton.durable.NetonHttpResultTransport
+import neton.durable.OutboxHttpPeer
 import neton.durable.ResultPoolMigration
 import neton.durable.ResultPoolMigrationPlan
 import neton.durable.ResultPoolMove
@@ -68,7 +70,11 @@ internal fun resultPoolFixture(args: Array<String>, port: Int, auth: String, sou
         require((plan == null) == (origin == null))
         plan?.let { Json.decodeFromString<MigrationCutoverPlan>(it) to checkNotNull(origin) }
     }.toMap()
-    val client = if (peers.isEmpty()) null else HttpClient.create {}
+    val proofUrl = getEnv("DC03_ASYNC_RESULT_PROOF_URL")
+    val proofToken = getEnv("DC03_ASYNC_RESULT_TOKEN")
+    val proofPeer = if (proofUrl.isNullOrBlank() || proofToken.isNullOrBlank()) null
+        else OutboxHttpPeer(proofUrl, "Bearer $proofToken", lookupUrl = proofUrl)
+    val client = if (peers.isEmpty() && proofPeer == null) null else HttpClient.create {}
     fun group(input: PoolFixtureRequest): MultiResourceMigration {
         val plan = input.plan.cutover
         if (peers.isEmpty() || input.members.size != peers.size + 1 || input.members.map { it.plan }.toSet() != peers.keys + plan ||
@@ -89,8 +95,9 @@ internal fun resultPoolFixture(args: Array<String>, port: Int, auth: String, sou
         routing {
             get("/ready") { it.response.text("control") }
             val groupOps = if (peers.isNotEmpty()) listOf("group-digest", "open-grouped") else emptyList()
+            val proofOps = if (proofPeer != null) listOf("reconcile") else emptyList()
             for (op in listOf("reserve", "freeze", "copy", "retire", "retirement", "retire-plan-only", "open", "activation",
-                "lookup", "audit", "decision", "decision-key") + groupOps) {
+                "lookup", "audit", "decision", "decision-key") + groupOps + proofOps) {
                 post("/pool/$op") { ctx ->
                     if (ctx.request.headers["Authorization"] != auth) {
                         ctx.response.status = HttpStatus.UNAUTHORIZED
@@ -158,6 +165,17 @@ internal fun resultPoolFixture(args: Array<String>, port: Int, auth: String, sou
                                             from.retirement(plan)
                                         }
                                         val authorize = { ctx.request.headers["Authorization"] == auth }
+                                        if (op == "reconcile") {
+                                            val transport = NetonHttpResultTransport(checkNotNull(client),
+                                                mapOf(scope to checkNotNull(proofPeer)))
+                                            val audit = lookup.reconcileResultEvidence(checkNotNull(input.command),
+                                                "fixture-result-operator", authorize, transport::lookupProof)
+                                            if (audit == null) {
+                                                ctx.response.status = HttpStatus.CONFLICT
+                                                return@post ctx.response.text("UNRESOLVED")
+                                            }
+                                            return@post ctx.response.text(Json.encodeToString(audit), "application/json")
+                                        }
                                         if (op != "lookup") when (val row = when (op) {
                                             "decision-key" -> lookup.lookupResultDecision(checkNotNull(input.receipt),
                                                 checkNotNull(input.commandId), "fixture-result-operator", authorize)

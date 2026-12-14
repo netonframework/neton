@@ -6,6 +6,7 @@ import secrets
 import sys
 import threading
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -69,6 +70,9 @@ def run(binary, successor=False, audited=False, active_lease=False):
         release_lost = threading.Event()
         allow_ack = threading.Event()
         release_audit = threading.Event()
+        proofs = []
+        proof_ready, release_proof = threading.Event(), threading.Event()
+        ack_sent = threading.Event()
         first = True
         relay_lock = threading.Lock()
 
@@ -81,7 +85,15 @@ def run(binary, successor=False, audited=False, active_lease=False):
                 expect(self.headers["Authorization"], "Bearer " + push_auth)
                 raw = self.rfile.read(int(self.headers["Content-Length"]))
                 if self.path == "/proof":
-                    status, body = request(senders[empty], "/outbox/results/proof", raw, push_auth)
+                    proof = json.loads(raw)
+                    proofs.append(proof)
+                    ns = proof["identity"]["namespace"]
+                    status, body = request(senders[ns], "/outbox/results/proof", raw, push_auth)
+                    if ns == a and active_lease:
+                        expect(status, 200)
+                        expect(json.loads(body), dict(protocolVersion=1, result=json.loads(first_wire)))
+                        proof_ready.set()
+                        assert release_proof.wait(5)
                     self.send_response(status)
                     self.send_header("Content-Type", "application/json")
                     self.send_header("Content-Length", str(len(body)))
@@ -109,6 +121,8 @@ def run(binary, successor=False, audited=False, active_lease=False):
                 self.send_header("Content-Length", str(len(ack)))
                 self.end_headers()
                 self.wfile.write(ack)
+                if ns == a:
+                    ack_sent.set()
 
         relay = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), Relay))
         thread = threading.Thread(target=relay.serve_forever, daemon=True)
@@ -118,6 +132,7 @@ def run(binary, successor=False, audited=False, active_lease=False):
         stack.callback(release_lost.set)
         stack.callback(allow_ack.set)
         stack.callback(release_audit.set)
+        stack.callback(release_proof.set)
 
         def boot(db, ns):
             proof = dict(DC03_ASYNC_RESULT_STATUS_TOKEN=auth,
@@ -362,6 +377,8 @@ def run(binary, successor=False, audited=False, active_lease=False):
 
             def next_control():
                 with patch.dict(os.environ, DC03_RESULT_POOL_TARGET_DB=third_uri,
+                                DC03_ASYNC_RESULT_PROOF_URL=f"http://127.0.0.1:{relay.server_port}/proof",
+                                DC03_ASYNC_RESULT_TOKEN=push_auth,
                                 DC03_POOL_PREVIOUS_ACTIVATION=committed.decode()):
                     return start(stack, binary, "control", middle_uri, auth)
 
@@ -403,7 +420,7 @@ def run(binary, successor=False, audited=False, active_lease=False):
                 wait_for(lambda: middle("SELECT count(*) FROM nd_inbox_cutover WHERE opened;"),
                          lambda value: value == "0", "atomic second freeze")
                 kill(controller)
-            _, port = next_control()
+            controller, port = next_control()
             next_plan = json.loads(ok("freeze", next_move))
             expect(next_plan["snapshot"]["chargeIds"], original_charges)
             expect(json.loads(ok("freeze", next_move)), next_plan)
@@ -452,8 +469,79 @@ def run(binary, successor=False, audited=False, active_lease=False):
         expect(wires[a], first_wire)
         expect(json.loads(wires[b])["receipt"]["receiptId"], receipt_b)
         expect(charges(target), original_charges)
+        if active_lease:
+            proof_empty = dict(operationId=operations[empty], identity=envelopes[empty]["identity"], receiptId=original)
+            proof_a = dict(operationId=operations[a], identity=envelopes[a]["identity"], receiptId=receipt_a)
+            expect(proofs, [proof_empty])
+            live_a = """
+                SELECT attempts FROM nd_async_result_outbox WHERE receipt_id=:'id' AND state='LEASED'
+                  AND lease_token IS NOT NULL AND lease_until>clock_timestamp() AND recovery_audit IS NULL;
+            """
+            expect(third(live_a, id=receipt_a), "2")
+            settle_a = dict(receiptId=receipt_a, commandId="third-proof", expectedAttempts=2, reasonCode="LOST_ACK")
+            request_a = dict(bindings, scope=scopes[a], command=settle_a)
+            key_a = dict(lookup, commandId=settle_a["commandId"])
+            busy = (503, b"BUSY")
+            conflict = (409, b"ID_CONFLICT")
+            expect(call("reconcile", dict(request_a, group="0" * 64)), busy)
+            expect(call("reconcile", decision_key), (200, decision))
+            expect(call("reconcile", dict(decision_key, command=dict(command, reasonCode="OTHER"))), conflict)
+            expect(proofs, [proof_empty])
+
+            # The sender has proven A, but its reply cannot authorize settlement if the
+            # second hop's source retirement becomes unavailable during the HTTP exchange.
+            with ThreadPoolExecutor(1) as pool:
+                pending_proof = pool.submit(call, "reconcile", request_a)
+                try:
+                    expect(proof_ready.wait(5), True)
+                    middle("ALTER TABLE nd_migration_retirement RENAME TO fixture_hidden_retirement;")
+                    try:
+                        release_proof.set()
+                        expect(pending_proof.result(timeout=6), busy)
+                    finally:
+                        middle("ALTER TABLE fixture_hidden_retirement RENAME TO nd_migration_retirement;")
+                finally:
+                    release_proof.set()
+            expect(proofs, [proof_empty, proof_a])
+            expect(third(live_a, id=receipt_a), "2")
+            expect(charges(third), original_charges)
+            expect(ok("decision-key", key_a), b"NOT_FOUND")
+            # Never read the settlement reply. Only independent durable evidence
+            # may tell the replacement controller which decision committed.
+            with unread_post(port, "/pool/reconcile", json.dumps(request_a), auth):
+                saved_a = wait_for(lambda: third("""
+                    SELECT recovery_audit FROM nd_async_result_outbox WHERE receipt_id=:'id'
+                      AND state='CONFIRMED' AND recovery_audit IS NOT NULL;
+                """, id=receipt_a), bool, "routed decision committed before controller death")
+                expect(charges(third), [receipt_b])
+                kill(controller)
+            _, port = next_control()
+            audit_a = ok("decision-key", key_a)
+            decoded = json.loads(audit_a)
+            expect(decoded, json.loads(saved_a))
+            expect(decoded["command"], settle_a)
+            expect(decoded["operationId"], operations[a])
+            expect(decoded["actor"], "fixture-result-operator")
+            expect(charges(third), [receipt_b])
+            expect(ok("lookup", lookup), b"CONFIRMED")
+            expect(ok("decision-key", key_a), audit_a)
+            expect(ok("decision", request_a), audit_a)
+            expect(ok("reconcile", request_a), audit_a)
+            expect(call("reconcile", dict(request_a, command=dict(settle_a, expectedAttempts=1))), conflict)
+            expect(proofs, [proof_empty, proof_a, proof_a])
+            settled_a = "SELECT to_jsonb(r) FROM nd_async_result_outbox r WHERE receipt_id=:'id';"
+            before_ack = third(settled_a, id=receipt_a)
+            expect(json.loads(before_ack)["recovery_audit"], decoded)
         allow_ack.set()
         wait_for(lambda: charges(target), lambda value: value == [], "the same two original receipts release both transferred permits")
+        if active_lease:
+            expect(ack_sent.wait(5), True)
+            expect(third(settled_a, id=receipt_a), before_ack)
+            expect(ok("decision-key", key_a), audit_a)
+            expect(ok("audit", lookup), audit_a)
+            expect(proofs, [proof_empty, proof_a, proof_a])
+            expect(observed.empty(), True)
+            print("DC-31/DC-39 routed RESULT PASS: authority rechecked after proof; restart and late ACK preserve original audit")
         expect(ok("lookup", lookup), b"CONFIRMED")
         expect(accept(new_a, a, "result")[0], 200)
         expect(accept(new_b, b, "result")[0], 200)

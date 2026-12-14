@@ -92,6 +92,19 @@ class InboxAuthorityRead(
             lookupResultDecision(command.receiptId, command.commandId, actor, authorize)
         }
 
+    /**
+     * Settle only on the pinned writer, never via a source fallback. [readTrusted] is a read-only
+     * sender lookup outside SQL. A lost response is resolved with [lookupResultDecision].
+     * Missing authority throws [InboxUnavailable]; null means no matching settlement.
+     */
+    suspend fun reconcileResultEvidence(command: ResultEvidenceCommand, actor: String,
+        authorize: suspend () -> Boolean,
+        readTrusted: suspend (SenderResultProofRequest) -> SenderResultPushAck?): ResultEvidenceAudit? {
+        require(plan.move.profile == InboxProfile.ASYNC)
+        return PostgresResultOutbox(targetDb, plan.move.scope)
+            .reconcileEvidenceAt(command, actor, authorize, readTrusted, resolver)
+    }
+
     /** Missing authority is UNKNOWN, not an empty backlog. A proven scoped summary is always FOUND. */
     suspend fun lookupResultSummary(): AuthorityLookup<ResultDeliverySummary> = lookupResultSummary { true }
 

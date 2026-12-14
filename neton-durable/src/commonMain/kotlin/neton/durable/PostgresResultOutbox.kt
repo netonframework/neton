@@ -397,12 +397,26 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
      * No proof or a stale command returns null; a committed replay returns its original audit.
      */
     suspend fun reconcileEvidence(command: ResultEvidenceCommand, actor: String, authorize: suspend () -> Boolean,
-        readTrusted: suspend (SenderResultProofRequest) -> SenderResultPushAck?): ResultEvidenceAudit? {
+        readTrusted: suspend (SenderResultProofRequest) -> SenderResultPushAck?): ResultEvidenceAudit? =
+        reconcileEvidenceAt(command, actor, authorize, readTrusted, null)
+
+    internal suspend fun reconcileEvidenceAt(command: ResultEvidenceCommand, actor: String, authorize: suspend () -> Boolean,
+        readTrusted: suspend (SenderResultProofRequest) -> SenderResultPushAck?,
+        resolver: MigrationAuthorityResolver?): ResultEvidenceAudit? {
         require(validEvidenceFields(command, actor))
         db.requireStandaloneInbox()
         suspend fun requireAccess() { if (!authorize()) throw CommandDenied() }
+        suspend fun activation(): MigrationActivationReceipt? {
+            if (resolver == null) return null
+            val proof = resolver.resolve()
+            requireAccess()
+            currentCoroutineContext().ensureActive()
+            return proof ?: throw InboxUnavailable()
+        }
         fun Row.replay(): ResultEvidenceAudit? {
             val audit = checkedAudit()
+            if (resolver != null && audit?.command?.commandId == command.commandId &&
+                (audit.actor != actor || audit.command != command)) throw CommandIdentityConflict()
             return audit?.takeIf { it.actor == actor && it.command == command }
         }
         fun Row.candidate(): Boolean {
@@ -415,8 +429,10 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
             }
         }
         requireAccess()
-        val initial = db.inboxTransaction(scope, InboxProfile.ASYNC) {
+        val writer = activation()
+        val initial = db.inboxTransaction(scope, InboxProfile.ASYNC, writer) {
             val row = recoveryRow(command.receiptId, lock = false)
+            if (writer != null) inboxAuthorityAdmission(scope, InboxProfile.ASYNC, writer)
             requireAccess()
             row
         }
@@ -437,10 +453,13 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
         val evidence = withTimeoutOrNull(5_000) { readTrusted(proof) }
         requireAccess()
         val matched = evidence == SenderResultPushAck(1, original)
-        val result = db.inboxTransaction(scope, InboxProfile.ASYNC) {
+        // A second activation for the same logical scope cannot inherit the first proof.
+        if (writer != null && activation() != writer) throw InboxUnavailable()
+        val result = db.inboxTransaction(scope, InboxProfile.ASYNC, writer) {
             // Even an unavailable proof may have raced a committed command or a cutover.
             // Re-admit before answering, but only take write locks for valid evidence.
             val row = recoveryRow(command.receiptId, lock = matched)
+            if (writer != null) inboxAuthorityAdmission(scope, InboxProfile.ASYNC, writer)
             requireAccess()
             if (row == null) return@inboxTransaction null
             if (row.stringOrNull("recovery_audit") != null) return@inboxTransaction row.replay()
@@ -467,7 +486,8 @@ class PostgresResultOutbox(private val db: DbContext, private val scope: InboxSc
                 saved.string("scheduled") != row.string("scheduled")) throw InboxUnavailable()
             if (!resultChargesMatch(scope, command.receiptId, released = true)) throw InboxUnavailable()
             // Deferred audit or release triggers may have fenced this writer during settlement.
-            inboxAdmission(scope, InboxProfile.ASYNC)
+            if (writer == null) inboxAdmission(scope, InboxProfile.ASYNC)
+            else inboxAuthorityAdmission(scope, InboxProfile.ASYNC, writer)
             requireAccess()
             audit
         }
