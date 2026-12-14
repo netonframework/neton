@@ -122,7 +122,8 @@ internal class OutboxReader(private val db: DbContext, private val bridge: Durab
             CASE WHEN o.fanout_invocation_id IS NULL THEN NOT EXISTS (
                 SELECT FROM nd_outbox sibling WHERE sibling.fanout_invocation_id=s.operation_id
             ) AND $single
-            ELSE ${outboxGroupIntact("o.fanout_invocation_id")} IS TRUE END
+            ELSE ${outboxGroupIntact("o.fanout_invocation_id")} IS TRUE
+                AND ${exclusiveEvent("o", boolean("plans_enabled"), grouped = true)} END
         """
     }
 
@@ -168,9 +169,6 @@ internal class OutboxReader(private val db: DbContext, private val bridge: Durab
             SubmissionLookup.Unknown
         }
     }
-
-    private fun exclusiveEvent(alias: String, plans: Boolean) =
-        if (plans) "NOT EXISTS (SELECT FROM nd_result_plan p WHERE p.operation_id=$alias.operation_id)" else "TRUE"
 
     private suspend fun DbContext.readFanOut(invocationId: String, plans: Boolean): OutboxFanOutStatus {
         // Under READ COMMITTED, a single statement gives all targets the same snapshot and expiry instant.
@@ -333,6 +331,7 @@ internal class OutboxReader(private val db: DbContext, private val bridge: Durab
         WHERE o.namespace=:namespace AND o.tenant=:tenant AND o.caller_scope=:caller
           AND o.operation_id=CAST(CAST(:id AS text) AS uuid) AND NOT s.details_compacted
           AND ${outboxDeliveryIntact("o")}
+          AND ${exclusiveEvent("o", bridge.plansEnabled(), grouped = true)}
           AND s.retention_until>extract(epoch FROM clock_timestamp())
         """.trimIndent(), if (proof == null) args else args + mapOf(
             "matches" to matches, "receipt" to proof.receiptId, "fingerprint" to fingerprint)).singleOrNull()

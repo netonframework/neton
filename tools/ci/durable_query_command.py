@@ -394,7 +394,7 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
                 expect(self.headers["Authorization"], f"Bearer {receive_token}")
                 expect(self.headers["traceparent"], None)  # Local correlation does not opt into propagation.
                 raw = self.rfile.read(int(self.headers["Content-Length"]))
-                if integrity or terminal_first:
+                if integrity or terminal_first or claim_fairness == "event-conflict":
                     observed.append((self.path, json.loads(raw)["identity"]["messageId"]))
                 status, payload = request(receiver_port, self.path, raw, receive_token)
                 if self.path == "/command/accept":
@@ -482,7 +482,7 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
                               process_log(worker.pid), re.MULTILINE)
 
         if claim_fairness:
-            if claim_fairness not in ("send", "poll"):
+            if claim_fairness not in ("send", "poll", "event-conflict"):
                 raise ValueError(claim_fairness)
             polling = claim_fairness == "poll"
             key = "command-peer"
@@ -503,6 +503,63 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
             broken, healthy = src("SELECT message_id FROM nd_result_target ORDER BY operation_id,target_id;").splitlines()
             snapshot = "SELECT to_jsonb(t) FROM nd_result_target t WHERE message_id=:'id';"
             original = src(snapshot, id=broken)
+            if claim_fairness == "event-conflict":
+                # Neither QUERY has a lease or retry schedule. Add an EVENT to the
+                # first due operation without changing its valid plan or submission.
+                expect(src("SELECT count(*) FROM nd_result_target WHERE query_dispatch IS NULL;"), "2")
+                op = src("SELECT operation_id FROM nd_result_target WHERE message_id=:'id';", id=broken)
+                expect(src("""
+                    INSERT INTO nd_outbox(namespace,tenant,caller_scope,operation_id,destination,target_id,
+                        subscription_version,operation_type,schema_version,kind,reply_mode,payload,accept_until,execute_until)
+                    SELECT p.namespace,p.tenant,p.caller_scope,p.operation_id,'ledger',t.target_id,
+                           1,'credit',1,'EVENT','NONE','7',t.accept_until,t.accept_until
+                    FROM nd_result_plan p JOIN nd_result_target t USING(operation_id)
+                    WHERE p.operation_id=:'op' RETURNING operation_id;
+                """, op=op), op)
+                # A provisional claim followed by rollback or PLAN_INTEGRITY
+                # quarantine is not a skip. nextval survives either outcome.
+                src("""
+                    CREATE SEQUENCE conflicted_query_claim;
+                    CREATE FUNCTION witness_query_claim() RETURNS trigger LANGUAGE plpgsql AS $$
+                    BEGIN
+                        PERFORM nextval('conflicted_query_claim');
+                        RETURN NEW;
+                    END $$;
+                    CREATE TRIGGER witness_query_claim BEFORE UPDATE OF query_dispatch ON nd_result_target
+                        FOR EACH ROW WHEN (OLD.operation_id=:'op' AND OLD.query_dispatch IS NULL
+                            AND NEW.query_dispatch->>'state'='LEASED') EXECUTE FUNCTION witness_query_claim();
+                """, op=op)
+                stop(receiver)
+                _, receiver_port = boot_receiver(worker=True)
+                allow_terminal.set()
+                worker, worker_port = boot_sender()
+                settled = """
+                    SELECT r.receipt_id,r.state,r.result FROM nd_remote_result r
+                    JOIN nd_result_target t USING(operation_id,target_id) WHERE t.message_id=:'id';
+                """
+                wait_for(lambda: src(settled, id=healthy), bool, "healthy QUERY settles past conflicting EVENT")
+                expect(src("SELECT is_called FROM conflicted_query_claim;"), "f")
+                expect(src(snapshot, id=broken), original)
+                expect(src(settled, id=broken), "")
+                expect({msg for _, msg in observed}, {healthy})
+                expect([json.loads(raw)["identity"]["messageId"] for raw in wires], [healthy])
+                expect(src(settled, id=healthy), f"{receipts[0]}|SUCCEEDED|credited:7")
+                expect(dst("SELECT balance,applies FROM ledger;"), "7|1")
+
+                expect(src("DELETE FROM nd_outbox WHERE operation_id=:'op' RETURNING operation_id;", op=op), op)
+                wait_for(lambda: src(settled, id=broken), bool, "same dispatcher resumes original QUERY after EVENT removal")
+                expect(request(worker_port, "/fixture/command-worker/stop", "", stop_token), (200, b"stopped"))
+                expect(worker.poll(), None)
+                expect(src("SELECT last_value,is_called FROM conflicted_query_claim;"), "1|t")
+                expected = {item["identity"]["messageId"]: item for item in (command, peer)}
+                expect([json.loads(raw) for raw in wires], [expected[healthy], expected[broken]])
+                expect(src(settled, id=broken), f"{receipts[1]}|SUCCEEDED|credited:7")
+                expect(src(settled, id=healthy), f"{receipts[0]}|SUCCEEDED|credited:7")
+                expect(len(set(receipts)), 2)
+                expect(src("SELECT count(*) FROM nd_remote_result;"), "2")
+                expect(dst("SELECT balance,applies FROM ledger;"), "14|2")
+                print("DC-30 QUERY PASS: conflicting EVENT blocks even provisional claim; repair restores original plan")
+                return
             src("""
                 CREATE SEQUENCE failed_query_claim;
                 CREATE FUNCTION fail_query_head() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -1268,7 +1325,7 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
                 UPDATE nd_result_target SET query_dispatch=jsonb_set(query_dispatch,'{leaseUntil}',
                     to_jsonb(floor(extract(epoch FROM clock_timestamp())*1000)::bigint+3000));
             """)
-            corrupt = settle_wait in ("changed-receipt", "changed-trace", "changed-writer", "skip")
+            corrupt = settle_wait in ("changed-receipt", "changed-trace", "changed-writer", "event-overlap", "skip")
             writer_sql = "SELECT to_jsonb(w) FROM nd_outbox_writer w FOR SHARE;"
             original_writer = src(writer_sql)
             if settle_wait == "in-flight":
@@ -1289,6 +1346,13 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
             elif corrupt:
                 src("""
                     CREATE TABLE leaked_settlement(state text);
+                    CREATE FUNCTION overlap_event(op uuid) RETURNS void LANGUAGE sql AS $$
+                        INSERT INTO nd_outbox(namespace,tenant,caller_scope,operation_id,destination,target_id,
+                            subscription_version,operation_type,schema_version,kind,reply_mode,payload,accept_until,execute_until)
+                        SELECT namespace,tenant,caller_scope,operation_id,'ledger','ledger',
+                               1,'credit',1,'EVENT','NONE','7',retention_until,retention_until
+                        FROM nd_submission WHERE operation_id=op;
+                    $$;
                     CREATE SEQUENCE query_ack_witness;
                     CREATE FUNCTION change_query_ack() RETURNS trigger LANGUAGE plpgsql AS $$
                     BEGIN
@@ -1299,6 +1363,8 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
                         END IF;
                         IF TG_ARGV[0]='changed-writer' THEN
                             UPDATE nd_outbox_writer SET generation=generation+1;
+                        ELSIF TG_ARGV[0]='event-overlap' THEN
+                            PERFORM overlap_event(NEW.operation_id);
                         ELSIF TG_ARGV[0]='changed-trace' THEN
                             NEW.command_trace_id := NULL;
                             NEW.command_parent_span_id := NULL;
@@ -1321,6 +1387,8 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
                         END IF;
                         IF TG_ARGV[0]='changed-writer' THEN
                             UPDATE nd_outbox_writer SET drain_deadline=clock_timestamp();
+                        ELSIF TG_ARGV[0]='event-overlap' THEN
+                            PERFORM overlap_event(NEW.operation_id);
                         ELSE
                             NEW.query_dispatch := jsonb_set(NEW.query_dispatch,'{attempts}','99'::jsonb);
                         END IF;
@@ -1338,6 +1406,7 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
                          lambda called: called == "t", "first handoff reached the receipt trigger")
                 expect(src(snapshot), original)
                 expect(src("SELECT count(*) FROM leaked_settlement;"), "0")
+                expect(src("SELECT count(*) FROM nd_outbox;"), "0")
                 expect(src(writer_sql), original_writer)
                 expect(lookups, [])
             elif settle_wait in ("after-update", "deferred"):
@@ -1389,6 +1458,7 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
                 expect(src(writer_sql), original_writer)
                 stop(sender)
                 expect(src("SELECT count(*) FROM leaked_settlement;"), "0")
+                expect(src("SELECT count(*) FROM nd_outbox;"), "0")
                 expect(src("SELECT count(*) FROM nd_remote_result;"), "0")
                 src("""
                     DROP TRIGGER change_query_poll ON nd_result_target;
@@ -1610,6 +1680,7 @@ if __name__ == "__main__":
     verify_dispatch(executable, sweep_fairness=True)
     verify_dispatch(executable, claim_fairness="send")
     verify_dispatch(executable, claim_fairness="poll")
+    verify_dispatch(executable, claim_fairness="event-conflict")
     verify_dispatch(executable, settle_wait="skip")
     verify_dispatch(executable, migrate=True)
     verify_dispatch(executable, migrate=True, routed=True)
@@ -1619,6 +1690,7 @@ if __name__ == "__main__":
     verify_dispatch(executable, settle_wait="changed-receipt")
     verify_dispatch(executable, settle_wait="changed-trace")
     verify_dispatch(executable, settle_wait="changed-writer")
+    verify_dispatch(executable, settle_wait="event-overlap")
     verify_dispatch(executable, settle_wait="in-flight")
     verify_dispatch(executable, accept_cutoff=True)
     verify_dispatch(executable, accept_cutoff="leased")

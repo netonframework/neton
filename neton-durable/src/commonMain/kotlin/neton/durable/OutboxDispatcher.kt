@@ -133,7 +133,7 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
     }
 
     private data class Claim(val event: OutboxEvent, val attempts: Int, val trace: OutboxDeliveryTrace?,
-        val key: Map<String, String>)
+        val key: Map<String, String>, val plans: Boolean)
 
     // Internal PostgreSQL comparison only. Keep both fan-out IDs, not just the wire invocation.
     private fun fingerprint(attempts: String) = """
@@ -166,7 +166,9 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
 
     private suspend fun DbContext.authoritative(claim: Boolean): Row? {
         return fetchAll("""
-            SELECT dispatch_limit,ctid::text AS writer_tuple FROM nd_outbox_writer WHERE singleton AND writable AND resource_id=:resource
+            SELECT dispatch_limit,ctid::text AS writer_tuple,
+                to_regclass('nd_result_plan') IS NOT NULL AS plans_enabled
+            FROM nd_outbox_writer WHERE singleton AND writable AND resource_id=:resource
               AND generation=:generation ${if (claim) "AND drain_deadline IS NULL" else ""}
               FOR ${if (claim) "UPDATE SKIP LOCKED" else "SHARE"}
         """.trimIndent(), binding).singleOrNull()
@@ -192,7 +194,8 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
             OR accept_until <= extract(epoch FROM clock_timestamp()))
     """.trimIndent()
 
-    private suspend fun DbContext.sweepExpired(scan: DispatchScan): String? {
+    private suspend fun DbContext.sweepExpired(scan: DispatchScan, exclusive: String): String? {
+        val selection = "$expiredSelection AND $exclusive"
         val params = mapOf("attempts" to maxAttempts)
         if (scan.isolated) {
             val cursor = scan.after
@@ -202,7 +205,7 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
             val args = if (cursor == null) params else params + mapOf("scheduled" to cursor.first, "id" to cursor.second)
             val row = fetchAll("""
                 WITH expired AS MATERIALIZED (
-                    SELECT next_attempt_at::text AS scheduled,$expiredSelection $suffix
+                    SELECT next_attempt_at::text AS scheduled,$selection $suffix
                     ORDER BY next_attempt_at,message_id LIMIT 1 FOR UPDATE SKIP LOCKED
                 )
                 SELECT e.message_id::text AS id,e.scheduled,e.outcome,
@@ -223,7 +226,7 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
         }
         val quarantine = fetchAll("""
             WITH expired AS MATERIALIZED (
-                SELECT $expiredSelection ORDER BY next_attempt_at,message_id LIMIT 64 FOR UPDATE SKIP LOCKED
+                SELECT $selection ORDER BY next_attempt_at,message_id LIMIT 64 FOR UPDATE SKIP LOCKED
             ), fenced AS (
                 UPDATE nd_outbox o SET delivery_state='QUARANTINED', lease_token=NULL, lease_until=NULL,
                 last_outcome=expired.outcome
@@ -247,7 +250,7 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
 
     // Only after a failed claim: remember the locked key before even a BEFORE
     // trigger can abort. Recheck eligibility in the UPDATE under the same lock.
-    private suspend fun DbContext.probeDue(scan: DispatchScan): String? {
+    private suspend fun DbContext.probeDue(scan: DispatchScan, exclusive: String): String? {
         val after = scan.claimAfter
         val suffix = if (after == null) "" else """
             AND (next_attempt_at,message_id) > (CAST(CAST(:scheduled AS text) AS timestamptz),CAST(:id AS uuid))
@@ -256,7 +259,7 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
             else mapOf("scheduled" to after.first, "id" to after.second)
         val row = fetchAll("""
             SELECT message_id::text AS id,next_attempt_at::text AS scheduled
-            FROM nd_outbox o WHERE $eligible $suffix
+            FROM nd_outbox o WHERE $eligible AND $exclusive $suffix
             ORDER BY next_attempt_at,message_id LIMIT 1 FOR UPDATE SKIP LOCKED
         """.trimIndent(), args).singleOrNull()
         scan.claimAfter = row?.let { it.string("scheduled") to it.string("id") }
@@ -269,7 +272,9 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
         val limit = admission.int("dispatch_limit")
         currentCoroutineContext().ensureActive()
         val limits = mapOf("attempts" to maxAttempts, "lease" to leaseMillis)
-        val proof = sweepExpired(scan)
+        val plans = admission.boolean("plans_enabled")
+        val exclusive = exclusiveEvent("o", plans, grouped = true)
+        val proof = sweepExpired(scan, exclusive)
         if (fetchAll("""
             SELECT count(*) AS n FROM nd_outbox WHERE delivery_state='LEASED'
               AND LEAST(lease_until,to_timestamp(accept_until))>clock_timestamp()
@@ -278,7 +283,7 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
             verifyAdmission(admission, proof)
             return@dispatchTransaction null
         }
-        val selected = if (scan.probeClaim) probeDue(scan) else null
+        val selected = if (scan.probeClaim) probeDue(scan, exclusive) else null
         if (scan.probeClaim && selected == null) {
             scan.probeClaim = false
             verifyAdmission(admission, proof)
@@ -290,7 +295,7 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
                 SELECT o.message_id,$nextFingerprint AS expected,o.next_attempt_at,gen_random_uuid() AS token,
                     LEAST(clock_timestamp()+CAST(:lease AS bigint)*interval '1 millisecond',
                         to_timestamp(o.accept_until)) AS granted FROM nd_outbox o
-                WHERE $eligible $restriction
+                WHERE $eligible AND $exclusive $restriction
                 ORDER BY next_attempt_at,message_id LIMIT 1 FOR UPDATE SKIP LOCKED
             ), claimed AS (
             UPDATE nd_outbox o SET delivery_state='LEASED', lease_token=due.token,
@@ -320,10 +325,10 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
         verifyAdmission(admission, proof)
         val digest = fetchAll("""
             SELECT encode(sha256(convert_to(:input,'UTF8')),'hex') AS digest FROM nd_outbox o
-            WHERE $ownedClaim AND o.lease_until=CAST(CAST(:granted AS text) AS timestamptz)
+            WHERE $ownedClaim AND $exclusive AND o.lease_until=CAST(CAST(:granted AS text) AS timestamptz)
         """.trimIndent(), key + ("input" to event.digestInput())).single().string("digest")
         val trace = row.stringOrNull("delivery_trace_id")?.let { OutboxDeliveryTrace(it, row.string("delivery_parent_span_id")) }
-        Claim(event.copy(identity = event.identity.copy(requestDigest = digest)), row.int("attempts"), trace, key)
+        Claim(event.copy(identity = event.identity.copy(requestDigest = digest)), row.int("attempts"), trace, key, plans)
     }
 
     private suspend fun DbContext.verifyAdmission(admission: Row, proof: String? = null) {
@@ -334,7 +339,8 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
             check(fetchAll("""
                 SELECT 1 FROM jsonb_to_recordset(CAST(:proof AS jsonb)) AS e(message_id uuid,outcome text,digest text)
                 LEFT JOIN nd_outbox o USING(message_id)
-                WHERE o.delivery_state IS DISTINCT FROM 'QUARANTINED' OR o.lease_token IS NOT NULL
+                WHERE NOT ${exclusiveEvent("o", admission.boolean("plans_enabled"), grouped = true)}
+                  OR o.delivery_state IS DISTINCT FROM 'QUARANTINED' OR o.lease_token IS NOT NULL
                   OR o.lease_until IS NOT NULL OR o.last_outcome IS DISTINCT FROM e.outcome
                   OR encode(sha256(convert_to((to_jsonb(o)-'delivery_state'-'lease_token'-'lease_until'-'last_outcome')::text,
                        'UTF8')),'hex') IS DISTINCT FROM e.digest
@@ -345,11 +351,12 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
 
     private suspend fun renew(key: Map<String, String>): Map<String, String>? = dispatchTransaction {
         val admission = authoritative(claim = false) ?: return@dispatchTransaction null
+        val exclusive = exclusiveEvent("o", admission.boolean("plans_enabled"), grouped = true)
         val row = fetchAll("""
             SELECT w.drain_deadline IS NOT NULL AS draining,
                 LEAST(to_timestamp(o.accept_until),
                     clock_timestamp()+CAST(:lease AS bigint)*interval '1 millisecond')::text AS proposed
-            FROM nd_outbox o CROSS JOIN nd_outbox_writer w WHERE w.singleton AND $ownedClaim
+            FROM nd_outbox o CROSS JOIN nd_outbox_writer w WHERE w.singleton AND $ownedClaim AND $exclusive
               AND LEAST(o.lease_until,w.drain_deadline,to_timestamp(o.accept_until))>clock_timestamp()
               AND (w.drain_deadline IS NOT NULL OR o.lease_until=CAST(CAST(:granted AS text) AS timestamptz))
             FOR UPDATE OF o
@@ -359,7 +366,7 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
         currentCoroutineContext().ensureActive()
         val updated = execute("""
             UPDATE nd_outbox o SET lease_until=CAST(CAST(:proposed AS text) AS timestamptz)
-            WHERE $ownedClaim AND o.lease_until=CAST(CAST(:granted AS text) AS timestamptz)
+            WHERE $ownedClaim AND $exclusive AND o.lease_until=CAST(CAST(:granted AS text) AS timestamptz)
               AND o.lease_until>clock_timestamp() AND o.lease_until<CAST(CAST(:proposed AS text) AS timestamptz)
         """.trimIndent(), key + ("proposed" to proposed))
         verifyAdmission(admission)
@@ -367,7 +374,7 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
         val renewed = key + ("granted" to proposed)
         // A trigger may have blocked past the old grant, or rewritten the new one.
         check(fetchAll("""
-            SELECT 1 FROM nd_outbox o WHERE $ownedClaim AND o.lease_until=CAST(CAST(:granted AS text) AS timestamptz)
+            SELECT 1 FROM nd_outbox o WHERE $ownedClaim AND $exclusive AND o.lease_until=CAST(CAST(:granted AS text) AS timestamptz)
               AND clock_timestamp()<CAST(CAST(:previous AS text) AS timestamptz)
         """.trimIndent(), renewed + ("previous" to key.getValue("granted"))).size == 1)
         renewed
@@ -392,7 +399,7 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
                     to_timestamp(o.accept_until))-clock_timestamp()))*1000)::bigint AS millis
                 FROM nd_outbox o CROSS JOIN nd_outbox_writer w WHERE w.singleton AND w.writable
                   AND w.resource_id=:resource AND w.generation=:generation
-                  AND $ownedClaim
+                  AND $ownedClaim AND ${exclusiveEvent("o", claim.plans, grouped = true)}
             """.trimIndent(), binding + claim.key).singleOrNull()?.long("millis")
         } ?: return true
         val permitted = (budget - beforeAuthorization.elapsedNow().inWholeMilliseconds).coerceAtMost(sendMillis)
@@ -413,10 +420,11 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
     private suspend fun settle(key: Map<String, String>, receiptId: String?, jitter: Long) {
         dispatchTransaction {
             val admission = authoritative(claim = false) ?: return@dispatchTransaction
+            val exclusive = exclusiveEvent("o", admission.boolean("plans_enabled"), grouped = true)
             val cutoff = fetchAll("""
                 SELECT LEAST(o.lease_until,to_timestamp(o.accept_until),w.drain_deadline)::text AS cutoff
                 FROM nd_outbox o CROSS JOIN nd_outbox_writer w
-                WHERE w.singleton AND $ownedClaim
+                WHERE w.singleton AND $ownedClaim AND $exclusive
                 FOR UPDATE OF o
             """.trimIndent(), key).singleOrNull()?.string("cutoff") ?: return@dispatchTransaction
             val scheduled = fetchAll("""
@@ -448,7 +456,7 @@ class OutboxDispatcher(private val db: DbContext, private val writer: OutboxWrit
                   AND next_attempt_at=CAST(CAST(:scheduled AS text) AS timestamptz)
                   AND receipt_id IS NOT DISTINCT FROM CAST(:receipt AS text)
                   AND $claimFingerprint=:fingerprint
-                  AND $groupIntact
+                  AND $groupIntact AND $exclusive
                   AND delivery_state=CASE WHEN CAST(:receipt AS text) IS NOT NULL THEN 'HANDED_OFF'
                       WHEN attempts>=CASE WHEN replay_limit>0 THEN replay_limit ELSE :attempts END THEN 'QUARANTINED'
                       ELSE 'RETRY_WAIT' END

@@ -329,7 +329,7 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
                 FROM nd_submission s JOIN nd_result_plan p USING(operation_id,namespace,tenant,caller_scope)
                 JOIN nd_result_target t USING(operation_id)
                 LEFT JOIN nd_remote_result r USING(operation_id,target_id)
-                WHERE p.operation_id=$OP AND p.namespace=:ns AND p.tenant=:tenant AND p.caller_scope=:caller
+                WHERE $QUERY_EXCLUSIVE AND p.operation_id=$OP AND p.namespace=:ns AND p.tenant=:tenant AND p.caller_scope=:caller
                   AND s.submission_key=:key AND s.request_digest=$DIGEST AND s.retention_until=:retain
                   AND NOT s.details_compacted AND p.invocation_id=:inv
                 LIMIT 17
@@ -782,7 +782,10 @@ internal const val PLAN_FIELDS = """
     to_jsonb(t)->>'query_wire' AS stored_wire
 """
 private const val PLAN_FROM = """
-    FROM nd_submission s JOIN nd_result_plan p USING (operation_id,namespace,tenant,caller_scope)
+    FROM nd_submission s JOIN (
+        SELECT plan.* FROM nd_result_plan plan
+        WHERE NOT EXISTS (SELECT FROM nd_outbox event WHERE event.operation_id=plan.operation_id)
+    ) p USING (operation_id,namespace,tenant,caller_scope)
     LEFT JOIN nd_result_target t USING (operation_id)
 """
 

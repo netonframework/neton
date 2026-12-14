@@ -15,7 +15,10 @@ internal const val QUERY_ENVELOPE = """encode(sha256(convert_to(jsonb_build_arra
     t.request_digest,t.query_wire,t.accept_until,t.command_trace_id,t.command_parent_span_id)::text,'UTF8')),'hex')"""
 
 // A drain can shorten a lease while HTTP is in flight, but cannot enlarge it or rewrite the intent.
+internal const val QUERY_EXCLUSIVE = "NOT EXISTS (SELECT FROM nd_outbox event WHERE event.operation_id=t.operation_id)"
+
 internal const val QUERY_SETTLEMENT = """
+    $QUERY_EXCLUSIVE AND
     t.query_dispatch->>'token'=:token AND $QUERY_ENVELOPE=:envelope
     AND (t.query_dispatch-'leaseUntil')=(CAST(:dispatch AS jsonb)-'leaseUntil')
     AND (t.query_dispatch->>'leaseUntil')::bigint<=(CAST(:dispatch AS jsonb)->>'leaseUntil')::bigint
@@ -207,7 +210,7 @@ class PostgresQueryCommandDispatcher(private val db: DbContext, private val scop
             SELECT 1 FROM jsonb_to_recordset(CAST(:proof AS jsonb))
                 AS i(operation_id uuid,target_id text,envelope text,expected jsonb)
             LEFT JOIN nd_result_target t USING(operation_id,target_id)
-            WHERE t.query_dispatch IS DISTINCT FROM i.expected OR $envelope IS DISTINCT FROM i.envelope
+            WHERE NOT $QUERY_EXCLUSIVE OR t.query_dispatch IS DISTINCT FROM i.expected OR $envelope IS DISTINCT FROM i.envelope
             LIMIT 1
         """.trimIndent(), mapOf("proof" to proof)).isEmpty()) { "QUERY isolation changed a locked target" }
     }
@@ -227,7 +230,7 @@ class PostgresQueryCommandDispatcher(private val db: DbContext, private val scop
                     'lastFailure',CASE WHEN t.accept_until*1000<=$now THEN 'DEADLINE_ELAPSED'
                         ELSE 'ATTEMPTS_EXHAUSTED' END) AS expected
             FROM nd_result_target t JOIN nd_result_plan p USING (operation_id)
-            WHERE $scopeSql AND t.query_wire IS NOT NULL
+            WHERE $scopeSql AND $QUERY_EXCLUSIVE AND t.query_wire IS NOT NULL
               AND coalesce(t.query_dispatch->>'state','RETRY') IN ('RETRY','LEASED')
               AND coalesce((t.query_dispatch->>'leaseUntil')::bigint,0)<=$now
               AND (t.accept_until*1000<=$now OR coalesce((t.query_dispatch->>'attempts')::integer,0)>=8)
@@ -274,7 +277,7 @@ class PostgresQueryCommandDispatcher(private val db: DbContext, private val scop
         fun selection(filter: String) = """
             FROM nd_result_target t JOIN nd_result_plan p USING (operation_id)
             ${if (poll) "JOIN nd_submission s USING (operation_id)" else ""}
-            WHERE $scopeSql AND t.query_wire IS NOT NULL AND $eligibility
+            WHERE $scopeSql AND $QUERY_EXCLUSIVE AND t.query_wire IS NOT NULL AND $eligibility
               AND $dueAt<=$now
               AND NOT EXISTS(SELECT 1 FROM nd_remote_result r WHERE r.operation_id=t.operation_id AND r.target_id=t.target_id)
               AND NOT EXISTS(SELECT 1 FROM nd_result_target live JOIN nd_result_plan p USING (operation_id)
@@ -426,7 +429,7 @@ class PostgresQueryCommandDispatcher(private val db: DbContext, private val scop
             check(fetchAll("""
                 SELECT 1 FROM nd_result_target t WHERE t.operation_id=CAST(:id AS uuid)
                   AND t.target_id=:target AND t.query_dispatch=CAST(:expected AS jsonb)
-                  AND $QUERY_ENVELOPE=:envelope
+                  AND $QUERY_EXCLUSIVE AND $QUERY_ENVELOPE=:envelope
                   AND t.query_dispatch->>'token' IS NULL AND t.query_dispatch->>'leaseUntil' IS NULL
                   AND $now<CAST(:cutoff AS bigint)
             """.trimIndent(), args - "token" - "dispatch").size == 1)
@@ -451,7 +454,7 @@ class PostgresQueryCommandDispatcher(private val db: DbContext, private val scop
         """
         const val scopeSql = "p.namespace=:ns AND p.tenant=:tenant AND p.caller_scope=:caller"
         const val now = "floor(extract(epoch FROM clock_timestamp())*1000)::bigint"
-        const val owned = "t.operation_id=CAST(:id AS uuid) AND t.target_id=:target AND t.query_dispatch->>'token'=:token"
+        const val owned = "$QUERY_EXCLUSIVE AND t.operation_id=CAST(:id AS uuid) AND t.target_id=:target AND t.query_dispatch->>'token'=:token"
         const val envelope = QUERY_ENVELOPE
         const val intact = "$owned AND t.query_dispatch=CAST(:dispatch AS jsonb) AND $envelope=:envelope"
     }

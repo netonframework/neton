@@ -187,6 +187,7 @@ class OutboxFanOut(private val db: DbContext, private val scope: OutboxScope, wr
                       AND CASE WHEN t.value->>0='0' THEN s.submission_key=CAST(:key AS text)
                           ELSE s.submission_key IN ($memberKeys) END
                       AND s.request_digest=$FANOUT_DIGEST AND s.retention_until=:retain
+                      AND ${exclusiveEvent("o", bridge.plansEnabled())}
                       AND o.destination=t.value->>2 AND o.subscription_version=(t.value->>3)::integer
                       AND o.operation_type=:operation AND o.schema_version=:schema
                       AND o.accept_until=:accept AND o.execute_until=:execute
@@ -288,6 +289,19 @@ internal fun singleEventMatches(event: String, submission: String) = """
         $event.execute_until::text || ',' || $submission.retention_until::text || ']','UTF8')),'hex'))
 """.trimIndent()
 
+internal suspend fun DbContext.hasSenderPlanTable(): Boolean =
+    fetchAll("SELECT to_regclass('nd_result_plan') IS NOT NULL AS enabled").single().boolean("enabled")
+
+// Before V030 the plan relation does not exist. Never generate a reference on those writers.
+internal fun exclusiveEvent(alias: String, plans: Boolean, grouped: Boolean = false): String {
+    if (!plans) return "TRUE"
+    val single = "NOT EXISTS (SELECT FROM nd_result_plan p WHERE p.operation_id=$alias.operation_id)"
+    if (!grouped) return single
+    return """($single AND ($alias.fanout_invocation_id IS NULL OR NOT EXISTS (
+        SELECT FROM nd_outbox peer JOIN nd_result_plan p USING(operation_id)
+        WHERE peer.fanout_invocation_id=$alias.fanout_invocation_id)))"""
+}
+
 internal fun outboxDeliveryIntact(event: String) = """
     (CASE WHEN $event.fanout_invocation_id IS NULL THEN EXISTS (
         SELECT FROM nd_submission original WHERE original.operation_id=$event.operation_id
@@ -299,11 +313,15 @@ internal fun outboxDeliveryIntact(event: String) = """
 // Single-event lookups also support databases predating V029. Only query the
 // fan-out index when the optional column actually contains a group identity.
 internal suspend fun DbContext.intactMembership(operation: String, invocation: String?): Boolean {
-    if (invocation == null) return true
+    val plans = hasSenderPlanTable()
+    if (invocation == null) return !plans || fetchAll("""
+        SELECT 1 FROM nd_result_plan WHERE operation_id=CAST(:operation AS uuid)
+    """.trimIndent(), mapOf("operation" to operation)).isEmpty()
     return fetchAll("""
         SELECT 1 AS intact FROM nd_outbox o
         WHERE o.operation_id=CAST(CAST(:operation AS text) AS uuid)
           AND o.fanout_invocation_id=CAST(CAST(:invocation AS text) AS uuid)
           AND ${outboxGroupIntact("o.fanout_invocation_id")}
+          AND ${exclusiveEvent("o", plans, grouped = true)}
     """.trimIndent(), mapOf("operation" to operation, "invocation" to invocation)).size == 1
 }

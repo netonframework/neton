@@ -231,6 +231,9 @@ internal class DurableTransactionBridge(private val db: DbContext, private val w
         db.requireDurableCommit()
     }
 
+    suspend fun plansEnabled(): Boolean = currentCoroutineContext()[Enlistment]?.plans
+        ?: db.hasSenderPlanTable()
+
     suspend fun hasSharedAdmission(): Boolean = currentCoroutineContext()[Enlistment]?.shared == true
 
     suspend fun needsEventSavepoint(): Boolean = currentCoroutineContext()[Enlistment]?.emptyInsertSafe != true
@@ -275,6 +278,7 @@ internal class DurableTransactionBridge(private val db: DbContext, private val w
         enlisted(write) {
             val binding = lockWriter(write, rejectDrain)
             val proof = checkNotNull(currentCoroutineContext()[Enlistment])
+            proof.plans = binding.boolean("plans_enabled")
             proof.shared = write && eventOnly && binding.boolean("shared_gate")
             proof.emptyInsertSafe = write && eventOnly && binding.boolean("empty_insert_safe")
             if (write && binding.boolean("continuations")) {
@@ -368,6 +372,7 @@ internal class DurableTransactionBridge(private val db: DbContext, private val w
     private suspend fun DbContext.fetchWriterBinding(write: Boolean, rejectDrain: Boolean): Row {
         val binding = if (write && eventOnly) fetchAll(EVENT_GATE).singleOrNull() else fetchAll("""
             SELECT resource_id, generation, writable, drain_deadline IS NOT NULL AS draining, ctid::text AS writer_tuple,
+                to_regclass('nd_result_plan') IS NOT NULL AS plans_enabled,
                 to_regclass('nd_outbox_continuation_profile') IS NOT NULL AS continuations
             FROM nd_outbox_writer
             WHERE singleton FOR ${if (write) "UPDATE" else "SHARE"}
@@ -384,6 +389,7 @@ internal class DurableTransactionBridge(private val db: DbContext, private val w
     private class Enlistment(val db: DbContext, val writer: OutboxWriter, val identity: Any, val write: Boolean) :
         AbstractCoroutineContextElement(Enlistment) {
         var owner: Job? = null
+        var plans: Boolean? = null
         var shared = false
         var hasIntent = false
         var emptyInsertSafe = false
@@ -466,7 +472,8 @@ private const val EVENT_GATE = """
             ctid::text AS writer_tuple,tableoid::text AS writer_relation
         FROM nd_outbox_writer WHERE singleton AND NOT (SELECT enabled FROM profile) FOR UPDATE
     )
-    SELECT w.*, $EMPTY_INSERT_SAFE AS empty_insert_safe FROM (
+    SELECT w.*, $EMPTY_INSERT_SAFE AS empty_insert_safe,
+        to_regclass('nd_result_plan') IS NOT NULL AS plans_enabled FROM (
         SELECT *,false AS continuations FROM parallel_writer
         UNION ALL SELECT *,to_regclass('nd_outbox_continuation_profile') IS NOT NULL AS continuations FROM serial_writer
     ) w

@@ -246,6 +246,110 @@ def verify_group_integrity(binary):
         print("DC-30 detached members PASS: no single-target dispatch, original invocation recovered")
 
 
+def verify_result_plan_overlap(binary):
+    with ExitStack() as stack:
+        token = secrets.token_hex(32)
+        source, sql = stack.enter_context(database("outbox"))
+        remote, ledger = stack.enter_context(database("receiver"))
+        _, receiver = start(stack, binary, "receiver", remote, token)
+        lookups = []
+
+        class Lookup(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_POST(self):
+                lookups.append(self.path)
+                self.send_error(404)
+
+        peer = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), Lookup))
+        thread = threading.Thread(target=peer.serve_forever, daemon=True)
+        thread.start()
+        stack.callback(thread.join, 5)
+        stack.callback(peer.shutdown)
+        _, port = start(stack, binary, "outbox", source, token, outbox_fanout=True, outbox_lookup_port=peer.server_port)
+        deadline = int(sql("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint+600;"))
+
+        def call(route, body):
+            return request(port, "/outbox/" + route, body, token)
+
+        group = json.dumps(dict(key="overlap-group", payload="7", deadline=deadline))
+        single = json.dumps(dict(key="overlap-single", payload="9", deadline=deadline))
+        fanout = call("submit-fanout", group)
+        event = call("submit", single)
+        expect(fanout[0], 200)
+        expect(event[0], 200)
+        receipt = json.loads(fanout[1])
+        anchor = receipt["invocationId"]
+        sibling, = [m["operationId"] for m in receipt["members"] if m["operationId"] != anchor]
+        standalone = event[1].decode()
+        probes = [json.dumps(dict(operationId=op)) for op in (anchor, sibling, standalone)]
+        reads = [("status-fanout", anchor)] + [("status", probe) for probe in probes]
+
+        def observe(kind):
+            views = []
+            for route, body in reads:
+                code, raw = call(route, body)
+                expect(code, 200)
+                view = json.loads(raw)
+                expect(view["type"].rsplit(".", 1)[-1], kind)
+                if kind == "Unknown":
+                    expect(set(view), {"type"})
+                views.append(view)
+            return views
+
+        original = observe("Found")
+        # V030: only the non-anchor peer and the standalone EVENT have competing plans.
+        inserted = sql("""
+            INSERT INTO nd_result_plan(operation_id,namespace,tenant,caller_scope,invocation_id)
+            SELECT operation_id,namespace,tenant,caller_scope,operation_id::text FROM nd_outbox
+            WHERE (operation_id=:'peer' AND fanout_invocation_id=:'anchor' AND operation_id<>fanout_invocation_id)
+               OR (operation_id=:'single' AND fanout_invocation_id IS NULL)
+            RETURNING operation_id;
+        """, peer=sibling, anchor=anchor, single=standalone)
+        expect(sorted(inserted.splitlines()), sorted([sibling, standalone]))
+        observe("Unknown")
+        for wire in (group, single):
+            expect(call("find", wire), (200, b"UNKNOWN"))
+        for probe in probes:
+            expect(call("reconcile", probe), (200, b"UNKNOWN"))
+        expect(lookups, [])
+        expect(call("submit-fanout", group), (503, b"ADMISSION_REJECTED"))
+        expect(call("submit", single), (503, b"UNKNOWN"))
+
+        healthy = json.dumps(dict(key="independent", payload="3", deadline=deadline))
+        code, live = call("submit", healthy)
+        expect(code, 200)
+        worker, _ = start(stack, binary, "outbox", source, token, receiver, outbox_fanout=True)
+        wait_for(lambda: sql("SELECT delivery_state FROM nd_outbox WHERE operation_id=:'id';", id=live.decode()),
+                 "HANDED_OFF")
+        stop(worker)
+        expect(ledger("SELECT balance,applies FROM ledger;"), "3|1")
+        expect(sql("""SELECT count(*) FROM nd_outbox WHERE operation_id<>:'id' AND delivery_state='READY'
+                      AND attempts=0 AND lease_token IS NULL AND receipt_id IS NULL;""", id=live.decode()), "3")
+        removed = sql("DELETE FROM nd_result_plan WHERE operation_id IN (:'peer',:'single') RETURNING operation_id;",
+                      peer=sibling, single=standalone)
+        expect(sorted(removed.splitlines()), sorted([sibling, standalone]))
+        expect(observe("Found"), original)
+        expect(call("find", group), (200, anchor.encode()))
+        expect(call("find", single), event)
+        expect(call("submit-fanout", group), fanout)
+        expect(call("submit", single), event)
+        for probe in probes:
+            expect(call("reconcile", probe), (200, b"UNKNOWN"))
+        expect(lookups, ["/outbox/lookup"] * len(probes))
+        expect(sql("SELECT (SELECT count(*) FROM nd_submission),count(*) FROM nd_outbox;"), "4|4")
+        print("DC-30 EVENT PASS: overlapping result plans fence group and single; healthy work proceeds, original keys recover")
+
+
+def insert_competing_plan(sql, operation):
+    expect(sql("""
+        INSERT INTO nd_result_plan(operation_id,namespace,tenant,caller_scope,invocation_id)
+        SELECT operation_id,namespace,tenant,caller_scope,operation_id::text
+        FROM nd_outbox WHERE operation_id=:'op' RETURNING operation_id;
+    """, op=operation), operation)
+
+
 def verify_member_recovery(binary):
     from durable_outbox_evidence import protect_commands
 
@@ -272,6 +376,12 @@ def verify_member_recovery(binary):
         expect(sql("SELECT count(*) FROM nd_management_command;"), "0")
         expect(sql("SELECT count(*) FROM nd_outbox WHERE delivery_state='QUARANTINED' AND replay_limit=0;"), "2")
         sql("INSERT INTO nd_outbox SELECT * FROM missing_peer;")
+        insert_competing_plan(sql, members["warehouse"])
+        expect(request(port, "/outbox/recover", command, token), (503, b"UNKNOWN"))
+        expect(request(port, "/outbox/recover-status", command, token), (404, b"UNKNOWN"))
+        expect(sql("SELECT count(*) FROM nd_management_command;"), "0")
+        expect(sql("SELECT count(*) FROM nd_outbox WHERE delivery_state='QUARANTINED' AND replay_limit=0;"), "3")
+        expect(sql("DELETE FROM nd_result_plan RETURNING operation_id;"), members["warehouse"])
         siblings = "SELECT to_jsonb(o) FROM nd_outbox o WHERE target_id<>'ledger' ORDER BY target_id;"
         before = sql(siblings)
         sql("""
@@ -716,6 +826,10 @@ def run(binary, *, late_evidence=False, manual_first=None):
                                  JOIN nd_submission s USING(operation_id) ORDER BY target_id;""")
 
         before = snapshot()
+        insert_competing_plan(sender_sql, members["ledger"]["operationId"])
+        expect(compact(), (200, b"0"))
+        expect(snapshot(), before)
+        expect(sender_sql("DELETE FROM nd_result_plan RETURNING operation_id;"), members["ledger"]["operationId"])
         for target in ("ledger", "audit", ""):
             sender_sql("UPDATE nd_outbox SET fanout_invocation_id=NULL WHERE target_id=:'which' OR :'which'='';",
                        which=target)
@@ -1086,6 +1200,7 @@ if __name__ == "__main__":
     verify_storage_profile(args.binary.resolve(strict=True))
     verify_wal_durability(args.binary.resolve(strict=True))
     verify_group_integrity(args.binary.resolve(strict=True))
+    verify_result_plan_overlap(args.binary.resolve(strict=True))
     verify_member_recovery(args.binary.resolve(strict=True))
     verify_missing_member(args.binary.resolve(strict=True))
     run(args.binary.resolve(strict=True))

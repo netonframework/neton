@@ -199,6 +199,7 @@ class DurableClient(
                       AND o.caller_scope=nd_submission.caller_scope
                       AND to_jsonb(o)->>'fanout_invocation_id' IS NULL
                       AND ${singleEventMatches("o", "nd_submission")}
+                      AND ${exclusiveEvent("o", bridge.plansEnabled())}
                 ) AS published,
                 (details_compacted OR retention_until <= extract(epoch FROM clock_timestamp())) AS expired
                 $envelope
@@ -338,6 +339,7 @@ class DurableClient(
             WHERE s.namespace=:ns AND s.tenant=:tenant AND s.caller_scope=:caller AND s.submission_key=:key
               AND s.operation_id=CAST(CAST(:id AS text) AS uuid) AND s.request_digest=$OUTBOX_SUBMISSION_DIGEST
               AND (to_jsonb(o)->>'fanout_invocation_id') IS NULL AND o.kind='EVENT' AND o.reply_mode='NONE'
+              AND ${exclusiveEvent("o", bridge.plansEnabled())}
               AND o.delivery_trace_id IS NOT DISTINCT FROM CAST(:trace AS text)
               AND o.delivery_parent_span_id IS NOT DISTINCT FROM CAST(:span AS text)
               AND (CAST(:message AS text) IS NULL OR o.message_id::text=CAST(:message AS text))

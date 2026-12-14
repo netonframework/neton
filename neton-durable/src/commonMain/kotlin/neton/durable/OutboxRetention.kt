@@ -55,7 +55,8 @@ class OutboxRetention(private val db: DbContext, writer: OutboxWriter) {
                 SELECT EXISTS (SELECT FROM pg_catalog.pg_attribute WHERE attrelid='nd_outbox'::regclass
                     AND attname='fanout_invocation_id' AND NOT attisdropped) AS grouped,
                     to_regclass('nd_outbox_continuation') IS NOT NULL AS reserved,
-                    to_regclass('nd_submission_slot') IS NOT NULL AS charged
+                    to_regclass('nd_submission_slot') IS NOT NULL AS charged,
+                    to_regclass('nd_result_plan') IS NOT NULL AS plans
             """.trimIndent()).single()
             val hasGroups = schema.boolean("grouped")
             val reserved = schema.boolean("reserved")
@@ -72,8 +73,9 @@ class OutboxRetention(private val db: DbContext, writer: OutboxWriter) {
                         SELECT FROM nd_outbox sibling WHERE sibling.fanout_invocation_id=$alias.operation_id
                     ) ELSE ${outboxGroupIntact(invocation)} END)
                 """.trimIndent()
+                val intact = "$group AND ${exclusiveEvent(alias, schema.boolean("plans"), hasGroups)}"
                 val identity = if (charged)
-                    "$group AND EXISTS (SELECT FROM nd_submission_slot WHERE operation_id=$alias.operation_id)" else group
+                    "$intact AND EXISTS (SELECT FROM nd_submission_slot WHERE operation_id=$alias.operation_id)" else intact
                 if (!reserved) return identity
                 // An unspent reservation or an unresolved peer still needs the original evidence.
                 return """
