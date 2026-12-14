@@ -67,6 +67,13 @@ suspend fun DbContext.verifyTransactionBeforeCommit(verify: suspend () -> Unit) 
     boundTransactionSession().addVerification(verify)
 }
 
+/** Share a final-read accumulator across nested JOINs. Keys must be private to the bridge
+ * and resource-qualified. The bridge owns synchronization of accumulator mutations.
+ */
+@DbTransactionBridgeApi
+suspend fun <T : Any> DbContext.transactionVerificationState(key: Any, create: () -> T, verify: suspend (T) -> Unit): T =
+    boundTransactionSession().verificationState(key, create, verify)
+
 /** Call only at the owning bridge's exit, before flushing or verifying under its pinned Job. */
 @DbTransactionBridgeApi
 suspend fun DbContext.requireDurableOwnerExit() {
@@ -141,7 +148,8 @@ private class ScopedDbSession(
 ) : DbSession {
     private val active = AtomicBoolean(true)
     private val failure = AtomicReference<Throwable?>(null)
-    private class Verification(val read: suspend () -> Unit, val next: Verification?)
+    private class Verification(val read: suspend () -> Unit, val next: Verification?,
+        val key: Any? = null, val state: Any? = null)
     private val pending = AtomicReference<Verification?>(null)
     val identity = Any()
 
@@ -165,6 +173,21 @@ private class ScopedDbSession(
     }
 
     fun requireCommittable() { failure.load()?.let { throw it } }
+
+    @Suppress("UNCHECKED_CAST")
+    fun <T : Any> verificationState(key: Any, create: () -> T, verify: suspend (T) -> Unit): T {
+        requireActive()
+        while (true) {
+            val head = pending.load()
+            var item = head
+            while (item != null) {
+                if (item.key == key) return item.state as T
+                item = item.next
+            }
+            val state = create()
+            if (pending.compareAndSet(head, Verification({ verify(state) }, head, key, state))) return state
+        }
+    }
 
     fun addVerification(read: suspend () -> Unit) {
         requireActive()

@@ -21,6 +21,7 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 @OptIn(InternalNetonApi::class)
@@ -60,6 +61,7 @@ class SerialSagaCapacityPostgresTest {
 
     @Test
     fun pendingAdmissionIsSerializedAndBothRecoveryLanesAreReserved() = postgres { left, right, scope ->
+        pendingWriteFailures(left, right, "$scope-fault")
         val a = capacity(scope)
         val b = capacity(scope)
         coroutineScope {
@@ -134,6 +136,77 @@ class SerialSagaCapacityPostgresTest {
         }
     }
 
+    private suspend fun pendingWriteFailures(left: DbContext, right: DbContext, scope: String) {
+        val pool = capacity(scope)
+        val probe = "pending_probe_${Random.nextInt(Int.MAX_VALUE)}"
+        // The sequence survives rollback; neither the trigger nor the caller's marker should.
+        left.execute("CREATE TABLE $probe (n bigserial, source text)")
+        suspend fun verify(attempts: Long, expected: RecoveryQueueLane?) {
+            val witness = right.fetchAll("SELECT last_value,is_called FROM ${probe}_n_seq").single()
+            assertTrue(witness.boolean("is_called"))
+            assertEquals(attempts, witness.long("last_value"))
+            assertTrue(right.fetchAll("SELECT 1 FROM $probe").isEmpty())
+            right.transaction { pool.withGate(this) { assertEquals(expected, pendingLane("intent")) } }
+        }
+        try {
+            var reserved = false
+            assertFailsWith<IllegalStateException> {
+                left.transaction {
+                    execute("""
+                        CREATE FUNCTION $probe() RETURNS trigger LANGUAGE plpgsql AS $$
+                        BEGIN
+                            UPDATE ns_serial_saga_pending_capacity SET lane='RESULT'
+                            WHERE scope=NEW.scope AND invocation_id=NEW.invocation_id;
+                            IF FOUND THEN INSERT INTO $probe(source) VALUES ('drift'); END IF;
+                            RETURN NULL;
+                        END $$
+                    """.trimIndent())
+                    execute("""
+                        CREATE CONSTRAINT TRIGGER $probe AFTER INSERT ON ns_serial_saga_pending_capacity
+                        DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION $probe()
+                    """.trimIndent())
+                    pool.withGate(this) {
+                        reservePending("intent", NORMAL)
+                        assertEquals(NORMAL, pendingLane("intent"))
+                    }
+                    reserved = true
+                }
+            }
+            assertTrue(reserved)
+            verify(1L, null)
+            right.transaction { pool.withGate(this) { reservePending("intent", NORMAL) } }
+
+            var caught: IllegalStateException? = null
+            val failure = assertFailsWith<IllegalStateException> {
+                left.transaction {
+                    execute("""
+                        CREATE FUNCTION $probe() RETURNS trigger LANGUAGE plpgsql AS $$
+                        BEGIN
+                            INSERT INTO $probe(source) VALUES ('suppressed');
+                            RETURN NULL;
+                        END $$
+                    """.trimIndent())
+                    execute("""
+                        CREATE TRIGGER $probe BEFORE DELETE ON ns_serial_saga_pending_capacity
+                        FOR EACH ROW EXECUTE FUNCTION $probe()
+                    """.trimIndent())
+                    pool.withGate(this) {
+                        caught = assertFailsWith<IllegalStateException> { releasePending("intent") }
+                    }
+                    assertEquals(1L, execute("INSERT INTO $probe(source) VALUES ('after catch')"))
+                }
+            }
+            assertSame(assertNotNull(caught), failure)
+            verify(3L, NORMAL)
+            right.transaction { pool.withGate(this) { assertTrue(releasePending("intent")) } }
+        } finally {
+            // A broken implementation might have committed the fault DDL with the reservation.
+            left.execute("DROP TRIGGER IF EXISTS $probe ON ns_serial_saga_pending_capacity")
+            left.execute("DROP FUNCTION IF EXISTS $probe()")
+            left.execute("DROP TABLE $probe")
+        }
+    }
+
     @Test
     fun workerPermitsAreSharedAndReclaimedWithoutReleasingNewerAttempts() = postgres { left, right, scope ->
         val a = capacity(scope)
@@ -141,8 +214,86 @@ class SerialSagaCapacityPostgresTest {
         val lease = left.fetchAll("""
             SELECT floor(extract(epoch FROM clock_timestamp())*1000)::bigint+60000 AS deadline
         """.trimIndent()).single().long("deadline")
+        val joined = left.transaction {
+            val tx = this
+            a.withGate(tx) {
+                reservePending("joined", NORMAL)
+                val old = assertNotNull(tryAcquireWorker("joined", 1, NORMAL, lease))
+                b.withGate(tx) {
+                    assertTrue(releasePending("joined"))
+                    assertTrue(releaseWorker(old))
+                    reservePending("joined", COMPENSATION)
+                    assertNotNull(tryAcquireWorker("joined", 2, RESULT, lease))
+                }
+            }
+        }
+        var rewritten = false
+        assertFailsWith<IllegalStateException> {
+            right.transaction {
+                b.withGate(this) {
+                    assertTrue(releaseWorker(joined))
+                    assertNotNull(tryAcquireWorker("joined", 3, NORMAL, lease))
+                }
+                assertEquals(1L, execute("""
+                    UPDATE ns_serial_saga_worker_capacity SET token=gen_random_uuid()
+                    WHERE scope=:scope AND invocation_id='joined'
+                """.trimIndent(), mapOf("scope" to scope)))
+                rewritten = true
+            }
+        }
+        assertTrue(rewritten)
+        left.transaction {
+            a.withGate(this) {
+                assertEquals(COMPENSATION, pendingLane("joined"))
+                assertTrue(releasePending("joined"))
+                assertTrue(releaseWorker(joined))
+            }
+        }
         val first = left.transaction {
             a.withGate(this) { assertNotNull(tryAcquireWorker("invoke", 1, NORMAL, lease)) }
+        }
+        right.transaction {
+            // Even zero-row DML fires statement triggers. Keep a free RESULT lane so
+            // the duplicate acquisition is refused by identity, not by capacity.
+            execute("CREATE TEMP TABLE capacity_statements (op text) ON COMMIT DROP")
+            execute("""
+                CREATE FUNCTION witness_capacity_statement() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    INSERT INTO capacity_statements VALUES (TG_TABLE_NAME || ':' || TG_OP);
+                    RETURN NULL;
+                END $$
+            """.trimIndent())
+            execute("""
+                CREATE TRIGGER pending_statement AFTER DELETE ON ns_serial_saga_pending_capacity
+                FOR EACH STATEMENT EXECUTE FUNCTION witness_capacity_statement()
+            """.trimIndent())
+            execute("""
+                CREATE TRIGGER worker_statement AFTER INSERT OR DELETE ON ns_serial_saga_worker_capacity
+                FOR EACH STATEMENT EXECUTE FUNCTION witness_capacity_statement()
+            """.trimIndent())
+            b.withGate(this) {
+                assertFalse(releasePending("missing"))
+                assertFalse(releasePending("missing", NORMAL))
+                assertEquals(setOf(COMPENSATION, RESULT), availableWorkerLanes())
+                assertNull(tryAcquireWorker("invoke", 2, RESULT, lease))
+                assertTrue(fetchAll("SELECT op FROM capacity_statements").isEmpty())
+
+                reservePending("probe", NORMAL)
+                assertTrue(releasePending("probe"))
+                val stale = assertNotNull(tryAcquireWorker("probe", 1, RESULT, lease))
+                assertTrue(releaseWorker(stale))
+                val current = assertNotNull(tryAcquireWorker("probe", 2, RESULT, lease))
+                assertFalse(releaseWorker(stale))
+                assertTrue(hasLiveWorker("probe"))
+                assertTrue(releaseWorker(current))
+                assertEquals(listOf("ns_serial_saga_pending_capacity:DELETE",
+                    "ns_serial_saga_worker_capacity:DELETE", "ns_serial_saga_worker_capacity:DELETE",
+                    "ns_serial_saga_worker_capacity:INSERT", "ns_serial_saga_worker_capacity:INSERT"),
+                    fetchAll("SELECT op FROM capacity_statements ORDER BY op").map { it.string("op") })
+            }
+            execute("DROP TRIGGER worker_statement ON ns_serial_saga_worker_capacity")
+            execute("DROP TRIGGER pending_statement ON ns_serial_saga_pending_capacity")
+            execute("DROP FUNCTION witness_capacity_statement()")
         }
         val recovery = right.transaction {
             b.withGate(this) {

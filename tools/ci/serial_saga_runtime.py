@@ -2285,10 +2285,29 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                     """, id=invocation, token=replacement), invocation)
                     held = coordinator(live, id=invocation, token=replacement)
                     expect(bool(held), True)
+                    # Even a zero-row DELETE fires statement triggers. The sequence survives rollback.
+                    coordinator("""
+                        CREATE SEQUENCE stale_worker_delete_seen;
+                        CREATE FUNCTION witness_stale_worker_delete() RETURNS trigger LANGUAGE plpgsql AS $$
+                        BEGIN
+                            PERFORM nextval('stale_worker_delete_seen');
+                            RETURN NULL;
+                        END $$;
+                        CREATE TRIGGER witness_stale_worker_delete AFTER DELETE ON ns_serial_saga_worker_capacity
+                            FOR EACH STATEMENT EXECUTE FUNCTION witness_stale_worker_delete();
+                    """)
                     expect(tick.done(), False)
                 finally:
                     release_normal_reply.set()
-                tick.result(timeout=8)
+                try:
+                    tick.result(timeout=8)
+                    expect(coordinator("SELECT is_called FROM stale_worker_delete_seen;"), "f")
+                finally:
+                    coordinator("""
+                        DROP TRIGGER witness_stale_worker_delete ON ns_serial_saga_worker_capacity;
+                        DROP FUNCTION witness_stale_worker_delete();
+                        DROP SEQUENCE stale_worker_delete_seen;
+                    """)
 
             expect(coordinator(live, id=invocation, token=replacement), held)
             expect(coordinator(checkpoint), original)

@@ -3,6 +3,10 @@ package neton.saga
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlin.coroutines.cancellation.CancellationException
 import neton.core.annotations.InternalNetonApi
 import neton.database.adapter.sqlx.isPostgresLockUnavailable
@@ -10,6 +14,7 @@ import neton.database.api.DbContext
 import neton.database.api.DbTransactionBridgeApi
 import neton.database.api.markTransactionRollbackOnly
 import neton.database.api.transactionIdentity
+import neton.database.api.transactionVerificationState
 import neton.database.api.verifyTransactionBeforeCommit
 import neton.database.sql.PostgresDialect
 
@@ -52,6 +57,43 @@ class SerialSagaCapacity(
     init { require(scope.length in 1..128 && '\u0000' !in scope) }
 
     private val key = mapOf("scope" to scope)
+    private data class Pool(val scope: String)
+
+    private class Slots {
+        private val lock = Mutex()
+        private val reservations = mutableMapOf<String, String?>()
+        private val leases = mutableMapOf<String, String?>()
+
+        suspend fun pending(id: String, lane: RecoveryQueueLane?) = lock.withLock {
+            reservations[id] = lane?.name
+        }
+
+        suspend fun worker(id: String, permit: SerialSagaWorkerPermit?) = lock.withLock {
+            leases[id] = permit?.run { "${lane.name}:$attempt:$leaseUntilMillis:$token" }
+        }
+
+        suspend fun verify(tx: DbContext, scope: String) {
+            suspend fun compare(expected: Map<String, String?>, table: String, value: String) {
+                if (expected.isEmpty()) return
+                val slots = JsonObject(expected.mapValues { JsonPrimitive(it.value) })
+                check(tx.fetchAll("""
+                    SELECT 1 FROM jsonb_each_text(CAST(:slots AS jsonb)) AS e(id,expected)
+                    LEFT JOIN $table s ON s.scope=:scope AND s.invocation_id=e.id
+                    WHERE ($value) IS DISTINCT FROM e.expected LIMIT 1
+                """.trimIndent(), mapOf("slots" to slots.toString(), "scope" to scope)).isEmpty()) {
+                    "Serial Saga capacity changed before commit"
+                }
+            }
+            compare(reservations, PENDING, "s.lane")
+            compare(leases, WORKER, "s.lane||':'||s.attempt||':'||s.lease_until_ms||':'||s.token")
+        }
+    }
+
+    @OptIn(DbTransactionBridgeApi::class)
+    private suspend fun slots(tx: DbContext) = tx.transactionVerificationState(Pool(scope), ::Slots) {
+        tx.flushSagaWrites()
+        it.verify(tx, scope)
+    }
     internal val poolKey get() = scope
     private val limits = mapOf(
         "pl" to pending.physical, "pc" to pending.compensationReserve, "pr" to pending.resultReserve,
@@ -87,20 +129,32 @@ class SerialSagaCapacity(
         private var open = true
         internal fun close() { open = false }
 
+        @OptIn(DbTransactionBridgeApi::class)
+        private suspend fun <T> mutate(block: suspend Slots.() -> T): T = try {
+            slots(tx).block()
+        } catch (failure: Throwable) {
+            tx.markTransactionRollbackOnly(failure)
+            throw failure
+        }
+
         /** Persist with the new intent. The same identity/lane is idempotent for restore. */
         suspend fun reservePending(invocationId: String, lane: RecoveryQueueLane) {
             val args = invocationKey(invocationId)
             val existing = pendingLane(invocationId)
             if (existing != null) {
                 check(existing == lane) { "Serial Saga pending reservation lane changed" }
+                slots(tx).pending(invocationId, lane)
                 return
             }
             pause(pending, usage(PENDING), lane)?.let { throw SerialSagaPendingCapacityPaused(lane, it) }
-            check(tx.execute("""
-                INSERT INTO ns_serial_saga_pending_capacity(scope,invocation_id,lane)
-                VALUES (:scope,:inv,:lane)
-            """.trimIndent(), args + ("lane" to lane.name)) == 1L)
-            check(pendingLane(invocationId) == lane) { "Serial Saga pending reservation changed" }
+            mutate {
+                check(tx.execute("""
+                    INSERT INTO ns_serial_saga_pending_capacity(scope,invocation_id,lane)
+                    VALUES (:scope,:inv,:lane)
+                """.trimIndent(), args + ("lane" to lane.name)) == 1L)
+                check(pendingLane(invocationId) == lane) { "Serial Saga pending reservation changed" }
+                pending(invocationId, lane)
+            }
         }
 
         suspend fun pendingLane(invocationId: String): RecoveryQueueLane? =
@@ -108,13 +162,20 @@ class SerialSagaCapacity(
                 invocationKey(invocationId)).singleOrNull()?.let { RecoveryQueueLane.valueOf(it.string("lane")) }
 
         /** Free on first claim or when an unclaimed intent ceases to be runnable. */
-        suspend fun releasePending(invocationId: String): Boolean =
-            tx.execute("DELETE FROM $PENDING WHERE scope=:scope AND invocation_id=:inv",
-                invocationKey(invocationId)) == 1L
+        suspend fun releasePending(invocationId: String): Boolean = releasePending(invocationId, null)
 
-        internal suspend fun releasePending(invocationId: String, lane: RecoveryQueueLane): Boolean =
-            tx.execute("DELETE FROM $PENDING WHERE scope=:scope AND invocation_id=:inv AND lane=:lane",
-                invocationKey(invocationId) + ("lane" to lane.name)) == 1L
+        internal suspend fun releasePending(invocationId: String, lane: RecoveryQueueLane?): Boolean {
+            val args = invocationKey(invocationId)
+            val held = tx.fetchAll("SELECT lane FROM $PENDING WHERE scope=:scope AND invocation_id=:inv FOR UPDATE",
+                args).singleOrNull()?.string("lane") ?: return false
+            if (lane != null && held != lane.name) return false
+            mutate {
+                check(tx.execute("DELETE FROM $PENDING WHERE scope=:scope AND invocation_id=:inv AND lane=:lane",
+                    args + ("lane" to held)) == 1L) { "Serial Saga pending release suppressed" }
+                pending(invocationId, null)
+            }
+            return true
+        }
 
         /** Use before candidate selection so a full normal lane cannot hide recovery work. */
         suspend fun availableWorkerLanes(): Set<RecoveryQueueLane> {
@@ -133,22 +194,20 @@ class SerialSagaCapacity(
             require(attempt > 0 && leaseUntilMillis > 0)
             reapExpired()
             if (pause(workers, usage(WORKER), lane) != null) return null
-            val row = tx.fetchAll("""
-                WITH grant_token AS MATERIALIZED (
-                    SELECT gen_random_uuid() AS token WHERE :lease > $CLOCK
-                      AND NOT EXISTS (SELECT 1 FROM $WORKER WHERE scope=:scope AND invocation_id=:inv)
-                ), admitted AS (
+            val token = tx.fetchAll("""
+                SELECT gen_random_uuid()::text AS token WHERE :lease > $CLOCK
+                  AND NOT EXISTS (SELECT 1 FROM $WORKER WHERE scope=:scope AND invocation_id=:inv)
+            """.trimIndent(), args + ("lease" to leaseUntilMillis)).singleOrNull()?.string("token") ?: return null
+            val permit = SerialSagaWorkerPermit(invocationId, attempt, leaseUntilMillis, scope, token, lane)
+            mutate {
+                check(tx.execute("""
                     INSERT INTO ns_serial_saga_worker_capacity(scope,invocation_id,lane,attempt,lease_until_ms,token)
-                    SELECT :scope,:inv,:lane,:attempt,:lease,token FROM grant_token
-                    ON CONFLICT (scope,invocation_id) DO NOTHING RETURNING token
-                ) SELECT g.token::text AS token, EXISTS (SELECT FROM admitted) AS installed FROM grant_token g
-            """.trimIndent(), args + mapOf("lane" to lane.name, "attempt" to attempt, "lease" to leaseUntilMillis))
-                .singleOrNull() ?: return null
-            // The capacity gate serializes owners. A suppressed eligible INSERT may have side effects.
-            check(row.boolean("installed")) { "Serial Saga worker reservation suppressed" }
-            val permit = SerialSagaWorkerPermit(invocationId, attempt, leaseUntilMillis, scope, row.string("token"), lane)
-            check(tx.fetchAll("SELECT 1 FROM $WORKER WHERE $WORKER_BINDING", permit.binding).size == 1) {
-                "Serial Saga worker reservation changed"
+                    SELECT :pool,:inv,:lane,:attempt,:grant,CAST(:token AS uuid) WHERE :grant > $CLOCK
+                """.trimIndent(), permit.binding) == 1L) { "Serial Saga worker reservation suppressed or expired" }
+                check(tx.fetchAll("SELECT 1 FROM $WORKER WHERE $WORKER_BINDING", permit.binding).size == 1) {
+                    "Serial Saga worker reservation changed"
+                }
+                worker(invocationId, permit)
             }
             return permit
         }
@@ -157,18 +216,16 @@ class SerialSagaCapacity(
         suspend fun releaseWorker(permit: SerialSagaWorkerPermit): Boolean {
             requireOwner()
             require(permit.scope == scope)
-            // A suppressed DELETE is not a stale token: a trigger may have written other rows.
-            val outcome = tx.fetchAll("""
-                WITH held AS MATERIALIZED (
-                    SELECT token FROM $WORKER WHERE $WORKER_BINDING FOR UPDATE
-                ), removed AS (
-                    DELETE FROM $WORKER WHERE $WORKER_BINDING AND token IN (SELECT token FROM held)
-                    RETURNING token
-                )
-                SELECT EXISTS(SELECT FROM held) AS owned, EXISTS(SELECT FROM removed) AS released
-            """.trimIndent(), permit.binding).single()
-            check(outcome.boolean("owned") == outcome.boolean("released")) { "Serial Saga worker release suppressed" }
-            return outcome.boolean("released")
+            // Even a zero-row DELETE runs statement triggers. A stale owner must issue no DML.
+            if (tx.fetchAll("SELECT 1 FROM $WORKER WHERE $WORKER_BINDING FOR UPDATE", permit.binding).isEmpty())
+                return false
+            mutate {
+                check(tx.execute("DELETE FROM $WORKER WHERE $WORKER_BINDING", permit.binding) == 1L) {
+                    "Serial Saga worker release suppressed"
+                }
+                worker(permit.invocationId, null)
+            }
+            return true
         }
 
         /** Migration must not copy a live transport permit to another writer. */
@@ -195,7 +252,18 @@ class SerialSagaCapacity(
 
         private suspend fun reapExpired() {
             requireOwner()
-            tx.execute("DELETE FROM $WORKER WHERE scope=:scope AND lease_until_ms <= $CLOCK", key)
+            val expired = tx.fetchAll("""
+                WITH cutoff AS MATERIALIZED (SELECT $CLOCK AS ms)
+                SELECT invocation_id,ms FROM $WORKER,cutoff
+                WHERE scope=:scope AND lease_until_ms <= ms FOR UPDATE OF $WORKER
+            """.trimIndent(), key)
+            if (expired.isEmpty()) return
+            mutate {
+                val count = tx.execute("DELETE FROM $WORKER WHERE scope=:scope AND lease_until_ms <= :cutoff",
+                    key + ("cutoff" to expired.first().long("ms")))
+                check(count == expired.size.toLong()) { "Serial Saga expired worker release suppressed" }
+                for (row in expired) worker(row.string("invocation_id"), null)
+            }
         }
 
         private suspend fun usage(table: String): RecoveryQueueUsage {
