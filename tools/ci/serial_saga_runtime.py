@@ -2909,6 +2909,52 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 worker, replica = boot(restored_uri, target_endpoint, auto=True)
                 expect(request(replica, "/serial/cancel", cancel, operator), (409, b"FENCED"))
                 stop(worker)
+                target("""
+                    UPDATE ns_serial_saga_retention SET terminal_at=clock_timestamp()-interval '2 minutes';
+                    UPDATE ns_serial_saga_intent SET deadline_ms=1,due_ms=0;
+                """)
+                revision = int(target("SELECT revision FROM ns_serial_saga;"))
+                archive_wire = json.dumps(dict(sagaId=saga, commandId="archive-cancelled", expectedRevision=revision))
+                archive_state = """
+                    SELECT s.revision,s.input_json,to_jsonb(r),
+                        (SELECT jsonb_object_agg(invocation_id,payload_json) FROM ns_serial_saga_intent),
+                        (SELECT jsonb_agg(c ORDER BY receipt_id) FROM nd_management_command c),
+                        (SELECT jsonb_agg(a ORDER BY receipt_id) FROM nd_management_audit a)
+                    FROM ns_serial_saga s JOIN ns_serial_saga_retention r USING(saga_id);
+                """
+                before_archive = target(archive_state)
+                break_binding = """
+                    UPDATE ns_serial_saga SET cancel_binding=jsonb_set(cancel_binding,'{proof}',to_jsonb(repeat('0',64)))
+                    WHERE stop_reason='CANCELLED';
+                """
+                restore_binding = "UPDATE ns_serial_saga SET cancel_binding=:'saved'::jsonb WHERE stop_reason='CANCELLED';"
+                target(break_binding)
+                expect(call("archive", archive_wire, operator), (409, b"FENCED"))
+                expect(target(archive_state), before_archive)
+                target(restore_binding, saved=binding)
+                saved_time = target("SELECT decided_at::text FROM nd_management_audit WHERE receipt_id=:'rid'::uuid;", rid=rid)
+                target(CANCEL_AUDIT_DAMAGE[0] + " WHERE receipt_id=:'rid'::uuid;", rid=rid)
+                expect(call("archive", archive_wire, operator), (409, b"FENCED"))
+                target("UPDATE nd_management_audit SET decided_at=:'stamp'::timestamptz WHERE receipt_id=:'rid'::uuid;",
+                       stamp=saved_time, rid=rid)
+                expect(target(archive_state), before_archive)
+                archive_reply = call("archive", archive_wire, operator)
+                expect(archive_reply[0], 200)
+                expect(json.loads(archive_reply[1])["decision"], "APPLIED")
+                expect(target("""
+                    SELECT s.revision,s.input_json='null',r.archived_at IS NOT NULL,
+                        (SELECT bool_and(payload_json='null') FROM ns_serial_saga_intent)
+                    FROM ns_serial_saga s JOIN ns_serial_saga_retention r USING(saga_id);
+                """), f"{revision + 1}|t|t|t")
+                after_archive = target(archive_state)
+                target(break_binding)
+                for route in ("archive", "archive-status"):
+                    expect(call(route, archive_wire, operator), (409, b"FENCED"))
+                target(restore_binding, saved=binding)
+                for route in ("archive", "archive-status"):
+                    expect(call(route, archive_wire, operator), archive_reply)
+                expect(target(archive_state), after_archive)
+                verify_cancel()
                 expect(traffic[("/serial/dispatch", "refund")], 1)
                 print(f"Serial Saga cancel migration PASS: legacy={legacy_cancel}, bound receipt, audits, restore, one refund")
                 return
@@ -3721,7 +3767,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             """
             baseline = coordinator(capacity_before)
             seen_traffic = traffic.copy()
-            for count, mutation in enumerate((
+            release_faults = (
                 "DELETE FROM ns_serial_saga_pending_capacity WHERE lane='COMPENSATION'",
                 *(("UPDATE fixture_start_effect SET amount=amount+1",) if business_start else ()),
                 "UPDATE ns_serial_saga_pending_capacity SET lane='NORMAL' WHERE lane='COMPENSATION'",
@@ -3729,9 +3775,39 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 """INSERT INTO ns_serial_saga_worker_capacity(scope,invocation_id,lane,attempt,lease_until_ms)
                    SELECT scope,invocation_id,lane,1,253402300799000 FROM ns_serial_saga_pending_capacity
                    WHERE lane='COMPENSATION'""",
-            ), 1):
+            )
+            faults = [(mutation, (409, b"FENCED")) for mutation in release_faults]
+            # Keep the release reservation intact. Pending already has one COMPENSATION;
+            # workers start empty. Fill a reserved lane without exceeding three, then
+            # exceed the physical limit with both recovery lanes represented.
+            expect(coordinator("""
+                SELECT pending_limit,pending_compensation,pending_result,worker_limit,worker_compensation,worker_result
+                FROM ns_serial_saga_capacity_profile WHERE scope='serial-fixture';
+            """), "3|1|1|3|1|1")
+            for pool, lanes in (
+                ("pending", ("NORMAL", "NORMAL")),
+                ("pending", ("NORMAL", "RESULT", "RESULT")),
+                ("worker", ("NORMAL", "NORMAL", "COMPENSATION")),
+                ("worker", ("NORMAL", "NORMAL", "RESULT")),
+                ("worker", ("NORMAL", "COMPENSATION", "RESULT", "RESULT")),
+            ):
+                columns = ",attempt,lease_until_ms" if pool == "worker" else ""
+                lease = ",1,253402300799000" if pool == "worker" else ""
+                values = ",".join(f"({n},'{lane}')" for n, lane in enumerate(lanes))
+                mutation = f"""
+                    INSERT INTO ns_serial_saga_{pool}_capacity(scope,invocation_id,lane{columns})
+                    SELECT p.scope,'unrelated-'||x.n,x.lane{lease}
+                    FROM ns_serial_saga_pending_capacity p
+                    CROSS JOIN (VALUES {values}) AS x(n,lane)
+                    WHERE p.scope='serial-fixture' AND p.lane='COMPENSATION';
+                    GET DIAGNOSTICS inserted = ROW_COUNT;
+                    IF inserted <> {len(lanes)} THEN RAISE EXCEPTION 'unexpected {pool} fault cardinality'; END IF
+                """
+                faults.append((mutation, (503, b"CAPACITY_PROFILE_MISMATCH")))
+            for count, (mutation, expected_failure) in enumerate(faults, 1):
                 coordinator(f"""
                     CREATE FUNCTION drift_release_capacity() RETURNS trigger LANGUAGE plpgsql AS $$
+                    DECLARE inserted integer;
                     BEGIN
                         {mutation};
                         IF FOUND THEN PERFORM nextval('recovery_capacity_seen'); END IF;
@@ -3741,7 +3817,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                     DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION drift_release_capacity();
                 """)
                 try:
-                    expect(call("recover", wire, operator), (409, b"FENCED"))
+                    expect(call("recover", wire, operator), expected_failure)
                     expect(coordinator("SELECT last_value,is_called FROM recovery_capacity_seen;"), f"{count}|t")
                 finally:
                     coordinator("""DROP TRIGGER drift_release_capacity ON nd_management_audit;
@@ -3794,6 +3870,13 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 for reply in pool.map(lambda _: call("recover", wire, operator), range(2)):
                     expect(reply, (200, body))
             expect(coordinator(release_slot), slot)
+            expect(coordinator("""
+                SELECT (SELECT count(*) FROM ns_serial_saga_pending_capacity),
+                       (SELECT count(*) FROM ns_serial_saga_worker_capacity),
+                       (SELECT count(*) FROM ns_serial_saga_intent WHERE operation='release'),
+                       (SELECT count(*) FROM nd_management_command WHERE command_id='refund-recovery'),
+                       (SELECT count(*) FROM ns_serial_saga_recovery_evidence);
+            """), "1|0|1|1|1")
             expect(traffic, seen_traffic)
             print("DC-18/DC-39 PASS: recovery audit preserves one compensation slot across lost reply and replay")
             # V014 uses ON CONFLICT DO NOTHING. A pre-existing clock must not age

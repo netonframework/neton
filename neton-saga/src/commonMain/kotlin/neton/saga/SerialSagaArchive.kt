@@ -127,7 +127,7 @@ class SerialSagaArchive internal constructor(private val db: DbContext, private 
             WHERE b.saga_id=CAST(:id AS uuid) FOR SHARE OF b
         """.trimIndent(), key).singleOrNull()
         if (start?.boolean("valid") != true) throw SerialSagaWriterFenced()
-        verifyRecoveryHistory(scope, key, original, pin = true)
+        verifyManagementHistory(scope, key, original, pin = true)
     }
 
     // Compare the locked originals with the committed shape after audit triggers have run.
@@ -192,11 +192,37 @@ private val identityProof = """
         LEFT JOIN nd_management_audit a USING(receipt_id)
         LEFT JOIN ns_serial_saga_command_scope m ON m.command_scope=c.scope
         WHERE e.saga_id=b.saga_id
-    ))::text,'UTF8')),'hex')
+    ),CASE WHEN s.stop_reason='CANCELLED' THEN (
+        SELECT jsonb_build_array(c,a,m)
+        FROM nd_management_command c
+        LEFT JOIN nd_management_audit a USING(receipt_id)
+        LEFT JOIN ns_serial_saga_command_scope m ON m.command_scope=c.scope
+        WHERE c.receipt_id::text=to_jsonb(s)->'cancel_binding'->>'receiptId'
+    ) END)::text,'UTF8')),'hex')
 """
 
-// A stable but missing (or foreign) recovery registration is not valid evidence.
-private suspend fun DbContext.verifyRecoveryHistory(scope: SagaStartScope, key: Map<String, String>, original: String, pin: Boolean) {
+@OptIn(neton.core.annotations.InternalNetonApi::class)
+private suspend fun DbContext.verifyManagementHistory(scope: SagaStartScope, key: Map<String, String>, original: String, pin: Boolean) {
+    // Pre-V024 checkpoints have no receipt link. Once installed, a missing link is not legacy evidence.
+    if (hasSerialCancelBinding()) {
+        val cancellation = fetchAll("""
+            SELECT s.cancel_binding->>'receiptId' AS receipt FROM ns_serial_saga s
+            WHERE s.saga_id=CAST(:id AS uuid) AND (s.stop_reason='CANCELLED' OR s.cancel_binding IS NOT NULL)
+        """.trimIndent(), key).singleOrNull()
+        if (cancellation != null) {
+            val receipt = cancellation.stringOrNull("receipt") ?: throw SerialSagaWriterFenced()
+            if (fetchAll("""
+                SELECT 1 FROM nd_management_command c JOIN nd_management_audit a USING(receipt_id)
+                JOIN ns_serial_saga_command_scope m ON m.command_scope=c.scope
+                WHERE c.receipt_id::text=:receipt AND ${neton.durable.managementEvidenceSql()}
+                  AND m.namespace=:ns AND m.tenant=:tenant AND m.caller_scope=:caller
+                  AND coalesce(to_jsonb(m)->>'command_kind','CANCEL')='CANCEL'
+                  AND NOT EXISTS (SELECT FROM ns_serial_saga_recovery_evidence e WHERE e.receipt_id=c.receipt_id)
+                ${if (pin) "FOR SHARE OF c,a,m" else ""}
+            """.trimIndent(), scope.serialArgs + ("receipt" to receipt)).size != 1 ||
+                !serialCancellationIntact(scope, receipt, "", key.getValue("id"))) throw SerialSagaWriterFenced()
+        }
+    }
     // V012 is the only link back to a Saga. If a known applied recovery lost that
     // link, comparing the surviving rows (possibly zero) cannot authorize cleanup.
     val plan = serialSagaCutover(scope)?.let { Json.decodeFromString<SerialSagaMigrationPlan>(it.string("plan")) }
@@ -227,7 +253,7 @@ private suspend fun DbContext.verifyRecoveryHistory(scope: SagaStartScope, key: 
     val locked = fetchAll("""
         SELECT $identityProof AS identity_proof,
             (SELECT count(*) FROM ns_serial_saga_recovery_evidence e WHERE e.saga_id=b.saga_id) AS total
-        FROM ns_saga_start b WHERE b.saga_id=CAST(:id AS uuid)
+        FROM ns_saga_start b JOIN ns_serial_saga s USING(saga_id) WHERE b.saga_id=CAST(:id AS uuid)
     """.trimIndent(), key).single()
     if (locked.string("identity_proof") != original || locked.long("total") != proofs.size.toLong())
         throw SerialSagaWriterFenced()
@@ -285,5 +311,5 @@ private suspend fun DbContext.verifyArchived(scope: SagaStartScope, command: Ser
           $effects
     """.trimIndent(), scope.serialArgs + key + mapOf("domain" to domain,
         "revision" to command.expectedRevision.toLong() + 1)).singleOrNull() ?: throw SerialSagaWriterFenced()
-    verifyRecoveryHistory(scope, key, row.string("identity_proof"), pin = false)
+    verifyManagementHistory(scope, key, row.string("identity_proof"), pin = false)
 }

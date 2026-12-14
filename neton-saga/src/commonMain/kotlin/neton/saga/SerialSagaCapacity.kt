@@ -15,7 +15,6 @@ import neton.database.api.DbTransactionBridgeApi
 import neton.database.api.markTransactionRollbackOnly
 import neton.database.api.transactionIdentity
 import neton.database.api.transactionVerificationState
-import neton.database.api.verifyTransactionBeforeCommit
 import neton.database.sql.PostgresDialect
 
 data class SerialSagaCapacityLimits(val physical: Int, val compensationReserve: Int, val resultReserve: Int) {
@@ -58,6 +57,8 @@ class SerialSagaCapacity(
 
     private val key = mapOf("scope" to scope)
     private data class Pool(val scope: String)
+    private data class ProfileCheck(val scope: String, val pending: SerialSagaCapacityLimits,
+        val workers: SerialSagaCapacityLimits)
 
     private class Slots {
         private val lock = Mutex()
@@ -146,7 +147,7 @@ class SerialSagaCapacity(
                 slots(tx).pending(invocationId, lane)
                 return
             }
-            pause(pending, usage(PENDING), lane)?.let { throw SerialSagaPendingCapacityPaused(lane, it) }
+            pause(pending, usage(tx, PENDING), lane)?.let { throw SerialSagaPendingCapacityPaused(lane, it) }
             mutate {
                 check(tx.execute("""
                     INSERT INTO ns_serial_saga_pending_capacity(scope,invocation_id,lane)
@@ -180,7 +181,7 @@ class SerialSagaCapacity(
         /** Use before candidate selection so a full normal lane cannot hide recovery work. */
         suspend fun availableWorkerLanes(): Set<RecoveryQueueLane> {
             reapExpired()
-            val current = usage(WORKER)
+            val current = usage(tx, WORKER)
             return RecoveryQueueLane.entries.filterTo(mutableSetOf()) { pause(workers, current, it) == null }
         }
 
@@ -193,7 +194,7 @@ class SerialSagaCapacity(
             val args = invocationKey(invocationId)
             require(attempt > 0 && leaseUntilMillis > 0)
             reapExpired()
-            if (pause(workers, usage(WORKER), lane) != null) return null
+            if (pause(workers, usage(tx, WORKER), lane) != null) return null
             val token = tx.fetchAll("""
                 SELECT gen_random_uuid()::text AS token WHERE :lease > $CLOCK
                   AND NOT EXISTS (SELECT 1 FROM $WORKER WHERE scope=:scope AND invocation_id=:inv)
@@ -266,15 +267,16 @@ class SerialSagaCapacity(
             }
         }
 
-        private suspend fun usage(table: String): RecoveryQueueUsage {
-            val row = tx.fetchAll("""
-                SELECT (count(*) FILTER (WHERE lane='NORMAL'))::int AS normal,
-                       (count(*) FILTER (WHERE lane='COMPENSATION'))::int AS compensation,
-                       (count(*) FILTER (WHERE lane='RESULT'))::int AS result
-                FROM $table WHERE scope=:scope
-            """.trimIndent(), key).single()
-            return RecoveryQueueUsage(row.int("normal"), row.int("compensation"), row.int("result"))
-        }
+    }
+
+    private suspend fun usage(tx: DbContext, table: String): RecoveryQueueUsage {
+        val row = tx.fetchAll("""
+            SELECT (count(*) FILTER (WHERE lane='NORMAL'))::int AS normal,
+                   (count(*) FILTER (WHERE lane='COMPENSATION'))::int AS compensation,
+                   (count(*) FILTER (WHERE lane='RESULT'))::int AS result
+            FROM $table WHERE scope=:scope
+        """.trimIndent(), key).single()
+        return RecoveryQueueUsage(row.int("normal"), row.int("compensation"), row.int("result"))
     }
 
     @OptIn(InternalNetonApi::class, DbTransactionBridgeApi::class)
@@ -314,10 +316,11 @@ class SerialSagaCapacity(
                     throw failure
                 }
             }
-            // The gate excludes other producers, not deferred writes by this owner.
-            tx.verifyTransactionBeforeCommit {
+            // Deferred writes may consume another invocation's reserve. Scan each pool once per transaction.
+            tx.transactionVerificationState(ProfileCheck(scope, pending, workers), { Unit }) {
                 tx.flushSagaWrites()
-                if (matches() != true) throw SerialSagaCapacityProfileMismatch()
+                if (matches() != true || !pending.policy.preservesReserves(usage(tx, PENDING)) ||
+                    !workers.policy.preservesReserves(usage(tx, WORKER))) throw SerialSagaCapacityProfileMismatch()
             }
         } catch (failure: Exception) {
             if (failure.isPostgresLockUnavailable()) throw RecoveryQueueGateBusy(failure)
