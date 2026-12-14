@@ -119,6 +119,27 @@ def run(binary):
                     raise AssertionError("an uncommitted start returned a receipt")
         expect(counts(), "0|0|0")
         expect(call(second, "start-status", "aborted"), (404, b"NOT_FOUND"))
+        # The sequence sees even rolled-back attempts. The independent table must
+        # retain only the winner's business write, never an ON CONFLICT loser's.
+        sql("""
+            CREATE SEQUENCE start_insert_attempt;
+            CREATE TABLE start_business_witness(start_key text NOT NULL, saga_id uuid NOT NULL);
+            CREATE FUNCTION witness_start_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                IF TG_LEVEL='STATEMENT' THEN
+                    PERFORM nextval('start_insert_attempt');
+                    RETURN NULL;
+                END IF;
+                INSERT INTO start_business_witness VALUES (NEW.start_key,NEW.saga_id);
+                RETURN NEW;
+            END $$;
+            CREATE TRIGGER start_statement BEFORE INSERT ON ns_saga_start
+                FOR EACH STATEMENT EXECUTE FUNCTION witness_start_insert();
+            CREATE TRIGGER start_business BEFORE INSERT ON ns_saga_start
+                FOR EACH ROW EXECUTE FUNCTION witness_start_insert();
+        """)
+        attempts = "SELECT last_value,is_called FROM start_insert_attempt;"
+        business = "SELECT start_key,replace(saga_id::text,'-','') FROM start_business_witness;"
         worker, port = boot()
         with ThreadPoolExecutor(max_workers=3) as pool:
             with hold_table(sql, "saga_queue") as blocked:
@@ -134,7 +155,24 @@ def run(binary):
                 raise AssertionError(f"winning start returned {status}: {receipt!r}")
             expect(same.result(), (200, receipt))
             expect(conflict.result(), (409, b"ID_CONFLICT"))
+        winner = "first|" + json.loads(receipt)["sagaId"]
+        expect(sql(business), winner)
+        attempted = sql(attempts)
+        expect(attempted.split("|")[1], "t")
+        expect(call(second, "start", wire), (200, receipt))
+        expect(sql(attempts), attempted)
+        expect(call(second, "start", f"first|1|{expiry + 1}"), (409, b"ID_CONFLICT"))
+        expect(sql(attempts), attempted)
         expect(call(second, "start", f"first|2|{expiry}"), (409, b"ID_CONFLICT"))
+        expect(sql(attempts), attempted)
+        expect(sql(business), winner)
+        sql("""
+            DROP TRIGGER start_statement ON ns_saga_start;
+            DROP TRIGGER start_business ON ns_saga_start;
+            DROP FUNCTION witness_start_insert();
+            DROP TABLE start_business_witness;
+            DROP SEQUENCE start_insert_attempt;
+        """)
         expect(call(second, "start-status", "first"), (200, receipt))
         expect(counts(), "1|1|1")
 

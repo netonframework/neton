@@ -241,7 +241,7 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
         routing {
             get("/ready") { it.response.text(role) }
             val routes = if (saga != null) listOf("enqueue", "enqueue-rollback", "enqueue-caught", "enqueue-invalid", "enqueue-child",
-                "enqueue-wrong-runtime", "enqueue-wrong-runtime-join",
+                "enqueue-wrong-runtime", "enqueue-wrong-runtime-join", "enqueue-replay-write",
                 "start", "start-status", "status", "tick", "result", "cancel", "cancel-status", "recover", "recover-status", "archive", "archive-status")
             else listOf("dispatch", "query")
             val cutoverRoutes = if (migration != null) listOf("move-prepare", "move-next", "move-reserve", "move-reservation", "move-freeze",
@@ -293,7 +293,7 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
                 var caughtRuntimeFailure: IllegalStateException? = null
                 val reply = try { when (operation) {
                     "enqueue", "enqueue-rollback", "enqueue-caught", "enqueue-invalid", "enqueue-child",
-                    "enqueue-wrong-runtime", "enqueue-wrong-runtime-join" -> {
+                    "enqueue-wrong-runtime", "enqueue-wrong-runtime-join", "enqueue-replay-write" -> {
                         val runtime = checkNotNull(saga)
                         val start = json.decodeFromString<SerialStart>(raw)
                         suspend fun enqueue() = runtime.enqueueStart("checkout", start.key, start.version, start.input)
@@ -314,6 +314,10 @@ internal fun serialSagaFixture(args: Array<String>, role: String, port: Int, aut
                             "REJECTED"
                         } else db.transaction(runtime) {
                             val pending = transaction(runtime) { enqueue() }
+                            if (operation == "enqueue-replay-write") {
+                                check(!pending.created)
+                                execute("INSERT INTO replay_write VALUES (1)")
+                            }
                             if (pending.created) {
                                 val args = mapOf("id" to pending.sagaId)
                                 if ("fixture_start_order" in businessTables)

@@ -42,11 +42,23 @@ class SagaStarts(private val db: DbContext, private val scope: SagaStartScope) {
         create: suspend DbContext.(SagaStartReceipt) -> Unit): SagaStartReceipt =
         with(tx) {
             val params = args(flow, key)
+            suspend fun replay(binding: Row): SagaStartReceipt {
+                val prior = readExisting?.invoke(tx) ?: binding
+                if (receipt(prior) != receipt(binding) || prior.string("input_digest") != binding.string("input_digest"))
+                    throw SerialSagaWriterFenced()
+                if (prior.int("flow_version") != version || prior.string("input_digest") != digest) throw SagaStartConflict()
+                return receipt(prior)
+            }
+            // Never run INSERT triggers for a known binding. Concurrent first writers can still race.
+            read(params)?.let { return@with replay(it) }
+            execute("SAVEPOINT ns_start_attempt")
             val inserted = fetchAll("""
                 INSERT INTO ns_saga_start(namespace,tenant,caller_scope,flow_name,start_key,flow_version,input_digest)
                 VALUES (:ns,:tenant,:caller,:flow,:key,:version,:digest)
                 ON CONFLICT DO NOTHING RETURNING replace(saga_id::text,'-','') AS saga_id,flow_version
             """.trimIndent(), params + mapOf("version" to version, "digest" to digest)).singleOrNull()
+            if (inserted == null) execute("ROLLBACK TO SAVEPOINT ns_start_attempt")
+            execute("RELEASE SAVEPOINT ns_start_attempt")
             if (inserted != null) {
                 receipt(inserted).also {
                     create(it)
@@ -54,10 +66,7 @@ class SagaStarts(private val db: DbContext, private val scope: SagaStartScope) {
                     check(receipt(stored) == it && it.flowVersion == version && stored.string("input_digest") == digest)
                 }
             } else {
-                // A conflict is authoritative only if the owning runtime can prove the binding.
-                val prior = readExisting?.invoke(tx) ?: checkNotNull(read(params))
-                if (prior.int("flow_version") != version || prior.string("input_digest") != digest) throw SagaStartConflict()
-                receipt(prior)
+                replay(read(params) ?: throw SerialSagaWriterFenced())
             }
         }
 

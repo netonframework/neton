@@ -1924,11 +1924,15 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             for route, wire in (("start-status", "original"), ("enqueue", start_wire)):
                 expect(call(route, wire), (409, b"FENCED"))
             coordinator("UPDATE ns_serial_saga_pending_capacity SET lane='NORMAL';")
-            # ON CONFLICT skips the new start, but its BEFORE trigger can still queue
-            # application work. Neither change breaks the structural start lookup.
+            # A statement witness survives rollback and detects even a zero-row INSERT.
             coordinator("""
                 CREATE TABLE replay_write(id integer);
                 CREATE SEQUENCE replay_drift_seen;
+                CREATE SEQUENCE replay_insert_seen;
+                CREATE FUNCTION witness_replay_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN PERFORM nextval('replay_insert_seen'); RETURN NULL; END $$;
+                CREATE TRIGGER witness_replay_insert BEFORE INSERT ON ns_saga_start
+                    FOR EACH STATEMENT EXECUTE FUNCTION witness_replay_insert();
                 CREATE FUNCTION queue_replay_write() RETURNS trigger LANGUAGE plpgsql AS $$
                 BEGIN INSERT INTO replay_write VALUES (1); RETURN NEW; END $$;
                 CREATE TRIGGER queue_replay_write BEFORE INSERT ON ns_saga_start
@@ -1937,6 +1941,14 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             snapshot = """SELECT to_jsonb(s),to_jsonb(i) FROM ns_serial_saga s
                           JOIN ns_serial_saga_intent i USING(saga_id);"""
             saved = coordinator(snapshot)
+            for action in ("enqueue", "start"):
+                expect(call(action, start_wire), original)
+                expect(coordinator("SELECT is_called FROM replay_insert_seen;"), "f")
+                expect(coordinator("SELECT count(*) FROM replay_write;"), "0")
+                expect(coordinator(snapshot), saved)
+                expect(counts(), "1|1|1|1|1")
+                expect(traffic, Counter())
+            # The JOIN caller writes after replay; deferred damage must still fence its commit.
             for n, damage in enumerate(("UPDATE ns_serial_saga SET revision=revision+1",
                                         "UPDATE ns_serial_saga_intent SET operation='rerouted'"), 1):
                 coordinator(f"""
@@ -1949,7 +1961,8 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                     CREATE CONSTRAINT TRIGGER drift_replay AFTER INSERT ON replay_write
                         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION drift_replay();
                 """)
-                expect(call("enqueue", start_wire), (409, b"FENCED"))
+                expect(call("enqueue-replay-write", start_wire), (409, b"FENCED"))
+                expect(coordinator("SELECT is_called FROM replay_insert_seen;"), "f")
                 expect(coordinator("SELECT last_value,is_called FROM replay_drift_seen;"), f"{n}|t")
                 expect(coordinator("SELECT count(*) FROM replay_write;"), "0")
                 expect(coordinator(snapshot), saved)
@@ -1957,6 +1970,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 expect(traffic, Counter())
                 coordinator("DROP TRIGGER drift_replay ON replay_write; DROP FUNCTION drift_replay();")
             coordinator("DROP TRIGGER queue_replay_write ON ns_saga_start; DROP FUNCTION queue_replay_write();")
+            coordinator("DROP TRIGGER witness_replay_insert ON ns_saga_start; DROP FUNCTION witness_replay_insert();")
             expect(call("start-status", "original"), original)
             expect(call("enqueue", start_wire), original)
             print("DC-42/DC-54 Saga JOIN PASS: deferred pool loss and replay checkpoint/intent drift roll back")
