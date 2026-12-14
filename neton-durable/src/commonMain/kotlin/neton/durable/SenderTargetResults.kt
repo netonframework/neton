@@ -703,17 +703,23 @@ class SenderTargetResults(private val db: DbContext, private val scope: OutboxSc
     private suspend fun DbContext.readPlan(id: String): SenderResultPlanStatus {
         val rows = fetchAll("""
             SELECT $PLAN_FIELDS,
+              EXISTS (SELECT FROM nd_outbox o WHERE o.operation_id=s.operation_id) AS published,
               (s.details_compacted OR s.retention_until<=extract(epoch FROM statement_timestamp())) AS expired,
               r.receipt_id::text AS receipt_id,r.state,r.result,r.rejection,
               (extract(epoch FROM r.observed_at)*1000)::bigint AS observed,
               to_jsonb(t)->>'terminal_conflict_digest' AS conflict_digest,
               CAST(to_jsonb(t)->>'terminal_conflict_at_ms' AS bigint) AS conflict_at
-            $PLAN_FROM
+            FROM nd_submission s LEFT JOIN nd_result_plan p USING (operation_id,namespace,tenant,caller_scope)
+            LEFT JOIN nd_result_target t USING (operation_id)
             LEFT JOIN nd_remote_result r USING (operation_id,target_id)
             WHERE s.namespace=:ns AND s.tenant=:tenant AND s.caller_scope=:caller AND s.operation_id=$OP
             ORDER BY t.target_id
+            LIMIT 17
         """.trimIndent(), args + ("id" to id))
         if (rows.isEmpty()) return SenderResultPlanStatus.NotFound
+        val registered = rows.first().stringOrNull("plan_id") != null
+        if (registered == rows.first().boolean("published")) return SenderResultPlanStatus.Unknown
+        if (!registered) return SenderResultPlanStatus.NotFound
         if (rows.first().boolean("expired")) return SenderResultPlanStatus.Expired
         if (!validSenderPlan(rows)) return SenderResultPlanStatus.Unknown
         return SenderResultPlanStatus.Found(rows.map { it.observation() })

@@ -233,9 +233,15 @@ internal fun RequestEngine.outboxAuthorityStatusRoute(db: DbContext, read: Outbo
             ctx.response.status = HttpStatus.BAD_REQUEST
             return@post ctx.response.text("invalid")
         }
-        val revoke = ctx.request.text() == "revoke"
+        val mode = ctx.request.text()
+        val revoke = mode == "revoke"
+        val waitMillis = when (mode) {
+            "revoke" -> 2000L
+            "wait" -> 300L
+            else -> 0L
+        }
         var checks = 0
-        val observation = read.awaitFanOutHandoff(scope, id, if (revoke) 2000L else 0L) { observedScope, observedId ->
+        val observation = read.awaitFanOutHandoff(scope, id, waitMillis) { observedScope, observedId ->
             checks++
             observedScope == scope && observedId == id && (!revoke || checks <= 3)
         }

@@ -198,6 +198,45 @@ def run(binary):
         expect(src("SELECT count(*) FROM nd_outbox;"), "0")
         expect([item.get("terminal") for item in view(origin)["targets"]], [None, None])
 
+        # A surviving key with neither representation is not a missing operation.
+        original_view = view(origin)
+        submission = "SELECT to_jsonb(s) FROM nd_submission s WHERE operation_id=:'id';"
+        original_key = src(submission, id=operation)
+        expect(json.loads(original_key)["submission_key"], "original")
+        src("""
+            BEGIN;
+            CREATE TABLE saved_plan AS SELECT * FROM nd_result_plan WHERE operation_id=:'id';
+            CREATE TABLE saved_targets AS SELECT * FROM nd_result_target WHERE operation_id=:'id';
+            DELETE FROM nd_result_target WHERE operation_id=:'id';
+            DELETE FROM nd_result_plan WHERE operation_id=:'id';
+            COMMIT;
+        """, id=operation)
+        expect(src(submission, id=operation), original_key)
+        expect(src("SELECT (SELECT count(*) FROM saved_plan),(SELECT count(*) FROM saved_targets);"), "1|2")
+        view(origin, "Unknown")
+        src("""
+            BEGIN;
+            INSERT INTO nd_result_plan SELECT * FROM saved_plan;
+            INSERT INTO nd_result_target SELECT * FROM saved_targets;
+            DROP TABLE saved_targets,saved_plan;
+            COMMIT;
+        """)
+        expect(view(origin), original_view)
+
+        # Both foreign keys can be valid while EVENT and result-plan ownership conflict.
+        expect(src("""
+            INSERT INTO nd_outbox(namespace,tenant,caller_scope,operation_id,destination,target_id,
+                subscription_version,operation_type,schema_version,kind,reply_mode,payload,accept_until,execute_until)
+            SELECT namespace,tenant,caller_scope,operation_id,'ledger','ledger',
+                   1,'credit',1,'EVENT','NONE','7',:'expiry',:'expiry'
+            FROM nd_result_plan WHERE operation_id=:'id' RETURNING operation_id;
+        """, id=operation, expiry=expiry), operation)
+        view(origin, "Unknown")
+        expect(src("DELETE FROM nd_outbox WHERE operation_id=:'id' RETURNING operation_id;", id=operation), operation)
+        expect(src(submission, id=operation), original_key)
+        expect(view(origin), original_view)
+        expect(src("SELECT count(*) FROM nd_remote_result;"), "0")
+
         def reconcile(port, name, outcome):
             expect(result(port, "reconcile", dict(q, target=name)), (200, outcome.encode()))
 

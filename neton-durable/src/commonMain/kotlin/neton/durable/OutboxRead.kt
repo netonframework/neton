@@ -69,7 +69,7 @@ internal class OutboxReader(private val db: DbContext, private val bridge: Durab
                 val row = fetchAll("""
                     SELECT (s.details_compacted OR s.retention_until<=extract(epoch FROM statement_timestamp())) AS expired,
                       o.message_id::text AS message_id,o.target_id,o.delivery_state,o.receipt_id,o.attempts,
-                      ${profile.eventBinding()} AS bound
+                      (${profile.eventBinding()}) AND ${exclusiveEvent("o", profile.boolean("plans_enabled"))} AS bound
                     FROM nd_submission s LEFT JOIN nd_outbox o USING(namespace,tenant,caller_scope,operation_id)
                     WHERE s.namespace=:namespace AND s.tenant=:tenant AND s.caller_scope=:caller
                       AND s.operation_id=CAST(CAST(:id AS text) AS uuid)
@@ -103,7 +103,7 @@ internal class OutboxReader(private val db: DbContext, private val bridge: Durab
                 if (!access.allowed(scope, invocationId)) return@withTimeoutOrNull OutboxFanOutStatus.Forbidden
             }
             val observation = try {
-                bridge.readSnapshot(activation) { readFanOut(invocationId) }
+                bridge.readSnapshot(activation) { profile -> readFanOut(invocationId, profile.boolean("plans_enabled")) }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
@@ -169,20 +169,33 @@ internal class OutboxReader(private val db: DbContext, private val bridge: Durab
         }
     }
 
-    private suspend fun DbContext.readFanOut(invocationId: String): OutboxFanOutStatus {
+    private fun exclusiveEvent(alias: String, plans: Boolean) =
+        if (plans) "NOT EXISTS (SELECT FROM nd_result_plan p WHERE p.operation_id=$alias.operation_id)" else "TRUE"
+
+    private suspend fun DbContext.readFanOut(invocationId: String, plans: Boolean): OutboxFanOutStatus {
         // Under READ COMMITTED, a single statement gives all targets the same snapshot and expiry instant.
+        // A missing group index is not proof of absence when the submission still exists.
+        val otherPlan = if (plans) "EXISTS (SELECT FROM nd_result_plan p WHERE p.operation_id=a.operation_id)" else "FALSE"
         val rows = fetchAll("""
             SELECT o.operation_id::text AS operation_id,o.message_id::text AS message_id,
               o.target_id,o.delivery_state,o.receipt_id,o.attempts,
-              ${outboxGroupIntact("CAST(CAST(:id AS text) AS uuid)")} IS TRUE AS bound,
+              CASE WHEN o.operation_id IS NULL THEN NOT EXISTS (
+                  SELECT FROM nd_submission a LEFT JOIN nd_outbox e USING(namespace,tenant,caller_scope,operation_id)
+                  WHERE a.operation_id=q.id AND a.namespace=:namespace AND a.tenant=:tenant AND a.caller_scope=:caller
+                    AND NOT (CASE WHEN e.operation_id IS NULL THEN $otherPlan
+                                  ELSE ${exclusiveEvent("e", plans)} AND
+                                      (e.fanout_invocation_id IS NOT NULL OR ${singleEventMatches("e", "a")}) END)
+              ) ELSE ${outboxGroupIntact("CAST(CAST(:id AS text) AS uuid)")} IS TRUE
+                     AND ${exclusiveEvent("o", plans)} END AS bound,
               (s.details_compacted OR s.retention_until<=extract(epoch FROM statement_timestamp())) AS expired
-            FROM nd_outbox o
+            FROM (SELECT CAST(CAST(:id AS text) AS uuid) AS id) q
+            LEFT JOIN nd_outbox o ON o.fanout_invocation_id=q.id
+              AND o.namespace=:namespace AND o.tenant=:tenant AND o.caller_scope=:caller
             LEFT JOIN nd_submission s USING(namespace,tenant,caller_scope,operation_id)
-            WHERE o.namespace=:namespace AND o.tenant=:tenant AND o.caller_scope=:caller
-              AND o.fanout_invocation_id=CAST(CAST(:id AS text) AS uuid)
             LIMIT ${MAX_OUTBOX_FANOUT_TARGETS + 1}
         """.trimIndent(), outboxOperationKey(scope, invocationId))
-        if (rows.isEmpty()) return OutboxFanOutStatus.NotFound(writer)
+        if (rows.singleOrNull()?.let { it.stringOrNull("operation_id") == null && it.boolean("bound") } == true)
+            return OutboxFanOutStatus.NotFound(writer)
         if (rows.size !in 2..MAX_OUTBOX_FANOUT_TARGETS ||
             rows.count { it.string("operation_id") == invocationId } != 1 ||
             rows.any { !it.boolean("bound") }) return OutboxFanOutStatus.Unknown

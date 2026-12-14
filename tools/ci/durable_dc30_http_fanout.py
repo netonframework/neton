@@ -835,6 +835,52 @@ def verify_prepared_cutover(binary):
         expect(status, 200)
         first = json.loads(first)
         expect(src("SELECT invocation_id FROM fixture_fanout_effect;"), first["invocationId"])
+
+        def check_detached_group(sql, port, submit_path, read, *, routed=False):
+            invocation = first["invocationId"]
+            members = sorted(member["operationId"] for member in first["members"])
+            original = read(False)
+            expect(original["type"].rsplit(".", 1)[-1], "Found")
+            expect(original["invocationId"], invocation)
+            expect(sorted(member["operationId"] for member in original["members"]), members)
+            effects = sql("SELECT invocation_id FROM fixture_fanout_effect;")
+            key = json.dumps(dict(key=request_data["key"]))
+            find = "/outbox/authority-find" if routed else "/outbox/find"
+            detached = sql("""UPDATE nd_outbox SET fanout_invocation_id=NULL
+                              WHERE fanout_invocation_id=:'id' RETURNING operation_id;""", id=invocation)
+            try:
+                expect(sorted(detached.splitlines()), members)
+                for wait in (False, True):
+                    observation = read(wait)
+                    expect(observation["type"].rsplit(".", 1)[-1], "Unknown")
+                    expect(set(observation), {"type"})
+                if routed:
+                    revoked = read_group(port, "revoke")
+                    expect(revoked["type"].rsplit(".", 1)[-1], "Forbidden")
+                    expect(set(revoked), {"type"})
+                expect(request(port, find, key, token), (503 if routed else 200, b"UNKNOWN"))
+                expect(request(port, submit_path, wire, token),
+                       (503, b"COMMIT_UNKNOWN" if routed else b"ADMISSION_REJECTED"))
+                expect(sql("SELECT count(*),count(fanout_invocation_id) FROM nd_outbox;"), "2|0")
+                expect(sql("SELECT invocation_id FROM fixture_fanout_effect;"), effects)
+            finally:
+                sql("""UPDATE nd_outbox SET fanout_invocation_id=:'id'
+                       WHERE operation_id=ANY(string_to_array(:'members', ',')::uuid[]);""",
+                    id=invocation, members=",".join(members))
+            expect(read(False), original)
+            expect(request(port, find, key, token), (200, invocation.encode()))
+            code, reply = request(port, submit_path, wire, token)
+            expect(code, 200)
+            expect(json.loads(reply), first)
+            expect(sql("SELECT invocation_id FROM fixture_fanout_effect;"), effects)
+
+        def local_group(wait):
+            path = "/outbox/status-fanout-wait" if wait else "/outbox/status-fanout"
+            code, body = request(origin, path, first["invocationId"], token)
+            expect(code, 200)
+            return json.loads(body)
+
+        check_detached_group(src, origin, initial_path, local_group)
         # On replay the effect is skipped, but SQL after the inner JOIN must still roll back.
         expect(request(origin, initial_path, json.dumps(dict(request_data, lateMutation=True)), token),
                (503, b"ADMISSION_REJECTED"))
@@ -891,6 +937,8 @@ def verify_prepared_cutover(binary):
         expect(status, 200)
         expect(json.loads(replay), first)
         migrated = read_group(port)
+        check_detached_group(tgt, port, routed_path, lambda wait: read_group(port, "wait" if wait else ""), routed=True)
+        expect(read_group(port), migrated)
         expect(read_across_activation_change(tgt, lambda: read_group(port))["type"].rsplit(".", 1)[-1], "Unknown")
         expect(read_group(port), migrated)
         expect(migrated["invocationId"], first["invocationId"])
