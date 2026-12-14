@@ -568,14 +568,75 @@ def verify_sender_cutover(binary, restore=False):
             expect(len(command_wires), 1)
             expect(original.poll(), None)
 
-            subprocess.run(["pg_restore", "--clean", "--if-exists", "--no-owner", "--no-privileges",
-                            "--file", restore_sql, archive], check=True)
-            subprocess.run(["psql", "-Xq", "-v", "ON_ERROR_STOP=1", "-v", "restored_generation=2",
-                            "-v", "restored_database=" + tgt("SELECT current_database();"),
-                            "-v", "restored_resource=outbox-fixture", "--single-transaction",
-                            "-d", target, "-f", PREPARE, "-f", restore_sql, "-f", QUARANTINE], check=True)
+            # Keep a real two-peer plan on the destination so a lost peer leaves a
+            # nonempty roster, and every failed restore has live data to preserve.
+            with patch.dict("os.environ", base_env):
+                seed, port = start(stack, binary, "outbox", target, auth, outbox_drain=True)
+            pair = invocation + "-pair"
+            peers = [dict(identity, invocationId=pair, messageId=f"{pair}-{name}", target=name)
+                     for name in ("audit", "ledger")]
+            status, pair_op = request(port, "/outbox/results/register", json.dumps(dict(
+                key=pair, retentionUntil=expiry + 600,
+                targets=[dict(identity=peer, acceptUntil=expiry) for peer in peers])), auth)
+            expect(status, 200)
+            commands = [dict(wire, identity=peer, callbackOperationId=pair_op.decode()) for peer in peers]
+            expect(request(port, "/outbox/callback-commands", json.dumps(dict(
+                operationId=pair_op.decode(), commands=commands)), auth), (200, pair_op))
+            stop(seed)
+            expect(tgt("SELECT target_id FROM nd_result_target WHERE query_wire IS NOT NULL ORDER BY 1;"),
+                   "audit\nledger")
+
+            def target_state():
+                return tgt("SELECT 'nd_result_target'::regclass::oid,"
+                           "(SELECT jsonb_agg(w) FROM nd_outbox_writer w),"
+                           "(SELECT jsonb_agg(s) FROM nd_submission s),"
+                           "(SELECT jsonb_agg(p) FROM nd_result_plan p),"
+                           "(SELECT jsonb_agg(t ORDER BY target_id) FROM nd_result_target t),"
+                           "(SELECT jsonb_agg(r ORDER BY target_id) FROM nd_remote_result r);")
+
+            before_restore = target_state()
+            pair_archive = work / "pair.dump"
+            subprocess.run(["pg_dump", "--format=custom", "--file", pair_archive, target], check=True)
+            unpack = ["pg_restore", "--clean", "--if-exists", "--no-owner", "--no-privileges",
+                      "--file", restore_sql]
+            psql = ["psql", "-Xq", "-v", "ON_ERROR_STOP=1", "-d", target]
+            restore_cmd = psql + ["-v", "restored_generation=2",
+                                  "-v", "restored_database=" + tgt("SELECT current_database();"),
+                                  "-v", "restored_resource=outbox-fixture", "--single-transaction",
+                                  "-f", PREPARE, "-f", restore_sql]
+            subprocess.run(unpack + [pair_archive], check=True)
+            for fault in (
+                "DELETE FROM public.nd_result_target WHERE target_id='ledger'",
+                "UPDATE public.nd_submission SET request_digest='v1:sha256:' || repeat('0',64)",
+                "UPDATE public.nd_result_target SET query_wire=jsonb_set(query_wire::jsonb,"
+                "'{payload}',to_jsonb('8'::text))::text WHERE target_id='ledger'",
+                "UPDATE public.nd_result_target SET query_wire=jsonb_set(query_wire::jsonb,"
+                f"'{{callbackOperationId}}',to_jsonb('{operation.decode()}'::text))::text WHERE target_id='ledger'",
+            ):
+                rejected = subprocess.run(restore_cmd + ["-c", fault, "-f", QUARANTINE],
+                                          capture_output=True, text=True)
+                if not rejected.returncode or "Inconsistent restored Outbox sender" not in rejected.stderr:
+                    raise AssertionError((fault, rejected.stderr))
+                expect(target_state(), before_restore)
+
+            subprocess.run(unpack + [archive], check=True)
+            subprocess.run(restore_cmd + ["-f", QUARANTINE], check=True)
             expect(tgt(snapshot_sql), snapshot)
             expect(tgt("SELECT generation,writable FROM nd_outbox_writer;"), "2|f")
+            restored = target_state()
+            original_result = src("SELECT to_jsonb(r) FROM nd_remote_result r;")
+            for change in (
+                "UPDATE nd_result_target SET query_wire=NULL WHERE target_id='ledger';",
+                "INSERT INTO nd_remote_result SELECT * FROM jsonb_populate_record(NULL::nd_remote_result,"
+                " :'original_result'::jsonb);",
+                "UPDATE nd_remote_result SET state='SUCCEEDED';",
+                "DELETE FROM nd_remote_result;",
+            ):
+                blocked = subprocess.run(psql + ["-v", "original_result=" + original_result],
+                                         input=change, capture_output=True, text=True)
+                if not blocked.returncode or "Restored Outbox writer is quarantined" not in blocked.stderr:
+                    raise AssertionError((change, blocked.stderr))
+                expect(target_state(), restored)
             rollbacks = "SELECT xact_rollback FROM pg_stat_database WHERE datname=current_database();"
             for generation in (1, 2):
                 worker, restored_port = start_writer(target, ("outbox-fixture", generation))

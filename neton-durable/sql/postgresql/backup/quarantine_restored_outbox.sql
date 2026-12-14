@@ -379,6 +379,94 @@ BEGIN
 END;
 $$;
 
+-- Include deferred effects of the archive and generation change in the evidence we seal.
+SET CONSTRAINTS ALL IMMEDIATE;
+DO $$
+DECLARE
+    plans boolean := to_regclass('public.nd_result_plan') IS NOT NULL;
+BEGIN
+    LOCK TABLE public.nd_submission IN ACCESS EXCLUSIVE MODE NOWAIT;
+    IF plans <> (to_regclass('public.nd_result_target') IS NOT NULL)
+       OR plans <> (to_regclass('public.nd_remote_result') IS NOT NULL) THEN
+        RAISE EXCEPTION 'Inconsistent restored Outbox sender schema';
+    END IF;
+    IF NOT plans THEN
+        IF EXISTS (SELECT FROM public.nd_submission s LEFT JOIN public.nd_outbox o
+                   USING(namespace,tenant,caller_scope,operation_id) WHERE o.operation_id IS NULL) THEN
+            RAISE EXCEPTION 'Inconsistent restored Outbox sender: missing envelope';
+        END IF;
+        RETURN;
+    END IF;
+    LOCK TABLE public.nd_result_plan, public.nd_result_target, public.nd_remote_result
+        IN ACCESS EXCLUSIVE MODE NOWAIT;
+    IF EXISTS (
+        SELECT FROM public.nd_submission s
+        LEFT JOIN public.nd_outbox o USING(namespace,tenant,caller_scope,operation_id)
+        LEFT JOIN public.nd_result_plan p USING(namespace,tenant,caller_scope,operation_id)
+        WHERE (o.operation_id IS NULL) = (p.operation_id IS NULL)
+    ) THEN
+        RAISE EXCEPTION 'Inconsistent restored Outbox sender ownership';
+    END IF;
+
+    -- Mirror validSenderPlan and senderPlanInput. QUERY includes the exact wire in the
+    -- digest; CALLBACK attaches after registration and binds its payload independently.
+    IF EXISTS (
+        WITH targets AS (
+            SELECT t.*, to_jsonb(t)->>'query_wire' AS wire,
+                (to_jsonb(t)->>'query_wire')::jsonb AS cmd, to_jsonb(t)->'query_dispatch' AS dispatch,
+                ARRAY(SELECT CASE WHEN ascii(ch) BETWEEN 57344 AND 65535 THEN ascii(ch)+1114112
+                                  ELSE ascii(ch) END FROM regexp_split_to_table(t.target_id,'') AS chars(ch)) AS ordinal
+            FROM public.nd_result_target t
+        ), members AS (
+            SELECT p.operation_id AS plan_id,p.invocation_id,s.request_digest AS digest,s.retention_until,
+                to_jsonb(p)->>'callback_local_effect' AS local_effect,
+                t.*,r.receipt_id,coalesce(t.cmd->>'replyMode','UNATTACHED') AS mode,
+                jsonb_build_object('protocolVersion',1,'namespace',p.namespace,'tenant',p.tenant,
+                    'source',p.caller_scope,'target',t.target_id,'messageId',t.message_id,
+                    'invocationId',p.invocation_id,'requestDigest',t.request_digest) AS identity
+            FROM public.nd_result_plan p
+            JOIN public.nd_submission s USING(namespace,tenant,caller_scope,operation_id)
+            LEFT JOIN targets t USING(operation_id)
+            LEFT JOIN public.nd_remote_result r USING(operation_id,target_id)
+        ), checked AS (
+            SELECT invocation_id,digest,retention_until,min(mode) AS mode,
+                count(target_id) BETWEEN 1 AND 16 AND count(DISTINCT mode)=1 AND bool_and((
+                    accept_until<=retention_until AND (local_effect IS NULL OR mode='CALLBACK')
+                    AND (to_jsonb(m)->>'terminal_conflict_digest' IS NULL OR receipt_id IS NOT NULL)
+                    AND (receipt_id IS NULL OR dispatch->>'receiptId' IS NULL OR dispatch->>'receiptId'=receipt_id::text)
+                    AND (wire IS NULL OR (
+                        cmd->'identity'=identity AND cmd->>'kind'='COMMAND'
+                        AND cmd->'acceptUntil'=to_jsonb(accept_until)
+                        AND cmd->>'operationType' ~ '^[a-zA-Z0-9_.-]{1,128}$'
+                        AND jsonb_typeof(cmd->'payload')='string' AND octet_length(cmd->>'payload')<=8192
+                        AND jsonb_typeof(cmd->'schemaVersion')='number' AND (cmd->>'schemaVersion')::integer>0
+                        AND ((mode='QUERY' AND cmd->>'callbackOperationId' IS NULL)
+                          OR (mode='CALLBACK' AND cmd->>'callbackOperationId'=m.plan_id::text
+                            AND request_digest=encode(sha256(convert_to(jsonb_build_array(
+                                'neton-command-callback-v1',cmd->>'operationType',
+                                (cmd->>'schemaVersion')::integer,cmd->>'payload')::text,'UTF8')),'hex')))
+                    ))
+                ) IS TRUE) AS valid,
+                string_agg('[' || to_json(target_id)::text || ',' || to_json(message_id)::text || ',' ||
+                    to_json(request_digest)::text || ',' || accept_until::text ||
+                    CASE WHEN mode='QUERY' THEN ',' || to_json(wire)::text ELSE '' END || ']',
+                    ',' ORDER BY ordinal) AS roster
+            FROM members m GROUP BY plan_id,invocation_id,digest,retention_until
+        )
+        SELECT FROM checked c WHERE NOT valid OR NOT EXISTS (
+            SELECT FROM unnest(CASE WHEN mode='QUERY'
+                THEN ARRAY['neton-query-intent-v1','neton-query-intent-local-v1']
+                ELSE ARRAY['neton-sender-query-v1'] END) AS profiles(profile)
+            WHERE digest='v1:sha256:' || encode(sha256(convert_to(
+                '["' || profile || '",' || to_json(invocation_id)::text || ',' || retention_until::text ||
+                ',' || roster || ']','UTF8')),'hex')
+        )
+    ) THEN
+        RAISE EXCEPTION 'Inconsistent restored Outbox sender plan';
+    END IF;
+END;
+$$;
+
 CREATE OR REPLACE FUNCTION public.nd_reject_restored_outbox_writer_change() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
     RAISE EXCEPTION 'Restored Outbox writer is quarantined; reconcile against independent evidence'
@@ -422,6 +510,7 @@ BEGIN
         'nd_management_command','nd_management_audit','nd_outbox_recovery_audit','nd_outbox_successor',
         'nd_migration_batch','nd_migration_batch_payload','nd_migration_mapping',
         'nd_migration_retirement','nd_migration_activation',
+        'nd_result_plan','nd_result_target','nd_remote_result',
         'nd_outbox_continuation_profile','nd_outbox_continuation',
         'nd_outbox_continuation_move','nd_outbox_continuation_import','nd_submission','nd_submission_slot'] LOOP
         IF to_regclass(format('public.%I',relation)) IS NULL THEN CONTINUE; END IF;

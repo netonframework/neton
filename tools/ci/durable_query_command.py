@@ -1555,12 +1555,66 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
             expect(dst("SELECT balance,applies FROM ledger;"), "14|2")
             subprocess.run(["pg_restore", "--clean", "--if-exists", "--no-owner", "--no-privileges",
                             "--file", script, archive], check=True)
-            subprocess.run(["psql", "-Xq", "-v", "ON_ERROR_STOP=1", "-v", "restored_generation=2",
+            # A rejected restore must roll back the archive's DROP/CREATE as well
+            # as the generation change. Give the original target real data to lose.
+            prior, prior_port = start(stack, binary, "outbox", restored_uri, send_token)
+            status, prior_id = request(prior_port, "/outbox/submit", json.dumps(dict(
+                key="prior-generation", payload="7", deadline=deadline)), send_token)
+            expect(status, 200)
+            stop(prior)
+            prior_state = """
+                SELECT to_jsonb(w), (SELECT jsonb_agg(s) FROM nd_submission s),
+                       (SELECT jsonb_agg(o) FROM nd_outbox o), (SELECT count(*) FROM nd_result_plan),
+                       (SELECT count(*) FROM nd_result_target), (SELECT count(*) FROM nd_remote_result)
+                FROM nd_outbox_writer w;
+            """
+            expect(restored_sql("SELECT generation,writable FROM nd_outbox_writer;"), "1|t")
+            expect(restored_sql("SELECT operation_id FROM nd_submission JOIN nd_outbox USING(operation_id);"),
+                   prior_id.decode())
+            before_restore = restored_sql(prior_state)
+            restore_args = ["psql", "-Xq", "-v", "ON_ERROR_STOP=1", "-v", "restored_generation=2",
                             "-v", "restored_database=" + restored_sql("SELECT current_database();"),
                             "-v", "restored_resource=outbox-fixture", "--single-transaction",
-                            "-d", restored_uri, "-f", PREPARE, "-f", script, "-f", QUARANTINE], check=True)
+                            "-d", restored_uri, "-f", PREPARE, "-f", script]
+            for damage in (
+                """DELETE FROM public.nd_result_target WHERE operation_id IN
+                       (SELECT operation_id FROM public.nd_submission WHERE submission_key='restored-unsent');
+                   DELETE FROM public.nd_result_plan WHERE operation_id IN
+                       (SELECT operation_id FROM public.nd_submission WHERE submission_key='restored-unsent');""",
+                "UPDATE public.nd_result_target SET message_id='substituted' WHERE message_id='command-dispatch';",
+                """INSERT INTO public.nd_outbox(namespace,tenant,caller_scope,operation_id,destination,target_id,
+                       subscription_version,operation_type,schema_version,kind,reply_mode,payload,accept_until,execute_until)
+                   SELECT p.namespace,p.tenant,p.caller_scope,p.operation_id,'ledger',t.target_id,
+                          1,'credit',1,'EVENT','NONE','7',t.accept_until,t.accept_until
+                   FROM public.nd_result_plan p JOIN public.nd_result_target t USING(operation_id)
+                   WHERE t.message_id='restored-unsent';""",
+            ):
+                rejected = subprocess.run(restore_args + ["-c", damage, "-f", QUARANTINE],
+                                          capture_output=True, text=True)
+                assert rejected.returncode and "Inconsistent restored Outbox sender" in rejected.stderr, (
+                    damage, rejected.stderr)
+                expect(restored_sql(prior_state), before_restore)
+            subprocess.run(restore_args + ["-f", QUARANTINE], check=True)
             expect(restored_sql(snapshot_sql), snapshot)
             expect(restored_sql("SELECT generation,writable FROM nd_outbox_writer;"), "2|f")
+            expect(restored_sql("SELECT count(*) FROM nd_outbox;"), "0")
+            expect(restored_sql("SELECT count(*) FROM nd_result_plan;"), "2")
+            for table in ("nd_result_plan", "nd_result_target", "nd_remote_result"):
+                # CASCADE avoids FK rejection; require the named table's own
+                # statement-level seal as well, not just a dependent table's trigger.
+                expect(restored_sql("""
+                    SELECT tgenabled,tgtype FROM pg_trigger WHERE tgrelid=:'table'::regclass
+                    AND tgname='nd_restored_outbox_quarantine' AND NOT tgisinternal;
+                """, table=table), "A|62")
+                for statement in (f"INSERT INTO public.{table} SELECT * FROM public.{table} WHERE false",
+                                  f"UPDATE public.{table} SET operation_id=operation_id",
+                                  f"DELETE FROM public.{table}", f"TRUNCATE public.{table} CASCADE"):
+                    rejected = subprocess.run(["psql", "-Xq", "-v", "ON_ERROR_STOP=1", "-d", restored_uri,
+                                               "-c", statement], capture_output=True, text=True)
+                    assert rejected.returncode and "Restored Outbox writer is quarantined" in rejected.stderr, (
+                        statement, rejected.stderr)
+            expect(restored_sql(snapshot_sql), snapshot)
+            expect(restored_sql("SELECT count(*) FROM nd_remote_result;"), "0")
 
             # Both generations must reach the real worker loop and roll back a rejected
             # dispatch transaction, rather than pass by observing an idle or unstarted worker.
@@ -1577,7 +1631,32 @@ def verify_dispatch(binary, migrate=False, settle_wait=False, locked_expired=Fal
                 expect(restored_sql(snapshot_sql), snapshot)
                 expect(restored_sql("SELECT count(*) FROM nd_remote_result;"), "0")
             expect(dst("SELECT balance,applies FROM ledger;"), "14|2")
-            print("DC-21 QUERY backup PASS: archived pending and handed-off commands cannot send or poll from either generation")
+            # Restore a later snapshot containing both actual terminal receipts over the
+            # sealed destination. A different, otherwise valid UUID cannot replace either.
+            terminal_rows = """SELECT to_jsonb(r) FROM nd_remote_result r ORDER BY operation_id,target_id;"""
+            terminal = src(terminal_rows)
+            expect(len(terminal.splitlines()), 2)
+            expect(src("""
+                SELECT count(*) FROM nd_remote_result r JOIN nd_result_target t USING(operation_id,target_id)
+                WHERE t.query_dispatch->>'receiptId'=r.receipt_id::text;
+            """), "2")
+            subprocess.run(["pg_dump", "--format=custom", "--file", archive, sender_db], check=True)
+            subprocess.run(["pg_restore", "--clean", "--if-exists", "--no-owner", "--no-privileges",
+                            "--file", script, archive], check=True)
+            newer = restore_args.copy()
+            newer[newer.index("restored_generation=2")] = "restored_generation=3"
+            forged = subprocess.run(newer + [
+                "-c", "UPDATE public.nd_remote_result SET receipt_id=gen_random_uuid()",
+                "-f", QUARANTINE], capture_output=True, text=True)
+            assert forged.returncode and "Inconsistent restored Outbox sender" in forged.stderr, forged.stderr
+            expect(restored_sql("SELECT generation,writable FROM nd_outbox_writer;"), "2|f")
+            expect(restored_sql(snapshot_sql), snapshot)
+            expect(restored_sql(terminal_rows), "")
+            subprocess.run(newer + ["-f", QUARANTINE], check=True)
+            expect(restored_sql("SELECT generation,writable FROM nd_outbox_writer;"), "3|f")
+            expect(restored_sql(terminal_rows), terminal)
+            expect(restored_sql(snapshot_sql), src(snapshot_sql))
+            print("DC-21 QUERY backup PASS: sealed pending and terminal plans, original receipts, no replay")
             return
         allow_terminal.set()
         if migrate:

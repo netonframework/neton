@@ -399,6 +399,11 @@ def run(binary):
 
         worker, port = restored_worker()
         mode = "normal"
+        # Without the operation membership read, even a valid seal is not a lookup permit.
+        expect(reconcile(port), (200, b"UNKNOWN"))
+        expect(lookups, [])
+        expect(lookup_logs(worker), [])
+        restored('GRANT SELECT (operation_id) ON public.nd_result_plan TO :"role";', role=role)
 
         def replace_seal(events):
             restored(f"""
@@ -581,6 +586,7 @@ def run(binary):
             GRANT USAGE ON SCHEMA public TO :"role";
             GRANT SELECT, UPDATE ON public.nd_outbox_writer,public.nd_outbox TO :"role";
             GRANT SELECT ON public.nd_submission TO :"role";
+            GRANT SELECT (operation_id) ON public.nd_result_plan TO :"role";
         """, role=role)
         repeated_login = urlsplit(repeated_uri)._replace(netloc=urlsplit(runtime_uri).netloc).geturl()
         for generation in (2, 3, 11):

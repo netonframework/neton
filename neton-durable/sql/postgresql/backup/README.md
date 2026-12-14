@@ -51,6 +51,16 @@ scopes sharing those tables. It also freezes the original Outbox envelope,
 attempt count and retry allowance. Use a dedicated offline restore target,
 not a database serving live management commands.
 
+For V030 and later, include `nd_result_plan`, `nd_result_target` and
+`nd_remote_result` together. Each submission must have exactly one EVENT
+or sender plan. The seal checks the ordered target digest, attached command
+identities and CALLBACK payload binding, then freezes all three tables.
+The EVENT reconciliation role needs `SELECT (operation_id)` on
+`public.nd_result_plan` to exclude competing plans, not permission to
+read the command bodies or write results. Without that proof the lookup
+returns Unknown before contacting the peer. A restored sender plan remains
+offline evidence, not permission to resend, poll or accept a late result.
+
 For V079, restore the local submission slots together with the keys. The seal
 checks the charging trigger, both foreign keys, all 4096 slots and the charged
 operation set. It freezes even the free slots. Do not backfill or release slots
