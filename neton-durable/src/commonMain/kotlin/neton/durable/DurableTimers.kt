@@ -6,6 +6,8 @@ import kotlinx.serialization.Serializable
 import neton.database.api.DbContext
 import neton.database.api.Row
 import neton.database.sql.PostgresDialect
+import kotlin.concurrent.atomics.AtomicReference
+import kotlin.concurrent.atomics.ExperimentalAtomicApi
 
 @Serializable
 data class TimerOwner(val slot: String, val incarnation: String, val generation: Long)
@@ -111,6 +113,11 @@ class DurableTimers internal constructor(
         }
     }
 
+    internal class ClaimPass(val after: TimerOwner? = null, val due: Long = 0)
+
+    @OptIn(ExperimentalAtomicApi::class)
+    private val claimPass = authority?.claimPass ?: AtomicReference<ClaimPass?>(null)
+
     /** Claim only timer rows; never attempt to acquire an owner lock from this transaction. */
     suspend fun claim(leaseMillis: Long): TimerClaim? = claimInternal(leaseMillis, null)
 
@@ -120,37 +127,75 @@ class DurableTimers internal constructor(
         return claimInternal(leaseMillis, slot)
     }
 
-    private suspend fun claimInternal(leaseMillis: Long, slot: String?): TimerClaim? = try {
+    @OptIn(ExperimentalAtomicApi::class)
+    private suspend fun claimInternal(leaseMillis: Long, slot: String?): TimerClaim? {
         check(!db.inTransaction())
         require(leaseMillis in 1..60_000)
-        val slotFilter = if (slot == null) "" else "AND slot=:slot"
-        val args = mapOf("scope" to scope, "lease" to leaseMillis) + if (slot == null) emptyMap() else mapOf("slot" to slot)
-        db.timerWrite(worker = true) {
-            if (!admitted()) return@timerWrite null
-            currentCoroutineContext().ensureActive()
-            fetchAll("""
-            WITH candidate AS (
-                SELECT scope,slot,incarnation,generation,due_ms,version+1 AS next_version,
-                    gen_random_uuid() AS fresh,
-                    clock_timestamp()+CAST(:lease AS bigint)*interval '1 millisecond' AS cutoff
-                FROM nd_timer WHERE scope=:scope
-                  $slotFilter
-                  AND due_ms<=floor(extract(epoch FROM clock_timestamp())*1000)
-                  AND (state='SCHEDULED' OR (state='LEASED' AND lease_until<=clock_timestamp()))
-                ORDER BY due_ms,slot,incarnation,generation LIMIT 1 FOR UPDATE SKIP LOCKED
-            ), installed AS (
-              UPDATE nd_timer t SET state='LEASED',token=c.fresh,version=c.next_version,lease_until=c.cutoff
-              FROM candidate c WHERE (t.scope,t.slot,t.incarnation,t.generation)=(c.scope,c.slot,c.incarnation,c.generation)
-              RETURNING 1
-            ) SELECT $claimColumns,EXISTS (SELECT FROM installed) AS written FROM candidate c
-            """.trimIndent(), args).singleOrNull()?.let {
-                // A suppressed UPDATE is not an empty queue. Roll back any trigger writes.
-                if (!it.boolean("written")) throw TimerTransactionPaused()
-                verifiedClaim(it)
+        val pass = if (slot == null) claimPass.load() else null
+        var attempted = false
+        var cursor: ClaimPass? = null
+        return try {
+            val result = db.timerWrite(worker = true) {
+                if (!admitted()) return@timerWrite null
+                currentCoroutineContext().ensureActive()
+                var filter = if (slot == null) "" else "AND slot=:slot"
+                var params: Map<String, Any> = mapOf("scope" to scope, "lease" to leaseMillis)
+                if (slot != null) params = params + ("slot" to slot)
+                if (pass != null) {
+                    // Lock before UPDATE so even a statement error leaves a key to advance past.
+                    // Wrap immediately: an empty suffix does not mean the queue is empty.
+                    val locked = selectDue(pass) ?: if (pass.after != null) selectDue(ClaimPass()) else null
+                    if (locked == null) return@timerWrite null
+                    val owner = readOwner(locked)
+                    cursor = ClaimPass(owner, locked.long("due_ms"))
+                    filter = "AND $where"
+                    params = params + identity(owner)
+                }
+                attempted = true
+                fetchAll("""
+                    WITH candidate AS (
+                        SELECT scope,slot,incarnation,generation,due_ms,version+1 AS next_version,
+                            gen_random_uuid() AS fresh,
+                            clock_timestamp()+CAST(:lease AS bigint)*interval '1 millisecond' AS cutoff
+                        ${dueSelection(filter)}
+                    ), installed AS (
+                        UPDATE nd_timer t SET state='LEASED',token=c.fresh,version=c.next_version,lease_until=c.cutoff
+                        FROM candidate c WHERE (t.scope,t.slot,t.incarnation,t.generation)=(c.scope,c.slot,c.incarnation,c.generation)
+                        RETURNING 1
+                    ) SELECT $claimColumns,EXISTS (SELECT FROM installed) AS written FROM candidate c
+                """.trimIndent(), params).singleOrNull()?.let {
+                    // A suppressed UPDATE is not an empty queue. Roll back any trigger writes.
+                    if (!it.boolean("written")) throw TimerTransactionPaused()
+                    verifiedClaim(it)
+                }
             }
+            if (pass != null) claimPass.compareAndSet(pass, null)
+            result
+        } catch (failure: Exception) {
+            currentCoroutineContext().ensureActive()
+            // A hint only: never replace a concurrent caller's newer pass or affect claimSlot.
+            if (slot == null && attempted) claimPass.compareAndSet(pass, cursor ?: ClaimPass())
+            if (failure is TimerClaimExpired) null else throw failure
         }
-    } catch (_: TimerClaimExpired) {
-        null
+    }
+
+    private fun dueSelection(filter: String) = """
+        FROM nd_timer WHERE scope=:scope $filter
+          AND due_ms<=floor(extract(epoch FROM clock_timestamp())*1000)
+          AND (state='SCHEDULED' OR (state='LEASED' AND lease_until<=clock_timestamp()))
+        ORDER BY due_ms,slot,nd_timer.incarnation,generation LIMIT 1 FOR UPDATE SKIP LOCKED
+    """
+
+    private suspend fun DbContext.selectDue(pass: ClaimPass): Row? {
+        val after = pass.after
+        val suffix = if (after == null) "" else """
+            AND (due_ms,slot,incarnation,generation) > (CAST(:due AS bigint),:slot,CAST(:incarnation AS uuid),CAST(:generation AS bigint))
+        """
+        val params = if (after == null) mapOf("scope" to scope) else identity(after) + ("due" to pass.due)
+        return fetchAll("""
+            SELECT slot,incarnation::text AS incarnation,generation,due_ms
+            ${dueSelection(suffix)}
+        """.trimIndent(), params).singleOrNull()
     }
 
     suspend fun renew(claim: TimerClaim, leaseMillis: Long): TimerClaim? {

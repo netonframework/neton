@@ -12,6 +12,51 @@ from pathlib import Path
 from durable_dc03 import ROOT, database, expect, hold_table, request, start
 
 
+def statement_admission(binary):
+    with ExitStack() as stack:
+        uri, sql = stack.enter_context(database("outbox"))
+        token = secrets.token_hex(32)
+        _, port = start(stack, binary, "outbox", uri, token)
+        sql("""
+            CREATE TABLE statement_effect(relation_name text);
+            CREATE FUNCTION record_statement() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                INSERT INTO statement_effect VALUES (TG_TABLE_NAME);
+                RETURN NULL;
+            END $$;
+            CREATE TRIGGER witness_key AFTER INSERT ON nd_submission
+                FOR EACH STATEMENT EXECUTE FUNCTION record_statement();
+            CREATE TRIGGER witness_event AFTER INSERT ON nd_outbox
+                FOR EACH STATEMENT EXECUTE FUNCTION record_statement();
+        """)
+        for slots in (False, True):
+            if slots:
+                sql((ROOT / "neton-durable/sql/postgresql/V079__outbox_submission_slots.sql").read_text())
+            now = int(sql("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint;"))
+            key = f"statement-{slots}"
+            expired = json.dumps(dict(key=key, payload="7", deadline=now-1, retentionDeadline=now+600))
+            response = request(port, "/outbox/caught-admission", expired, token)
+            # The owner may commit its own marker, never the zero-row INSERT triggers.
+            expect(sql("SELECT relation_name FROM statement_effect ORDER BY 1;"), "")
+            expect(response, (200, b"CAUGHT"))
+            expect(sql("SELECT count(*) FROM outbox_fixture_business WHERE submission_key=:'key';", key=key), "1")
+            expect(request(port, "/outbox/find", expired, token), (200, b"NOT_FOUND"))
+
+            fresh = json.dumps(dict(key=key, payload="7", deadline=now+600))
+            status, receipt = request(port, "/outbox/submit", fresh, token)
+            expect(status, 200)
+            expect(sql("SELECT relation_name FROM statement_effect ORDER BY 1;"), "nd_outbox\nnd_submission")
+            sql("DELETE FROM statement_effect;")
+            expect(request(port, "/outbox/submit", fresh, token), (200, receipt))
+            expect(request(port, "/outbox/caught-admission", fresh, token), (200, receipt))
+            conflict = json.dumps(dict(key=key, payload="8", deadline=now+600))
+            expect(request(port, "/outbox/caught-admission", conflict, token), (200, b"CAUGHT_CONFLICT"))
+            expect(sql("SELECT count(*) FROM outbox_fixture_business WHERE submission_key=:'key';",
+                       key=f"conflict-{key}"), "1")
+            expect(sql("SELECT count(*) FROM statement_effect;"), "0")
+        print("DC-54 EVENT PASS: caught refusal and replay leave no statement effects with either writer gate")
+
+
 def verify_persisted_event(binary):
     with ExitStack() as stack:
         uri, sql = stack.enter_context(database("outbox"))
@@ -464,7 +509,12 @@ def run(binary):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
-    binary = str(parser.parse_args().binary.resolve())
+    parser.add_argument("--statement-admission-only", action="store_true")
+    args = parser.parse_args()
+    binary = str(args.binary.resolve())
+    statement_admission(binary)
+    if args.statement_admission_only:
+        raise SystemExit(0)
     verify_persisted_event(binary)
     unfinished_child(binary)
     mixed_deadlines(binary)

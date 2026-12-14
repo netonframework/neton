@@ -65,6 +65,32 @@ class DbSessionProviderContractTest {
     }
 
     @Test
+    fun caughtJoinFailurePreventsCommitAndDoesNotPoisonTheNextTransaction() = runTest {
+        val runner = RecordingTransactionRunner(RecordingSession("transaction"))
+        val db = SqlxDbContext(CoroutineDbSessionProvider(RecordingSession("root"), runner))
+        for (original in listOf(IllegalStateException("abort"), CancellationException("cancelled"))) {
+            val failure = assertFailsWith<Throwable> {
+                db.transaction {
+                    assertSame(original, runCatching {
+                        db.transaction {
+                            execute("INSERT INTO users VALUES (1)")
+                            throw original
+                        }
+                    }.exceptionOrNull())
+                    runCatching { db.transaction { error("later failure") } }
+                    execute("INSERT INTO users VALUES (2)")
+                }
+            }
+            assertSame(original, failure)
+        }
+        assertEquals(0, runner.commits)
+        assertEquals(2, runner.rollbacks)
+        db.transaction { db.transaction { execute("INSERT INTO users VALUES (3)") } }
+        assertEquals(1, runner.commits)
+        assertEquals(3, runner.starts)
+    }
+
+    @Test
     fun exceptionRollsBackAndRestoresRootSession() = runTest {
         val root = RecordingSession("root")
         val runner = RecordingTransactionRunner(RecordingSession("transaction"))

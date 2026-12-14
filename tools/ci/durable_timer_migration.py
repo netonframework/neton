@@ -622,6 +622,17 @@ def run(binary):
         expect(origin("SELECT generation,state FROM nd_timer WHERE slot='receipt-key';"), "1|SCHEDULED")
         expect(destination("SELECT generation,state FROM nd_timer WHERE slot='receipt-key' ORDER BY generation;"),
                "1|CANCELLED\n2|CANCELLED")
+        destination("""
+            CREATE FUNCTION skip_fair_claim() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN RETURN NULL; END $$;
+            CREATE TRIGGER skip_fair_claim BEFORE UPDATE ON nd_timer FOR EACH ROW
+                WHEN (NEW.slot='fair-a' AND NEW.state='LEASED') EXECUTE FUNCTION skip_fair_claim();
+        """)
+        step("claim-fair")
+        expect(origin("SELECT count(*) FROM nd_timer WHERE slot LIKE 'fair-%';"), "0")
+        expect(destination("SELECT slot,outcome FROM fixture_timer_effect WHERE slot LIKE 'fair-%' ORDER BY slot;"),
+               "fair-a|FIRED\nfair-b|FIRED")
+        print("DC-18 timer authority PASS: fresh proofs, pinned slot isolated, both target effects once")
         verify_routed()
         before = command_evidence(destination)
 

@@ -376,6 +376,27 @@ internal suspend fun verifyTimerMigration(source: DbContext, target: DbContext) 
             // Deliberately discard the acknowledgement. A later process knows only the original key.
             routed.schedule(previous, Long.MAX_VALUE - 1)
         }
+        "claim-fair" -> {
+            val blocked = checkNotNull(routed.schedule(routed.recreate("fair-a"), 0))
+            val healthy = checkNotNull(routed.schedule(routed.recreate("fair-b"), 0))
+            var proofs = 0
+            val worker = TimerAuthority(target, plan) {
+                check(!target.inTransaction() && it == plan)
+                proofs++
+                from.retirementReceipt(it)
+            }
+            repeat(2) {
+                check(runCatching { worker.claim(30_000) }.exceptionOrNull() is TimerTransactionPaused)
+            }
+            check(runCatching { worker.claimSlot(blocked.slot, 30_000) }.exceptionOrNull() is TimerTransactionPaused)
+            val ticket = checkNotNull(worker.claim(30_000))
+            check(ticket.owner == healthy && proofs == 4)
+            check(worker.fire(ticket) { record(ticket) })
+            target.execute("DROP TRIGGER skip_fair_claim ON nd_timer")
+            val repaired = checkNotNull(worker.claim(30_000))
+            check(repaired.owner == blocked && worker.fire(repaired) { record(repaired) })
+            check(worker.claim(30_000) == null && proofs == 8)
+        }
         "verify" -> {
             val receipt = checkNotNull(getEnv("DC03_TIMER_RECEIPT"))
             check(to.activate(plan) { error("original activation is already committed") } == receipt)

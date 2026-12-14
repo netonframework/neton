@@ -108,7 +108,16 @@ internal class CoroutineDbSessionProvider(
     }
 
     override suspend fun <R> transaction(block: suspend () -> R): R {
-        if (ownedSession() != null) return block()
+        val joined = ownedSession()
+        if (joined != null) {
+            // JOIN has no savepoint: catching the inner failure cannot undo its writes.
+            try {
+                return block()
+            } catch (failure: Throwable) {
+                joined.markFailed(failure)
+                throw failure
+            }
+        }
         return transactions.run { transactionSession ->
             val scoped = ScopedDbSession(transactionSession)
             try {

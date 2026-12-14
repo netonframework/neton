@@ -253,7 +253,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
         terminal_wait=False, next_hop=False, prepare_successor=None, worker_fencing=False, enlisted_start=False,
         business_start=False, transition_integrity=False, retry_integrity=False, dynamic_commands=False,
         late_after_stop=False, late_reconciliation=False, recovery_race=None, cancellation_drift=None,
-        linked_business=False, legacy_cancel=False):
+        linked_business=False, legacy_cancel=False, claim_fairness=False):
     assert not linked_business or business_start
     assert cancellation_drift in (None, "deferred", "suppressed")
     assert not cancellation_drift or interruption == "CANCELLED"
@@ -442,7 +442,8 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                             delivery_traces.append((self.path, operation, dict(self.headers)))
                         key = (self.path, operation)
                         traffic[key] += 1
-                        identity = intent["ref"]["invocationId"] if capacity_expiry or compensation_query_reserve or sustained or nested_trace else operation
+                        by_invocation = capacity_expiry or compensation_query_reserve or sustained or nested_trace or claim_fairness
+                        identity = intent["ref"]["invocationId"] if by_invocation else operation
                         expect(wires.setdefault(identity, raw), raw)
                         if status == 200:
                             evidence[operation] = {"ref": intent["ref"], "result": json.loads(result)["result"]}
@@ -564,7 +565,10 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 attempt_logs.append(process_log_path(proc.pid))
             return proc, started_port
 
-        proc, port = boot()
+        # The fixture's reserved pool admits only one normal intent. Stage three
+        # independent one-step Sagas without capacity gating for the generic worker.
+        claim_config = dict(versions="2", capacity_pool="disabled") if claim_fairness else {}
+        proc, port = boot(**claim_config)
 
         def call(operation, body="", auth=token, **headers):
             return request(port, f"/serial/{operation}", body, auth, **headers)
@@ -577,6 +581,72 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                 UPDATE ns_serial_saga_intent i SET due_ms=0 FROM ns_serial_saga s
                 WHERE s.current_invocation=i.invocation_id;
             """)
+
+        if claim_fairness:
+            for key in ("first", "second", "healthy"):
+                expect(call("start", json.dumps(dict(key=key, version=2, input=key)))[0], 200)
+            tied = claim_fairness == "deferred"
+            coordinator("""
+                UPDATE ns_serial_saga_intent i SET due_ms=CASE
+                    WHEN :'tied'='yes' OR b.start_key='first' THEN 0 WHEN b.start_key='second' THEN 1 ELSE 2 END
+                FROM ns_saga_start b WHERE b.saga_id=i.saga_id;
+                CREATE TABLE claim_rank AS SELECT invocation_id,
+                    row_number() OVER (ORDER BY due_ms,invocation_id) AS position FROM ns_serial_saga_intent;
+                CREATE SEQUENCE first_failed;
+                CREATE SEQUENCE second_failed;
+                CREATE TABLE claim_order(first_seen boolean, second_seen boolean);
+                CREATE FUNCTION fail_serial_claim() RETURNS trigger LANGUAGE plpgsql AS $$
+                DECLARE rank_no bigint;
+                BEGIN
+                    SELECT position INTO STRICT rank_no FROM claim_rank WHERE invocation_id=OLD.invocation_id;
+                    IF rank_no=1 THEN
+                        PERFORM nextval('first_failed');
+                        RAISE EXCEPTION 'first persistent claim failure';
+                    ELSIF rank_no=2 THEN
+                        PERFORM nextval('second_failed');
+                        RAISE EXCEPTION 'second persistent claim failure';
+                    END IF;
+                    INSERT INTO claim_order SELECT a.is_called,b.is_called FROM first_failed a,second_failed b;
+                    RETURN NEW;
+                END $$;
+            """, tied="yes" if tied else "no")
+            trigger = ("CONSTRAINT TRIGGER fail_serial_claim AFTER UPDATE ON ns_serial_saga_intent "
+                       "DEFERRABLE INITIALLY DEFERRED" if tied else
+                       "TRIGGER fail_serial_claim BEFORE UPDATE OF attempt ON ns_serial_saga_intent")
+            coordinator(f"""
+                CREATE {trigger}
+                    FOR EACH ROW WHEN (NEW.attempt>OLD.attempt) EXECUTE FUNCTION fail_serial_claim();
+            """)
+            first, second, healthy = coordinator("""
+                SELECT invocation_id FROM ns_serial_saga_intent ORDER BY due_ms,invocation_id;
+            """).splitlines()
+            pending = """SELECT to_jsonb(s),to_jsonb(i) FROM ns_serial_saga s
+                         JOIN ns_serial_saga_intent i USING(saga_id)
+                         WHERE i.invocation_id<>:'healthy' ORDER BY invocation_id;"""
+            original = coordinator(pending, healthy=healthy)
+            completed = """SELECT i.invocation_id FROM ns_serial_saga s JOIN ns_serial_saga_intent i USING(saga_id)
+                           WHERE s.state='SUCCEEDED' AND i.attempt=1 AND i.succeeded AND i.lease_until_ms IS NULL;"""
+            effects = "SELECT invocation_id FROM serial_fixture_effect WHERE operation='capture-v2';"
+            worker, _ = boot(auto=True, **claim_config)
+            wait_for(lambda: coordinator("SELECT a.is_called,b.is_called FROM first_failed a,second_failed b;"),
+                     lambda seen: seen == "t|t", "continuous Saga worker reaches both failing claim UPDATEs")
+            wait_for(lambda: coordinator(completed), lambda rows: rows == healthy,
+                     "third Saga completes while both earlier claims still fail")
+            expect(coordinator("SELECT * FROM claim_order;"), "t|t")
+            expect(coordinator(pending, healthy=healthy), original)
+            expect(payment(effects), healthy)
+            expect(order, [("/serial/dispatch", "capture-v2")])
+
+            coordinator("DROP TRIGGER fail_serial_claim ON ns_serial_saga_intent;")
+            expected = sorted([first, second, healthy])
+            wait_for(lambda: sorted(coordinator(completed).splitlines()), lambda rows: rows == expected,
+                     "same Saga worker completes both repaired invocations")
+            expect(worker.poll(), None)
+            expect(sorted(payment(effects).splitlines()), expected)
+            expect(order, [("/serial/dispatch", "capture-v2")] * 3)
+            expect(sorted(wires), expected)
+            print(f"Serial Saga claim fairness PASS (deferred={tied}): two failures bypassed, three dispatched once")
+            return
 
         if nested_trace:
             old = json.dumps(dict(key="without-trace", version=1, input="order-7"))
@@ -4773,6 +4843,8 @@ if __name__ == "__main__":
     run(binary, automatic=True, migrate=True, business_start=True, linked_business=True)
     run(binary, automatic=True, migrate=True, business_start=True, linked_business=True, legacy_cancel=True)
     run(binary, claim_expiry=True)
+    run(binary, claim_fairness=True)
+    run(binary, claim_fairness="deferred")
     for fault in ("deferred", "suppressed"):
         run(binary, interruption="CANCELLED", cancellation_drift=fault)
     run(binary, worker_fencing=True)

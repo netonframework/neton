@@ -193,6 +193,82 @@ def timer_integrity(binary, exhaust=None, *, deferred=False):
         print(f"DC-18/DC-32/DC-37 timer {kind} PASS: original owner, lease, effect and audit recover once")
 
 
+def timer_claim_fairness(binary):
+    with ExitStack() as stack:
+        uri, sql = stack.enter_context(database("control"))
+        auth = secrets.token_hex(32)
+        _, port = start(stack, binary, "control", uri, auth)
+
+        def call(op, body=""):
+            return request(port, "/control/" + op, json.dumps(body) if isinstance(body, dict) else body, auth)
+
+        def value(op, body=""):
+            status, wire = call(op, body)
+            expect(status, 200)
+            return json.loads(wire)
+
+        slots = ("a-error", "b-skip", "c-drift", "d-healthy")
+        owners = {slot: value("schedule", value("recreate", slot)) for slot in reversed(slots)}
+        snapshot = "SELECT to_jsonb(t) FROM nd_timer t WHERE slot<>'d-healthy' ORDER BY slot;"
+        original = sql(snapshot)
+        expect(sql("SELECT count(*) FROM nd_timer WHERE due_ms=0 AND state='SCHEDULED' AND version=0;"), "4")
+        sql("""
+            CREATE SEQUENCE claim_error;
+            CREATE SEQUENCE claim_skip;
+            CREATE SEQUENCE claim_drift;
+            CREATE TABLE leaked_claim(slot text);
+            CREATE FUNCTION damage_timer_claim() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                INSERT INTO leaked_claim VALUES (NEW.slot);
+                IF NEW.slot='a-error' THEN
+                    PERFORM nextval('claim_error');
+                    RAISE EXCEPTION 'blocked timer' USING ERRCODE='55P03';
+                ELSIF NEW.slot='b-skip' THEN
+                    PERFORM nextval('claim_skip');
+                    RETURN NULL;
+                END IF;
+                UPDATE nd_timer SET version=version+1 WHERE token=NEW.token;
+                PERFORM nextval('claim_drift');
+                RETURN NULL;
+            END $$;
+            CREATE TRIGGER fail_claim BEFORE UPDATE ON nd_timer FOR EACH ROW
+                WHEN (NEW.slot IN ('a-error','b-skip') AND NEW.state='LEASED')
+                EXECUTE FUNCTION damage_timer_claim();
+            CREATE CONSTRAINT TRIGGER drift_claim AFTER UPDATE ON nd_timer
+                DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+                WHEN (NEW.slot='c-drift' AND OLD.state='SCHEDULED' AND NEW.state='LEASED')
+                EXECUTE FUNCTION damage_timer_claim();
+        """)
+        # The first statement raises before returning a key. Recovery must then
+        # visit each locked candidate once, including the one that raises.
+        for _ in range(4):
+            expect(call("claim"), (503, b"TIMER_PAUSED"))
+            expect(sql(snapshot), original)
+            expect(sql("SELECT count(*) FROM leaked_claim;"), "0")
+        expect(sql("SELECT a.last_value,b.is_called,c.is_called FROM claim_error a,claim_skip b,claim_drift c;"),
+               "2|t|t")
+
+        def fire(slot):
+            claim = value("claim")
+            expect(claim["owner"], owners[slot])
+            expect(claim["version"], 1)
+            expect(call("fire", claim), (200, b"FIRED"))
+            expect(call("fire", claim), (409, b"FENCED"))
+            expect(sql("SELECT token FROM fixture_timer_effect WHERE slot=:'slot';", slot=slot), claim["token"])
+
+        fire("d-healthy")
+        expect(sql(snapshot), original)
+        expect(sql("SELECT count(*) FROM fixture_timer_effect;"), "1")
+        sql("DROP TRIGGER fail_claim ON nd_timer; DROP TRIGGER drift_claim ON nd_timer;")
+        for slot in slots[:3]:
+            fire(slot)
+        expect(call("claim"), (409, b"FENCED"))
+        expect(sql("SELECT count(*) FROM nd_timer WHERE state='FIRED';"), "4")
+        expect(sql("SELECT count(*) FROM fixture_timer_effect;"), "4")
+        expect(sql("SELECT count(*) FROM leaked_claim;"), "0")
+        print("DC-18 timer PASS: failed claims roll back, healthy and repaired timers each fire once")
+
+
 def timer_waits(binary):
     with ExitStack() as stack:
         uri, sql = stack.enter_context(database("control"))
@@ -1048,6 +1124,46 @@ def prepared_timer(binary):
         print("DC-32 timer cycle PASS: interrupted successor rolls back; original claim commits exactly one effect")
 
 
+def timer_plain_join(binary):
+    with ExitStack() as stack:
+        uri, sql = stack.enter_context(database("control"))
+        auth = secrets.token_hex(32)
+        _, port = start(stack, binary, "control", uri, auth)
+        status, raw = request(port, "/control/recreate", "plain-join", auth)
+        expect(status, 200)
+        owner = json.loads(raw)
+        sql("""
+            CREATE TABLE fixture_plain_join(slot text PRIMARY KEY);
+            CREATE SEQUENCE fixture_plain_caught;
+            CREATE SEQUENCE fixture_plain_insert;
+            CREATE SEQUENCE fixture_plain_flush;
+            CREATE FUNCTION witness_plain_join() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN PERFORM nextval(TG_ARGV[0]::regclass); RETURN NULL; END $$;
+            CREATE TRIGGER plain_insert AFTER INSERT ON nd_timer
+                FOR EACH ROW EXECUTE FUNCTION witness_plain_join('fixture_plain_insert');
+            CREATE CONSTRAINT TRIGGER plain_flush AFTER INSERT ON nd_timer
+                DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION witness_plain_join('fixture_plain_flush');
+        """)
+        state = """
+            SELECT incarnation,generation,(SELECT count(*) FROM nd_timer),(SELECT count(*) FROM fixture_plain_join)
+            FROM nd_timer_owner WHERE scope='fixture' AND slot='plain-join';
+        """
+        witnesses = """
+            SELECT i.last_value,i.is_called,c.last_value,c.is_called,d.last_value,d.is_called
+            FROM fixture_plain_insert i,fixture_plain_caught c,fixture_plain_flush d;
+        """
+        reply = request(port, "/control/caught-plain-join", raw, auth)
+        expect((reply, sql(witnesses), sql(state)),
+               ((409, b"ROLLBACK_ONLY"), "1|t|1|t|1|f", f"{owner['incarnation']}|{owner['generation']}|0|0"))
+
+        status, scheduled = request(port, "/control/schedule", raw, auth)
+        expect(status, 200)
+        expect(json.loads(scheduled), dict(owner, generation=owner["generation"] + 1))
+        expect(sql(state), f"{owner['incarnation']}|{owner['generation'] + 1}|1|0")
+        expect(sql(witnesses), "2|t|1|t|1|t")
+        print("DC-54 timer PASS: caught plain JOIN aborts before deferred flush; original owner schedules once")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
@@ -1058,6 +1174,7 @@ if __name__ == "__main__":
     binary = args.binary.resolve(strict=True)
     if not args.prepared_timer_only:
         command_commit_fence(binary)
+        timer_claim_fairness(binary)
         timer_waits(binary)
         timer_integrity(binary)
         timer_integrity(binary, deferred=True)
@@ -1066,3 +1183,4 @@ if __name__ == "__main__":
         archive_owner(binary)
     if not args.timer_command_only:
         prepared_timer(binary)
+        timer_plain_join(binary)

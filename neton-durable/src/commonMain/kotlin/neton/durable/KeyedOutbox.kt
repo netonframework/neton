@@ -237,7 +237,7 @@ class DurableClient(
         }
         // A delayed redemption can run in an unrelated request or a worker with no HTTP context.
         val trace = if (reservedId == null) currentHttpTrace() else null
-        val row = db.fetchAll("""
+        suspend fun insert() = db.fetchAll("""
             WITH eligible AS (
                 SELECT 1 FROM (SELECT extract(epoch FROM clock_timestamp()) AS now) t
                 WHERE :accept > t.now AND :retain <= t.now + 2592000
@@ -280,13 +280,23 @@ class DurableClient(
             "trace" to (inheritedTrace?.traceId ?: trace?.traceId),
             "parent" to (inheritedTrace?.parentSpanId ?: trace?.spanId),
         )).singleOrNull()
+        // Even a zero-row INSERT fires statement triggers. Discard their effects before
+        // resolving a read-only refusal or replay, including a shared-gate conflict.
+        val row = if (ordinary) db.joinedMutation {
+            execute("SAVEPOINT nd_event_admission")
+            val candidate = insert()
+            if (candidate == null || shared && candidate.stringOrNull("id") == null)
+                execute("ROLLBACK TO SAVEPOINT nd_event_admission")
+            execute("RELEASE SAVEPOINT nd_event_admission")
+            candidate
+        } else insert()
         if (ordinary && (row == null || shared && row.stringOrNull("id") == null)) {
             // A concurrent insert can win after the initial lookup. READ COMMITTED
             // needs a new statement to see its receipt. Never replay a continuation effect.
             existing(submission, standalone)?.let { return it }
         }
-        // No candidate means a read-only refusal. A candidate without a key means an
-        // INSERT was attempted: a suppressing BEFORE trigger may already have written.
+        // Only a missing candidate is a clean refusal. A suppressed key with no
+        // concurrent winner must still mark the owner rollback-only.
         if (row == null) throw OutboxAdmissionRejected()
         return db.joinedMutation {
             if (!row.boolean("published")) throw OutboxAdmissionRejected()

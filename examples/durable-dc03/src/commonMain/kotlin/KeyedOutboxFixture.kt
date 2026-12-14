@@ -892,12 +892,16 @@ internal fun keyedOutboxFixture(args: Array<String>, port: Int, auth: String, db
                         }
                         "caught-admission" -> db.transaction(outbox) {
                             try {
-                                outbox.enqueue(input.submission())
+                                outbox.enqueue(input.submission()).operationId
                             } catch (_: OutboxAdmissionRejected) {
                                 execute("INSERT INTO outbox_fixture_business(submission_key) VALUES (:key)",
                                     mapOf("key" to input.key))
+                                "CAUGHT"
+                            } catch (_: SubmissionConflict) {
+                                execute("INSERT INTO outbox_fixture_business(submission_key) VALUES (:key)",
+                                    mapOf("key" to "conflict-${input.key}"))
+                                "CAUGHT_CONFLICT"
                             }
-                            "UNEXPECTED_COMMIT"
                         }
                         "caught-join" -> db.transaction(outbox) {
                             try {

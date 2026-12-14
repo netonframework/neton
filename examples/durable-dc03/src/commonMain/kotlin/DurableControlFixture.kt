@@ -306,6 +306,35 @@ internal fun durableControlFixture(args: Array<String>, port: Int, auth: String,
                     ctx.response.text("INVALID")
                 }
             }
+            post("/control/caught-plain-join") { ctx ->
+                if (ctx.request.headers["Authorization"] != auth) {
+                    ctx.response.status = HttpStatus.UNAUTHORIZED
+                    return@post ctx.response.text("unauthorized")
+                }
+                val owner = Json.decodeFromString<TimerOwner>(ctx.request.text())
+                var caught: IllegalStateException? = null
+                try {
+                    db.transaction(timers) { enlisted ->
+                        try {
+                            db.transaction<Unit> {
+                                enlisted.schedule(owner, 0)
+                                error("plain JOIN failed after schedule")
+                            }
+                        } catch (failure: IllegalStateException) {
+                            if (failure.message != "plain JOIN failed after schedule") throw failure
+                            caught = failure
+                        }
+                        check(execute("INSERT INTO fixture_plain_join(slot) VALUES (:slot)",
+                            mapOf("slot" to owner.slot)) == 1L)
+                        fetchAll("SELECT nextval('fixture_plain_caught')")
+                    }
+                    ctx.response.text("UNEXPECTED_COMMIT")
+                } catch (failure: IllegalStateException) {
+                    if (failure !== caught) throw failure
+                    ctx.response.status = HttpStatus.CONFLICT
+                    ctx.response.text("ROLLBACK_ONLY")
+                }
+            }
         }
     }
 }

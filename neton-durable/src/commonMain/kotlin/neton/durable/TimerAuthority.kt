@@ -34,6 +34,10 @@ class TimerAuthority(
 ) {
     init { require(targetDb.dialect is PostgresDialect) }
 
+    // Share only the scheduling hint. Every write still resolves a fresh retirement proof.
+    @OptIn(kotlin.concurrent.atomics.ExperimentalAtomicApi::class)
+    internal val claimPass = kotlin.concurrent.atomics.AtomicReference<DurableTimers.ClaimPass?>(null)
+
     /**
      * Read the exact incarnation and generation, including terminal history. After a lost schedule
      * acknowledgement, look up the original expected owner's next generation and compare [TimerStatus.dueMs].

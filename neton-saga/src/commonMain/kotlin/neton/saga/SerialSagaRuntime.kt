@@ -59,12 +59,13 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
     private val capacityEnabled = capacity != null
     private val writeDb = SerialSagaCapacityDb(db, capacity, businessTables.toList())
     private val effects = serialBusinessPredicate(writeDb.businessTables)
-    private val checkpointSql = """
+    private val checkpointProjection = """
         SELECT replace(s.saga_id::text,'-','') AS id,b.flow_name,b.flow_version,s.input_json,s.revision,
                s.state,s.current_invocation,s.stop_reason,s.attention_reason,s.trace_id,s.start_span_id,
                (true $effects) AS business_ready
-        FROM ns_serial_saga s JOIN ns_saga_start b ON b.saga_id=s.saga_id
     """.trimIndent()
+    private val checkpointFrom = "FROM ns_serial_saga s JOIN ns_saga_start b ON b.saga_id=s.saga_id"
+    private val checkpointSql = "$checkpointProjection $checkpointFrom"
     private val startWriter = SerialSagaWriterDb(writeDb, scope, writerEpoch)
     private val starts = SagaStarts(startWriter, scope)
     private val scopeArgs = scope.serialArgs
@@ -401,15 +402,15 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
     // A full worker pool is still IDLE to a manual tick. The lifecycle worker must
     // distinguish it from an empty queue, after the gate transaction has exited.
     private suspend fun poll(transport: SagaStepTransport,
-        onDiscardedReply: (SagaDiscardedReplyReason) -> Unit): SagaWorkerOutcome? {
+        onDiscardedReply: (SagaDiscardedReplyReason) -> Unit, scan: ClaimScan = ClaimScan()): SagaWorkerOutcome? {
         currentCoroutineContext().ensureActive()
         boundary()
         val work = try {
-            claimNext()
+            claimNext(scan)
         } catch (paused: SerialSagaPendingCapacityPaused) {
             // A blocked transition must not hide a first claim that releases a slot
             // or an already dispatched operation whose query can finish the Saga.
-            claimNext(recoverCapacity = true) ?: throw paused
+            claimNext(scan, recoverCapacity = true) ?: throw paused
         } ?: return SagaWorkerOutcome.IDLE
         if (work === Work.Paused) return null
         if (work is Work.Call) try {
@@ -488,8 +489,20 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
         }
     }
 
-    private suspend fun claimNext(recoverCapacity: Boolean = false): Work? = writeDb.transaction {
-        if (serialSagaWriterAuthorized(scope, writerEpoch, runtime = writeDb)) claim(recoverCapacity) else null
+    // Per lifecycle worker, never durable authority. Keep the selected key only on rollback,
+    // including a deferred failure at COMMIT. The pending-first fallback has its own order.
+    private class ClaimScan {
+        var normal: ClaimKey? = null
+        var recovery: ClaimKey? = null
+    }
+    private data class ClaimKey(val due: Long, val invocation: String, val dispatched: Boolean)
+
+    private suspend fun claimNext(scan: ClaimScan, recoverCapacity: Boolean = false): Work? {
+        val work = writeDb.transaction {
+            if (serialSagaWriterAuthorized(scope, writerEpoch, runtime = writeDb)) claim(scan, recoverCapacity) else null
+        }
+        if (recoverCapacity) scan.recovery = null else scan.normal = null
+        return work
     }
 
     private suspend fun transportState(call: Work.Call): Row? = db.transaction {
@@ -530,10 +543,11 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
         boundary()
         require(pollMillis in 10..5_000)
         var backoff = pollMillis
+        val scan = ClaimScan()
         while (true) {
             var storagePaused = false
             val outcome = try {
-                poll(transport, onDiscardedReply)
+                poll(transport, onDiscardedReply, scan)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
@@ -667,7 +681,7 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
             }), binding)
     }
 
-    private suspend fun DbContext.claim(recoverCapacity: Boolean): Work? {
+    private suspend fun DbContext.claim(scan: ClaimScan, recoverCapacity: Boolean): Work? {
         val capacity = serialCapacityGate()
         val lanes = capacity?.availableWorkerLanes()
         val recordedEvidence = "i.attempt>0 AND to_jsonb(i)->>'drain_result_json' IS NOT NULL"
@@ -685,7 +699,11 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
             AND i.deadline_ms > floor(extract(epoch FROM statement_timestamp())*1000)::bigint
             AND NOT ($recordedEvidence)
         """.trimIndent()
-        val pendingFirst = if (recoverCapacity) "(i.attempt=0) DESC," else ""
+        val pendingFirst = if (recoverCapacity) "(i.attempt<>0)," else ""
+        val after = if (recoverCapacity) scan.recovery else scan.normal
+        val prefix = if (recoverCapacity) ":dispatched," else ""
+        val resume = if (after == null) "" else
+            "AND (${pendingFirst}i.due_ms,i.invocation_id) > (${prefix}:afterDue,:afterId)"
         val args = if (lanes == null) scopeArgs else scopeArgs + mapOf(
             "resultLane" to (RecoveryQueueLane.RESULT in lanes), "normalLane" to (RecoveryQueueLane.NORMAL in lanes),
             "compensationLane" to (RecoveryQueueLane.COMPENSATION in lanes),
@@ -698,13 +716,22 @@ class SerialSagaRuntime(db: DbContext, private val scope: SagaStartScope, defini
               AND (i.lease_until_ms IS NULL OR i.lease_until_ms <= floor(extract(epoch FROM statement_timestamp())*1000)::bigint)
               $recoveryFilter
         """.trimIndent()
+        val selectionArgs = if (after == null) args else args +
+            mapOf("afterDue" to after.due, "afterId" to after.invocation) +
+            (if (recoverCapacity) mapOf("dispatched" to after.dispatched) else emptyMap())
         val saga = fetchAll("""
-            $checkpointSql
+            $checkpointProjection,i.due_ms AS claim_due,i.invocation_id AS claim_id,i.attempt<>0 AS dispatched
+            $checkpointFrom
             $due
               $eligibility
+              $resume
             ORDER BY $pendingFirst i.due_ms,i.invocation_id
             LIMIT 1 FOR UPDATE OF s SKIP LOCKED
-        """.trimIndent(), args).singleOrNull()?.checkpoint()
+        """.trimIndent(), selectionArgs).singleOrNull()?.let { row ->
+            val key = ClaimKey(row.long("claim_due"), row.string("claim_id"), row.boolean("dispatched"))
+            if (recoverCapacity) scan.recovery = key else scan.normal = key
+            row.checkpoint()
+        }
         if (saga == null) {
             // Expiry and staged evidence above need no worker. Only report actual
             // due transport work, not a protected lane, a leased row or an empty scope.
