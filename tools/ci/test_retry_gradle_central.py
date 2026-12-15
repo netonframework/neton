@@ -64,3 +64,29 @@ class GradleCentralRetryTest(unittest.TestCase):
                 self.assertEqual(len(list(case.glob("gradle-*.log"))), calls)
                 slept = case / "delays"
                 self.assertEqual(slept.read_text().splitlines() if slept.exists() else [], delays)
+
+    def test_durable_link_retry_never_replays_tests(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            wrapper = root / "gradlew"
+            wrapper.write_text("""#!/bin/sh
+echo "$*" >> calls
+test -f second && exit 0
+touch second
+echo '> Task :neton-core:compileKotlinLinuxX64 FAILED'
+echo 'Could not resolve all files for configuration'
+echo "Could not GET 'https://repo.maven.apache.org/maven2/example.pom'. Received status code 429 from server"
+exit 7
+""")
+            wrapper.chmod(0o700)
+            command = ["bash", "-c", 'sleep() { :; }; source "$1" link --durable-link-only "${@:2}"',
+                       "fixture", str(SCRIPT.resolve())]
+            env = dict(os.environ, NETON_CENTRAL_MAX_ATTEMPTS="2")
+            subprocess.run(command, cwd=root, env=env, check=True, capture_output=True, timeout=5)
+            denied = subprocess.run(command + [":neton-saga:linuxX64Test"], cwd=root, env=env, capture_output=True)
+            self.assertEqual(denied.returncode, 2)
+            calls = (root / "calls").read_text().splitlines()
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(calls[0], calls[1])
+            self.assertIn(":neton-durable:linkDebugTestLinuxX64", calls[0])
+            self.assertNotIn(":linuxX64Test", calls[0])

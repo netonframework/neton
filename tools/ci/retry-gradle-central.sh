@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Retry a Gradle invocation only when Maven Central throttles dependency resolution before tasks begin.
+# Normal invocations stop retrying once a Gradle task starts. The explicitly
+# selected Durable link invocation has no test tasks or external fixtures.
 set -euo pipefail
 if (( $# < 2 )); then
   echo "Usage: retry-gradle-central.sh LOG_PREFIX COMMAND [ARGS...]" >&2
@@ -13,6 +14,15 @@ if [[ ! "$max_attempts" =~ ^[1-6]$ ]]; then
   echo "NETON_CENTRAL_MAX_ATTEMPTS must be between 1 and 6" >&2
   exit 2
 fi
+link_only=false
+if [[ "$1" == --durable-link-only ]]; then
+  [[ "$#" == 1 ]] || { echo "No extra tasks allowed with --durable-link-only" >&2; exit 2; }
+  # Keep this opt-in closed to any other task, particularly test execution.
+  set -- ./gradlew --no-daemon --console=plain -I tools/ci/require-published-dependencies.init.gradle \
+    -Pnetonstream.local=false -Pneton.database.driver=postgres \
+    :examples:durable-dc03:linkDebugExecutableLinuxX64 :neton-saga:linkDebugTestLinuxX64 :neton-durable:linkDebugTestLinuxX64
+  link_only=true
+fi
 for ((attempt = 1; attempt <= max_attempts; attempt++)); do
   log="$prefix-$attempt.log"
   if "$@" 2>&1 | tee "$log"; then
@@ -21,11 +31,12 @@ for ((attempt = 1; attempt <= max_attempts; attempt++)); do
     status=$?
   fi
 
-  if (( attempt == max_attempts )) || grep -Eq '^[[:space:]]*> Task ' "$log" ||
+  if (( attempt == max_attempts )) ||
+     { [[ "$link_only" == false ]] && grep -Eq '^[[:space:]]*> Task ' "$log"; } ||
      ! grep -Eq 'Could not resolve (all )?(artifacts|dependencies|files|[^ ]+:[^ ]+:[^ ]+)|Could not download |Repository MavenRepo is disabled' "$log" ||
      ! grep -Eq "Could not (GET|HEAD) 'https://repo\.maven\.apache\.org/maven2/[^']+'\. Received status code 429 from server" "$log"; then
     exit "$status"
   fi
-  echo "Maven Central throttled dependency resolution before any task. Retrying after $((attempt * 30))s." >&2
+  echo "Maven Central throttled dependency resolution. Retrying after $((attempt * 30))s." >&2
   sleep "$((attempt * 30))"
 done

@@ -196,12 +196,9 @@ jobs:
             target: macosArm64
           - os: ubuntu-24.04
             target: linuxX64
-          - os: ubuntu-24.04
-            target: linuxArm64
-            extra: --defer-native-execution
           - os: windows-2022
             target: mingwX64
-    steps:
+    steps: &ksp-incremental-steps
       - uses: actions/checkout@v7.0.1
       - uses: actions/setup-java@v6.3.0
         with:
@@ -231,11 +228,21 @@ jobs:
           path: ${{ runner.temp }}/ksp-incremental-evidence/
           if-no-files-found: error
 
+  ksp-arm64-build:
+    name: KSP incremental (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: linuxArm64
+            extra: --defer-native-execution
+    steps: *ksp-incremental-steps
+
   ksp-arm64-runtime:
     name: KSP incremental native ARM64 execution
-    needs: ksp-incremental
-    # Run the ARM64 evidence check even if another matrix host failed.
-    if: ${{ !cancelled() }}
+    needs: ksp-arm64-build
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 10
     steps:
@@ -399,7 +406,7 @@ jobs:
   release-gates:
     name: Neton release gates
     if: always()
-    needs: [reference-release, framework-checks, native-core-checks, postgres-contracts, durable-http-contracts, durable-contract-shards, redis-contracts, ksp-incremental, ksp-arm64-runtime, api-abi, candidate-artifacts, public-app, dependency-baseline, transport-stability, transport-arm64-runtime]
+    needs: [reference-release, framework-checks, native-core-checks, postgres-contracts, durable-http-contracts, durable-contract-shards, redis-contracts, ksp-incremental, ksp-arm64-build, ksp-arm64-runtime, api-abi, candidate-artifacts, public-app, dependency-baseline, transport-stability, transport-arm64-runtime]
     runs-on: ubuntu-24.04
     steps:
       - name: Require every gate on this candidate
@@ -517,19 +524,22 @@ jobs:
           export GOBIN="$RUNNER_TEMP/durable-object-tools"
           go install github.com/minio/minio@v0.0.0-20251015172955-9e49d5e7a648
           printf '%s\n' "$GOBIN" >> "$GITHUB_PATH"
-      - name: Durable HTTP crash and receipt contracts
+      - name: Link published-stack Durable executables
         shell: bash
         env:
           NETON_CENTRAL_MAX_ATTEMPTS: '6'
+        run: |
+          bash tools/ci/retry-gradle-central.sh "$RUNNER_TEMP/durable-gradle" --durable-link-only
+      - name: Durable HTTP crash and receipt contracts
+        shell: bash
+        env:
           PGUSER: neton_gate
           PGPASSWORD: disposable_gate_only
           PGPORT: "16439"
         run: |
           command -v psql || sudo apt-get install -y postgresql-client-16
-          bash tools/ci/retry-gradle-central.sh "$RUNNER_TEMP/durable-gradle" \
-            ./gradlew --no-daemon --console=plain -I tools/ci/require-published-dependencies.init.gradle \
-            -Pnetonstream.local=false -Pneton.database.driver=postgres \
-            :examples:durable-dc03:linkDebugExecutableLinuxX64 :neton-saga:linuxX64Test :neton-durable:linkDebugTestLinuxX64
+          ./gradlew --offline --no-daemon --console=plain -I tools/ci/require-published-dependencies.init.gradle \
+            -Pnetonstream.local=false -Pneton.database.driver=postgres :neton-saga:linuxX64Test
           python3 tools/ci/durable_dc03.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
           python3 tools/ci/durable_receipt_boundary.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
           python3 -B tools/ci/durable_invocation_alias.py examples/durable-dc03/build/bin/linuxX64/debugExecutable/durable-dc03.kexe
