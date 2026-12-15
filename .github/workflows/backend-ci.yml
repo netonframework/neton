@@ -873,3 +873,92 @@ jobs:
               }
             exit $exitCode
           }
+
+  protocol-native:
+    name: Locked protocols (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, target: linuxX64, gradle: ./gradlew }
+          - { os: windows-2022, target: mingwX64, gradle: ./gradlew.bat }
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-java@v6.3.0
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+      - shell: bash
+        run: |
+          bash tools/ci/checkout-protocols.sh
+          ${{ matrix.gradle }} --no-daemon --continue --warning-mode=fail -Pnetonstream.local=true \
+            :neton-core:${{ matrix.target }}Test :neton-net:${{ matrix.target }}Test \
+            :neton-http:${{ matrix.target }}Test :neton-websocket:${{ matrix.target }}Test
+      - uses: actions/upload-artifact@v7.0.2
+        if: always()
+        with:
+          name: protocol-tests-${{ matrix.target }}-${{ github.sha }}
+          path: 'neton-*/build/test-results/${{ matrix.target }}Test/*.xml'
+          if-no-files-found: error
+
+  durable-release-cost:
+    runs-on: ubuntu-24.04
+    needs: durable-http-contracts
+    timeout-minutes: 60
+    services: *durable-postgres
+    env:
+      PGUSER: neton_gate
+      PGPASSWORD: disposable_gate_only
+      PGPORT: '16439'
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-java@v6.3.0
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: ${{ needs.durable-http-contracts.outputs.archive }}
+          path: ${{ runner.temp }}
+      - name: Verify pinned MinIO and build Linux Release
+        shell: bash
+        env:
+          ARCHIVE: ${{ needs.durable-http-contracts.outputs.archive }}
+          CHECKSUM: ${{ needs.durable-http-contracts.outputs.checksum }}
+        run: |
+          printf '%s  %s\n' "$CHECKSUM" "$RUNNER_TEMP/$ARCHIVE.tar" | sha256sum -c -
+          tar -xf "$RUNNER_TEMP/$ARCHIVE.tar" durable-object-tools/minio
+          echo "$PWD/durable-object-tools" >> "$GITHUB_PATH"
+          if [[ ! -x /usr/lib/postgresql/16/bin/initdb ]]; then
+            sudo apt-get update
+            sudo apt-get install -y postgresql-16
+          fi
+          bash tools/ci/checkout-protocols.sh
+          ./gradlew --no-daemon -Pnetonstream.local=true -Pneton.database.driver=postgres \
+            :examples:durable-dc03:linkReleaseExecutableLinuxX64
+      - name: DC-45 paired PostgreSQL, MinIO readers and wire turns
+        shell: bash
+        run: |
+          export PATH="/usr/lib/postgresql/16/bin:$PATH"
+          binary=examples/durable-dc03/build/bin/linuxX64/releaseExecutable/durable-dc03.kexe
+          python3 -Bu tools/ci/durable_cost.py "$binary" --paired-postgres | tee paired.log
+          python3 -Bu tools/ci/durable_cost.py "$binary" | tee minio-cost.log
+      - name: DC-11 isolated sender SQL clock jumps
+        shell: bash
+        run: |
+          python3 -Bu tools/ci/durable_outbox_dispatch.py \
+            examples/durable-dc03/build/bin/linuxX64/releaseExecutable/durable-dc03.kexe \
+            --clock-jumps-only | tee clock-jumps.log
+      - uses: actions/upload-artifact@v7.0.2
+        if: always()
+        with:
+          name: durable-release-cost-${{ github.sha }}
+          path: |
+            paired.log
+            minio-cost.log
+            clock-jumps.log
+          if-no-files-found: warn

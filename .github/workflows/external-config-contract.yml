@@ -63,6 +63,8 @@ jobs:
           bash tools/ci/retry-gradle-central.sh "$RUNNER_TEMP/external-config-gradle" \
             ./gradlew --no-daemon -I tools/ci/require-published-dependencies.init.gradle \
             -Pnetonstream.local=false :examples:external-config-contract:linkDebugExecutableLinuxX64
+      - name: Verify registry denial, TTL expiry and recovery
+        run: python3 -Bu tools/ci/consul_contract.py
       - name: Run CFG-01 through CFG-05
         run: |
           python3 -B -u tools/ci/external_config_contract.py \
