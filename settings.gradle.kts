@@ -14,6 +14,7 @@ include(":neton-logging")    // 地基模块：Logger API（neton.logging）+ �
 include(":neton-net")        // Optional typed message endpoints
 include(":neton-core")       // 主框架模块
 include(":neton-http")       // HTTP 集成与内置 DefaultHttpAdapter
+include(":neton-doc")       // Optional contract export and development UI
 include(":neton-websocket")  // 可选 WebSocket 模块（beta 发布），默认 provider 为内置 netonstream websocket
 // Geario4k, Hyper4k and Ktor adapters live in independent repositories.
 // Optional AI integration is independently versioned in netonframework/neton-ai.

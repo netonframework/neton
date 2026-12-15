@@ -345,8 +345,8 @@ ${
             val typeStr = p.type.resolve().toString()
             when {
                 typeName == "neton.core.component.NetonContext" || typeStr.contains("NetonContext") -> ctxParam
-                typeName == "neton.logging.Logger" || typeStr.contains("neton.logging.Logger") -> "ctx.get(neton.logging.LoggerFactory::class).get(\"$controllerName\")"
-                else -> "ctx.get($typeName::class)"
+                typeName == "neton.logging.Logger" || typeStr.contains("neton.logging.Logger") -> "$ctxParam.get(neton.logging.LoggerFactory::class).get(\"$controllerName\")"
+                else -> "$ctxParam.get($typeName::class)"
             }
         }
         return "$controllerName(${args.joinToString(", ")})"
@@ -635,7 +635,7 @@ ${
             RouteDefinition(
                 pattern = ${kotlinString(fullPath)},
                 method = HttpMethod.$httpMethod,
-                handler = object : RouteHandler${if (wire != null) ", neton.core.http.ControllerWireMetadata" else ""} {
+                handler = object : RouteHandler${if (wire != null) ", neton.core.http.ControllerWireV2" else ""} {
                     ${if (wire != null && responseCodec != null) "private val netonResponseSerializer get() = $responseCodec" else ""}
                     ${wire.orEmpty()}
                     override suspend fun invoke(context: HttpContext, args: HandlerArgs): Any? {
@@ -748,6 +748,7 @@ ${
         function: KSFunctionDeclaration, path: String, method: String, result: KSType?, responseCodec: String?,
         dynamic: Boolean,
     ): String {
+        val docs = ControllerDocs(function, options["neton.doc.includeKDoc"] == "true")
         val placeholders = KeySourceResolver.placeholdersOf(path).toSet()
         val parameters = mutableListOf<String>()
         var input: KSType? = null
@@ -761,6 +762,8 @@ ${
             }
             val binding = parameterBinding(param, name, placeholders, method)
             if (binding.source == BindingSource.BODY) input = type else {
+                docs.parameter(param, type, if (param.hasDefault && !type.isMarkedNullable && type.arguments.isEmpty())
+                    literalDefault(param, name, warn = false) else null)
                 parameters += "neton.core.http.ControllerWireParameter(${kotlinString(binding.source.name)}, " +
                     "${kotlinString(binding.name)}, ${kotlinString(name)}, ${type.isMarkedNullable}, ${param.hasDefault})"
             }
@@ -775,6 +778,7 @@ ${
         val inputDescriptor = if (input != null && unsupported == null) "netonRequestSerializer.descriptor" else "null"
         val outputDescriptor = if (responseCodec != null && unsupported == null) "netonResponseSerializer.descriptor" else "null"
         return """$requestSerializer
+                    ${docs.generate(input, result)}
                     override fun wireMetadata() = neton.core.http.ControllerWire(
                         listOf(${parameters.joinToString()}), $inputDescriptor, ${validator?.reference?.let(::kotlinString) ?: "null"},
                         $bounds, $outputDescriptor, ${unsupported?.let(::kotlinString) ?: "null"},
@@ -920,9 +924,12 @@ ${
         val declaration = type.declaration as? KSClassDeclaration ?: return false
         val name = declaration.qualifiedName?.asString() ?: return false
         if (name in setOf("kotlin.String", "kotlin.Boolean", "kotlin.Int", "kotlin.Long")) return true
-        if (name in path || path.size >= 24 || type.arguments.isNotEmpty()) return false
+        if (name in path || path.size >= 24) return false
+        if (name == "kotlin.collections.List") return type.arguments.singleOrNull()?.type?.resolve()
+            ?.let { canDescribeJsonCodec(it, path + name) } == true
+        if (type.arguments.isNotEmpty()) return false
         val source = declaration.containingFile ?: return false
-        if (Modifier.DATA !in declaration.modifiers || source.annotations.any {
+        if ((Modifier.DATA !in declaration.modifiers && declaration.classKind != ClassKind.ENUM_CLASS) || source.annotations.any {
                 it.qualifiedName() in setOf("kotlinx.serialization.UseSerializers", "kotlinx.serialization.UseContextualSerialization")
             }) return false
         val serializable = declaration.annotations.singleOrNull {
@@ -932,11 +939,12 @@ ${
                 it.name?.asString() == "with" &&
                     (it.value as? KSType)?.declaration?.qualifiedName?.asString() != "kotlinx.serialization.KSerializer"
             }) return false
+        if (declaration.classKind == ClassKind.ENUM_CLASS) return true
         val constructor = declaration.primaryConstructor ?: return false
         val properties = declaration.getAllProperties().toList()
         if (properties.map { it.simpleName.asString() }.toSet() !=
             constructor.parameters.mapNotNull { it.name?.asString() }.toSet()) return false
-        val allowed = setOf("kotlinx.serialization.SerialName", "kotlinx.serialization.Transient") +
+        val allowed = setOf("neton.doc.annotations.ApiField", "kotlinx.serialization.SerialName", "kotlinx.serialization.Transient") +
             neton.ksp.validation.VALIDATION_ANNOTATIONS
         // A constrained property with an alias needs an explicit property-to-wire mapping.
         val aliased = (constructor.parameters + properties).any { node ->
@@ -1047,7 +1055,7 @@ ${
      * 读取参数在源码里声明的字面量默认值（数字、布尔、不含模板的字符串），按参数类型返回 Kotlin 字面量。
      * 读不到或不是字面量时返回 null，并给出构建警告。
      */
-    private fun literalDefault(param: com.google.devtools.ksp.symbol.KSValueParameter, paramType: String): String? {
+    private fun literalDefault(param: com.google.devtools.ksp.symbol.KSValueParameter, paramType: String, warn: Boolean = true): String? {
         val name = param.name?.asString() ?: return null
         val location = param.location as? com.google.devtools.ksp.symbol.FileLocation
         val source = location?.let { runCatching { java.io.File(it.filePath).readLines() }.getOrNull() }
@@ -1066,7 +1074,7 @@ ${
             paramType == "kotlin.Float" -> expr.trimEnd('f', 'F').takeIf { Regex("-?\\d+(\\.\\d+)?").matches(it) }?.let { "${it}f" }
             else -> null
         }
-        if (literal == null) {
+        if (literal == null && warn) {
             logger.warn(
                 "@Query 参数 `$name` 的默认值不是字面量，省略时将使用类型零值。请改为可空参数并在代码里给默认值。",
                 param,

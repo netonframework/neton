@@ -74,7 +74,7 @@ jobs:
             ./gradlew --no-daemon --warning-mode=fail \
             -Pnetonstream.local=false -Pbaseline.target=${{ matrix.target }} \
             -I tools/ci/release-baseline.init.gradle verifyReleaseDependencyBaseline \
-            :neton-http:${{ matrix.target }}Test :neton-websocket:${{ matrix.target }}Test
+            :neton-doc:${{ matrix.target }}Test :neton-http:${{ matrix.target }}Test :neton-websocket:${{ matrix.target }}Test
       - name: Provide ARM64 C bridge cross-compiler
         if: matrix.target == 'linuxArm64'
         run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu

@@ -30,6 +30,11 @@ fun assembleOpenApi(
     modules: List<ModuleInitializer>,
     profile: OpenApiProfile,
 ): JsonObject {
+    return assembleOpenApiRoutes(title, version, contractRoutes(modules), profile)
+}
+
+@InternalNetonApi
+fun contractRoutes(modules: List<ModuleInitializer>): List<RouteDefinition> {
     val seen = mutableSetOf<String>()
     val registry = ContractRouteRegistry()
     // The selected module ordering comes from the same generated registry as startup.
@@ -39,9 +44,34 @@ fun assembleOpenApi(
             ?: error("NETON_OPENAPI_MODULE_METADATA: ${module.moduleId}")
         contributor.registerContractRoutes(registry)
     }
-    val mounted = mountRoutes(registry.getRoutes(), profile.groups.names, profile.mounts.groupToMount)
+    return registry.getRoutes()
+}
+
+@InternalNetonApi
+fun assembleOpenApiRoutes(
+    title: String, version: String, routes: List<RouteDefinition>, profile: OpenApiProfile,
+    reserved: Set<String> = emptySet(),
+    coverage: (RouteEndpoint, String?) -> Unit = { _, _ -> },
+): JsonObject {
+    val mounted = mountRoutes(routes, profile.groups.names, profile.mounts.groupToMount)
     requireUnambiguousMountedRoutes(mounted)
-    val exposed = mounted.filterNot { it.endpoint in profile.exclusions }
+    val exclusions = profile.exclusions.toMutableMap()
+    for (route in mounted) {
+        val handler = route.route.handler as? neton.core.http.ControllerWireV2
+        handler?.documentation()?.hidden?.let { exclusions[route.endpoint] = it }
+    }
+    for (route in mounted) {
+        val parts = route.segments
+        for (path in reserved) {
+            val actual = path.removePrefix("/").split('/')
+            val overlaps = parts.zip(actual).all { (a, b) -> a == b || a.startsWith("{") }
+            require(!overlaps || (parts.size != actual.size && route.tailParameter == null)) {
+                "NETON_DOC_PATH_CONFLICT: $path"
+            }
+        }
+        coverage(route.endpoint, exclusions[route.endpoint])
+    }
+    val exposed = mounted.filterNot { it.endpoint in exclusions }
     require(exposed.map { it.endpoint }.containsAll(profile.securityBindings.keys)) {
         "NETON_OPENAPI_SECURITY: mapping for a missing or excluded endpoint"
     }
@@ -53,7 +83,7 @@ fun assembleOpenApi(
         controllerOpenApiOperation(route, operationId(route.endpoint), binding)
     }
     return renderOpenApiDocument(title, version, mounted, profile.groupSecurity.configs,
-        operations, profile.exclusions, profile.securitySchemes)
+        operations, exclusions, profile.securitySchemes)
 }
 
 private class ContractRouteRegistry : RequestEngine {

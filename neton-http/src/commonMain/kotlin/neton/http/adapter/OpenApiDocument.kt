@@ -21,6 +21,7 @@ internal data class OpenApiOperation(
     val requestBody: JsonObject? = null,
     // null means no verified mapping; an empty list means no scheme is configured.
     val securityAlternatives: List<Map<String, List<String>>>? = null,
+    val docs: neton.core.http.ControllerDocumentation? = null,
 )
 
 internal enum class OpenApiParameterLocation { PATH, QUERY, HEADER, COOKIE }
@@ -80,6 +81,12 @@ internal fun renderOpenApiDocument(
     val document = buildJsonObject {
         put("openapi", "3.2.1")
         put("info", buildJsonObject { put("title", title); put("version", version) })
+        val tags = operations.mapNotNull { it.docs }.filter { it.tags.isNotEmpty() && it.tagDescription.isNotBlank() }
+            .groupBy { it.tags.first() }
+        if (tags.isNotEmpty()) put("tags", JsonArray(tags.ordered().map { (name, items) ->
+            val text = items.map { it.tagDescription }.distinct().singleOrNull() ?: error("NETON_DOC_TAG_CONFLICT: $name")
+            buildJsonObject { put("name", name); put("description", text) }
+        }))
         put("paths", JsonObject(paths))
         put("components", buildJsonObject {
             if (schemas.isNotEmpty()) put("schemas", JsonObject(schemas.ordered()))
@@ -121,11 +128,22 @@ private fun OpenApiOperation.toJson(
     }
     return buildJsonObject {
         put("operationId", operationId)
-        if (parameters.isNotEmpty()) put("parameters", JsonArray(parameters.map { parameter ->
+        docs?.let {
+            if (it.summary.isNotBlank()) put("summary", it.summary)
+            if (it.description.isNotBlank()) put("description", it.description)
+            if (it.deprecated) put("deprecated", true)
+            if (it.tags.isNotEmpty()) put("tags", JsonArray(it.tags.map(::JsonPrimitive)))
+        }
+        if (parameters.isNotEmpty()) put("parameters", JsonArray(parameters.mapIndexed { index, parameter ->
             buildJsonObject {
                 put("name", parameter.name)
                 put("in", parameter.location.name.lowercase())
                 put("required", parameter.required)
+                docs?.parameters?.get(index)?.field?.description?.takeIf(String::isNotBlank)?.let { put("description", it) }
+                if (parameter.location == OpenApiParameterLocation.QUERY) {
+                    put("style", "form")
+                    put("explode", true)
+                }
                 put("schema", parameter.schema)
             }
         }))

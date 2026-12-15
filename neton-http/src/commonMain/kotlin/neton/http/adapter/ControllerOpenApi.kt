@@ -13,6 +13,10 @@ import kotlinx.serialization.json.put
 import neton.core.http.ControllerWireBound
 import neton.core.http.ControllerWireMetadata
 import neton.core.http.HttpMethod
+import neton.core.http.ControllerWireV2
+import neton.core.http.WireFieldInfo
+import kotlinx.serialization.descriptors.SerialKind
+import kotlinx.serialization.json.JsonNull
 
 internal fun controllerOpenApiOperation(
     mounted: MountedRoute, operationId: String, security: List<Map<String, List<String>>>? = null,
@@ -23,45 +27,106 @@ internal fun controllerOpenApiOperation(
     check(wire.requestValidator == null || wire.requestBounds != null) {
         "NETON_OPENAPI_VALIDATOR: no verified mapping for ${wire.requestValidator}"
     }
-    val parameters = wire.parameters.map { parameter ->
-        // HandlerArgs.first and its converters do not have the same semantics as
-        // OpenAPI's generic query/number conversion. Do not infer those bindings.
+    val docs = (mounted.route.handler as? ControllerWireV2)?.documentation()
+    val fields = docs?.fields.orEmpty()
+    val boundPaths = wire.parameters.filter { it.source == "PATH" }.map { it.name }
+    require(wire.parameters.none { it.source == "QUERY" && it.name in boundPaths }) {
+        "NETON_OPENAPI_BINDING: query shadowed by path for $operationId"
+    }
+    val parameters = wire.parameters.mapIndexed { index, parameter ->
+        val info = docs?.parameters?.get(index)
         val location = when (parameter.source) {
             "PATH" -> OpenApiParameterLocation.PATH
             "HEADER" -> OpenApiParameterLocation.HEADER
             "COOKIE" -> OpenApiParameterLocation.COOKIE
+            "QUERY" -> {
+                check(info != null) { "NETON_OPENAPI_BINDING: unverified QUERY binding for $operationId" }
+                OpenApiParameterLocation.QUERY
+            }
             else -> error("NETON_OPENAPI_BINDING: unverified ${parameter.source} binding for $operationId")
         }
-        check(parameter.type == "kotlin.String" && !parameter.hasDefault) {
-            "NETON_OPENAPI_BINDING: unverified type or default for $operationId.${parameter.name}"
+        val query = location == OpenApiParameterLocation.QUERY
+        if (!query && (info == null || location != OpenApiParameterLocation.PATH)) {
+            check(parameter.type == "kotlin.String" && !parameter.hasDefault) {
+                "NETON_OPENAPI_BINDING: unverified type or default for $operationId.${parameter.name}"
+            }
+        }
+        check(!parameter.hasDefault || (query && info?.defaultValue != null)) {
+            "NETON_OPENAPI_DEFAULT: $operationId.${parameter.name}"
         }
         val required = when (location) {
             OpenApiParameterLocation.PATH -> true
-            OpenApiParameterLocation.COOKIE -> !parameter.nullable
-            else -> false // Non-null String headers bind a missing header to the empty string.
+            OpenApiParameterLocation.HEADER -> false
+            else -> !parameter.nullable && !parameter.hasDefault
         }
-        OpenApiParameter(location, parameter.name, required, buildJsonObject { put("type", "string") })
+        val schema = buildJsonObject {
+            if (query && parameter.type == "kotlin.collections.List") {
+                require(info?.field?.example.isNullOrEmpty()) { "NETON_DOC_EXAMPLE: list parameter" }
+                put("type", "array")
+                put("items", scalarSchema(checkNotNull(info?.elementType)))
+            } else {
+                val scalar = scalarSchema(parameter.type)
+                scalar.forEach { (key, value) -> put(key, value) }
+                info?.defaultValue?.let { put("default", scalarValue(it, scalar)) }
+                info?.field?.example?.takeIf(String::isNotEmpty)?.let { put("example", scalarValue(it, scalar)) }
+            }
+        }
+        OpenApiParameter(location, parameter.name, required, schema)
     }
     val request = wire.request?.let {
-        val schema = controllerJsonSchema(it, output = false, bounds = wire.requestBounds.orEmpty())
+        val schema = controllerJsonSchema(it, output = false, bounds = wire.requestBounds.orEmpty(), fields = fields)
         buildJsonObject {
             put("required", true)
             put("content", buildJsonObject { put("application/json", buildJsonObject { put("schema", schema) }) })
         }
     }
     val content = if (mounted.endpoint.method == HttpMethod.HEAD) emptyMap() else {
-        val schema = wire.response?.let { controllerJsonSchema(it, output = true) }
+        val schema = wire.response?.let { controllerJsonSchema(it, output = true, fields = fields) }
             ?: buildJsonObject { put("type", "null") }
         mapOf("application/json" to openApiSuccessEnvelope(schema))
     }
-    return OpenApiOperation(mounted.endpoint, operationId, parameters, mapOf(200 to OpenApiResponse("OK", content)),
-        request, security)
+    val overrides = docs?.responses.orEmpty()
+    val canReject = wire.requestBounds?.isNotEmpty() == true || wire.parameters.any {
+        (it.source == "QUERY" || (it.source == "PATH" && it.type != "kotlin.String")) && !it.nullable && !it.hasDefault
+    }
+    check(overrides.distinctBy { it.status }.size == overrides.size && overrides.all {
+        it.description.isNotBlank() && (it.status == 200 ||
+            (it.status == 400 && canReject && it.bodyType == null && mounted.endpoint.method != HttpMethod.HEAD))
+    }) {
+        "NETON_DOC_UNVERIFIED_RESPONSE: $operationId"
+    }
+    val responses = mutableMapOf(200 to OpenApiResponse(overrides.find { it.status == 200 }?.description ?: "OK", content))
+    overrides.find { it.status == 400 }?.let {
+        responses[400] = OpenApiResponse(it.description, mapOf("application/json" to validationEnvelope()))
+    }
+    return OpenApiOperation(mounted.endpoint, docs?.id?.takeIf(String::isNotBlank) ?: operationId, parameters,
+        responses, request, security, docs)
+}
+
+private fun scalarSchema(type: String) = buildJsonObject {
+    when (type) {
+        "kotlin.String" -> put("type", "string")
+        "kotlin.Boolean" -> put("type", "boolean")
+        "kotlin.Int", "kotlin.Long" -> {
+            put("type", "integer")
+            put("format", if (type == "kotlin.Int") "int32" else "int64")
+        }
+        else -> error("NETON_OPENAPI_BINDING: $type")
+    }
+}
+
+private fun scalarValue(text: String, schema: JsonObject): JsonPrimitive = when (schema["type"]) {
+    JsonPrimitive("integer") -> if (schema["format"] == JsonPrimitive("int32")) JsonPrimitive(text.toInt()) else JsonPrimitive(text.toLong())
+    JsonPrimitive("boolean") -> JsonPrimitive(text.toBooleanStrict())
+    JsonPrimitive("string") -> JsonPrimitive(text)
+    else -> error("NETON_DOC_EXAMPLE: expected a non-null scalar")
 }
 
 /** The descriptor is only accepted after KSP has established a standard generated codec. */
 private fun controllerJsonSchema(
     descriptor: SerialDescriptor, output: Boolean, bounds: List<ControllerWireBound> = emptyList(),
-    depth: Int = 0,
+    depth: Int = 0, fields: Map<String, WireFieldInfo> = emptyMap(),
+    path: String = if (output) "response" else "request",
 ): JsonObject = buildJsonObject {
     check(depth <= 24) { "NETON_OPENAPI_SCHEMA_DEPTH" }
     val type = when (descriptor.kind) {
@@ -69,11 +134,29 @@ private fun controllerJsonSchema(
         PrimitiveKind.BOOLEAN -> "boolean"
         PrimitiveKind.INT, PrimitiveKind.LONG -> "integer"
         StructureKind.CLASS -> "object"
+        StructureKind.LIST -> "array"
+        SerialKind.ENUM -> "string"
         else -> error("NETON_OPENAPI_CODEC: unsupported descriptor kind ${descriptor.kind}")
     }
     if (descriptor.isNullable) put("type", JsonArray(listOf(JsonPrimitive(type), JsonPrimitive("null"))))
     else put("type", type)
+    fields[path]?.let {
+        if (it.description.isNotBlank()) put("description", it.description)
+        if (it.example.isNotEmpty()) put("example", scalarValue(it.example, buildJsonObject {
+            put("type", type)
+            if (descriptor.kind == PrimitiveKind.INT) put("format", "int32")
+        }))
+    }
     when (descriptor.kind) {
+        StructureKind.LIST -> put("items", controllerJsonSchema(descriptor.getElementDescriptor(0), output,
+            depth = depth + 1, fields = fields, path = "$path/*"))
+        SerialKind.ENUM -> {
+            val entries = (0 until descriptor.elementsCount).map(descriptor::getElementName)
+            put("enum", JsonArray(entries.map(::JsonPrimitive) + if (descriptor.isNullable) listOf(JsonNull) else emptyList()))
+            val labels = entries.mapNotNull { key -> fields["$path/@$key"]?.let { key to JsonPrimitive(it.description) } }
+            if (labels.isNotEmpty()) put("x-enum-descriptions", JsonObject(labels.toMap()))
+            fields[path]?.example?.takeIf(String::isNotBlank)?.let { require(it in entries) }
+        }
         PrimitiveKind.INT -> {
             put("format", "int32")
             put("minimum", Int.MIN_VALUE)
@@ -91,7 +174,8 @@ private fun controllerJsonSchema(
             put("properties", buildJsonObject {
                 for ((index, name) in names.withIndex()) {
                     val element = descriptor.getElementDescriptor(index)
-                    val schema = controllerJsonSchema(element, output, depth = depth + 1)
+                    val key = name.replace("~", "~0").replace("/", "~1")
+                    val schema = controllerJsonSchema(element, output, depth = depth + 1, fields = fields, path = "$path/$key")
                     val fieldBounds = bounds.filter { it.field == name }
                     if (fieldBounds.isEmpty()) put(name, schema) else {
                         check(!descriptor.isElementOptional(index)) {
@@ -113,4 +197,33 @@ private fun controllerJsonSchema(
         }
         else -> Unit
     }
+}
+
+/** BufferedHttpDispatcher catches ValidationException and uses ApiEnvelope.error. */
+private fun validationEnvelope(): JsonObject = buildJsonObject {
+    val string = scalarSchema("kotlin.String")
+    put("type", "object")
+    put("required", JsonArray(listOf("code", "message", "data").map(::JsonPrimitive)))
+    put("additionalProperties", false)
+    put("properties", buildJsonObject {
+        put("code", buildJsonObject { put("const", neton.core.http.NetonErrorCode.INVALID_PARAMS) })
+        put("message", string)
+        put("data", buildJsonObject { put("type", "null") })
+        put("errors", buildJsonObject {
+            put("type", "array")
+            put("items", buildJsonObject {
+                put("type", "object")
+                put("required", JsonArray(listOf("field", "message", "code").map(::JsonPrimitive)))
+                put("properties", buildJsonObject {
+                    put("field", string)
+                    put("message", string)
+                    put("code", buildJsonObject { put("type", JsonArray(listOf("string", "null").map(::JsonPrimitive))) })
+                    put("params", buildJsonObject {
+                        put("type", "object")
+                        put("additionalProperties", scalarSchema("kotlin.Long"))
+                    })
+                })
+            })
+        })
+    })
 }

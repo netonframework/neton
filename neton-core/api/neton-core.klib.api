@@ -731,6 +731,10 @@ abstract interface neton.core.http/ControllerWireMetadata { // neton.core.http/C
     abstract fun wireMetadata(): neton.core.http/ControllerWire // neton.core.http/ControllerWireMetadata.wireMetadata|wireMetadata(){}[0]
 }
 
+abstract interface neton.core.http/ControllerWireV2 : neton.core.http/ControllerWireMetadata { // neton.core.http/ControllerWireV2|null[0]
+    abstract fun documentation(): neton.core.http/ControllerDocumentation // neton.core.http/ControllerWireV2.documentation|documentation(){}[0]
+}
+
 abstract interface neton.core.http/Cookie { // neton.core.http/Cookie|null[0]
     abstract val domain // neton.core.http/Cookie.domain|{}domain[0]
         abstract fun <get-domain>(): kotlin/String? // neton.core.http/Cookie.domain.<get-domain>|<get-domain>(){}[0]
@@ -1630,6 +1634,46 @@ final class neton.core.http/BodyResolver : neton.core.http/ParameterResolver { /
     final suspend fun resolve(kotlin/String?, neton.core.http/HttpContext): kotlin/Any? // neton.core.http/BodyResolver.resolve|resolve(kotlin.String?;neton.core.http.HttpContext){}[0]
 }
 
+final class neton.core.http/ControllerDocumentation { // neton.core.http/ControllerDocumentation|null[0]
+    constructor <init>(kotlin/String, kotlin/String, kotlin/String, kotlin.collections/List<kotlin/String>, kotlin/String, kotlin/String?, kotlin/Boolean, kotlin.collections/List<neton.core.http/WireParameterInfo>, kotlin.collections/Map<kotlin/String, neton.core.http/WireFieldInfo>, kotlin.collections/List<neton.core.http/WireResponseInfo>) // neton.core.http/ControllerDocumentation.<init>|<init>(kotlin.String;kotlin.String;kotlin.String;kotlin.collections.List<kotlin.String>;kotlin.String;kotlin.String?;kotlin.Boolean;kotlin.collections.List<neton.core.http.WireParameterInfo>;kotlin.collections.Map<kotlin.String,neton.core.http.WireFieldInfo>;kotlin.collections.List<neton.core.http.WireResponseInfo>){}[0]
+
+    final val deprecated // neton.core.http/ControllerDocumentation.deprecated|{}deprecated[0]
+        final fun <get-deprecated>(): kotlin/Boolean // neton.core.http/ControllerDocumentation.deprecated.<get-deprecated>|<get-deprecated>(){}[0]
+    final val description // neton.core.http/ControllerDocumentation.description|{}description[0]
+        final fun <get-description>(): kotlin/String // neton.core.http/ControllerDocumentation.description.<get-description>|<get-description>(){}[0]
+    final val fields // neton.core.http/ControllerDocumentation.fields|{}fields[0]
+        final fun <get-fields>(): kotlin.collections/Map<kotlin/String, neton.core.http/WireFieldInfo> // neton.core.http/ControllerDocumentation.fields.<get-fields>|<get-fields>(){}[0]
+    final val hidden // neton.core.http/ControllerDocumentation.hidden|{}hidden[0]
+        final fun <get-hidden>(): kotlin/String? // neton.core.http/ControllerDocumentation.hidden.<get-hidden>|<get-hidden>(){}[0]
+    final val id // neton.core.http/ControllerDocumentation.id|{}id[0]
+        final fun <get-id>(): kotlin/String // neton.core.http/ControllerDocumentation.id.<get-id>|<get-id>(){}[0]
+    final val parameters // neton.core.http/ControllerDocumentation.parameters|{}parameters[0]
+        final fun <get-parameters>(): kotlin.collections/List<neton.core.http/WireParameterInfo> // neton.core.http/ControllerDocumentation.parameters.<get-parameters>|<get-parameters>(){}[0]
+    final val responses // neton.core.http/ControllerDocumentation.responses|{}responses[0]
+        final fun <get-responses>(): kotlin.collections/List<neton.core.http/WireResponseInfo> // neton.core.http/ControllerDocumentation.responses.<get-responses>|<get-responses>(){}[0]
+    final val summary // neton.core.http/ControllerDocumentation.summary|{}summary[0]
+        final fun <get-summary>(): kotlin/String // neton.core.http/ControllerDocumentation.summary.<get-summary>|<get-summary>(){}[0]
+    final val tagDescription // neton.core.http/ControllerDocumentation.tagDescription|{}tagDescription[0]
+        final fun <get-tagDescription>(): kotlin/String // neton.core.http/ControllerDocumentation.tagDescription.<get-tagDescription>|<get-tagDescription>(){}[0]
+    final val tags // neton.core.http/ControllerDocumentation.tags|{}tags[0]
+        final fun <get-tags>(): kotlin.collections/List<kotlin/String> // neton.core.http/ControllerDocumentation.tags.<get-tags>|<get-tags>(){}[0]
+
+    final fun component1(): kotlin/String // neton.core.http/ControllerDocumentation.component1|component1(){}[0]
+    final fun component10(): kotlin.collections/List<neton.core.http/WireResponseInfo> // neton.core.http/ControllerDocumentation.component10|component10(){}[0]
+    final fun component2(): kotlin/String // neton.core.http/ControllerDocumentation.component2|component2(){}[0]
+    final fun component3(): kotlin/String // neton.core.http/ControllerDocumentation.component3|component3(){}[0]
+    final fun component4(): kotlin.collections/List<kotlin/String> // neton.core.http/ControllerDocumentation.component4|component4(){}[0]
+    final fun component5(): kotlin/String // neton.core.http/ControllerDocumentation.component5|component5(){}[0]
+    final fun component6(): kotlin/String? // neton.core.http/ControllerDocumentation.component6|component6(){}[0]
+    final fun component7(): kotlin/Boolean // neton.core.http/ControllerDocumentation.component7|component7(){}[0]
+    final fun component8(): kotlin.collections/List<neton.core.http/WireParameterInfo> // neton.core.http/ControllerDocumentation.component8|component8(){}[0]
+    final fun component9(): kotlin.collections/Map<kotlin/String, neton.core.http/WireFieldInfo> // neton.core.http/ControllerDocumentation.component9|component9(){}[0]
+    final fun copy(kotlin/String = ..., kotlin/String = ..., kotlin/String = ..., kotlin.collections/List<kotlin/String> = ..., kotlin/String = ..., kotlin/String? = ..., kotlin/Boolean = ..., kotlin.collections/List<neton.core.http/WireParameterInfo> = ..., kotlin.collections/Map<kotlin/String, neton.core.http/WireFieldInfo> = ..., kotlin.collections/List<neton.core.http/WireResponseInfo> = ...): neton.core.http/ControllerDocumentation // neton.core.http/ControllerDocumentation.copy|copy(kotlin.String;kotlin.String;kotlin.String;kotlin.collections.List<kotlin.String>;kotlin.String;kotlin.String?;kotlin.Boolean;kotlin.collections.List<neton.core.http.WireParameterInfo>;kotlin.collections.Map<kotlin.String,neton.core.http.WireFieldInfo>;kotlin.collections.List<neton.core.http.WireResponseInfo>){}[0]
+    final fun equals(kotlin/Any?): kotlin/Boolean // neton.core.http/ControllerDocumentation.equals|equals(kotlin.Any?){}[0]
+    final fun hashCode(): kotlin/Int // neton.core.http/ControllerDocumentation.hashCode|hashCode(){}[0]
+    final fun toString(): kotlin/String // neton.core.http/ControllerDocumentation.toString|toString(){}[0]
+}
+
 final class neton.core.http/ControllerWire { // neton.core.http/ControllerWire|null[0]
     constructor <init>(kotlin.collections/List<neton.core.http/ControllerWireParameter>, kotlinx.serialization.descriptors/SerialDescriptor?, kotlin/String?, kotlin.collections/List<neton.core.http/ControllerWireBound>?, kotlinx.serialization.descriptors/SerialDescriptor?, kotlin/String?) // neton.core.http/ControllerWire.<init>|<init>(kotlin.collections.List<neton.core.http.ControllerWireParameter>;kotlinx.serialization.descriptors.SerialDescriptor?;kotlin.String?;kotlin.collections.List<neton.core.http.ControllerWireBound>?;kotlinx.serialization.descriptors.SerialDescriptor?;kotlin.String?){}[0]
 
@@ -2171,6 +2215,60 @@ final class neton.core.http/ValidationError { // neton.core.http/ValidationError
 
 final class neton.core.http/ValidationException : neton.core.http/BadRequestException { // neton.core.http/ValidationException|null[0]
     constructor <init>(kotlin.collections/List<neton.core.http/ValidationError>, kotlin/String = ...) // neton.core.http/ValidationException.<init>|<init>(kotlin.collections.List<neton.core.http.ValidationError>;kotlin.String){}[0]
+}
+
+final class neton.core.http/WireFieldInfo { // neton.core.http/WireFieldInfo|null[0]
+    constructor <init>(kotlin/String, kotlin/String) // neton.core.http/WireFieldInfo.<init>|<init>(kotlin.String;kotlin.String){}[0]
+
+    final val description // neton.core.http/WireFieldInfo.description|{}description[0]
+        final fun <get-description>(): kotlin/String // neton.core.http/WireFieldInfo.description.<get-description>|<get-description>(){}[0]
+    final val example // neton.core.http/WireFieldInfo.example|{}example[0]
+        final fun <get-example>(): kotlin/String // neton.core.http/WireFieldInfo.example.<get-example>|<get-example>(){}[0]
+
+    final fun component1(): kotlin/String // neton.core.http/WireFieldInfo.component1|component1(){}[0]
+    final fun component2(): kotlin/String // neton.core.http/WireFieldInfo.component2|component2(){}[0]
+    final fun copy(kotlin/String = ..., kotlin/String = ...): neton.core.http/WireFieldInfo // neton.core.http/WireFieldInfo.copy|copy(kotlin.String;kotlin.String){}[0]
+    final fun equals(kotlin/Any?): kotlin/Boolean // neton.core.http/WireFieldInfo.equals|equals(kotlin.Any?){}[0]
+    final fun hashCode(): kotlin/Int // neton.core.http/WireFieldInfo.hashCode|hashCode(){}[0]
+    final fun toString(): kotlin/String // neton.core.http/WireFieldInfo.toString|toString(){}[0]
+}
+
+final class neton.core.http/WireParameterInfo { // neton.core.http/WireParameterInfo|null[0]
+    constructor <init>(neton.core.http/WireFieldInfo, kotlin/String?, kotlin/String?) // neton.core.http/WireParameterInfo.<init>|<init>(neton.core.http.WireFieldInfo;kotlin.String?;kotlin.String?){}[0]
+
+    final val defaultValue // neton.core.http/WireParameterInfo.defaultValue|{}defaultValue[0]
+        final fun <get-defaultValue>(): kotlin/String? // neton.core.http/WireParameterInfo.defaultValue.<get-defaultValue>|<get-defaultValue>(){}[0]
+    final val elementType // neton.core.http/WireParameterInfo.elementType|{}elementType[0]
+        final fun <get-elementType>(): kotlin/String? // neton.core.http/WireParameterInfo.elementType.<get-elementType>|<get-elementType>(){}[0]
+    final val field // neton.core.http/WireParameterInfo.field|{}field[0]
+        final fun <get-field>(): neton.core.http/WireFieldInfo // neton.core.http/WireParameterInfo.field.<get-field>|<get-field>(){}[0]
+
+    final fun component1(): neton.core.http/WireFieldInfo // neton.core.http/WireParameterInfo.component1|component1(){}[0]
+    final fun component2(): kotlin/String? // neton.core.http/WireParameterInfo.component2|component2(){}[0]
+    final fun component3(): kotlin/String? // neton.core.http/WireParameterInfo.component3|component3(){}[0]
+    final fun copy(neton.core.http/WireFieldInfo = ..., kotlin/String? = ..., kotlin/String? = ...): neton.core.http/WireParameterInfo // neton.core.http/WireParameterInfo.copy|copy(neton.core.http.WireFieldInfo;kotlin.String?;kotlin.String?){}[0]
+    final fun equals(kotlin/Any?): kotlin/Boolean // neton.core.http/WireParameterInfo.equals|equals(kotlin.Any?){}[0]
+    final fun hashCode(): kotlin/Int // neton.core.http/WireParameterInfo.hashCode|hashCode(){}[0]
+    final fun toString(): kotlin/String // neton.core.http/WireParameterInfo.toString|toString(){}[0]
+}
+
+final class neton.core.http/WireResponseInfo { // neton.core.http/WireResponseInfo|null[0]
+    constructor <init>(kotlin/Int, kotlin/String, kotlin/String?) // neton.core.http/WireResponseInfo.<init>|<init>(kotlin.Int;kotlin.String;kotlin.String?){}[0]
+
+    final val bodyType // neton.core.http/WireResponseInfo.bodyType|{}bodyType[0]
+        final fun <get-bodyType>(): kotlin/String? // neton.core.http/WireResponseInfo.bodyType.<get-bodyType>|<get-bodyType>(){}[0]
+    final val description // neton.core.http/WireResponseInfo.description|{}description[0]
+        final fun <get-description>(): kotlin/String // neton.core.http/WireResponseInfo.description.<get-description>|<get-description>(){}[0]
+    final val status // neton.core.http/WireResponseInfo.status|{}status[0]
+        final fun <get-status>(): kotlin/Int // neton.core.http/WireResponseInfo.status.<get-status>|<get-status>(){}[0]
+
+    final fun component1(): kotlin/Int // neton.core.http/WireResponseInfo.component1|component1(){}[0]
+    final fun component2(): kotlin/String // neton.core.http/WireResponseInfo.component2|component2(){}[0]
+    final fun component3(): kotlin/String? // neton.core.http/WireResponseInfo.component3|component3(){}[0]
+    final fun copy(kotlin/Int = ..., kotlin/String = ..., kotlin/String? = ...): neton.core.http/WireResponseInfo // neton.core.http/WireResponseInfo.copy|copy(kotlin.Int;kotlin.String;kotlin.String?){}[0]
+    final fun equals(kotlin/Any?): kotlin/Boolean // neton.core.http/WireResponseInfo.equals|equals(kotlin.Any?){}[0]
+    final fun hashCode(): kotlin/Int // neton.core.http/WireResponseInfo.hashCode|hashCode(){}[0]
+    final fun toString(): kotlin/String // neton.core.http/WireResponseInfo.toString|toString(){}[0]
 }
 
 final class neton.core.interfaces/AccessLogEntry { // neton.core.interfaces/AccessLogEntry|null[0]

@@ -49,7 +49,7 @@ val appleSwiftLibDir: String? by lazy {
 // ---------- Maven Central 发布（仅库模块，排除示例） ----------
 val netonVersion = project.property("netonVersion") as String
 val netonGroup = project.property("netonGroup") as String
-val unreleasedProjects = setOf("neton-durable", "neton-saga")
+val unreleasedProjects = setOf("neton-durable", "neton-saga", "neton-doc")
 extra["neton.unreleasedProjects"] = unreleasedProjects
 
 subprojects {
