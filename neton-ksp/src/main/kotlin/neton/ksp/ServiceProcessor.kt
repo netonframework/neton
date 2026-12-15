@@ -19,7 +19,8 @@ class ServiceProcessor(private val env: SymbolProcessorEnvironment) : SymbolProc
         val controllers = resolver.getSymbolsWithAnnotation("neton.core.annotations.Controller").any()
         val commands = CommandGeneration(env, resolver)
         val hasCommands = commands.collect(module)
-        if (!hasCommands && classes.isEmpty() && !controllers && !selected && env.options["neton.application"] != "true") return emptyList()
+        if (!hasCommands && classes.isEmpty() && !controllers && !selected && env.options["neton.application"] != "true" &&
+            !resolver.getSymbolsWithAnnotation("neton.core.annotations.EventHandler").any()) return emptyList()
 
         val registrations = linkedMapOf<String, String>()
         for (type in classes) {

@@ -782,6 +782,32 @@ final class neton.http.client/ServiceAddressSnapshot { // neton.http.client/Serv
 
 final class neton.http.client/ServiceAddressesUnavailable : kotlin/IllegalStateException // neton.http.client/ServiceAddressesUnavailable|null[0]
 
+final class neton.http.client/ServiceClients { // neton.http.client/ServiceClients|null[0]
+    final fun <#A1: kotlin/Any> bind(kotlin.reflect/KClass<#A1>, #A1) // neton.http.client/ServiceClients.bind|bind(kotlin.reflect.KClass<0:0>;0:0){0§<kotlin.Any>}[0]
+    final fun endpoint(kotlin/String): neton.http.client/ServiceEndpoint // neton.http.client/ServiceClients.endpoint|endpoint(kotlin.String){}[0]
+    final fun service(kotlin/String, kotlin/String, neton.http.client/ServiceAddressSource = ..., neton.http.client/OutboundAddressPolicy = ..., kotlin/Long = ..., kotlin/Long = ..., kotlin/Int = ..., kotlin/Int = ..., kotlin/Function0<kotlin/String>? = ..., neton.http.client/HttpClientProvider = ..., neton.http.client/ServiceAddressDirectory = ...): neton.http.client/ServiceEndpoint // neton.http.client/ServiceClients.service|service(kotlin.String;kotlin.String;neton.http.client.ServiceAddressSource;neton.http.client.OutboundAddressPolicy;kotlin.Long;kotlin.Long;kotlin.Int;kotlin.Int;kotlin.Function0<kotlin.String>?;neton.http.client.HttpClientProvider;neton.http.client.ServiceAddressDirectory){}[0]
+    final inline fun <#A1: reified kotlin/Any> bind(#A1) // neton.http.client/ServiceClients.bind|bind(0:0){0§<kotlin.Any>}[0]
+}
+
+final class neton.http.client/ServiceEndpoint { // neton.http.client/ServiceEndpoint|null[0]
+    constructor <init>(kotlin/String, neton.http.client/DiscoveredHttpClient, kotlin/Long, kotlin/Long, kotlin/Int, kotlin/Int = ..., kotlin/Function0<kotlin/String>? = ...) // neton.http.client/ServiceEndpoint.<init>|<init>(kotlin.String;neton.http.client.DiscoveredHttpClient;kotlin.Long;kotlin.Long;kotlin.Int;kotlin.Int;kotlin.Function0<kotlin.String>?){}[0]
+
+    final val name // neton.http.client/ServiceEndpoint.name|{}name[0]
+        final fun <get-name>(): kotlin/String // neton.http.client/ServiceEndpoint.name.<get-name>|<get-name>(){}[0]
+
+    final suspend fun <#A1: kotlin/Any?> call(kotlin/String, kotlinx.serialization/KSerializer<#A1>, kotlin.collections/List<kotlin/Pair<kotlin/String, kotlin/String?>> = ..., kotlin/String? = ...): #A1 // neton.http.client/ServiceEndpoint.call|call(kotlin.String;kotlinx.serialization.KSerializer<0:0>;kotlin.collections.List<kotlin.Pair<kotlin.String,kotlin.String?>>;kotlin.String?){0§<kotlin.Any?>}[0]
+    final suspend inline fun <#A1: reified kotlin/Any, #B1: reified kotlin/Any?> post(kotlin/String, #A1): #B1 // neton.http.client/ServiceEndpoint.post|post(kotlin.String;0:0){0§<kotlin.Any>;1§<kotlin.Any?>}[0]
+    final suspend inline fun <#A1: reified kotlin/Any?> get(kotlin/String, kotlin.collections/List<kotlin/Pair<kotlin/String, kotlin/String?>> = ...): #A1 // neton.http.client/ServiceEndpoint.get|get(kotlin.String;kotlin.collections.List<kotlin.Pair<kotlin.String,kotlin.String?>>){0§<kotlin.Any?>}[0]
+
+    final object Companion { // neton.http.client/ServiceEndpoint.Companion|null[0]
+        final fun segment(kotlin/String): kotlin/String // neton.http.client/ServiceEndpoint.Companion.segment|segment(kotlin.String){}[0]
+    }
+}
+
+final class neton.http.client/ServiceResponseInvalid : kotlin/IllegalArgumentException { // neton.http.client/ServiceResponseInvalid|null[0]
+    constructor <init>(kotlin/String) // neton.http.client/ServiceResponseInvalid.<init>|<init>(kotlin.String){}[0]
+}
+
 final class neton.http.config/ConsulKvConfigSource : neton.core.config/ExternalConfigSource { // neton.http.config/ConsulKvConfigSource|null[0]
     constructor <init>(kotlin/String, kotlin/String, kotlin/String, kotlin.collections/Set<kotlin/String>, kotlin/String? = ..., kotlin/Int = ..., neton.http.client/HttpClient) // neton.http.config/ConsulKvConfigSource.<init>|<init>(kotlin.String;kotlin.String;kotlin.String;kotlin.collections.Set<kotlin.String>;kotlin.String?;kotlin.Int;neton.http.client.HttpClient){}[0]
 
@@ -1145,6 +1171,7 @@ final val neton.http.client/DEFAULT_REDACTED_HEADERS // neton.http.client/DEFAUL
 final fun (kotlinx.coroutines.flow/Flow<kotlin/String>).neton.http.client.sse/parseSseEvents(): kotlinx.coroutines.flow/Flow<neton.http.client.sse/SseEvent> // neton.http.client.sse/parseSseEvents|parseSseEvents@kotlinx.coroutines.flow.Flow<kotlin.String>(){}[0]
 final fun (kotlinx.coroutines.flow/Flow<neton.http.client/HttpClientStreamChunk>).neton.http.client.sse/parseSseEvents(): kotlinx.coroutines.flow/Flow<neton.http.client.sse/SseEvent> // neton.http.client.sse/parseSseEvents|parseSseEvents@kotlinx.coroutines.flow.Flow<neton.http.client.HttpClientStreamChunk>(){}[0]
 final fun (neton.core.interfaces/RequestEngine).neton.http.static/staticFiles(kotlin/String, kotlin/String, kotlin/Function1<neton.http.static/StaticFilesConfig, kotlin/Unit>? = ...) // neton.http.static/staticFiles|staticFiles@neton.core.interfaces.RequestEngine(kotlin.String;kotlin.String;kotlin.Function1<neton.http.static.StaticFilesConfig,kotlin.Unit>?){}[0]
+final fun (neton.core/Neton.LaunchBuilder).neton.http.client/serviceClients(kotlin/Function1<neton.http.client/ServiceClients, kotlin/Unit>) // neton.http.client/serviceClients|serviceClients@neton.core.Neton.LaunchBuilder(kotlin.Function1<neton.http.client.ServiceClients,kotlin.Unit>){}[0]
 final fun (neton.core/Neton.LaunchBuilder).neton.http.diagnostics/httpRouteDiagnostics(neton.http.diagnostics/HttpRouteDiagnosticExporter, kotlin/Int = ..., kotlin/Long = ..., kotlin/Int = ...) // neton.http.diagnostics/httpRouteDiagnostics|httpRouteDiagnostics@neton.core.Neton.LaunchBuilder(neton.http.diagnostics.HttpRouteDiagnosticExporter;kotlin.Int;kotlin.Long;kotlin.Int){}[0]
 final fun (neton.core/Neton.LaunchBuilder).neton.http.diagnostics/httpTraceContext(kotlin/Function1<kotlin/String, kotlin/Boolean> = ...) // neton.http.diagnostics/httpTraceContext|httpTraceContext@neton.core.Neton.LaunchBuilder(kotlin.Function1<kotlin.String,kotlin.Boolean>){}[0]
 final fun (neton.core/Neton.LaunchBuilder).neton.http/http(kotlin/Function1<neton.core.http.adapter/HttpServerConfig, neton.core.http.adapter/HttpAdapter> = ..., kotlin/Function1<neton.core.component/HttpConfig, kotlin/Unit> = ...) // neton.http/http|http@neton.core.Neton.LaunchBuilder(kotlin.Function1<neton.core.http.adapter.HttpServerConfig,neton.core.http.adapter.HttpAdapter>;kotlin.Function1<neton.core.component.HttpConfig,kotlin.Unit>){}[0]

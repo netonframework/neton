@@ -17,6 +17,23 @@ class ExternalConfigSnapshot internal constructor(
     val release: String,
     private val values: Map<String, Map<String, Any?>>,
 ) {
+    // Populated only during candidate validation, sealed before the pointer is published.
+    private val typed = mutableMapOf<kotlin.reflect.KClass<*>, Any>()
+    private var sealed = false
+
+    @Suppress("UNCHECKED_CAST")
+    fun <T : Any> get(type: kotlin.reflect.KClass<T>): T =
+        checkNotNull(typed[type]) { "Configuration not registered for ${type.simpleName}" } as T
+
+    inline fun <reified T : Any> get(): T = get(T::class)
+
+    internal fun <T : Any> record(type: kotlin.reflect.KClass<T>, value: T) {
+        check(!sealed && type !in typed)
+        typed[type] = value
+    }
+
+    internal fun seal() { sealed = true }
+
     fun module(name: String): Map<String, Any?> = copyTable(values[name].orEmpty())
 }
 
@@ -36,6 +53,7 @@ class ExternalConfig internal constructor(
     private val pollMillis: Long,
     private val retryMillis: Long,
 ) {
+    internal var typedValidation: ((ExternalConfigSnapshot) -> Unit)? = null
     private val env = ConfigLoader.resolveEnvironment(args)
     private val args = args.copyOf()
     private val environment = getEnvMap().toMap()
@@ -122,7 +140,9 @@ class ExternalConfig internal constructor(
                 localFiles = captureLocal(files.keys)
             }
             val snapshot = prepare(release, files)
+            typedValidation?.invoke(snapshot)
             validate(snapshot)
+            snapshot.seal()
             event("recheck", id, release)
             val confirmed = source.currentRelease()
             if (confirmed == release) return@withTimeoutOrNull LoadResult(Candidate(files, snapshot))

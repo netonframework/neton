@@ -7,3 +7,4 @@ neton.ksp.LogicProcessorProvider
 neton.ksp.ServiceProcessorProvider
 neton.ksp.ModuleInitializerProcessorProvider
 neton.ksp.ApplicationRegistryProcessorProvider
+neton.ksp.BusinessProcessorProvider

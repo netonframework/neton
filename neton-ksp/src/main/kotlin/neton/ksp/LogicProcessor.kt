@@ -5,7 +5,7 @@ import com.google.devtools.ksp.processing.*
 import com.google.devtools.ksp.symbol.*
 import java.io.OutputStreamWriter
 
-internal val sharedAnnotations = listOf("Logic", "Handler").map { "neton.core.annotations.$it" }
+internal val sharedAnnotations = listOf("Logic", "Handler", "EventHandler").map { "neton.core.annotations.$it" }
 
 internal val scopedTypes = setOf(
     "neton.core.service.ServiceContext", "neton.core.service.ServiceReadiness",
@@ -15,7 +15,7 @@ internal val scopedTypes = setOf(
 /**
  * Logic 自动装配处理器（LOGIC-P0）。
  *
- * 扫描 `@Logic`、`@Handler` 标注的共享类，按 primary constructor 生成
+ * 扫描 `@Logic`、`@Handler`、`@EventHandler` 标注的共享类，按 primary constructor 生成
  * 构造 + 注册代码，聚合为 `{ModuleId}LogicInitializer`，消灭 ModuleInitializer
  * 里手写的机械 `val x = X(...); ctx.bind(X::class, x)` 样板。
  *
@@ -64,6 +64,7 @@ class LogicProcessor(
         invoked = true
 
         val application = options["neton.application"] == "true" || !options["neton.modules"].isNullOrBlank() ||
+            classes.any { it.mark("EventHandler") != null } ||
             resolver.getSymbolsWithAnnotation(ServiceProcessor.SERVICE).any() ||
             resolver.getSymbolsWithAnnotation(COMMAND).any() ||
             resolver.getSymbolsWithAnnotation("neton.core.annotations.Controller").any()
@@ -134,6 +135,8 @@ class LogicProcessor(
         // （不创建半截生成文件，让编译以清晰的 KSP error 失败）。
         data class BindBlock(val simpleName: String, val fqn: String, val args: List<String>)
 
+        val subscriptions = mutableSetOf<String>()
+        val registrations = mutableListOf<String>()
         val blocks = mutableListOf<BindBlock>()
         for (c in classes) {
             val fqn = c.qualifiedName!!.asString()
@@ -151,6 +154,9 @@ class LogicProcessor(
                 val pname = p.name?.asString() ?: return
                 val expr = paramExpression(c, p) ?: return
                 args.add("$pname = $expr")
+            }
+            c.mark("EventHandler")?.let { annotation ->
+                eventRegistration(c, annotation.arg("subscription"), subscriptions, logger)?.let(registrations::add)
             }
             blocks.add(BindBlock(c.simpleName.asString(), fqn, args))
         }
@@ -208,6 +214,7 @@ class LogicProcessor(
                 w.write("        }\n\n")
             }
 
+            registrations.forEach { w.write("        $it\n") }
             w.write("    }\n")
             w.write("}\n")
         }
@@ -232,6 +239,14 @@ class LogicProcessor(
         if (fqn in scopedTypes || decl.getAllSuperTypes().any { it.declaration.qualifiedName?.asString() in scopedTypes }) {
             logger.error("Cannot inject scoped $fqn into shared ${owner.qualifiedName!!.asString()}", p)
             return null
+        }
+        if (fqn == "neton.core.config.ConfigRef") {
+            val config = resolved.arguments.singleOrNull()?.type?.resolve()
+            if (config == null || config.isMarkedNullable || config.declaration.mark("Config") == null) {
+                logger.error("ConfigRef requires a concrete @Config type", p)
+                return null
+            }
+            return "ctx.get(neton.core.config.ConfigRegistry::class).ref(${config.declaration.qualifiedName!!.asString()}::class)"
         }
         return when (fqn) {
             "neton.logging.Logger" -> {

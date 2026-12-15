@@ -37,6 +37,13 @@ open annotation class neton.core.annotations/Command : kotlin/Annotation { // ne
         final fun <get-name>(): kotlin/String // neton.core.annotations/Command.name.<get-name>|<get-name>(){}[0]
 }
 
+open annotation class neton.core.annotations/Config : kotlin/Annotation { // neton.core.annotations/Config|null[0]
+    constructor <init>(kotlin/String) // neton.core.annotations/Config.<init>|<init>(kotlin.String){}[0]
+
+    final val module // neton.core.annotations/Config.module|{}module[0]
+        final fun <get-module>(): kotlin/String // neton.core.annotations/Config.module.<get-module>|<get-module>(){}[0]
+}
+
 open annotation class neton.core.annotations/Controller : kotlin/Annotation { // neton.core.annotations/Controller|null[0]
     constructor <init>(kotlin/String = ...) // neton.core.annotations/Controller.<init>|<init>(kotlin.String){}[0]
 
@@ -63,6 +70,22 @@ open annotation class neton.core.annotations/Delete : kotlin/Annotation { // net
 
     final val value // neton.core.annotations/Delete.value|{}value[0]
         final fun <get-value>(): kotlin/String // neton.core.annotations/Delete.value.<get-value>|<get-value>(){}[0]
+}
+
+open annotation class neton.core.annotations/Event : kotlin/Annotation { // neton.core.annotations/Event|null[0]
+    constructor <init>(kotlin/String, kotlin/Int) // neton.core.annotations/Event.<init>|<init>(kotlin.String;kotlin.Int){}[0]
+
+    final val name // neton.core.annotations/Event.name|{}name[0]
+        final fun <get-name>(): kotlin/String // neton.core.annotations/Event.name.<get-name>|<get-name>(){}[0]
+    final val version // neton.core.annotations/Event.version|{}version[0]
+        final fun <get-version>(): kotlin/Int // neton.core.annotations/Event.version.<get-version>|<get-version>(){}[0]
+}
+
+open annotation class neton.core.annotations/EventHandler : kotlin/Annotation { // neton.core.annotations/EventHandler|null[0]
+    constructor <init>(kotlin/String) // neton.core.annotations/EventHandler.<init>|<init>(kotlin.String){}[0]
+
+    final val subscription // neton.core.annotations/EventHandler.subscription|{}subscription[0]
+        final fun <get-subscription>(): kotlin/String // neton.core.annotations/EventHandler.subscription.<get-subscription>|<get-subscription>(){}[0]
 }
 
 open annotation class neton.core.annotations/FormParam : kotlin/Annotation { // neton.core.annotations/FormParam|null[0]
@@ -1127,6 +1150,25 @@ final class <#A: in kotlin/Any?> neton.core.messaging/MessageBudget { // neton.c
         final fun <get-maxBytes>(): kotlin/Long // neton.core.messaging/MessageBudget.maxBytes.<get-maxBytes>|<get-maxBytes>(){}[0]
 }
 
+final class <#A: kotlin/Any> neton.core.config/ConfigRef { // neton.core.config/ConfigRef|null[0]
+    final fun current(): #A // neton.core.config/ConfigRef.current|current(){}[0]
+    final fun snapshot(): neton.core.config/ConfigSnapshot<#A> // neton.core.config/ConfigRef.snapshot|snapshot(){}[0]
+}
+
+final class <#A: kotlin/Any> neton.core.config/ConfigSnapshot { // neton.core.config/ConfigSnapshot|null[0]
+    final val release // neton.core.config/ConfigSnapshot.release|{}release[0]
+        final fun <get-release>(): kotlin/String // neton.core.config/ConfigSnapshot.release.<get-release>|<get-release>(){}[0]
+    final val value // neton.core.config/ConfigSnapshot.value|{}value[0]
+        final fun <get-value>(): #A // neton.core.config/ConfigSnapshot.value.<get-value>|<get-value>(){}[0]
+}
+
+final class <#A: kotlin/Any> neton.core.config/ConfigSpec { // neton.core.config/ConfigSpec|null[0]
+    constructor <init>(kotlin.reflect/KClass<#A>, kotlin/String, kotlinx.serialization/KSerializer<#A>) // neton.core.config/ConfigSpec.<init>|<init>(kotlin.reflect.KClass<1:0>;kotlin.String;kotlinx.serialization.KSerializer<1:0>){}[0]
+
+    final val type // neton.core.config/ConfigSpec.type|{}type[0]
+        final fun <get-type>(): kotlin.reflect/KClass<#A> // neton.core.config/ConfigSpec.type.<get-type>|<get-type>(){}[0]
+}
+
 final class <#A: kotlin/Any?, #B: kotlin/Any?, #C: kotlin/Any?> neton.core.messaging/MessagePipeline : neton.core.messaging/MessageDispatcher<#A, #B, #C> { // neton.core.messaging/MessagePipeline|null[0]
     constructor <init>(neton.core.messaging/MessageDispatcher<#A, #B, #C>, kotlinx.coroutines/CoroutineDispatcher, kotlin/Int, kotlin/Int = ..., kotlin.collections/List<neton.core.messaging/MessageInterceptor<#A, #B, #C>> = ..., neton.core.messaging/MessageExecution = ...) // neton.core.messaging/MessagePipeline.<init>|<init>(neton.core.messaging.MessageDispatcher<1:0,1:1,1:2>;kotlinx.coroutines.CoroutineDispatcher;kotlin.Int;kotlin.Int;kotlin.collections.List<neton.core.messaging.MessageInterceptor<1:0,1:1,1:2>>;neton.core.messaging.MessageExecution){}[0]
     constructor <init>(neton.core.messaging/MessageDispatcher<#A, #B, #C>, kotlinx.coroutines/CoroutineDispatcher, kotlin/Int, kotlin/Int = ..., kotlin.collections/List<neton.core.messaging/MessageInterceptor<#A, #B, #C>> = ..., neton.core.messaging/MessageExecution = ..., neton.core.messaging/MessagePolicy<#C>) // neton.core.messaging/MessagePipeline.<init>|<init>(neton.core.messaging.MessageDispatcher<1:0,1:1,1:2>;kotlinx.coroutines.CoroutineDispatcher;kotlin.Int;kotlin.Int;kotlin.collections.List<neton.core.messaging.MessageInterceptor<1:0,1:1,1:2>>;neton.core.messaging.MessageExecution;neton.core.messaging.MessagePolicy<1:2>){}[0]
@@ -1304,6 +1346,11 @@ final class neton.core.config/ConfigParseException : kotlin/Exception { // neton
         final fun <get-sourceName>(): kotlin/String // neton.core.config/ConfigParseException.sourceName.<get-sourceName>|<get-sourceName>(){}[0]
 }
 
+final class neton.core.config/ConfigRegistry { // neton.core.config/ConfigRegistry|null[0]
+    final fun <#A1: kotlin/Any> ref(kotlin.reflect/KClass<#A1>): neton.core.config/ConfigRef<#A1> // neton.core.config/ConfigRegistry.ref|ref(kotlin.reflect.KClass<0:0>){0§<kotlin.Any>}[0]
+    final fun snapshot(): neton.core.config/ExternalConfigSnapshot // neton.core.config/ConfigRegistry.snapshot|snapshot(){}[0]
+}
+
 final class neton.core.config/ConfigTypeException : kotlin/Exception { // neton.core.config/ConfigTypeException|null[0]
     constructor <init>(kotlin/String, kotlin/String, kotlin/Any?, neton.core.config/ConfigSource, kotlin/String = ...) // neton.core.config/ConfigTypeException.<init>|<init>(kotlin.String;kotlin.String;kotlin.Any?;neton.core.config.ConfigSource;kotlin.String){}[0]
 
@@ -1327,7 +1374,9 @@ final class neton.core.config/ExternalConfigSnapshot { // neton.core.config/Exte
     final val release // neton.core.config/ExternalConfigSnapshot.release|{}release[0]
         final fun <get-release>(): kotlin/String // neton.core.config/ExternalConfigSnapshot.release.<get-release>|<get-release>(){}[0]
 
+    final fun <#A1: kotlin/Any> get(kotlin.reflect/KClass<#A1>): #A1 // neton.core.config/ExternalConfigSnapshot.get|get(kotlin.reflect.KClass<0:0>){0§<kotlin.Any>}[0]
     final fun module(kotlin/String): kotlin.collections/Map<kotlin/String, kotlin/Any?> // neton.core.config/ExternalConfigSnapshot.module|module(kotlin.String){}[0]
+    final inline fun <#A1: reified kotlin/Any> get(): #A1 // neton.core.config/ExternalConfigSnapshot.get|get(){0§<kotlin.Any>}[0]
 }
 
 final class neton.core.config/UnknownConfigOverride { // neton.core.config/UnknownConfigOverride|null[0]
@@ -2869,6 +2918,7 @@ final class neton.core/Neton { // neton.core/Neton|null[0]
         final fun <#A2: kotlin/Any> bind(kotlin.reflect/KClass<#A2>, #A2) // neton.core/Neton.LaunchBuilder.bind|bind(kotlin.reflect.KClass<0:0>;0:0){0§<kotlin.Any>}[0]
         final fun <#A2: kotlin/Any> install(neton.core.component/NetonComponent<#A2>, kotlin/Function1<#A2, kotlin/Unit>) // neton.core/Neton.LaunchBuilder.install|install(neton.core.component.NetonComponent<0:0>;kotlin.Function1<0:0,kotlin.Unit>){0§<kotlin.Any>}[0]
         final fun configRegistry(neton.core.config/NetonConfigRegistry) // neton.core/Neton.LaunchBuilder.configRegistry|configRegistry(neton.core.config.NetonConfigRegistry){}[0]
+        final fun configs(kotlin/Array<out neton.core.config/ConfigSpec<*>>..., kotlin/Function1<neton.core.config/ExternalConfigSnapshot, kotlin/Unit> = ...) // neton.core/Neton.LaunchBuilder.configs|configs(kotlin.Array<out|neton.core.config.ConfigSpec<*>>...;kotlin.Function1<neton.core.config.ExternalConfigSnapshot,kotlin.Unit>){}[0]
         final fun externalConfig(neton.core.config/ExternalConfigSource, kotlin.collections/Set<kotlin/String> = ..., kotlin/Long = ..., kotlin/Long = ..., kotlin/Function1<neton.core.config/ExternalConfigSnapshot, kotlin/Unit>) // neton.core/Neton.LaunchBuilder.externalConfig|externalConfig(neton.core.config.ExternalConfigSource;kotlin.collections.Set<kotlin.String>;kotlin.Long;kotlin.Long;kotlin.Function1<neton.core.config.ExternalConfigSnapshot,kotlin.Unit>){}[0]
         final fun installDefault(kotlin.reflect/KClass<*>, neton.core.component/NetonComponent<*>) // neton.core/Neton.LaunchBuilder.installDefault|installDefault(kotlin.reflect.KClass<*>;neton.core.component.NetonComponent<*>){}[0]
         final fun modules(kotlin/Array<out neton.core.module/ModuleInitializer>...) // neton.core/Neton.LaunchBuilder.modules|modules(kotlin.Array<out|neton.core.module.ModuleInitializer>...){}[0]

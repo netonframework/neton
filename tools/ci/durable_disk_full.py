@@ -1533,7 +1533,7 @@ def run_serial_saga_settlement(binary, mount, tablespace, pg_log):
         print("DC-18/DC-23 serial Saga settlement disk-full PASS: original refund recovered by query, never re-dispatched")
 
 
-def run(binary):
+def run(binary, *, result_only=False):
     if not __debug__:
         raise RuntimeError("run this acceptance without Python -O")
     if sys.platform != "darwin" or os.geteuid() == 0:
@@ -1551,6 +1551,9 @@ def run(binary):
                 run_result(binary, mount, tablespace, pg_log, dispatch_state="LEASED")
                 run_result(binary, mount, tablespace, pg_log, dispatch_state="CONFIRMED")
                 run_result(binary, mount, tablespace, pg_log, dispatch_state="CONFIRMED", audited=True)
+                if result_only:
+                    print("DC-18/DC-23 PASS: receiver and RESULT disk-full recovery")
+                    return
                 run_query_poll(binary, mount, tablespace, pg_log)
                 run_query_poll(binary, mount, tablespace, pg_log, dispatch_state="LEASED")
                 run_query_poll(binary, mount, tablespace, pg_log, dispatch_state="HANDED_OFF")
@@ -1578,4 +1581,7 @@ def run(binary):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
-    run(parser.parse_args().binary.resolve(strict=True))
+    parser.add_argument("--result-only", action="store_true",
+                        help="Run receiver and RESULT PostgreSQL ENOSPC cases without object storage")
+    args = parser.parse_args()
+    run(args.binary.resolve(strict=True), result_only=args.result_only)

@@ -55,6 +55,14 @@ Neton is a production-ready, engineering-focused web framework that differs from
 
 ---
 
+## Typed business workflows in 1.2.0 (development)
+
+- Keep local queries in Logic. For a remote payment service, bind an ordinary Kotlin client to a shared ServiceEndpoint. Discovery can change addresses without changing the call site.
+- Inject ConfigRef<T> for a validated policy. Pin a registry snapshot when several settings must agree throughout an operation.
+- Commit a typed event with the business write. Give each independent projection its own class-level @EventHandler ID so one projection can retry without repeating the other. Net messages still use @Handler and an explicit dispatcher.
+
+See the [payment walkthrough](https://neton.tech/guide/typed-business.html) for wiring and rollback checks. The experimental PostgreSQL outbox retains at most 4,096 submission identities per database, including compacted entries. Size the workload before enabling it.
+
 ## Framework Comparison
 
 | Dimension | Neton (Kotlin/Native) | Spring Boot (Java) | Rust (Actix/Axum) | Go (Gin/Fiber) | Node.js (Express/Nest) |

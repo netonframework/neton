@@ -4,6 +4,11 @@ All notable changes to Neton are documented here.
 
 ## 1.2.0 — Unreleased
 
+- Bind plain Kotlin service clients to shared endpoints. Generate typed configuration specs with atomic validation and stable event contracts with KSP.
+- Register each Durable subscriber once using class-level `@EventHandler("target.id")`. Move the previous method ID to the class, split distinct IDs into separate classes and retain wire names and versions. Keep `@Handler` for Net dispatch.
+- Publish with the business transaction, reuse the original fan-out plan on retries and bound active payloads independently of permanent submission slots. The lifetime identity limit remains 4,096 per database.
+- Keep the Durable HTTP result codec alive across suspension and allow longer deadlines for the extended capacity and result-only CI scenarios.
+
 This minor release adds route lifecycle extension points to the standard HTTP
 dispatcher. Existing route definitions keep their constructor and ABI.
 

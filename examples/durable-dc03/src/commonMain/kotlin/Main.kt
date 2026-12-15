@@ -330,6 +330,8 @@ fun main(args: Array<String>) {
         if (childProbe == phase && fetchAll("SELECT nextval('child_seen') FROM fixture_child").isNotEmpty())
             leavePendingBridgeChild()
     }
+    // Capture one codec for both sides of the suspending Inbox operation.
+    val inboxJson = Json {}
     val async = if (role == "receiver" && getEnv("DC03_ASYNC_INBOX") == "1") {
         val sink = if (resultQueue != null) {
             val operation = env("ASYNC_RESULT_OPERATION")
@@ -571,7 +573,7 @@ fun main(args: Array<String>) {
                         ctx.response.status = HttpStatus.UNAUTHORIZED
                         ctx.response.text("unauthorized")
                     } else try {
-                        val msg = Json.decodeFromString<Credit>(ctx.request.text())
+                        val msg = inboxJson.decodeFromString<Credit>(ctx.request.text())
                         validateCredit(db, msg, env("TARGET"), namespace = asyncNamespace)
                         val receipt = if (operation == "accept")
                             async.accept(msg.identity, msg.expiresAt, msg.canonicalPayload())
@@ -587,7 +589,7 @@ fun main(args: Array<String>) {
                             ctx.response.text("UNKNOWN")
                         } else {
                             if (receipt.state == AsyncInboxState.RECEIVED) ctx.response.status = HttpStatus.ACCEPTED
-                            ctx.response.text(Json.encodeToString(receipt), "application/json")
+                            ctx.response.text(inboxJson.encodeToString(receipt), "application/json")
                         }
                     } catch (_: DurableStoragePaused) {
                         println("ASYNC_ADMISSION_PAUSED reason=DISK_FULL")

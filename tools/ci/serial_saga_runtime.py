@@ -270,7 +270,7 @@ def verify_terminal_wait(sql, call, operator, saga, plan, control_reads, progres
 def run(binary, manual=False, migrate=False, takeover=False, automatic=False, claim_expiry=False, capacity_pressure=False,
         capacity_expiry=False, result_race=None, backup=False, interruption=None, dependencies=(), timer_dependency=None,
         late_drain=None, version_rollout=False, compensation_query_reserve=False, dependency_group=None,
-        first_dependency_status=409, settlement_lock=None, sustained=False, pool_race=False, nested_trace=False,
+        first_dependency_status=409, settlement_lock=None, sustained_seconds=0, pool_race=False, nested_trace=False,
         terminal_wait=False, next_hop=False, prepare_successor=None, worker_fencing=False, enlisted_start=False,
         business_start=False, transition_integrity=False, retry_integrity=False, dynamic_commands=False,
         late_after_stop=False, late_reconciliation=False, recovery_race=None, cancellation_drift=None,
@@ -464,7 +464,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                             delivery_traces.append((self.path, operation, dict(self.headers)))
                         key = (self.path, operation)
                         traffic[key] += 1
-                        by_invocation = capacity_expiry or compensation_query_reserve or sustained or nested_trace or claim_fairness
+                        by_invocation = capacity_expiry or compensation_query_reserve or sustained_seconds or nested_trace or claim_fairness
                         identity = intent["ref"]["invocationId"] if by_invocation else operation
                         expect(wires.setdefault(identity, raw), raw)
                         if status == 200:
@@ -1487,7 +1487,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             print("DC-18 serial Saga compensation query PASS: original invocation uses its reserve while NORMAL and RESULT remain held")
             return
 
-        if sustained:
+        if sustained_seconds:
             coordinator("""
                 CREATE TABLE fixture_capacity_samples(kind text,lane text,occupied int);
                 CREATE FUNCTION sample_capacity() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -1505,7 +1505,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             """)
             workers = [boot(auto=True) for _ in range(3)]
             running, accepted = {}, {}
-            until = time.monotonic() + 60
+            until = time.monotonic() + sustained_seconds
             def submit(at, key):
                 return request(at, "/serial/start", json.dumps(dict(key=key, version=1, input=key)), token)
 
@@ -1535,7 +1535,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
                             running[identity] = now
                     time.sleep(.05)
             count = len(accepted)
-            assert count >= 12, f"insufficient sustained recovery progress: {count}"
+            assert count >= sustained_seconds // 5, f"insufficient sustained recovery progress: {count}"
             for key, identity in accepted.items():
                 expect(submit(port, key), (200, identity))
             expect(coordinator("SELECT count(*) FROM ns_saga_start;"), str(count))
@@ -1553,7 +1553,7 @@ def run(binary, manual=False, migrate=False, takeover=False, automatic=False, cl
             for operation in ("capture", "refund"):
                 assert traffic[("/serial/query", operation)] >= count
             expect([worker.poll() for worker, _ in workers], [None] * 3)
-            print(f"DC-18 sustained PASS: {count} compensated Sagas, three workers, bounded lanes, one effect per step")
+            print(f"DC-18 sustained PASS ({sustained_seconds}s): {count} compensated Sagas, three workers, bounded lanes, one effect per step")
             return
 
         if capacity_expiry:
@@ -5187,9 +5187,13 @@ if __name__ == "__main__":
     parser.add_argument("--recovery-proof-only", action="store_true")
     parser.add_argument("--cancel-migration-only", action="store_true")
     parser.add_argument("--delivery-trace-only", action="store_true")
+    parser.add_argument("--extended-capacity-only", action="store_true")
     parser.add_argument("--backup-only", action="store_true")
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
+    if args.extended_capacity_only:
+        run(binary, sustained_seconds=180)
+        raise SystemExit(0)
     if args.backup_only:
         run(binary, backup=True)
         raise SystemExit(0)
@@ -5278,7 +5282,7 @@ if __name__ == "__main__":
     run(binary, capacity_pressure=True)
     run(binary, compensation_query_reserve=True)
     run(binary, capacity_expiry=True)
-    run(binary, sustained=True)
+    run(binary, sustained_seconds=60)
     run(binary, result_race="cancel-first")
     run(binary, result_race="callback-first")
     run(binary, backup=True)

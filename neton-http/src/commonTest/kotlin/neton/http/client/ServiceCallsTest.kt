@@ -28,6 +28,57 @@ import kotlin.time.TimeMark
 import kotlin.time.TimeSource
 
 class ServiceCallsTest {
+    @Test fun ordinaryClientsShareBudgetAndLifecycle() = runBlocking<Unit> {
+        val entered = CompletableDeferred<Unit>()
+        val resume = CompletableDeferred<Unit>()
+        val engine = ScriptedHttpClient().on(HttpClientMethod.Get, URL) {
+            entered.complete(Unit)
+            resume.await()
+            HttpClientResponse(200, HttpHeaders.EMPTY, "1")
+        }
+        val clients = ServiceClients()
+        val endpoint = clients.service("orders", URL, staticServiceAddresses(IpAddress.parse("192.0.2.1")!!),
+            maxInFlight = 1, provider = HttpClientProvider { engine })
+        assertFailsWith<IllegalStateException> { clients.service("orders", URL) }
+        assertFailsWith<IllegalStateException> { clients.endpoint("missing") }
+        try {
+            val request = async { endpoint.get<Int>("/orders") }
+            entered.await()
+            assertFailsWith<HttpCallOverloaded> {
+                clients.endpoint("orders").get<Int>("/other")
+            }
+            resume.complete(Unit)
+            assertEquals(1, request.await())
+        } finally {
+            resume.complete(Unit)
+            clients.close()
+        }
+        assertTrue(engine.isClosed)
+        assertEquals(1, engine.recorded.size)
+    }
+
+    @Test fun encodeEachServiceParameterOnce() {
+        assertEquals("A%20B%3F%23", ServiceEndpoint.segment("A B?#"))
+        for (value in listOf("", "..", "a/b", "%2f", "a\\b")) {
+            assertFailsWith<IllegalArgumentException> { ServiceEndpoint.segment(value) }
+        }
+    }
+
+    @Test fun serviceEndpointRejectsBadPathsAndResponses() = runBlocking<Unit> {
+        val directory = ServiceAddressDirectory(staticServiceAddresses(IpAddress.parse("192.0.2.1")!!), 5.seconds)
+        val client = DiscoveredHttpClient(URL, directory, HttpClientProvider {
+            ScriptedHttpClient()
+                .on(HttpClientMethod.Get, "$URL/missing") { response(404) }
+                .on(HttpClientMethod.Get, "$URL/bad") { response(200) }
+        }, OutboundAddressPolicy())
+        try {
+            val endpoint = ServiceEndpoint("orders", client, 1000, 500, 2)
+            assertFailsWith<IllegalArgumentException> { endpoint.get<Int>("//other") }
+            assertIs<HttpClientError.Http>(assertFailsWith<HttpClientException> { endpoint.get<Int>("/missing") }.error)
+            assertFailsWith<IllegalArgumentException> { endpoint.get<Int>("/bad") }
+        } finally { client.close() }
+    }
+
     @Test fun removalStopsNewAdmissionBeforeTheOldPoolDrains() = runBlocking<Unit> {
         val a = IpAddress.parse("192.0.2.1")!!
         val b = IpAddress.parse("192.0.2.2")!!

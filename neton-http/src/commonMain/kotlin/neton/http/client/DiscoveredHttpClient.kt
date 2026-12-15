@@ -27,7 +27,7 @@ import kotlin.concurrent.atomics.AtomicBoolean
  * their pool until completion or the drain deadline. Proxy configuration is not supported.
  */
 class DiscoveredHttpClient(
-    private val origin: String,
+    internal val origin: String,
     private val directory: ServiceAddressDirectory,
     private val provider: HttpClientProvider,
     private val addressPolicy: OutboundAddressPolicy,

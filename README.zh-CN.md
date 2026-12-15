@@ -31,6 +31,14 @@ Neton 是一个面向生产环境、工程化 Web 框架，它与传统 JVM 框�
 
 ---
 
+## 1.2.0 开发版的类型化业务协作
+
+- 同进程查询直接调用 Logic。跨服务查询将普通 Kotlin 客户端绑定到共享的 ServiceEndpoint，实例地址变化由发现层处理。
+- 用 ConfigRef<T> 读取已校验策略。同一业务操作依赖多项配置时，固定一次注册表快照。
+- 将事件和业务写入一起提交。历史与统计各用一个类级 @EventHandler 订阅，失败可独立重试。Net 消息仍用 @Handler 和显式 Dispatcher。
+
+[支付交付示例](https://neton.tech/zh-hans/guide/typed-business.html) 展示装配和回滚验证。实验性 PostgreSQL Outbox 每库最多保留 4096 个提交身份，压缩后仍占位，上线前须核算累计用量。
+
 ## 🧠 快速理解
 
 | 维度 | Neton (Kotlin/Native) | Spring Boot (Java) | Rust (Actix/Axum) | Go (Gin/Fiber) | Node.js (Express/Nest) |

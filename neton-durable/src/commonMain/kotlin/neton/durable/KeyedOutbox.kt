@@ -357,7 +357,7 @@ class DurableClient(
 suspend fun <R> DbContext.transaction(durable: DurableClient, block: suspend DbContext.() -> R): R =
     durable.transaction(this, block)
 
-private fun requireOutboxKeys(vararg values: String) {
+internal fun requireOutboxKeys(vararg values: String) {
     require(values.all { it.isNotBlank() && it.length <= 128 && '\u0000' !in it &&
         it.encodeToByteArray(throwOnInvalidSequence = true).size <= 128 })
 }

@@ -97,3 +97,11 @@ providers.gradleProperty("msgtrans.sourcesDir").orNull?.let { path ->
     }
     if (providers.gradleProperty("actor.sourcesDir").isPresent) include(":examples:runtime-contracts")
 }
+
+// Optional downstream contract fixture, compiled against this source tree without publication.
+providers.gradleProperty("neton.contractDir").orNull?.let { directory ->
+    include(":downstream-contract")
+    project(":downstream-contract").projectDir = file(directory)
+    include(":downstream-contract:api")
+    project(":downstream-contract:api").projectDir = file(directory).resolve("api")
+}

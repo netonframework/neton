@@ -33,6 +33,9 @@ class NetonHttpResultTransport(private val client: HttpClient, routes: Map<Inbox
     constructor(client: HttpClient, routes: Map<InboxScope, OutboxHttpPeer>) : this(client, routes, null)
 
     private val routes = routes.toMap()
+    // Keep the codec on the transport across suspension. Native Release can lose
+    // the Json.Default receiver when resuming after the HTTP exchange.
+    private val wireJson = Json {}
 
     /** A missing or mismatched response is unknown; it cannot authorize re-delivery or local settlement. */
     suspend fun lookupProof(proof: SenderResultProofRequest): SenderResultPushAck? {
@@ -42,7 +45,7 @@ class NetonHttpResultTransport(private val client: HttpClient, routes: Map<Inbox
         val peer = routes[InboxScope(id.namespace, id.tenant, id.source, id.target)] ?: return null
         val url = peer.lookupUrl ?: return null
         val request = HttpClientRequest(HttpClientMethod.Post, url, HttpHeaders.of("Authorization" to peer.authorization),
-            HttpClientBody.Json(Json.encodeToString(proof)))
+            HttpClientBody.Json(wireJson.encodeToString(proof)))
         return withOutboxHttpAttempt(null) {
             exchange(request, "durable.result.http.lookup", null) {
                 val receipt = it.result.receipt
@@ -68,7 +71,7 @@ class NetonHttpResultTransport(private val client: HttpClient, routes: Map<Inbox
             headers = headers.set("traceparent", "00-${attempt.traceId}-${attempt.spanId}-00")
         }
         val request = HttpClientRequest(HttpClientMethod.Post, peer.url, headers,
-            HttpClientBody.Json(Json.encodeToString(result)))
+            HttpClientBody.Json(wireJson.encodeToString(result)))
         return withOutboxHttpAttempt(attempt) {
             exchange(request, "durable.result.http.attempt", attempt) { it == SenderResultPushAck(1, result) } != null
         }
@@ -85,7 +88,7 @@ class NetonHttpResultTransport(private val client: HttpClient, routes: Map<Inbox
             val onTimeout: (() -> Unit)? = if (logger == null) null else ({ outcome = Ack.TIMEOUT })
             val response = client.readDurableHttpBody(request, 64 * 1024, onTimeout) { it == 200 } ?: return null
             val ack = try {
-                Json.decodeFromString<SenderResultPushAck>(response.text)
+                wireJson.decodeFromString<SenderResultPushAck>(response.text)
             } catch (_: IllegalArgumentException) {
                 outcome = Ack.MALFORMED
                 return null

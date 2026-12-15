@@ -180,6 +180,13 @@ class Neton private constructor() {
      * 简化的 API，将复杂的链式调用封装成更清晰的配置块
      */
     class LaunchBuilder {
+        private var typedConfigs: ((ExternalConfig?, Array<String>) -> neton.core.config.ConfigRegistry)? = null
+
+        fun configs(vararg specs: neton.core.config.ConfigSpec<*>, validate: (ExternalConfigSnapshot) -> Unit = {}) {
+            check(typedConfigs == null)
+            typedConfigs = { source, args -> neton.core.config.ConfigRegistry(specs.toList(), source, args, validate) }
+        }
+
         private companion object {
             // Configuration overlays, native shutdown handlers and the log bridge are process-wide.
             val runtime = kotlinx.coroutines.sync.Mutex()
@@ -355,6 +362,7 @@ class Neton private constructor() {
             try {
                 ctx.bind(NetonContext::class, ctx)
                 ctx.bind(ServiceRegistry::class, services)
+                typedConfigs?.invoke(external, args)?.let { ctx.bind(neton.core.config.ConfigRegistry::class, it) }
                 if (external != null) {
                     ConfigLoader.installStartupOverlay(external.initialize())
                     overlayInstalled = true
