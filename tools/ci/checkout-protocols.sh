@@ -4,6 +4,9 @@ root="$(cd "$(dirname "$0")/../.." && pwd)"
 parent="${NETON_PROTOCOL_SOURCES_DIR:-$(dirname "$root")}"
 # Never reset an existing developer checkout. CI starts with empty siblings.
 while read -r name revision; do
+    # Git for Windows may check the lock out with CRLF.
+    revision=${revision%$'\r'}
+    [[ "$revision" =~ ^[0-9a-f]{40}$ ]] || { echo "$name: invalid protocol revision" >&2; exit 1; }
     destination="$parent/$name"
     if [[ -e "$destination" ]]; then
         actual="$(git -C "$destination" rev-parse HEAD)"

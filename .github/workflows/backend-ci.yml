@@ -891,9 +891,12 @@ jobs:
           distribution: temurin
           java-version: '17'
           cache: gradle
-      - shell: bash
+      - name: Check out locked protocol sources
+        shell: bash
+        run: bash tools/ci/checkout-protocols.sh
+      - name: Run locked protocol tests
+        shell: bash
         run: |
-          bash tools/ci/checkout-protocols.sh
           ${{ matrix.gradle }} --no-daemon --continue --warning-mode=fail -Pnetonstream.local=true \
             :neton-core:${{ matrix.target }}Test :neton-net:${{ matrix.target }}Test \
             :neton-http:${{ matrix.target }}Test :neton-websocket:${{ matrix.target }}Test
