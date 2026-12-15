@@ -8,6 +8,7 @@ import math
 import os
 from pathlib import Path
 import secrets
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -361,6 +362,33 @@ def profile_run(binary, profile, count=128, concurrency=16, *, shared=False):
         return result
 
 
+def paired_postgres(binary):
+    """Alternate independent databases and process order. Keep raw samples as well as medians."""
+    variants = [(profile, False) for profile in ("no-schema", "plain", "status")]
+    for profile in ("join", "batch", "batch-join"):
+        variants.extend([(profile, False), (profile, True)])
+    samples = {variant: [] for variant in variants}
+    for index in range(4):
+        print(json.dumps(dict(round=index + 1)), flush=True)
+        for profile, shared in (variants if index % 2 == 0 else reversed(variants)):
+            samples[profile, shared].append(profile_run(binary, profile, shared=shared))
+
+        def calls(profile, shared=False):
+            return samples[profile, shared][-1]["sqlCalls"]
+
+        expect(calls("plain"), calls("no-schema"))
+        expect(calls("batch"), calls("batch-join"))
+        for profile in ("join", "batch", "batch-join"):
+            expect(calls(profile, True), calls(profile))
+
+    for (profile, shared), runs in samples.items():
+        metrics = ("sqlCalls", "gateCalls", "readerCalls", "statementWalBytes",
+                   "gateExecutionMs", "p99Ms", "requestsPerSecond")
+        print(json.dumps(dict(profile=profile, slotAdmission=shared, rounds=len(runs),
+                              median={key: statistics.median(r[key] for r in runs) for key in metrics})))
+    compare_turns(binary)
+
+
 def run(binary):
     profiles = ("no-schema", "plain", "status", "join", "batch", "batch-join")
     results = {profile: profile_run(binary, profile) for profile in profiles}
@@ -378,9 +406,14 @@ def run(binary):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
+    parser.add_argument("--paired-postgres", action="store_true",
+                        help="Four alternating PostgreSQL rounds only, excluding object storage")
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
     with binary.open("rb") as source:
         print(json.dumps(dict(localOnly=True, binarySha256=hashlib.file_digest(source, "sha256").hexdigest())))
     with tempfile.TemporaryDirectory() as directory, scratch_postgres(Path(directory), statement_stats=True):
-        run(binary)
+        if args.paired_postgres:
+            paired_postgres(binary)
+        else:
+            run(binary)

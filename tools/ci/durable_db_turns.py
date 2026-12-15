@@ -16,6 +16,9 @@ from durable_dc03 import ROOT, database, expect, request, start
 
 
 class _Counter(socketserver.ThreadingTCPServer):
+    # The default backlog of five can reset connections during the 16-way pool burst.
+    request_queue_size = 32
+
     def __init__(self):
         super().__init__(("127.0.0.1", 0), _Connection)
         self.lock = threading.Lock()
@@ -27,6 +30,19 @@ class _Counter(socketserver.ThreadingTCPServer):
             if self.failed:
                 raise AssertionError("incomplete PostgreSQL observation")
             return self.sessions, self.turns, self.cycles
+
+    def settled_snapshot(self):
+        # Returning HTTP can precede the pool's release round trip. Attribute it to
+        # the request that just finished, never to the next sample. Not a latency run.
+        deadline = time.monotonic() + 2
+        previous = self.snapshot()
+        while time.monotonic() < deadline:
+            time.sleep(.02)
+            current = self.snapshot()
+            if previous == current and current[1] == current[2]:
+                return current
+            previous = current
+        raise AssertionError(f"PostgreSQL protocol did not settle: {previous}")
 
     def handle_error(self, request, client_address):
         with self.lock:
@@ -137,22 +153,30 @@ def observe(binary, *, installed=True, shared=False):
         operation = invoke("submit", "seed") if installed else None
         results = {}
         for route in (("plain", "status", "join", "batch", "batch-join") if installed else ("plain",)):
-            invoke(route, route + "-warm")
+            # Prepared statements are connection-local. A seeded Outbox can have
+            # more than one session before the first serial request.
+            before = counter.settled_snapshot()
+            warm = []
+            for index in range(max(1, before[0])):
+                invoke(route, f"{route}-warm-{index}")
+                after = counter.settled_snapshot()
+                warm.append((after[1] - before[1], after[2] - before[2]))
+                before = after
             samples = []
             for i in range(4):
                 key = f"{route}-{i}"
-                before = counter.snapshot()
                 invoke(route, key)
-                after = counter.snapshot()
+                after = counter.settled_snapshot()
                 expect(after[0], before[0])
                 turns, cycles = after[1] - before[1], after[2] - before[2]
                 if min(turns, cycles) < 1:
                     raise AssertionError((route, turns, cycles))
                 expect(turns, cycles)
                 samples.append((turns, cycles))
+                before = after
             results[route] = samples
             print(json.dumps(dict(profile=route if installed else "no-schema", slotAdmission=shared,
-                                  serialTurnAndReadyCounts=samples)), flush=True)
+                                  warmTurnAndReadyCounts=warm, serialTurnAndReadyCounts=samples)), flush=True)
 
         # Keep concurrent connection creation out of the serial baseline. Count
         # each stream separately, not global switches between unrelated sockets.
@@ -160,7 +184,7 @@ def observe(binary, *, installed=True, shared=False):
             for route in results:
                 before = counter.snapshot()
                 list(workers.map(lambda i: invoke(route, f"parallel-{route}-{i}"), range(32)))
-                after = counter.snapshot()
+                after = counter.settled_snapshot()
                 turns, cycles = after[1] - before[1], after[2] - before[2]
                 expect(turns, cycles)
                 if turns < 32:

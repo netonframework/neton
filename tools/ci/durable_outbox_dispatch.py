@@ -493,8 +493,15 @@ def recover_saturated_outage(binary, *, skew=False, outage_seconds=60):
         if skew:
             # Keep the relay disconnected while both replacement workers continue polling.
             started = time.monotonic()
+            # Keep shifts below the one-hour parked deadline while disconnected.
+            shifts = [1800, -1800, 0] if outage_seconds >= 300 else []
             while time.monotonic() - started < outage_seconds:
                 time.sleep(2)
+                if shifts and time.monotonic() - started >= outage_seconds * (4 - len(shifts)) / 4:
+                    offset = shifts.pop(0)
+                    sql("UPDATE fixture_time.offset_seconds SET seconds=:'offset';", offset=offset)
+                    expect(sql("SELECT round(extract(epoch FROM clock_timestamp()-pg_catalog.clock_timestamp()));"),
+                           str(offset))
                 current = int(sql("SELECT last_value FROM fixture_dispatch_polls;"))
                 assert current > polls, "dispatch stopped polling during the outage"
                 polls = current
@@ -503,6 +510,9 @@ def recover_saturated_outage(binary, *, skew=False, outage_seconds=60):
                 expect([worker.poll() for worker, _ in restarted], [None, None])
             expect(sql("SELECT string_agg(message_id::text || '/' || next_attempt_at::text,',' ORDER BY message_id) FROM nd_outbox;"), parked)
             expect(recv_sql("SELECT balance,applies FROM ledger;"), "0|0")
+            expect(shifts, [])
+            expect(submit(producers[0], "still-full"), (409, b"ADMISSION_REJECTED"))
+            expect(submit(producers[1], "outage-0")[0], 200)
             online.set()
             sql("UPDATE fixture_time.offset_seconds SET seconds=3600;")
             expect(sql("SELECT round(extract(epoch FROM clock_timestamp()-pg_catalog.clock_timestamp()));"), "3600")
@@ -919,7 +929,12 @@ if __name__ == "__main__":
     focused.add_argument("--clock-outage-only", action="store_true")
     focused.add_argument("--extended-clock-outage", action="store_true",
                          help="Run the SQL clock skew and saturated recovery case with a 180s outage")
+    focused.add_argument("--clock-jumps-only", action="store_true",
+                         help="Five minutes offline with repeated forward and backward SQL clock shifts")
     args = parser.parse_args()
+    if args.clock_jumps_only:
+        recover_saturated_outage(args.binary.resolve(strict=True), skew=True, outage_seconds=300)
+        raise SystemExit(0)
     binary = args.binary.resolve(strict=True)
     if args.clock_outage_only or args.extended_clock_outage:
         recover_saturated_outage(binary, skew=True, outage_seconds=180 if args.extended_clock_outage else 60)
