@@ -5,9 +5,10 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
-from ksp_incremental_gate import build_command, check_build, inspect_generated, snapshot
+from ksp_incremental_gate import CleanThrottle, isolated_builds, build_command, check_build, inspect_generated, snapshot
 
 
 class GeneratedContractTest(unittest.TestCase):
@@ -100,6 +101,40 @@ class DependencyThrottleTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "modify: compiler failure"):
             check_build(log, "modify", 1)
         check_build(log, "clean", 0)
+
+    def test_only_clean_central_throttle_can_start_fresh(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "stage.log"
+            message = "Could not GET 'https://repo.maven.apache.org/maven2/a'. Received status code 429 from server"
+            log.write_text(message)
+            with self.assertRaises(CleanThrottle):
+                check_build(log, "clean", 1)
+            for stage, text in (("modify", message), ("clean", message.replace("repo.maven.apache.org", "other.invalid")),
+                                ("clean", "> Task :compile FAILED\n" + message)):
+                log.write_text(text)
+                with self.assertRaises(RuntimeError) as failure:
+                    check_build(log, stage, 1)
+                self.assertNotIsInstance(failure.exception, CleanThrottle)
+
+    def test_retry_uses_clean_clone_and_preserves_failed_log(self):
+        root = Path(__file__).resolve().parents[2]
+        sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+
+        def attempt(repo, out, args):
+            if repo == root:
+                for name in ("sources", "billing-sources", "evidence.json", "clean.log", "clean-central-1.log"):
+                    (out / name).write_text("first")
+                raise CleanThrottle("throttled")
+            self.assertEqual(subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip(), sha)
+            self.assertFalse((repo / "examples/ksp-incremental/build").exists())
+            self.assertFalse((out / "sources").exists())
+            self.assertEqual((out / "throttled-1/clean.log").read_text(), "first")
+
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, GITHUB_SHA=sha), \
+             patch("ksp_incremental_gate.run_stages", side_effect=attempt) as run, \
+             patch("ksp_incremental_gate.time.sleep"), patch("builtins.print"):
+            isolated_builds(root, Path(tmp), None)
+            self.assertEqual(run.call_count, 2)
 
     def test_incremental_stages_do_not_invoke_retry(self):
         command = ["gradle"]

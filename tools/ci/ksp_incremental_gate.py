@@ -10,8 +10,11 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import subprocess
+import tempfile
+import time
 
 
 def require(value, message):
@@ -31,12 +34,18 @@ def build_command(command, root, out, stage):
     return command
 
 
+class CleanThrottle(RuntimeError):
+    """Only a clean Maven Central throttle can start a new acceptance run."""
+
+
 def check_build(log_path, stage, returncode):
     if not returncode:
         return
     log = log_path.read_text(errors="replace")
-    if "repo.maven.apache.org/maven2/" in log and "Received status code 429" in log:
+    if re.search(r"https://repo\.maven\.apache\.org/maven2/[^\n ]+[^\n]*Received status code 429\b", log):
         reason = "Maven Central throttled dependency resolution"
+        if stage == "clean" and not re.search(r"^> Task .* FAILED$|^e: .*Compilation error", log, re.M):
+            raise CleanThrottle(f"{stage}: {reason} (exit {returncode})")
     elif "Could not resolve" in log:
         reason = "dependency resolution failed"
     elif "Compilation failed" in log or "Compilation error" in log:
@@ -44,8 +53,6 @@ def check_build(log_path, stage, returncode):
     else:
         reason = "Native build failed"
     message = f"{stage}: {reason} (exit {returncode}), see {stage}.log"
-    if os.environ.get("GITHUB_ACTIONS") == "true":
-        print(f"::error::{message}", flush=True)
     raise RuntimeError(message)
 
 
@@ -129,6 +136,38 @@ def main():
         finally:
             (out / "evidence.json").write_text(json.dumps(evidence, indent=2) + "\n")
         return
+    if platform.system() == "Linux" and os.environ.get("GITHUB_ACTIONS") == "true":
+        isolated_builds(root, out, args)
+    else:
+        run_stages(root, out, args)
+
+
+def isolated_builds(root, out, args):
+    # A failed configuration can leave project state even before KSP starts.
+    # Each subsequent attempt gets a separate checkout of the same commit.
+    revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+    require(revision == os.environ["GITHUB_SHA"], "Wrong incremental candidate")
+    for attempt in range(1, 5):
+        try:
+            if attempt == 1:
+                return run_stages(root, out, args)
+            with tempfile.TemporaryDirectory() as tmp:
+                fresh = Path(tmp) / "candidate"
+                subprocess.run(["git", "clone", "--quiet", "--no-local", "--depth=1", "--no-checkout", str(root), str(fresh)], check=True)
+                subprocess.run(["git", "checkout", "--quiet", "--detach", revision], cwd=fresh, check=True)
+                return run_stages(fresh, out, args)
+        except CleanThrottle:
+            if attempt == 4:
+                raise
+            archive = out / f"throttled-{attempt}"
+            archive.mkdir()
+            for name in ("sources", "billing-sources", "evidence.json", "clean.log", "clean-central-1.log"):
+                (out / name).rename(archive / name)
+            print(f"::warning::Clean build {attempt} hit Maven Central 429. Restarting in a fresh checkout.", flush=True)
+            time.sleep(30 * attempt)
+
+
+def run_stages(root, out, args):
     sources = out / "sources"
     sources.mkdir()
     billing = out / "billing-sources"
@@ -236,4 +275,10 @@ fun compiledTransient() = TransientTable.toString()
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except RuntimeError as error:
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            message = str(error).splitlines()[0].replace("%", "%25")
+            print(f"::error::{message}", flush=True)
+        raise
