@@ -26,6 +26,7 @@ jobs:
         run: |
           python3 -m unittest discover -s tools/ci -p test_release_baseline.py
           python3 -m unittest discover -s tools/ci -p test_retry_gradle_central.py
+          python3 -m unittest discover -s tools/ci -p test_durable_upload_runner.py
           python3 -m unittest discover -s tools/ci -p test_neton_app_gate.py
           python3 -m unittest discover -s tools/ci -p test_repeat_transport_tests.py
           python3 -m unittest discover -s tools/ci -p test_http_soak.py
@@ -233,6 +234,8 @@ jobs:
   ksp-arm64-runtime:
     name: KSP incremental native ARM64 execution
     needs: ksp-incremental
+    # Run the ARM64 evidence check even if another matrix host failed.
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 10
     steps:
@@ -577,12 +580,6 @@ jobs:
       PGPORT: "16439"
     steps:
       - uses: actions/checkout@v7.0.1
-      - uses: actions/setup-java@v6.3.0
-        if: matrix.suite == 'uploads'
-        with:
-          distribution: temurin
-          java-version: "17"
-          cache: gradle
       - uses: actions/download-artifact@v8.0.2
         with:
           name: ${{ needs.durable-http-contracts.outputs.archive }}
@@ -674,9 +671,7 @@ jobs:
           PGPORT: "16439"
         run: |
           set -o pipefail
-          python3 -B -u tools/ci/durable_payload_multipart.py linuxX64Test \
-            --no-daemon -I tools/ci/require-published-dependencies.init.gradle \
-            -Pnetonstream.local=false -Pneton.database.driver=postgres \
+          python3 -B -u tools/ci/durable_payload_multipart.py linuxX64Test --prebuilt \
             2>&1 | tee "$RUNNER_TEMP/durable-multipart.log"
       - name: Real PostgreSQL and MinIO direct upload closure (required)
         if: matrix.suite == 'uploads'
@@ -687,14 +682,10 @@ jobs:
           PGPORT: "16439"
         run: |
           set -o pipefail
-          python3 -B -u tools/ci/durable_payload_external_closure.py \
-            :neton-durable:linuxX64Test --no-daemon --console=plain \
-            -I tools/ci/require-published-dependencies.init.gradle \
-            -Pnetonstream.local=false -Pneton.database.driver=postgres \
-            --tests neton.durable.PayloadExternalReclamationTest \
+          python3 -B -u tools/ci/durable_payload_external_closure.py --prebuilt \
+            neton-durable/build/bin/linuxX64/debugTest/test.kexe \
             2>&1 | tee "$RUNNER_TEMP/durable-direct-upload.log"
-          grep -Fq NETON_PAYLOAD_EXTERNAL_MINIO_EXECUTED \
-            neton-durable/build/test-results/linuxX64Test/TEST-linuxX64Test.neton.durable.PayloadExternalReclamationTest.xml
+          grep -Fxq NETON_PAYLOAD_EXTERNAL_MINIO_EXECUTED "$RUNNER_TEMP/durable-direct-upload.log"
       - name: Retain Durable object logs
         if: always() && (matrix.suite == 'objects' || matrix.suite == 'uploads')
         uses: actions/upload-artifact@v7.0.2

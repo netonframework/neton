@@ -14,10 +14,14 @@ from durable_dc03 import ROOT, database, expect, stop
 from durable_payload_external_closure import Minio
 
 
+def multipart_command(task):
+    runner = ROOT / "neton-durable/build/bin" / task.removesuffix("Test") / "debugTest/test.kexe"
+    return [str(runner), "--ktest_gradle_filter=neton.durable.PayloadMultipartMinioTest.realMultipartDrainClosureAndOwnerBinding"]
+
+
 def crash_recovery(task, env, sql, minio):
     sql("CREATE TABLE multipart_crash_barrier (replied boolean NOT NULL)")
-    runner = ROOT / "neton-durable/build/bin" / task.removesuffix("Test") / "debugTest/test.kexe"
-    command = [str(runner), "--ktest_gradle_filter=neton.durable.PayloadMultipartMinioTest.realMultipartDrainClosureAndOwnerBinding"]
+    command = multipart_command(task)
     with ExitStack() as stack:
         seed = subprocess.Popen(command, cwd=ROOT, env=dict(env, NETON_MULTIPART_CRASH_PHASE="seed"))
         stack.callback(stop, seed)
@@ -111,11 +115,19 @@ def run(task, gradle_args):
                    NETON_MULTIPART_TEST_ENDPOINT=f"http://127.0.0.1:{minio.port}",
                    NETON_MULTIPART_TEST_ACCESS=access, NETON_MULTIPART_TEST_SECRET=secret)
         env.pop("NETON_MULTIPART_CRASH_PHASE", None)
-        subprocess.run([str(ROOT / "gradlew"), f":neton-durable:{task}", "--console=plain",
-                        "--tests", "neton.durable.PayloadMultipartMinioTest", *gradle_args], cwd=ROOT, check=True, timeout=300,
-                       env=env)
-        report = ROOT / "neton-durable/build/test-results" / task / f"TEST-{task}.neton.durable.PayloadMultipartMinioTest.xml"
-        assert "NETON_PAYLOAD_MULTIPART_MINIO_EXECUTED" in "".join(ElementTree.parse(report).getroot().itertext())
+        if gradle_args == ["--prebuilt"]:
+            result = subprocess.run(multipart_command(task), cwd=ROOT, env=env, check=True,
+                                    timeout=300, stdout=subprocess.PIPE, text=True)
+            print(result.stdout, end="")
+            output = result.stdout
+        else:
+            subprocess.run([str(ROOT / "gradlew"), f":neton-durable:{task}", "--console=plain",
+                            "--tests", "neton.durable.PayloadMultipartMinioTest", *gradle_args], cwd=ROOT,
+                           check=True, timeout=300, env=env)
+            report = ROOT / "neton-durable/build/test-results" / task / f"TEST-{task}.neton.durable.PayloadMultipartMinioTest.xml"
+            output = "".join(ElementTree.parse(report).getroot().itertext())
+        if "NETON_PAYLOAD_MULTIPART_MINIO_EXECUTED" not in output:
+            raise RuntimeError("Multipart integration test did not execute")
         crash_recovery(task, env, sql, minio)
 
 

@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from ksp_incremental_gate import build_command, inspect_generated, snapshot
+from ksp_incremental_gate import build_command, check_build, inspect_generated, snapshot
 
 
 class GeneratedContractTest(unittest.TestCase):
@@ -88,6 +88,19 @@ class GeneratedContractTest(unittest.TestCase):
 
 
 class DependencyThrottleTest(unittest.TestCase):
+    def test_failure_retains_stage_and_does_not_publish_raw_logs(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        log = Path(temp.name) / "clean.log"
+        log.write_text("Could not GET 'https://repo.maven.apache.org/maven2/probe'. Received status code 429")
+        with self.assertRaisesRegex(RuntimeError, "clean: Maven Central") as failure:
+            check_build(log, "clean", 1)
+        self.assertNotIn("probe", str(failure.exception))
+        log.write_text("Compilation error")
+        with self.assertRaisesRegex(RuntimeError, "modify: compiler failure"):
+            check_build(log, "modify", 1)
+        check_build(log, "clean", 0)
+
     def test_incremental_stages_do_not_invoke_retry(self):
         command = ["gradle"]
         for stage in ("no-op", "add", "modify", "delete"):

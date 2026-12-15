@@ -21,8 +21,8 @@ for ((attempt = 1; attempt <= max_attempts; attempt++)); do
     status=$?
   fi
 
-  if (( attempt == max_attempts )) || grep -q '^> Task ' "$log" ||
-     ! grep -Eq 'Could not resolve (all )?(artifacts|dependencies)|Repository MavenRepo is disabled' "$log" ||
+  if (( attempt == max_attempts )) || grep -Eq '^[[:space:]]*> Task ' "$log" ||
+     ! grep -Eq 'Could not resolve (all )?(artifacts|dependencies|files|[^ ]+:[^ ]+:[^ ]+)|Could not download |Repository MavenRepo is disabled' "$log" ||
      ! grep -Eq "Could not (GET|HEAD) 'https://repo\.maven\.apache\.org/maven2/[^']+'\. Received status code 429 from server" "$log"; then
     exit "$status"
   fi

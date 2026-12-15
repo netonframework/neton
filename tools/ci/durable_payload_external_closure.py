@@ -105,13 +105,19 @@ def run(gradle_args):
         sql("CREATE TABLE payload_minio_request (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, request text, response text);")
         directory = Path(stack.enter_context(TemporaryDirectory()))
         minio = Minio(stack, directory)
-        proc = subprocess.Popen([str(ROOT / "gradlew"), *gradle_args], cwd=ROOT,
-                                env=dict(os.environ, NETON_PAYLOAD_TEST_URI=uri))
+        prebuilt = gradle_args[:1] == ["--prebuilt"]
+        if prebuilt:
+            _, binary = gradle_args
+            command = [str(Path(binary).resolve(strict=True)),
+                       "--ktest_gradle_filter=neton.durable.PayloadExternalReclamationTest.durableClosureAndLastOwnerBackpressure"]
+        else:
+            command = [str(ROOT / "gradlew"), *gradle_args]
+        proc = subprocess.Popen(command, cwd=ROOT, env=dict(os.environ, NETON_PAYLOAD_TEST_URI=uri))
         stack.callback(stop, proc)
         sequence = 1
         deadline = time.monotonic() + 300
         while proc.poll() is None:
-            assert time.monotonic() < deadline, "payload Gradle gate timed out"
+            assert time.monotonic() < deadline, "payload test timed out"
             pending = sql("SELECT request FROM payload_minio_request WHERE id=:'id' AND response IS NULL;", id=sequence)
             if not pending:
                 time.sleep(.1)
@@ -120,7 +126,7 @@ def run(gradle_args):
             sql("UPDATE payload_minio_request SET response=:'response' WHERE id=:'id';", response=response, id=sequence)
             sequence += 1
         expect(proc.returncode, 0)
-        assert sequence > 10, "Gradle did not execute the MinIO integration gate"
+        assert sequence > 10, "Runner did not execute the MinIO integration gate"
 
 
 if __name__ == "__main__":

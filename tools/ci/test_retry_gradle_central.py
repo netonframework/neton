@@ -19,7 +19,13 @@ gradle() {
     if [[ "$MODE" == task_failure ]]; then
         echo '> Task :neton-redis:linuxX64Test FAILED'
     fi
-    echo 'Could not resolve all dependencies for configuration'
+    case "$MODE" in
+        files) echo 'Could not resolve all files for configuration' ;;
+        coordinate) echo 'Could not resolve org.example:module:1.0.' ;;
+        download) echo 'Could not download module.jar' ;;
+        unrelated) echo 'unrelated build error' ;;
+        *) echo 'Could not resolve all dependencies for configuration' ;;
+    esac
     if [[ "$MODE" == foreign_throttle ]]; then
         echo "Could not GET 'https://example.invalid/maven2/example.pom'. Received status code 429 from server"
     elif [[ "$MODE" != other_failure ]]; then
@@ -34,6 +40,10 @@ source "$1" "$CASE_DIR/gradle" gradle
 class GradleCentralRetryTest(unittest.TestCase):
     def test_retry_only_before_tasks_and_preserve_exit_status(self):
         for mode, limit, status, calls, delays in (
+            ("files", "2", 7, 2, ["30"]),
+            ("coordinate", "2", 7, 2, ["30"]),
+            ("download", "2", 7, 2, ["30"]),
+            ("unrelated", "2", 7, 1, []),
             ("recovered", "", 0, 2, ["30"]),
             ("throttled", "", 7, 3, ["30", "60"]),
             ("recovered_late", "6", 0, 5, ["30", "60", "90", "120"]),

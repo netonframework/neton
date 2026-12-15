@@ -31,6 +31,24 @@ def build_command(command, root, out, stage):
     return command
 
 
+def check_build(log_path, stage, returncode):
+    if not returncode:
+        return
+    log = log_path.read_text(errors="replace")
+    if "repo.maven.apache.org/maven2/" in log and "Received status code 429" in log:
+        reason = "Maven Central throttled dependency resolution"
+    elif "Could not resolve" in log:
+        reason = "dependency resolution failed"
+    elif "Compilation failed" in log or "Compilation error" in log:
+        reason = "compiler failure"
+    else:
+        reason = "Native build failed"
+    message = f"{stage}: {reason} (exit {returncode}), see {stage}.log"
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        print(f"::error::{message}", flush=True)
+    raise RuntimeError(message)
+
+
 def inspect_generated(directory, stage):
     files = list(directory.rglob("*.kt"))
     require(any(p.name == "AnchorTable.kt" for p in files), "Anchor table was not generated")
@@ -182,7 +200,7 @@ fun compiledTransient() = TransientTable.toString()
             with (out / f"{stage}.log").open("w") as log:
                 result = subprocess.run(build_command(command, root, out, stage), cwd=root,
                                         stdout=log, stderr=subprocess.STDOUT, timeout=1800)
-            require(result.returncode == 0, f"{stage}: Native build failed; see retained log")
+            check_build(out / f"{stage}.log", stage, result.returncode)
             inspect_generated(generated, stage)
             current = snapshot(generated)
             if stage == "clean":
