@@ -406,7 +406,9 @@ def run(binary):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
-    parser.add_argument("--paired-postgres", action="store_true",
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--minio-only", action="store_true", help="Measure payload readers on isolated PostgreSQL and MinIO")
+    mode.add_argument("--paired-postgres", action="store_true",
                         help="Four alternating PostgreSQL rounds only, excluding object storage")
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
@@ -415,5 +417,7 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory, scratch_postgres(Path(directory), statement_stats=True):
         if args.paired_postgres:
             paired_postgres(binary)
+        elif args.minio_only:
+            payload_reads(binary)
         else:
             run(binary)
